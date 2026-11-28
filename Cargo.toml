@@ -1,0 +1,19 @@
+[package]
+name = "tetituts"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+mdns-sd = { version = "0.22", default-features = false }
+rcgen = "0.14"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+subtle = "2"
+zeroize = "1"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
+
+[dev-dependencies]
+tempfile = "3"
