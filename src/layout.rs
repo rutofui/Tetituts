@@ -262,9 +262,87 @@ fn shared(a_start: i64, a_end: i64, b_start: i64, b_end: i64) -> Option<Segment>
     (start < end).then_some(Segment { start, end })
 }
 
+const NORM_MAX: u64 = 65535;
+
+/// Maps `0..=span-1` onto `0..=65535`, rounding to nearest. `coord` outside
+/// the range is clamped. A span of 0 or 1 yields 0. This is the only
+/// conversion used by the router and every platform adapter.
+pub fn normalize(coord: i32, span: u32) -> u16 {
+    if span <= 1 {
+        return 0;
+    }
+    let last = u64::from(span) - 1;
+    let coord = i64::from(coord).clamp(0, last as i64) as u64;
+    ((coord * NORM_MAX + last / 2) / last) as u16
+}
+
+/// Inverse of [`normalize`]: maps `0..=65535` onto `0..=span-1`, rounding to
+/// nearest. A span of 0 or 1 yields 0. For `span <= 65536`,
+/// `denormalize(normalize(c, s), s) == c` for every `c` in `0..s`.
+pub fn denormalize(norm: u16, span: u32) -> i32 {
+    if span <= 1 {
+        return 0;
+    }
+    let last = u64::from(span) - 1;
+    ((u64::from(norm) * last + NORM_MAX / 2) / NORM_MAX) as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_boundaries() {
+        for span in [0, 1] {
+            for c in [i32::MIN, -1, 0, 1, i32::MAX] {
+                assert_eq!(normalize(c, span), 0);
+            }
+            for n in [0, 1, 65535] {
+                assert_eq!(denormalize(n, span), 0);
+            }
+        }
+        for span in [2, 7680, 65536, 100_000, 1 << 30] {
+            let last = (span - 1) as i32;
+            assert_eq!(normalize(0, span), 0);
+            assert_eq!(normalize(last, span), 65535);
+            assert_eq!(denormalize(0, span), 0);
+            assert_eq!(denormalize(65535, span), last);
+            assert_eq!(normalize(-5, span), 0);
+            assert_eq!(normalize(i32::MIN, span), 0);
+            let mut prev = 0;
+            for n in (0..=65535u32).step_by(7).chain([65535]) {
+                let d = denormalize(n as u16, span);
+                assert!((0..=last).contains(&d) && d >= prev);
+                prev = d;
+            }
+            let mut prev = 0;
+            for c in (0..=last).step_by((span / 5000).max(1) as usize) {
+                let n = normalize(c, span);
+                assert!(n >= prev);
+                prev = n;
+            }
+        }
+        assert_eq!(normalize(5, 2), 65535);
+        assert_eq!(normalize(1, 2), 65535);
+        assert_eq!(denormalize(32767, 2), 0);
+        assert_eq!(denormalize(32768, 2), 1);
+        assert_eq!(normalize(i32::MAX, 100), 65535);
+    }
+
+    #[test]
+    fn normalize_round_trips() {
+        for span in [
+            2, 3, 5, 100, 640, 1366, 1920, 2560, 3840, 7680, 40000, 65535, 65536,
+        ] {
+            for c in 0..span as i32 {
+                assert_eq!(
+                    denormalize(normalize(c, span), span),
+                    c,
+                    "span {span} c {c}"
+                );
+            }
+        }
+    }
 
     fn monitor(device: &str, name: &str, x: i64, y: i64, width: i64, height: i64) -> Monitor {
         Monitor {

@@ -3,6 +3,7 @@
 //! revocation into its stop channel. Native dispatch must return promptly.
 //! The controller paces its heartbeat responses (e.g. one third of the lease).
 use crate::lease::{Control, Input, Receiver};
+use crate::proto::{FrameTag, InputKind};
 use crate::transport::{Channel, Connection};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::collections::BTreeSet;
@@ -36,6 +37,20 @@ pub enum Frame {
     },
 }
 
+// Wire bytes come from `proto::{FrameTag, InputKind}` (two separate number spaces:
+// frame tag 1-7, input payload kind 0-6).
+const GRANT: u8 = FrameTag::Grant.as_u8();
+const CHALLENGE: u8 = FrameTag::Challenge.as_u8();
+const RESPONSE: u8 = FrameTag::Response.as_u8();
+const INPUT: u8 = FrameTag::Input.as_u8();
+const END: u8 = FrameTag::End.as_u8();
+const KEY_DOWN: u8 = InputKind::KeyDown.as_u8();
+const BUTTON_DOWN: u8 = InputKind::ButtonDown.as_u8();
+const BUTTON_UP: u8 = InputKind::ButtonUp.as_u8();
+const MOTION: u8 = InputKind::Motion.as_u8();
+const SCROLL: u8 = InputKind::Scroll.as_u8();
+const MOVE_TO: u8 = InputKind::MoveTo.as_u8();
+
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid control frame")
 }
@@ -44,11 +59,11 @@ impl Frame {
     pub fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(34);
         let (tag, id) = match self {
-            Self::Grant { id } => (1, id),
-            Self::Challenge { id, .. } => (2, id),
-            Self::Response { id, .. } => (3, id),
-            Self::Input { id, .. } => (4, id),
-            Self::End { id } => (5, id),
+            Self::Grant { id } => (GRANT, id),
+            Self::Challenge { id, .. } => (CHALLENGE, id),
+            Self::Response { id, .. } => (RESPONSE, id),
+            Self::Input { id, .. } => (INPUT, id),
+            Self::End { id } => (END, id),
         };
         bytes.push(tag);
         bytes.extend(id);
@@ -59,20 +74,26 @@ impl Frame {
                 match event {
                     Input::Down(control) | Input::Up(control) => {
                         let (tag, code) = match control {
-                            Control::Key(code) => (0, code),
-                            Control::Button(code) => (2, code),
+                            Control::Key(code) => (KEY_DOWN, code),
+                            Control::Button(code) => (BUTTON_DOWN, code),
                         };
                         bytes.push(tag + u8::from(matches!(event, Input::Up(_))));
                         bytes.extend(code.to_be_bytes());
                     }
                     Input::Motion { dx, dy } | Input::Scroll { dx, dy } => {
                         bytes.push(if matches!(event, Input::Motion { .. }) {
-                            4
+                            MOTION
                         } else {
-                            5
+                            SCROLL
                         });
                         bytes.extend(dx.to_be_bytes());
                         bytes.extend(dy.to_be_bytes());
+                    }
+                    Input::MoveTo { monitor, x, y } => {
+                        bytes.push(MOVE_TO);
+                        bytes.extend(monitor.to_be_bytes());
+                        bytes.extend(x.to_be_bytes());
+                        bytes.extend(y.to_be_bytes());
                     }
                 }
             }
@@ -85,22 +106,22 @@ impl Frame {
         let (tag, rest) = bytes.split_first().ok_or_else(invalid)?;
         let (id, tail) = rest.split_first_chunk::<16>().ok_or_else(invalid)?;
         let id = *id;
-        Ok(match (tag, tail) {
-            (1, []) => Self::Grant { id },
-            (5, []) => Self::End { id },
-            (2 | 3, tail) => {
+        Ok(match (*tag, tail) {
+            (GRANT, []) => Self::Grant { id },
+            (END, []) => Self::End { id },
+            (CHALLENGE | RESPONSE, tail) => {
                 let nonce = tail.try_into().map_err(|_| invalid())?;
-                if *tag == 2 {
+                if *tag == CHALLENGE {
                     Self::Challenge { id, nonce }
                 } else {
                     Self::Response { id, nonce }
                 }
             }
-            (4, tail) => {
+            (INPUT, tail) => {
                 let (seq, payload) = tail.split_first_chunk::<8>().ok_or_else(invalid)?;
                 let seq = u64::from_be_bytes(*seq);
                 let event = match *payload {
-                    [kind @ 0..=3, hi, lo] => {
+                    [kind @ KEY_DOWN..=BUTTON_UP, hi, lo] => {
                         let code = u16::from_be_bytes([hi, lo]);
                         let control = if kind < 2 {
                             Control::Key(code)
@@ -113,15 +134,20 @@ impl Frame {
                             Input::Up(control)
                         }
                     }
-                    [kind @ 4..=5, a, b, c, d, e, f, g, h] => {
+                    [kind @ MOTION..=SCROLL, a, b, c, d, e, f, g, h] => {
                         let dx = i32::from_be_bytes([a, b, c, d]);
                         let dy = i32::from_be_bytes([e, f, g, h]);
-                        if kind == 4 {
+                        if kind == MOTION {
                             Input::Motion { dx, dy }
                         } else {
                             Input::Scroll { dx, dy }
                         }
                     }
+                    [MOVE_TO, m0, m1, x0, x1, y0, y1] => Input::MoveTo {
+                        monitor: u16::from_be_bytes([m0, m1]),
+                        x: u16::from_be_bytes([x0, x1]),
+                        y: u16::from_be_bytes([y0, y1]),
+                    },
                     _ => return Err(invalid()),
                 };
                 Self::Input { id, seq, event }
@@ -424,6 +450,11 @@ mod tests {
                 dy: i32::MAX,
             },
             Input::Scroll { dx: 1, dy: -1 },
+            Input::MoveTo {
+                monitor: 0x0102,
+                x: 0x0304,
+                y: 0xfffe,
+            },
         ] {
             frames.push(Frame::Input {
                 id,
@@ -438,6 +469,49 @@ mod tests {
                 assert!(Frame::decode(&bytes[..end]).is_err());
             }
             bytes.push(0);
+            assert!(Frame::decode(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn move_to_exact_bytes_and_malformed_payloads() {
+        let id = [9; 16];
+        let frame = Frame::Input {
+            id,
+            seq: 0x0102_0304_0506_0708,
+            event: Input::MoveTo {
+                monitor: 0x0102,
+                x: 0x0304,
+                y: 0xfffe,
+            },
+        };
+        let mut expected = vec![4];
+        expected.extend(id);
+        expected.extend([1, 2, 3, 4, 5, 6, 7, 8]);
+        expected.extend([6, 1, 2, 3, 4, 0xff, 0xfe]);
+        assert_eq!(frame.encode(), expected);
+        assert_eq!(Frame::decode(&expected).unwrap(), frame);
+        // Truncated payload (every length short of full) and trailing byte.
+        for cut in 1..=6 {
+            assert!(Frame::decode(&expected[..expected.len() - cut]).is_err());
+        }
+        expected.push(0);
+        assert!(Frame::decode(&expected).is_err());
+        // Broadcast sentinel survives a round trip.
+        let broadcast = Frame::Input {
+            id,
+            seq: 1,
+            event: Input::MoveTo {
+                monitor: 0xFFFF,
+                x: 0,
+                y: 65535,
+            },
+        };
+        assert_eq!(Frame::decode(&broadcast.encode()).unwrap(), broadcast);
+        // Frame tags 6 and 7 are reserved for other modules.
+        for tag in [FrameTag::Msg.as_u8(), FrameTag::Part.as_u8()] {
+            let mut bytes = vec![tag];
+            bytes.extend(id);
             assert!(Frame::decode(&bytes).is_err());
         }
     }

@@ -33,10 +33,6 @@ mod unix {
     use crate::transfer_manifest::{
         validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
     };
-    use ring::{
-        digest::{Context, SHA256},
-        rand::{SecureRandom, SystemRandom},
-    };
     use rustix::{
         fd::OwnedFd,
         fs::{
@@ -46,6 +42,7 @@ mod unix {
         io::Errno,
         process::geteuid,
     };
+    use sha2::{Digest, Sha256};
     use std::{
         collections::BTreeSet,
         fs::File,
@@ -87,8 +84,7 @@ mod unix {
             }
 
             let mut random = [0; 16];
-            SystemRandom::new()
-                .fill(&mut random)
+            getrandom::fill(&mut random)
                 .map_err(|_| io::Error::other("could not generate a staging name"))?;
             let name = format!(".tetituts-{:032x}", u128::from_be_bytes(random));
             mkdirat(&directory, name.as_str(), Mode::RWXU)?;
@@ -225,7 +221,7 @@ mod unix {
     struct ActiveFile {
         file: File,
         offset: u64,
-        digest: Context,
+        digest: Sha256,
     }
 
     /// One receiving transaction, with at most one active file at a time.
@@ -312,7 +308,7 @@ mod unix {
             while let Some(entry) = self.manifest.entries().get(self.file_index) {
                 if entry.kind == EntryKind::File {
                     let file = open_file(&self.stage.directory, &entry.path, OFlags::WRONLY)?;
-                    let digest = Context::new(&SHA256);
+                    let digest = Sha256::new();
                     if entry.size != 0 {
                         self.active = Some(ActiveFile {
                             file,
@@ -411,8 +407,8 @@ mod unix {
         }
     }
 
-    fn check_digest(digest: Context, expected: &[u8; 32]) -> io::Result<()> {
-        if digest.finish().as_ref() != expected {
+    fn check_digest(digest: Sha256, expected: &[u8; 32]) -> io::Result<()> {
+        if digest.finalize().as_slice() != expected {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
                 "file SHA-256 mismatch",
@@ -466,7 +462,7 @@ mod tests {
     use crate::transfer_manifest::{
         validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_DEPTH, MAX_ENTRIES,
     };
-    use ring::digest::{digest, SHA256};
+    use sha2::{Digest, Sha256};
     use std::{fs, io::ErrorKind, os::unix::fs::symlink, path::PathBuf};
     use tempfile::TempDir;
 
@@ -491,7 +487,7 @@ mod tests {
     }
 
     fn hash(value: &[u8]) -> [u8; 32] {
-        digest(&SHA256, value).as_ref().try_into().unwrap()
+        Sha256::digest(value).into()
     }
 
     #[test]

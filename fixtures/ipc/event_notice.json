@@ -1,0 +1,5 @@
+{
+  "type": "notice",
+  "code": "file_terlalu_besar_rute_lambat",
+  "message": "Berkas melebihi 5 MiB; pindahkan ke rute IP."
+}

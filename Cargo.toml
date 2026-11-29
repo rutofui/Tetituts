@@ -4,16 +4,57 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+# Dependensi inti sampai G-5 (A-4, didaftar WS-00). Daftar akhir:
+#   murni (selalu):    serde, postcard, serde_json, bitflags, sha2, getrandom, rustix (unix),
+#                      windows-sys (windows: penerima transfer)
+#   fitur `net`:       mdns-sd, rcgen, ring, rustls, subtle, zeroize, mio (os-poll, net), socket2
+# Tambahan dependensi pada paket inti setelah G-0b hanya lewat prosedur perubahan kontrak.
+
+[features]
+default = ["net"]
+# Transport TLS, discovery, pairing, sesi, engine (D-02). Tanpa fitur ini inti
+# tidak menarik ring/rustls/mio sehingga dapat dicek silang tanpa kompiler C.
+net = [
+    "dep:mdns-sd",
+    "dep:rcgen",
+    "dep:ring",
+    "dep:rustls",
+    "dep:subtle",
+    "dep:zeroize",
+    "dep:mio",
+    "dep:socket2",
+]
+# Kait uji (K-9). Bawaan mati; build distribusi tidak pernah menyalakannya.
+dev-hooks = []
+
 [dependencies]
-mdns-sd = { version = "0.22", default-features = false }
-rcgen = "0.14"
-ring = "0.17"
-rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
-subtle = "2"
-zeroize = "1"
+serde = { version = "1", features = ["derive"] }
+postcard = { version = "1", default-features = false, features = ["use-std"] }
+serde_json = "1"
+bitflags = { version = "2", features = ["serde"] }
+sha2 = "0.10"
+getrandom = "0.3"
+
+mdns-sd = { version = "0.22", default-features = false, optional = true }
+rcgen = { version = "0.14", optional = true }
+ring = { version = "0.17", optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
+subtle = { version = "2", optional = true }
+zeroize = { version = "1", optional = true }
+mio = { version = "1", features = ["os-poll", "net"], optional = true }
+socket2 = { version = "0.6", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+# Penerima transfer Windows (WS-70): staging, pindah tanpa-menimpa, penolakan reparse point.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_Security",
+    "Win32_System_IO",
+] }
 
 [dev-dependencies]
 tempfile = "3"

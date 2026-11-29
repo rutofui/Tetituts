@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "name": "MacBook Ahmad",
+  "port": 24832,
+  "listening": true,
+  "controller": true,
+  "receive_dir": "/Users/ahmad/Tetituts",
+  "chord": {
+    "ctrl": true,
+    "alt": true,
+    "shift": true,
+    "meta": false,
+    "key": "Escape"
+  },
+  "clipboard_paused": false,
+  "auto_accept_files": false,
+  "autostart": false,
+  "experimental": {
+    "drag_native": false,
+    "ble": true,
+    "wayland": false
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "type": "transfer",
+  "offer": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+  "done": 157286400,
+  "total": 157286400,
+  "state": {
+    "type": "done",
+    "entries": [
+      {
+        "entry": "laporan.pdf",
+        "outcome": {
+          "type": "published",
+          "renamed": "laporan (2).pdf"
+        }
+      },
+      {
+        "entry": "catatan.txt",
+        "outcome": {
+          "type": "skipped"
+        }
+      },
+      {
+        "entry": "besar.iso",
+        "outcome": {
+          "type": "failed"
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,24 @@
+{
+  "type": "diagnosis",
+  "endpoint": "192.168.1.20:24832",
+  "steps": [
+    {
+      "name": "tcp",
+      "status": "ok",
+      "detail": "tersambung",
+      "elapsed_ms": 3
+    },
+    {
+      "name": "tls",
+      "status": "failed",
+      "detail": "sertifikat tidak dikenal",
+      "elapsed_ms": 41
+    },
+    {
+      "name": "trust",
+      "status": "skipped",
+      "detail": "",
+      "elapsed_ms": 0
+    }
+  ]
+}

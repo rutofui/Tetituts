@@ -1,0 +1,748 @@
+//! Snapshot IPC (K-5): men-serialisasi contoh `AppState`, tiap `EngineEvent`,
+//! `Settings`, dan beberapa `Reply` ke `fixtures/ipc/*.json`. Tes gagal bila
+//! berkas berbeda dari hasil serialisasi; `TETITUTS_UPDATE_SNAPSHOTS=1`
+//! menulis ulang. Tidak ada fixture status yang ditulis tangan.
+#![cfg(feature = "net")]
+
+use serde_json::Value;
+use std::path::PathBuf;
+use tetituts::engine::api::*;
+use tetituts::layout_doc::{LayoutDevice, LayoutMonitor, UnplacedMonitor};
+use tetituts::ports::{PermState, PermStatus};
+use tetituts::proto::{Caps, DeviceId, EntryOutcome, MonitorInfo, OfferId, Perms};
+
+const ME: DeviceId = [0x11; 32];
+const MAC: DeviceId = [0x22; 32];
+const WIN: DeviceId = [0x33; 32];
+const OFFER_A: OfferId = [0xa1; 16];
+const OFFER_B: OfferId = [0xb2; 16];
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fixtures/ipc")
+}
+
+fn render<T: serde::Serialize>(v: &T) -> String {
+    let mut s = serde_json::to_string_pretty(v).unwrap();
+    s.push('\n');
+    s
+}
+
+fn check_snapshot(name: &str, text: &str) {
+    let path = dir().join(name);
+    if std::env::var("TETITUTS_UPDATE_SNAPSHOTS").as_deref() == Ok("1") {
+        std::fs::create_dir_all(dir()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        return;
+    }
+    let want = std::fs::read_to_string(&path).unwrap_or_else(|_| {
+        panic!("snapshot {name} belum ada; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1")
+    });
+    assert_eq!(
+        want, text,
+        "snapshot {name} berubah; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1 bila disengaja"
+    );
+}
+
+fn monitor(id: &str, x: i32, w: u32, h: u32, scale: u32, primary: bool) -> MonitorInfo {
+    MonitorInfo {
+        id: id.into(),
+        x,
+        y: 0,
+        w,
+        h,
+        scale_milli: scale,
+        primary,
+    }
+}
+
+fn perms(control: bool, clip: bool, files: bool) -> Perms {
+    Perms {
+        control,
+        broadcast: control,
+        clip_read: clip,
+        clip_write: clip,
+        files_send: files,
+        files_receive: files,
+    }
+}
+
+fn os_permissions() -> PermStatus {
+    PermStatus {
+        post_events: PermState::Granted,
+        listen_events: PermState::Granted,
+        accessibility: PermState::Denied,
+        local_network: PermState::Granted,
+        bluetooth: PermState::NotDetermined,
+        pasteboard: PermState::NotApplicable,
+    }
+}
+
+fn layout_doc() -> LayoutDoc {
+    let mut doc = LayoutDoc::empty();
+    doc.devices = vec![
+        LayoutDevice {
+            device: DeviceRef::SelfDevice,
+            x: 0,
+            y: 0,
+            monitors: vec![LayoutMonitor {
+                id: "mac-utama".into(),
+                x: 0,
+                y: 0,
+                w: 1728,
+                h: 1117,
+            }],
+        },
+        LayoutDevice {
+            device: DeviceRef::Peer(WIN),
+            x: 1728,
+            y: 0,
+            monitors: vec![
+                LayoutMonitor {
+                    id: "win-1".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                },
+                LayoutMonitor {
+                    id: "win-2".into(),
+                    x: 1920,
+                    y: 0,
+                    w: 1280,
+                    h: 1024,
+                },
+            ],
+        },
+    ];
+    doc.unplaced = vec![MAC];
+    doc.unplaced_monitors = vec![UnplacedMonitor {
+        device: DeviceRef::Peer(WIN),
+        id: "win-3".into(),
+    }];
+    doc
+}
+
+fn route(
+    from: (DeviceRef, &str),
+    to: (DeviceRef, &str),
+    side: SideName,
+    start: i64,
+    end: i64,
+) -> RouteView {
+    RouteView {
+        from: MonitorRef(from.0, from.1.into()),
+        to: MonitorRef(to.0, to.1.into()),
+        side,
+        start,
+        end,
+    }
+}
+
+fn routes() -> Vec<RouteView> {
+    let me = DeviceRef::SelfDevice;
+    let win = DeviceRef::Peer(WIN);
+    vec![
+        route((me, "mac-utama"), (win, "win-1"), SideName::Right, 0, 1080),
+        route((win, "win-1"), (me, "mac-utama"), SideName::Left, 0, 1080),
+    ]
+}
+
+fn conflicts() -> Vec<ConflictView> {
+    vec![ConflictView::MonitorUnplaced {
+        monitor: MonitorRef(DeviceRef::Peer(WIN), "win-3".into()),
+    }]
+}
+
+fn detected() -> Vec<DetectedMonitors> {
+    vec![
+        DetectedMonitors {
+            device: DeviceRef::SelfDevice,
+            monitors: vec![monitor("mac-utama", 0, 1728, 1117, 2000, true)],
+        },
+        DetectedMonitors {
+            device: DeviceRef::Peer(WIN),
+            monitors: vec![
+                monitor("win-1", 0, 1920, 1080, 1250, true),
+                monitor("win-2", 1920, 1280, 1024, 1000, false),
+                monitor("win-3", 3200, 1280, 720, 1000, false),
+            ],
+        },
+    ]
+}
+
+fn settings() -> Settings {
+    let mut s = Settings::secure_defaults(
+        "MacBook Ahmad",
+        DEFAULT_PORT,
+        PathBuf::from("/Users/ahmad/Tetituts"),
+    );
+    s.controller = true;
+    s.experimental.ble = true;
+    s
+}
+
+fn transfers() -> Vec<TransferView> {
+    vec![
+        TransferView {
+            offer: OFFER_A,
+            peer: WIN,
+            direction: TransferDirection::Send,
+            label: "laporan.pdf dan 2 berkas lain".into(),
+            done: 52_428_800,
+            total: 157_286_400,
+            state: TransferState::Running,
+        },
+        TransferView {
+            offer: OFFER_B,
+            peer: MAC,
+            direction: TransferDirection::Receive,
+            label: "foto".into(),
+            done: 0,
+            total: 4_096_000,
+            state: TransferState::Conflict {
+                entries: vec!["foto/a.jpg".into()],
+            },
+        },
+    ]
+}
+
+fn app_state() -> AppState {
+    let me = MeView {
+        name: "MacBook Ahmad".into(),
+        id: ME,
+        listening: true,
+        port: DEFAULT_PORT,
+        controller: true,
+        addresses: vec!["192.168.1.10".into(), "fe80::1c2b:3d4e:5f60:7182".into()],
+        tailscale: TailscaleView {
+            state: TailscaleState::Running,
+            addresses: vec!["100.101.102.103".into()],
+        },
+    };
+    let mut st = AppState::new(me, os_permissions(), settings());
+    st.peers = vec![
+        PeerView {
+            id: WIN,
+            name: "PC Kantor".into(),
+            online: true,
+            pending_pair: false,
+            route: Some(PeerRoute {
+                kind: RouteKind::Lan,
+                class: RouteClass::Fast,
+            }),
+            addresses: vec!["192.168.1.20:24832".into()],
+            my_perms: perms(true, true, true),
+            their_perms: perms(false, true, true),
+            options: PeerOptions {
+                auto_connect: true,
+                swap_ctrl_cmd: true,
+            },
+            caps: Caps::CONTROL_TARGET
+                | Caps::POINTER_ABSOLUTE
+                | Caps::CLIP_TEXT
+                | Caps::FILE_RECEIVE
+                | Caps::FILE_SEND,
+            monitors: vec![
+                monitor("win-1", 0, 1920, 1080, 1250, true),
+                monitor("win-2", 1920, 1280, 1024, 1000, false),
+            ],
+            receive_label: "Unduhan".into(),
+            last_error: None,
+            os: Some(tetituts::proto::Os::Windows),
+        },
+        PeerView {
+            id: MAC,
+            name: "Mac Mini".into(),
+            online: false,
+            pending_pair: false,
+            route: None,
+            addresses: vec!["100.64.0.9:24832".into()],
+            my_perms: perms(true, false, false),
+            their_perms: perms(false, false, false),
+            options: PeerOptions {
+                auto_connect: false,
+                swap_ctrl_cmd: false,
+            },
+            caps: Caps::empty(),
+            monitors: vec![],
+            receive_label: String::new(),
+            last_error: Some("koneksi ditolak".into()),
+            os: None,
+        },
+    ];
+    st.roster = vec![RosterView {
+        id: MAC,
+        name: "Mac Mini".into(),
+        files_receive: true,
+        receive_label: "Tetituts".into(),
+    }];
+    st.candidates = vec![
+        CandidateView {
+            name: "Laptop Linux".into(),
+            addresses: vec!["192.168.1.31:24832".into()],
+            source: CandidateSource::Lan,
+            paired_hint: false,
+            ble_id: None,
+        },
+        CandidateView {
+            name: "Ponsel".into(),
+            addresses: vec![],
+            source: CandidateSource::Ble,
+            paired_hint: true,
+            ble_id: Some("AA:BB:CC:DD:EE:FF".into()),
+        },
+    ];
+    st.focus = FocusState {
+        mode: FocusMode::Broadcast,
+        peer: None,
+        members: Some(vec![
+            BroadcastMember {
+                peer: WIN,
+                monitor: 0,
+            },
+            BroadcastMember {
+                peer: MAC,
+                monitor: 1,
+            },
+        ]),
+        broadcast_mode: Some(BroadcastModeView::Both),
+    };
+    st.controlled_by = Some(ControlledBy {
+        peer: MAC,
+        broadcast: false,
+    });
+    st.transfers = transfers();
+    st.clipboard = ClipboardView {
+        paused: false,
+        status: ClipboardStatus::Applied,
+    };
+    st.layout = LayoutView {
+        doc: layout_doc(),
+        detected: detected(),
+        routes: routes(),
+        conflicts: conflicts(),
+    };
+    st.pairing = PairingView {
+        open_until: Some(1_795_950_000_000),
+        attempts_left: 2,
+        closed_reason: None,
+    };
+    st.support = vec![
+        SupportCell {
+            os: "macos".into(),
+            role: "controller".into(),
+            feature: "capture".into(),
+            route: "lan".into(),
+            status: "menunggu-gerbang".into(),
+        },
+        SupportCell {
+            os: "linux".into(),
+            role: "target".into(),
+            feature: "inject".into(),
+            route: "ble".into(),
+            status: "menunggu-gerbang".into(),
+        },
+    ];
+    st
+}
+
+fn events() -> Vec<(&'static str, EngineEvent)> {
+    vec![
+        ("state", EngineEvent::State(app_state())),
+        (
+            "pairing_prompt",
+            EngineEvent::PairingPrompt {
+                attempt: 3,
+                name: "PC Kantor".into(),
+                code: "482913".into(),
+                fingerprint: "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890".into(),
+                initiator: false,
+            },
+        ),
+        (
+            "pairing_result",
+            EngineEvent::PairingResult {
+                attempt: 3,
+                ok: true,
+                peer: Some(WIN),
+                why: None,
+            },
+        ),
+        (
+            "layout_preview",
+            EngineEvent::LayoutPreview {
+                req: 12,
+                routes: routes(),
+                conflicts: conflicts(),
+            },
+        ),
+        (
+            "transfer",
+            EngineEvent::Transfer {
+                offer: OFFER_A,
+                done: 157_286_400,
+                total: 157_286_400,
+                state: TransferState::Done {
+                    entries: vec![
+                        EntryResult {
+                            entry: "laporan.pdf".into(),
+                            outcome: EntryOutcome::Published {
+                                renamed: Some("laporan (2).pdf".into()),
+                            }
+                            .into(),
+                        },
+                        EntryResult {
+                            entry: "catatan.txt".into(),
+                            outcome: EntryOutcome::Skipped.into(),
+                        },
+                        EntryResult {
+                            entry: "besar.iso".into(),
+                            outcome: EntryOutcome::Failed.into(),
+                        },
+                    ],
+                },
+            },
+        ),
+        (
+            "diagnosis",
+            EngineEvent::Diagnosis {
+                endpoint: "192.168.1.20:24832".into(),
+                steps: vec![
+                    DiagStep {
+                        name: "tcp".into(),
+                        status: DiagStatus::Ok,
+                        detail: "tersambung".into(),
+                        elapsed_ms: 3,
+                    },
+                    DiagStep {
+                        name: "tls".into(),
+                        status: DiagStatus::Failed,
+                        detail: "sertifikat tidak dikenal".into(),
+                        elapsed_ms: 41,
+                    },
+                    DiagStep {
+                        name: "trust".into(),
+                        status: DiagStatus::Skipped,
+                        detail: String::new(),
+                        elapsed_ms: 0,
+                    },
+                ],
+            },
+        ),
+        (
+            "notice",
+            EngineEvent::Notice {
+                code: "file_terlalu_besar_rute_lambat",
+                message: "Berkas melebihi 5 MiB; pindahkan ke rute IP.".into(),
+            },
+        ),
+    ]
+}
+
+/// Nama tag tiap varian; `match` lengkap memaksa pembaruan saat varian baru.
+fn event_tag(e: &EngineEvent) -> &'static str {
+    match e {
+        EngineEvent::State(_) => "state",
+        EngineEvent::PairingPrompt { .. } => "pairing_prompt",
+        EngineEvent::PairingResult { .. } => "pairing_result",
+        EngineEvent::LayoutPreview { .. } => "layout_preview",
+        EngineEvent::Transfer { .. } => "transfer",
+        EngineEvent::Diagnosis { .. } => "diagnosis",
+        EngineEvent::Notice { .. } => "notice",
+    }
+}
+
+fn to_json<T: serde::Serialize>(v: &T) -> Value {
+    serde_json::to_value(v).unwrap()
+}
+
+// ---------------------------------------------------------------- snapshot
+
+#[test]
+fn snapshot_app_state() {
+    check_snapshot("app_state.json", &render(&app_state()));
+}
+
+#[test]
+fn snapshot_every_event_variant() {
+    let evs = events();
+    for (name, ev) in &evs {
+        assert_eq!(*name, event_tag(ev));
+        check_snapshot(&format!("event_{name}.json"), &render(ev));
+    }
+    assert_eq!(evs.len(), 7, "satu snapshot per varian EngineEvent");
+}
+
+#[test]
+fn snapshot_settings() {
+    check_snapshot("settings.json", &render(&settings()));
+    check_snapshot(
+        "settings_default.json",
+        &render(&Settings::secure_defaults(
+            "Perangkat Baru",
+            DEFAULT_PORT,
+            PathBuf::from("/Users/ahmad/Tetituts"),
+        )),
+    );
+}
+
+#[test]
+fn snapshot_replies_and_error() {
+    check_snapshot(
+        "reply_attempt.json",
+        &render(&Reply::Attempt { attempt: 5 }),
+    );
+    check_snapshot(
+        "reply_offer.json",
+        &render(&Reply::Offer { offer: OFFER_A }),
+    );
+    check_snapshot(
+        "reply_layout.json",
+        &render(&Reply::Layout {
+            doc: layout_doc(),
+            detected: detected(),
+            routes: routes(),
+            conflicts: conflicts(),
+        }),
+    );
+    check_snapshot(
+        "error.json",
+        &render(&EngineError::new(
+            codes::NOT_CONTROLLER,
+            "perangkat ini bukan pengendali",
+        )),
+    );
+}
+
+#[test]
+fn snapshot_state_round_trips() {
+    let st = app_state();
+    let back: AppState = serde_json::from_value(to_json(&st)).unwrap();
+    assert_eq!(back, st);
+    let s = settings();
+    assert_eq!(serde_json::from_value::<Settings>(to_json(&s)).unwrap(), s);
+}
+
+#[test]
+fn committed_snapshots_parse() {
+    let text = std::fs::read_to_string(dir().join("app_state.json")).unwrap();
+    let st: AppState = serde_json::from_str(&text).unwrap();
+    assert_eq!(st, app_state());
+}
+
+// ---------------------------------------------------------------- aturan K-5
+
+fn all_documents() -> Vec<(String, Value)> {
+    let mut out = vec![
+        ("app_state".to_string(), to_json(&app_state())),
+        ("settings".to_string(), to_json(&settings())),
+        (
+            "reply_offer".to_string(),
+            to_json(&Reply::Offer { offer: OFFER_A }),
+        ),
+        (
+            "reply_layout".to_string(),
+            to_json(&Reply::Layout {
+                doc: layout_doc(),
+                detected: detected(),
+                routes: routes(),
+                conflicts: conflicts(),
+            }),
+        ),
+    ];
+    for (name, ev) in events() {
+        out.push((format!("event_{name}"), to_json(&ev)));
+    }
+    out
+}
+
+fn is_snake(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn walk(path: &str, v: &Value, f: &mut dyn FnMut(&str, &Value)) {
+    f(path, v);
+    match v {
+        Value::Object(m) => {
+            for (k, c) in m {
+                walk(&format!("{path}.{k}"), c, f);
+            }
+        }
+        Value::Array(a) => {
+            for (i, c) in a.iter().enumerate() {
+                walk(&format!("{path}[{i}]"), c, f);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn k5_field_names_are_snake_case() {
+    for (doc, v) in all_documents() {
+        walk(&doc, &v, &mut |path, node| {
+            if let Value::Object(m) = node {
+                for k in m.keys() {
+                    // kunci peta berupa data (mis. id hex) tidak ada di dokumen ini
+                    assert!(is_snake(k), "{path}: kunci bukan snake_case: {k}");
+                }
+            }
+        });
+    }
+}
+
+#[test]
+fn k5_ids_are_lowercase_hex_of_right_length() {
+    let mut checked = 0;
+    for (doc, v) in all_documents() {
+        walk(&doc, &v, &mut |path, node| {
+            let Value::Object(m) = node else { return };
+            for (k, c) in m {
+                let Value::String(s) = c else { continue };
+                let len = match k.as_str() {
+                    "offer" => 32,
+                    "peer" | "self_id" => 64,
+                    // `id` milik monitor adalah string bebas
+                    "id" if !path.contains("monitors") => 64,
+                    _ => continue,
+                };
+                assert!(is_lower_hex(s, len), "{path}.{k}: {s}");
+                checked += 1;
+            }
+        });
+    }
+    assert!(checked >= 10, "hanya {checked} id diperiksa");
+    // DeviceRef dan daftar id
+    let doc = to_json(&layout_doc());
+    assert_eq!(doc["devices"][0]["device"], "self");
+    assert!(is_lower_hex(
+        doc["devices"][1]["device"].as_str().unwrap(),
+        64
+    ));
+    assert!(is_lower_hex(doc["unplaced"][0].as_str().unwrap(), 64));
+    let ev = to_json(&EngineEvent::PairingResult {
+        attempt: 1,
+        ok: true,
+        peer: Some(WIN),
+        why: None,
+    });
+    assert!(is_lower_hex(ev["peer"].as_str().unwrap(), 64));
+}
+
+#[test]
+fn k5_tagged_enums_have_type_field() {
+    // Setiap varian EngineEvent.
+    for (name, ev) in events() {
+        let v = to_json(&ev);
+        assert_eq!(v["type"], name, "event {name}");
+    }
+    // Enum bertanda di dalam dokumen.
+    let st = to_json(&app_state());
+    for t in st["transfers"].as_array().unwrap() {
+        assert!(is_snake(
+            t["state"]["type"]
+                .as_str()
+                .expect("TransferState punya type")
+        ));
+    }
+    for c in st["layout"]["conflicts"].as_array().unwrap() {
+        assert!(c["type"].is_string(), "Conflict punya type");
+    }
+    // Semua varian TransferState.
+    let states = [
+        TransferState::Offered,
+        TransferState::Accepted,
+        TransferState::Running,
+        TransferState::Suspended,
+        TransferState::Verified,
+        TransferState::Conflict {
+            entries: vec!["a".into()],
+        },
+        TransferState::Done {
+            entries: vec![
+                EntryResult {
+                    entry: "a".into(),
+                    outcome: EntryOutcome::Published { renamed: None }.into(),
+                },
+                EntryResult {
+                    entry: "b".into(),
+                    outcome: EntryOutcome::Skipped.into(),
+                },
+                EntryResult {
+                    entry: "c".into(),
+                    outcome: EntryOutcome::Failed.into(),
+                },
+            ],
+        },
+        TransferState::Failed { why: "x".into() },
+        TransferState::Cancelled,
+    ];
+    for s in &states {
+        let v = to_json(s);
+        assert!(is_snake(v["type"].as_str().unwrap()), "{v}");
+        assert_eq!(&serde_json::from_value::<TransferState>(v).unwrap(), s);
+    }
+    let done = to_json(&states[6]);
+    assert_eq!(done["entries"][0]["outcome"]["type"], "published");
+    // Semua varian Reply.
+    for r in [
+        Reply::Done,
+        Reply::Attempt { attempt: 1 },
+        Reply::Offer { offer: OFFER_B },
+        Reply::Count { count: 2 },
+        Reply::Layout {
+            doc: LayoutDoc::empty(),
+            detected: vec![],
+            routes: vec![],
+            conflicts: vec![],
+        },
+    ] {
+        let v = to_json(&r);
+        assert!(v["type"].is_string(), "{v}");
+        assert_eq!(serde_json::from_value::<Reply>(v).unwrap(), r);
+    }
+    // Argumen perintah bertanda.
+    assert_eq!(to_json(&Endpoint::Ble("x".into()))["type"], "ble");
+    assert_eq!(to_json(&EntryAction::Retry)["type"], "retry");
+    assert_eq!(to_json(&FocusTarget::Local)["type"], "local");
+}
+
+#[test]
+fn k5_no_number_exceeds_2_pow_53() {
+    let limit: u64 = 1 << 53;
+    let mut numbers = 0;
+    for (doc, v) in all_documents() {
+        walk(&doc, &v, &mut |path, node| {
+            if let Value::Number(n) = node {
+                numbers += 1;
+                if let Some(u) = n.as_u64() {
+                    assert!(u < limit, "{path}: {u} >= 2^53");
+                } else if let Some(i) = n.as_i64() {
+                    assert!(i.unsigned_abs() < limit, "{path}: {i}");
+                } else {
+                    panic!("{path}: bilangan non-integer {n}");
+                }
+            }
+        });
+    }
+    assert!(numbers > 20);
+}
+
+#[test]
+fn k5_caps_and_enums_are_lowercase_names() {
+    let st = to_json(&app_state());
+    assert_eq!(st["peers"][0]["caps"][0], "control_target");
+    assert_eq!(st["peers"][0]["os"], "windows");
+    assert_eq!(st["focus"]["mode"], "broadcast");
+    assert_eq!(st["focus"]["broadcast_mode"], "both");
+    assert_eq!(st["candidates"][1]["source"], "ble");
+    assert_eq!(st["peers"][0]["route"]["class"], "fast");
+}

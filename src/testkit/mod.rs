@@ -1,0 +1,52 @@
+//! Testkit (K-3, dibuat WS-00; diisi WS-00/S4). Bagian murni selalu dikompilasi
+//! (tanpa fitur `net`, tidak menyentuh mio/rustls); bagian `net` ada di
+//! `testkit::net`. Berkas `wsNN.rs` milik WS-10..WS-16 (G-1); pemiliknya boleh
+//! menggerbangi isinya sendiri dengan `#![cfg(feature = "net")]`.
+//!
+//! Isi bagian murni:
+//! - [`RecordingSink`] / [`SinkHandle`]: `InputSink` perekam, injeksi gagal.
+//! - [`ScriptedSource`] / [`SourceHandle`]: `InputSource` berskrip, mode penghalang.
+//! - [`MemoryClipboard`] / [`ClipHandle`]: `ClipboardBackend` dalam memori.
+//! - [`FixedMonitors`], [`ManualSession`], [`GrantedPermissions`], [`NoPower`].
+//! - [`duplex_pair`] / [`MemDuplex`]: pasangan `DuplexIo` (MTU, laju, jitter, putus).
+//! - [`ManualClock`]: jam manual (dipakai duplex dan `net::TestClock`).
+//!
+//! Bagian `net` (`testkit::net`): `TestClock`, pasangan Connection/NbConnection, `MemoryStore`.
+#![allow(dead_code)]
+
+pub mod clipboard;
+pub mod clock;
+pub mod duplex;
+pub mod misc;
+pub mod sink;
+pub mod source;
+
+#[cfg(feature = "net")]
+pub mod net;
+
+pub mod ws10;
+pub mod ws11;
+pub mod ws12;
+pub mod ws13;
+pub mod ws14;
+pub mod ws15;
+pub mod ws16;
+
+pub use clipboard::{ClipHandle, MemoryClipboard};
+pub use clock::ManualClock;
+pub use duplex::{
+    duplex_pair, duplex_pair_with_handle, CutKind, DuplexHandle, DuplexOpts, MemDuplex,
+};
+pub use misc::{
+    FixedMonitors, GrantedPermissions, ManualSession, MonitorsHandle, NoPower, PermissionsHandle,
+    SessionHandle,
+};
+pub use sink::{RecordingSink, SinkHandle};
+pub use source::{ScriptedSource, SourceHandle};
+
+use std::sync::{Mutex, MutexGuard};
+
+/// Kunci yang tidak ikut meracuni tes lain bila satu tes panik.
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
