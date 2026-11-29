@@ -1,86 +1,48 @@
 //! LAN discovery and manual connection candidates. Transport must authenticate the selected peer.
 
+use crate::routes::{is_tailscale_addr, valid_host, RouteTarget};
 use mdns_sd::{
     DaemonStatus, IfKind, IfPredicate, Receiver, ScopedIp, ServiceDaemon, ServiceEvent,
     ServiceInfo, TryRecvError, UnregisterStatus,
 };
+use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, ToSocketAddrs};
 use std::time::Duration;
 
 pub const SERVICE_TYPE: &str = "_tetituts._tcp.local.";
+/// Upper bound on simultaneously tracked LAN candidates (same bound as the desktop shell).
+pub const MAX_CANDIDATES: usize = 64;
+/// TXT `v` value written by `LanAdvertisement::start_wildcard`.
+const TXT_VERSION: &str = "2";
 const MAX_EVENTS_PER_POLL: usize = 32;
 const STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// A manually entered peer address. Wraps [`RouteTarget`]: the grammar is exactly
+/// [`RouteTarget::parse_input`], shared with `routes` and the route book.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManualEndpoint(Endpoint);
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-enum Endpoint {
-    Socket(SocketAddr),
-    Dns { host: String, port: u16 },
-}
+pub struct ManualEndpoint(RouteTarget);
 
 impl ManualEndpoint {
-    /// Parses IPv4, a DNS hostname, or IPv6. An IPv6 port requires brackets.
-    /// A bracketed IPv6 literal can carry an OS interface index, such as `[fe80::1%4]:1234`.
+    /// Parses IPv4, a DNS hostname, or IPv6 with the shared `routes` input grammar. An IPv6
+    /// port requires brackets; a bracketed literal can carry an OS interface index, such as
+    /// `[fe80::1%4]:1234`. Errors are `InvalidInput` carrying the `RouteParseError` text.
     pub fn parse(input: &str, default_port: u16) -> io::Result<Self> {
-        let input = input.trim();
-        let endpoint = if let Some(bracketed) = input.strip_prefix('[') {
-            let (host, suffix) = bracketed
-                .split_once(']')
-                .ok_or_else(|| invalid("missing closing IPv6 bracket"))?;
-            let port = if suffix.is_empty() {
-                nonzero_port(default_port)?
-            } else {
-                parse_port(
-                    suffix
-                        .strip_prefix(':')
-                        .ok_or_else(|| invalid("invalid IPv6 port"))?,
-                )?
-            };
-            let (host, scope_id) = match host.split_once('%') {
-                Some((host, scope)) => (
-                    host,
-                    scope
-                        .parse::<u32>()
-                        .ok()
-                        .filter(|index| *index != 0 && scope.bytes().all(|b| b.is_ascii_digit()))
-                        .ok_or_else(|| invalid("IPv6 scope must be a nonzero interface index"))?,
-                ),
-                None => (host, 0),
-            };
-            let ip = host
-                .parse::<Ipv6Addr>()
-                .map_err(|_| invalid("invalid IPv6 address"))?;
-            Endpoint::Socket(SocketAddrV6::new(ip, port, 0, scope_id).into())
-        } else if let Ok(ip) = input.parse::<IpAddr>() {
-            Endpoint::Socket(SocketAddr::new(ip, nonzero_port(default_port)?))
-        } else {
-            let (host, port) = match input.split_once(':') {
-                Some((host, port)) => (host, parse_port(port)?),
-                None => (input, nonzero_port(default_port)?),
-            };
-            if let Ok(ip) = host.parse::<IpAddr>() {
-                Endpoint::Socket(SocketAddr::new(ip, port))
-            } else {
-                if !valid_hostname(host) || host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-                    return Err(invalid("invalid DNS hostname"));
-                }
-                Endpoint::Dns {
-                    host: host.to_ascii_lowercase(),
-                    port,
-                }
-            }
-        };
-        Ok(Self(endpoint))
+        RouteTarget::parse_input(input, default_port)
+            .map(Self)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+    }
+
+    /// The parsed target, ready to store in a `RouteBook` without re-parsing.
+    pub fn target(&self) -> &RouteTarget {
+        &self.0
     }
 
     /// Uses the OS resolver for hostnames and preserves its address preference.
     pub fn resolve(&self) -> io::Result<Vec<SocketAddr>> {
         match &self.0 {
-            Endpoint::Socket(address) => Ok(vec![*address]),
-            Endpoint::Dns { host, port } => {
+            RouteTarget::Ip(address) => Ok(vec![*address]),
+            RouteTarget::Host { host, port } => {
                 let mut addresses = Vec::new();
                 for address in (host.as_str(), *port).to_socket_addrs()? {
                     if !addresses.contains(&address) {
@@ -95,19 +57,19 @@ impl ManualEndpoint {
                 }
                 Ok(addresses)
             }
+            RouteTarget::Ble(_) => Err(invalid("BLE target cannot be resolved to a socket")),
         }
+    }
+}
+
+impl From<ManualEndpoint> for RouteTarget {
+    fn from(endpoint: ManualEndpoint) -> Self {
+        endpoint.0
     }
 }
 
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-fn parse_port(port: &str) -> io::Result<u16> {
-    if !port.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(invalid("invalid TCP port"));
-    }
-    nonzero_port(port.parse().map_err(|_| invalid("invalid TCP port"))?)
 }
 
 fn nonzero_port(port: u16) -> io::Result<u16> {
@@ -117,26 +79,33 @@ fn nonzero_port(port: u16) -> io::Result<u16> {
     Ok(port)
 }
 
-fn valid_hostname(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host);
-    host.len() <= 253
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        })
-}
-
 /// A transient DNS-SD candidate. Its display name and addresses are supplied by the LAN.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DiscoveredPeer {
     pub fullname: String,
     pub name: String,
     pub addresses: Vec<SocketAddr>,
+    /// First 8 lowercase hex digits of the peer's device id, from TXT `id` when it is exactly
+    /// 8 hex digits and TXT `v` is present. `None` for legacy advertisements without TXT.
+    pub id8: Option<String>,
+}
+
+impl DiscoveredPeer {
+    /// True when this candidate advertises `own_id8` (case-insensitive), i.e. it is this device.
+    pub fn is_self(&self, own_id8: &str) -> bool {
+        self.id8
+            .as_deref()
+            .is_some_and(|id8| id8.eq_ignore_ascii_case(own_id8))
+    }
+}
+
+/// The 8 lowercase hex digits (first 4 bytes) of a device id, as advertised in TXT `id`.
+pub fn id8_of(id: &crate::proto::DeviceId) -> String {
+    id[..4].iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn valid_id8(id8: &str) -> bool {
+    id8.len() == 8 && id8.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -145,6 +114,56 @@ pub enum DiscoveryChange {
     Upsert(DiscoveredPeer),
     /// The daemon withdrew or expired the service. Discard that discovery entry.
     Removed(String),
+}
+
+/// Transient LAN candidates keyed by `fullname`, bounded by `MAX_CANDIDATES`.
+///
+/// Known limits (L-12): the `<name> (2)` rename that mdns-sd performs on an instance
+/// conflict is not yet proven on real multicast. A resolved entry with the same fullname
+/// overwrites the older `id8` (DNS-SD semantics; accepted).
+#[derive(Clone, Debug, Default)]
+pub struct LanCandidates {
+    peers: BTreeMap<String, DiscoveredPeer>,
+}
+
+impl LanCandidates {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies one change and returns whether the candidate set changed. A new candidate is
+    /// rejected when the set is full; updating an existing one is always accepted.
+    pub fn apply(&mut self, change: DiscoveryChange) -> bool {
+        match change {
+            DiscoveryChange::Upsert(peer) => {
+                if let Some(existing) = self.peers.get_mut(&peer.fullname) {
+                    if *existing == peer {
+                        return false;
+                    }
+                    *existing = peer;
+                    return true;
+                }
+                if self.peers.len() >= MAX_CANDIDATES {
+                    return false;
+                }
+                self.peers.insert(peer.fullname.clone(), peer);
+                true
+            }
+            DiscoveryChange::Removed(fullname) => self.peers.remove(&fullname).is_some(),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &DiscoveredPeer> {
+        self.peers.values()
+    }
+
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
 }
 
 /// Owns one independent browse operation. Discard its candidates when it stops.
@@ -232,10 +251,16 @@ fn discovery_change(event: ServiceEvent) -> Option<DiscoveryChange> {
             }
             addresses.sort_unstable();
             addresses.dedup();
+            let id8 = service
+                .get_property_val_str("v")
+                .and_then(|_| service.get_property_val_str("id"))
+                .map(str::to_ascii_lowercase)
+                .filter(|id| valid_id8(id));
             Some(DiscoveryChange::Upsert(DiscoveredPeer {
                 fullname,
                 name,
                 addresses,
+                id8,
             }))
         }
         ServiceEvent::ServiceRemoved(ty, fullname) if ty.eq_ignore_ascii_case(SERVICE_TYPE) => {
@@ -251,7 +276,8 @@ fn scoped_socket(address: &ScopedIp, port: u16) -> Option<SocketAddr> {
         ScopedIp::V6(ip) => (IpAddr::V6(*ip.addr()).to_canonical(), ip.scope_id().index),
         _ => return None,
     };
-    if !usable_lan_address(ip) {
+    // Tailscale has its own candidate source; keep its addresses out of LAN candidates.
+    if !usable_lan_address(ip) || is_tailscale_addr(ip) {
         return None;
     }
     match ip {
@@ -269,9 +295,23 @@ fn usable_lan_address(ip: IpAddr) -> bool {
         && ip != IpAddr::V4(std::net::Ipv4Addr::BROADCAST)
 }
 
-/// A service registration tied to a bound listener. Dropping it withdraws the service.
+/// Whether an interface address may carry the wildcard advertisement: not loopback,
+/// unspecified or multicast, and not in a Tailscale range (decided by range, not interface name).
+fn advertisable_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    usable_lan_address(ip) && !is_tailscale_addr(ip)
+}
+
+/// Predicate handed to mdns-sd `disable_interface` by `start_wildcard`: true for interface
+/// addresses that must NOT carry the advertisement (the exact negation of `advertisable_ip`).
+fn excluded_interface_ip(ip: &IpAddr) -> bool {
+    !advertisable_ip(*ip)
+}
+
+/// A service registration. Dropping it withdraws the service. `start` ties it to a bound
+/// listener; `start_wildcard` has no borrowed listener.
 pub struct LanAdvertisement<'listener> {
-    _listener: &'listener TcpListener,
+    _listener: Option<&'listener TcpListener>,
     daemon: Option<ServiceDaemon>,
     fullname: String,
 }
@@ -304,7 +344,7 @@ impl<'listener> LanAdvertisement<'listener> {
             return Err(io::Error::other(error));
         }
         Ok(Self {
-            _listener: listener,
+            _listener: Some(listener),
             daemon: Some(daemon),
             fullname,
         })
@@ -330,18 +370,82 @@ impl<'listener> LanAdvertisement<'listener> {
     }
 }
 
+impl LanAdvertisement<'static> {
+    /// Advertises `name` on every interface address except loopback and Tailscale ranges
+    /// (addresses follow the host automatically). The caller owns the listener on `port`.
+    ///
+    /// The instance name is `name` verbatim (the caller appends any `-<profile>` suffix).
+    /// The host name is `tetituts-<id8>.local.`, so two instances on one host never share a
+    /// host name even with equal `name`. TXT carries `v=2` and `id=<id8>`.
+    ///
+    /// Name conflicts (checked in mdns-sd 0.22.0 `conflict_handler`): the daemon probes the
+    /// instance (SRV/TXT) and host (A/AAAA) names and, on a conflicting answer from another
+    /// responder, renames the instance to `<name> (2)` (then `(3)`, ...) and the host to
+    /// `-2`, `-3`. So equal `name`s do not clash silently, but the visible name may gain a
+    /// ` (2)` suffix. Distinct `id8` keeps host names distinct, so only the instance renames.
+    pub fn start_wildcard(
+        port: u16,
+        name: &str,
+        id8: &str,
+    ) -> io::Result<LanAdvertisement<'static>> {
+        let service = wildcard_service_info(port, name, id8)?;
+        let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
+        let fullname = service.get_fullname().to_string();
+        let excluded = IfKind::Predicate(IfPredicate::new(|interface| {
+            excluded_interface_ip(&interface.ip())
+        }));
+        if let Err(error) = daemon
+            .disable_interface(excluded)
+            .and_then(|()| daemon.register(service))
+        {
+            let _ = shutdown(&daemon);
+            return Err(io::Error::other(error));
+        }
+        Ok(LanAdvertisement {
+            _listener: None,
+            daemon: Some(daemon),
+            fullname,
+        })
+    }
+}
+
 impl Drop for LanAdvertisement<'_> {
     fn drop(&mut self) {
         let _ = self.close();
     }
 }
 
-fn service_info(address: SocketAddr, instance: &str, hostname: &str) -> io::Result<ServiceInfo> {
+fn check_instance_name(instance: &str) -> io::Result<()> {
     if instance.trim().is_empty() || instance.len() > 63 || instance.chars().any(char::is_control) {
         return Err(invalid("invalid DNS-SD instance name"));
     }
+    Ok(())
+}
+
+/// Builds the wildcard-address `ServiceInfo` (no daemon needed): auto addresses, unique
+/// host `tetituts-<id8>.local.`, TXT `v=2` and `id=<id8>`.
+fn wildcard_service_info(port: u16, name: &str, id8: &str) -> io::Result<ServiceInfo> {
+    check_instance_name(name)?;
+    if !valid_id8(id8) {
+        return Err(invalid("id8 must be exactly 8 lowercase hex digits"));
+    }
+    let hostname = format!("tetituts-{id8}.local.");
+    let info = ServiceInfo::new(
+        SERVICE_TYPE,
+        name,
+        &hostname,
+        (),
+        nonzero_port(port)?,
+        &[("v", TXT_VERSION), ("id", id8)][..],
+    )
+    .map_err(io::Error::other)?;
+    Ok(info.enable_addr_auto())
+}
+
+fn service_info(address: SocketAddr, instance: &str, hostname: &str) -> io::Result<ServiceInfo> {
+    check_instance_name(instance)?;
     let hostname = hostname.to_ascii_lowercase();
-    if !hostname.ends_with(".local.") || !valid_hostname(&hostname) {
+    if !hostname.ends_with(".local.") || !valid_host(&hostname) {
         return Err(invalid("DNS-SD hostname must end with .local."));
     }
     let ip = address.ip().to_canonical();
@@ -398,14 +502,14 @@ mod tests {
         }
         assert_eq!(
             ManualEndpoint::parse("PC.Example.:9999", 24832).unwrap().0,
-            Endpoint::Dns {
-                host: "pc.example.".into(),
+            RouteTarget::Host {
+                host: "pc.example".into(),
                 port: 9999
             },
         );
         assert_eq!(
             ManualEndpoint::parse("localhost", 24832).unwrap().0,
-            Endpoint::Dns {
+            RouteTarget::Host {
                 host: "localhost".into(),
                 port: 24832
             },
@@ -444,6 +548,58 @@ mod tests {
     }
 
     #[test]
+    fn manual_endpoint_matches_shared_route_grammar() {
+        for &(input, port, expected) in crate::routes::input_grammar_cases() {
+            let parsed = ManualEndpoint::parse(input, port);
+            assert_eq!(parsed.is_ok(), expected.is_some(), "{input}");
+            match (parsed, expected) {
+                (Ok(endpoint), Some(canonical)) => {
+                    assert_eq!(endpoint.target().to_string(), canonical, "{input}");
+                    assert_eq!(
+                        canonical.parse::<RouteTarget>().as_ref(),
+                        Ok(endpoint.target()),
+                        "{input}"
+                    );
+                    assert_eq!(RouteTarget::from(endpoint.clone()), *endpoint.target());
+                }
+                (Err(error), None) => {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{input}")
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    #[test]
+    fn manual_endpoint_reviewer_probes() {
+        let shown = |input: &str| {
+            ManualEndpoint::parse(input, 24832)
+                .map(|e| e.target().to_string())
+                .ok()
+        };
+        assert_eq!(
+            shown("mac.tail1.ts.net.:24832").as_deref(),
+            Some("mac.tail1.ts.net:24832")
+        );
+        assert_eq!(shown("fe80::1").as_deref(), Some("[fe80::1]:24832"));
+        assert_eq!(shown("Mac.local").as_deref(), Some("mac.local:24832"));
+        assert_eq!(shown("-bad:80"), None);
+        assert_eq!(shown("a_b.local:80"), None);
+        assert_eq!(
+            ManualEndpoint::parse("ble:80", 24832).unwrap().0,
+            RouteTarget::Host {
+                host: "ble".into(),
+                port: 80
+            }
+        );
+        let ble = ManualEndpoint(RouteTarget::Ble("x".into()));
+        assert_eq!(
+            ble.resolve().unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
     fn maps_resolved_updates_and_withdrawals_without_multicast() {
         let original = service_info("192.0.2.8:24832".parse().unwrap(), "Desk.PC", "desk.local.")
             .unwrap()
@@ -457,6 +613,7 @@ mod tests {
                 fullname: fullname.clone(),
                 name: "Desk.PC".into(),
                 addresses: vec!["192.0.2.8:24832".parse().unwrap()],
+                id8: None,
             }))
         );
         let mut updated = original;
@@ -486,6 +643,7 @@ mod tests {
                     "192.0.2.8:24832".parse().unwrap(),
                     "[2001:db8::1]:24832".parse().unwrap(),
                 ],
+                id8: None,
             }))
         );
         updated.port = 0;
@@ -529,5 +687,258 @@ mod tests {
             );
         }
         assert!(service_info("192.0.2.8:1234".parse().unwrap(), "Desk", "desk.example.").is_err());
+    }
+
+    fn upsert_for(service: ServiceInfo) -> DiscoveredPeer {
+        match discovery_change(ServiceEvent::ServiceResolved(Box::new(
+            service.as_resolved_service(),
+        ))) {
+            Some(DiscoveryChange::Upsert(peer)) => peer,
+            other => panic!("expected upsert, got {other:?}"),
+        }
+    }
+
+    fn wildcard_peer(name: &str, id8: &str, ip: &str, port: u16) -> DiscoveredPeer {
+        let mut resolved = wildcard_service_info(port, name, id8)
+            .unwrap()
+            .as_resolved_service();
+        resolved
+            .addresses
+            .insert(ScopedIp::from(ip.parse::<IpAddr>().unwrap()));
+        match discovery_change(ServiceEvent::ServiceResolved(Box::new(resolved))) {
+            Some(DiscoveryChange::Upsert(peer)) => peer,
+            other => panic!("expected upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn wildcard_info_has_unique_host_txt_and_valid_names() {
+        for name in ["Laptop Agnes", "Laptop Ägnes 💻", "Desk.PC", "a", "  x "] {
+            let info = wildcard_service_info(24832, name, "0a1b2c3d").unwrap();
+            assert_eq!(info.get_hostname(), "tetituts-0a1b2c3d.local.", "{name}");
+            assert!(valid_host(info.get_hostname()));
+            assert!(info.is_addr_auto());
+            assert_eq!(info.get_port(), 24832);
+            assert_eq!(info.get_property_val_str("v"), Some("2"));
+            assert_eq!(info.get_property_val_str("id"), Some("0a1b2c3d"));
+            let resolved = info.as_resolved_service();
+            assert_eq!(mdns_sd::instance_name_unescaped(&resolved.fullname), name);
+        }
+        // Same name, different id8: host names differ.
+        let a = wildcard_service_info(1, "Same", "00000001").unwrap();
+        let b = wildcard_service_info(1, "Same", "00000002").unwrap();
+        assert_ne!(a.get_hostname(), b.get_hostname());
+        // 63 bytes of UTF-8 is fine, 64 is not.
+        assert!(wildcard_service_info(1, &"a".repeat(63), "00000001").is_ok());
+        for bad in ["", "   ", "tab\there", "nl\n", &"a".repeat(64)] {
+            assert_eq!(
+                wildcard_service_info(1, bad, "00000001")
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            wildcard_service_info(0, "x", "00000001")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn wildcard_rejects_invalid_id8() {
+        for bad in [
+            "",
+            "0a1b2c3",
+            "0a1b2c3d4",
+            "0A1B2C3D",
+            "0a1b2c3g",
+            "0a1b 2c3",
+            "ääää",
+        ] {
+            assert_eq!(
+                wildcard_service_info(1, "x", bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_reads_id8_from_txt() {
+        let peer = wildcard_peer("Desk", "0a1b2c3d", "192.0.2.8", 24832);
+        assert_eq!(peer.id8.as_deref(), Some("0a1b2c3d"));
+        assert_eq!(peer.name, "Desk");
+
+        let with_txt = |props: &[(&str, &str)]| {
+            upsert_for(
+                ServiceInfo::new(
+                    SERVICE_TYPE,
+                    "Desk",
+                    "desk.local.",
+                    "192.0.2.8",
+                    24832,
+                    props,
+                )
+                .unwrap(),
+            )
+            .id8
+        };
+        assert_eq!(
+            with_txt(&[("v", "2"), ("id", "0A1B2C3D")]).as_deref(),
+            Some("0a1b2c3d")
+        );
+        for props in [
+            &[("v", "2"), ("id", "0a1b2c3")][..],
+            &[("v", "2"), ("id", "0a1b2c3dd")][..],
+            &[("v", "2"), ("id", "zzzzzzzz")][..],
+            &[("v", "2")][..],
+            &[("id", "0a1b2c3d")][..],
+            &[][..],
+        ] {
+            assert_eq!(with_txt(props), None, "{props:?}");
+        }
+    }
+
+    #[test]
+    fn is_self_and_id8_of() {
+        let mut id = [0u8; 32];
+        id[..4].copy_from_slice(&[0x0A, 0x1B, 0x2C, 0xD3]);
+        id[4] = 0xff;
+        assert_eq!(id8_of(&id), "0a1b2cd3");
+        assert_eq!(id8_of(&[0; 32]), "00000000");
+        let peer = wildcard_peer("Desk", "0a1b2c3d", "192.0.2.8", 1);
+        assert!(peer.is_self("0a1b2c3d"));
+        assert!(peer.is_self("0A1B2C3D"));
+        assert!(!peer.is_self("0a1b2c3e"));
+        let legacy = DiscoveredPeer { id8: None, ..peer };
+        assert!(!legacy.is_self("0a1b2c3d"));
+    }
+
+    #[test]
+    fn same_host_two_ids_are_two_candidates() {
+        let mut candidates = LanCandidates::new();
+        // mdns-sd renames a conflicting instance to "<name> (2)", so the realistic case is
+        // equal base name, distinct fullnames, same address and port, different id8.
+        let a = wildcard_peer("Desk", "00000001", "192.0.2.8", 24832);
+        let b = wildcard_peer("Desk (2)", "00000002", "192.0.2.8", 24832);
+        assert_ne!(a.fullname, b.fullname);
+        assert!(candidates.apply(DiscoveryChange::Upsert(a.clone())));
+        assert!(candidates.apply(DiscoveryChange::Upsert(b)));
+        assert_eq!(candidates.len(), 2);
+        let ids: Vec<_> = candidates.iter().filter_map(|p| p.id8.clone()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(candidates.iter().any(|p| p.is_self("00000001")));
+        assert!(candidates.iter().any(|p| p.is_self("00000002")));
+        // Same fullname is one candidate (key is fullname).
+        let same_name = wildcard_peer("Desk", "00000003", "192.0.2.8", 24832);
+        assert!(candidates.apply(DiscoveryChange::Upsert(same_name)));
+        assert_eq!(candidates.len(), 2);
+        let first = candidates.iter().next().unwrap().clone();
+        assert!(!candidates.apply(DiscoveryChange::Upsert(first)));
+        assert!(candidates.apply(DiscoveryChange::Removed(a.fullname.clone())));
+        assert!(!candidates.apply(DiscoveryChange::Removed(a.fullname)));
+        assert_eq!(candidates.len(), 1);
+    }
+
+    #[test]
+    fn candidates_are_bounded_but_existing_ones_update() {
+        let mut candidates = LanCandidates::new();
+        let peer = |n: usize, port: u16| DiscoveredPeer {
+            fullname: format!("p{n:03}._tetituts._tcp.local."),
+            name: format!("p{n}"),
+            addresses: vec![SocketAddr::new("192.0.2.1".parse().unwrap(), port)],
+            id8: None,
+        };
+        for n in 0..MAX_CANDIDATES {
+            assert!(candidates.apply(DiscoveryChange::Upsert(peer(n, 1))));
+        }
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert!(!candidates.apply(DiscoveryChange::Upsert(peer(MAX_CANDIDATES, 1))));
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert!(candidates.apply(DiscoveryChange::Upsert(peer(3, 2))));
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+        assert!(candidates.apply(DiscoveryChange::Removed(peer(0, 1).fullname)));
+        assert!(candidates.apply(DiscoveryChange::Upsert(peer(MAX_CANDIDATES, 1))));
+        assert_eq!(candidates.len(), MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn advertisable_ip_excludes_loopback_and_tailscale_by_range() {
+        for ok in [
+            "192.0.2.8",
+            "10.1.2.3",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2001:db8::1",
+            "fe80::1",
+        ] {
+            assert!(advertisable_ip(ok.parse().unwrap()), "{ok}");
+        }
+        for bad in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "100.64.0.1",
+            "100.127.255.255",
+            "::ffff:100.100.1.1",
+            "fd7a:115c:a1e0::1",
+            "fd7a:115c:a1e0:ab12::7",
+        ] {
+            assert!(!advertisable_ip(bad.parse().unwrap()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn excluded_interface_ip_is_negation_of_advertisable() {
+        for excluded in [
+            "127.0.0.1",
+            "::1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "100.64.0.1",
+            "fd7a:115c:a1e0::1",
+        ] {
+            assert!(
+                excluded_interface_ip(&excluded.parse().unwrap()),
+                "{excluded}"
+            );
+        }
+        for kept in ["192.168.1.5", "10.1.2.3", "fe80::1", "2001:db8::1"] {
+            assert!(!excluded_interface_ip(&kept.parse().unwrap()), "{kept}");
+        }
+    }
+
+    #[test]
+    fn browser_drops_tailscale_addresses_from_lan_candidates() {
+        let mut resolved = wildcard_service_info(24832, "Desk", "0a1b2c3d")
+            .unwrap()
+            .as_resolved_service();
+        for ip in ["100.101.102.103", "fd7a:115c:a1e0::5", "192.0.2.8"] {
+            resolved
+                .addresses
+                .insert(ScopedIp::from(ip.parse::<IpAddr>().unwrap()));
+        }
+        let Some(DiscoveryChange::Upsert(peer)) =
+            discovery_change(ServiceEvent::ServiceResolved(Box::new(resolved.clone())))
+        else {
+            panic!("expected upsert");
+        };
+        assert_eq!(
+            peer.addresses,
+            vec!["192.0.2.8:24832".parse::<SocketAddr>().unwrap()]
+        );
+        resolved
+            .addresses
+            .retain(|a| a.to_ip_addr() != "192.0.2.8".parse::<IpAddr>().unwrap());
+        assert!(matches!(
+            discovery_change(ServiceEvent::ServiceResolved(Box::new(resolved))),
+            Some(DiscoveryChange::Removed(_))
+        ));
     }
 }
