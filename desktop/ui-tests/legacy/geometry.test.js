@@ -1,5 +1,5 @@
 const assert = require("node:assert/strict");
-const g = require("./geometry.js");
+const g = require("../../ui/legacy/geometry.js");
 const a = { pc: "a", x: 0, y: 0, w: 100, h: 100 };
 const b = { pc: "b", x: 100, y: 50, w: 100, h: 100 };
 assert.deepEqual(g.contacts([a, b]), [{ x1: 100, y1: 50, x2: 100, y2: 100 }]);

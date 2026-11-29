@@ -1,0 +1,9 @@
+/* Gaya dasar cangkang Tetituts. */
+:root { color-scheme: light dark; font-family: system-ui, sans-serif; }
+body { margin: 0; display: flex; flex-direction: column; height: 100vh; }
+.shell-nav { display: flex; gap: 4px; padding: 6px; border-bottom: 1px solid #8884; }
+.shell-nav button { font: inherit; padding: 4px 10px; border: 1px solid transparent; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+.shell-nav button[aria-current="page"] { border-color: #8886; background: #8882; }
+.shell-main { flex: 1; overflow: auto; padding: 12px; }
+.shell-main > section[hidden] { display: none; }
+.shell-notice { padding: 6px 12px; min-height: 1.2em; font-size: 0.9em; }
