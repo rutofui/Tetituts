@@ -20,7 +20,9 @@ pub enum Mode {
 }
 
 impl Mode {
-    fn includes(self, input: Input) -> bool {
+    /// Whether this mode forwards `input` (keyboard, pointer, or both). The
+    /// router uses it to track which controls were actually queued.
+    pub fn includes(self, input: Input) -> bool {
         let kind = match input {
             Input::Down(Control::Key(_)) | Input::Up(Control::Key(_)) => Self::Keyboard,
             Input::Down(Control::Button(_))
@@ -51,11 +53,16 @@ struct Member {
     session: Session,
     input: SyncSender<Input>,
     cancelled: Arc<AtomicBool>,
+    /// Set by [`Broadcast::finish`]: dropping the member closes its queue
+    /// without cancelling it, so the worker drains what is buffered.
+    graceful: bool,
 }
 
 impl Drop for Member {
     fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
+        if !self.graceful {
+            self.cancelled.store(true, Ordering::Release);
+        }
     }
 }
 
@@ -65,6 +72,14 @@ impl Drop for Member {
 pub struct TargetInput {
     input: Receiver<Input>,
     cancelled: Arc<AtomicBool>,
+}
+
+impl std::fmt::Debug for TargetInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TargetInput")
+            .field("cancelled", &self.is_cancelled())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TargetInput {
@@ -135,6 +150,7 @@ impl Broadcast {
                 session,
                 input: sender,
                 cancelled: Arc::clone(&cancelled),
+                graceful: false,
             },
         );
         Some(TargetInput { input, cancelled })
@@ -169,6 +185,33 @@ impl Broadcast {
     }
 
     pub fn stop(&mut self) {
+        self.members.clear();
+    }
+
+    /// Current input mode.
+    pub fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Change which inputs later `dispatch` calls forward. Members and their
+    /// queues are untouched.
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+    }
+
+    /// Whether `peer` is currently an admitted member.
+    pub fn contains(&self, peer: &Peer) -> bool {
+        self.members.contains_key(peer)
+    }
+
+    /// Orderly end of the group: no member accepts more input, but queues are
+    /// not cancelled. Each worker drains the events already buffered (for
+    /// example the final key releases) and then sees `Disconnected`.
+    /// Use [`Broadcast::stop`] instead when buffered input must be discarded.
+    pub fn finish(&mut self) {
+        for member in self.members.values_mut() {
+            member.graceful = true;
+        }
         self.members.clear();
     }
 }
@@ -295,5 +338,77 @@ mod tests {
         assert_eq!(receiver.try_recv(), Err(TryRecvError::Disconnected));
         let too_large = NonZeroUsize::new(MAX_QUEUE_CAPACITY + 1).unwrap();
         assert!(Broadcast::new(Mode::Keyboard, too_large).is_none());
+    }
+
+    #[test]
+    fn repeated_reselection_on_one_connection_needs_rising_leases_only() {
+        let mut broadcast = Broadcast::new(Mode::Both, NonZeroUsize::MIN).unwrap();
+        let mut lease = 0;
+        for round in 0..8 {
+            lease += 1;
+            let queue = broadcast
+                .select(
+                    FIRST,
+                    Session {
+                        connection: 7,
+                        lease,
+                    },
+                    true,
+                )
+                .unwrap_or_else(|| panic!("round {round} must be admitted"));
+            assert!(broadcast.contains(&FIRST));
+            assert!(broadcast.detach(
+                FIRST,
+                Session {
+                    connection: 7,
+                    lease
+                }
+            ));
+            assert_eq!(queue.try_recv(), Err(TryRecvError::Disconnected));
+            // Reusing the same or an older grant is refused.
+            assert!(broadcast
+                .select(
+                    FIRST,
+                    Session {
+                        connection: 7,
+                        lease
+                    },
+                    true
+                )
+                .is_none());
+            assert!(broadcast
+                .select(
+                    FIRST,
+                    Session {
+                        connection: 7,
+                        lease: lease - 1
+                    },
+                    true
+                )
+                .is_none());
+        }
+    }
+
+    #[test]
+    fn finish_lets_the_worker_drain_while_stop_discards() {
+        let mut broadcast = Broadcast::new(Mode::Both, NonZeroUsize::new(4).unwrap()).unwrap();
+        let queue = broadcast.select(FIRST, session(1), true).unwrap();
+        assert!(broadcast.dispatch(KEY).is_empty());
+        broadcast.set_mode(Mode::Pointer);
+        assert_eq!(broadcast.mode(), Mode::Pointer);
+        assert!(broadcast.dispatch(MOVE).is_empty());
+        broadcast.finish();
+        assert!(!queue.is_cancelled());
+        assert_eq!(queue.try_recv(), Ok(KEY));
+        assert_eq!(queue.try_recv(), Ok(MOVE));
+        assert_eq!(queue.try_recv(), Err(TryRecvError::Disconnected));
+        assert!(!broadcast.contains(&FIRST));
+    }
+
+    #[test]
+    fn debug_for_target_input_does_not_need_the_queue_contents() {
+        let mut broadcast = Broadcast::new(Mode::Both, NonZeroUsize::MIN).unwrap();
+        let queue = broadcast.select(FIRST, session(1), true).unwrap();
+        assert!(format!("{queue:?}").contains("TargetInput"));
     }
 }
