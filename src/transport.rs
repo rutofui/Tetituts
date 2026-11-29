@@ -1,21 +1,29 @@
 //! Authenticated, bounded IP transport for pre-paired peers.
 
-use crate::link::{ControlBinding, DATA_BIND_CONTEXT, EXPORTER_CONTROL_BIND};
+use crate::link::{ControlBinding, NbConnection, NbIo, DATA_BIND_CONTEXT, EXPORTER_CONTROL_BIND};
 use crate::pairing::fingerprint;
-use crate::proto::{DeviceId, OfferId};
+use crate::ports::DuplexIo;
+use crate::proto::{DeviceId, OfferId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR};
 use ring::hmac;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
 
+mod duplex;
+mod multi;
+mod verify;
+
+pub use duplex::{BlockingDuplex, DuplexShutdown};
+pub use multi::{accept_any, connect_pairing, connect_trusted, is_unknown_ca, Accepted};
+pub use verify::PairAcceptGate;
+
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-const CONTROL: &[u8] = b"tetituts/control/1";
-const DATA: &[u8] = b"tetituts/data/1";
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -23,20 +31,25 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub enum Channel {
     Control,
     Data,
+    /// Kanal pairing (ALPN `pair/1`): frame diizinkan setelah jabat tangan,
+    /// tanpa pengikatan data, `control_binding` atau `into_nonblocking`.
+    Pair,
 }
 
 impl Channel {
     fn protocol(self) -> &'static [u8] {
         match self {
-            Self::Control => CONTROL,
-            Self::Data => DATA,
+            Self::Control => ALPN_CONTROL,
+            Self::Data => ALPN_DATA,
+            Self::Pair => ALPN_PAIR,
         }
     }
 
     fn from_protocol(protocol: Option<&[u8]>) -> io::Result<Self> {
         match protocol {
-            Some(CONTROL) => Ok(Self::Control),
-            Some(DATA) => Ok(Self::Data),
+            Some(ALPN_CONTROL) => Ok(Self::Control),
+            Some(ALPN_DATA) => Ok(Self::Data),
+            Some(ALPN_PAIR) => Ok(Self::Pair),
             _ => Err(invalid_data("missing Tetituts channel")),
         }
     }
@@ -76,7 +89,7 @@ impl Credentials {
         let mut config = ServerConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![self.certificate.clone()], self.key.clone_key())?;
-        config.alpn_protocols = vec![CONTROL.to_vec(), DATA.to_vec()];
+        config.alpn_protocols = vec![ALPN_CONTROL.to_vec(), ALPN_DATA.to_vec()];
         let tls = ServerConnection::new(Arc::new(config))?;
         self.handshake(tls.into(), socket, timeout)
     }
@@ -87,10 +100,9 @@ impl Credentials {
         socket: TcpStream,
         timeout: Duration,
     ) -> Result<Connection> {
-        let mut socket = DeadlineSocket::new(socket, timeout)?;
-        while tls.is_handshaking() {
-            tls.complete_io(&mut socket)?;
-        }
+        // Tenggat penyiapan absolut dimulai di sini.
+        let mut io = Io::new(Stream::Tcp(socket), timeout)?;
+        handshake_io(&mut tls, &mut io)?;
         let certificate = tls.peer_certificates().and_then(|chain| chain.first());
         if certificate != Some(&self.peer) {
             return Err(io::Error::new(
@@ -100,22 +112,58 @@ impl Credentials {
             .into());
         }
         let channel = Channel::from_protocol(tls.alpn_protocol())?;
-        Ok(Connection {
-            tls,
-            socket,
-            channel,
-            control_lifetime: (channel == Channel::Control).then(|| Arc::new(())),
-            bound_control: None,
-            data_offer: None,
-            failed: false,
-        })
+        Ok(Connection::from_parts(tls, io, channel))
     }
+}
+
+/// Aliran bawah koneksi: soket TCP atau aliran dupleks non-blocking.
+pub enum Stream {
+    Tcp(TcpStream),
+    Duplex(Box<dyn DuplexIo>),
+}
+
+impl From<TcpStream> for Stream {
+    fn from(socket: TcpStream) -> Self {
+        Self::Tcp(socket)
+    }
+}
+
+impl From<Box<dyn DuplexIo>> for Stream {
+    fn from(io: Box<dyn DuplexIo>) -> Self {
+        Self::Duplex(io)
+    }
+}
+
+/// Jalankan jabat tangan TLS sampai selesai di atas `io` (tenggat `io`).
+/// Alert TLS yang tertunda ditulis sebelum galat dikembalikan.
+fn handshake_io(tls: &mut rustls::Connection, io: &mut Io) -> io::Result<()> {
+    while tls.is_handshaking() {
+        if let Err(error) = tls.complete_io(io) {
+            // `complete_io` sudah menulis alert saat galat protokol; pastikan
+            // sisa antrean tertulis (abaikan galat tulis).
+            while tls.wants_write() {
+                match tls.write_tls(io) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// Penghitung generasi sesi global, monoton, mulai dari 1.
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A framing connection for one peer. Callers authorize operations carried in frames.
 pub struct Connection {
     tls: rustls::Connection,
-    socket: DeadlineSocket,
+    io: Io,
     channel: Channel,
     control_lifetime: Option<Arc<()>>,
     bound_control: Option<Weak<()>>,
@@ -125,17 +173,95 @@ pub struct Connection {
 }
 
 /// A cancellable connection handle with no access to unencrypted I/O.
-pub struct ShutdownHandle(TcpStream);
+pub struct ShutdownHandle(ShutdownKind);
+
+enum ShutdownKind {
+    Tcp(TcpStream),
+    Duplex(DuplexShutdown),
+}
 
 impl ShutdownHandle {
     pub fn shutdown(&self) -> io::Result<()> {
-        self.0.shutdown(Shutdown::Both)
+        match &self.0 {
+            ShutdownKind::Tcp(socket) => socket.shutdown(Shutdown::Both),
+            ShutdownKind::Duplex(handle) => {
+                handle.shutdown();
+                Ok(())
+            }
+        }
     }
 }
 
 impl Connection {
+    /// Koneksi siap pakai setelah jabat tangan; pemanggil sudah memeriksa
+    /// sertifikat peer dan ALPN. Control dan Pair memakai tenggat per frame
+    /// sejak sekarang; Data tetap pada anggaran penyiapan absolut `io` sampai
+    /// `bind_data` (lama) sukses atau `set_io_timeout`.
+    fn from_parts(tls: rustls::Connection, mut io: Io, channel: Channel) -> Self {
+        io.per_frame = channel != Channel::Data;
+        Self {
+            tls,
+            io,
+            channel,
+            control_lifetime: (channel == Channel::Control).then(|| Arc::new(())),
+            bound_control: None,
+            data_offer: None,
+            failed: false,
+        }
+    }
+
+    /// Pegangan untuk memutus koneksi dari thread lain (membangunkan pembaca yang
+    /// menunggu). Berlaku untuk `Connection` blocking. Setelah `into_nonblocking`,
+    /// pegangan untuk aliran dupleks menjadi no-op (aliran sudah dipindah ke mux),
+    /// sedangkan untuk TCP klon soket masih mematikan aliran; jangan bergantung
+    /// pada keduanya: pembatalan koneksi non-blocking memakai `MuxHandle::close`.
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
-        self.socket.socket.try_clone().map(ShutdownHandle)
+        match &self.io.kind {
+            IoKind::Tcp(socket) => socket.try_clone().map(ShutdownKind::Tcp),
+            IoKind::Duplex(duplex) => Ok(ShutdownKind::Duplex(duplex.shutdown_handle())),
+        }
+        .map(ShutdownHandle)
+    }
+
+    /// Ubah koneksi kendali menjadi `NbConnection` untuk mux non-blocking.
+    /// Hanya kanal Control yang hidup. Token umur sesi pindah ke
+    /// `NbConnection::lifetime`; ini SATU-SATUNYA tempat produksi yang membuat
+    /// token umur dan memanggil `control_binding` (generasi dari penghitung
+    /// global monoton mulai 1).
+    pub fn into_nonblocking(mut self) -> io::Result<NbConnection> {
+        if self.failed {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "connection closed",
+            ));
+        }
+        if self.channel != Channel::Control {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "only a control connection can go non-blocking",
+            ));
+        }
+        let lifetime = self
+            .control_lifetime
+            .take()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "connection closed"))?;
+        let binding = self.control_binding(Arc::downgrade(&lifetime), next_generation())?;
+        let peer = self.peer_device()?;
+        let Self { tls, io, .. } = self;
+        let io = match io.kind {
+            IoKind::Tcp(socket) => {
+                socket.set_nonblocking(true)?;
+                NbIo::Tcp(mio::net::TcpStream::from_std(socket))
+            }
+            IoKind::Duplex(duplex) => NbIo::Generic(duplex.into_inner()?),
+        };
+        Ok(NbConnection {
+            tls,
+            io,
+            peer,
+            lifetime,
+            binding,
+        })
     }
 
     pub fn channel(&self) -> Channel {
@@ -168,6 +294,8 @@ impl Connection {
         }
         result?;
         self.bound_control = control.control_lifetime.as_ref().map(Arc::downgrade);
+        // Perilaku lama: setelah pengikatan lama sukses, tenggat per frame.
+        self.io.per_frame = true;
         Ok(())
     }
 
@@ -243,11 +371,13 @@ impl Connection {
     }
 
     /// Ganti tenggat I/O per frame untuk operasi berikutnya (D-13: setelah
-    /// koneksi data terikat, tenggat jabat tangan 2 detik diganti nilai kelas
+    /// koneksi data terikat, anggaran penyiapan 2 detik diganti nilai kelas
     /// rute, cepat 30 detik, lambat 120 detik). Nol ditolak `InvalidInput`.
-    /// Tenggat berlaku per frame: dihitung ulang di awal setiap baca/tulis frame.
-    /// Tenggat habis muncul sebagai `TimedOut` atau, dari soket Unix, `WouldBlock`;
-    /// pemanggil memperlakukan keduanya sebagai tenggat habis.
+    /// Sejak panggilan ini sukses, tenggat berlaku per frame: dihitung ulang di
+    /// awal setiap baca/tulis frame. Sebelumnya (kanal Data setelah
+    /// `bind_data_with`) berlaku SATU tenggat absolut sejak `accept`/`connect`
+    /// yang tidak di-restart per frame. Tenggat habis muncul sebagai `TimedOut`
+    /// (galat tenggat TCP dinormalkan).
     ///
     /// Koneksi data yang BELUM terikat ditolak `InvalidInput`: sebelum
     /// `bind_data_with` sukses berlaku anggaran penyiapan D-06 (2 detik), dan
@@ -277,7 +407,8 @@ impl Connection {
         Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "I/O timeout too large"))?;
-        self.socket.timeout = timeout;
+        self.io.timeout = timeout;
+        self.io.per_frame = true;
         Ok(())
     }
 
@@ -301,7 +432,8 @@ impl Connection {
         Ok(())
     }
 
-    /// Acceptor of a data connection: reads the opener once, bounded by the socket deadline.
+    /// Acceptor of a data connection: reads the opener once, bounded by the
+    /// single absolute setup deadline that started at `accept` (not restarted).
     pub fn read_data_offer(&mut self) -> io::Result<OfferId> {
         if self.channel != Channel::Data
             || self.is_client()
@@ -400,51 +532,65 @@ impl Connection {
     fn close_failed(&mut self) {
         self.failed = true;
         self.control_lifetime = None;
-        let _ = self.socket.socket.shutdown(Shutdown::Both);
+        self.io.shutdown();
     }
 
     fn read_raw(&mut self) -> io::Result<Vec<u8>> {
-        self.socket.restart()?;
+        self.io.restart_if_per_frame()?;
         match &mut self.tls {
             rustls::Connection::Client(tls) => {
-                read_frame(&mut rustls::Stream::new(tls, &mut self.socket))
+                read_frame(&mut rustls::Stream::new(tls, &mut self.io))
             }
             rustls::Connection::Server(tls) => {
-                read_frame(&mut rustls::Stream::new(tls, &mut self.socket))
+                read_frame(&mut rustls::Stream::new(tls, &mut self.io))
             }
         }
     }
 
     fn write_raw(&mut self, payload: &[u8]) -> io::Result<()> {
-        self.socket.restart()?;
+        self.io.restart_if_per_frame()?;
         match &mut self.tls {
             rustls::Connection::Client(tls) => {
-                write_frame(&mut rustls::Stream::new(tls, &mut self.socket), payload)
+                write_frame(&mut rustls::Stream::new(tls, &mut self.io), payload)
             }
             rustls::Connection::Server(tls) => {
-                write_frame(&mut rustls::Stream::new(tls, &mut self.socket), payload)
+                write_frame(&mut rustls::Stream::new(tls, &mut self.io), payload)
             }
         }
     }
 }
 
-// A deadline spans the entire operation even when individual reads make progress.
-struct DeadlineSocket {
-    socket: TcpStream,
-    timeout: Duration,
-    deadline: Instant,
+enum IoKind {
+    Tcp(TcpStream),
+    Duplex(BlockingDuplex),
 }
 
-impl DeadlineSocket {
-    fn new(socket: TcpStream, timeout: Duration) -> io::Result<Self> {
-        socket.set_nodelay(true)?;
-        let mut bounded = Self {
-            socket,
+/// Aliran bertenggat absolut. `Io::new` memulai tenggat; tenggat hanya
+/// dimulai ulang per frame bila `per_frame` menyala.
+struct Io {
+    kind: IoKind,
+    timeout: Duration,
+    deadline: Instant,
+    per_frame: bool,
+}
+
+impl Io {
+    fn new(stream: Stream, timeout: Duration) -> io::Result<Self> {
+        let kind = match stream {
+            Stream::Tcp(socket) => {
+                socket.set_nodelay(true)?;
+                IoKind::Tcp(socket)
+            }
+            Stream::Duplex(duplex) => IoKind::Duplex(BlockingDuplex::new(duplex)),
+        };
+        let mut io = Self {
+            kind,
             timeout,
             deadline: Instant::now(),
+            per_frame: false,
         };
-        bounded.restart()?;
-        Ok(bounded)
+        io.restart()?;
+        Ok(io)
     }
 
     fn restart(&mut self) -> io::Result<()> {
@@ -460,6 +606,14 @@ impl DeadlineSocket {
         Ok(())
     }
 
+    fn restart_if_per_frame(&mut self) -> io::Result<()> {
+        if self.per_frame {
+            self.restart()
+        } else {
+            Ok(())
+        }
+    }
+
     fn remaining(&self) -> io::Result<Duration> {
         let remaining = self.deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -470,23 +624,88 @@ impl DeadlineSocket {
         }
         Ok(remaining)
     }
-}
 
-impl Read for DeadlineSocket {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
-        self.socket.read(buffer)
+    fn shutdown(&self) {
+        match &self.kind {
+            IoKind::Tcp(socket) => {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+            IoKind::Duplex(duplex) => duplex.shutdown_handle().shutdown(),
+        }
+    }
+
+    /// Tutup sisi server yang menolak tanpa membuang alert TLS: flush, tutup
+    /// sisi tulis, kuras baca sampai EOF (maksimal ~250 ms atau sisa tenggat),
+    /// baru tutup penuh. Tanpa ini RST TCP dapat menghapus alert di peer.
+    /// Dipakai `multi.rs`.
+    fn close_gracefully(&mut self) {
+        let _ = self.flush();
+        if let IoKind::Tcp(socket) = &mut self.kind {
+            let _ = socket.shutdown(Shutdown::Write);
+            let limit = Instant::now() + Duration::from_millis(250);
+            let limit = limit.min(self.deadline);
+            let mut buffer = [0u8; 512];
+            let mut drained = 0usize;
+            while drained < MAX_FRAME_BYTES {
+                let left = limit.saturating_duration_since(Instant::now());
+                if left.is_zero() || socket.set_read_timeout(Some(left)).is_err() {
+                    break;
+                }
+                match socket.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => drained += read,
+                }
+            }
+        }
+        self.shutdown();
     }
 }
 
-impl Write for DeadlineSocket {
+fn normalize_timeout(error: io::Error) -> io::Error {
+    match error.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            io::Error::new(io::ErrorKind::TimedOut, "I/O deadline expired")
+        }
+        _ => error,
+    }
+}
+
+impl Read for Io {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.remaining()?;
+        match &mut self.kind {
+            IoKind::Tcp(socket) => {
+                socket.set_read_timeout(Some(remaining))?;
+                socket.read(buffer).map_err(normalize_timeout)
+            }
+            IoKind::Duplex(duplex) => {
+                duplex.set_deadline(Some(self.deadline));
+                duplex.read(buffer)
+            }
+        }
+    }
+}
+
+impl Write for Io {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
-        self.socket.write(buffer)
+        let remaining = self.remaining()?;
+        match &mut self.kind {
+            IoKind::Tcp(socket) => {
+                socket.set_write_timeout(Some(remaining))?;
+                socket.write(buffer).map_err(normalize_timeout)
+            }
+            IoKind::Duplex(duplex) => {
+                duplex.set_deadline(Some(self.deadline));
+                duplex.write(buffer)
+            }
+        }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        self.socket.flush()
+        match &mut self.kind {
+            IoKind::Tcp(socket) => socket.flush(),
+            IoKind::Duplex(duplex) => duplex.flush(),
+        }
     }
 }
 
@@ -1110,5 +1329,299 @@ mod tests {
                 .kind(),
             io::ErrorKind::UnexpectedEof
         );
+    }
+
+    fn dial(
+        credentials: &Credentials,
+        address: SocketAddr,
+        channel: Channel,
+        timeout: Duration,
+    ) -> Result<Connection> {
+        credentials.connect(
+            TcpStream::connect_timeout(&address, TIMEOUT).unwrap(),
+            ServerName::try_from(NAME).unwrap(),
+            channel,
+            timeout,
+        )
+    }
+
+    fn error_kind(error: &(dyn std::error::Error + Send + Sync + 'static)) -> io::ErrorKind {
+        error
+            .downcast_ref::<io::Error>()
+            .map_or(io::ErrorKind::Other, io::Error::kind)
+    }
+
+    fn is_timeout(error: &io::Error) -> bool {
+        error.kind() == io::ErrorKind::TimedOut
+    }
+
+    #[test]
+    fn channels_negotiate_the_proto_alpn_names() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let handle = thread::spawn(move || {
+            let control = accept(&server, &listener);
+            let data = accept(&server, &listener);
+            (
+                control.tls.alpn_protocol().map(<[u8]>::to_vec),
+                data.tls.alpn_protocol().map(<[u8]>::to_vec),
+            )
+        });
+        let control = connect(&client, address, Channel::Control);
+        let data = connect(&client, address, Channel::Data);
+        assert_eq!(control.tls.alpn_protocol(), Some(ALPN_CONTROL));
+        assert_eq!(data.tls.alpn_protocol(), Some(ALPN_DATA));
+        let (server_control, server_data) = handle.join().unwrap();
+        assert_eq!(server_control.as_deref(), Some(ALPN_CONTROL));
+        assert_eq!(server_data.as_deref(), Some(ALPN_DATA));
+        assert_eq!(ALPN_CONTROL, b"tetituts/control/2");
+        for channel in [Channel::Control, Channel::Data, Channel::Pair] {
+            assert_eq!(
+                Channel::from_protocol(Some(channel.protocol())).unwrap(),
+                channel
+            );
+        }
+        assert!(Channel::from_protocol(Some(b"tetituts/control/1")).is_err());
+        assert!(Channel::from_protocol(None).is_err());
+    }
+
+    #[test]
+    fn acceptor_setup_budget_is_one_absolute_deadline_not_per_frame() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let step = Duration::from_millis(450);
+        let setup = Duration::from_secs(1);
+        // Hostile data dialer: handshake, then opener, proof and a late reply,
+        // each step slower than nothing but below the timeout (3 x 0.45 s).
+        let handle = thread::spawn(move || {
+            let _control = dial(&client, address, Channel::Control, TIMEOUT).unwrap();
+            let mut data = dial(&client, address, Channel::Data, TIMEOUT).unwrap();
+            thread::sleep(step);
+            data.send_data_offer(OFFER).unwrap();
+            thread::sleep(step);
+            thread::sleep(step);
+            let _ = data.write_raw(&[0u8; 32]);
+            thread::sleep(Duration::from_millis(300));
+        });
+        let control = accept(&server, &listener);
+        let (_owner, binding) = session(&control, 1);
+        let (socket, _) = listener.accept().unwrap();
+        let started = Instant::now();
+        let mut data = server.accept(socket, setup).unwrap();
+        let offer = data.read_data_offer().unwrap();
+        let error = data.bind_data_with(&binding, offer).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error_kind(error.as_ref()),
+            io::ErrorKind::TimedOut,
+            "{error}"
+        );
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn dialer_setup_budget_is_one_absolute_deadline_from_connect() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let setup = Duration::from_secs(1);
+        let handle = thread::spawn(move || {
+            let control = accept(&server, &listener);
+            let (_owner, binding) = session(&control, 1);
+            let (socket, _) = listener.accept().unwrap();
+            // Slow acceptor: handshake at ~0.6 s, proof only at ~1.2 s.
+            thread::sleep(Duration::from_millis(600));
+            let mut data = server.accept(socket, TIMEOUT).unwrap();
+            let offer = data.read_data_offer().unwrap();
+            thread::sleep(Duration::from_millis(600));
+            let _ = data.bind_data_with(&binding, offer);
+        });
+        let control = connect(&client, address, Channel::Control);
+        let (_owner, binding) = session(&control, 1);
+        let started = Instant::now();
+        let mut data = dial(&client, address, Channel::Data, setup).unwrap();
+        data.send_data_offer(OFFER).unwrap();
+        let error = data.bind_data_with(&binding, OFFER).unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            error_kind(error.as_ref()),
+            io::ErrorKind::TimedOut,
+            "{error}"
+        );
+        assert!(elapsed >= Duration::from_millis(900), "{elapsed:?}");
+        assert!(elapsed < Duration::from_millis(2500), "{elapsed:?}");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn budget_survives_bind_with_until_set_io_timeout_then_restarts_per_frame() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let setup = Duration::from_secs(1);
+        let gap = Duration::from_millis(1300);
+        let handle = thread::spawn(move || {
+            let control = accept(&server, &listener);
+            let (_owner, binding) = session(&control, 1);
+            // Connection 1: only the absolute budget applies. The frame arrives
+            // ~0.7 s after binding, inside a restarted 1 s budget but after the
+            // absolute one (started at dial, ~0.5 s spent before binding).
+            let (socket, _) = listener.accept().unwrap();
+            let mut data = server.accept(socket, TIMEOUT).unwrap();
+            let offer = data.read_data_offer().unwrap();
+            data.bind_data_with(&binding, offer).unwrap();
+            thread::sleep(Duration::from_millis(700));
+            let _ = data.write_frame(b"late");
+            // Connection 2: per-frame after set_io_timeout.
+            let (socket, _) = listener.accept().unwrap();
+            let mut data = server.accept(socket, TIMEOUT).unwrap();
+            let offer = data.read_data_offer().unwrap();
+            data.bind_data_with(&binding, offer).unwrap();
+            data.set_io_timeout(Duration::from_secs(5)).unwrap();
+            thread::sleep(gap);
+            data.write_frame(b"one").unwrap();
+            thread::sleep(gap);
+            data.write_frame(b"two").unwrap();
+            let _ = data.read_frame();
+        });
+        let control = connect(&client, address, Channel::Control);
+        let (_owner, binding) = session(&control, 1);
+
+        let mut data = dial(&client, address, Channel::Data, setup).unwrap();
+        data.send_data_offer(OFFER).unwrap();
+        thread::sleep(Duration::from_millis(500));
+        data.bind_data_with(&binding, OFFER).unwrap();
+        let started = Instant::now();
+        // A per-frame restart after `bind_data_with` would give a fresh 1 s and
+        // receive "late" (~0.7 s): only the absolute deadline makes this time out.
+        let error = data
+            .read_frame()
+            .expect_err("bind_data_with must not restart the setup budget");
+        let elapsed = started.elapsed();
+        assert!(is_timeout(&error), "{error:?}");
+        assert!(elapsed < Duration::from_millis(600), "{elapsed:?}");
+
+        let mut data = dial(&client, address, Channel::Data, setup).unwrap();
+        data.send_data_offer([5; 16]).unwrap();
+        data.bind_data_with(&binding, [5; 16]).unwrap();
+        data.set_io_timeout(Duration::from_millis(2000)).unwrap();
+        let started = Instant::now();
+        assert_eq!(data.read_frame().unwrap(), b"one");
+        assert!(started.elapsed() >= Duration::from_millis(1000));
+        // 2.6 s since the first frame's start exceeds 2 s: only per-frame restart passes.
+        assert_eq!(data.read_frame().unwrap(), b"two");
+        assert!(started.elapsed() >= Duration::from_millis(2400));
+        drop(data);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn control_deadline_restarts_per_frame() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let timeout = Duration::from_secs(1);
+        let handle = thread::spawn(move || {
+            let mut control = server
+                .accept(listener.accept().unwrap().0, timeout)
+                .unwrap();
+            control.write_frame(b"a").unwrap();
+            control.write_frame(b"b").unwrap();
+            thread::sleep(Duration::from_millis(3500));
+        });
+        let mut control = dial(&client, address, Channel::Control, timeout).unwrap();
+        assert_eq!(control.read_frame().unwrap(), b"a");
+        thread::sleep(Duration::from_millis(1300));
+        assert_eq!(control.read_frame().unwrap(), b"b");
+        // Waiting inside one frame still ends at the per-frame timeout.
+        let started = Instant::now();
+        let error = control.read_frame().unwrap_err();
+        assert!(is_timeout(&error), "{error:?}");
+        assert!(started.elapsed() >= Duration::from_millis(900));
+        drop(control);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn into_nonblocking_moves_the_session_token_and_refuses_data() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let client_fingerprint = fingerprint(&client.certificate);
+        let server_fingerprint = fingerprint(&server.certificate);
+        let handle = thread::spawn(move || {
+            let first = accept(&server, &listener);
+            let second = accept(&server, &listener);
+            let data = accept(&server, &listener);
+            let first = first.into_nonblocking().unwrap();
+            let second = second.into_nonblocking().unwrap();
+            assert!(matches!(first.io, NbIo::Tcp(_)));
+            assert_eq!(first.peer, client_fingerprint);
+            assert_eq!(first.binding.peer(), client_fingerprint);
+            (
+                first,
+                second,
+                data.into_nonblocking().err().map(|e| e.kind()),
+            )
+        });
+        let control = connect(&client, address, Channel::Control);
+        let _second = connect(&client, address, Channel::Control);
+        let _data = connect(&client, address, Channel::Data);
+        let (first, second, refused) = handle.join().unwrap();
+        assert_eq!(refused, Some(io::ErrorKind::InvalidInput));
+        assert_eq!(first.binding.peer(), client_fingerprint);
+        assert_eq!(control.peer_device().unwrap(), server_fingerprint);
+        let local = control.control_binding(Weak::new(), 1).unwrap();
+        assert_eq!(local.secret(), first.binding.secret());
+        assert_ne!(first.binding.secret(), second.binding.secret());
+        assert!(first.binding.generation() >= 1);
+        assert!(second.binding.generation() > first.binding.generation());
+        assert!(first.binding.is_alive());
+        let watcher = first.binding.clone();
+        let NbConnection { lifetime, .. } = first;
+        assert!(watcher.is_alive());
+        drop(lifetime);
+        assert!(!watcher.is_alive());
+        assert!(second.binding.is_alive());
+    }
+
+    #[test]
+    fn close_gracefully_is_bounded_and_ends_with_eof_for_the_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = TcpStream::connect_timeout(&address, TIMEOUT).unwrap();
+        let (socket, _) = listener.accept().unwrap();
+        let mut io = Io::new(Stream::Tcp(socket), TIMEOUT).unwrap();
+        // Silent peer: drain stops at ~250 ms, far below the setup budget.
+        let started = Instant::now();
+        io.close_gracefully();
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(200), "{elapsed:?}");
+        assert!(elapsed < Duration::from_secs(3), "{elapsed:?}");
+        let mut peer = peer;
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        assert_eq!(peer.read(&mut [0u8; 8]).unwrap(), 0);
     }
 }

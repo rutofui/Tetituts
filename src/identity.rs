@@ -33,6 +33,12 @@ impl Identity {
         fingerprint(&self.certificate)
     }
 
+    /// Kunci privat untuk konfigurasi TLS transport multi-peer (WS-10). Hanya di
+    /// dalam crate; tidak pernah ditulis ke luar selain lewat `credential_record`.
+    pub(crate) fn private_key(&self) -> rustls::pki_types::PrivateKeyDer<'static> {
+        self.key.clone_key().into()
+    }
+
     /// This record contains the private key and must stay in the credential store.
     pub fn credential_record(&self) -> Zeroizing<Vec<u8>> {
         let key = self.key.secret_pkcs8_der();
@@ -77,6 +83,12 @@ impl Identity {
 
     /// Confirm the peer certificate against a fingerprint obtained independently.
     /// The transport must subsequently prove possession of both private keys.
+    ///
+    /// Catatan (WS-10): ini jalur LAMA satu-peer (`Credentials`, verifier akar
+    /// tunggal, ALPN `control/2`/`data/1`). Jalur multi-peer memakai
+    /// `transport::{accept_any, connect_trusted, connect_pairing}` dengan
+    /// `trust::TrustStore`; pairing (`pair/1`) tidak memakai `Credentials`.
+    /// Dipertahankan kompatibel-sumber sampai dihapus WS-80.
     pub fn credentials_for(
         &self,
         certificate: CertificateDer<'static>,
