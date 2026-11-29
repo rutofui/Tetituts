@@ -5,11 +5,13 @@
 //! `write_*` hanya bila `token == expect`; selain itu `ClipWriteError::Changed`.
 //! Penulisan lewat backend menandai `ours = true, sensitive = false`;
 //! perubahan eksternal menandai `ours = false`.
-//! `peek` untuk papan klip kosong melaporkan `ClipKind::Text { bytes: 0 }`
-//! (`ClipKind` tidak punya varian kosong); pembeda sebenarnya ada di `read`.
+//! `peek` untuk papan klip kosong melaporkan `kind: None`. Teks berisi string
+//! kosong melaporkan `Some(ClipKind::Text { bytes: 0 })` (di kontrak berarti
+//! "ukuran tidak diketahui"; testkit selalu tahu ukuran, jadi 0 = benar-benar 0).
+//! `caps()` bawaan `{ text: true, files: true }`, dapat diubah lewat `ClipHandle`.
 
 use super::lock;
-use crate::ports::{ClipContent, ClipMeta, ClipRead, ClipWriteError, ClipboardBackend};
+use crate::ports::{ClipCaps, ClipContent, ClipMeta, ClipRead, ClipWriteError, ClipboardBackend};
 use crate::proto::ClipKind;
 use std::io;
 use std::path::PathBuf;
@@ -21,6 +23,7 @@ struct State {
     sensitive: bool,
     ours: bool,
     fail_io: bool,
+    caps: ClipCaps,
     writes: Vec<ClipContent>,
     peeks: u64,
     reads: u64,
@@ -46,9 +49,9 @@ pub struct ClipHandle {
     shared: Arc<Mutex<State>>,
 }
 
-fn kind_of(content: &ClipContent) -> ClipKind {
-    match content {
-        ClipContent::Empty => ClipKind::Text { bytes: 0 },
+fn kind_of(content: &ClipContent) -> Option<ClipKind> {
+    Some(match content {
+        ClipContent::Empty => return None,
         ClipContent::Text(t) => ClipKind::Text {
             bytes: t.len() as u32,
         },
@@ -60,7 +63,7 @@ fn kind_of(content: &ClipContent) -> ClipKind {
                 .map(|m| m.len())
                 .sum(),
         },
-    }
+    })
 }
 
 fn injected() -> io::Error {
@@ -88,6 +91,10 @@ impl MemoryClipboard {
                 sensitive: false,
                 ours: false,
                 fail_io: false,
+                caps: ClipCaps {
+                    text: true,
+                    files: true,
+                },
                 writes: Vec::new(),
                 peeks: 0,
                 reads: 0,
@@ -115,6 +122,10 @@ impl Default for MemoryClipboard {
 }
 
 impl ClipboardBackend for MemoryClipboard {
+    fn caps(&self) -> ClipCaps {
+        lock(&self.shared).caps
+    }
+
     fn change_token(&self) -> u64 {
         lock(&self.shared).token
     }
@@ -214,6 +225,11 @@ impl ClipHandle {
         lock(&self.shared).fail_io = fail;
     }
 
+    /// Atur `caps()` (di adaptor nyata hanya berubah saat start).
+    pub fn set_caps(&self, caps: ClipCaps) {
+        lock(&self.shared).caps = caps;
+    }
+
     pub fn token(&self) -> u64 {
         lock(&self.shared).token
     }
@@ -270,7 +286,7 @@ mod tests {
         let h = c.handle();
         h.set_sensitive(true);
         let m = c.peek().unwrap();
-        assert_eq!(m.kind, ClipKind::Text { bytes: 7 });
+        assert_eq!(m.kind, Some(ClipKind::Text { bytes: 7 }));
         assert!(m.sensitive && !m.ours);
         assert_eq!(h.read_count(), 0);
         assert_eq!(h.peek_count(), 1);
@@ -282,7 +298,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             c.peek().unwrap().kind,
-            ClipKind::Files { count: 1, total: 0 }
+            Some(ClipKind::Files { count: 1, total: 0 })
         );
     }
 
@@ -297,7 +313,43 @@ mod tests {
         assert!(c.clear_if_token(t).unwrap());
         assert_eq!(h.content(), ClipContent::Empty);
         assert_ne!(c.change_token(), t);
-        assert_eq!(c.peek().unwrap().kind, ClipKind::Text { bytes: 0 });
+        assert_eq!(c.peek().unwrap().kind, None);
+    }
+
+    #[test]
+    fn caps_default_and_settable() {
+        let (c, h) = MemoryClipboard::pair();
+        assert_eq!(
+            c.caps(),
+            ClipCaps {
+                text: true,
+                files: true
+            }
+        );
+        let wl = ClipCaps {
+            text: true,
+            files: false,
+        };
+        h.set_caps(wl);
+        assert_eq!(c.caps(), wl);
+        assert_eq!(
+            ClipCaps::default(),
+            ClipCaps {
+                text: false,
+                files: false
+            }
+        );
+    }
+
+    #[test]
+    fn none_is_distinct_from_text_size_zero() {
+        let (mut c, h) = MemoryClipboard::pair();
+        assert_eq!(c.peek().unwrap().kind, None);
+        let t = c.change_token();
+        c.write_text("", t).unwrap();
+        assert_eq!(c.peek().unwrap().kind, Some(ClipKind::Text { bytes: 0 }));
+        h.external_clear();
+        assert_eq!(c.peek().unwrap().kind, None);
     }
 
     #[test]

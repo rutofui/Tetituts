@@ -15,6 +15,10 @@
 //! `LeaseTiming` dan `LEASE_*_DEFAULT` juga tipe kontrak beku di sini (dipakai
 //! `RouteBook` WS-16), begitu pula `FocusView`/`FocusTarget` (dipakai `Router`
 //! WS-13). `engine::api` me-re-export semuanya dengan nama lama.
+//!
+//! Modul `crate::layout_doc::hexid` (`id32`, `id32_opt`, `id32_vec`, `id32_set`,
+//! `id32_map`) yang dipakai `#[serde(with = ...)]` di sini adalah bagian kontrak
+//! beku K-5/K-6 (tidak dipindah).
 #![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
@@ -382,6 +386,11 @@ pub enum Message {
         offer: OfferId,
     },
     /// (indeks entri tingkat atas di manifest, hasil), ≤ [`MAX_TRANSFER_ENTRIES`].
+    ///
+    /// `renamed` bersifat informatif. Kasus terburuk (10.000 × 255 B) melebihi
+    /// [`MAX_MSG_BYTES`], jadi pengirim WAJIB menyusun pesan ini lewat
+    /// [`transfer_done_bounded`] (membuang `renamed` dari entri paling belakang
+    /// sampai muat); penerima tidak boleh mengandalkan `renamed` selalu ada.
     TransferDone {
         offer: OfferId,
         #[serde(deserialize_with = "bounded::outcomes")]
@@ -423,6 +432,183 @@ impl Message {
                 | Message::Roster { .. }
         )
     }
+
+    /// Memeriksa SEMUA batas bidang yang ditegakkan decoder (`bounded::*`:
+    /// panjang string dalam byte, jumlah elemen koleksi, termasuk bidang
+    /// bersarang seperti `MonitorInfo::id`, `Origin::name`, `EntryWire::path`
+    /// dan `EntryOutcome::Published::renamed`). Pesan yang lolos `validate`
+    /// tidak akan ditolak decoder penerima karena batas bidang (K-D2, M-5).
+    /// Ukuran total (`MAX_INLINE_MSG_BYTES`/`MAX_MSG_BYTES`) diperiksa
+    /// terpisah oleh [`encode_msg_frame`] dan [`PartWriter`].
+    ///
+    /// Galat: `ErrorKind::InvalidInput` (kesalahan pengirim, bukan data masuk).
+    /// [`encode_msg_frame`] dan [`PartWriter::with_chunk`] memanggilnya;
+    /// [`encode`] generik TIDAK (infallible, dipakai juga untuk uji/pesan
+    /// sengaja berlebih), jadi jalur kirim wajib lewat dua fungsi itu.
+    pub fn validate(&self) -> io::Result<()> {
+        match self {
+            Message::Hello {
+                name,
+                monitors,
+                receive_label,
+                ..
+            } => {
+                check_str("Hello.name", name, MAX_NAME_BYTES)?;
+                check_monitors("Hello.monitors", monitors)?;
+                check_str("Hello.receive_label", receive_label, MAX_LABEL_BYTES)
+            }
+            Message::MonitorsChanged { monitors } => {
+                check_monitors("MonitorsChanged.monitors", monitors)
+            }
+            Message::Roster { peers } => {
+                check_len("Roster.peers", peers.len(), MAX_ROSTER)?;
+                for p in peers {
+                    check_str("Roster.peers.name", &p.name, MAX_NAME_BYTES)?;
+                    check_str(
+                        "Roster.peers.receive_label",
+                        &p.receive_label,
+                        MAX_LABEL_BYTES,
+                    )?;
+                }
+                Ok(())
+            }
+            Message::Identify { labels, .. } => {
+                check_len("Identify.labels", labels.len(), MAX_IDENTIFY_LABELS)
+            }
+            Message::ClipData { text, .. } => check_str("ClipData.text", text, MAX_CLIP_TEXT_BYTES),
+            Message::ClipOffer {
+                origin, payload, ..
+            } => {
+                check_str("ClipOffer.origin.name", &origin.name, MAX_NAME_BYTES)?;
+                match payload {
+                    ClipPayload::Text(t) => {
+                        check_str("ClipOffer.payload.text", t, MAX_CLIP_TEXT_BYTES)
+                    }
+                    ClipPayload::Files { .. } => Ok(()),
+                }
+            }
+            Message::TransferOffer {
+                origin,
+                entries,
+                hashes,
+                ..
+            } => {
+                check_str("TransferOffer.origin.name", &origin.name, MAX_NAME_BYTES)?;
+                check_len("TransferOffer.entries", entries.len(), MAX_TRANSFER_ENTRIES)?;
+                check_len("TransferOffer.hashes", hashes.len(), MAX_TRANSFER_ENTRIES)?;
+                for e in entries {
+                    check_str("TransferOffer.entries.path", &e.path, MAX_ENTRY_PATH_BYTES)?;
+                }
+                Ok(())
+            }
+            Message::TransferDone { entries, .. } => {
+                check_len("TransferDone.entries", entries.len(), MAX_TRANSFER_ENTRIES)?;
+                for (_, o) in entries {
+                    if let EntryOutcome::Published {
+                        renamed: Some(r), ..
+                    } = o
+                    {
+                        check_str("TransferDone.entries.renamed", r, MAX_RENAMED_BYTES)?;
+                    }
+                }
+                Ok(())
+            }
+            // Tanpa bidang berbatas (daftar eksplisit: varian baru memaksa
+            // keputusan di sini).
+            Message::PermsChanged { .. }
+            | Message::Ping { .. }
+            | Message::Pong { .. }
+            | Message::Bye { .. }
+            | Message::LeaseRequest { .. }
+            | Message::LeaseDenied { .. }
+            | Message::LeaseEnded { .. }
+            | Message::ClipAnnounce { .. }
+            | Message::ClipFetch { .. }
+            | Message::ClipResult { .. }
+            | Message::TransferRequest { .. }
+            | Message::TransferAnswer { .. }
+            | Message::TransferCancel { .. }
+            | Message::TransferVerified { .. }
+            | Message::DragBegin { .. }
+            | Message::DragEnd { .. } => Ok(()),
+        }
+    }
+}
+
+fn over(field: &str, got: usize, max: usize, unit: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("{field}: {got} {unit} exceeds limit {max}"),
+    )
+}
+
+fn check_str(field: &str, s: &str, max: usize) -> io::Result<()> {
+    if s.len() > max {
+        return Err(over(field, s.len(), max, "bytes"));
+    }
+    Ok(())
+}
+
+fn check_len(field: &str, n: usize, max: usize) -> io::Result<()> {
+    if n > max {
+        return Err(over(field, n, max, "elements"));
+    }
+    Ok(())
+}
+
+fn check_monitors(field: &str, monitors: &[MonitorInfo]) -> io::Result<()> {
+    check_len(field, monitors.len(), MAX_MONITORS)?;
+    for m in monitors {
+        check_str("MonitorInfo.id", &m.id, MAX_MONITOR_ID_BYTES)?;
+    }
+    Ok(())
+}
+
+fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Susun `TransferDone` yang PASTI muat di [`MAX_MSG_BYTES`] (K-D1). Bentuk K-2
+/// tidak berubah; `renamed` bersifat informatif. Bila hasil encode melebihi
+/// batas, `renamed` entri PALING BELAKANG dibuang (jadi `None`) satu per satu
+/// sampai muat; entri awal mempertahankan `renamed`. Pesan yang sudah muat tidak
+/// diubah sama sekali. Biaya O(n): ukuran dihitung per entri, tanpa encode ulang.
+///
+/// Pengirim `TransferDone` WAJIB memakai helper ini; penerima tidak boleh
+/// mengandalkan `renamed` selalu ada. Jumlah entri > [`MAX_TRANSFER_ENTRIES`]
+/// bukan urusan helper ini (ditolak [`Message::validate`]).
+pub fn transfer_done_bounded(offer: OfferId, mut entries: Vec<(u32, EntryOutcome)>) -> Message {
+    // Kerangka tanpa entri; prefiks jumlah 0 (1 byte) diganti varint jumlah asli.
+    let empty = Message::TransferDone {
+        offer,
+        entries: Vec::new(),
+    };
+    let base = encode(&empty).len() - 1 + varint_len(entries.len() as u64);
+    let mut total = base;
+    for e in &entries {
+        total += postcard::to_stdvec(e)
+            .expect("entry serialization is infallible")
+            .len();
+    }
+    if total > MAX_MSG_BYTES {
+        for (_, outcome) in entries.iter_mut().rev() {
+            if let EntryOutcome::Published { renamed } = outcome {
+                if let Some(r) = renamed.take() {
+                    // tag Option (1 byte) tetap; panjang varint + isi hilang.
+                    total -= varint_len(r.len() as u64) + r.len();
+                    if total <= MAX_MSG_BYTES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    Message::TransferDone { offer, entries }
 }
 
 // ---------------------------------------------------------------- batas decoder
@@ -609,9 +795,9 @@ pub(crate) fn decode_limited<T: serde::de::DeserializeOwned>(
     Ok(value)
 }
 
-/// Encode postcard. Tidak memeriksa batas bidang (itu tugas decoder lawan);
+/// Encode postcard. Tidak memeriksa batas bidang maupun ukuran (infallible);
 /// pemanggil yang mengirim memakai [`encode_msg_frame`] / [`PartWriter`] yang
-/// memeriksa ukuran.
+/// memanggil [`Message::validate`] dan memeriksa ukuran.
 pub fn encode(msg: &Message) -> Vec<u8> {
     postcard::to_stdvec(msg).expect("Message serialization is infallible")
 }
@@ -627,7 +813,10 @@ pub fn decode(bytes: &[u8]) -> io::Result<Message> {
 
 /// Isi frame tag 6 (`Msg`): satu pesan terenkode, <= [`MAX_INLINE_MSG_BYTES`].
 /// Galat bila lebih besar (kirim lewat [`PartWriter`]).
+///
+/// Memanggil [`Message::validate`] lebih dulu (galat `InvalidInput`).
 pub fn encode_msg_frame(msg: &Message) -> io::Result<Vec<u8>> {
+    msg.validate()?;
     let bytes = encode(msg);
     if bytes.len() > MAX_INLINE_MSG_BYTES {
         return Err(invalid(format!(
@@ -692,7 +881,8 @@ pub fn decode_part(body: &[u8]) -> io::Result<PartFrame<'_>> {
 ///
 /// `new` menolak: pesan yang `!allowed_in_part()`, hasil encode kosong atau
 /// lebih dari [`MAX_MSG_BYTES`] (mis. `TransferDone` 10.000 entri dengan `renamed`
-/// terpanjang), ukuran potongan 0 atau > [`MAX_PART_BYTES`].
+/// terpanjang), ukuran potongan 0 atau > [`MAX_PART_BYTES`], dan pesan yang gagal
+/// [`Message::validate`] (`InvalidInput`).
 #[derive(Debug)]
 pub struct PartWriter {
     stream: u32,
@@ -720,6 +910,7 @@ impl PartWriter {
         if !msg.allowed_in_part() {
             return Err(invalid("message kind is not allowed in Part"));
         }
+        msg.validate()?;
         let data = encode(msg);
         if data.is_empty() || data.len() > MAX_MSG_BYTES {
             return Err(invalid(format!(
@@ -945,6 +1136,7 @@ pub enum FocusView {
 #[serde(tag = "type", content = "peer", rename_all = "snake_case")]
 pub enum FocusTarget {
     Local,
+    // `layout_doc::hexid` (id32, id32_opt, id32_vec, id32_set, id32_map) = kontrak beku K-5/K-6.
     Peer(#[serde(with = "crate::layout_doc::hexid::id32")] DeviceId),
 }
 
@@ -1592,8 +1784,8 @@ mod tests {
 
     #[test]
     fn worst_case_transfer_done_exceeds_msg_limit() {
-        // CACAT KONTRAK (catat untuk WS-04): 10.000 entri dengan renamed 255 byte
-        // melebihi MAX_MSG_BYTES, jadi pengirim tidak dapat mengirimnya.
+        // 10.000 entri dengan renamed 255 byte melebihi MAX_MSG_BYTES; pengirim
+        // memakai `transfer_done_bounded` (K-D1, diuji di tests/proto_bounds.rs).
         let m = Message::TransferDone {
             offer: [0; 16],
             entries: vec![
@@ -1608,6 +1800,19 @@ mod tests {
         };
         assert!(encode(&m).len() > MAX_MSG_BYTES);
         assert!(PartWriter::new(1, &m).is_err());
+        let Message::TransferDone { offer, entries } = m else {
+            unreachable!()
+        };
+        let b = transfer_done_bounded(offer, entries);
+        assert!(encode(&b).len() <= MAX_MSG_BYTES);
+        assert!(PartWriter::new(1, &b).is_ok());
+    }
+
+    #[test]
+    fn validate_accepts_all_samples() {
+        for m in samples() {
+            m.validate().unwrap();
+        }
     }
 
     fn frame(stream: u32, index: u32, total: u32, chunk: &[u8]) -> Vec<u8> {

@@ -8,6 +8,14 @@
 //! Mode penghalang (`caps.barriers`): aktivasi didaftarkan lewat
 //! `SourceHandle::arm_activation(rev, ...)` dan baru dikirim bila tes memicu
 //! `fire(rev)` atau bila `set_barriers(rev, ..)` dipanggil dengan rev itu.
+//! Chord yang berlaku di-reset ke `Chord::default()` pada tiap `start`. Bila
+//! skrip/`emit` memancarkan `Captured::Chord(_)` saat mode terakhir `Suppress`,
+//! sumber mencatat turun ke `CaptureMode::Observe` di `modes` (gagal-terbuka,
+//! seperti capture sungguhan).
+//!
+//! Overflow (`ForceReason::Overflow`) tidak ditiru: antrean penuh hanya
+//! menumpuk di `backlog` (aturan antrean penuh: lihat `ports::InputSource`).
+//!
 //! `release(Some(a), ..)` untuk aktivasi yang bukan aktivasi terakhir yang
 //! dikirim diabaikan dan dicatat di `ignored_releases`.
 
@@ -47,6 +55,14 @@ struct State {
 
 impl State {
     /// Kirim sebanyak mungkin tanpa memblokir. Mengembalikan jumlah terkirim.
+    /// Capture sungguhan turun ke `Observe` sendiri saat chord terdeteksi
+    /// dalam `Suppress`; tiru dengan mencatatnya di `modes` saat terkirim.
+    fn note_sent(&mut self, ev: &Captured) {
+        if matches!(ev, Captured::Chord(_)) && self.modes.last() == Some(&CaptureMode::Suppress) {
+            self.modes.push(CaptureMode::Observe);
+        }
+    }
+
     fn flush(&mut self) -> usize {
         let Some(tx) = self.tx.clone() else { return 0 };
         let mut sent = 0;
@@ -54,6 +70,7 @@ impl State {
             match tx.try_send(ev) {
                 Ok(()) => {
                     sent += 1;
+                    self.note_sent(&ev);
                     if let Captured::Activated { activation, .. } = ev {
                         self.current_activation = Some(activation);
                     }
@@ -172,6 +189,7 @@ impl InputSource for ScriptedSource {
         let mut s = lock(&self.shared);
         s.starts += 1;
         s.stopped = false;
+        s.chords.clear();
         s.tx = Some(events);
         let script = std::mem::take(&mut s.script);
         s.outbox.extend(script);
@@ -345,12 +363,14 @@ impl SourceHandle {
         lock(&self.shared).current_activation
     }
 
-    /// Riwayat `set_chord` yang diterima (chord tidak sah ditolak, tidak dicatat).
+    /// Riwayat `set_chord` yang diterima sejak `start` terakhir (direset tiap
+    /// `start`; chord tidak sah ditolak, tidak dicatat).
     pub fn chords(&self) -> Vec<Chord> {
         lock(&self.shared).chords.clone()
     }
 
-    /// Chord yang berlaku: terakhir diterima, atau `Chord::default()` (K-3).
+    /// Chord yang berlaku: terakhir diterima sejak `start` terakhir, atau
+    /// `Chord::default()` (K-3; setelah `start` ulang kembali ke bawaan).
     pub fn current_chord(&self) -> Chord {
         lock(&self.shared)
             .chords
@@ -513,6 +533,52 @@ mod tests {
         assert_eq!(h.barrier_history(), vec![(1, vec![bar])]);
         h.emit(Captured::Stopped(StopReason::Fatal));
         assert_eq!(rx.try_recv().unwrap(), Captured::Stopped(StopReason::Fatal));
+    }
+
+    #[test]
+    fn start_resets_chord_to_default() {
+        let (mut src, h) = ScriptedSource::pair(SourceCaps::default(), Vec::new());
+        let (tx, _rx) = sync_channel(4);
+        let ctl = src.start(tx).unwrap();
+        let c = Chord {
+            meta: true,
+            key: "KeyQ".into(),
+            ..Chord::default()
+        };
+        ctl.set_chord(&c).unwrap();
+        assert_eq!(h.current_chord(), c);
+        ctl.stop();
+        let (tx, _rx2) = sync_channel(4);
+        let _ctl = src.start(tx).unwrap();
+        assert_eq!(h.current_chord(), Chord::default());
+        assert!(h.chords().is_empty());
+    }
+
+    #[test]
+    fn chord_in_suppress_drops_to_observe() {
+        let (mut src, h) = ScriptedSource::pair(
+            SourceCaps::default(),
+            vec![Captured::Chord(ChordAction::ReturnLocal)],
+        );
+        let (tx, rx) = sync_channel(4);
+        let ctl = src.start(tx).unwrap();
+        // Chord dalam Observe: tidak ada perubahan mode.
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Captured::Chord(ChordAction::ReturnLocal)
+        );
+        assert!(h.modes().is_empty());
+        ctl.set_mode(CaptureMode::Suppress).unwrap();
+        h.emit(Captured::Chord(ChordAction::ReturnLocal));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Captured::Chord(ChordAction::ReturnLocal)
+        );
+        assert_eq!(h.modes(), [CaptureMode::Suppress, CaptureMode::Observe]);
+        assert_eq!(h.last_mode(), Some(CaptureMode::Observe));
+        // Chord kedua dalam Observe: tidak menambah catatan.
+        h.emit(Captured::Chord(ChordAction::ReturnLocal));
+        assert_eq!(h.modes().len(), 2);
     }
 
     #[test]

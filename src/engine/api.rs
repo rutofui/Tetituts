@@ -8,14 +8,17 @@
 //! externally tagged (postcard) dibungkus tipe view di sini.
 //!
 //! Tafsiran yang dipilih (K-4/K-5 ambigu), semuanya boleh diubah Opus:
-//! - `attempt` dan `req` adalah penghitung `u64` (angka JSON, selalu < 2^53),
-//!   bukan pengenal buram; engine menerbitkannya berurutan dari 1.
+//! - `attempt` dan `req` adalah penghitung `u64` (angka JSON, selalu < 2^53,
+//!   sudah dites), bukan pengenal buram; engine menerbitkannya berurutan dari 1.
+//!   Ini PENGECUALIAN SADAR terhadap kalimat K-5 "pengenal buram selalu string"
+//!   (K-D4); `OfferId`/`DeviceId` tetap string hex.
 //! - Varian `Reply` bermuatan memakai bidang bernama (`Attempt { attempt }`,
 //!   `Offer { offer }`) agar bentuk bertanda `type` sah; `Reply::Count` ditambah
 //!   (aditif) untuk `identify_monitors -> { count }`.
 //! - `EngineCommand` tidak ber-serde: lapisan `desktop/src/cmd_*.rs` memetakan
 //!   argumen IPC ke perintah. Tipe argumen kecil (`Endpoint`, `EntryAction`,
-//!   `FocusTarget`, `BroadcastMember`) ber-serde sesuai tabel K-5.
+//!   `ResolveAction` (argumen `transfer_resolve`), `FocusTarget`,
+//!   `BroadcastMember`) ber-serde sesuai tabel K-5.
 //! - `EngineEvent` hanya `Serialize` (`Notice.code` adalah `&'static str`).
 //! - `TransferState::Done.entries` memakai `Vec<EntryResult>` (objek
 //!   `{ entry, outcome }`) dengan `EntryOutcomeView` bertanda `type`.
@@ -371,6 +374,34 @@ pub enum EntryAction {
     Rename(String),
     Skip,
     Retry,
+}
+
+/// Argumen IPC `transfer_resolve` (K-D5): satu keputusan per entri yang gagal/
+/// konflik. JSON `{ "entry": "...", "action": { "type": "rename", "name": "x" } }`.
+/// `EngineCommand::TransferResolve` memakai `(String, EntryAction)`; pakai
+/// `From`/[`ResolveAction::into_pair`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveAction {
+    pub entry: String,
+    pub action: EntryAction,
+}
+
+impl ResolveAction {
+    pub fn into_pair(self) -> (String, EntryAction) {
+        (self.entry, self.action)
+    }
+}
+
+impl From<ResolveAction> for (String, EntryAction) {
+    fn from(r: ResolveAction) -> Self {
+        r.into_pair()
+    }
+}
+
+impl From<(String, EntryAction)> for ResolveAction {
+    fn from((entry, action): (String, EntryAction)) -> Self {
+        Self { entry, action }
+    }
 }
 
 /// Anggota Broadcast di IPC (`{ peer, monitor }`); `EngineCommand` memakai
@@ -1056,7 +1087,13 @@ impl<'a> HookCtx<'a> {
     pub fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError> {
         self.host.send(peer, msg)
     }
-    /// Rute dipilih `engine/net.rs`; hanya di klien TLS koneksi kendali.
+    /// Rute dipilih `engine/net.rs`. `Some` JIKA DAN HANYA JIKA perangkat ini
+    /// klien TLS koneksi kendali yang hidup untuk `peer` (pembuka `data/1`,
+    /// D-13; dua pengendali: sisi klien koneksi yang dipertahankan D-06).
+    /// Rute yang sedang tidak tersedia ditandai `DataDialer::open` yang gagal,
+    /// BUKAN `None`. Jadi `data_dialer(peer).is_some()` adalah predikat arah
+    /// "sisi ini pembuka kanal data untuk `peer`"; kait memakainya, bukan
+    /// `is_controller()` (review WS-04 ulang-1 B-1).
     pub fn data_dialer(&self, peer: DeviceId) -> Option<DataDialer> {
         self.host.data_dialer(peer)
     }

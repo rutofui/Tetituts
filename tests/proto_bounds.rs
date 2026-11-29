@@ -263,3 +263,391 @@ fn control_valid_decode_allocates_proportionally() {
     assert_eq!(r.unwrap(), m);
     assert!(used > THRESHOLD);
 }
+
+// ------------------------------------------------ Message::validate (K-D2, M-5)
+
+use std::io::ErrorKind;
+
+fn mon(id_len: usize) -> MonitorInfo {
+    MonitorInfo {
+        id: "m".repeat(id_len),
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+        scale_milli: 1000,
+        primary: false,
+    }
+}
+
+fn origin(name_len: usize) -> Origin {
+    Origin {
+        id: [1; 32],
+        name: "o".repeat(name_len),
+    }
+}
+
+fn hello(name: usize, monitors: usize, mon_id: usize, label: usize) -> Message {
+    Message::Hello {
+        version: PROTO_VERSION,
+        name: "n".repeat(name),
+        os: Os::Linux,
+        caps: Caps::empty(),
+        controller: false,
+        monitors: (0..monitors).map(|_| mon(mon_id)).collect(),
+        perms: Perms::default(),
+        receive_label: "l".repeat(label),
+    }
+}
+
+fn roster_entry(name: usize, label: usize) -> RosterEntry {
+    RosterEntry {
+        id: [2; 32],
+        name: "a".repeat(name),
+        files_receive: false,
+        receive_label: "b".repeat(label),
+    }
+}
+
+fn entry(path: usize) -> EntryWire {
+    EntryWire {
+        path: "p".repeat(path),
+        kind: EntryKindWire::File,
+        size: 1,
+    }
+}
+
+fn offer(name: usize, entries: usize, path: usize, hashes: usize) -> Message {
+    Message::TransferOffer {
+        offer: [3; 16],
+        origin: origin(name),
+        destination: [4; 32],
+        purpose: Purpose::Drop,
+        entries: (0..entries).map(|_| entry(path)).collect(),
+        hashes: vec![[0u8; 32]; hashes],
+    }
+}
+
+fn done(n: usize, renamed: usize) -> Message {
+    Message::TransferDone {
+        offer: [5; 16],
+        entries: (0..n)
+            .map(|i| {
+                (
+                    i as u32,
+                    EntryOutcome::Published {
+                        renamed: Some("r".repeat(renamed)),
+                    },
+                )
+            })
+            .collect(),
+    }
+}
+
+/// (nama bidang, pembangun(d)): d = 0 tepat di batas, d = 1 batas + 1.
+type Case = (&'static str, Box<dyn Fn(usize) -> Message>);
+
+fn cases() -> Vec<Case> {
+    let c = |l: &'static str, f: Box<dyn Fn(usize) -> Message>| (l, f);
+    vec![
+        c(
+            "Hello.name",
+            Box::new(|d| hello(MAX_NAME_BYTES + d, 0, 1, 1)),
+        ),
+        c(
+            "Hello.receive_label",
+            Box::new(|d| hello(1, 0, 1, MAX_LABEL_BYTES + d)),
+        ),
+        c(
+            "Hello.monitors",
+            Box::new(|d| hello(1, MAX_MONITORS + d, 1, 1)),
+        ),
+        c(
+            "Hello.monitors.id",
+            Box::new(|d| hello(1, 1, MAX_MONITOR_ID_BYTES + d, 1)),
+        ),
+        c(
+            "MonitorsChanged.monitors",
+            Box::new(|d| Message::MonitorsChanged {
+                monitors: (0..MAX_MONITORS + d).map(|_| mon(1)).collect(),
+            }),
+        ),
+        c(
+            "MonitorsChanged.monitors.id",
+            Box::new(|d| Message::MonitorsChanged {
+                monitors: vec![mon(MAX_MONITOR_ID_BYTES + d)],
+            }),
+        ),
+        c(
+            "Roster.peers",
+            Box::new(|d| Message::Roster {
+                peers: (0..MAX_ROSTER + d).map(|_| roster_entry(1, 1)).collect(),
+            }),
+        ),
+        c(
+            "Roster.peers.name",
+            Box::new(|d| Message::Roster {
+                peers: vec![roster_entry(MAX_NAME_BYTES + d, 1)],
+            }),
+        ),
+        c(
+            "Roster.peers.receive_label",
+            Box::new(|d| Message::Roster {
+                peers: vec![roster_entry(1, MAX_LABEL_BYTES + d)],
+            }),
+        ),
+        c(
+            "Identify.labels",
+            Box::new(|d| Message::Identify {
+                secs: 1,
+                labels: vec![(0, 1); MAX_IDENTIFY_LABELS + d],
+            }),
+        ),
+        c(
+            "ClipData.text",
+            Box::new(|d| Message::ClipData {
+                version: 1,
+                text: "t".repeat(MAX_CLIP_TEXT_BYTES + d),
+            }),
+        ),
+        c(
+            "ClipOffer.origin.name",
+            Box::new(|d| Message::ClipOffer {
+                version: 1,
+                origin: origin(MAX_NAME_BYTES + d),
+                explicit: false,
+                payload: ClipPayload::Files { offer: [0; 16] },
+            }),
+        ),
+        c(
+            "ClipOffer.payload.text",
+            Box::new(|d| Message::ClipOffer {
+                version: 1,
+                origin: origin(1),
+                explicit: false,
+                payload: ClipPayload::Text("t".repeat(MAX_CLIP_TEXT_BYTES + d)),
+            }),
+        ),
+        c(
+            "TransferOffer.origin.name",
+            Box::new(|d| offer(MAX_NAME_BYTES + d, 0, 1, 0)),
+        ),
+        c(
+            "TransferOffer.entries",
+            Box::new(|d| offer(1, MAX_TRANSFER_ENTRIES + d, 1, 0)),
+        ),
+        c(
+            "TransferOffer.entries.path",
+            Box::new(|d| offer(1, 1, MAX_ENTRY_PATH_BYTES + d, 0)),
+        ),
+        c(
+            "TransferOffer.hashes",
+            Box::new(|d| offer(1, 0, 1, MAX_TRANSFER_ENTRIES + d)),
+        ),
+        c(
+            "TransferDone.entries",
+            Box::new(|d| done(MAX_TRANSFER_ENTRIES + d, 0)),
+        ),
+        c(
+            "TransferDone.entries.renamed",
+            Box::new(|d| done(1, MAX_RENAMED_BYTES + d)),
+        ),
+    ]
+}
+
+/// Konsistensi validate <-> decoder untuk tiap bidang berbatas: tepat di batas
+/// lolos validate DAN decode(encode); batas + 1 ditolak validate (`InvalidInput`)
+/// DAN decoder.
+#[test]
+fn validate_matches_decoder_for_every_bounded_field() {
+    for (label, build) in cases() {
+        let at = build(0);
+        at.validate()
+            .unwrap_or_else(|e| panic!("{label}: at-limit rejected by validate: {e}"));
+        assert_eq!(
+            decode(&encode(&at)).unwrap(),
+            at,
+            "{label}: at-limit decode"
+        );
+
+        let over = build(1);
+        let e = over
+            .validate()
+            .expect_err(&format!("{label}: over-limit accepted by validate"));
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{label}");
+        assert!(
+            decode(&encode(&over)).is_err(),
+            "{label}: decoder accepted what validate rejects"
+        );
+    }
+}
+
+#[test]
+fn encoders_reject_over_limit_before_sending() {
+    // Hello dengan nama > batas: encode_msg_frame menolak (InvalidInput).
+    let bad = hello(MAX_NAME_BYTES + 1, 0, 1, 1);
+    let e = encode_msg_frame(&bad).unwrap_err();
+    assert_eq!(e.kind(), ErrorKind::InvalidInput);
+    // tepat di batas: diterima, lolos decode_msg_frame
+    let ok = hello(
+        MAX_NAME_BYTES,
+        MAX_MONITORS,
+        MAX_MONITOR_ID_BYTES,
+        MAX_LABEL_BYTES,
+    );
+    // 32 monitor x 64 byte id melebihi 16 KiB? tidak: ~2.5 KiB.
+    let frame = encode_msg_frame(&ok).unwrap();
+    assert_eq!(decode_msg_frame(&frame).unwrap(), ok);
+
+    // PartWriter: varian Part dengan bidang berlebih ditolak (InvalidInput).
+    for m in [
+        Message::ClipData {
+            version: 1,
+            text: "t".repeat(MAX_CLIP_TEXT_BYTES + 1),
+        },
+        offer(1, 1, MAX_ENTRY_PATH_BYTES + 1, 0),
+        offer(1, 0, 1, MAX_TRANSFER_ENTRIES + 1),
+        done(1, MAX_RENAMED_BYTES + 1),
+        Message::Roster {
+            peers: vec![roster_entry(MAX_NAME_BYTES + 1, 1)],
+        },
+    ] {
+        let e = PartWriter::new(1, &m).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+    }
+    let good = Message::ClipData {
+        version: 1,
+        text: "t".repeat(MAX_CLIP_TEXT_BYTES),
+    };
+    assert!(PartWriter::with_chunk(1, &good, MAX_PART_BYTES).is_ok());
+    // Clip* pada encode_msg_frame
+    let clip = Message::ClipOffer {
+        version: 1,
+        origin: origin(MAX_NAME_BYTES + 1),
+        explicit: false,
+        payload: ClipPayload::Files { offer: [0; 16] },
+    };
+    assert_eq!(
+        encode_msg_frame(&clip).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+// ------------------------------------------------ transfer_done_bounded (K-D1)
+
+fn entries_with(n: usize, renamed: usize) -> Vec<(u32, EntryOutcome)> {
+    match done(n, renamed) {
+        Message::TransferDone { entries, .. } => entries,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn transfer_done_bounded_small_case_unchanged() {
+    for entries in [
+        vec![],
+        entries_with(3, 10),
+        vec![
+            (0, EntryOutcome::Skipped),
+            (1, EntryOutcome::Failed),
+            (u32::MAX, EntryOutcome::Published { renamed: None }),
+        ],
+    ] {
+        let m = transfer_done_bounded([7; 16], entries.clone());
+        assert_eq!(
+            m,
+            Message::TransferDone {
+                offer: [7; 16],
+                entries
+            }
+        );
+    }
+}
+
+#[test]
+fn transfer_done_bounded_worst_case_fits_everywhere() {
+    let entries: Vec<_> = (0..MAX_TRANSFER_ENTRIES)
+        .map(|_| {
+            (
+                u32::MAX,
+                EntryOutcome::Published {
+                    renamed: Some("r".repeat(MAX_RENAMED_BYTES)),
+                },
+            )
+        })
+        .collect();
+    let raw = Message::TransferDone {
+        offer: [9; 16],
+        entries: entries.clone(),
+    };
+    assert!(
+        encode(&raw).len() > MAX_MSG_BYTES,
+        "premis: mentah melebihi batas"
+    );
+
+    let m = transfer_done_bounded([9; 16], entries);
+    let bytes = encode(&m);
+    assert!(bytes.len() <= MAX_MSG_BYTES);
+    m.validate().unwrap();
+    // terlalu besar untuk frame Msg inline (16 KiB), sah lewat Part
+    assert!(encode_msg_frame(&m).is_err());
+    let frames: Vec<_> = PartWriter::new(1, &m).unwrap().collect();
+    let mut r = PartReader::new();
+    let mut got = None;
+    for f in &frames {
+        got = r.push(f).unwrap();
+    }
+    assert_eq!(got.unwrap(), m);
+    assert_eq!(decode(&bytes).unwrap(), m);
+
+    // entri awal mempertahankan renamed, belakang dibuang; yang dibuang minimal
+    // (menambah kembali satu renamed pada entri tepat sebelum batas melampaui).
+    let Message::TransferDone { entries: out, .. } = &m else {
+        unreachable!()
+    };
+    assert_eq!(out.len(), MAX_TRANSFER_ENTRIES);
+    let first_none = out
+        .iter()
+        .position(|(_, o)| matches!(o, EntryOutcome::Published { renamed: None }))
+        .expect("sebagian renamed harus dibuang");
+    assert!(first_none > 0, "entri awal mempertahankan renamed");
+    assert!(out[..first_none]
+        .iter()
+        .all(|(_, o)| matches!(o, EntryOutcome::Published { renamed: Some(_) })));
+    assert!(out[first_none..]
+        .iter()
+        .all(|(_, o)| matches!(o, EntryOutcome::Published { renamed: None })));
+    // minimal: mengembalikan renamed entri first_none-1+1 (yang terakhir dibuang)
+    // membuat pesan melebihi batas.
+    let mut again = out.clone();
+    again[first_none] = (
+        u32::MAX,
+        EntryOutcome::Published {
+            renamed: Some("r".repeat(MAX_RENAMED_BYTES)),
+        },
+    );
+    assert!(
+        encode(&Message::TransferDone {
+            offer: [9; 16],
+            entries: again
+        })
+        .len()
+            > MAX_MSG_BYTES
+    );
+}
+
+#[test]
+fn transfer_done_bounded_only_strips_when_needed_and_keeps_other_variants() {
+    // Campuran dengan Skipped/Failed di belakang: renamed dibuang dari Published
+    // terakhir yang punya renamed; Skipped/Failed tetap.
+    let mut entries = entries_with(MAX_TRANSFER_ENTRIES - 2, MAX_RENAMED_BYTES);
+    entries.push((1, EntryOutcome::Skipped));
+    entries.push((2, EntryOutcome::Failed));
+    let m = transfer_done_bounded([1; 16], entries);
+    assert!(encode(&m).len() <= MAX_MSG_BYTES);
+    let Message::TransferDone { entries: out, .. } = m else {
+        unreachable!()
+    };
+    assert_eq!(out[out.len() - 2].1, EntryOutcome::Skipped);
+    assert_eq!(out[out.len() - 1].1, EntryOutcome::Failed);
+}

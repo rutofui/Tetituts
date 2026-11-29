@@ -4,6 +4,11 @@
 //! Semua koordinat port (`Captured::Pointer`, `Activated`, `Barrier`, `warp`,
 //! `release`) berada di ruang logis yang sama dengan `MonitorInfo` adaptor itu;
 //! konversi dari dan ke koordinat OS adalah kewajiban adaptor.
+//!
+//! Konvensi galat (semua port): `PermissionDenied` = izin OS hilang/ditolak
+//! (termasuk Secure Input); `Unsupported` = backend ini tidak bisa selamanya;
+//! `WouldBlock` = sementara tidak bisa, coba lagi (grab X sibuk, clipboard
+//! Windows sibuk); `InvalidInput` = argumen salah; selain itu `Other`.
 #![allow(dead_code)]
 
 use crate::lease::Input;
@@ -65,6 +70,16 @@ pub enum CaptureMode {
 /// `ScrollLock`, `Pause`. Adaptor membandingkan HID usage hasil
 /// [`Chord::key_usage`] dengan HID usage tuts yang ditekan (`Control::Key`,
 /// K-1), sehingga tidak ada tabel nama per adaptor.
+///
+/// Aturan pencocokan (D-17; sama untuk keempat adaptor capture, lewat
+/// [`Chord::matches`]): chord cocok pada `Down` tuts `key` saat himpunan
+/// modifier yang sedang tertahan SAMA PERSIS dengan modifier chord
+/// (ctrl/alt/shift/meta, tanpa memandang sisi kiri/kanan). Himpunan lebih
+/// besar (mis. Ctrl+Option+Shift+Cmd+Esc terhadap bawaan) maupun lebih kecil
+/// TIDAK cocok. Setelah cocok, `Down`, auto-repeat, dan `Up` tuts `key` itu
+/// ditelan (tidak diteruskan ke mana pun, tidak dikirim sebagai `Input`);
+/// modifier yang sudah terkirim ke tujuan dilepas lewat aturan pelepasan
+/// sesi (WS-13). Chord tak sah (`!is_valid()`) tidak pernah cocok.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chord {
@@ -88,7 +103,37 @@ impl Default for Chord {
     }
 }
 
+/// Himpunan modifier yang tertahan, tanpa sisi kiri/kanan. Adaptor mengisinya
+/// dari status modifier OS/event (Control, Option/Alt, Shift, Command/Win/Super)
+/// untuk [`Chord::matches`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ChordMods {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
 impl Chord {
+    /// Modifier chord sebagai [`ChordMods`].
+    pub fn mods(&self) -> ChordMods {
+        ChordMods {
+            ctrl: self.ctrl,
+            alt: self.alt,
+            shift: self.shift,
+            meta: self.meta,
+        }
+    }
+
+    /// Fungsi murni pencocokan untuk adaptor capture: `true` bila chord sah,
+    /// `usage` (HID usage tuts yang ditekan, K-1) sama dengan [`Chord::key_usage`],
+    /// dan `held` SAMA PERSIS dengan [`Chord::mods`] (bukan superset/subset).
+    /// Dipanggil pada `Down` tuts non-modifier; pemanggil juga menelan
+    /// auto-repeat dan `Up` tuts itu setelah cocok.
+    pub fn matches(&self, held: ChordMods, usage: u16) -> bool {
+        self.is_valid() && held == self.mods() && self.key_usage() == Some(usage)
+    }
+
     /// HID usage (halaman keyboard 0x07) untuk `key`, atau `None` bila nama
     /// tidak ada dalam kosakata.
     pub fn key_usage(&self) -> Option<u16> {
@@ -162,13 +207,17 @@ fn key_name_usage(name: &str) -> Option<u16> {
 }
 
 /// macOS/Windows/X11: `(true, false)`; Wayland: `(false, true)`.
+/// `(false, false)` = tidak ada sumber: engine tidak mengiklankan
+/// `CONTROL_SOURCE` dan `InputSource::start` → `Err(Unsupported)` (komponen nol
+/// K-8, Wayland tanpa portal).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SourceCaps {
     pub pointer_observe: bool,
     pub barriers: bool,
 }
 
-/// Segmen tepi, koordinat logis lokal.
+/// Segmen tepi, koordinat logis lokal. `id >= 1` (0 tidak sah) dan segmen
+/// sejajar sumbu (`x1 == x2` atau `y1 == y2`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Barrier {
     pub id: u32,
@@ -178,11 +227,16 @@ pub struct Barrier {
     pub y2: i32,
 }
 
+/// Capture HANYA mengirim `Captured::Chord(ChordAction::ReturnLocal)` saat chord
+/// terdeteksi. Router yang menafsirkannya: bila sedang Broadcast → akhiri
+/// Broadcast dan kembali lokal; selain itu → kembali lokal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChordAction {
-    /// Kembalikan fokus ke perangkat lokal.
+    /// Satu-satunya nilai yang dikirim adaptor capture. "Akhiri Broadcast
+    /// (bila sedang) dan kembali lokal."
     ReturnLocal,
-    /// Lepas Broadcast.
+    /// Cadangan: TIDAK dikirim adaptor capture (varian dipertahankan demi
+    /// bentuk enum yang beku).
     StopBroadcast,
 }
 
@@ -192,6 +246,10 @@ pub enum ForceReason {
     TapTimeout,
     CompositorReleased,
     Watchdog,
+    /// Antrean `SyncSender<Captured>` macet melewati ambang (mis. 250 ms):
+    /// adaptor turun ke `Observe` lalu mengirim `ForceLocal(Overflow)`; sumber
+    /// tetap hidup. Aturan antrean penuh: lihat [`InputSource`].
+    Overflow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,7 +260,8 @@ pub enum StopReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Captured {
-    /// `Motion` = delta mentah.
+    /// `Motion` = delta mentah. Sumber TIDAK PERNAH mengirim `Input::MoveTo`
+    /// (tipe `Input` mengizinkannya, kontrak sumber tidak).
     Input {
         input: Input,
         at: Instant,
@@ -213,7 +272,9 @@ pub enum Captured {
         y: i32,
         at: Instant,
     },
-    /// Hanya bila `barriers`; `activation` = id buram dari compositor.
+    /// Hanya bila `barriers`. `rev` = `rev` pada `set_barriers` terakhir yang
+    /// berhasil; `activation` = id aktivasi compositor (u32) diperlebar ke u64,
+    /// buram bagi engine.
     Activated {
         rev: u32,
         activation: u64,
@@ -228,34 +289,66 @@ pub enum Captured {
     Stopped(StopReason),
 }
 
+/// Aturan antrean (`SyncSender<Captured>`): callback tap/hook/utas capture
+/// memakai `try_send` dan TIDAK PERNAH memblokir (tap/hook timeout menonaktifkan
+/// tap; memblokir utas capture membuat chord tak terdeteksi dan pengguna
+/// terkunci). Bila penuh: `Motion`/`Scroll`/`Pointer` digabung (delta
+/// dijumlahkan) di akumulator lokal; `Down`/`Up`/`Chord`/`ForceLocal`/`Stopped`
+/// tidak boleh dibuang. Bila backlog esensial melewati ambang, adaptor turun ke
+/// `Observe` dan melapor `ForceLocal(ForceReason::Overflow)`.
 pub trait InputSource: Send {
+    /// `SourceCaps` semua `false` = tidak ada sumber (lihat [`SourceCaps`]).
     fn caps(&self) -> SourceCaps;
+    /// Boleh memblokir sampai dialog izin selesai (Wayland/portal); engine
+    /// memanggilnya dari pekerja, bukan dari loop engine. Gagal:
+    /// `PermissionDenied` (izin ditolak), `Unsupported` (tanpa sumber), atau `Other`.
     fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>>;
 }
 
 pub trait CaptureControl: Send {
-    /// `Suppress` dapat ditolak (mis. SecureInput).
+    /// `Suppress` dapat ditolak (mis. SecureInput: `PermissionDenied`/`WouldBlock`;
+    /// grab X sibuk: `WouldBlock`). Backend `barriers` (Wayland): `Suppress` tanpa
+    /// aktivasi aktif → `Err(Unsupported)`, dengan aktivasi aktif → `Ok`;
+    /// `Observe` saat aktivasi aktif ≡ `release(aktivasi sekarang, None)`.
+    /// Backend `pointer_observe`: kembali ke lokal = `set_mode(Observe)` lalu `warp(at)`.
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()>;
-    /// Tanpa efek bila `!barriers`.
+    /// Tanpa efek bila `!barriers`. Semua-atau-tidak: bila sebagian segmen gagal
+    /// di compositor → `Err(InvalidInput)` (pesan memuat id) dan himpunan lama
+    /// tidak berlaku. `Barrier.id >= 1`, segmen sejajar sumbu.
     fn set_barriers(&self, rev: u32, barriers: &[Barrier]) -> io::Result<()>;
     /// Kembalikan input ke lokal; pelepasan untuk aktivasi lama diabaikan.
+    /// Backend `pointer_observe`: `release(None, at)` ≡ `set_mode(Observe)` +
+    /// `warp(at)`, idempoten. Backend `barriers`: `Release(activation, at)`.
     fn release(&self, activation: Option<u64>, at: Option<(i32, i32)>) -> io::Result<()>;
+    /// Engine memanggilnya HANYA bila `caps().pointer_observe`; backend
+    /// `barriers` → `Err(Unsupported)`.
     fn warp(&self, x: i32, y: i32) -> io::Result<()>;
-    /// Tuts/tombol fisik masih tertahan, dibaca dari OS (bukan dari event yang terlihat).
+    /// Tuts/tombol fisik masih tertahan, dibaca dari OS (bukan dari event yang
+    /// terlihat). Pengecualian Wayland: OS tak punya keadaan fisik global, jadi
+    /// dipakai keadaan terlacak dari event sejak aktivasi; saat tak aktif `Ok(false)`.
     fn any_held(&self) -> io::Result<bool>;
-    /// Atur chord darurat (D-17, D-20). Sejak `start` sampai panggilan pertama,
-    /// capture memakai `Chord::default()`, jadi mode tahan tidak pernah tanpa
-    /// chord. Engine memanggilnya setelah tiap `start` berhasil dan saat
-    /// `UpdateSettings` mengubah chord. Chord tidak sah (`!Chord::is_valid()`)
-    /// → `Err(InvalidInput)` dan chord lama tetap berlaku.
+    /// Atur chord darurat (D-17, D-20). Chord yang berlaku di-reset ke
+    /// `Chord::default()` pada tiap `start` dan bertahan sampai `set_chord`
+    /// berikutnya, jadi mode tahan tidak pernah tanpa chord. Engine
+    /// memanggilnya setelah tiap `start` berhasil dan saat `UpdateSettings`
+    /// mengubah chord. Chord tidak sah (`!Chord::is_valid()`) →
+    /// `Err(InvalidInput)` dan chord lama tetap berlaku.
+    /// Pencocokan: [`Chord::matches`] (modifier tertahan SAMA PERSIS; `Down`,
+    /// auto-repeat, dan `Up` tuts chord ditelan; modifier yang sudah terkirim
+    /// dilepas lewat aturan pelepasan sesi WS-13).
     /// Saat chord terdeteksi dalam `Suppress`, capture sendiri (gagal-terbuka,
-    /// tanpa menunggu router) turun ke `Observe`, tidak meneruskan tuts chord ke
-    /// mana pun, lalu mengirim `Captured::Chord(ChordAction::ReturnLocal)`.
+    /// tanpa menunggu router) turun ke `Observe`, menelan tuts chord, lalu
+    /// mengirim `Captured::Chord(ChordAction::ReturnLocal)` (hanya nilai itu).
+    /// Deteksi WAJIB dalam `Suppress`; dalam `Observe` opsional (macOS tanpa tap
+    /// keyboard tidak mendeteksi; Wayland tanpa event tidak mendeteksi). Bila
+    /// terdeteksi dalam `Observe`, hanya `Chord(ReturnLocal)` yang dikirim.
     fn set_chord(&self, chord: &Chord) -> io::Result<()>;
     /// Watchdog (D-20 "opsional", K-9 `TETITUTS_CAPTURE_MAX_SECS`): batas lama
     /// satu periode `Suppress` berturut, dihitung dari awal periode. Terlampaui →
     /// capture sendiri turun ke `Observe` lalu mengirim
-    /// `Captured::ForceLocal(ForceReason::Watchdog)`. `None` = mati (bawaan).
+    /// `Captured::ForceLocal(ForceReason::Watchdog)`. `None` = mati (bawaan,
+    /// juga sejak tiap `start`). Nilai berasal dari
+    /// `DevHooks.capture_max_secs`/`TETITUTS_CAPTURE_MAX_SECS`, diserahkan engine.
     fn set_watchdog(&self, max: Option<Duration>) -> io::Result<()>;
     fn stop(self: Box<Self>);
 }
@@ -264,6 +357,8 @@ pub trait CaptureControl: Send {
 
 pub trait MonitorProvider: Send {
     fn monitors(&self) -> io::Result<Vec<MonitorInfo>>;
+    /// Dipanggil sekali per adaptor. Tanpa "unwatch": adaptor berhenti saat
+    /// `send` gagal (penerima di-drop). Kejadian beruntun digabung (debounce).
     fn watch(&self, changed: Sender<()>);
 }
 
@@ -276,11 +371,25 @@ pub enum ClipContent {
     Files(Vec<PathBuf>),
 }
 
-/// Tanpa isi.
+/// Kemampuan clipboard backend. Dipakai engine untuk bit `CLIP_TEXT`/`CLIP_FILES`
+/// di `Hello.caps`. Komponen nol (K-8): `ClipCaps::default()` (semua `false`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClipCaps {
+    pub text: bool,
+    pub files: bool,
+}
+
+/// Tanpa isi. Bila clipboard tidak tersedia, `change_token()` konstan `0`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipMeta {
     pub token: u64,
-    pub kind: ClipKind,
+    /// `None` = clipboard kosong ATAU jenis tidak didukung (gambar, RTF saja):
+    /// tidak diumumkan, tetapi token tetap berubah sehingga "salinan lokal baru"
+    /// membatalkan penerapan (D-12). Bila teks dan berkas ada bersamaan (Finder),
+    /// `Files` didahulukan atas `Text`. `Some(Text { bytes: 0 })` BUKAN "teks
+    /// kosong" melainkan "teks, ukuran tidak diketahui tanpa membaca isi"
+    /// (selaras `proto::ClipKind`); teks kosong tidak dibedakan dan tidak diumumkan.
+    pub kind: Option<ClipKind>,
     pub sensitive: bool,
     pub ours: bool,
 }
@@ -303,12 +412,18 @@ pub enum ClipWriteError {
 }
 
 pub trait ClipboardBackend: Send {
+    /// Kemampuan statis untuk `Hello.caps` (`CLIP_TEXT`/`CLIP_FILES`). Tanpa
+    /// metode bawaan agar tak ada implementor yang lupa. Nilai hanya boleh
+    /// berubah saat `start`/inisialisasi adaptor, bukan di tengah sesi.
+    fn caps(&self) -> ClipCaps;
     fn change_token(&self) -> u64;
     /// Jenis dan penanda saja; tidak membaca isi (dipakai pemantau).
     fn peek(&self) -> io::Result<ClipMeta>;
     /// Isi; hanya saat `ClipFetch` atau penulisan yang butuh pembanding.
     fn read(&self) -> io::Result<ClipRead>;
     /// Tulis hanya bila token == expect (jaminan per backend, D-12); kembalikan token baru.
+    /// `ClipWriteError::Io(WouldBlock)` = clipboard sibuk (Windows): engine
+    /// mencoba ulang pada siklus polling berikutnya, bukan `Changed`.
     fn write_text(&mut self, text: &str, expect: u64) -> Result<u64, ClipWriteError>;
     fn write_files(&mut self, paths: &[PathBuf], expect: u64) -> Result<u64, ClipWriteError>;
     fn clear_if_token(&mut self, token: u64) -> io::Result<bool>;
@@ -325,6 +440,7 @@ pub enum SessionEvent {
 }
 
 pub trait SessionWatch: Send {
+    /// Dipanggil sekali per adaptor; berhenti saat `send` gagal (penerima di-drop).
     fn watch(&self, events: Sender<SessionEvent>);
 }
 
@@ -377,6 +493,8 @@ impl PermStatus {
 
 pub trait OsPermissions: Send {
     fn status(&self) -> PermStatus;
+    /// Asinkron: memicu dialog/permintaan lalu kembali segera; hasilnya dibaca
+    /// dengan memoll `status()`.
     fn request(&self, which: PermKind) -> io::Result<()>;
 }
 
@@ -413,6 +531,7 @@ pub trait BleTransport: Send {
 // ---------------------------------------------------------------- kumpulan adaptor
 
 pub struct Adapters {
+    /// `SinkCaps` semua `false` = tidak ada tujuan (tanpa `CONTROL_TARGET`).
     pub sink: Box<dyn InputSink>,
     pub source: Box<dyn InputSource>,
     pub monitors: Box<dyn MonitorProvider>,
@@ -503,6 +622,49 @@ mod tests {
         ] {
             assert_eq!(u(bad), None, "{bad}");
         }
+    }
+
+    fn mods(ctrl: bool, alt: bool, shift: bool, meta: bool) -> ChordMods {
+        ChordMods {
+            ctrl,
+            alt,
+            shift,
+            meta,
+        }
+    }
+
+    #[test]
+    fn chord_matches_exact_modifiers_and_key() {
+        let c = Chord::default();
+        assert_eq!(c.mods(), mods(true, true, true, false));
+        assert!(c.matches(mods(true, true, true, false), 0x29));
+        // superset (Ctrl+Opt+Shift+Cmd+Esc) tidak cocok
+        assert!(!c.matches(mods(true, true, true, true), 0x29));
+        // subset tidak cocok
+        assert!(!c.matches(mods(true, true, false, false), 0x29));
+        assert!(!c.matches(ChordMods::default(), 0x29));
+        // modifier berbeda, jumlah sama
+        assert!(!c.matches(mods(true, true, false, true), 0x29));
+        // tuts lain
+        assert!(!c.matches(mods(true, true, true, false), 0x2A));
+    }
+
+    #[test]
+    fn invalid_chord_never_matches() {
+        let bad_key = Chord {
+            key: "Nope".into(),
+            ..Chord::default()
+        };
+        assert!(!bad_key.matches(bad_key.mods(), 0x29));
+        let no_mods = Chord {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            key: "Escape".into(),
+        };
+        assert!(!no_mods.is_valid());
+        assert!(!no_mods.matches(ChordMods::default(), 0x29));
     }
 
     #[test]
