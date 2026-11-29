@@ -515,6 +515,30 @@ fn snapshot_replies_and_error() {
 }
 
 #[test]
+fn snapshot_resolve_action_arg() {
+    let a = ResolveAction {
+        entry: "docs/laporan.txt".into(),
+        action: EntryAction::Rename("laporan (2).txt".into()),
+    };
+    check_snapshot("arg_resolve_action.json", &render(&a));
+    let back: ResolveAction = serde_json::from_value(to_json(&a)).unwrap();
+    assert_eq!(back, a);
+    assert_eq!(
+        to_json(&a),
+        serde_json::json!({
+            "entry": "docs/laporan.txt",
+            "action": { "type": "rename", "name": "laporan (2).txt" }
+        })
+    );
+    let pair: (String, EntryAction) = a.clone().into();
+    assert_eq!(pair, ("docs/laporan.txt".into(), a.action.clone()));
+    assert_eq!(ResolveAction::from(pair), a);
+    let skip: ResolveAction =
+        serde_json::from_str(r#"{"entry":"x","action":{"type":"skip"}}"#).unwrap();
+    assert_eq!(skip.into_pair(), ("x".to_string(), EntryAction::Skip));
+}
+
+#[test]
 fn snapshot_state_round_trips() {
     let st = app_state();
     let back: AppState = serde_json::from_value(to_json(&st)).unwrap();

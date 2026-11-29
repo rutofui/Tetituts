@@ -1,0 +1,7 @@
+{
+  "entry": "docs/laporan.txt",
+  "action": {
+    "type": "rename",
+    "name": "laporan (2).txt"
+  }
+}

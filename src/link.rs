@@ -49,6 +49,10 @@ impl ControlBinding {
     pub fn is_alive(&self) -> bool {
         self.lifetime.strong_count() > 0
     }
+    /// Klon `Weak` token umur (tidak memperpanjang umur sesi).
+    pub(crate) fn lifetime(&self) -> Weak<()> {
+        self.lifetime.clone()
+    }
     /// Rahasia hanya untuk menghitung bukti; tidak pernah dikirim.
     pub fn secret(&self) -> &[u8; 32] {
         &self.secret
