@@ -1,0 +1,96 @@
+[package]
+name = "tetituts-platform-macos"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "platform_macos"
+path = "src/lib.rs"
+
+[features]
+default = []
+# Kait uji (K-9): pustaka selftest dan biner tetituts-selftest. Bawaan mati.
+dev-hooks = []
+
+[[bin]]
+name = "tetituts-selftest"
+path = "src/bin/selftest.rs"
+required-features = ["dev-hooks"]
+
+[dependencies]
+tetituts = { path = "../..", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Dependensi OS (A-4) dideklarasikan sekarang agar manifest jarang berubah (WS-20/WS-21 mengisi
+# adaptor tanpa menyentuh Cargo.toml). Fitur dipilih eksplisit supaya build tidak menarik seluruh AppKit.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSArray",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSNotification",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSTimer",
+    "NSURL",
+    "NSValue",
+] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "NSApplication",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSEvent",
+    "NSFont",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSText",
+    "NSTextField",
+    "NSTextView",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "CFArray",
+    "CFBase",
+    "CFData",
+    "CFDictionary",
+    "CFNumber",
+    "CFRunLoop",
+    "CFString",
+    "CFUUID",
+] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGError",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGGeometry",
+    "CGRemoteOperation",
+] }
+# Penjaga aktivitas (power::Guard, IOPMAssertion).
+objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "pwr_mgt"] }
