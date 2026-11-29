@@ -105,13 +105,12 @@ membuat tes dua pengendali gagal (log D: `no_dialer`, `data_conn_arrived`, `reje
    menunggu sampai TTL parkir 5 s (tes D->C: 2,5 s tanpa galat). Setelah `bind_data_with` sukses, kedua sisi
    WAJIB memanggil `Connection::set_io_timeout(<kelas rute>)` sebelum `send`/`receive`/parkir (cepat 30 s, lambat
    120 s); tes `dial_early_tenggat_io_penerima_diganti_setelah_terikat` membuktikannya di sisi penerima-koneksi.
-   **Tenggat penyiapan (KEWAJIBAN WS-10; BELUM dipenuhi transport saat ini):** koneksi data memakai SATU tenggat
-   penyiapan 2 s sejak `accept`/`connect` sampai `bind_data_with` selesai. `DeadlineSocket` tidak di-restart per
-   frame sebelum terikat; restart per frame baru berlaku setelah terikat + `set_io_timeout`. Tes WS-10 wajib
-   mengukur total penyiapan (peer yang menetes per frame harus tetap gagal dalam ~2 s). Celah sementara:
-   transport masih me-restart tenggat tiap frame, jadi terburuk sisi penerima-koneksi ~4 x 2 s (jabat tangan,
-   opener, tulis bukti, baca bukti). Waktu antre di thread engine sebelum `cx.spawn` bind juga harus masuk tenggat
-   itu (WS-31 mencatat waktu accept dan menolak bila sudah lewat). `set_io_timeout` pada koneksi data BELUM
+   **Tenggat penyiapan (SUDAH dipenuhi WS-10):** koneksi data memakai SATU tenggat absolut penyiapan 2 s sejak
+   `accept_any`/`connect_trusted` (Io dibuat) sampai `bind_data_with` selesai. `DeadlineSocket` tidak di-restart per
+   frame sebelum terikat; restart per frame baru berlaku setelah terikat + `set_io_timeout`. Peer yang menetes per
+   frame tetap gagal dalam ~2 s; tes `transport::tests::{acceptor,dialer}_setup_budget_*` dan
+   `testkit::ws10::anggaran_penyiapan_absolut_*`. Waktu antre di thread engine sebelum `cx.spawn` bind sudah
+   tercakup tenggat absolut itu (kewajiban WS-31 "mencatat waktu accept" dibatalkan, erata m-1). `set_io_timeout` pada koneksi data BELUM
    terikat kini ditolak `InvalidInput` (koneksi gagal: `BrokenPipe`), jadi anggaran tidak bisa diperpanjang tanpa
    sengaja; kait acuan memanggilnya hanya setelah `bind_data_with` sukses.
    **Batas pekerja bind (dimiliki kait WS-31 sendiri, BUKAN slot engine):** <= 8 bind serentak

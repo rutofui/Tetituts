@@ -143,16 +143,14 @@ pub fn set_io_timeout(&mut self, timeout: Duration) -> io::Result<()>; // putara
 - **Anggaran penyiapan koneksi data (keputusan putaran 2, B-2a).** Yang berlaku
   sebagai kontrak: SATU tenggat penyiapan 2 detik (D-06) sejak `accept`/`connect`
   sampai `bind_data_with` selesai, di kedua sisi, termasuk waktu antre di thread
-  engine sebelum pekerja bind dijadwalkan. Transport G-0 BELUM memenuhinya:
-  `DeadlineSocket` dimulai ulang di setiap frame, sehingga terburuk sisi penerima
-  koneksi ≈ 4 × 2 detik (jabat tangan, pembuka, tulis bukti, baca bukti) dan sisi
-  pendial ≈ 4 × 2 detik pula. Ini celah sementara yang ditutup **WS-10 (kewajiban)**:
-  sebelum terikat tenggat tidak di-restart per frame (satu tenggat absolut dari
-  awal jabat tangan); restart per frame baru berlaku setelah `bind_data_with`
-  sukses dan `set_io_timeout`. WS-10 menambah tes: peer yang menunda tiap langkah
-  penyiapan < 2 detik tetapi jumlahnya > 2 detik ditolak `TimedOut` di kedua sisi.
-  WS-31 mencatat waktu `accept` koneksi masuk dan tidak menjadwalkan bind bila
-  tenggat itu sudah lewat. Tanda tangan API tidak berubah.
+  engine sebelum pekerja bind dijadwalkan. **Sudah dipenuhi WS-10:** satu tenggat
+  absolut sejak `accept_any`/`connect_trusted` (Io dibuat) sampai `bind_data_with`,
+  tanpa restart per frame; restart per frame baru berlaku setelah `set_io_timeout`.
+  Tes: peer yang menunda tiap langkah penyiapan < 2 detik tetapi jumlahnya > 2 detik
+  ditolak `TimedOut` di kedua sisi (`transport::tests::{acceptor,dialer}_setup_budget_*`,
+  `testkit::ws10::anggaran_penyiapan_absolut_*`). Kewajiban WS-31 "mencatat waktu
+  `accept`" dibatalkan (erata m-1): tenggat absolut itu sudah mencakup waktu antre.
+  Tanda tangan API tidak berubah.
 
 #### Kewajiban pemanggil atas tawaran (M-2 review WS-04)
 `bind_data_with` hanya membuktikan bahwa koneksi data dan `ControlBinding` milik
