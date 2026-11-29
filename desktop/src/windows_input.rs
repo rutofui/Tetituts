@@ -87,6 +87,8 @@ extern "system" {
 pub enum Error {
     DesktopUnavailable,
     UnsupportedControl(Control),
+    /// The input kind is not implemented by this adapter (e.g. `Input::MoveTo`).
+    UnsupportedInput,
     SendFailed {
         inserted: u32,
         expected: u32,
@@ -157,6 +159,7 @@ impl WinInput {
             }
             Input::Motion { dx, dy } => post(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE)])?,
             Input::Scroll { dx, dy } => scroll(dx, dy, post)?,
+            Input::MoveTo { .. } => return Err(Error::UnsupportedInput),
         }
         Ok(())
     }

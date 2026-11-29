@@ -23,18 +23,33 @@ pub enum Control {
     Button(u16),
 }
 
+/// K-1: on the wire each variant's payload kind byte is `proto::InputKind` (0-6),
+/// a different number space from the frame tag `proto::FrameTag` (1-7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {
     Down(Control),
     Up(Control),
+    /// Relative motion in the controller's logical pixels.
     Motion {
         dx: i32,
         dy: i32,
     },
-    /// Wheel ticks. Positive horizontal is left and positive vertical is up.
+    /// Wheel movement in 1/120 notch units. Positive horizontal is left and
+    /// positive vertical is up.
     Scroll {
         dx: i32,
         dy: i32,
+    },
+    /// Absolute position on a target monitor, `x` and `y` normalized to
+    /// `0..=65535` across that monitor (see `layout::denormalize`).
+    /// `monitor` indexes the target's most recently sent `MonitorInfo` list.
+    /// The value `0xFFFF` exists on the wire only for Broadcast; the target
+    /// engine always replaces it before `InputSink::dispatch`.
+    /// Like `Motion`, it does not affect held controls.
+    MoveTo {
+        monitor: u16,
+        x: u16,
+        y: u16,
     },
 }
 
@@ -298,6 +313,26 @@ mod tests {
         assert!(deliver(&mut r, new, u64::MAX, Input::Down(BUTTON), t).is_some());
         assert!(deliver(&mut r, new, 0, Input::Up(BUTTON), t).is_none());
         assert_eq!(r.cancel(new), BTreeSet::from([BUTTON]));
+    }
+
+    #[test]
+    fn move_to_is_delivered_like_motion_without_touching_held_controls() {
+        let t = Instant::now();
+        let mut r = Receiver::new(TTL).unwrap();
+        let s = r.grant(1, t).unwrap();
+        let target = Input::MoveTo {
+            monitor: 1,
+            x: 65535,
+            y: 0,
+        };
+        assert_eq!(
+            deliver(&mut r, s, 0, Input::Down(KEY), t),
+            Some(Input::Down(KEY))
+        );
+        assert_eq!(deliver(&mut r, s, 1, target, t), Some(target));
+        assert_eq!(deliver(&mut r, s, 1, target, t), None);
+        assert_eq!(r.input(s, 2, target, t, |_| Err("fail")), Err("fail"));
+        assert_eq!(r.cancel(s), BTreeSet::from([KEY]));
     }
 
     #[test]

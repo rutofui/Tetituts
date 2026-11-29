@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "name": "Perangkat Baru",
+  "port": 24832,
+  "listening": true,
+  "controller": false,
+  "receive_dir": "/Users/ahmad/Tetituts",
+  "chord": {
+    "ctrl": true,
+    "alt": true,
+    "shift": true,
+    "meta": false,
+    "key": "Escape"
+  },
+  "clipboard_paused": false,
+  "auto_accept_files": false,
+  "autostart": false,
+  "experimental": {
+    "drag_native": false,
+    "ble": false,
+    "wayland": false
+  }
+}

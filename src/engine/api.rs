@@ -1,0 +1,1302 @@
+//! Tipe API engine (K-4) dan bentuk IPC (K-5). Ditulis WS-00 (S5), dibuktikan
+//! WS-04, lalu beku. Pemilik berikutnya: WS-30 (aktor engine di `mod.rs`).
+//!
+//! Aturan serialisasi K-5 untuk semua tipe yang melintasi IPC: nama bidang
+//! `snake_case`; enum bertanda `{ "type": "<varian_snake_case>", ... }`;
+//! `DeviceId`/`OfferId` = string hex huruf kecil (64/32 karakter) lewat
+//! [`hexid`]; `u64` ukuran/penghitung = angka JSON (< 2^53); tipe proto yang
+//! externally tagged (postcard) dibungkus tipe view di sini.
+//!
+//! Tafsiran yang dipilih (K-4/K-5 ambigu), semuanya boleh diubah Opus:
+//! - `attempt` dan `req` adalah penghitung `u64` (angka JSON, selalu < 2^53),
+//!   bukan pengenal buram; engine menerbitkannya berurutan dari 1.
+//! - Varian `Reply` bermuatan memakai bidang bernama (`Attempt { attempt }`,
+//!   `Offer { offer }`) agar bentuk bertanda `type` sah; `Reply::Count` ditambah
+//!   (aditif) untuk `identify_monitors -> { count }`.
+//! - `EngineCommand` tidak ber-serde: lapisan `desktop/src/cmd_*.rs` memetakan
+//!   argumen IPC ke perintah. Tipe argumen kecil (`Endpoint`, `EntryAction`,
+//!   `FocusTarget`, `BroadcastMember`) ber-serde sesuai tabel K-5.
+//! - `EngineEvent` hanya `Serialize` (`Notice.code` adalah `&'static str`).
+//! - `TransferState::Done.entries` memakai `Vec<EntryResult>` (objek
+//!   `{ entry, outcome }`) dengan `EntryOutcomeView` bertanda `type`.
+//! - `RouteView`/`ConflictView` berasal dari `layout_doc` (`ConflictView` =
+//!   alias `Conflict`).
+//! - `EngineError` berbentuk `{ code, message }` (K-5) dengan `code` string.
+#![allow(dead_code)]
+
+use crate::broadcast::Mode;
+use crate::link::{ControlBinding, SendError};
+use crate::ports::{ClipboardBackend, PermStatus};
+use crate::proto::{
+    Caps, DeviceId, EntryOutcome, LeasePurpose, Message, MonitorInfo, OfferId, Os, Perms,
+};
+use crate::transport::Connection;
+use serde::de::{self, Deserializer};
+use serde::ser::Serializer;
+use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::fmt;
+use std::io;
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub use crate::layout_doc::hexid;
+pub use crate::layout_doc::{Conflict, DeviceRef, LayoutDoc, MonitorRef, RouteView, SideName};
+pub use crate::ports::Chord;
+pub use crate::proto::{
+    FocusTarget, FocusView, LeaseTiming, Limits, RouteClass, RouteKind, LEASE_FAST_DEFAULT,
+    LEASE_SLOW_DEFAULT,
+};
+
+/// Alias nama K-4: tampilan konflik = `layout_doc::Conflict`.
+pub type ConflictView = Conflict;
+
+/// Port bawaan (D-07, plan asal).
+pub const DEFAULT_PORT: u16 = 24832;
+/// Versi berkas `settings.json`.
+pub const SETTINGS_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------- Caps (IPC)
+
+/// `Caps` di IPC: larik nama huruf kecil (`["control_target", "clip_text"]`),
+/// bukan string bitflags.
+pub mod caps_names {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(caps: &Caps, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(caps.iter_names().map(|(n, _)| n.to_ascii_lowercase()))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Caps, D::Error> {
+        let mut out = Caps::empty();
+        for name in Vec::<String>::deserialize(d)? {
+            let flag = Caps::from_name(&name.to_ascii_uppercase())
+                .ok_or_else(|| de::Error::custom(format!("kemampuan tak dikenal: {name}")))?;
+            out |= flag;
+        }
+        Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------- konfigurasi
+
+// `Chord` (Q-5) didefinisikan di `crate::ports` (murni, dipakai capture platform
+// tanpa `net`; N-1) dan di-re-export di atas.
+
+/// Satu sel matriks dukungan (`desktop/support-matrix.json`). Semua string
+/// agar WS-02/WS-80 bebas menambah nilai (mis. status `menunggu-gerbang`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SupportCell {
+    pub os: String,
+    pub role: String,
+    pub feature: String,
+    pub route: String,
+    pub status: String,
+}
+
+/// Kait uji engine (K-9). Kosong tanpa fitur `dev-hooks`.
+#[cfg(not(feature = "dev-hooks"))]
+#[derive(Clone, Debug, Default)]
+pub struct DevHooks {}
+
+/// Kait uji engine (K-9): hanya yang relevan bagi engine. Kait adaptor
+/// (`TETITUTS_SINK`, `TETITUTS_CLIPBOARD`, `TETITUTS_SOURCE`) dipasang desktop
+/// lewat `Adapters`; `TETITUTS_REQUIRE_TCC` dan `--self-test` milik desktop.
+#[cfg(feature = "dev-hooks")]
+#[derive(Clone, Debug, Default)]
+pub struct DevHooks {
+    /// `TETITUTS_LATENCY_LOG`: berkas log `(lease, seq, cap waktu monotonik ns)`.
+    pub latency_log: Option<PathBuf>,
+    /// `TETITUTS_CAPTURE_MAX_SECS`: watchdog capture. Nilai ini TIDAK dibaca
+    /// capture platform sendiri: engine menyerahkannya lewat
+    /// `ports::CaptureControl::set_watchdog` setiap kali `InputSource::start`
+    /// berhasil (N-1). `tetituts-selftest` (tanpa engine) memanggil metode yang sama.
+    pub capture_max_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub name: String,
+    pub port: u16,
+    pub profile: String,
+    pub controller: bool,
+    pub receive_dir: PathBuf,
+    pub cache_dir: PathBuf,
+    /// (masa, heartbeat, tenggat grant) per kelas rute.
+    pub lease_fast: LeaseTiming,
+    pub lease_slow: LeaseTiming,
+    pub chord: Chord,
+    /// Termasuk batas file per kelas rute.
+    pub limits: Limits,
+    /// Dari `desktop/support-matrix.json`.
+    pub support: Vec<SupportCell>,
+    /// Kosong tanpa `dev-hooks`.
+    pub hooks: DevHooks,
+}
+
+impl EngineConfig {
+    /// Konfigurasi dengan nilai bawaan aman (pengendali mati, lease D-05).
+    pub fn new(
+        name: impl Into<String>,
+        port: u16,
+        profile: impl Into<String>,
+        receive_dir: PathBuf,
+        cache_dir: PathBuf,
+    ) -> Self {
+        EngineConfig {
+            name: name.into(),
+            port,
+            profile: profile.into(),
+            controller: false,
+            receive_dir,
+            cache_dir,
+            lease_fast: LEASE_FAST_DEFAULT,
+            lease_slow: LEASE_SLOW_DEFAULT,
+            chord: Chord::default(),
+            limits: Limits::default(),
+            support: Vec::new(),
+            hooks: DevHooks::default(),
+        }
+    }
+
+    pub fn lease_timing(&self, class: RouteClass) -> LeaseTiming {
+        match class {
+            RouteClass::Fast => self.lease_fast,
+            RouteClass::Slow => self.lease_slow,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- persistensi (K-7)
+
+/// Fitur eksperimental (K-7). Semua mati secara bawaan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Experimental {
+    pub drag_native: bool,
+    pub ble: bool,
+    pub wayland: bool,
+}
+
+/// `settings.json` (K-7). Bidang yang hilang di berkas memakai nilai bawaan
+/// keamanan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub version: u32,
+    pub name: String,
+    pub port: u16,
+    pub listening: bool,
+    pub controller: bool,
+    pub receive_dir: PathBuf,
+    pub chord: Chord,
+    pub clipboard_paused: bool,
+    pub auto_accept_files: bool,
+    pub autostart: bool,
+    pub experimental: Experimental,
+}
+
+impl Settings {
+    /// Nilai bawaan keamanan K-7: `listening` hidup; `controller`,
+    /// `auto_accept_files`, `autostart`, `clipboard_paused` dan semua
+    /// `experimental` mati.
+    pub fn secure_defaults(name: impl Into<String>, port: u16, receive_dir: PathBuf) -> Self {
+        Settings {
+            version: SETTINGS_VERSION,
+            name: name.into(),
+            port,
+            listening: true,
+            controller: false,
+            receive_dir,
+            chord: Chord::default(),
+            clipboard_paused: false,
+            auto_accept_files: false,
+            autostart: false,
+            experimental: Experimental::default(),
+        }
+    }
+}
+
+impl Default for Settings {
+    /// Nama dan folder penerimaan kosong (diisi pemanggil); sisanya bawaan K-7.
+    fn default() -> Self {
+        Settings::secure_defaults(String::new(), DEFAULT_PORT, PathBuf::new())
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Satu entri `peers.json` (K-7). Tidak ada rahasia. `perms` dan entri
+/// kepercayaan disimpan atomik bersama.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRecord {
+    #[serde(with = "hexid::id32")]
+    pub id: DeviceId,
+    pub name: String,
+    /// Sertifikat DER, Base64 standar.
+    pub cert_b64: String,
+    pub perms: Perms,
+    #[serde(default)]
+    pub addresses: Vec<String>,
+    /// Bawaan peer baru: hidup.
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    /// Bawaan: mati.
+    #[serde(default)]
+    pub swap_ctrl_cmd: bool,
+    /// Pairing belum selesai dikonfirmasi.
+    #[serde(default)]
+    pub pending: bool,
+    /// Detik sejak epoch Unix.
+    #[serde(default)]
+    pub added_at: u64,
+}
+
+/// Isi penyimpanan saat start. `None` = berkas belum ada.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Persisted {
+    pub peers: Vec<PeerRecord>,
+    pub layout: Option<LayoutDoc>,
+    pub settings: Option<Settings>,
+}
+
+/// Penyimpanan konfigurasi (implementasi nyata: `desktop/src/store.rs`;
+/// uji: `testkit::MemoryStore`). Semua `save_*` atomik dan sinkron.
+pub trait Store: Send {
+    fn load(&self) -> io::Result<Persisted>;
+    fn save_peers(&self, peers: &[PeerRecord]) -> io::Result<()>;
+    fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()>;
+    fn save_settings(&self, settings: &Settings) -> io::Result<()>;
+}
+
+// ---------------------------------------------------------------- galat dan balasan
+
+/// Kode galat yang diketahui (K-5 mewajibkan `{ code, message }`).
+pub mod codes {
+    pub const NOT_AVAILABLE: &str = "belum_tersedia";
+    pub const ENGINE_STOPPED: &str = "engine_berhenti";
+    pub const NOT_CONTROLLER: &str = "bukan_pengendali";
+    pub const UNKNOWN_PEER: &str = "peer_tidak_dikenal";
+    pub const NOT_PERMITTED: &str = "tidak_diizinkan";
+    pub const INVALID_ARGUMENT: &str = "argumen_tidak_valid";
+    pub const TIMEOUT: &str = "waktu_habis";
+    pub const STORAGE: &str = "gagal_simpan";
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineError {
+    pub code: String,
+    pub message: String,
+}
+
+impl EngineError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        EngineError {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+    /// Engine belum berjalan (kerangka WS-00 / `EngineHandle::disconnected`).
+    pub fn not_available() -> Self {
+        Self::new(codes::NOT_AVAILABLE, "engine belum tersedia")
+    }
+    pub fn stopped() -> Self {
+        Self::new(codes::ENGINE_STOPPED, "engine sudah berhenti")
+    }
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+/// Satu monitor terdeteksi per perangkat (balasan `layout_get`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DetectedMonitors {
+    pub device: DeviceRef,
+    pub monitors: Vec<MonitorInfo>,
+}
+
+/// Hasil perintah (K-5: "hasil perintah berasal dari `Reply`").
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Reply {
+    Done,
+    /// `pair_with -> { attempt }`.
+    Attempt {
+        attempt: u64,
+    },
+    /// `files_send -> { offer }`.
+    Offer {
+        #[serde(with = "hexid::id16")]
+        offer: OfferId,
+    },
+    /// `identify_monitors -> { count }` (tambahan aditif).
+    Count {
+        count: u32,
+    },
+    /// `layout_get -> { doc, detected, routes, conflicts }`; `layout_apply`
+    /// memakai varian yang sama.
+    Layout {
+        doc: LayoutDoc,
+        detected: Vec<DetectedMonitors>,
+        routes: Vec<RouteView>,
+        conflicts: Vec<ConflictView>,
+    },
+}
+
+// `FocusView`/`FocusTarget` didefinisikan di `crate::proto` (murni, dipakai
+// `Router` WS-13; N-2) dan di-re-export di atas.
+
+/// IPC: `{ "type": "ip", "value": "..." }` atau `{ "type": "ble", "value": "..." }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Endpoint {
+    Ip(String),
+    /// Id kandidat buram dari platform.
+    Ble(String),
+}
+
+/// IPC: `{ "type": "rename", "name": "..." }`, `{ "type": "skip" }`, `{ "type": "retry" }`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "name", rename_all = "snake_case")]
+pub enum EntryAction {
+    Rename(String),
+    Skip,
+    Retry,
+}
+
+/// Anggota Broadcast di IPC (`{ peer, monitor }`); `EngineCommand` memakai
+/// tuple `(DeviceId, u16)` sesuai K-4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BroadcastMember {
+    #[serde(with = "hexid::id32")]
+    pub peer: DeviceId,
+    pub monitor: u16,
+}
+
+impl From<BroadcastMember> for (DeviceId, u16) {
+    fn from(m: BroadcastMember) -> Self {
+        (m.peer, m.monitor)
+    }
+}
+
+impl From<(DeviceId, u16)> for BroadcastMember {
+    fn from((peer, monitor): (DeviceId, u16)) -> Self {
+        BroadcastMember { peer, monitor }
+    }
+}
+
+/// `broadcast::Mode` di IPC: `"keyboard" | "pointer" | "both"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BroadcastModeView {
+    Keyboard,
+    Pointer,
+    Both,
+}
+
+impl From<Mode> for BroadcastModeView {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::Keyboard => BroadcastModeView::Keyboard,
+            Mode::Pointer => BroadcastModeView::Pointer,
+            Mode::Both => BroadcastModeView::Both,
+        }
+    }
+}
+
+impl From<BroadcastModeView> for Mode {
+    fn from(m: BroadcastModeView) -> Self {
+        match m {
+            BroadcastModeView::Keyboard => Mode::Keyboard,
+            BroadcastModeView::Pointer => Mode::Pointer,
+            BroadcastModeView::Both => Mode::Both,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum EngineCommand {
+    SetListening(bool),
+    /// Jendela 60 detik, aksi eksplisit.
+    OpenPairing,
+    ClosePairing,
+    PairWith {
+        endpoint: Endpoint,
+    },
+    /// Disimpan atomik bersama entri kepercayaan.
+    ConfirmPairing {
+        attempt: u64,
+        accept: bool,
+        perms: Perms,
+        make_controller: bool,
+    },
+    Connect {
+        peer: DeviceId,
+    },
+    Disconnect {
+        peer: DeviceId,
+    },
+    Forget {
+        peer: DeviceId,
+    },
+    SetPerms {
+        peer: DeviceId,
+        perms: Perms,
+    },
+    SetPeerOptions {
+        peer: DeviceId,
+        auto_connect: bool,
+        swap_ctrl_cmd: bool,
+    },
+    SetController(bool),
+    /// `GetLayout` dan `ApplyLayout` dibalas `Reply::Layout`.
+    GetLayout,
+    PreviewLayout {
+        req: u64,
+        doc: LayoutDoc,
+    },
+    ApplyLayout(LayoutDoc),
+    Identify,
+    Focus(FocusTarget),
+    TakeOver,
+    /// `members`: (peer, indeks monitor tujuan).
+    BroadcastStart {
+        members: Vec<(DeviceId, u16)>,
+        mode: Mode,
+    },
+    BroadcastStop,
+    ClipboardSend {
+        peer: DeviceId,
+    },
+    ClipboardPause(bool),
+    SendFiles {
+        peer: DeviceId,
+        paths: Vec<PathBuf>,
+    },
+    AnswerTransfer {
+        offer: OfferId,
+        accept: bool,
+    },
+    ResolveTransfer {
+        offer: OfferId,
+        actions: Vec<(String, EntryAction)>,
+    },
+    CancelTransfer {
+        offer: OfferId,
+    },
+    BrowseLan(bool),
+    BrowseBle(bool),
+    ProbeTailscale,
+    Diagnose {
+        endpoint: String,
+    },
+    UpdateSettings(Settings),
+    Shutdown,
+}
+
+// ---------------------------------------------------------------- transfer
+
+/// `EntryOutcome` untuk IPC (enum proto externally tagged).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EntryOutcomeView {
+    Published { renamed: Option<String> },
+    Skipped,
+    Failed,
+}
+
+impl From<&EntryOutcome> for EntryOutcomeView {
+    fn from(o: &EntryOutcome) -> Self {
+        match o {
+            EntryOutcome::Published { renamed } => EntryOutcomeView::Published {
+                renamed: renamed.clone(),
+            },
+            EntryOutcome::Skipped => EntryOutcomeView::Skipped,
+            EntryOutcome::Failed => EntryOutcomeView::Failed,
+        }
+    }
+}
+
+impl From<EntryOutcome> for EntryOutcomeView {
+    fn from(o: EntryOutcome) -> Self {
+        (&o).into()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EntryResult {
+    /// Path relatif entri tingkat atas.
+    pub entry: String,
+    pub outcome: EntryOutcomeView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TransferState {
+    Offered,
+    Accepted,
+    Running,
+    /// Putus, dapat dilanjutkan.
+    Suspended,
+    Verified,
+    Conflict {
+        entries: Vec<String>,
+    },
+    Done {
+        entries: Vec<EntryResult>,
+    },
+    Failed {
+        why: String,
+    },
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferDirection {
+    Send,
+    Receive,
+}
+
+// ---------------------------------------------------------------- diagnosis
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagStatus {
+    Ok,
+    Failed,
+    Skipped,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiagStep {
+    /// Nama langkah: `resolve`, `tcp`, `tls`, `trust`, ...
+    pub name: String,
+    pub status: DiagStatus,
+    pub detail: String,
+    pub elapsed_ms: u64,
+}
+
+// ---------------------------------------------------------------- AppState
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TailscaleState {
+    Unknown,
+    Absent,
+    Stopped,
+    Running,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleView {
+    pub state: TailscaleState,
+    pub addresses: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeView {
+    pub name: String,
+    #[serde(with = "hexid::id32")]
+    pub id: DeviceId,
+    pub listening: bool,
+    pub port: u16,
+    pub controller: bool,
+    pub addresses: Vec<String>,
+    pub tailscale: TailscaleView,
+}
+
+// `RouteKind` didefinisikan di `crate::proto` (murni, dipakai `RouteBook` WS-16).
+
+/// Rute aktif ke peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerRoute {
+    pub kind: RouteKind,
+    pub class: RouteClass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerOptions {
+    pub auto_connect: bool,
+    pub swap_ctrl_cmd: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerView {
+    #[serde(with = "hexid::id32")]
+    pub id: DeviceId,
+    pub name: String,
+    pub online: bool,
+    pub pending_pair: bool,
+    /// `null` bila offline.
+    pub route: Option<PeerRoute>,
+    pub addresses: Vec<String>,
+    /// Yang saya izinkan.
+    pub my_perms: Perms,
+    /// Yang lawan izinkan.
+    pub their_perms: Perms,
+    pub options: PeerOptions,
+    #[serde(with = "caps_names")]
+    pub caps: Caps,
+    pub monitors: Vec<MonitorInfo>,
+    pub receive_label: String,
+    pub last_error: Option<String>,
+    /// Sistem operasi lawan bila sudah `Hello`.
+    pub os: Option<Os>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RosterView {
+    #[serde(with = "hexid::id32")]
+    pub id: DeviceId,
+    pub name: String,
+    pub files_receive: bool,
+    pub receive_label: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CandidateSource {
+    Lan,
+    Tailscale,
+    Ble,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CandidateView {
+    pub name: String,
+    pub addresses: Vec<String>,
+    pub source: CandidateSource,
+    /// Perkiraan: perangkat ini sudah dipasangkan.
+    pub paired_hint: bool,
+    /// Id kandidat buram (hanya `source = ble`), untuk `Endpoint::Ble`.
+    pub ble_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FocusMode {
+    Local,
+    Remote,
+    Broadcast,
+}
+
+/// `focus { mode, peer?, members? }`. `peer` hanya pada `remote`; `members` dan
+/// `broadcast_mode` hanya pada `broadcast`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusState {
+    pub mode: FocusMode,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "hexid::id32_opt"
+    )]
+    pub peer: Option<DeviceId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<BroadcastMember>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_mode: Option<BroadcastModeView>,
+}
+
+impl FocusState {
+    pub fn local() -> Self {
+        FocusState {
+            mode: FocusMode::Local,
+            peer: None,
+            members: None,
+            broadcast_mode: None,
+        }
+    }
+    pub fn remote(peer: DeviceId) -> Self {
+        FocusState {
+            mode: FocusMode::Remote,
+            peer: Some(peer),
+            members: None,
+            broadcast_mode: None,
+        }
+    }
+}
+
+/// Siapa yang sedang mengendalikan perangkat ini (bila ada).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlledBy {
+    #[serde(with = "hexid::id32")]
+    pub peer: DeviceId,
+    pub broadcast: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferView {
+    #[serde(with = "hexid::id16")]
+    pub offer: OfferId,
+    #[serde(with = "hexid::id32")]
+    pub peer: DeviceId,
+    pub direction: TransferDirection,
+    /// Ringkasan tampil (nama berkas pertama atau "3 berkas").
+    pub label: String,
+    pub done: u64,
+    pub total: u64,
+    pub state: TransferState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardStatus {
+    Idle,
+    Sending,
+    Receiving,
+    Applied,
+    TooLarge,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardView {
+    pub paused: bool,
+    pub status: ClipboardStatus,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutView {
+    pub doc: LayoutDoc,
+    pub detected: Vec<DetectedMonitors>,
+    pub routes: Vec<RouteView>,
+    pub conflicts: Vec<ConflictView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingClosedReason {
+    Expired,
+    AttemptsExhausted,
+    Closed,
+    Paired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingView {
+    /// Milidetik sejak epoch Unix; `null` bila jendela tertutup.
+    pub open_until: Option<u64>,
+    pub attempts_left: u8,
+    pub closed_reason: Option<PairingClosedReason>,
+}
+
+/// Snapshot penuh yang diterbitkan engine (dibatasi <= 10 Hz).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppState {
+    pub me: MeView,
+    pub peers: Vec<PeerView>,
+    pub roster: Vec<RosterView>,
+    pub candidates: Vec<CandidateView>,
+    pub focus: FocusState,
+    pub controlled_by: Option<ControlledBy>,
+    pub transfers: Vec<TransferView>,
+    pub clipboard: ClipboardView,
+    pub os_permissions: PermStatus,
+    pub layout: LayoutView,
+    pub pairing: PairingView,
+    pub settings: Settings,
+    pub support: Vec<SupportCell>,
+}
+
+impl AppState {
+    /// Keadaan awal: tanpa peer, fokus lokal, jendela pairing tertutup.
+    pub fn new(me: MeView, os_permissions: PermStatus, settings: Settings) -> Self {
+        AppState {
+            me,
+            peers: Vec::new(),
+            roster: Vec::new(),
+            candidates: Vec::new(),
+            focus: FocusState::local(),
+            controlled_by: None,
+            transfers: Vec::new(),
+            clipboard: ClipboardView {
+                paused: settings.clipboard_paused,
+                status: ClipboardStatus::Idle,
+            },
+            os_permissions,
+            layout: LayoutView {
+                doc: LayoutDoc::empty(),
+                detected: Vec::new(),
+                routes: Vec::new(),
+                conflicts: Vec::new(),
+            },
+            pairing: PairingView {
+                open_until: None,
+                attempts_left: 0,
+                closed_reason: None,
+            },
+            settings,
+            support: Vec::new(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- event
+
+/// `State` besar sengaja tidak di-`Box` (K-4 menulis `State(AppState)`).
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineEvent {
+    /// Snapshot penuh tiap kali berubah (<= 10 Hz). Bidang `AppState` berada
+    /// sejajar dengan `type`.
+    State(AppState),
+    PairingPrompt {
+        attempt: u64,
+        name: String,
+        code: String,
+        fingerprint: String,
+        initiator: bool,
+    },
+    PairingResult {
+        attempt: u64,
+        ok: bool,
+        #[serde(with = "hexid::id32_opt")]
+        peer: Option<DeviceId>,
+        why: Option<String>,
+    },
+    LayoutPreview {
+        req: u64,
+        routes: Vec<RouteView>,
+        conflicts: Vec<ConflictView>,
+    },
+    /// <= 4 Hz per tawaran.
+    Transfer {
+        #[serde(with = "hexid::id16")]
+        offer: OfferId,
+        done: u64,
+        total: u64,
+        state: TransferState,
+    },
+    Diagnosis {
+        endpoint: String,
+        steps: Vec<DiagStep>,
+    },
+    Notice {
+        code: &'static str,
+        message: String,
+    },
+}
+
+// ---------------------------------------------------------------- EngineHandle
+
+/// Kanal balasan sekali pakai satu perintah.
+#[derive(Debug)]
+pub struct ReplyTx(mpsc::SyncSender<Result<Reply, EngineError>>);
+
+impl ReplyTx {
+    /// `false` bila pemanggil sudah menyerah (waktu habis).
+    pub fn send(self, result: Result<Reply, EngineError>) -> bool {
+        self.0.send(result).is_ok()
+    }
+}
+
+/// Satu perintah beserta kanal balasannya; diterima aktor engine (WS-30).
+#[derive(Debug)]
+pub struct Call {
+    pub cmd: EngineCommand,
+    pub reply: ReplyTx,
+}
+
+/// Pegangan ke aktor engine. Murah di-klon; aman dari banyak thread.
+#[derive(Clone, Debug)]
+pub struct EngineHandle {
+    tx: mpsc::Sender<Call>,
+}
+
+impl EngineHandle {
+    /// Pasangan (pegangan, antrean perintah) untuk aktor engine.
+    pub fn channel() -> (EngineHandle, mpsc::Receiver<Call>) {
+        let (tx, rx) = mpsc::channel();
+        (EngineHandle { tx }, rx)
+    }
+
+    /// Pegangan tanpa engine: semua `call` mengembalikan `belum_tersedia`.
+    pub fn disconnected() -> EngineHandle {
+        Self::channel().0
+    }
+
+    /// Kirim perintah dan tunggu balasan. Tidak panik; engine yang belum atau
+    /// tidak lagi berjalan menghasilkan `Err`.
+    pub fn call(&self, cmd: EngineCommand) -> Result<Reply, EngineError> {
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        self.tx
+            .send(Call {
+                cmd,
+                reply: ReplyTx(rtx),
+            })
+            .map_err(|_| EngineError::not_available())?;
+        rrx.recv().map_err(|_| EngineError::stopped())?
+    }
+
+    /// Seperti [`call`](Self::call) dengan tenggat; lewat tenggat = `waktu_habis`.
+    pub fn call_timeout(
+        &self,
+        cmd: EngineCommand,
+        timeout: Duration,
+    ) -> Result<Reply, EngineError> {
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        self.tx
+            .send(Call {
+                cmd,
+                reply: ReplyTx(rtx),
+            })
+            .map_err(|_| EngineError::not_available())?;
+        match rrx.recv_timeout(timeout) {
+            Ok(r) => r,
+            Err(mpsc::RecvTimeoutError::Timeout) => Err(EngineError::new(
+                codes::TIMEOUT,
+                "engine tidak membalas tepat waktu",
+            )),
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(EngineError::stopped()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- DataDialer dan JobTx
+
+type DialFn = dyn Fn(OfferId) -> io::Result<Connection> + Send + Sync + 'static;
+
+/// Pembuka koneksi data: `open(offer)` = dial + pembuka + `bind_data_with`,
+/// dijalankan di pekerja. `Clone + Send + 'static`.
+#[derive(Clone)]
+pub struct DataDialer {
+    dial: Arc<DialFn>,
+}
+
+impl DataDialer {
+    pub fn from_fn<F>(f: F) -> Self
+    where
+        F: Fn(OfferId) -> io::Result<Connection> + Send + Sync + 'static,
+    {
+        DataDialer { dial: Arc::new(f) }
+    }
+
+    pub fn open(&self, offer: OfferId) -> io::Result<Connection> {
+        (self.dial)(offer)
+    }
+}
+
+impl fmt::Debug for DataDialer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DataDialer").finish_non_exhaustive()
+    }
+}
+
+/// Hasil pekerja `HookCtx::spawn` kembali ke engine lewat sini.
+#[derive(Clone)]
+pub struct JobTx {
+    tx: mpsc::Sender<Box<dyn Any + Send>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl JobTx {
+    /// Dibuat engine (WS-30): `tx` ke antrean `on_job`, `wake` membangunkan loop.
+    pub fn new(tx: mpsc::Sender<Box<dyn Any + Send>>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        JobTx { tx, wake }
+    }
+
+    /// Kirim hasil dan bangunkan engine → `on_job`. `false` bila engine sudah
+    /// berhenti.
+    pub fn send(&self, job: Box<dyn Any + Send>) -> bool {
+        if self.tx.send(job).is_err() {
+            return false;
+        }
+        (self.wake)();
+        true
+    }
+}
+
+impl fmt::Debug for JobTx {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JobTx").finish_non_exhaustive()
+    }
+}
+
+// ---------------------------------------------------------------- kait subsistem berbagi
+
+/// Sisi engine dari [`HookCtx`]; diimplementasikan aktor engine (WS-30) dan
+/// tiruan uji. Tanda tangan dibekukan bersama `HookCtx`.
+pub trait HookHost {
+    fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError>;
+    fn data_dialer(&self, peer: DeviceId) -> Option<DataDialer>;
+    fn binding(&self, peer: DeviceId) -> Option<ControlBinding>;
+    fn route_class(&self, peer: DeviceId) -> Option<RouteClass>;
+    fn emit(&mut self, ev: EngineEvent);
+    fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)>;
+    fn peers(&self) -> Vec<DeviceId>;
+    fn focus(&self) -> FocusView;
+    fn is_controller(&self) -> bool;
+    fn lease_active(&self, peer: DeviceId) -> bool;
+    fn clipboard(&mut self) -> &mut dyn ClipboardBackend;
+    fn spawn(&mut self, name: &str, job: Box<dyn FnOnce(JobTx) + Send>);
+    fn now(&self) -> Instant;
+}
+
+/// Konteks yang diberikan engine ke tiap kait. Hanya valid selama panggilan kait.
+pub struct HookCtx<'a> {
+    host: &'a mut dyn HookHost,
+}
+
+impl<'a> HookCtx<'a> {
+    pub fn new(host: &'a mut dyn HookHost) -> Self {
+        HookCtx { host }
+    }
+
+    pub fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError> {
+        self.host.send(peer, msg)
+    }
+    /// Rute dipilih `engine/net.rs`; hanya di klien TLS koneksi kendali.
+    pub fn data_dialer(&self, peer: DeviceId) -> Option<DataDialer> {
+        self.host.data_dialer(peer)
+    }
+    /// Untuk mengikat koneksi data yang masuk, di pekerja.
+    pub fn binding(&self, peer: DeviceId) -> Option<ControlBinding> {
+        self.host.binding(peer)
+    }
+    pub fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
+        self.host.route_class(peer)
+    }
+    pub fn emit(&mut self, ev: EngineEvent) {
+        self.host.emit(ev)
+    }
+    /// (milik saya, milik lawan).
+    pub fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)> {
+        self.host.perms(peer)
+    }
+    pub fn peers(&self) -> Vec<DeviceId> {
+        self.host.peers()
+    }
+    pub fn focus(&self) -> FocusView {
+        self.host.focus()
+    }
+    pub fn is_controller(&self) -> bool {
+        self.host.is_controller()
+    }
+    /// Untuk batas laju D-21.
+    pub fn lease_active(&self, peer: DeviceId) -> bool {
+        self.host.lease_active(peer)
+    }
+    pub fn clipboard(&mut self) -> &mut dyn ClipboardBackend {
+        self.host.clipboard()
+    }
+    /// Pekerja; `JobTx::send` membangunkan engine → `on_job`.
+    pub fn spawn(&mut self, name: &str, job: Box<dyn FnOnce(JobTx) + Send>) {
+        self.host.spawn(name, job)
+    }
+    pub fn now(&self) -> Instant {
+        self.host.now()
+    }
+}
+
+/// Kait subsistem berbagi (clipboard dan transfer), dipanggil di thread engine;
+/// tidak boleh memblokir pada I/O jaringan atau disk. Broadcast bukan subsistem
+/// kait.
+pub trait SharingHooks: Send {
+    fn on_message(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId, msg: &Message);
+    fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand);
+    /// Fokus keluar di pengendali.
+    fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, old: FocusView, new: FocusView);
+    /// Lease masuk di tujuan.
+    fn on_target_lease_changed(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        active: Option<(DeviceId, LeasePurpose)>,
+    );
+    fn on_peer_gone(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId);
+    /// `conn`: belum terikat, pembuka sudah dibaca.
+    fn on_data_connection(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        offer: OfferId,
+        conn: Connection,
+    );
+    /// Hasil pekerja `cx.spawn`.
+    fn on_job(&mut self, cx: &mut HookCtx<'_>, job: Box<dyn Any + Send>);
+    fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disconnected_handle_reports_not_available() {
+        let h = EngineHandle::disconnected();
+        let err = h.call(EngineCommand::BrowseLan(true)).unwrap_err();
+        assert_eq!(err.code, codes::NOT_AVAILABLE);
+        let err = h
+            .call_timeout(EngineCommand::TakeOver, Duration::from_millis(10))
+            .unwrap_err();
+        assert_eq!(err.code, codes::NOT_AVAILABLE);
+    }
+
+    #[test]
+    fn call_round_trip_and_stopped() {
+        let (h, rx) = EngineHandle::channel();
+        let worker = std::thread::spawn(move || {
+            let c = rx.recv().unwrap();
+            assert_eq!(c.cmd, EngineCommand::SetListening(true));
+            assert!(c.reply.send(Ok(Reply::Attempt { attempt: 7 })));
+            // Panggilan berikut: jatuhkan tanpa membalas.
+            drop(rx.recv().unwrap());
+        });
+        assert_eq!(
+            h.call(EngineCommand::SetListening(true)),
+            Ok(Reply::Attempt { attempt: 7 })
+        );
+        assert_eq!(
+            h.call(EngineCommand::Shutdown).unwrap_err().code,
+            codes::ENGINE_STOPPED
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn call_timeout_expires() {
+        let (h, rx) = EngineHandle::channel();
+        let err = h
+            .call_timeout(EngineCommand::TakeOver, Duration::from_millis(20))
+            .unwrap_err();
+        assert_eq!(err.code, codes::TIMEOUT);
+        drop(rx);
+    }
+
+    #[test]
+    fn secure_defaults_match_k7_table() {
+        let s = Settings::secure_defaults("mac", DEFAULT_PORT, PathBuf::from("/tmp/r"));
+        assert!(s.listening);
+        assert!(!s.controller);
+        assert!(!s.auto_accept_files);
+        assert!(!s.autostart);
+        assert!(!s.clipboard_paused);
+        assert_eq!(s.experimental, Experimental::default());
+        assert!(!s.experimental.drag_native && !s.experimental.ble && !s.experimental.wayland);
+        assert_eq!(Settings::default().port, 24832);
+        // berkas kosong → bawaan aman
+        let parsed: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed, Settings::default());
+        assert!(parsed.listening && !parsed.controller);
+    }
+
+    #[test]
+    fn peer_record_defaults() {
+        let json = format!(
+            r#"{{"id":"{}","name":"p","cert_b64":"AAAA","perms":{{"control":false,"broadcast":false,"clip_read":false,"clip_write":false,"files_send":false,"files_receive":false}}}}"#,
+            "ab".repeat(32)
+        );
+        let p: PeerRecord = serde_json::from_str(&json).unwrap();
+        assert!(p.auto_connect && !p.swap_ctrl_cmd && !p.pending);
+        assert_eq!(p.id, [0xab; 32]);
+    }
+
+    #[test]
+    fn limits_and_lease_defaults() {
+        let l = Limits::default();
+        assert_eq!(l.max_file_bytes(RouteClass::Slow), 5 * 1024 * 1024);
+        assert!(l.max_file_bytes(RouteClass::Fast) > 1 << 30);
+        let cfg = EngineConfig::new("x", 24832, "default", PathBuf::new(), PathBuf::new());
+        assert_eq!(
+            cfg.lease_timing(RouteClass::Fast).0,
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            cfg.lease_timing(RouteClass::Slow).2,
+            Duration::from_millis(1500)
+        );
+        assert!(!cfg.controller);
+        assert_eq!(cfg.chord, Chord::default());
+    }
+
+    #[test]
+    fn small_arg_types_follow_k5_shapes() {
+        let v = serde_json::to_value(Endpoint::Ip("10.0.0.2:24832".into())).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "ip", "value": "10.0.0.2:24832"})
+        );
+        let v = serde_json::to_value(EntryAction::Rename("a (2).txt".into())).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "rename", "name": "a (2).txt"})
+        );
+        assert_eq!(
+            serde_json::to_value(EntryAction::Skip).unwrap(),
+            serde_json::json!({"type": "skip"})
+        );
+        let v = serde_json::to_value(FocusTarget::Peer([1; 32])).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"type": "peer", "peer": "01".repeat(32)})
+        );
+        assert_eq!(
+            serde_json::to_value(FocusTarget::Local).unwrap(),
+            serde_json::json!({"type": "local"})
+        );
+        let back: FocusTarget = serde_json::from_value(v).unwrap();
+        assert_eq!(back, FocusTarget::Peer([1; 32]));
+    }
+
+    #[test]
+    fn caps_serialize_as_name_list() {
+        #[derive(Serialize, Deserialize)]
+        struct W(#[serde(with = "caps_names")] Caps);
+        let w = W(Caps::CONTROL_TARGET | Caps::CLIP_TEXT);
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v, serde_json::json!(["control_target", "clip_text"]));
+        let back: W = serde_json::from_value(v).unwrap();
+        assert_eq!(back.0, Caps::CONTROL_TARGET | Caps::CLIP_TEXT);
+        assert!(serde_json::from_value::<W>(serde_json::json!(["nope"])).is_err());
+    }
+
+    #[test]
+    fn data_dialer_is_clone_send_static() {
+        fn assert_traits<T: Clone + Send + 'static>() {}
+        assert_traits::<DataDialer>();
+        assert_traits::<JobTx>();
+        let d = DataDialer::from_fn(|_| Err(io::Error::new(io::ErrorKind::NotConnected, "uji")));
+        let d2 = d.clone();
+        assert_eq!(
+            d2.open([0; 16]).err().unwrap().kind(),
+            io::ErrorKind::NotConnected
+        );
+    }
+
+    #[test]
+    fn job_tx_delivers_and_wakes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (tx, rx) = mpsc::channel();
+        let wakes = Arc::new(AtomicU32::new(0));
+        let w = wakes.clone();
+        let jt = JobTx::new(
+            tx,
+            Arc::new(move || {
+                w.fetch_add(1, Ordering::SeqCst);
+            }),
+        );
+        assert!(jt.send(Box::new(41u32)));
+        let got = rx.recv().unwrap().downcast::<u32>().unwrap();
+        assert_eq!(*got, 41);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        drop(rx);
+        assert!(!jt.send(Box::new(0u8)));
+    }
+
+    #[test]
+    fn broadcast_mode_view_round_trip() {
+        for m in [Mode::Keyboard, Mode::Pointer, Mode::Both] {
+            assert_eq!(Mode::from(BroadcastModeView::from(m)), m);
+        }
+    }
+}

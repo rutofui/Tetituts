@@ -45,6 +45,8 @@ extern "C" {
 pub enum Error {
     PermissionDenied,
     UnsupportedControl(Control),
+    /// The input kind is not implemented by this adapter (e.g. `Input::MoveTo`).
+    UnsupportedInput,
     EventCreationFailed,
 }
 
@@ -131,6 +133,7 @@ impl MacInput {
                 Input::Scroll { dx, dy } => {
                     CGEventCreateScrollWheelEvent(std::ptr::null(), 0, 2, dy, dx)
                 }
+                Input::MoveTo { .. } => return Err(Error::UnsupportedInput),
             }
         };
         if event.is_null() {

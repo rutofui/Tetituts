@@ -153,6 +153,7 @@ impl X11Input {
                     }
                 }
             }
+            Input::MoveTo { .. } => return Err("Unsupported X11 input MoveTo".into()),
             Input::Down(_) => {}
         }
         Ok(())

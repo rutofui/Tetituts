@@ -26,7 +26,8 @@ impl Mode {
             Input::Down(Control::Button(_))
             | Input::Up(Control::Button(_))
             | Input::Motion { .. }
-            | Input::Scroll { .. } => Self::Pointer,
+            | Input::Scroll { .. }
+            | Input::MoveTo { .. } => Self::Pointer,
         };
         self == Self::Both || self == kind
     }
@@ -195,6 +196,11 @@ mod tests {
             Input::Up(Control::Key(4)),
             MOVE,
             Input::Scroll { dx: 0, dy: 1 },
+            Input::MoveTo {
+                monitor: 0xFFFF,
+                x: 10,
+                y: 20,
+            },
             Input::Down(Control::Button(1)),
             Input::Up(Control::Button(1)),
         ];
