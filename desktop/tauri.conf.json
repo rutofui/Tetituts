@@ -4,15 +4,7 @@
   "version": "0.1.0",
   "identifier": "local.tetituts.desktop",
   "build": {
-    "frontendDist": [
-      "../prototypes/layout-editor/index.html",
-      "../prototypes/layout-editor/style.css",
-      "../prototypes/layout-editor/geometry.js",
-      "../prototypes/layout-editor/editor.js",
-      "../prototypes/layout-editor/devices.js",
-      "ui/identify.html",
-      "ui/identify.js"
-    ]
+    "frontendDist": "ui"
   },
   "app": {
     "withGlobalTauri": true,

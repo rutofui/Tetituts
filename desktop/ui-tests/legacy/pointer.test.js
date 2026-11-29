@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict"),
   vm = require("node:vm"),
   fs = require("node:fs");
-const Geometry = require("./geometry.js");
+const Geometry = require("../../ui/legacy/geometry.js");
 class Element {
   constructor() {
     this.handlers = {};
@@ -48,7 +48,7 @@ document.querySelector = (id) => elements[id];
 document.createElement = () => new Element();
 document.createElementNS = () => new Element();
 const context = vm.createContext({ document, Geometry, setTimeout });
-vm.runInContext(fs.readFileSync(__dirname + "/editor.js", "utf8"), context);
+vm.runInContext(fs.readFileSync(__dirname + "/../../ui/legacy/editor.js", "utf8"), context);
 const map = elements["#map"],
   layer = elements["#monitors"];
 const target = { closest: () => ({ dataset: { id: "1" } }) };

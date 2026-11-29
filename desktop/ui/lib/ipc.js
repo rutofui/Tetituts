@@ -1,0 +1,107 @@
+// Satu-satunya modul yang boleh menyentuh globalThis.__TAURI__ (kontrak K-5).
+//
+// Kontrak: invoke(cmd, args) -> Promise; listen(event, handler) -> () => void (sinkron);
+//          useFake({ state, handlers }).
+// Tambahan aditif:
+//   emit(event, payload)  - hanya backend palsu: memicu pendengar event.
+//   calls()               - salinan catatan panggilan invoke palsu [{cmd, args}].
+//   onFileDrop(fn)        - fn(paths: string[]) pada drop berkas native (event tauri://drag-drop);
+//                           mengembalikan fungsi berhenti. Aman tanpa __TAURI__.
+//   useReal()             - kembali ke backend nyata (untuk tes).
+//   EVENTS                - nama event K-5.
+// Backend palsu: handlers[cmd](args) -> nilai/Promise; tanpa handler -> reject
+// { code: "belum_tersedia", message }; "app_state" bawaan dari fixture.state.
+
+export const EVENTS = Object.freeze({
+  state: "tetituts://state",
+  pairing: "tetituts://pairing",
+  layout_preview: "tetituts://layout_preview",
+  transfer: "tetituts://transfer",
+  diagnosis: "tetituts://diagnosis",
+  notice: "tetituts://notice",
+});
+
+let fake = null;
+let log = [];
+
+function belumTersedia(cmd) {
+  return { code: "belum_tersedia", message: `Perintah "${cmd}" belum tersedia.` };
+}
+
+function tauri() {
+  return globalThis.__TAURI__ ?? null;
+}
+
+export function useFake(fixture) {
+  fake = {
+    state: fixture?.state,
+    handlers: { ...(fixture?.handlers ?? {}) },
+    listeners: new Map(),
+  };
+  log = [];
+}
+
+export function useReal() {
+  fake = null;
+  log = [];
+}
+
+export function calls() {
+  return log.map((c) => ({ ...c }));
+}
+
+export function invoke(cmd, args) {
+  if (fake) {
+    log.push({ cmd, args });
+    const h = fake.handlers[cmd];
+    try {
+      if (typeof h === "function") return Promise.resolve(h(args));
+      if (cmd === "app_state" && fake.state !== undefined) return Promise.resolve(fake.state);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    return Promise.reject(belumTersedia(cmd));
+  }
+  const t = tauri();
+  if (!t?.core?.invoke) return Promise.reject(belumTersedia(cmd));
+  return Promise.resolve(t.core.invoke(cmd, args));
+}
+
+export function listen(event, handler) {
+  if (fake) {
+    const set = fake.listeners.get(event) ?? new Set();
+    fake.listeners.set(event, set);
+    set.add(handler);
+    return () => set.delete(handler);
+  }
+  const t = tauri();
+  if (!t?.event?.listen) return () => {};
+  let stopped = false;
+  let unlisten = null;
+  Promise.resolve(t.event.listen(event, (e) => handler(e.payload))).then(
+    (u) => {
+      if (stopped) u();
+      else unlisten = u;
+    },
+    () => {},
+  );
+  return () => {
+    stopped = true;
+    if (unlisten) {
+      unlisten();
+      unlisten = null;
+    }
+  };
+}
+
+export function emit(event, payload) {
+  if (!fake) return;
+  for (const h of [...(fake.listeners.get(event) ?? [])]) h(payload);
+}
+
+export function onFileDrop(fn) {
+  return listen("tauri://drag-drop", (p) => {
+    const paths = Array.isArray(p?.paths) ? p.paths : [];
+    if (paths.length) fn(paths);
+  });
+}

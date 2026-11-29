@@ -54,7 +54,7 @@ function setup(invoke, intervals = []) {
     setInterval(callback) { intervals.push(callback); },
     __TAURI__: { core: { invoke } },
   });
-  vm.runInContext(fs.readFileSync(__dirname + "/devices.js", "utf8"), context);
+  vm.runInContext(fs.readFileSync(__dirname + "/../../ui/legacy/devices.js", "utf8"), context);
   return elements;
 }
 

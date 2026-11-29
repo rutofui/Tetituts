@@ -1,0 +1,674 @@
+[
+  {
+    "os": "macos",
+    "role": "controller",
+    "feature": "capture",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "controller",
+    "feature": "capture",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "controller",
+    "feature": "capture",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "target",
+    "feature": "inject",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "target",
+    "feature": "inject",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "target",
+    "feature": "inject",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "controller",
+    "feature": "capture",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "controller",
+    "feature": "capture",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "controller",
+    "feature": "capture",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "target",
+    "feature": "inject",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "target",
+    "feature": "inject",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "target",
+    "feature": "inject",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "controller",
+    "feature": "capture",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "controller",
+    "feature": "capture",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "controller",
+    "feature": "capture",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "target",
+    "feature": "inject",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "target",
+    "feature": "inject",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "target",
+    "feature": "inject",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "controller",
+    "feature": "capture",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "controller",
+    "feature": "capture",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "controller",
+    "feature": "capture",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "target",
+    "feature": "inject",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "target",
+    "feature": "inject",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "target",
+    "feature": "inject",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "clipboard_text",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "clipboard_files",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "file_transfer",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "controller",
+    "feature": "broadcast",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "lan",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "tailscale",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "ble",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "lan",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "tailscale",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "ble",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "lan",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "tailscale",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "drag_native",
+    "route": "ble",
+    "status": "belum dikerjakan"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "macos",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "windows",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "lan",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "tailscale",
+    "status": "menunggu-gerbang"
+  },
+  {
+    "os": "linux_wayland",
+    "role": "both",
+    "feature": "drop_zone",
+    "route": "ble",
+    "status": "menunggu-gerbang"
+  }
+]

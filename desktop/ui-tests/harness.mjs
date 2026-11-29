@@ -1,0 +1,132 @@
+// Harness bersama tes UI: DOM tiruan minimal, pembaca fixtures/ipc, useFake, pemuat panel.
+// Tanpa dependensi npm.
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+export const UI_DIR = path.resolve(here, "../ui");
+export const FIXTURES_DIR = path.resolve(here, "../../fixtures/ipc");
+export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
+
+export class Element {
+  constructor(tag = "div", doc = null) {
+    this.tagName = tag.toUpperCase();
+    this.ownerDocument = doc;
+    this.attrs = new Map();
+    this.children = [];
+    this.parent = null;
+    this.listeners = new Map();
+    this.textContent = "";
+    this.style = {};
+    this.dataset = {};
+    this.classList = {
+      add: (...c) => this._cls(c, true),
+      remove: (...c) => this._cls(c, false),
+      contains: (c) => (this.attrs.get("class") ?? "").split(/\s+/).includes(c),
+    };
+  }
+  _cls(list, on) {
+    const set = new Set((this.attrs.get("class") ?? "").split(/\s+/).filter(Boolean));
+    for (const c of list) (on ? set.add(c) : set.delete(c));
+    this.attrs.set("class", [...set].join(" "));
+  }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); }
+  getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+  removeAttribute(k) { this.attrs.delete(k); }
+  hasAttribute(k) { return this.attrs.has(k); }
+  get hidden() { return this.attrs.has("hidden"); }
+  set hidden(v) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
+  appendChild(c) { c.parent = this; this.children.push(c); return c; }
+  append(...cs) { for (const c of cs) this.appendChild(c); }
+  replaceChildren(...cs) { this.children = []; this.append(...cs); }
+  addEventListener(t, fn) { const s = this.listeners.get(t) ?? new Set(); s.add(fn); this.listeners.set(t, s); }
+  removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
+  dispatch(t, ev = {}) { for (const fn of [...(this.listeners.get(t) ?? [])]) fn({ type: t, target: this, ...ev }); }
+  click() { this.dispatch("click"); }
+  _matches(sel) {
+    const m = /^([a-z]*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/i.exec(sel.trim());
+    if (!m) return false;
+    const [, tag, attr, val] = m;
+    if (tag && this.tagName !== tag.toUpperCase()) return false;
+    if (attr && !this.attrs.has(attr)) return false;
+    if (attr && val !== undefined && this.attrs.get(attr) !== val) return false;
+    return true;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (n) => { for (const c of n.children) { if (c._matches(sel)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
+}
+
+/** Dokumen tiruan dengan nav + satu section per panel (cermin shell.html). */
+export function createDocument(panels = PANELS) {
+  const doc = new Element("html");
+  doc.ownerDocument = doc;
+  const body = doc.appendChild(new Element("body", doc));
+  for (const p of panels) {
+    const b = new Element("button", doc);
+    b.setAttribute("data-nav", p);
+    body.append(b);
+  }
+  for (const p of panels) {
+    const s = new Element("section", doc);
+    s.setAttribute("data-panel", p);
+    body.append(s);
+  }
+  const n = new Element("div", doc);
+  n.setAttribute("data-notice", "");
+  body.append(n);
+  doc.createElement = (t) => new Element(t, doc);
+  return doc;
+}
+
+/** Baca semua fixtures/ipc/*.json menjadi bentuk D-a: { state, events }. */
+export function readRawFixtures(dir = FIXTURES_DIR) {
+  const events = {};
+  let state;
+  for (const f of fs.readdirSync(dir).filter((x) => x.endsWith(".json")).sort()) {
+    const data = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+    const name = f.slice(0, -5);
+    if (name === "app_state") state = data;
+    else events[name] = data;
+  }
+  return { state, events };
+}
+
+export async function lib(name) {
+  return import(pathToFileURL(path.join(UI_DIR, "lib", `${name}.js`)).href);
+}
+
+/** Pasang fixture ke ipc palsu; kembalikan { raw, fake, ipc, state }. */
+export async function setupFake(raw = readRawFixtures()) {
+  const ipc = await lib("ipc");
+  const fixtures = await lib("fixtures");
+  const state = await lib("state");
+  const fake = fixtures.toFake(raw);
+  ipc.useFake(fake);
+  state.reset();
+  return { raw, fake, ipc, state };
+}
+
+/** Muat panel dan pasang ke section baru dengan ctx. opsi: { raw, ctx } */
+export async function mountPanel(name, opts = {}) {
+  const env = await setupFake(opts.raw);
+  const doc = createDocument([name]);
+  const root = doc.querySelector(`[data-panel="${name}"]`);
+  const drops = [];
+  const notes = [];
+  const ctx = {
+    ipc: env.ipc,
+    state: env.state,
+    on_file_drop(fn) { drops.push(fn); return () => drops.splice(drops.indexOf(fn), 1); },
+    notify(t) { notes.push(t); },
+    ...(opts.ctx ?? {}),
+  };
+  const mod = await import(pathToFileURL(path.join(UI_DIR, "panels", `${name}.js`)).href);
+  const panel = mod.mount(root, ctx);
+  return { ...env, root, ctx, panel, drops, notes, doc };
+}
