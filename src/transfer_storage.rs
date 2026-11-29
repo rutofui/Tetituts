@@ -10,7 +10,21 @@
 //! Keep the same receiver for a recoverable disconnect. The caller must authenticate
 //! the peer and bind the original destination, offer, manifest and hashes before
 //! resuming. Cross-process resume would require a persisted journal and verification
-//! of the staged prefix before any further writes.
+//! of the staged prefix before any further writes. Resume therefore applies only to
+//! direct transfers; a relayed transfer cannot be resumed.
+//!
+//! Bagian WS-15 (semua murni, tanpa `net`):
+//! - `Receiver::publish_entries` menerbitkan per entri tingkat atas (rename tanpa
+//!   menimpa), dengan hasil akhir per entri dan entri konflik tetap di staging;
+//! - `prepare_receive_dir` menyiapkan folder penerimaan yang aman (F-10);
+//! - `Cache` adalah cache privat berkuota untuk copy/paste file (D-13).
+
+use std::{
+    collections::HashMap,
+    io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReceivePosition {
@@ -21,6 +35,340 @@ pub struct ReceivePosition {
 
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Keputusan untuk satu entri tingkat atas saat `Receiver::publish_entries` (WS-15).
+/// `Keep` = terbitkan dengan nama aslinya (juga dipakai untuk `EntryAction::Retry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishAction {
+    Keep,
+    Rename(String),
+    Skip,
+}
+
+/// Hasil satu entri tingkat atas dari `Receiver::publish_entries` (WS-15).
+/// `Conflict` bukan status akhir: entri tetap di staging sampai diputuskan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    Published { renamed: Option<String> },
+    Skipped,
+    Conflict,
+    Failed,
+}
+
+/// Nama terbitan (`PublishAction::Rename`) yang sah: satu komponen menurut aturan
+/// manifest, bukan `.`/`..`, dan bukan awalan cadangan `.tetituts-`. Murni (semua
+/// platform), dipakai `Receiver::publish_entries` dan `TransferMgr::resolve`.
+pub fn validate_publish_name(name: &str) -> io::Result<()> {
+    use crate::transfer_manifest::{validate, EntryKind, ManifestEntry};
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid publication name");
+    if name.contains('/') || matches!(name, "." | "..") || name.starts_with(".tetituts-") {
+        return Err(invalid());
+    }
+    validate(vec![ManifestEntry {
+        path: name.to_owned(),
+        kind: EntryKind::Directory,
+        size: 0,
+    }])
+    .map_err(|_| invalid())?;
+    Ok(())
+}
+
+/// Menyiapkan folder penerimaan (F-10). Jalur dikanonikalisasi dan harus berupa
+/// direktori yang ada. Bila direktori itu milik pengguna saat ini dan tidak dapat
+/// ditulis grup/lainnya (`mode & 0o022 == 0`), jalur kanoniknya dikembalikan apa
+/// adanya. Bila tidak, dipakai (atau dibuat) subfolder `Tetituts` bermode 0700:
+/// subfolder yang sudah ada harus direktori sungguhan (bukan symlink) milik
+/// pengguna (mode longgar di-chmod ke 0700), selain itu `PermissionDenied`.
+/// Hasilnya diterima `Receiver::begin`. Non-Unix (selain Linux/macOS): hanya
+/// kanonikalisasi dan pemeriksaan direktori; tidak ada pemeriksaan kepemilikan.
+pub fn prepare_receive_dir(path: &Path) -> io::Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if !canonical.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "receive folder must be an existing directory",
+        ));
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        if private::is_safe_destination(&canonical)? {
+            return Ok(canonical);
+        }
+        let sub = canonical.join("Tetituts");
+        private::ensure_private_dir(&sub)?;
+        sub.canonicalize()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(canonical)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod private {
+    use rustix::{
+        fs::{fchmod, fstat, mkdirat, openat, Mode, OFlags, CWD},
+        process::geteuid,
+    };
+    use std::{
+        fs,
+        io::{self, ErrorKind},
+        path::Path,
+    };
+
+    const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
+        .union(OFlags::DIRECTORY)
+        .union(OFlags::NOFOLLOW)
+        .union(OFlags::CLOEXEC);
+
+    /// Milik pengguna saat ini dan tidak dapat ditulis pihak lain.
+    pub fn is_safe_destination(path: &Path) -> io::Result<bool> {
+        let fd = openat(CWD, path, DIRECTORY_FLAGS, Mode::empty())?;
+        let metadata = fstat(&fd)?;
+        Ok(metadata.st_uid == geteuid().as_raw() && metadata.st_mode & 0o022 == 0)
+    }
+
+    /// Membuat (bila belum ada) direktori bermode 0700 milik pengguna. Yang sudah
+    /// ada harus direktori sungguhan milik pengguna; modenya dipaksa ke 0700.
+    pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "private directory must not be a symlink",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let name = path
+                    .file_name()
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                let parent = path
+                    .parent()
+                    .ok_or_else(|| io::Error::from(ErrorKind::InvalidInput))?;
+                let parent_fd = openat(CWD, parent, DIRECTORY_FLAGS, Mode::empty())?;
+                match mkdirat(&parent_fd, name, Mode::RWXU) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            Err(error) => return Err(error),
+        }
+        let fd = openat(CWD, path, DIRECTORY_FLAGS, Mode::empty()).map_err(|error| {
+            if error == rustix::io::Errno::LOOP {
+                io::Error::new(
+                    ErrorKind::PermissionDenied,
+                    "private directory is a symlink",
+                )
+            } else {
+                error.into()
+            }
+        })?;
+        let metadata = fstat(&fd)?;
+        if metadata.st_uid != geteuid().as_raw() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "private directory must be owned by the current user",
+            ));
+        }
+        if metadata.st_mode & 0o777 != 0o700 {
+            fchmod(&fd, Mode::RWXU)?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod private {
+    use std::{io, path::Path};
+
+    pub fn ensure_private_dir(_: &Path) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
+/// Masa tenggang minimum setelah referensi clipboard dilepas.
+pub const CACHE_GRACE: Duration = Duration::from_secs(600);
+/// Usia maksimum mutlak entri cache (juga untuk entri yang masih dirujuk).
+pub const CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+struct CacheEntry {
+    path: PathBuf,
+    bytes: u64,
+    created: Instant,
+    released: Option<Instant>,
+}
+
+/// Cache privat untuk copy/paste file (D-13), berkuota. Aturan:
+/// - `open` membuat direktori privat 0700 milik pengguna (bukan symlink; mode
+///   longgar milik sendiri di-chmod ke 0700) dan menghapus seluruh sisa isinya dari
+///   proses sebelumnya; tidak ada resume lintas proses.
+/// - `reserve(key, bytes, now)` membuat subdirektori privat 0700 bernama hex `key`
+///   dan menghitung `bytes` terhadap kuota. Kunci ganda: `AlreadyExists`. Bila total
+///   melebihi kuota, dijalankan penggusuran (entri lepas yang masa tenggangnya
+///   lewat, tertua dulu, dan batas usia mutlak); bila tetap melebihi: galat
+///   `QuotaExceeded` "cache quota exceeded". Jalur hasilnya dipakai sebagai
+///   `destination` `Receiver::begin`.
+/// - `release(key, now)`: referensi clipboard dilepas; entri boleh dihapus paling
+///   cepat `now + CACHE_GRACE` (rilis berulang tidak memundurkan/memajukan tenggat
+///   pertama). `retain(key)` membatalkan pelepasan.
+/// - `revoke(key)`: hapus segera apa pun statusnya (pencabutan izin).
+/// - `sweep(now)`: (1) entri APA PUN, termasuk yang masih dirujuk, dengan usia
+///   (sejak `reserve`) lebih dari `CACHE_MAX_AGE` dihapus (batas mutlak); (2) bila
+///   total melebihi kuota, entri lepas yang tenggangnya lewat (`now >= released +
+///   CACHE_GRACE`) dihapus tertua dulu sampai total <= kuota. Entri lepas tidak
+///   pernah dihapus sebelum tenggangnya lewat kecuali oleh `revoke`, dan entri yang
+///   masih dirujuk tidak pernah digusur karena kuota.
+/// - Pemakaian (`usage`) = jumlah `bytes` yang dipesan.
+///
+/// Hanya Linux/macOS; platform lain: `open` mengembalikan `Unsupported`.
+pub struct Cache {
+    dir: PathBuf,
+    quota: u64,
+    entries: HashMap<[u8; 16], CacheEntry>,
+}
+
+impl Cache {
+    pub fn open(dir: &Path, quota_bytes: u64) -> io::Result<Cache> {
+        if let Some(parent) = dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        private::ensure_private_dir(dir)?;
+        let dir = dir.canonicalize()?;
+        for entry in std::fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                std::fs::remove_dir_all(entry.path())?;
+            } else {
+                std::fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(Cache {
+            dir,
+            quota: quota_bytes,
+            entries: HashMap::new(),
+        })
+    }
+
+    pub fn reserve(&mut self, key: [u8; 16], bytes: u64, now: Instant) -> io::Result<PathBuf> {
+        if self.entries.contains_key(&key) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "cache key already reserved",
+            ));
+        }
+        let exceeded = || io::Error::new(io::ErrorKind::QuotaExceeded, "cache quota exceeded");
+        if bytes > self.quota {
+            return Err(exceeded());
+        }
+        if self.usage().saturating_add(bytes) > self.quota {
+            self.evict(now, bytes)?;
+            if self.usage().saturating_add(bytes) > self.quota {
+                return Err(exceeded());
+            }
+        }
+        let path = self.dir.join(format!("{:032x}", u128::from_be_bytes(key)));
+        private::ensure_private_dir(&path)?;
+        self.entries.insert(
+            key,
+            CacheEntry {
+                path: path.clone(),
+                bytes,
+                created: now,
+                released: None,
+            },
+        );
+        Ok(path)
+    }
+
+    pub fn release(&mut self, key: [u8; 16], now: Instant) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.released.get_or_insert(now);
+        }
+    }
+
+    pub fn retain(&mut self, key: [u8; 16]) {
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.released = None;
+        }
+    }
+
+    pub fn revoke(&mut self, key: [u8; 16]) -> io::Result<()> {
+        self.remove(key)
+    }
+
+    pub fn sweep(&mut self, now: Instant) -> io::Result<()> {
+        self.evict(now, 0)
+    }
+
+    pub fn usage(&self) -> u64 {
+        self.entries.values().map(|entry| entry.bytes).sum()
+    }
+
+    pub fn path(&self, key: [u8; 16]) -> Option<PathBuf> {
+        self.entries.get(&key).map(|entry| entry.path.clone())
+    }
+
+    pub fn contains(&self, key: [u8; 16]) -> bool {
+        self.entries.contains_key(&key)
+    }
+
+    fn remove(&mut self, key: [u8; 16]) -> io::Result<()> {
+        let Some(entry) = self.entries.get(&key) else {
+            return Ok(());
+        };
+        match std::fs::remove_dir_all(&entry.path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        self.entries.remove(&key);
+        Ok(())
+    }
+
+    /// Hapus entri melewati batas usia, lalu gusur entri lepas (tenggang lewat,
+    /// tertua dulu) sampai `usage + extra <= quota`. Galat pertama dikembalikan
+    /// setelah semua kandidat dicoba.
+    fn evict(&mut self, now: Instant, extra: u64) -> io::Result<()> {
+        let mut first_error = None;
+        let mut note = |result: io::Result<()>| {
+            if let Err(error) = result {
+                first_error.get_or_insert(error);
+            }
+        };
+        let expired: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| now.saturating_duration_since(entry.created) > CACHE_MAX_AGE)
+            .map(|(&key, _)| key)
+            .collect();
+        for key in expired {
+            note(self.remove(key));
+        }
+        if self.usage().saturating_add(extra) > self.quota {
+            let mut candidates: Vec<_> = self
+                .entries
+                .iter()
+                .filter(|(_, entry)| {
+                    entry
+                        .released
+                        .is_some_and(|at| now.saturating_duration_since(at) >= CACHE_GRACE)
+                })
+                .map(|(&key, entry)| (entry.created, key))
+                .collect();
+            candidates.sort();
+            for (_, key) in candidates {
+                if self.usage().saturating_add(extra) <= self.quota {
+                    break;
+                }
+                note(self.remove(key));
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::Receiver;
 
@@ -29,7 +377,7 @@ pub use unsupported::Receiver;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
-    use super::{ReceivePosition, MAX_CHUNK_BYTES};
+    use super::{PublishAction, PublishOutcome, ReceivePosition, MAX_CHUNK_BYTES};
     use crate::transfer_manifest::{
         validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
     };
@@ -44,7 +392,7 @@ mod unix {
     };
     use sha2::{Digest, Sha256};
     use std::{
-        collections::BTreeSet,
+        collections::{BTreeMap, BTreeSet, HashMap},
         fs::File,
         io::{self, ErrorKind, Write},
         path::{Component, Path},
@@ -214,6 +562,41 @@ mod unix {
         })
     }
 
+    /// Hapus satu entri (berkas, symlink, atau pohon direktori) tanpa mengikuti symlink.
+    fn remove_entry(directory: &OwnedFd, name: &str) -> io::Result<()> {
+        match unlinkat(directory, name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            Err(Errno::ISDIR | Errno::PERM) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let subdirectory = openat(directory, name, DIRECTORY_FLAGS, Mode::empty())?;
+        clear_directory(&subdirectory)?;
+        unlinkat(directory, name, AtFlags::REMOVEDIR)?;
+        Ok(())
+    }
+
+    /// Entri tingkat atas manifest: (indeks, nama) urut indeks. Indeks = entri
+    /// satu-komponen bila ada, selain itu entri pertama di bawah direktori implisit.
+    fn top_level_entries(entries: &[ManifestEntry]) -> Vec<(u32, String)> {
+        let mut by_name: HashMap<&str, u32> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let (first, rest) = match entry.path.split_once('/') {
+                Some((first, _)) => (first, false),
+                None => (entry.path.as_str(), true),
+            };
+            let slot = by_name.entry(first).or_insert(index as u32);
+            if rest {
+                *slot = index as u32;
+            }
+        }
+        let mut tops: Vec<(u32, String)> = by_name
+            .into_iter()
+            .map(|(name, index)| (index, name.to_owned()))
+            .collect();
+        tops.sort();
+        tops
+    }
+
     fn input(message: &'static str) -> io::Error {
         io::Error::new(ErrorKind::InvalidInput, message)
     }
@@ -233,6 +616,9 @@ mod unix {
         stage: Stage,
         active: Option<ActiveFile>,
         failed: bool,
+        tops: Vec<(u32, String)>,
+        done: BTreeMap<u32, PublishOutcome>,
+        entries_started: bool,
     }
 
     impl Receiver {
@@ -291,7 +677,11 @@ mod unix {
                     OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
                 )?;
             }
+            let tops = top_level_entries(manifest.entries());
             let mut receiver = Self {
+                tops,
+                done: BTreeMap::new(),
+                entries_started: false,
                 stage,
                 manifest,
                 hashes,
@@ -382,7 +772,8 @@ mod unix {
         /// Atomically publish the complete transfer without replacing any existing entry.
         /// An occupied name leaves the verified transfer available for another name.
         pub fn publish(&mut self, name: &str) -> io::Result<()> {
-            if self.failed || self.stage.published || self.active.is_some() {
+            if self.failed || self.stage.published || self.active.is_some() || self.entries_started
+            {
                 return Err(input("transfer is not ready to publish"));
             }
             if name.contains('/') {
@@ -395,6 +786,118 @@ mod unix {
             }])
             .map_err(|_| input("invalid publication folder name"))?;
             self.stage.publish(name)
+        }
+
+        /// Entri tingkat atas manifest: (indeks, nama), urut manifest.
+        pub fn top_level(&self) -> Vec<(u32, String)> {
+            self.tops.clone()
+        }
+
+        /// Indeks entri tingkat atas yang masih di staging (belum berstatus akhir).
+        pub fn pending(&self) -> Vec<u32> {
+            self.tops
+                .iter()
+                .map(|&(index, _)| index)
+                .filter(|index| !self.done.contains_key(index))
+                .collect()
+        }
+
+        /// Semua hasil akhir (terbit, dilewati, gagal) sejauh ini, urut indeks.
+        pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
+            self.done
+                .iter()
+                .map(|(&index, outcome)| (index, outcome.clone()))
+                .collect()
+        }
+
+        /// Terbitkan per entri tingkat atas dengan rename tanpa-menimpa. Hanya bila
+        /// transfer lengkap, tidak gagal, dan `publish` belum dipakai (selain itu
+        /// `InvalidInput`). Indeks tak dikenal atau nama `Rename` tidak sah ditolak
+        /// (`InvalidInput`) sebelum menyentuh apa pun; aksi untuk entri yang sudah
+        /// berstatus akhir diabaikan; entri tanpa aksi memakai `Keep`.
+        /// `authorize` dipanggil sebelum tiap rename/hapus; `Err` menghentikan
+        /// panggilan (yang sudah terbit tetap terbit dan tercatat di `outcomes`).
+        /// `Conflict` (nama terpakai atau nama cadangan `.tetituts-`) bukan status
+        /// akhir: entri tetap di staging. Galat I/O lain = `Failed` (pohon staging
+        /// entri dihapus). Setelah semua entri berstatus akhir staging dihapus.
+        /// Kembalian: hasil entri yang disentuh panggilan ini, urut manifest.
+        pub fn publish_entries(
+            &mut self,
+            actions: &[(u32, PublishAction)],
+            mut authorize: impl FnMut() -> io::Result<()>,
+        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
+            if self.failed || self.stage.published || self.active.is_some() {
+                return Err(input("transfer is not ready to publish"));
+            }
+            let mut chosen: HashMap<u32, &PublishAction> = HashMap::new();
+            for (index, action) in actions {
+                if self
+                    .tops
+                    .binary_search_by_key(index, |&(top, _)| top)
+                    .is_err()
+                {
+                    return Err(input("unknown top-level entry index"));
+                }
+                if let PublishAction::Rename(name) = action {
+                    super::validate_publish_name(name)?;
+                }
+                chosen.insert(*index, action);
+            }
+            if self.done.len() == self.tops.len() {
+                return Ok(Vec::new());
+            }
+            self.entries_started = true;
+            self.stage.check_name()?;
+
+            let mut results = Vec::new();
+            for (index, name) in &self.tops {
+                if self.done.contains_key(index) {
+                    continue;
+                }
+                let action = chosen.get(index).copied().unwrap_or(&PublishAction::Keep);
+                let outcome = match action {
+                    PublishAction::Skip => {
+                        authorize()?;
+                        match remove_entry(&self.stage.directory, name) {
+                            Ok(()) => PublishOutcome::Skipped,
+                            Err(_) => PublishOutcome::Failed,
+                        }
+                    }
+                    PublishAction::Keep | PublishAction::Rename(_) => {
+                        let (target, renamed) = match action {
+                            PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
+                            _ => (name.as_str(), None),
+                        };
+                        if renamed.is_none() && target.starts_with(".tetituts-") {
+                            PublishOutcome::Conflict
+                        } else {
+                            authorize()?;
+                            match renameat_with(
+                                &self.stage.directory,
+                                name.as_str(),
+                                &self.stage.destination,
+                                target,
+                                RenameFlags::NOREPLACE,
+                            ) {
+                                Ok(()) => PublishOutcome::Published { renamed },
+                                Err(Errno::EXIST | Errno::NOTEMPTY) => PublishOutcome::Conflict,
+                                Err(_) => {
+                                    let _ = remove_entry(&self.stage.directory, name);
+                                    PublishOutcome::Failed
+                                }
+                            }
+                        }
+                    }
+                };
+                if outcome != PublishOutcome::Conflict {
+                    self.done.insert(*index, outcome.clone());
+                }
+                results.push((*index, outcome));
+            }
+            if self.done.len() == self.tops.len() {
+                let _ = self.stage.clean();
+            }
+            Ok(results)
         }
 
         /// Remove staged files and report a cleanup error to the caller.
@@ -420,7 +923,7 @@ mod unix {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod unsupported {
-    use super::ReceivePosition;
+    use super::{PublishAction, PublishOutcome, ReceivePosition};
     use crate::transfer_manifest::ValidatedManifest;
     use std::{io, path::Path};
 
@@ -451,6 +954,26 @@ mod unsupported {
         }
 
         pub fn cancel(self) -> io::Result<()> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
+        pub fn top_level(&self) -> Vec<(u32, String)> {
+            Vec::new()
+        }
+
+        pub fn pending(&self) -> Vec<u32> {
+            Vec::new()
+        }
+
+        pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
+            Vec::new()
+        }
+
+        pub fn publish_entries(
+            &mut self,
+            _: &[(u32, PublishAction)],
+            _: impl FnMut() -> io::Result<()>,
+        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
             Err(io::ErrorKind::Unsupported.into())
         }
     }
@@ -643,5 +1166,579 @@ mod tests {
             receiver.unwrap().cancel().unwrap();
         }
         assert_eq!(fs::read_dir(path).unwrap().count(), 0);
+    }
+
+    // ---- WS-15: publish_entries, prepare_receive_dir, Cache ----
+
+    fn names(path: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn assert_no_staging(path: &Path) {
+        for name in names(path) {
+            assert!(!name.starts_with(".tetituts-"), "staging left: {name}");
+        }
+    }
+
+    fn ok() -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Menulis tiap berkas (urut manifest, ukuran tidak nol) dalam satu potongan.
+    fn feed(receiver: &mut Receiver, contents: &[&[u8]]) {
+        for content in contents {
+            let position = receiver.position().unwrap();
+            receiver.write_chunk(position, content).unwrap();
+        }
+        assert_eq!(receiver.position(), None);
+        assert!(receiver.is_complete());
+    }
+
+    #[test]
+    fn publishes_empty_nested_and_unicode_entries_one_by_one() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[
+            ("kosong", EntryKind::File, 0),
+            ("日本語/dalam/isi", EntryKind::File, 3),
+            ("日本語/dalam/kosong", EntryKind::File, 0),
+            ("folder-kosong", EntryKind::Directory, 0),
+        ]);
+        let hashes = vec![hash(b""), hash(b"abc"), hash(b"")];
+        let mut receiver = Receiver::begin(&path, offer, hashes, 3).unwrap();
+        assert_eq!(
+            receiver.top_level(),
+            vec![
+                (0, "kosong".to_owned()),
+                (1, "日本語".to_owned()),
+                (3, "folder-kosong".to_owned())
+            ]
+        );
+        feed(&mut receiver, &[b"abc"]);
+        assert_eq!(receiver.pending(), vec![0, 1, 3]);
+        let results = receiver.publish_entries(&[], ok).unwrap();
+        let published = PublishOutcome::Published { renamed: None };
+        assert_eq!(
+            results,
+            vec![
+                (0, published.clone()),
+                (1, published.clone()),
+                (3, published)
+            ]
+        );
+        assert!(receiver.pending().is_empty());
+        assert_eq!(receiver.outcomes(), results);
+        assert_eq!(fs::read(path.join("kosong")).unwrap(), b"");
+        assert_eq!(fs::read(path.join("日本語/dalam/isi")).unwrap(), b"abc");
+        assert_eq!(fs::read(path.join("日本語/dalam/kosong")).unwrap(), b"");
+        assert!(path.join("folder-kosong").is_dir());
+        assert_eq!(names(&path).len(), 3);
+        // Panggilan ulang tidak menyentuh apa pun; publish lama tidak lagi boleh.
+        assert!(receiver.publish_entries(&[], ok).unwrap().is_empty());
+        assert_eq!(
+            receiver.publish("x").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        receiver.cancel().unwrap();
+        assert_eq!(names(&path).len(), 3);
+    }
+
+    #[test]
+    fn directory_only_and_empty_file_manifests_are_complete_immediately() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[("d/e", EntryKind::Directory, 0), ("z", EntryKind::File, 0)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b"")], 0).unwrap();
+        assert_eq!(receiver.position(), None);
+        assert!(receiver.is_complete());
+        // Direktori tingkat atas implisit `d` berindeks entri pertama di bawahnya.
+        assert_eq!(
+            receiver.top_level(),
+            vec![(0, "d".to_owned()), (1, "z".to_owned())]
+        );
+        receiver.publish_entries(&[], ok).unwrap();
+        assert!(path.join("d/e").is_dir());
+        assert_eq!(fs::read(path.join("z")).unwrap(), b"");
+        assert_no_staging(&path);
+
+        let offer = manifest(&[("a/b", EntryKind::File, 0), ("a", EntryKind::Directory, 0)]);
+        let receiver = Receiver::begin(&path, offer, vec![hash(b"")], 0).unwrap();
+        assert_eq!(receiver.top_level(), vec![(1, "a".to_owned())]);
+        receiver.cancel().unwrap();
+        assert_no_staging(&path);
+    }
+
+    fn conflict_receiver(path: &Path) -> Receiver {
+        let offer = manifest(&[("one", EntryKind::File, 3), ("two", EntryKind::File, 3)]);
+        let mut receiver =
+            Receiver::begin(path, offer, vec![hash(b"uno"), hash(b"dos")], 6).unwrap();
+        fs::write(path.join("two"), b"existing").unwrap();
+        feed(&mut receiver, &[b"uno", b"dos"]);
+        let published = PublishOutcome::Published { renamed: None };
+        assert_eq!(
+            receiver.publish_entries(&[], ok).unwrap(),
+            vec![(0, published), (1, PublishOutcome::Conflict)]
+        );
+        assert_eq!(receiver.pending(), vec![1]);
+        assert_eq!(fs::read(path.join("one")).unwrap(), b"uno");
+        assert_eq!(fs::read(path.join("two")).unwrap(), b"existing");
+        receiver
+    }
+
+    #[test]
+    fn conflict_then_rename() {
+        let (_temporary, path) = destination();
+        let mut receiver = conflict_receiver(&path);
+        let results = receiver
+            .publish_entries(&[(1, PublishAction::Rename("two-b".into()))], ok)
+            .unwrap();
+        assert_eq!(
+            results,
+            vec![(
+                1,
+                PublishOutcome::Published {
+                    renamed: Some("two-b".into())
+                }
+            )]
+        );
+        assert_eq!(names(&path), vec!["one", "two", "two-b"]);
+        assert_eq!(fs::read(path.join("two-b")).unwrap(), b"dos");
+        assert_eq!(fs::read(path.join("two")).unwrap(), b"existing");
+        assert!(receiver.pending().is_empty());
+    }
+
+    #[test]
+    fn conflict_then_skip() {
+        let (_temporary, path) = destination();
+        let mut receiver = conflict_receiver(&path);
+        // Rename ke nama yang juga terpakai tetap konflik.
+        assert_eq!(
+            receiver
+                .publish_entries(&[(1, PublishAction::Rename("one".into()))], ok)
+                .unwrap(),
+            vec![(1, PublishOutcome::Conflict)]
+        );
+        let results = receiver
+            .publish_entries(&[(1, PublishAction::Skip)], ok)
+            .unwrap();
+        assert_eq!(results, vec![(1, PublishOutcome::Skipped)]);
+        assert_eq!(names(&path), vec!["one", "two"]);
+        assert_eq!(fs::read(path.join("two")).unwrap(), b"existing");
+        assert_eq!(receiver.outcomes().len(), 2);
+    }
+
+    #[test]
+    fn conflict_then_cancel_cleans_staging() {
+        let (_temporary, path) = destination();
+        let receiver = conflict_receiver(&path);
+        receiver.cancel().unwrap();
+        assert_eq!(names(&path), vec!["one", "two"]);
+        assert_eq!(fs::read(path.join("one")).unwrap(), b"uno");
+        assert_eq!(fs::read(path.join("two")).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn conflict_then_drop_cleans_staging() {
+        let (_temporary, path) = destination();
+        drop(conflict_receiver(&path));
+        assert_eq!(names(&path), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn revoked_authorization_stops_publication() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[
+            ("a", EntryKind::File, 0),
+            ("b", EntryKind::File, 0),
+            ("c", EntryKind::Directory, 0),
+        ]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b""), hash(b"")], 0).unwrap();
+        let mut calls = 0;
+        let error = receiver
+            .publish_entries(&[], || {
+                calls += 1;
+                if calls == 2 {
+                    Err(io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(
+            receiver.outcomes(),
+            vec![(0, PublishOutcome::Published { renamed: None })]
+        );
+        assert_eq!(receiver.pending(), vec![1, 2]);
+        assert!(path.join("a").exists());
+        assert!(!path.join("b").exists());
+        // Izin dipulihkan: panggilan ulang hanya menyentuh sisanya.
+        let results = receiver.publish_entries(&[], ok).unwrap();
+        assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
+        assert_no_staging(&path);
+        assert_eq!(names(&path), vec!["a", "b", "c"]);
+
+        let offer = manifest(&[("a", EntryKind::File, 0), ("b", EntryKind::File, 0)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b""), hash(b"")], 0).unwrap();
+        let mut calls = 0;
+        let result = receiver.publish_entries(&[], || {
+            calls += 1;
+            if calls == 2 {
+                Err(io::Error::from(ErrorKind::PermissionDenied))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_err());
+        // a sudah ada (konflik di panggilan pertama), authorize ke-2 menolak b.
+        receiver.cancel().unwrap();
+        assert_no_staging(&path);
+        assert_eq!(names(&path), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn revoked_authorization_then_cancel_leaves_published_entry_only() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[("a", EntryKind::File, 0), ("b", EntryKind::File, 0)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b""), hash(b"")], 0).unwrap();
+        let mut calls = 0;
+        assert!(receiver
+            .publish_entries(&[], || {
+                calls += 1;
+                if calls == 2 {
+                    Err(io::Error::from(ErrorKind::PermissionDenied))
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err());
+        assert_eq!(receiver.pending(), vec![1]);
+        receiver.cancel().unwrap();
+        assert_eq!(names(&path), vec!["a"]);
+    }
+
+    #[test]
+    fn invalid_requests_are_rejected_without_effect() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[("a", EntryKind::File, 0), ("b", EntryKind::File, 0)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b""), hash(b"")], 0).unwrap();
+        let mut authorized = 0;
+        let mut count = || {
+            authorized += 1;
+            Ok(())
+        };
+        let kind = |result: io::Result<Vec<(u32, PublishOutcome)>>| result.unwrap_err().kind();
+        assert_eq!(
+            kind(receiver.publish_entries(
+                &[(0, PublishAction::Skip), (99, PublishAction::Keep)],
+                &mut count
+            )),
+            ErrorKind::InvalidInput
+        );
+        for bad in ["", ".", "..", "x/y", ".tetituts-1", "a:b", "con"] {
+            assert_eq!(
+                kind(receiver.publish_entries(
+                    &[
+                        (0, PublishAction::Skip),
+                        (1, PublishAction::Rename(bad.into()))
+                    ],
+                    &mut count
+                )),
+                ErrorKind::InvalidInput,
+                "{bad:?}"
+            );
+        }
+        assert_eq!(authorized, 0);
+        assert_eq!(receiver.pending(), vec![0, 1]);
+        assert!(receiver.outcomes().is_empty());
+        assert_eq!(names(&path).len(), 1); // hanya staging
+                                           // Publish lama masih boleh karena tidak ada yang diterbitkan.
+        receiver.publish("whole").unwrap();
+        assert_eq!(
+            receiver.publish_entries(&[], ok).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(names(&path), vec!["whole"]);
+
+        // Belum lengkap atau sudah gagal: ditolak.
+        let offer = manifest(&[("f", EntryKind::File, 4)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b"data")], 4).unwrap();
+        assert_eq!(
+            receiver.publish_entries(&[], ok).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert!(receiver
+            .write_chunk(receiver.position().unwrap(), b"fail")
+            .is_err());
+        assert_eq!(
+            receiver.publish_entries(&[], ok).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(names(&path), vec!["whole"]);
+    }
+
+    #[test]
+    fn actions_for_final_entries_are_ignored_and_rename_is_recorded() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[("a", EntryKind::File, 0), ("b", EntryKind::File, 0)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b""), hash(b"")], 0).unwrap();
+        receiver
+            .publish_entries(&[(0, PublishAction::Rename("a2".into()))], ok)
+            .unwrap();
+        let again = receiver
+            .publish_entries(&[(0, PublishAction::Skip), (1, PublishAction::Skip)], ok)
+            .unwrap();
+        assert_eq!(again, vec![]);
+        assert_eq!(names(&path), vec!["a2", "b"]);
+        assert_eq!(
+            receiver.outcomes()[0],
+            (
+                0,
+                PublishOutcome::Published {
+                    renamed: Some("a2".into())
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn publishes_ten_thousand_top_level_entries_at_once() {
+        let (_temporary, path) = destination();
+        let entries: Vec<ManifestEntry> = (0..MAX_ENTRIES)
+            .map(|index| ManifestEntry {
+                path: format!("f{index:05}"),
+                kind: EntryKind::File,
+                size: 0,
+            })
+            .collect();
+        let offer = validate(entries).unwrap();
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b""); MAX_ENTRIES], 0).unwrap();
+        let results = receiver.publish_entries(&[], ok).unwrap();
+        assert_eq!(results.len(), MAX_ENTRIES);
+        assert!(results
+            .iter()
+            .all(|(_, outcome)| *outcome == PublishOutcome::Published { renamed: None }));
+        assert!(receiver.pending().is_empty());
+        assert_eq!(fs::read_dir(&path).unwrap().count(), MAX_ENTRIES);
+        assert_no_staging(&path);
+    }
+
+    #[test]
+    fn prepares_receive_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temporary, path) = destination();
+        let set =
+            |p: &Path, mode| fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let private = path.join("private");
+        fs::create_dir(&private).unwrap();
+        set(&private, 0o700);
+        assert_eq!(prepare_receive_dir(&private).unwrap(), private);
+
+        let shared = path.join("shared");
+        fs::create_dir(&shared).unwrap();
+        set(&shared, 0o775);
+        let prepared = prepare_receive_dir(&shared).unwrap();
+        assert_eq!(prepared, shared.join("Tetituts"));
+        assert_eq!(mode(&prepared), 0o700);
+        let offer = manifest(&[("hello", EntryKind::File, 0)]);
+        let mut receiver = Receiver::begin(&prepared, offer, vec![hash(b"")], 0).unwrap();
+        receiver.publish_entries(&[], ok).unwrap();
+        assert!(prepared.join("hello").exists());
+        assert_no_staging(&prepared);
+        // Dipakai ulang; mode longgar milik sendiri diperketat.
+        set(&prepared, 0o755);
+        assert_eq!(prepare_receive_dir(&shared).unwrap(), prepared);
+        assert_eq!(mode(&prepared), 0o700);
+        // Jalur lewat symlink dikanonikalisasi.
+        let link = path.join("link");
+        symlink(&private, &link).unwrap();
+        assert_eq!(prepare_receive_dir(&link).unwrap(), private);
+
+        let trapped = path.join("trapped");
+        fs::create_dir(&trapped).unwrap();
+        set(&trapped, 0o775);
+        symlink(&private, trapped.join("Tetituts")).unwrap();
+        assert_eq!(
+            prepare_receive_dir(&trapped).unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        let filed = path.join("filed");
+        fs::create_dir(&filed).unwrap();
+        set(&filed, 0o775);
+        fs::write(filed.join("Tetituts"), b"x").unwrap();
+        assert!(prepare_receive_dir(&filed).is_err());
+        assert!(prepare_receive_dir(&path.join("missing")).is_err());
+        assert!(prepare_receive_dir(&filed.join("Tetituts")).is_err());
+    }
+
+    fn key(n: u8) -> [u8; 16] {
+        [n; 16]
+    }
+
+    #[test]
+    fn cache_open_clears_leftovers_and_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temporary, path) = destination();
+        let dir = path.join("cache");
+        fs::create_dir_all(dir.join("old/sub")).unwrap();
+        fs::write(dir.join("old/sub/file"), b"x").unwrap();
+        fs::write(dir.join("loose"), b"x").unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let cache = Cache::open(&dir, 100).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(cache.usage(), 0);
+        // Direktori baru (dengan induk yang belum ada) dibuat 0700.
+        let deep = path.join("x/y/cache2");
+        Cache::open(&deep, 1).unwrap();
+        assert_eq!(
+            fs::metadata(&deep).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // Symlink ditolak.
+        let outside = path.join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, path.join("cache-link")).unwrap();
+        assert!(Cache::open(&path.join("cache-link"), 1).is_err());
+    }
+
+    #[test]
+    fn cache_reserve_directory_works_as_receive_destination() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_temporary, path) = destination();
+        let mut cache = Cache::open(&path.join("cache"), 100).unwrap();
+        let now = Instant::now();
+        let dir = cache.reserve(key(1), 10, now).unwrap();
+        assert_eq!(dir, cache.path(key(1)).unwrap());
+        assert_eq!(
+            fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            cache.reserve(key(1), 1, now).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        let offer = manifest(&[("clip.txt", EntryKind::File, 2)]);
+        let mut receiver = Receiver::begin(&dir, offer, vec![hash(b"hi")], 2).unwrap();
+        feed(&mut receiver, &[b"hi"]);
+        receiver.publish_entries(&[], ok).unwrap();
+        assert_eq!(fs::read(dir.join("clip.txt")).unwrap(), b"hi");
+        assert_no_staging(&dir);
+        cache.revoke(key(1)).unwrap();
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn cache_grace_period_and_age_limits() {
+        let (_temporary, path) = destination();
+        let mut cache = Cache::open(&path.join("cache"), 100).unwrap();
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let dir = cache.reserve(key(1), 60, t0).unwrap();
+        cache.release(key(1), t0 + secs(100));
+        // Kuota tertekan: reserve 60 lagi hanya muat bila key(1) digusur.
+        let blocked = cache.reserve(key(2), 60, t0 + secs(100) + secs(599));
+        assert_eq!(blocked.unwrap_err().kind(), ErrorKind::QuotaExceeded);
+        assert!(cache.contains(key(1)) && dir.exists());
+        cache.sweep(t0 + secs(100) + secs(599)).unwrap();
+        assert!(cache.contains(key(1)));
+        // Tanpa tekanan kuota dan usia < 24 jam: tetap ada setelah tenggang.
+        cache.sweep(t0 + secs(100) + secs(601)).unwrap();
+        assert!(cache.contains(key(1)));
+        // Kuota tertekan setelah tenggang: tergusur.
+        cache
+            .reserve(key(2), 60, t0 + secs(100) + secs(601))
+            .unwrap();
+        assert!(!cache.contains(key(1)) && !dir.exists());
+        assert_eq!(cache.usage(), 60);
+
+        // Usia > 24 jam: entri lepas yang tenggangnya lewat dihapus.
+        cache.release(key(2), t0 + secs(1000));
+        let created = t0 + secs(701);
+        cache.sweep(created + CACHE_MAX_AGE).unwrap();
+        assert!(cache.contains(key(2)));
+        cache.sweep(created + CACHE_MAX_AGE + secs(1)).unwrap();
+        assert!(!cache.contains(key(2)));
+
+        // Batas mutlak juga untuk entri yang masih dirujuk.
+        let held = cache.reserve(key(3), 10, t0).unwrap();
+        cache.sweep(t0 + CACHE_MAX_AGE).unwrap();
+        assert!(cache.contains(key(3)));
+        cache.sweep(t0 + CACHE_MAX_AGE + secs(1)).unwrap();
+        assert!(!cache.contains(key(3)) && !held.exists());
+    }
+
+    #[test]
+    fn cache_quota_evicts_oldest_released_only() {
+        let (_temporary, path) = destination();
+        let mut cache = Cache::open(&path.join("cache"), 100).unwrap();
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        cache.reserve(key(1), 40, t0).unwrap();
+        cache.reserve(key(2), 40, t0 + secs(1)).unwrap();
+        assert_eq!(
+            cache.reserve(key(9), 101, t0).unwrap_err().kind(),
+            ErrorKind::QuotaExceeded
+        );
+        // Dirujuk atau belum lewat tenggang: tidak boleh digusur.
+        assert_eq!(
+            cache
+                .reserve(key(3), 40, t0 + secs(5))
+                .unwrap_err()
+                .to_string(),
+            "cache quota exceeded"
+        );
+        cache.release(key(2), t0 + secs(10));
+        cache.release(key(1), t0 + secs(20));
+        let later = t0 + secs(20) + CACHE_GRACE;
+        // key(2) lewat tenggang paling dulu tetapi key(1) lebih tua: key(1) digusur dulu.
+        cache.reserve(key(3), 40, later).unwrap();
+        assert!(!cache.contains(key(1)));
+        assert!(cache.contains(key(2)) && cache.contains(key(3)));
+        assert_eq!(cache.usage(), 80);
+        // Butuh 50: key(2) ikut digusur; key(3) masih dirujuk dan tetap.
+        cache.reserve(key(4), 50, later).unwrap();
+        assert!(!cache.contains(key(2)) && cache.contains(key(3)));
+        assert_eq!(cache.usage(), 90);
+        // Melebihi walau semua kandidat digusur: ditolak, entri dirujuk utuh.
+        assert!(cache.reserve(key(5), 61, later).is_err());
+        assert!(cache.contains(key(3)) && cache.contains(key(4)));
+    }
+
+    #[test]
+    fn cache_revoke_and_retain() {
+        let (_temporary, path) = destination();
+        let mut cache = Cache::open(&path.join("cache"), 100).unwrap();
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        let dir = cache.reserve(key(1), 10, t0).unwrap();
+        fs::write(dir.join("f"), b"x").unwrap();
+        cache.release(key(1), t0);
+        cache.revoke(key(1)).unwrap();
+        assert!(!cache.contains(key(1)) && !dir.exists());
+        assert_eq!(cache.usage(), 0);
+        assert!(cache.path(key(1)).is_none());
+        cache.revoke(key(1)).unwrap();
+
+        // Retain membatalkan pelepasan: tidak digusur karena kuota.
+        let dir = cache.reserve(key(2), 100, t0).unwrap();
+        cache.release(key(2), t0);
+        cache.retain(key(2));
+        let later = t0 + secs(5000);
+        assert!(cache.reserve(key(3), 1, later).is_err());
+        assert!(cache.contains(key(2)) && dir.exists());
+        // Lepas lagi: tenggang dihitung dari pelepasan baru.
+        cache.release(key(2), later);
+        assert!(cache.reserve(key(3), 1, later + secs(599)).is_err());
+        cache.reserve(key(3), 1, later + secs(600)).unwrap();
+        assert!(!cache.contains(key(2)));
     }
 }
