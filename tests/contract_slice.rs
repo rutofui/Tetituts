@@ -1,413 +1,33 @@
-//! Irisan tipis kontrak WS-04 (D-23): bukti pola mux (sub-tugas 1) dan API
-//! `rustls` untuk D-07 (sub-tugas 6). Hanya API publik `tetituts::...`.
+//! Irisan tipis kontrak WS-04 (D-23) yang dipakai WS-12: bukti pola mux
+//! (sub-tugas 1, kini dijalankan terhadap `link::Mux` nyata) dan API `rustls`
+//! untuk D-07 (sub-tugas 6). Hanya API publik `tetituts::...`.
 //!
-//! Berkas ini dibagi tiga bagian agar WS-12 dapat mengganti purwarupa dengan
-//! `link::Mux` nyata tanpa menyentuh tes perilaku:
+//! Berkas ini dibagi tiga bagian:
 //!
-//! 1. `purwarupa`: loop mux purwarupa (SATU `mio::Poll` + SATU `mio::Waker`).
-//!    WS-12 menghapus modul ini.
-//! 2. `MuxUnderTest` + `SPAWN` + `tes_mux`: kontrak perilaku yang harus dipenuhi
-//!    mux mana pun. WS-12 hanya mengganti isi `SPAWN` (dan adaptor di bawahnya).
-//! 3. `d07`: purwarupa dan tes API rustls untuk D-07 (bukan bagian mux).
+//! 1. Adaptor `RealMux` + `SPAWN`: membungkus `MuxHandle` + `Receiver<Inbound>`
+//!    menjadi `MuxUnderTest`. (Mux purwarupa WS-04 sudah dihapus oleh WS-12;
+//!    polanya didokumentasikan di `docs/kontrak/pola-mux.md`.)
+//! 2. `MuxUnderTest` + `tes_mux` (kontrak perilaku mux) + `lease_lambat`
+//!    (lease di atas mux pada tautan 20 KiB/detik, WS-12 butir 10b).
+//! 3. `d07`: bukti dan tes API rustls untuk D-07 (bukan bagian mux).
 //!
 //! Catatan WS-12: `docs/kontrak/pola-mux.md`. Hasil rustls: `docs/kontrak/rustls-d07.md`.
 #![cfg(feature = "net")]
 
 use std::io;
-use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tetituts::control_session::Frame;
-use tetituts::link::{ControlBinding, Inbound, NbConnection, SendError};
+use tetituts::link::{ControlBinding, Inbound, Mux, MuxConfig, MuxHandle, NbConnection, SendError};
 use tetituts::proto::Message;
 
 /// Tenggat keseluruhan tiap penantian di tes ini (tes tidak boleh menggantung).
 const DEADLINE: Duration = Duration::from_secs(10);
 
 // =====================================================================
-// 1. PURWARUPA (diganti WS-12 dengan `link::Mux`)
-// =====================================================================
-
-mod purwarupa {
-    use super::*;
-    use mio::{Events, Poll, Token, Waker};
-    use std::collections::VecDeque;
-    use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-    use std::sync::Mutex;
-    use std::time::Instant;
-    use tetituts::link::NbIo;
-    use tetituts::ports::DuplexIo;
-    use tetituts::proto::{
-        decode_msg_frame, encode_msg_frame, FrameTag, PartReader, PartWriter, Priority,
-    };
-    use tetituts::testkit::net::pump_tls;
-
-    /// Satu-satunya token: waker bersama (antrean keluar + kesiapan DuplexIo).
-    const WAKE: Token = Token(0);
-    /// Ukuran potongan `Part` purwarupa (sengaja kecil agar pesan menjadi banyak potongan).
-    pub const PART_BYTES: usize = 4096;
-    /// Batas isi satu frame di kawat purwarupa (> frame Msg 16 KiB + tag).
-    const MAX_WIRE_PAYLOAD: usize = 64 * 1024;
-    /// Batas menunggu penutupan (close_notify terkirim) sebelum menyerah.
-    const CLOSE_GRACE: Duration = Duration::from_secs(2);
-
-    enum Cmd {
-        Frame(Frame),
-        Msg(Message),
-        Close,
-    }
-
-    /// Pegangan purwarupa; bentuknya meniru `MuxHandle` + `Receiver<Inbound>`.
-    pub struct ProtoMux {
-        tx: Sender<Cmd>,
-        waker: Arc<Waker>,
-        rx: Mutex<Receiver<Inbound>>,
-        binding: ControlBinding,
-        iterations: Arc<AtomicU64>,
-    }
-
-    impl ProtoMux {
-        fn submit(&self, c: Cmd) -> Result<(), SendError> {
-            self.tx.send(c).map_err(|_| SendError::Closed)?;
-            // Waker yang SAMA dengan yang dipanggil `DuplexIo::set_waker`.
-            self.waker.wake().map_err(|_| SendError::Closed)
-        }
-        pub fn send_frame(&self, f: Frame) -> Result<(), SendError> {
-            self.submit(Cmd::Frame(f))
-        }
-        pub fn send_msg(&self, m: Message) -> Result<(), SendError> {
-            self.submit(Cmd::Msg(m))
-        }
-        pub fn recv(&self, within: Duration) -> Option<Inbound> {
-            self.rx
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .recv_timeout(within)
-                .ok()
-        }
-        pub fn binding(&self) -> ControlBinding {
-            self.binding.clone()
-        }
-        pub fn close(&self) {
-            let _ = self.submit(Cmd::Close);
-        }
-        pub fn iterations(&self) -> u64 {
-            self.iterations.load(Ordering::Relaxed)
-        }
-    }
-
-    impl Drop for ProtoMux {
-        fn drop(&mut self) {
-            let _ = self.submit(Cmd::Close);
-        }
-    }
-
-    /// Bangun mux di atas `NbConnection` (hanya `NbIo::Generic`; jalur TCP
-    /// dengan pendaftaran minat adalah pekerjaan WS-12).
-    pub fn spawn(conn: NbConnection) -> io::Result<ProtoMux> {
-        let NbConnection {
-            tls,
-            io,
-            lifetime,
-            binding,
-            ..
-        } = conn;
-        let NbIo::Generic(mut io) = io else {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "purwarupa hanya NbIo::Generic",
-            ));
-        };
-        let poll = Poll::new()?;
-        let waker = Arc::new(Waker::new(poll.registry(), WAKE)?);
-        {
-            // Klosur membungkus Waker yang sama; dipanggil dari thread mana pun
-            // (mis. thread pewaktu DuplexIo), jadi hanya `wake()`, tanpa kunci.
-            let w = waker.clone();
-            io.set_waker(Arc::new(move || {
-                let _ = w.wake();
-            }));
-        }
-        let (cmd_tx, cmd_rx) = mpsc::channel();
-        let (in_tx, in_rx) = mpsc::channel();
-        let iterations = Arc::new(AtomicU64::new(0));
-        let svc = Service {
-            tls,
-            io,
-            out: Out::default(),
-            inbuf: Vec::new(),
-            parts: PartReader::new(),
-            in_tx,
-            closing: false,
-        };
-        let iters = iterations.clone();
-        std::thread::Builder::new()
-            .name("proto-mux".into())
-            .spawn(move || run(svc, poll, cmd_rx, iters, lifetime))?;
-        Ok(ProtoMux {
-            tx: cmd_tx,
-            waker,
-            rx: Mutex::new(in_rx),
-            binding,
-            iterations,
-        })
-    }
-
-    // ------------------------------------------------------------ keluar
-
-    fn wire(tag: Option<FrameTag>, body: &[u8]) -> Vec<u8> {
-        let extra = usize::from(tag.is_some());
-        let mut v = Vec::with_capacity(4 + extra + body.len());
-        v.extend_from_slice(&((extra + body.len()) as u32).to_be_bytes());
-        if let Some(t) = tag {
-            v.push(t.as_u8());
-        }
-        v.extend_from_slice(body);
-        v
-    }
-
-    #[derive(Default)]
-    struct Out {
-        high: VecDeque<Vec<u8>>,
-        normal: VecDeque<Message>,
-        active: Option<PartWriter>,
-        next_stream: u32,
-    }
-
-    impl Out {
-        fn push_frame(&mut self, f: Frame) {
-            // `Frame::encode` sudah memuat tag di byte pertama.
-            self.high.push_back(wire(None, &f.encode()));
-        }
-        fn push_msg(&mut self, m: Message) {
-            match m.priority() {
-                Priority::High => {
-                    if let Ok(b) = encode_msg_frame(&m) {
-                        self.high.push_back(wire(Some(FrameTag::Msg), &b));
-                    }
-                }
-                Priority::Normal => self.normal.push_back(m),
-            }
-        }
-        /// Pilih byte berikutnya: tinggi dulu, lalu aliran `Part` aktif, lalu
-        /// pesan normal berikutnya. Satu `Part` per panggilan, sehingga frame
-        /// tinggi tidak pernah di belakang lebih dari satu `Part`.
-        fn next(&mut self) -> Option<Vec<u8>> {
-            if let Some(b) = self.high.pop_front() {
-                return Some(b);
-            }
-            if let Some(w) = self.active.as_mut() {
-                match w.next() {
-                    Some(p) => return Some(wire(Some(FrameTag::Part), &p)),
-                    None => self.active = None,
-                }
-            }
-            while let Some(m) = self.normal.pop_front() {
-                if let Ok(b) = encode_msg_frame(&m) {
-                    return Some(wire(Some(FrameTag::Msg), &b));
-                }
-                let stream = self.next_stream;
-                self.next_stream += 1;
-                if let Ok(mut w) = PartWriter::with_chunk(stream, &m, PART_BYTES) {
-                    let first = w.next().map(|p| wire(Some(FrameTag::Part), &p));
-                    self.active = Some(w);
-                    return first;
-                }
-                // Pesan tak terkirim (terlalu besar/bukan-Part): purwarupa membuangnya.
-            }
-            None
-        }
-    }
-
-    // ------------------------------------------------------------ layanan
-
-    struct Service {
-        tls: rustls::Connection,
-        io: Box<dyn DuplexIo>,
-        out: Out,
-        inbuf: Vec<u8>,
-        parts: PartReader,
-        in_tx: Sender<Inbound>,
-        closing: bool,
-    }
-
-    fn invalid(why: &str) -> io::Error {
-        io::Error::new(io::ErrorKind::InvalidData, why.to_owned())
-    }
-
-    impl Service {
-        /// Layani semua yang bisa dikerjakan tanpa memblokir, sampai tidak ada
-        /// kemajuan. `Err` = sambungan berakhir (jenis galat dilaporkan ke `Closed`).
-        fn service(&mut self) -> io::Result<()> {
-            loop {
-                let mut progress = false;
-                // Isi plaintext TLS hanya bila buffer TLS keluar kosong: tidak ada
-                // antrean bayangan di dalam rustls (D-04: satu Part berikutnya
-                // setelah buffer kosong dan penulisan tuntas).
-                while !self.closing && !self.tls.wants_write() {
-                    let Some(b) = self.out.next() else { break };
-                    self.tls.writer().write_all(&b)?;
-                    progress = true;
-                }
-                let pumped = pump_tls(&mut self.tls, self.io.as_mut());
-                if pumped.is_err() {
-                    // Jebakan: `process_new_packets` yang gagal meninggalkan alert di
-                    // antrean TLS; harus ditulis sebelum sambungan ditutup.
-                    let _ = self.flush_best_effort();
-                }
-                progress |= self.drain_plain()?;
-                progress |= pumped?;
-                if !progress {
-                    return Ok(());
-                }
-            }
-        }
-
-        fn flush_best_effort(&mut self) -> io::Result<()> {
-            struct W<'a>(&'a mut dyn DuplexIo);
-            impl Write for W<'_> {
-                fn write(&mut self, b: &[u8]) -> io::Result<usize> {
-                    self.0.try_write(b)
-                }
-                fn flush(&mut self) -> io::Result<()> {
-                    Ok(())
-                }
-            }
-            while self.tls.wants_write() {
-                if self.tls.write_tls(&mut W(self.io.as_mut()))? == 0 {
-                    break;
-                }
-            }
-            Ok(())
-        }
-
-        /// Baca plaintext TLS dan pecah menjadi frame. `Ok(true)` bila ada byte baru.
-        fn drain_plain(&mut self) -> io::Result<bool> {
-            let mut buf = [0u8; 8192];
-            let mut progress = false;
-            let mut eof = false;
-            loop {
-                match self.tls.reader().read(&mut buf) {
-                    Ok(0) => {
-                        eof = true; // close_notify bersih dari peer
-                        break;
-                    }
-                    Ok(n) => {
-                        self.inbuf.extend_from_slice(&buf[..n]);
-                        progress = true;
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e),
-                }
-            }
-            self.parse()?;
-            if eof {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "close_notify",
-                ));
-            }
-            Ok(progress)
-        }
-
-        fn parse(&mut self) -> io::Result<()> {
-            loop {
-                let Some((len, _)) = self.inbuf.split_first_chunk::<4>() else {
-                    return Ok(());
-                };
-                let len = u32::from_be_bytes(*len) as usize;
-                if len == 0 || len > MAX_WIRE_PAYLOAD {
-                    return Err(invalid("panjang frame di luar batas"));
-                }
-                if self.inbuf.len() < 4 + len {
-                    return Ok(());
-                }
-                let payload: Vec<u8> = self.inbuf.drain(..4 + len).skip(4).collect();
-                self.dispatch(&payload)?;
-            }
-        }
-
-        fn dispatch(&mut self, payload: &[u8]) -> io::Result<()> {
-            let (tag, body) = payload.split_first().ok_or_else(|| invalid("kosong"))?;
-            let item = match *tag {
-                t if (1..=5).contains(&t) => Some(Inbound::Frame(Frame::decode(payload)?)),
-                t if t == FrameTag::Msg.as_u8() => Some(Inbound::Msg(decode_msg_frame(body)?)),
-                t if t == FrameTag::Part.as_u8() => self.parts.push(body)?.map(Inbound::Msg),
-                _ => return Err(invalid("tag tak dikenal")),
-            };
-            if let Some(i) = item {
-                let _ = self.in_tx.send(i); // penerima hilang = abaikan
-            }
-            Ok(())
-        }
-    }
-
-    // ------------------------------------------------------------ loop
-
-    fn run(
-        mut s: Service,
-        mut poll: Poll,
-        cmd_rx: Receiver<Cmd>,
-        iterations: Arc<AtomicU64>,
-        lifetime: Arc<()>,
-    ) {
-        let mut events = Events::with_capacity(16);
-        let mut deadline: Option<Instant> = None;
-        let end = loop {
-            iterations.fetch_add(1, Ordering::Relaxed);
-            // 1. Kosongkan antrean keluar. Dilakukan SEBELUM poll: perintah yang
-            //    tiba setelah ini sudah memicu Waker, dan Waker mio tidak hilang
-            //    walau dipicu sebelum `poll` (event menunggu sampai dibaca).
-            loop {
-                match cmd_rx.try_recv() {
-                    Ok(Cmd::Frame(f)) => s.out.push_frame(f),
-                    Ok(Cmd::Msg(m)) => s.out.push_msg(m),
-                    Ok(Cmd::Close) | Err(TryRecvError::Disconnected) => {
-                        if !s.closing {
-                            s.closing = true;
-                            s.tls.send_close_notify();
-                            deadline = Some(Instant::now() + CLOSE_GRACE);
-                        }
-                        break;
-                    }
-                    Err(TryRecvError::Empty) => break,
-                }
-            }
-            // 2. Layani I/O (satu-satunya tempat I/O disentuh).
-            if let Err(e) = s.service() {
-                break e.kind();
-            }
-            if s.closing && !s.tls.wants_write() {
-                break io::ErrorKind::ConnectionAborted;
-            }
-            // 3. Tidur sampai Waker. Tanpa tenggat kecuali saat menutup: tidak
-            //    ada polling sibuk.
-            let timeout = match deadline {
-                Some(d) => {
-                    let left = d.saturating_duration_since(Instant::now());
-                    if left.is_zero() {
-                        break io::ErrorKind::TimedOut;
-                    }
-                    Some(left)
-                }
-                None => None,
-            };
-            match poll.poll(&mut events, timeout) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => break e.kind(),
-            }
-        };
-        let _ = s.in_tx.send(Inbound::Closed(end));
-        s.io.shutdown();
-        drop(lifetime); // satu-satunya pemegang kuat token umur
-    }
-}
-
-// =====================================================================
-// 2. KONTRAK PERILAKU MUX (dipertahankan WS-12)
+// 1. ADAPTOR `link::Mux` NYATA
 // =====================================================================
 
 /// Permukaan yang dipakai tes; sama dengan `MuxHandle` + `Receiver<Inbound>`.
@@ -427,35 +47,46 @@ trait MuxUnderTest: Send + Sync {
     }
 }
 
-impl MuxUnderTest for purwarupa::ProtoMux {
+/// Adaptor `MuxUnderTest` untuk `Mux` nyata (`MuxHandle` + `Receiver<Inbound>`).
+/// `send_msg` diteruskan ke `MuxHandle::send_msg` (mux sendiri memilih `Msg`/`Part`).
+struct RealMux {
+    h: MuxHandle,
+    /// `Receiver` bukan `Sync`; satu pembaca pada satu waktu sudah cukup bagi tes.
+    rx: Mutex<Receiver<Inbound>>,
+}
+
+impl MuxUnderTest for RealMux {
     fn send_frame(&self, f: Frame) -> Result<(), SendError> {
-        purwarupa::ProtoMux::send_frame(self, f)
+        self.h.send_frame(f)
     }
     fn send_msg(&self, m: Message) -> Result<(), SendError> {
-        purwarupa::ProtoMux::send_msg(self, m)
+        self.h.send_msg(m)
     }
     fn recv(&self, within: Duration) -> Option<Inbound> {
-        purwarupa::ProtoMux::recv(self, within)
+        self.rx.lock().unwrap().recv_timeout(within).ok()
     }
     fn binding(&self) -> ControlBinding {
-        purwarupa::ProtoMux::binding(self)
+        self.h.binding()
     }
     fn close(&self) {
-        purwarupa::ProtoMux::close(self)
+        self.h.close()
     }
     fn loop_iterations(&self) -> Option<u64> {
-        Some(self.iterations())
+        Some(self.h.loop_iterations())
     }
 }
 
 type Spawn = fn(NbConnection) -> Arc<dyn MuxUnderTest>;
 
-/// WS-12: ganti isi fungsi ini dengan `Mux::spawn(conn, cfg)` + adaptor
-/// `MuxUnderTest` (mis. `send_msg` memilih Msg/Part). Tes di bawah tidak berubah.
-const SPAWN: Spawn = spawn_purwarupa;
+/// Memulai `Mux` nyata dengan konfigurasi bawaan (rute cepat).
+const SPAWN: Spawn = spawn_mux_nyata;
 
-fn spawn_purwarupa(conn: NbConnection) -> Arc<dyn MuxUnderTest> {
-    Arc::new(purwarupa::spawn(conn).expect("spawn purwarupa"))
+fn spawn_mux_nyata(conn: NbConnection) -> Arc<dyn MuxUnderTest> {
+    let (h, rx) = Mux::spawn(conn, MuxConfig::default()).expect("spawn Mux");
+    Arc::new(RealMux {
+        h,
+        rx: Mutex::new(rx),
+    })
 }
 
 mod tes_mux {
@@ -699,6 +330,294 @@ mod tes_mux {
         assert!(!ba.is_alive(), "token umur A masih hidup");
         assert!(!bb.is_alive(), "token umur B masih hidup");
         assert_eq!(a.send_msg(clip(42, 10)), Err(SendError::Closed));
+    }
+}
+
+// =====================================================================
+// 2b. LEASE DI ATAS MUX PADA TAUTAN LAMBAT (WS-12 butir 10b)
+// =====================================================================
+
+/// `ControllerLease` dan `TargetLease` saling terhubung lewat dua `Mux` nyata di
+/// atas `DuplexIo` 20 KiB/detik dengan kelas rute lambat (`MuxConfig::for_route(Slow)`,
+/// `LEASE_SLOW_DEFAULT`). `ClipData` 1 MiB mengalir dua arah sepanjang lease.
+mod lease_lambat {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Instant;
+    use tetituts::control_session::{ControllerLease, LeaseEvent, Out, Outbound, TargetLease};
+    use tetituts::lease::{Control, Input};
+    use tetituts::proto::{EndReason, LeasePurpose, RouteClass, LEASE_SLOW_DEFAULT};
+    use tetituts::testkit::net::nb_connection_pair;
+    use tetituts::testkit::DuplexOpts;
+
+    const KEY: Control = Control::Key(4);
+    const CLIP_BYTES: usize = 1024 * 1024;
+    /// Batas penantian tak terikat tenggat lease, agar tidur tidak membuat loop macet.
+    const IDLE_WAIT: Duration = Duration::from_millis(100);
+    /// Batas keseluruhan tes (1 MiB pada 20 KiB/detik ~ 51 detik).
+    const TOTAL: Duration = Duration::from_secs(150);
+
+    fn clip(version: u64) -> Message {
+        Message::ClipData {
+            version,
+            text: (0..CLIP_BYTES)
+                .map(|i| char::from(b'a' + ((i * 7 + version as usize) % 26) as u8))
+                .collect(),
+        }
+    }
+
+    /// Kirim keluaran mesin lease berurutan lewat mux; kembalikan event-nya.
+    fn teruskan(h: &MuxHandle, out: Out, galat: &Mutex<Vec<String>>) -> Vec<LeaseEvent> {
+        for o in out.send {
+            let r = match o {
+                Outbound::Frame(f) => h.send_frame(f),
+                Outbound::Msg(m) => h.send_msg(m),
+            };
+            if let Err(e) = r {
+                galat.lock().unwrap().push(format!("kirim gagal: {e:?}"));
+            }
+        }
+        out.events
+    }
+
+    #[derive(Default)]
+    struct CatatanTujuan {
+        events: Vec<LeaseEvent>,
+        applied: Vec<Input>,
+        clips: Vec<Message>,
+        closed: Option<io::ErrorKind>,
+    }
+
+    /// Sisi tujuan: satu `TargetLease`, dijalankan di thread sendiri.
+    fn jalankan_tujuan(
+        h: MuxHandle,
+        rx: Receiver<Inbound>,
+        stop: Arc<AtomicBool>,
+        cat: Arc<Mutex<CatatanTujuan>>,
+        galat: Arc<Mutex<Vec<String>>>,
+    ) {
+        let mut lease = TargetLease::new(LEASE_SLOW_DEFAULT).expect("timing sah");
+        let applied = cat.clone();
+        let mut apply = move |e: Input| {
+            applied.lock().unwrap().applied.push(e);
+            Ok(())
+        };
+        while !stop.load(Ordering::SeqCst) {
+            let now = Instant::now();
+            let wait = lease
+                .next_deadline()
+                .map_or(IDLE_WAIT, |d| d.saturating_duration_since(now))
+                .min(IDLE_WAIT);
+            let mut out = match rx.recv_timeout(wait) {
+                Ok(Inbound::Frame(f)) => lease.on_frame(f, Instant::now(), &mut apply),
+                Ok(Inbound::Msg(Message::LeaseRequest { .. })) => lease.request(1, Instant::now()),
+                Ok(Inbound::Msg(m)) => {
+                    cat.lock().unwrap().clips.push(m);
+                    Out::default()
+                }
+                Ok(Inbound::Closed(k)) => {
+                    cat.lock().unwrap().closed = Some(k);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => Out::default(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            // Tenggat dicek tiap putaran, bukan hanya saat timeout.
+            let t = lease.tick(Instant::now(), &mut apply);
+            out.send.extend(t.send);
+            out.events.extend(t.events);
+            let events = teruskan(&h, out, &galat);
+            if events
+                .iter()
+                .any(|e| matches!(e, LeaseEvent::Granted { .. }))
+            {
+                // ClipData tujuan -> pengendali dimulai saat lease aktif.
+                if let Err(e) = h.send_msg(clip(2)) {
+                    galat
+                        .lock()
+                        .unwrap()
+                        .push(format!("clip tujuan gagal: {e:?}"));
+                }
+            }
+            cat.lock().unwrap().events.extend(events);
+        }
+    }
+
+    #[test]
+    fn lease_bertahan_saat_clipdata_1mib_dua_arah_di_tautan_20kib_per_detik() {
+        let pair = nb_connection_pair(DuplexOpts {
+            rate_bytes_per_sec: Some(20 * 1024),
+            jitter: Some((Duration::from_millis(20), 0x5EED)),
+            // D-04 untuk `NbIo::Generic`: penyangga lapisan bawah kira-kira satu record
+            // (sama dengan tes b-lambat di link.rs). 8 KiB = 4 record di depan tiap frame
+            // tinggi per arah, sehingga putaran Challenge->Response (2 arah + heartbeat
+            // 400 ms) sendiri sudah mendekati masa lease 1500 ms.
+            capacity: 4 * 1024,
+            ..DuplexOpts::default()
+        })
+        .expect("pasangan NbConnection");
+        let cfg = MuxConfig::for_route(RouteClass::Slow);
+        let (hc, rxc) = Mux::spawn(pair.client, cfg.clone()).expect("spawn pengendali");
+        let (ht, rxt) = Mux::spawn(pair.server, cfg).expect("spawn tujuan");
+
+        let galat = Arc::new(Mutex::new(Vec::<String>::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let cat = Arc::new(Mutex::new(CatatanTujuan::default()));
+        let th = {
+            let (stop, cat, galat) = (stop.clone(), cat.clone(), galat.clone());
+            std::thread::spawn(move || jalankan_tujuan(ht, rxt, stop, cat, galat))
+        };
+
+        // Sisi pengendali berjalan di thread tes.
+        let mut lease = ControllerLease::new(LEASE_SLOW_DEFAULT).expect("timing sah");
+        let mulai = Instant::now();
+        let batas = mulai + TOTAL;
+        let mut events: Vec<LeaseEvent> = Vec::new();
+        let mut clips: Vec<Message> = Vec::new();
+        let mut tertutup = None;
+        let out = lease.request(Instant::now(), LeasePurpose::Focus);
+        events.extend(teruskan(&hc, out, &galat));
+        let mut input_terkirim = false;
+        let mut selesai_aktif = None;
+
+        let clip_penuh = |clips: &[Message]| clips.iter().any(|m| *m == clip(2));
+        loop {
+            assert!(Instant::now() < batas, "tenggat tes: events={events:?}");
+            let now = Instant::now();
+            let wait = lease
+                .next_deadline()
+                .map_or(IDLE_WAIT, |d| d.saturating_duration_since(now))
+                .min(IDLE_WAIT);
+            let mut out = match rxc.recv_timeout(wait) {
+                Ok(Inbound::Frame(f)) => lease.on_frame(f, Instant::now()),
+                Ok(Inbound::Msg(m @ Message::ClipData { .. })) => {
+                    clips.push(m);
+                    Out::default()
+                }
+                Ok(Inbound::Msg(m)) => lease.on_message(&m, Instant::now()),
+                Ok(Inbound::Closed(k)) => {
+                    tertutup = Some(k);
+                    break;
+                }
+                Err(RecvTimeoutError::Timeout) => Out::default(),
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            let t = lease.tick(Instant::now());
+            out.send.extend(t.send);
+            out.events.extend(t.events);
+            let ev = teruskan(&hc, out, &galat);
+            for e in &ev {
+                if let LeaseEvent::Granted { id } = e {
+                    if !input_terkirim {
+                        input_terkirim = true;
+                        hc.send_input(*id, Input::Down(KEY)).unwrap();
+                        hc.send_input(*id, Input::Up(KEY)).unwrap();
+                        hc.send_msg(clip(1)).unwrap();
+                    }
+                }
+            }
+            events.extend(ev);
+            if events
+                .iter()
+                .any(|e| matches!(e, LeaseEvent::Expired(_) | LeaseEvent::CloseConnection))
+            {
+                break;
+            }
+            let tujuan_menerima = cat.lock().unwrap().clips.iter().any(|m| *m == clip(1));
+            if clip_penuh(&clips) && tujuan_menerima {
+                selesai_aktif = Some(lease.is_active());
+                break;
+            }
+        }
+        let berjalan = mulai.elapsed();
+
+        // Akhiri lease dengan sopan lalu tunggu tujuan mencatat akhirnya.
+        let id = lease.active_id();
+        let out = lease.end(Instant::now());
+        events.extend(teruskan(&hc, out, &galat));
+        let end = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < end
+            && !cat
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .any(|e| matches!(e, LeaseEvent::Ended { .. }))
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        stop.store(true, Ordering::SeqCst);
+        th.join().unwrap();
+        let cat = cat.lock().unwrap();
+
+        assert_eq!(tertutup, None, "koneksi pengendali tertutup");
+        assert_eq!(cat.closed, None, "koneksi tujuan tertutup");
+        assert!(
+            galat.lock().unwrap().is_empty(),
+            "{:?}",
+            galat.lock().unwrap()
+        );
+        for (nama, evs) in [("pengendali", &events), ("tujuan", &cat.events)] {
+            assert!(
+                !evs.iter().any(|e| matches!(
+                    e,
+                    LeaseEvent::Expired(_)
+                        | LeaseEvent::CloseConnection
+                        | LeaseEvent::Denied { .. }
+                        | LeaseEvent::ApplyFailed(_)
+                        | LeaseEvent::ReleaseFailed(_)
+                )),
+                "{nama}: {evs:?}"
+            );
+            // `TargetLease` melaporkan kedaluwarsa sebagai `Ended { why: Expired }`.
+            assert!(
+                !evs.iter().any(|e| matches!(
+                    e,
+                    LeaseEvent::Ended {
+                        why: EndReason::Expired,
+                        ..
+                    }
+                )),
+                "{nama}: lease kedaluwarsa: {evs:?}"
+            );
+        }
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, LeaseEvent::Granted { .. })),
+            "pengendali tak pernah Granted: {events:?}"
+        );
+        assert_eq!(
+            selesai_aktif,
+            Some(true),
+            "lease tidak aktif saat ClipData selesai: pengendali={events:?} tujuan={:?}",
+            cat.events
+        );
+        // Lease benar-benar diperpanjang berkali-kali (jauh melampaui satu masa 1500 ms).
+        assert!(
+            berjalan > LEASE_SLOW_DEFAULT.0 * 10,
+            "terlalu singkat ({berjalan:?}) untuk membuktikan perpanjangan"
+        );
+        // ClipData tiba utuh di kedua sisi.
+        assert!(
+            clip_penuh(&clips),
+            "ClipData tujuan -> pengendali tidak utuh"
+        );
+        assert!(
+            cat.clips.iter().any(|m| *m == clip(1)),
+            "ClipData pengendali -> tujuan tidak utuh"
+        );
+        assert_eq!(cat.applied, [Input::Down(KEY), Input::Up(KEY)]);
+        let id = id.expect("lease aktif sampai akhir");
+        assert!(
+            cat.events.iter().any(|e| matches!(
+                e,
+                LeaseEvent::Ended { id: i, why: EndReason::Released } if *i == id
+            )),
+            "tujuan: {:?}",
+            cat.events
+        );
     }
 }
 
