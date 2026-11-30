@@ -112,6 +112,9 @@ else
   fail "fake bundle did not write output (LaunchServices refused the script bundle?)"
 fi
 expect_rc "bad profile" 2 sh_run run-profile.sh 'bad/name' 4321
+for bad in . .. default DEFAULT -x "$(printf 'a%.0s' $(seq 33))"; do
+  expect_rc "profile rejected like the app: $bad" 2 sh_run run-profile.sh "$bad" 4321
+done
 expect_rc "port 0" 2 sh_run run-profile.sh p1 0
 expect_rc "port too large" 2 sh_run run-profile.sh p1 65536
 expect_rc "port not numeric" 2 sh_run run-profile.sh p1 abc

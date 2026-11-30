@@ -169,6 +169,9 @@ pub struct Connection {
     bound_control: Option<Weak<()>>,
     /// Opener sent (dialer) or read (acceptor) on a data connection; one use.
     data_offer: Option<OfferId>,
+    /// Byte frame yang sudah terbaca tetapi belum utuh (header + muatan); dipakai
+    /// bersama oleh `read_frame` dan `poll_frame` agar tenggat tidak membuang byte.
+    partial: Vec<u8>,
     failed: bool,
 }
 
@@ -206,6 +209,7 @@ impl Connection {
             control_lifetime: (channel == Channel::Control).then(|| Arc::new(())),
             bound_control: None,
             data_offer: None,
+            partial: Vec::new(),
             failed: false,
         }
     }
@@ -241,6 +245,10 @@ impl Connection {
                 "only a control connection can go non-blocking",
             ));
         }
+        // Byte parsial tidak ikut pindah ke NbConnection: jangan dibuang diam-diam.
+        if !self.partial.is_empty() {
+            return Err(invalid_data("partial frame pending"));
+        }
         let lifetime = self
             .control_lifetime
             .take()
@@ -273,6 +281,31 @@ impl Connection {
         self.require_ready()?;
         let result = self.read_raw();
         self.finish_io(result)
+    }
+
+    /// Baca NON-DESTRUKTIF: tunggu paling lama `wait` untuk satu frame utuh.
+    /// `Ok(None)` bila belum ada frame utuh; koneksi tetap hidup dan byte parsial
+    /// disimpan untuk pembacaan berikutnya (`poll_frame`/`read_frame`). EOF atau
+    /// galat nyata (frame tak valid, soket putus) menutup koneksi seperti
+    /// `read_frame`. Tenggat absolut penyiapan (bila masih berlaku) tetap galat.
+    pub fn poll_frame(&mut self, wait: Duration) -> io::Result<Option<Vec<u8>>> {
+        self.require_ready()?;
+        let saved = self.io.deadline;
+        let per_frame = self.io.per_frame;
+        let until = Instant::now()
+            .checked_add(wait)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wait too large"))?;
+        self.io.deadline = if per_frame { until } else { until.min(saved) };
+        let result = self.read_step();
+        if !per_frame {
+            self.io.deadline = saved;
+        }
+        match result {
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && (per_frame || until <= saved) => {
+                Ok(None)
+            }
+            other => self.finish_io(other).map(Some),
+        }
     }
 
     pub fn write_frame(&mut self, payload: &[u8]) -> io::Result<()> {
@@ -537,13 +570,20 @@ impl Connection {
 
     fn read_raw(&mut self) -> io::Result<Vec<u8>> {
         self.io.restart_if_per_frame()?;
+        self.read_step()
+    }
+
+    /// Satu usaha baca frame dengan tenggat `io` saat ini; byte parsial bertahan di `partial`.
+    fn read_step(&mut self) -> io::Result<Vec<u8>> {
         match &mut self.tls {
-            rustls::Connection::Client(tls) => {
-                read_frame(&mut rustls::Stream::new(tls, &mut self.io))
-            }
-            rustls::Connection::Server(tls) => {
-                read_frame(&mut rustls::Stream::new(tls, &mut self.io))
-            }
+            rustls::Connection::Client(tls) => read_frame_resumable(
+                &mut rustls::Stream::new(tls, &mut self.io),
+                &mut self.partial,
+            ),
+            rustls::Connection::Server(tls) => read_frame_resumable(
+                &mut rustls::Stream::new(tls, &mut self.io),
+                &mut self.partial,
+            ),
         }
     }
 
@@ -713,16 +753,47 @@ fn invalid_data(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
+#[cfg(test)]
 fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut header = [0; 4];
-    input.read_exact(&mut header)?;
-    let length = u32::from_be_bytes(header) as usize;
-    if !(1..=MAX_FRAME_BYTES).contains(&length) {
-        return Err(invalid_data("invalid frame length"));
+    read_frame_resumable(input, &mut Vec::new())
+}
+
+/// Baca satu frame; byte yang sudah masuk disimpan di `partial` sehingga galat
+/// (mis. tenggat) tidak membuangnya dan pemanggilan berikutnya melanjutkan.
+fn read_frame_resumable(input: &mut impl Read, partial: &mut Vec<u8>) -> io::Result<Vec<u8>> {
+    loop {
+        let need = match partial.get(..4) {
+            None => 4,
+            Some(header) => {
+                let length = u32::from_be_bytes(header.try_into().expect("4 bytes")) as usize;
+                if !(1..=MAX_FRAME_BYTES).contains(&length) {
+                    return Err(invalid_data("invalid frame length"));
+                }
+                4 + length
+            }
+        };
+        if partial.len() == need && need > 4 {
+            let payload = partial.split_off(4);
+            partial.clear();
+            return Ok(payload);
+        }
+        let have = partial.len();
+        partial.resize(need, 0);
+        let read = input.read(&mut partial[have..]);
+        match read {
+            Ok(0) => {
+                partial.truncate(have);
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(n) => partial.truncate(have + n),
+            Err(e) => {
+                partial.truncate(have);
+                if e.kind() != io::ErrorKind::Interrupted {
+                    return Err(e);
+                }
+            }
+        }
     }
-    let mut payload = vec![0; length];
-    input.read_exact(&mut payload)?;
-    Ok(payload)
 }
 
 fn write_frame(output: &mut impl Write, payload: &[u8]) -> io::Result<()> {
@@ -1623,5 +1694,163 @@ mod tests {
         let mut peer = peer;
         peer.set_read_timeout(Some(TIMEOUT)).unwrap();
         assert_eq!(peer.read(&mut [0u8; 8]).unwrap(), 0);
+    }
+
+    fn poll_until(connection: &mut Connection) -> io::Result<Vec<u8>> {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(frame) = connection.poll_frame(Duration::from_millis(20))? {
+                return Ok(frame);
+            }
+            assert!(Instant::now() < end, "frame tidak datang");
+        }
+    }
+
+    /// Tulis byte mentah (frame sebagian) lewat TLS, tanpa pembungkus frame.
+    fn write_plain(connection: &mut Connection, bytes: &[u8]) {
+        let Connection { tls, io, .. } = connection;
+        let result = match tls {
+            rustls::Connection::Client(tls) => {
+                let mut stream = rustls::Stream::new(tls, io);
+                stream.write_all(bytes).and_then(|()| stream.flush())
+            }
+            rustls::Connection::Server(tls) => {
+                let mut stream = rustls::Stream::new(tls, io);
+                stream.write_all(bytes).and_then(|()| stream.flush())
+            }
+        };
+        result.unwrap();
+    }
+
+    #[test]
+    fn poll_frame_without_data_returns_none_and_keeps_the_connection_open() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let mut control = accept(&server, &listener);
+            wait.recv().unwrap();
+            control.write_frame(b"late").unwrap();
+            control.write_frame(b"next").unwrap();
+        });
+        let mut control = connect(&client, address, Channel::Control);
+        for _ in 0..3 {
+            assert_eq!(control.poll_frame(Duration::from_millis(30)).unwrap(), None);
+        }
+        go.send(()).unwrap();
+        assert_eq!(poll_until(&mut control).unwrap(), b"late");
+        // Tidak ditutup: pembacaan blocking biasa tetap jalan.
+        assert_eq!(control.read_frame().unwrap(), b"next");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn into_nonblocking_refuses_to_drop_partial_bytes() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let (sent, sent_rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let mut control = accept(&server, &listener);
+            write_plain(&mut control, &[0, 0, 0, 5, b'a']);
+            sent.send(()).unwrap();
+            thread::sleep(Duration::from_millis(300));
+        });
+        let mut control = connect(&client, address, Channel::Control);
+        sent_rx.recv().unwrap();
+        for _ in 0..3 {
+            assert_eq!(control.poll_frame(Duration::from_millis(30)).unwrap(), None);
+        }
+        let error = control.into_nonblocking().err().expect("harus ditolak");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn poll_frame_keeps_partial_bytes_for_the_next_read() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let (sent, sent_rx) = std::sync::mpsc::channel::<()>();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let handle = thread::spawn(move || {
+            let mut control = accept(&server, &listener);
+            // Header 5 byte + 2 byte muatan, sisanya menyusul.
+            write_plain(&mut control, &[0, 0, 0, 5, b'a', b'b']);
+            sent.send(()).unwrap();
+            go_rx.recv().unwrap();
+            write_plain(&mut control, b"cde");
+            write_plain(&mut control, &[0, 0]);
+            sent.send(()).unwrap();
+            go_rx.recv().unwrap();
+            write_plain(&mut control, &[0, 1, b'z']);
+        });
+        let mut control = connect(&client, address, Channel::Control);
+        sent_rx.recv().unwrap();
+        for _ in 0..3 {
+            assert_eq!(control.poll_frame(Duration::from_millis(30)).unwrap(), None);
+        }
+        go.send(()).unwrap();
+        assert_eq!(poll_until(&mut control).unwrap(), b"abcde");
+        // Header sebagian (2 dari 4 byte) juga bertahan.
+        sent_rx.recv().unwrap();
+        assert_eq!(control.poll_frame(Duration::from_millis(30)).unwrap(), None);
+        go.send(()).unwrap();
+        // Dilanjutkan oleh pembacaan blocking biasa.
+        assert_eq!(control.read_frame().unwrap(), b"z");
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn poll_frame_reports_eof_and_invalid_length_as_errors_and_closes() {
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let handle = thread::spawn(move || {
+            let control = accept(&server, &listener);
+            drop(control);
+        });
+        let mut control = connect(&client, address, Channel::Control);
+        handle.join().unwrap();
+        let error = poll_until(&mut control).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::TimedOut, "{error:?}");
+        assert_eq!(
+            control
+                .poll_frame(Duration::from_millis(10))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe,
+            "koneksi gagal tertutup"
+        );
+
+        let Rig {
+            client,
+            server,
+            listener,
+            address,
+        } = rig();
+        let handle = thread::spawn(move || {
+            let mut control = accept(&server, &listener);
+            let too_big = (MAX_FRAME_BYTES as u32 + 1).to_be_bytes();
+            write_plain(&mut control, &too_big);
+            thread::sleep(Duration::from_millis(300));
+        });
+        let mut control = connect(&client, address, Channel::Control);
+        let error = poll_until(&mut control).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        handle.join().unwrap();
     }
 }
