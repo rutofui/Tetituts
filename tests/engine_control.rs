@@ -1,0 +1,553 @@
+//! Tes integrasi sesi kendali: 1 pengendali + 3 tujuan, engine nyata di loopback (WS-30 F2b).
+//! Harness: `tetituts::testkit::net` (`Fleet`, `TestPeer`, `TcpRelay`).
+//! Jam nyata. Sinkronisasi lewat `wait_*`/`poll_until`/hitungan byte penerus; satu-satunya
+//! penantian waktu tetap adalah jendela "tidak boleh terjadi" (`never`), pendek dan eksplisit.
+#![cfg(feature = "net")]
+
+use std::time::{Duration, Instant};
+use tetituts::engine::api::{
+    codes, AppState, EngineCommand as Cmd, EngineEvent, FocusMode, FocusTarget, LayoutDoc,
+};
+use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
+use tetituts::lease::{Control, Input};
+use tetituts::ports::{CaptureMode, Captured, SessionEvent};
+use tetituts::proto::{DeviceId, Perms, LEASE_FAST_DEFAULT};
+use tetituts::testkit::misc::monitor;
+use tetituts::testkit::net::*;
+use tetituts::testkit::SinkHandle;
+
+const LEASE_LIFETIME: Duration = LEASE_FAST_DEFAULT.0;
+/// Batas keras kriteria terima: pelepasan dan kembali lokal.
+const TWO_SECONDS: Duration = Duration::from_secs(2);
+/// Jendela pendek untuk menegaskan sesuatu TIDAK terjadi.
+const QUIET: Duration = Duration::from_millis(300);
+
+fn key(n: u16) -> Input {
+    Input::Down(Control::Key(n))
+}
+
+fn key_up(n: u16) -> Input {
+    Input::Up(Control::Key(n))
+}
+
+fn control() -> Perms {
+    Perms {
+        control: true,
+        ..Perms::default()
+    }
+}
+
+/// Tata letak `ctrl`: dirinya di (0,0), `ids` berjajar ke kanan (tanpa tata letak
+/// router menolak fokus dengan `NoGeometry`).
+fn apply_layout(ctrl: &TestPeer, ids: &[DeviceId]) {
+    let mon = |x: i32| LayoutDevice {
+        device: DeviceRef::SelfDevice,
+        x,
+        y: 0,
+        monitors: vec![LayoutMonitor {
+            id: "m0".into(),
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }],
+    };
+    let mut devices = vec![mon(0)];
+    for (i, id) in ids.iter().enumerate() {
+        let mut d = mon(1920 * (i as i32 + 1));
+        d.device = DeviceRef::Peer(*id);
+        devices.push(d);
+    }
+    let doc = LayoutDoc {
+        devices,
+        ..LayoutDoc::empty()
+    };
+    ctrl.call_ok(Cmd::ApplyLayout(doc));
+}
+
+/// `n` tujuan dengan tata letak.
+fn fleet(n: usize) -> Fleet {
+    let f = Fleet::new(n, control());
+    apply_layout(&f.controller, &(0..n).map(|i| f.id(i)).collect::<Vec<_>>());
+    f
+}
+
+/// Suntik input di pengendali (seolah tertangkap dari papan ketik fisik).
+fn type_on(controller: &TestPeer, input: Input) {
+    controller.source.emit(Captured::Input {
+        input,
+        at: Instant::now(),
+    });
+}
+
+/// Input yang diterima sink, tanpa `MoveTo` penempatan kursor awal router.
+fn got(sink: &SinkHandle) -> Vec<Input> {
+    sink.inputs()
+        .into_iter()
+        .filter(|i| !matches!(i, Input::MoveTo { .. }))
+        .collect()
+}
+
+fn wait_got(sink: &SinkHandle, timeout: Duration, want: Input) -> bool {
+    poll_until(timeout, || got(sink).contains(&want))
+}
+
+/// `true` bila `cond` tetap salah selama `window` (pemantauan, bukan sinkronisasi).
+fn never(window: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    !poll_until(window, &mut cond)
+}
+
+fn is_remote(s: &AppState, peer: DeviceId) -> bool {
+    s.focus.mode == FocusMode::Remote && s.focus.peer == Some(peer)
+}
+
+fn is_local(s: &AppState) -> bool {
+    s.focus.mode == FocusMode::Local
+}
+
+/// Pilih tujuan `i` dan tunggu fokus pengendali berpindah ke sana.
+fn focus_on(f: &Fleet, i: usize) {
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(i))));
+    if f.controller
+        .wait_state(|s| is_remote(s, f.id(i)), Duration::from_secs(3))
+        .is_none()
+    {
+        panic!(
+            "fokus tidak berpindah ke tujuan {i}; event={:?}",
+            f.controller.take_events()
+        );
+    }
+}
+
+/// Pengguna melepas tuts fisik di pengendali. Router menolak perpindahan dari lokal
+/// selama ada tuts tertahan (K30-42 `Unavailable{Held}`), jadi tes melepasnya dulu.
+fn release(controller: &TestPeer, keys: &[u16]) {
+    for &n in keys {
+        type_on(controller, key_up(n));
+    }
+}
+
+/// Tujuan `i` melaporkan dikendalikan pengendali.
+fn wait_controlled(f: &Fleet, i: usize) {
+    let c = f.controller.id;
+    f.targets[i].expect_state("dikendalikan", |s| {
+        s.controlled_by.is_some_and(|cb| cb.peer == c)
+    });
+}
+
+/// Pengendali menerima penolakan lease dari tujuan dengan alasan `why` (teks `deny_text`).
+fn expect_denied(controller: &TestPeer, why: &str) {
+    controller.expect_event(&format!("tujuan menolak: {why}"), |e| match e {
+        EngineEvent::Notice { code, message }
+            if *code == "fokus_tidak_tersedia"
+                && message.starts_with("perangkat tujuan menolak kendali")
+                && message.contains(why) =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+}
+
+/// Tujuan `i` tidak pernah melaporkan dikendalikan selama `window`.
+fn never_controlled(f: &Fleet, i: usize, window: Duration) -> bool {
+    never(window, || f.targets[i].state().controlled_by.is_some())
+}
+
+fn wait_not_controlled(f: &Fleet, i: usize) {
+    f.targets[i].expect_state("tidak lagi dikendalikan", |s| s.controlled_by.is_none());
+}
+
+/// Fokus ke tujuan 0, tahan tuts `n`, tunggu sampai tiba di sink tujuan.
+fn focus_and_hold(f: &Fleet, n: u16) {
+    focus_on(f, 0);
+    type_on(&f.controller, key(n));
+    assert!(
+        wait_got(&f.targets[0].sink, WAIT, key(n)),
+        "tuts tidak sampai ke tujuan"
+    );
+}
+
+/// Tujuan 0 melepas tuts `n` secara fisik dan pengendali kembali lokal.
+fn expect_lease_gone(f: &Fleet, n: u16) {
+    assert!(
+        wait_got(&f.targets[0].sink, TWO_SECONDS, key_up(n)),
+        "tuts tertahan tidak dilepas tujuan: {:?}",
+        got(&f.targets[0].sink)
+    );
+    f.controller.expect_state("kembali lokal", is_local);
+    wait_not_controlled(f, 0);
+}
+
+/// Input baru dari pengendali (fokus lokal) tidak sampai ke tujuan 0.
+fn assert_input_stops(f: &Fleet, n: u16) {
+    type_on(&f.controller, key(n));
+    assert!(
+        never(QUIET, || got(&f.targets[0].sink).contains(&key(n))),
+        "input diterapkan setelah lease berakhir"
+    );
+}
+
+#[test]
+fn focus_moves_a_b_c_and_routes_input_well_inside_the_lease_lifetime() {
+    let f = fleet(3);
+
+    focus_on(&f, 0);
+    type_on(&f.controller, key(4));
+    assert!(wait_got(&f.targets[0].sink, WAIT, key(4)));
+
+    // A -> B: tuts di A dilepas (konfirmasi pelepasan), bukan menunggu masa lease.
+    let t0 = Instant::now();
+    focus_on(&f, 1);
+    let to_b = t0.elapsed();
+    assert!(wait_got(&f.targets[0].sink, WAIT, key_up(4)));
+    let released = t0.elapsed();
+    type_on(&f.controller, key(5));
+    assert!(wait_got(&f.targets[1].sink, WAIT, key(5)));
+    let first_input = t0.elapsed();
+    for (what, took) in [
+        ("fokus ke B", to_b),
+        ("A melepas tuts", released),
+        ("input pertama tiba di B", first_input),
+    ] {
+        assert!(
+            took < LEASE_LIFETIME / 2,
+            "{what} terlalu lama: {took:?} (masa lease {LEASE_LIFETIME:?})"
+        );
+    }
+    assert_eq!(got(&f.targets[0].sink), [key(4), key_up(4)]);
+
+    // B -> C.
+    let t1 = Instant::now();
+    focus_on(&f, 2);
+    type_on(&f.controller, key(6));
+    assert!(wait_got(&f.targets[2].sink, WAIT, key(6)));
+    assert!(
+        t1.elapsed() < LEASE_LIFETIME / 2,
+        "B -> C terlalu lama: {:?}",
+        t1.elapsed()
+    );
+    assert!(wait_got(&f.targets[1].sink, WAIT, key_up(5)));
+
+    // Tiap tujuan hanya menerima input saat ia yang difokuskan.
+    assert_eq!(got(&f.targets[0].sink), [key(4), key_up(4)]);
+    assert_eq!(got(&f.targets[1].sink), [key(5), key_up(5)]);
+    assert_eq!(got(&f.targets[2].sink), [key(6)]);
+}
+
+#[test]
+fn controller_silence_releases_target_keys_within_two_seconds_and_rejects_late_input() {
+    let f = fleet(1);
+    focus_and_hold(&f, 4);
+
+    // Pengendali berhenti mengirim (koneksi tetap terbuka); input lama tertahan di jalan.
+    f.freeze(0, Dir::ToTarget);
+    type_on(&f.controller, key(7));
+    let frozen_at = Instant::now();
+    assert!(
+        wait_got(&f.targets[0].sink, TWO_SECONDS, key_up(4)),
+        "tuts tertahan tidak dilepas dalam 2 detik"
+    );
+    assert!(frozen_at.elapsed() <= TWO_SECONDS);
+    wait_not_controlled(&f, 0);
+
+    // Byte lama akhirnya sampai, tetapi lease sudah berakhir: ditolak.
+    let base = f.relays[0].bytes(Dir::ToTarget);
+    f.thaw(0, Dir::ToTarget);
+    assert!(f.relays[0].wait_bytes_above(Dir::ToTarget, base, WAIT));
+    assert!(
+        never(QUIET, || got(&f.targets[0].sink).contains(&key(7))),
+        "input lama diterapkan sesudah lease berakhir"
+    );
+    assert_eq!(got(&f.targets[0].sink), [key(4), key_up(4)]);
+}
+
+#[test]
+fn target_silence_returns_controller_local_within_two_seconds() {
+    let f = fleet(1);
+    focus_and_hold(&f, 4);
+    assert_eq!(f.controller.source.last_mode(), Some(CaptureMode::Suppress));
+
+    f.freeze(0, Dir::ToClient);
+    let frozen_at = Instant::now();
+    let local = f
+        .controller
+        .wait_state(is_local, TWO_SECONDS)
+        .expect("pengendali tidak kembali lokal dalam 2 detik");
+    assert!(frozen_at.elapsed() <= TWO_SECONDS);
+    assert_eq!(local.focus.peer, None);
+    // Tangkapan kembali mengamati (papan ketik pengendali dilepas dari penekanan).
+    assert!(poll_until(WAIT, || f.controller.source.last_mode()
+        == Some(CaptureMode::Observe)));
+    f.controller
+        .expect_event("catatan lease berakhir", |e| match e {
+            EngineEvent::Notice { code, .. } if *code == "lease_berakhir" => Some(()),
+            _ => None,
+        });
+    // Tujuan (tak dibalas, tetapi tenggat lokalnya jalan) melepas tuts.
+    assert!(wait_got(&f.targets[0].sink, WAIT, key_up(4)));
+}
+
+#[test]
+fn after_recovery_the_old_lease_is_dead_and_focus_must_be_picked_again() {
+    let f = fleet(1);
+    focus_and_hold(&f, 4);
+    f.freeze(0, Dir::ToClient);
+    f.controller.expect_state("kembali lokal", is_local);
+    assert!(wait_got(&f.targets[0].sink, WAIT, key_up(4)));
+
+    // Tautan pulih: frame lama (End, Challenge) sampai, tetapi tidak menghidupkan apa-apa.
+    let base = f.relays[0].bytes(Dir::ToClient);
+    f.thaw(0, Dir::ToClient);
+    assert!(f.relays[0].wait_bytes_above(Dir::ToClient, base, WAIT));
+    type_on(&f.controller, key(9));
+    assert!(
+        never(QUIET, || got(&f.targets[0].sink).contains(&key(9))),
+        "input diterapkan lewat lease lama"
+    );
+    assert!(
+        is_local(&f.controller.state()),
+        "fokus tidak otomatis pulih"
+    );
+    wait_not_controlled(&f, 0);
+
+    // Aturan 5: tujuan dipilih ulang, lease baru bekerja.
+    release(&f.controller, &[4, 9]);
+    focus_on(&f, 0);
+    type_on(&f.controller, key(10));
+    assert!(wait_got(&f.targets[0].sink, WAIT, key(10)));
+    assert!(!got(&f.targets[0].sink).contains(&key(9)));
+}
+
+#[test]
+fn take_over_on_the_target_ends_the_controller_lease() {
+    let f = fleet(1);
+    focus_and_hold(&f, 4);
+    wait_controlled(&f, 0);
+
+    f.targets[0].call_ok(Cmd::TakeOver);
+    expect_lease_gone(&f, 4);
+    assert_input_stops(&f, 9);
+}
+
+#[test]
+fn revoking_control_permission_ends_the_active_lease() {
+    let f = fleet(1);
+    focus_and_hold(&f, 4);
+    wait_controlled(&f, 0);
+
+    f.targets[0].call_ok(Cmd::SetPerms {
+        peer: f.controller.id,
+        perms: Perms::default(),
+    });
+    expect_lease_gone(&f, 4);
+    assert_input_stops(&f, 9);
+
+    // Memilih ulang tidak membuahkan kendali selama izin dicabut: tunggu penolakan
+    // definitif (tuts dilepas dulu supaya penolakan bukan karena tuts tertahan).
+    release(&f.controller, &[4, 9]);
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    f.controller
+        .expect_event("fokus ulang ditolak", |e| match e {
+            EngineEvent::Notice { code, .. } if *code == "fokus_tidak_tersedia" => Some(()),
+            _ => None,
+        });
+    assert!(is_local(&f.controller.state()));
+    type_on(&f.controller, key(11));
+    assert!(
+        never(QUIET, || {
+            let g = got(&f.targets[0].sink);
+            g.contains(&key(11)) || g.contains(&key(9))
+        }),
+        "input diterapkan tanpa izin kendali"
+    );
+    assert!(never_controlled(&f, 0, QUIET));
+}
+
+/// Kebijakan grant di SISI TUJUAN (pengendali tidak boleh jadi satu-satunya penjaga):
+/// izin dicabut, pengendali tidak mendengar `PermsChanged` (tautan ke pengendali tertahan).
+#[test]
+fn target_refuses_lease_without_permission_even_if_controller_is_stale() {
+    let f = fleet(1);
+    f.freeze(0, Dir::ToClient);
+    f.targets[0].call_ok(Cmd::SetPerms {
+        peer: f.controller.id,
+        perms: Perms::default(),
+    });
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    assert!(
+        never_controlled(&f, 0, Duration::from_millis(1500)),
+        "tujuan memberi lease tanpa izin kendali"
+    );
+    type_on(&f.controller, key(4));
+    assert!(never(QUIET, || got(&f.targets[0].sink).contains(&key(4))));
+}
+
+#[test]
+fn locked_target_refuses_lease() {
+    let f = fleet(1);
+    let t = &f.targets[0];
+    assert!(poll_until(WAIT, || t.session.watcher_count() > 0));
+    t.session.emit(SessionEvent::Locked);
+    // Kunci diproses aktor tujuan secara asinkron: beri waktu singkat sebelum fokus.
+    std::thread::sleep(Duration::from_millis(200));
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    expect_denied(&f.controller, "layar terkunci");
+    assert!(never_controlled(&f, 0, Duration::from_millis(1500)));
+    assert!(is_local(&f.controller.state()));
+}
+
+#[test]
+fn takeover_pause_blocks_refocus_until_it_expires() {
+    // Jeda lebar: langkah sebelum asersi "di dalam jeda" (TakeOver, lease hilang, lepas tuts,
+    // Focus ditolak) butuh <1 s, jadi 5 s menyisakan margin untuk mesin sibuk (N-5).
+    let pause = Duration::from_secs(5);
+    let f = Fleet::with_target_opts(1, control(), |o| o.takeover_pause(pause));
+    apply_layout(&f.controller, &[f.id(0)]);
+    focus_and_hold(&f, 4);
+    wait_controlled(&f, 0);
+
+    let taken = Instant::now();
+    f.targets[0].call_ok(Cmd::TakeOver);
+    expect_lease_gone(&f, 4);
+    release(&f.controller, &[4]);
+
+    // Di dalam jeda: ditolak dengan alasan "baru diambil alih".
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    expect_denied(&f.controller, "baru diambil alih");
+    assert!(taken.elapsed() < pause, "uji terlalu lambat untuk jeda");
+    assert!(never_controlled(&f, 0, QUIET));
+    assert!(is_local(&f.controller.state()));
+
+    // Sesudah jeda: diterima.
+    std::thread::sleep((pause + Duration::from_millis(100)).saturating_sub(taken.elapsed()));
+    focus_on(&f, 0);
+    wait_controlled(&f, 0);
+    type_on(&f.controller, key(14));
+    assert!(wait_got(&f.targets[0].sink, WAIT, key(14)));
+}
+
+#[test]
+fn target_that_is_controlling_another_peer_refuses_with_busy() {
+    // c -> t -> x: t adalah pengendali x sekaligus tujuan c.
+    let c = TestPeer::start(PeerOpts::new("pengendali"));
+    let t = TestPeer::start(PeerOpts::new("tengah"));
+    let x = TestPeer::new("ujung");
+    let (rt, rx) = (TcpRelay::in_front_of(&t), TcpRelay::in_front_of(&x));
+    let opts = |via: String| PairOpts {
+        via: Some(via),
+        host_perms: control(),
+        make_controller: true,
+        ..PairOpts::default()
+    };
+    pair_with(&t, &c, opts(rt.endpoint()));
+    wait_session(&c, &t);
+    pair_with(&x, &t, opts(rx.endpoint()));
+    wait_session(&t, &x);
+    apply_layout(&c, &[t.id]);
+    apply_layout(&t, &[x.id]);
+
+    t.call_ok(Cmd::Focus(FocusTarget::Peer(x.id)));
+    t.expect_state("t mengendalikan x", |s| is_remote(s, x.id));
+    x.expect_state("x dikendalikan t", |s| {
+        s.controlled_by.is_some_and(|cb| cb.peer == t.id)
+    });
+
+    c.call_ok(Cmd::Focus(FocusTarget::Peer(t.id)));
+    expect_denied(&c, "sedang sibuk");
+    assert!(never(Duration::from_millis(1500), || {
+        t.state().controlled_by.is_some()
+    }));
+    assert!(is_local(&c.state()));
+}
+
+#[test]
+fn late_grant_after_the_deadline_produces_no_input() {
+    let f = fleet(1);
+    // Tujuan mendengar permintaan tetapi jawabannya tertahan melewati tenggat grant.
+    f.freeze(0, Dir::ToClient);
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    f.controller.expect_event("grant kedaluwarsa", |e| match e {
+        EngineEvent::Notice { code, .. } if *code == "lease_berakhir" => Some(()),
+        _ => None,
+    });
+    assert!(is_local(&f.controller.state()));
+
+    // Grant terlambat tiba: tidak ada Suppress, tidak ada input.
+    let base = f.relays[0].bytes(Dir::ToClient);
+    f.thaw(0, Dir::ToClient);
+    assert!(f.relays[0].wait_bytes_above(Dir::ToClient, base, WAIT));
+    type_on(&f.controller, key(4));
+    assert!(
+        never(QUIET, || got(&f.targets[0].sink).contains(&key(4))),
+        "grant terlambat menghasilkan input"
+    );
+    assert!(is_local(&f.controller.state()));
+    assert!(!f.controller.source.modes().contains(&CaptureMode::Suppress));
+    wait_not_controlled(&f, 0);
+}
+
+/// Pemicu di tujuan 0 saat lease aktif; lease berakhir dan input berhenti.
+fn lease_ends_when(trigger: impl FnOnce(&TestPeer)) -> Fleet {
+    let f = fleet(1);
+    focus_and_hold(&f, 4);
+    wait_controlled(&f, 0);
+    trigger(&f.targets[0]);
+    expect_lease_gone(&f, 4);
+    assert_input_stops(&f, 9);
+    f
+}
+
+#[test]
+fn target_lock_ends_the_lease_and_needs_a_new_focus_after_unlock() {
+    let f = lease_ends_when(|t| {
+        assert!(poll_until(WAIT, || t.session.watcher_count() > 0));
+        t.session.emit(SessionEvent::Locked);
+    });
+    // Selama terkunci tujuan tidak menerima kendali (tuts dilepas dulu supaya
+    // penolakan datang dari kunci, bukan dari tuts tertahan).
+    release(&f.controller, &[4, 9]);
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    expect_denied(&f.controller, "layar terkunci");
+    assert!(is_local(&f.controller.state()));
+    type_on(&f.controller, key(12));
+    assert!(never(QUIET, || got(&f.targets[0].sink).contains(&key(12))));
+    assert!(never_controlled(&f, 0, QUIET));
+    release(&f.controller, &[12]);
+
+    f.targets[0].session.emit(SessionEvent::Unlocked);
+    // Lease lama tidak hidup lagi; fokus harus dipilih ulang.
+    assert!(is_local(&f.controller.state()));
+    focus_on(&f, 0);
+    type_on(&f.controller, key(13));
+    assert!(wait_got(&f.targets[0].sink, WAIT, key(13)));
+}
+
+#[test]
+fn target_sleep_ends_the_lease() {
+    lease_ends_when(|t| {
+        assert!(poll_until(WAIT, || t.session.watcher_count() > 0));
+        t.session.emit(SessionEvent::WillSleep);
+    });
+}
+
+#[test]
+fn target_monitor_change_ends_the_lease() {
+    lease_ends_when(|t| {
+        assert!(poll_until(WAIT, || t.monitors.watcher_count() > 0));
+        t.monitors.set(vec![monitor("m0", 0, 0, 1280, 720, true)]);
+    });
+}
+
+#[test]
+fn connect_and_focus_on_a_non_controller_device_fail_with_not_controller() {
+    let plain = TestPeer::new("biasa");
+    let other: DeviceId = [7; 32];
+    for cmd in [
+        Cmd::Connect { peer: other },
+        Cmd::Focus(FocusTarget::Peer(other)),
+    ] {
+        let err = plain.call(cmd).expect_err("harus ditolak");
+        assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
+    }
+}

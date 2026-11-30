@@ -1,0 +1,782 @@
+//! Tes integrasi pairing: dua (atau lebih) engine nyata di loopback (WS-30 F2a).
+//! Harness: `tetituts::testkit::net` (`TestPeer`, `TcpRelay`, `MitmProxy`, `pair`).
+//! Tanpa sleep tetap: semua sinkronisasi lewat `wait_*`/`expect_*` (tenggat 10 s).
+#![cfg(feature = "net")]
+
+use std::time::Duration;
+use tetituts::engine::api::{
+    codes, hexid, EngineCommand as Cmd, EngineEvent, LayoutDoc, PairingClosedReason, Reply,
+};
+use tetituts::engine::MANUAL_CLOCK_EPOCH_MS;
+use tetituts::proto::{DeviceId, Perms};
+use tetituts::testkit::net::*;
+
+const PAIR_INCOMPLETE: &str = "pairing_tidak_tuntas";
+
+fn control() -> Perms {
+    Perms {
+        control: true,
+        ..Perms::default()
+    }
+}
+
+fn fp(hex: &str) -> [u8; 32] {
+    hexid::decode::<32>(hex).expect("fingerprint hex")
+}
+
+/// Tunggu `PairingResult` dengan `ok == false` untuk percobaan itu.
+fn expect_failed(peer: &TestPeer, attempt: u64) {
+    let (ok, why) = pairing_result(peer, attempt);
+    assert!(!ok, "{}: pairing seharusnya gagal (why={why:?})", peer.name);
+}
+
+#[test]
+fn pairing_success_trusts_both_sides_and_applies_dialog_choices() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let guest_grants = Perms {
+        files_receive: true,
+        ..Perms::default()
+    };
+    let host_grants = Perms {
+        control: true,
+        clip_write: true,
+        ..Perms::default()
+    };
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            host_perms: host_grants,
+            guest_perms: guest_grants,
+            make_controller: true,
+            ..PairOpts::default()
+        },
+    );
+
+    // Kedua sisi tercatat tepercaya (tersimpan, bukan pending) dengan izin dari dialog.
+    let hp = host.store.peers();
+    assert_eq!(hp.len(), 1);
+    assert_eq!(
+        (hp[0].id, hp[0].perms, hp[0].pending),
+        (guest.id, host_grants, false)
+    );
+    let gp = guest.store.peers();
+    assert_eq!(gp.len(), 1);
+    assert_eq!(
+        (gp[0].id, gp[0].perms, gp[0].pending),
+        (host.id, guest_grants, false)
+    );
+    assert!(
+        guest.store.settings().is_some_and(|s| s.controller),
+        "peran pengendali dari dialog tersimpan"
+    );
+
+    // Pemrakarsa menjadi pengendali dan tersambung sendiri (tanpa Connect).
+    wait_session(&host, &guest);
+    let sh = host.expect_state("their_perms di host", |s| {
+        s.peers.iter().any(|p| p.their_perms == guest_grants)
+    });
+    let sg = guest.expect_state("their_perms di guest", |s| {
+        s.peers.iter().any(|p| p.their_perms == host_grants)
+    });
+    assert!(!sh.me.controller && sg.me.controller);
+    let (ph, pg) = (&sh.peers[0], &sg.peers[0]);
+    assert_eq!((ph.my_perms, ph.pending_pair), (host_grants, false));
+    assert_eq!((pg.my_perms, pg.pending_pair), (guest_grants, false));
+    assert!(ph.route.is_some() && pg.route.is_some());
+    assert!(!ph.options.swap_ctrl_cmd && ph.options.auto_connect);
+
+    // Jendela host tertutup karena pairing sukses; guest tidak punya jendela.
+    let sh = host.expect_state("jendela tertutup", |s| {
+        s.pairing.closed_reason == Some(PairingClosedReason::Paired)
+    });
+    assert_eq!(sh.pairing.open_until, None);
+    assert_eq!(guest.state().pairing.closed_reason, None);
+}
+
+#[test]
+fn rejection_on_the_host_side_fails_both_and_trusts_nobody() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    confirm(&host, at.host_attempt, false, Perms::default(), false);
+    expect_failed(&host, at.host_attempt);
+    host.expect_state("jendela ditutup", |s| {
+        s.pairing.closed_reason == Some(PairingClosedReason::Closed)
+    });
+    // Dialog guest tetap terbuka sampai pengguna menjawab (engine tidak membaca tautan
+    // selama dialog); jawaban "terima" pun berujung gagal karena host sudah menolak.
+    confirm(&guest, at.guest_attempt, true, Perms::default(), true);
+    expect_failed(&guest, at.guest_attempt);
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    assert!(host.state().peers.is_empty() && guest.state().peers.is_empty());
+}
+
+#[test]
+fn rejection_on_the_guest_side_fails_both_and_closes_the_window() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, false, Perms::default(), true);
+    expect_failed(&guest, at.guest_attempt);
+    // Dialog host tetap terbuka sampai pengguna menjawab; jawaban "terima" berujung gagal.
+    confirm(&host, at.host_attempt, true, control(), false);
+    expect_failed(&host, at.host_attempt);
+    host.expect_state("jendela ditutup", |s| {
+        s.pairing.closed_reason == Some(PairingClosedReason::Closed)
+    });
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    assert!(
+        !guest.state().me.controller,
+        "peran tidak berlaku tanpa pairing"
+    );
+}
+
+#[test]
+fn window_expires_after_sixty_seconds_of_engine_time() {
+    let host = TestPeer::start(PeerOpts::new("host").manual_clock());
+    let guest = TestPeer::new("guest");
+    host.call_ok(Cmd::OpenPairing);
+    let open = host.expect_state("jendela terbuka", |s| s.pairing.open_until.is_some());
+    assert_eq!(open.pairing.attempts_left, 3);
+    let until = open.pairing.open_until.unwrap();
+    assert!(until > MANUAL_CLOCK_EPOCH_MS);
+    // Tenggat jendela = jam dinding tiruan + 60 s (selisih = nudge jam manual).
+    assert!(until - MANUAL_CLOCK_EPOCH_MS <= 60_000 + 10_000);
+
+    host.advance(Duration::from_secs(61));
+    let closed = host.expect_state("kedaluwarsa", |s| {
+        s.pairing.closed_reason == Some(PairingClosedReason::Expired)
+    });
+    assert_eq!(closed.pairing.open_until, None);
+
+    // Percobaan sesudah kedaluwarsa gagal; tidak ada kepercayaan tersimpan.
+    let attempt = match guest.call_ok(Cmd::PairWith {
+        endpoint: tetituts::engine::api::Endpoint::Ip(host.addr()),
+    }) {
+        Reply::Attempt { attempt } => attempt,
+        other => panic!("{other:?}"),
+    };
+    expect_failed(&guest, attempt);
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+}
+
+#[test]
+fn closing_the_window_reports_closed() {
+    let host = TestPeer::new("host");
+    host.call_ok(Cmd::OpenPairing);
+    host.expect_state("terbuka", |s| s.pairing.open_until.is_some());
+    host.call_ok(Cmd::ClosePairing);
+    let st = host.expect_state("ditutup", |s| {
+        s.pairing.closed_reason == Some(PairingClosedReason::Closed)
+    });
+    assert_eq!(st.pairing.open_until, None);
+}
+
+#[test]
+fn three_failed_attempts_close_the_window() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    host.call_ok(Cmd::OpenPairing);
+    // Tiap percobaan mengirim `Commit` sah (membebani kuota) lalu putus tanpa kode,
+    // dialog, atau penolakan pengguna.
+    for round in 0..3u8 {
+        let raw = RawInitiator::commit(host.socket_addr()).expect("pemrakarsa mentah");
+        let left = 2 - round;
+        host.expect_state(&format!("kuota tersisa {left}"), |s| {
+            s.pairing.open_until.is_some() && s.pairing.attempts_left == left
+        });
+        drop(raw);
+    }
+    let st = host.expect_state("kuota habis", |s| {
+        s.pairing.closed_reason == Some(PairingClosedReason::AttemptsExhausted)
+    });
+    assert_eq!((st.pairing.open_until, st.pairing.attempts_left), (None, 0));
+
+    // Jendela tertutup: percobaan keempat ditolak di lapisan transport.
+    let attempt = match guest.call_ok(Cmd::PairWith {
+        endpoint: tetituts::engine::api::Endpoint::Ip(host.addr()),
+    }) {
+        Reply::Attempt { attempt } => attempt,
+        other => panic!("{other:?}"),
+    };
+    expect_failed(&guest, attempt);
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+}
+
+#[test]
+fn mitm_transcript_shows_different_codes_and_rejection_trusts_nobody() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let proxy = MitmProxy::start(host.socket_addr()).expect("penengah");
+    let at = start_pairing(&host, &guest, Some(proxy.endpoint()));
+    assert_ne!(
+        at.host_code, at.guest_code,
+        "penengah membuat kode SAS kedua sisi berbeda"
+    );
+    // Sidik jari lawan yang ditampilkan adalah milik penengah, bukan perangkat asli.
+    assert_ne!(fp(&at.host_sees_fingerprint), guest.id);
+    assert_ne!(fp(&at.guest_sees_fingerprint), host.id);
+    assert_eq!(
+        fp(&at.host_sees_fingerprint),
+        fp(&at.guest_sees_fingerprint)
+    );
+
+    // Pengguna membandingkan kode, melihat beda, menolak.
+    confirm(&host, at.host_attempt, false, Perms::default(), false);
+    confirm(&guest, at.guest_attempt, false, Perms::default(), true);
+    expect_failed(&host, at.host_attempt);
+    expect_failed(&guest, at.guest_attempt);
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    assert!(host.state().peers.is_empty() && guest.state().peers.is_empty());
+}
+
+/// Pairing yang berhenti sebelum `ConfirmAck` sampai ke pemrakarsa: host selesai,
+/// guest menyimpan entri `pending` (D-08). Mengembalikan peer, penerus (beku arah
+/// host -> guest), dan id.
+fn pending_guest() -> (TestPeer, TestPeer, TcpRelay) {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::start(
+        PeerOpts::new("guest")
+            .manual_clock()
+            .tuning(|t| t.pair_confirm_timeout = Duration::from_secs(30)),
+    );
+    let relay = TcpRelay::in_front_of(&host);
+    let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+    let before = relay.bytes(Dir::ToClient);
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    // `Confirm` host sampai ke guest; sesudahnya jawaban host (`ConfirmAck`) ditahan.
+    assert!(relay.wait_bytes_above(Dir::ToClient, before, WAIT));
+    relay.freeze(Dir::ToClient);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), true);
+    let (ok, why) = pairing_result(&host, at.host_attempt);
+    assert!(ok, "host selesai (why={why:?})");
+    // Guest menunggu `ConfirmAck` sampai tenggat konfirmasi (jam manual), lalu pending.
+    guest.advance(Duration::from_secs(31));
+    let (ok, why) = pairing_result(&guest, at.guest_attempt);
+    assert!(ok, "guest menyimpan entri pending (why={why:?})");
+    guest.expect_state("entri pending", |s| {
+        s.peers.iter().any(|p| p.id == host.id && p.pending_pair)
+    });
+    assert!(guest
+        .store
+        .peers()
+        .iter()
+        .any(|p| p.id == host.id && p.pending));
+    (host, guest, relay)
+}
+
+#[test]
+fn pending_entry_is_removed_with_a_notice_after_ten_minutes() {
+    let (host, guest, _relay) = pending_guest();
+    guest.advance(Duration::from_secs(600));
+    let message = guest.expect_event("Notice pairing tidak tuntas", |e| match e {
+        EngineEvent::Notice { code, message } if *code == PAIR_INCOMPLETE => Some(message.clone()),
+        _ => None,
+    });
+    assert!(message.contains("10 menit"), "{message}");
+    guest.expect_state("entri dihapus", |s| s.peers.iter().all(|p| p.id != host.id));
+    assert!(guest.store.peers().is_empty());
+}
+
+#[test]
+fn unknown_ca_rejection_removes_the_pending_entry_with_a_notice() {
+    let (host, guest, relay) = pending_guest();
+    // Host tidak lagi mengenal guest (dicabut), lalu tautan dibuka: dial guest ditolak `unknown_ca`.
+    host.call_ok(Cmd::Forget { peer: guest.id });
+    relay.thaw(Dir::ToClient);
+    let message = guest.expect_event("Notice pairing tidak tuntas", |e| match e {
+        EngineEvent::Notice { code, message } if *code == PAIR_INCOMPLETE => Some(message.clone()),
+        _ => None,
+    });
+    assert!(message.contains("menolak"), "{message}");
+    guest.expect_state("entri dihapus", |s| s.peers.iter().all(|p| p.id != host.id));
+    assert!(guest.store.peers().is_empty());
+}
+
+#[test]
+fn forgotten_peer_is_refused_on_reconnect() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    pair(&host, &guest, control(), true);
+    wait_session(&host, &guest);
+
+    host.call_ok(Cmd::Forget { peer: guest.id });
+    host.expect_state("host kosong", |s| s.peers.is_empty());
+    assert!(host.store.peers().is_empty());
+    // Guest (pengendali) mencoba lagi dan ditolak karena sertifikatnya sudah dicabut.
+    let sg = guest.expect_state("ditolak lawan", |s| {
+        s.peers
+            .iter()
+            .any(|p| p.id == host.id && !p.online && p.last_error.is_some())
+    });
+    let err = sg.peers[0].last_error.clone().unwrap();
+    assert!(
+        err.contains("ditolak") || err.contains("mencabut"),
+        "alasan penolakan: {err}"
+    );
+    assert!(host.state().peers.is_empty(), "host tidak menerima kembali");
+    assert_eq!(host.state().controlled_by, None);
+}
+
+#[test]
+fn changed_certificate_is_rejected() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    pair(&host, &guest, control(), true);
+    wait_session(&host, &guest);
+
+    // Host lama pergi; perangkat lain (identitas baru) mengambil alamat/port yang sama.
+    let port = host.port;
+    host.shutdown();
+    guest.expect_state("host luring", |s| s.peers.iter().any(|p| !p.online));
+    let impostor = TestPeer::start(PeerOpts::new("host").port(port));
+    assert_eq!(impostor.port, port);
+    assert_ne!(impostor.id, host.id);
+    guest.call_ok(Cmd::Connect { peer: host.id });
+    let sg = guest.expect_state("sertifikat berganti ditolak", |s| {
+        s.peers.iter().any(|p| {
+            p.id == host.id
+                && !p.online
+                && p.last_error
+                    .as_deref()
+                    // Bukan sisa "lawan berhenti" dan bukan koneksi ditolak: dial sampai ke
+                    // impostor dan sertifikatnya ditolak (`invalid data`).
+                    .is_some_and(|e| e != "lawan berhenti" && !e.to_lowercase().contains("refused"))
+        })
+    });
+    assert!(!sg.peers[0].online);
+    assert!(impostor.state().peers.is_empty());
+    assert_eq!(impostor.state().controlled_by, None);
+}
+
+#[test]
+fn two_controllers_dialing_each_other_end_up_with_one_connection() {
+    let (probe_a, log_a) = DialerProbe::new();
+    let (probe_b, log_b) = DialerProbe::new();
+    let a = TestPeer::start(PeerOpts::new("A").hooks(probe_a));
+    let b = TestPeer::start(PeerOpts::new("B").hooks(probe_b));
+    let relay_a = TcpRelay::in_front_of(&a);
+    let relay_b = TcpRelay::in_front_of(&b);
+    // Saling tepercaya dan saling tahu alamat (lewat penerus) tanpa ada yang menjadi pengendali.
+    pair_with(
+        &a,
+        &b,
+        PairOpts {
+            via: Some(relay_a.endpoint()),
+            ..PairOpts::default()
+        },
+    );
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            via: Some(relay_b.endpoint()),
+            ..PairOpts::default()
+        },
+    );
+    assert!(poll_until(WAIT, || {
+        relay_a.open_connections() + relay_b.open_connections() == 0
+    }));
+
+    // Kedua dial ditahan di ClientHello, lalu dilepas bersamaan: dua koneksi bertemu.
+    relay_a.freeze(Dir::ToTarget);
+    relay_b.freeze(Dir::ToTarget);
+    let (accepted_a, accepted_b) = (relay_a.accepted(), relay_b.accepted());
+    a.call_ok(Cmd::SetController(true));
+    b.call_ok(Cmd::SetController(true));
+    assert!(poll_until(WAIT, || {
+        relay_a.accepted() > accepted_a && relay_b.accepted() > accepted_b
+    }));
+    relay_a.thaw(Dir::ToTarget);
+    relay_b.thaw(Dir::ToTarget);
+
+    wait_session(&a, &b);
+    assert!(
+        poll_until(WAIT, || relay_a.open_connections()
+            + relay_b.open_connections()
+            == 1),
+        "D-06: tersisa satu koneksi (a={}, b={})",
+        relay_a.open_connections(),
+        relay_b.open_connections()
+    );
+    wait_session(&a, &b);
+
+    // K-4/D-13: setelah resolusi Duplicate kait melihat satu sesi per peer dan tepat satu
+    // sisi (klien TLS koneksi yang dipertahankan) menjadi pembuka kanal data. Sebelum
+    // resolusi selesai bisa terlihat dua sesi sementara, jadi tunggu keadaan akhir
+    // (satu koneksi tersisa sudah dipastikan di atas), lalu periksa predikatnya.
+    let (id_a, id_b) = (a.id, b.id);
+    let settled = poll_until(WAIT, || {
+        let (la, lb) = (lock_log(&log_a), lock_log(&log_b));
+        la.exposed_now == [id_b]
+            && lb.exposed_now == [id_a]
+            && la.dialer_now.len() + lb.dialer_now.len() == 1
+    });
+    let (la, lb) = (lock_log(&log_a).clone(), lock_log(&log_b).clone());
+    assert!(
+        settled,
+        "tepat satu sisi data_dialer(peer).is_some(): a={:?} b={:?}",
+        la.dialer_now, lb.dialer_now
+    );
+
+    // D-06 "pertahankan dial id terkecil": yang menjadi pembuka data adalah sisi ber-id
+    // terkecil (koneksi yang ia dial dipertahankan di kedua ujung).
+    let a_dials = !la.dialer_now.is_empty();
+    assert_eq!(
+        a_dials,
+        id_a < id_b,
+        "pembuka data harus id terkecil: a<b={} a={:?} b={:?}",
+        id_a < id_b,
+        la.dialer_now,
+        lb.dialer_now
+    );
+
+    // Tanpa dial ulang: tiap relay menerima tepat satu koneksi baru sejak dial ditahan
+    // dan tidak bertambah selama jendela pengamatan (kedua-tutup + redial akan menambah).
+    let after = (relay_a.accepted(), relay_b.accepted());
+    assert_eq!(
+        after,
+        (accepted_a + 1, accepted_b + 1),
+        "tepat satu dial per arah"
+    );
+    assert!(
+        !poll_until(Duration::from_millis(800), || {
+            (relay_a.accepted(), relay_b.accepted()) != after
+        }),
+        "ada dial ulang setelah resolusi duplikat"
+    );
+    assert_eq!(
+        relay_a.open_connections() + relay_b.open_connections(),
+        1,
+        "tetap satu koneksi"
+    );
+    for (p, other) in [(&a, &b), (&b, &a)] {
+        let v = p.peer_view(other.id).expect("peer terdaftar");
+        assert!(v.online, "{} tetap online", p.name);
+        assert_eq!(v.last_error, None, "{}: last_error harus kosong", p.name);
+    }
+}
+
+fn lock_log(log: &std::sync::Mutex<DialerLog>) -> std::sync::MutexGuard<'_, DialerLog> {
+    log.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn power_guard_is_held_while_a_session_is_live_and_released_after() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let (pa, pb) = (CountingPower::default(), CountingPower::default());
+    let a = TestPeer::start(PeerOpts::new("A").power(pa.clone()));
+    let b = TestPeer::start(PeerOpts::new("B").power(pb.clone()));
+    assert_eq!((pa.holds.load(SeqCst), pb.holds.load(SeqCst)), (0, 0));
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+    assert!(
+        poll_until(WAIT, || pa.active.load(SeqCst) == 1
+            && pb.active.load(SeqCst) == 1),
+        "D-17: tepat satu penjaga selama sesi (a={}, b={})",
+        pa.active.load(SeqCst),
+        pb.active.load(SeqCst)
+    );
+    // Pasang sekali per sesi, bukan tiap perubahan keadaan.
+    assert_eq!((pa.holds.load(SeqCst), pb.holds.load(SeqCst)), (1, 1));
+
+    // Lawan berhenti -> sesi di A berakhir -> penjaga A dilepas; B sendiri dilepas saat shutdown.
+    b.shutdown();
+    assert_eq!(pb.active.load(SeqCst), 0, "shutdown melepas penjaga");
+    assert!(
+        poll_until(WAIT, || pa.active.load(SeqCst) == 0),
+        "penjaga dilepas setelah sesi berakhir"
+    );
+    a.shutdown();
+    assert_eq!(pa.active.load(SeqCst), 0);
+}
+
+#[test]
+fn diagnosis_endpoint_echoes_the_diagnose_string_verbatim() {
+    let a = TestPeer::new("A");
+    let endpoint = "  LocalHost:1 ".to_string();
+    a.call_ok(Cmd::Diagnose {
+        endpoint: endpoint.clone(),
+    });
+    let got = a.expect_event("Diagnosis", |e| match e {
+        EngineEvent::Diagnosis { endpoint, .. } => Some(endpoint.clone()),
+        _ => None,
+    });
+    assert_eq!(got.as_bytes(), endpoint.as_bytes());
+}
+
+#[test]
+fn preview_layout_and_peer_options_work_over_call_and_persist() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+
+    assert_eq!(
+        a.call(Cmd::PreviewLayout {
+            req: 42,
+            doc: LayoutDoc::empty()
+        }),
+        Ok(Reply::Done)
+    );
+    a.expect_event("LayoutPreview", |e| {
+        matches!(e, EngineEvent::LayoutPreview { req: 42, .. }).then_some(())
+    });
+
+    assert_eq!(
+        a.call(Cmd::SetPeerOptions {
+            peer: b.id,
+            auto_connect: false,
+            swap_ctrl_cmd: true
+        }),
+        Ok(Reply::Done)
+    );
+    let rec = a.store.peers().into_iter().find(|p| p.id == b.id).unwrap();
+    assert!(!rec.auto_connect && rec.swap_ctrl_cmd, "tersimpan di store");
+    let view = a.expect_state("opsi di state", |s| {
+        s.peers
+            .iter()
+            .any(|p| p.id == b.id && !p.options.auto_connect && p.options.swap_ctrl_cmd)
+    });
+    assert_eq!(view.peers.len(), 1);
+    assert_eq!(
+        a.call(Cmd::SetPeerOptions {
+            peer: [9; 32],
+            auto_connect: true,
+            swap_ctrl_cmd: false
+        })
+        .unwrap_err()
+        .code,
+        codes::UNKNOWN_PEER
+    );
+}
+
+#[test]
+fn fleet_pairs_one_controller_with_three_targets_and_links_can_be_frozen() {
+    let fleet = Fleet::new(3, control());
+    let st = fleet.controller.state();
+    assert_eq!(st.peers.len(), 3);
+    for (i, t) in fleet.targets.iter().enumerate() {
+        fleet.controller.wait_online(t);
+        t.wait_online(&fleet.controller);
+        assert_eq!(fleet.id(i), t.id);
+        assert!(fleet.relays[i].open_connections() >= 1);
+    }
+    // Pembekuan menahan byte tanpa menutup koneksi; pemutusan menutupnya.
+    let sent = fleet.relays[1].bytes(Dir::ToTarget);
+    fleet.freeze(1, Dir::ToTarget);
+    assert!(fleet.relays[1].open_connections() >= 1);
+    fleet.thaw(1, Dir::ToTarget);
+    fleet.cut(2);
+    assert!(poll_until(WAIT, || fleet.relays[2].open_connections() == 0));
+    assert!(fleet.relays[1].bytes(Dir::ToTarget) >= sent);
+}
+
+#[test]
+fn incoming_session_is_hidden_from_hooks_until_the_peer_hello_arrives() {
+    use std::net::TcpStream;
+    use tetituts::engine::api::Persisted;
+    use tetituts::identity::Identity;
+    use tetituts::transport::{connect_trusted, Channel};
+    use tetituts::trust::{TrustStore, TrustedPeer};
+
+    // m-2/K30-03: sesi baru baru terlihat kait setelah resolusi Duplicate dan Hello sah.
+    // Klien kendali mentah (B tepercaya) menyelesaikan TLS, membaca Hello A, lalu diam.
+    let (id_a, id_b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let rec_b = TrustedPeer::new(id_b.certificate().clone(), "B", control()).unwrap();
+    let trust_b = TrustStore::new();
+    trust_b.insert(TrustedPeer::new(id_a.certificate().clone(), "A", Perms::default()).unwrap());
+    let (probe, log) = DialerProbe::new();
+    let a = TestPeer::start(
+        PeerOpts::new("A")
+            .identity(id_a)
+            .hooks(probe)
+            .persisted(Persisted {
+                peers: vec![rec_b.to_record()],
+                ..Persisted::default()
+            }),
+    );
+    let mut conn = connect_trusted(
+        TcpStream::connect(a.socket_addr()).unwrap(),
+        &id_b,
+        &trust_b,
+        a.id,
+        Channel::Control,
+        WAIT,
+    )
+    .expect("TLS kendali ke A");
+    conn.read_frame().expect("Hello A: sesi sudah dibuat di A");
+    // >= 4 tick kait (250 ms) selagi sesi hidup tanpa Hello lawan.
+    std::thread::sleep(Duration::from_millis(1200));
+    let seen = lock_log(&log).exposed_ever.clone();
+    assert!(seen.is_empty(), "sesi tanpa Hello terlihat kait: {seen:?}");
+    drop(conn);
+}
+
+/// C-4(a): alamat Manual ke-9 lewat `ConfirmPairing` (jalur K-5 UI) ditolak, tanpa
+/// mengusir alamat lama dan tanpa kepercayaan baru di sisi lawan.
+#[test]
+fn ninth_manual_address_via_confirm_pairing_is_refused_without_eviction() {
+    use tetituts::engine::api::Persisted;
+    use tetituts::identity::Identity;
+    use tetituts::trust::TrustedPeer;
+
+    let id_host = Identity::generate().unwrap();
+    let mut rec = TrustedPeer::new(id_host.certificate().clone(), "host", Perms::default())
+        .unwrap()
+        .to_record();
+    // 8 alamat Manual (port tertutup; auto_connect mati agar tak mengganggu).
+    rec.addresses = (1..=8)
+        .map(|i| format!("127.0.0.1:{}", 40_000 + i))
+        .collect();
+    rec.auto_connect = false;
+    let before = rec.addresses.clone();
+    let host = TestPeer::start(PeerOpts::new("host").identity(id_host));
+    let guest = TestPeer::start(PeerOpts::new("guest").persisted(Persisted {
+        peers: vec![rec],
+        ..Persisted::default()
+    }));
+
+    // Pairing ulang lewat alamat ke-9 (alamat nyata host, bukan salah satu dari 8).
+    let at = start_pairing(&host, &guest, None);
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    let err = guest
+        .call(Cmd::ConfirmPairing {
+            attempt: at.guest_attempt,
+            accept: true,
+            perms: Perms::default(),
+            make_controller: false,
+        })
+        .expect_err("alamat ke-9 harus ditolak");
+    assert_eq!(err.code, "alamat_manual_penuh");
+
+    // Pairing dibatalkan di kedua sisi; host tidak menyimpan kepercayaan.
+    expect_failed(&guest, at.guest_attempt);
+    expect_failed(&host, at.host_attempt);
+    assert!(host.store.peers().is_empty(), "lawan tak boleh tepercaya");
+    assert!(host.state().peers.is_empty());
+    // Tidak ada alamat terusir dan alamat ke-9 tidak masuk.
+    let gp = guest.store.peers();
+    assert_eq!(gp.len(), 1);
+    assert_eq!(gp[0].addresses, before, "alamat Manual tidak berubah");
+}
+
+/// Hub berkait berbagi + dua tujuan lewat penerus, seperti `Fleet::new` (yang memasang hub
+/// tanpa kait berbagi, jadi hub tak punya FILE_RECEIVE). Izin hub untuk tujuan `i` =
+/// `files_receive` hanya bila `i == 0`.
+fn hub_with_two_targets() -> (TestPeer, Vec<TestPeer>, Vec<TcpRelay>) {
+    let (probe, _log) = DialerProbe::new();
+    let hub = TestPeer::start(PeerOpts::new("hub").hooks(probe));
+    let (mut targets, mut relays) = (Vec::new(), Vec::new());
+    for i in 0..2 {
+        let t = TestPeer::new(&format!("tujuan-{i}"));
+        let r = TcpRelay::in_front_of(&t);
+        pair_with(
+            &t,
+            &hub,
+            PairOpts {
+                via: Some(r.endpoint()),
+                host_perms: control(),
+                guest_perms: Perms {
+                    files_receive: i == 0,
+                    ..Perms::default()
+                },
+                make_controller: true,
+            },
+        );
+        wait_session(&hub, &t);
+        targets.push(t);
+        relays.push(r);
+    }
+    (hub, targets, relays)
+}
+
+/// Tunggu roster `t` diawali hub dengan `files_receive == want` dan memuat `other`.
+fn roster_hub_first(t: &TestPeer, hub: DeviceId, other: DeviceId, want: bool) -> bool {
+    t.wait_state(
+        |s| {
+            s.roster
+                .first()
+                .is_some_and(|r| r.id == hub && r.files_receive == want)
+                && s.roster.iter().any(|r| r.id == other)
+                && s.roster.iter().all(|r| r.id != t.id)
+        },
+        WAIT,
+    )
+    .is_some()
+}
+
+/// C-4(b): roster di tujuan diawali hub dan memuat tujuan lain; `files_receive` entri hub =
+/// izin hub untuk tujuan itu (`sync_rosters`).
+#[test]
+fn target_roster_lists_hub_first_with_hub_files_receive_permission() {
+    let (hub, targets, _relays) = hub_with_two_targets();
+    let (hub_id, id0, id1) = (hub.id, targets[0].id, targets[1].id);
+    assert!(
+        roster_hub_first(&targets[0], hub_id, id1, true),
+        "roster tujuan-0: {:?}",
+        targets[0].state().roster
+    );
+    assert!(
+        roster_hub_first(&targets[1], hub_id, id0, false),
+        "roster tujuan-1: {:?}",
+        targets[1].state().roster
+    );
+}
+
+/// C-4(b), bagian `SetPerms`: regresi `cmd_set_perms` yang dulu tidak menyetel
+/// `peers_dirty`, sehingga tujuan terus memegang `files_receive` lama di roster-nya.
+#[test]
+fn target_roster_hub_entry_follows_set_perms_on_the_hub() {
+    let (hub, targets, _relays) = hub_with_two_targets();
+    let (hub_id, id1) = (hub.id, targets[1].id);
+    assert!(roster_hub_first(&targets[0], hub_id, id1, true));
+    hub.call_ok(Cmd::SetPerms {
+        peer: targets[0].id,
+        perms: Perms::default(),
+    });
+    assert!(
+        roster_hub_first(&targets[0], hub_id, id1, false),
+        "setelah SetPerms: {:?}",
+        targets[0].state().roster
+    );
+}
+
+/// R1-1: regresi `apply_settings` yang dulu hanya menyetel `peers_dirty` bila `controller`
+/// berubah, sehingga nama hub dan label folder terima hub di roster tujuan tetap basi
+/// setelah `UpdateSettings`.
+#[test]
+fn target_roster_hub_entry_follows_hub_name_and_receive_dir() {
+    let (hub, targets, _relays) = hub_with_two_targets();
+    let (hub_id, t) = (hub.id, &targets[0]);
+    assert!(roster_hub_first(t, hub_id, targets[1].id, true));
+    let hub_entry = |f: &dyn Fn(&tetituts::engine::api::RosterView) -> bool| {
+        t.wait_state(
+            |s| s.roster.first().is_some_and(|r| r.id == hub_id && f(r)),
+            WAIT,
+        )
+        .is_some()
+    };
+
+    let mut s = hub.state().settings;
+    s.name = "hub-baru".into();
+    hub.call_ok(Cmd::UpdateSettings(s));
+    assert!(
+        hub_entry(&|r| r.name == "hub-baru"),
+        "setelah ganti nama: {:?}",
+        t.state().roster
+    );
+
+    let other = hub.dir.path().join("folder-lain");
+    std::fs::create_dir_all(&other).expect("folder terima baru");
+    let mut s = hub.state().settings;
+    s.receive_dir = other;
+    hub.call_ok(Cmd::UpdateSettings(s));
+    assert!(
+        hub_entry(&|r| r.receive_label == "folder-lain" && r.files_receive),
+        "setelah ganti folder terima: {:?}",
+        t.state().roster
+    );
+}
