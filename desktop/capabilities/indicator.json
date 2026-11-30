@@ -1,0 +1,12 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "indicator",
+  "description": "Overlay indikator (dibuat tray.rs, label indicator): hanya app_state, take_over, dan listen/unlisten event. Jendela identifikasi (identify-N) sengaja tanpa capability: tidak dapat memanggil perintah apa pun.",
+  "windows": ["indicator"],
+  "permissions": [
+    "allow-app-state",
+    "allow-take-over",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
+}

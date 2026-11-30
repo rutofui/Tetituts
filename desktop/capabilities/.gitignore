@@ -1,0 +1,3 @@
+# Ditulis/dihapus build.rs hanya pada build dengan fitur dev-hooks.
+dev-hooks.json
+dev-selftest.json

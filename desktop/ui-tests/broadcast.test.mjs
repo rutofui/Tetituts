@@ -345,3 +345,40 @@ test("R2-2e: jumlah monitor berubah -> opsi <select> ikut berubah", async () => 
   assert.equal(sel.children.length, 3);
   assert.match(sel.children[2].textContent, /Monitor 3 800x600/);
 });
+
+// ---------------------------------------------------------------- WS-40/S3 (tiket K-19, review-WS-52-ulang-3 N3-1/N3-2)
+
+test("N3-1: IPC yang selesai setelah unmount tidak memasang kerangka lagi", async () => {
+  const { m } = await idle({ ok: true });
+  let release;
+  m.ipc.useFake({ state: m.raw.state, handlers: { broadcast_start: () => new Promise((r) => { release = r; }) } });
+  pick(m, A);
+  btn(m.root, "start").click();
+  assert.ok(release, "broadcast_start tertunda");
+  m.panel.unmount();
+  release();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(m.root.children.length === 0, "panel muncul lagi setelah unmount");
+  m.panel.update(m.raw.state);
+  assert.ok(m.root.children.length === 0, "update setelah unmount memasang panel");
+});
+
+test("N3-2: fokus di luar panel (kontrol panel lain ber-data-fk sama) tidak ditarik ke panel ini", async () => {
+  const { m } = await idle({ ok: true });
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  try {
+    const doc = m.root.ownerDocument;
+    const outside = new Element("button", doc);
+    outside.setAttribute("data-fk", "start");
+    doc.activeElement = outside;
+    m.panel.update(m.raw.state);
+    assert.ok(focused.length === 0, "panel merebut fokus dari luar");
+    // pembanding: fokus di dalam panel tetap dipulihkan ke kontrol setara
+    const inside = btn(m.root, "start");
+    assert.ok(inside.getAttribute("data-fk") === "start");
+    doc.activeElement = inside;
+    m.panel.update(m.raw.state);
+    assert.ok(focused.length === 0, "fokus sudah di kontrol yang benar: tidak perlu memanggil focus");
+  } finally { delete Element.prototype.focus; }
+});

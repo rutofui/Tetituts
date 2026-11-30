@@ -3,12 +3,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { PANELS, UI_DIR, FIXTURES_DIR, createDocument, readRawFixtures, mountPanel, setupFake, lib } from "./harness.mjs";
+import { PANELS, UI_DIR, FIXTURES_DIR, Element, createDocument, readRawFixtures, mountPanel, setupFake, lib } from "./harness.mjs";
 
 function walk(dir, out = []) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name);
-    if (e.isDirectory()) { if (e.name !== "legacy") walk(p, out); } else out.push(p);
+    if (e.isDirectory()) { walk(p, out); } else out.push(p);
   }
   return out;
 }
@@ -152,10 +152,10 @@ test("hanya lib/ipc.js menyentuh __TAURI__; tidak ada import keluar desktop/ui/"
     if (!/\.(js|mjs|html|css)$/.test(f)) continue;
     const text = fs.readFileSync(f, "utf8");
     const rel = path.relative(UI_DIR, f);
-    if (rel !== path.join("lib", "ipc.js") && !/^identify\./.test(rel)) {
+    if (rel !== path.join("lib", "ipc.js") && !/^(identify|indicator)\./.test(rel)) {
       assert.ok(!text.includes("__TAURI__"), `${rel} memuat __TAURI__`);
     }
-    if (/^identify\./.test(rel) || !/\.(js|mjs)$/.test(f)) continue;
+    if (/^(identify|indicator)\./.test(rel) || !/\.(js|mjs)$/.test(f)) continue;
     const specs = [...text.matchAll(/(?:import|export)\s[^'"`;]*?from\s*['"]([^'"]+)['"]|import\s*['"]([^'"]+)['"]|import\(\s*['"`]([^'"`]+)['"`]/g)].map((m) => m[1] ?? m[2] ?? m[3]);
     for (const s of specs) {
       if (s.startsWith("node:")) continue;
@@ -166,8 +166,8 @@ test("hanya lib/ipc.js menyentuh __TAURI__; tidak ada import keluar desktop/ui/"
   }
 });
 
-test("shell.html: tepat satu section per panel, memuat app.js modul", () => {
-  const html = fs.readFileSync(path.join(UI_DIR, "shell.html"), "utf8");
+test("index.html: tepat satu section per panel, memuat app.js modul", () => {
+  const html = fs.readFileSync(path.join(UI_DIR, "index.html"), "utf8");
   for (const p of PANELS) {
     const n = [...html.matchAll(new RegExp(`<section[^>]*data-panel="${p}"`, "g"))].length;
     assert.equal(n, 1, p);
@@ -195,6 +195,170 @@ test("app.js dapat dimuat dengan DOM tiruan + backend palsu", async () => {
   shell.ctx.on_file_drop((p) => drops.push(p));
   env.ipc.emit("tauri://drag-drop", { paths: ["/a/b"] });
   assert.deepEqual(drops, [["/a/b"]]);
+  shell.stop();
+  env.state.reset();
+});
+
+// ---- WS-40/S3: K-15/K-18 (pairing_prompt), notify ber-panel, notice engine, drop native, K-09
+
+async function boot(panels) {
+  const env = await setupFake();
+  const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
+  const doc = createDocument(panels);
+  const shell = await app.start(doc);
+  return { env, shell, doc, visible: (p) => !doc.querySelector(`[data-panel="${p}"]`).hidden };
+}
+
+test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan dialog", async () => {
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  const { env, shell, doc, visible } = await boot();
+  try {
+    doc.querySelector('[data-nav="connect"]').click();
+    assert.ok(visible("connect") && !visible("devices"));
+    env.ipc.emit("tetituts://pairing", { ...env.raw.events.event_pairing_prompt });
+    await Promise.resolve();
+    assert.ok(visible("devices") && !visible("connect"), "tab Perangkat tidak terbuka");
+    const dlg = doc.querySelector('[data-panel="devices"]').querySelector('[role="dialog"]');
+    assert.ok(dlg, "dialog tidak dirender");
+    assert.ok(focused.at(-1) === dlg, "fokus tidak pindah ke dialog");
+    assert.ok(doc.querySelector('[data-panel="devices"]').querySelector('[data-field="code"]'));
+    // notify dari panel devices ber-panel -> tombol Buka (tidak merebut navigasi lagi)
+    assert.ok(doc.querySelector("[data-notice]").querySelector('[data-action="notice-open"]'));
+  } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
+});
+
+test("pairing_result dan event pairing lain tidak memindahkan tab", async () => {
+  const { env, shell, doc, visible } = await boot();
+  doc.querySelector('[data-nav="settings"]').click();
+  env.ipc.emit("tetituts://pairing", { type: "pairing_result", attempt: 1, ok: false, peer: null, why: "failed" });
+  assert.ok(visible("settings") && !visible("devices"));
+  shell.stop();
+  env.state.reset();
+});
+
+test("ctx.notify(text, {panel}): teks tampil, tombol Buka membuka panel; tanpa panel tombol hilang", async () => {
+  const { env, shell, doc, visible } = await boot();
+  const notice = doc.querySelector("[data-notice]");
+  doc.querySelector('[data-nav="settings"]').click();
+  shell.ctx.notify("Ada permintaan", { panel: "layout" });
+  assert.equal(notice.textContent, "Ada permintaan");
+  assert.ok(visible("settings") && !visible("layout"), "notify tidak boleh merebut navigasi");
+  const open = notice.querySelector('[data-action="notice-open"]');
+  assert.ok(open && open.textContent === "Buka");
+  open.click();
+  assert.ok(visible("layout") && !visible("settings"));
+  // panel tak dikenal diabaikan; textContent membuang tombol lama (harness meniru DOM)
+  shell.ctx.notify("biasa", { panel: "tidak_ada" });
+  assert.equal(notice.textContent, "biasa");
+  assert.equal(notice.querySelectorAll("button").filter((b) => b.getAttribute("data-action") === "notice-open").length, 0);
+  shell.stop();
+  env.state.reset();
+});
+
+test("event tetituts://notice tampil di wilayah notice", async () => {
+  const { env, shell, doc } = await boot();
+  env.ipc.emit("tetituts://notice", { type: "notice", code: "belum_tersedia", message: "Berbagi belum tersedia." });
+  assert.equal(doc.querySelector("[data-notice]").textContent, "Berbagi belum tersedia.");
+  env.ipc.emit("tetituts://notice", { type: "notice", code: "x" }); // tanpa pesan: diabaikan
+  assert.equal(doc.querySelector("[data-notice]").textContent, "Berbagi belum tersedia.");
+  shell.stop();
+  const before = doc.querySelector("[data-notice]").textContent;
+  env.ipc.emit("tetituts://notice", { message: "setelah stop" });
+  assert.equal(doc.querySelector("[data-notice]").textContent, before);
+  env.state.reset();
+});
+
+test("Notice awal yang dipancarkan saat app_state pertama tampil (listen Tauri asinkron)", async () => {
+  const ipc = await lib("ipc");
+  const state = await lib("state");
+  const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
+  ipc.useReal();
+  const handlers = {};
+  const message = "Folder penerimaan X tidak dapat dipakai.";
+  globalThis.__TAURI__ = {
+    core: {
+      invoke: async (c) => {
+        // Backend nyata: flush_startup_notices memancarkan saat app_state pertama jendela main.
+        if (c === "app_state") {
+          handlers["tetituts://notice"]?.({ payload: { type: "notice", code: "folder_penerimaan", message } });
+          return readRawFixtures().state;
+        }
+        throw { code: "belum_tersedia", message: c };
+      },
+    },
+    // Pendengar baru berlaku setelah janji listen selesai (seperti plugin:event|listen).
+    event: {
+      listen: (ev, fn) => new Promise((r) => setTimeout(() => { handlers[ev] = fn; r(() => { delete handlers[ev]; }); }, 5)),
+    },
+  };
+  let shell;
+  try {
+    const doc = createDocument([]);
+    shell = await app.start(doc);
+    assert.equal(doc.querySelector("[data-notice]").textContent, message);
+  } finally {
+    shell?.stop();
+    delete globalThis.__TAURI__;
+    ipc.useReal();
+    state.reset();
+  }
+});
+
+test("ipc: listen(...).ready selesai setelah pendengar terdaftar", async () => {
+  const { ipc } = await setupFake();
+  await ipc.listen("x", () => {}).ready;
+  ipc.useReal();
+  await ipc.listen("x", () => {}).ready; // tanpa __TAURI__
+  let registered = false;
+  globalThis.__TAURI__ = { event: { listen: () => new Promise((r) => setTimeout(() => { registered = true; r(() => {}); }, 5)) } };
+  try {
+    const stop = ipc.listen("x", () => {});
+    assert.equal(registered, false);
+    await stop.ready;
+    assert.equal(registered, true);
+    stop();
+  } finally {
+    delete globalThis.__TAURI__;
+  }
+});
+
+test("drop berkas native (jalur nyata): tauri://drag-drop {paths, position} sampai ke ctx.on_file_drop", async () => {
+  const ipc = await lib("ipc");
+  const state = await lib("state");
+  const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
+  ipc.useReal();
+  const handlers = {};
+  globalThis.__TAURI__ = {
+    core: { invoke: async (c) => { if (c === "app_state") return readRawFixtures().state; throw { code: "belum_tersedia", message: c }; } },
+    event: { listen: (ev, fn) => { handlers[ev] = fn; return Promise.resolve(() => { delete handlers[ev]; }); } },
+  };
+  let shell;
+  try {
+    shell = await app.start(createDocument([]));
+    assert.equal(typeof handlers["tauri://drag-drop"], "function", "tidak mendengar tauri://drag-drop");
+    const got = [];
+    shell.ctx.on_file_drop((p) => got.push(p));
+    handlers["tauri://drag-drop"]({ event: "tauri://drag-drop", id: 1, payload: { paths: ["/a/b.txt", "/c"], position: { x: 1, y: 2 } } });
+    handlers["tauri://drag-drop"]({ payload: { paths: [], position: { x: 0, y: 0 } } }); // kosong diabaikan
+    assert.deepEqual(got, [["/a/b.txt", "/c"]]);
+    assert.equal(typeof handlers["tetituts://pairing"], "function");
+    assert.equal(typeof handlers["tetituts://notice"], "function");
+  } finally {
+    shell?.stop();
+    delete globalThis.__TAURI__;
+    ipc.useReal();
+    state.reset();
+  }
+});
+
+test("K-09: satu event state = tepat satu update per panel (tanpa push ganda); snapshot lama tidak menimpa", async () => {
+  const { env, shell } = await boot();
+  const seen = [];
+  const orig = shell.mounted.devices.update;
+  shell.mounted.devices.update = (s) => { seen.push(s.me.name); return orig(s); };
+  env.ipc.emit("tetituts://state", { ...env.raw.state, me: { ...env.raw.state.me, name: "Satu" } });
+  assert.deepEqual(seen, ["Satu"]);
   shell.stop();
   env.state.reset();
 });

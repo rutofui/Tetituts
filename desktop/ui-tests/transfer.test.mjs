@@ -724,3 +724,55 @@ test("R2-3: klik ganda 'Terapkan pilihan' sebelum backend menjawab hanya mengiri
   await tick();
   assert.equal(n, 2);
 });
+
+// ---------------------------------------------------------------- WS-40/S3 (tiket K-19, review-WS-52-ulang-3 N3-1..N3-3)
+
+test("N3-1: transfer_resolve yang selesai setelah unmount tidak memasang panel atau timer lagi", async () => {
+  let release;
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }), { transfer_resolve: () => new Promise((r) => { release = r; }) });
+  one(m.root, /^Lewati$/).click();
+  one(m.root, /^Terapkan pilihan$/).click();
+  assert.ok(release, "transfer_resolve tertunda");
+  m.panel.unmount();
+  const realST = globalThis.setTimeout;
+  let armed = 0;
+  globalThis.setTimeout = (fn, ms, ...a) => { if (ms > 0) armed++; return realST(fn, ms, ...a); };
+  try {
+    release();
+    await tick();
+    m.panel.update(m.s);
+    await tick();
+  } finally { globalThis.setTimeout = realST; }
+  assert.ok(m.root.children.length === 0, "panel muncul lagi setelah unmount");
+  assert.ok(armed === 0, `timer baru setelah unmount: ${armed}`);
+});
+
+test("N3-2: fokus di luar panel (data-fk sama) tidak ditarik ke panel transfer", async () => {
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }));
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  try {
+    const doc = m.root.ownerDocument;
+    const outside = new Element("button", doc);
+    outside.setAttribute("data-fk", `t:${OFFER}|apply`);
+    doc.activeElement = outside;
+    m.panel.update(m.s);
+    assert.ok(focused.length === 0, "panel merebut fokus dari luar");
+  } finally { delete Element.prototype.focus; }
+});
+
+test("N3-3: 'Terapkan pilihan' ber-aria-busy dan aria-disabled selama menunggu backend, lalu normal", async () => {
+  let release;
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }), { transfer_resolve: () => new Promise((r) => { release = r; }) });
+  one(m.root, /^Lewati$/).click();
+  const idle = one(m.root, /^Terapkan pilihan$/);
+  assert.ok(idle.getAttribute("aria-busy") === null && idle.getAttribute("aria-disabled") === null);
+  idle.click();
+  const busy = one(m.root, /^Terapkan pilihan$/);
+  assert.ok(busy.getAttribute("aria-busy") === "true" && busy.getAttribute("aria-disabled") === "true");
+  assert.ok(!busy.hasAttribute("disabled"), "tidak boleh disabled: fokus jatuh ke body");
+  release();
+  await tick();
+  const done = one(m.root, /^Terapkan pilihan$/);
+  assert.ok(done.getAttribute("aria-busy") === null && done.getAttribute("aria-disabled") === null);
+});

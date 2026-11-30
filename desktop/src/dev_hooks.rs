@@ -307,6 +307,189 @@ pub fn dev_fixtures() -> Result<Value, EngineError> {
     fixtures_value().map_err(|m| EngineError::new("fixture_tidak_valid", m))
 }
 
+// ---------------------------------------------------------------- adaptor uji (K-9)
+
+use std::fs::File;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tetituts::engine::api::{AppState, EngineConfig, FocusMode};
+use tetituts::lease::{Control, Input};
+use tetituts::ports::{Adapters, Captured, InputSink, SinkCaps, SourceCaps};
+use tetituts::proto::MonitorInfo;
+use tetituts::testkit::{MemoryClipboard, RecordingSink, ScriptedSource};
+
+/// `RecordingSink` yang juga menulis JSONL (`seq`, `kind`, `t_ns`; `code` bila DETAIL).
+/// Tidak pernah menulis isi clipboard atau teks.
+struct Recorder {
+    inner: RecordingSink,
+    out: Arc<Mutex<File>>,
+    detail: bool,
+    seq: u64,
+}
+
+impl InputSink for Recorder {
+    fn caps(&self) -> SinkCaps {
+        self.inner.caps()
+    }
+    fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
+        self.inner.set_monitors(monitors);
+    }
+    fn dispatch(&mut self, input: Input) -> io::Result<()> {
+        self.inner.dispatch(input)?;
+        self.seq += 1;
+        let (kind, code) = match input {
+            Input::Down(c) | Input::Up(c) => {
+                let (device, code) = match c {
+                    Control::Key(n) => ("key", n),
+                    Control::Button(n) => ("button", n),
+                };
+                let edge = if matches!(input, Input::Down(_)) {
+                    "down"
+                } else {
+                    "up"
+                };
+                (format!("{device}_{edge}"), Some(code))
+            }
+            Input::Motion { .. } => ("motion".to_string(), None),
+            Input::Scroll { .. } => ("scroll".to_string(), None),
+            Input::MoveTo { .. } => ("move_to".to_string(), None),
+        };
+        let mut line = json!({
+            "seq": self.seq,
+            "kind": kind,
+            "t_ns": tetituts::engine::control::host_monotonic_ns(),
+        });
+        if let (true, Some(code)) = (self.detail, code) {
+            line["code"] = json!(code);
+        }
+        // Galat tulis rekaman tidak boleh mengganggu jalur kendali.
+        let _ = writeln!(self.out.lock().unwrap_or_else(|e| e.into_inner()), "{line}");
+        Ok(())
+    }
+    fn unsupported_count(&self) -> u64 {
+        self.inner.unsupported_count()
+    }
+    fn cleanup_pending(&self) -> bool {
+        self.inner.cleanup_pending()
+    }
+    fn finish_cleanup(&mut self) -> io::Result<()> {
+        self.inner.finish_cleanup()
+    }
+}
+
+/// Satu event per baris: `down|up key|button <kode>`, `motion <dx> <dy>`, `scroll <dx> <dy>`;
+/// `#` komentar.
+pub fn parse_script(text: &str) -> Result<Vec<Input>, String> {
+    let mut events = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = || format!("skrip baris {}: format tidak dikenal", n + 1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let num = |s: &str| s.parse::<i32>().map_err(|_| bad());
+        events.push(match words[..] {
+            [edge @ ("down" | "up"), dev @ ("key" | "button"), code] => {
+                let code = code.parse::<u16>().map_err(|_| bad())?;
+                let control = if dev == "key" {
+                    Control::Key(code)
+                } else {
+                    Control::Button(code)
+                };
+                if edge == "down" {
+                    Input::Down(control)
+                } else {
+                    Input::Up(control)
+                }
+            }
+            ["motion", dx, dy] => Input::Motion {
+                dx: num(dx)?,
+                dy: num(dy)?,
+            },
+            ["scroll", dx, dy] => Input::Scroll {
+                dx: num(dx)?,
+                dy: num(dy)?,
+            },
+            _ => return Err(bad()),
+        });
+    }
+    Ok(events)
+}
+
+/// Isi awal clipboard memori: bila tiap baris berkas adalah path berkas yang ada,
+/// daftar berkas; selain itu teks seluruh berkas.
+fn seeded_clipboard(seed: Option<&Path>) -> Result<MemoryClipboard, String> {
+    let Some(path) = seed else {
+        return Ok(MemoryClipboard::new());
+    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("TETITUTS_CLIPBOARD_SEED tidak terbaca ({:?})", e.kind()))?;
+    let files: Vec<PathBuf> = text.lines().map(PathBuf::from).collect();
+    Ok(
+        if !files.is_empty() && files.iter().all(|f| f.is_absolute() && f.exists()) {
+            MemoryClipboard::with_files(files)
+        } else {
+            MemoryClipboard::with_text(&text)
+        },
+    )
+}
+
+/// Memasang kait uji: mengganti sink/clipboard/sumber dengan testkit sesuai env dan
+/// mengisi `cfg.hooks`. Mengembalikan kait state yang memutar skrip sumber begitu fokus
+/// berpindah ke peer (lease belum ada saat capture mulai, jadi tidak diputar saat start).
+pub fn install(
+    hooks: &DevHooksEnv,
+    adapters: &mut Adapters,
+    cfg: &mut EngineConfig,
+) -> Result<Option<crate::runtime::StateHook>, String> {
+    cfg.hooks.latency_log = hooks.latency_log.clone();
+    cfg.hooks.capture_max_secs = hooks.capture_max_secs;
+    if hooks.sink == Some(Sink::Record) {
+        let path = hooks.record_path.as_ref().ok_or("RECORD_PATH hilang")?;
+        let file =
+            File::create(path).map_err(|e| format!("TETITUTS_RECORD_PATH: {:?}", e.kind()))?;
+        adapters.sink = Box::new(Recorder {
+            inner: RecordingSink::new(),
+            out: Arc::new(Mutex::new(file)),
+            detail: hooks.record_detail,
+            seq: 0,
+        });
+    }
+    if hooks.clipboard == Some(ClipboardKind::Memory) {
+        adapters.clipboard = Box::new(seeded_clipboard(hooks.clipboard_seed.as_deref())?);
+    }
+    if hooks.source != Some(SourceKind::Script) {
+        return Ok(None);
+    }
+    let path = hooks.script_path.as_ref().ok_or("SCRIPT_PATH hilang")?;
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("TETITUTS_SCRIPT_PATH tidak terbaca ({:?})", e.kind()))?;
+    let script = parse_script(&text)?;
+    let (source, handle) = ScriptedSource::pair(
+        SourceCaps {
+            pointer_observe: true,
+            barriers: false,
+        },
+        Vec::new(),
+    );
+    adapters.source = Box::new(source);
+    cfg.controller = true;
+    let mut played = false;
+    Ok(Some(Box::new(move |state: &AppState| {
+        if !played && state.focus.mode == FocusMode::Remote {
+            played = true;
+            for input in &script {
+                handle.emit(Captured::Input {
+                    input: *input,
+                    at: Instant::now(),
+                });
+            }
+        }
+    })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +620,117 @@ mod tests {
         assert!(!events.contains_key("app_state"));
         assert!(events.contains_key("event_state") && events.contains_key("reply_offer"));
         assert_eq!(v.as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn script_parser_reads_all_event_kinds_and_rejects_junk() {
+        let text = "# komentar\ndown key 4\nup button 1  # akhir\nmotion 3 -2\nscroll 0 120\n";
+        let events = parse_script(text).unwrap();
+        assert_eq!(events.len(), 4);
+        assert!(matches!(events[0], Input::Down(Control::Key(4))));
+        assert!(matches!(events[2], Input::Motion { dx: 3, dy: -2 }));
+        assert!(parse_script("press key 4").unwrap_err().contains("baris 1"));
+        assert!(parse_script("down key 99999").is_err());
+    }
+
+    fn testkit_adapters() -> Adapters {
+        use tetituts::testkit::{FixedMonitors, GrantedPermissions, ManualSession, NoPower};
+        Adapters {
+            sink: Box::new(RecordingSink::new()),
+            source: Box::new(ScriptedSource::observing()),
+            monitors: Box::new(FixedMonitors::single()),
+            clipboard: Box::new(MemoryClipboard::new()),
+            session: Box::new(ManualSession::new()),
+            permissions: Box::new(GrantedPermissions::new()),
+            power: Box::new(NoPower),
+            ble: None,
+        }
+    }
+
+    fn cfg() -> EngineConfig {
+        EngineConfig::new("t", 0, "", "/r".into(), "/c".into())
+    }
+
+    #[test]
+    fn install_without_hooks_changes_nothing() {
+        let mut adapters = testkit_adapters();
+        let mut cfg = cfg();
+        let hook = install(&DevHooksEnv::default(), &mut adapters, &mut cfg).unwrap();
+        assert!(hook.is_none());
+        assert!(!cfg.controller);
+        assert!(cfg.hooks.latency_log.is_none() && cfg.hooks.capture_max_secs.is_none());
+    }
+
+    #[test]
+    fn record_sink_writes_jsonl_without_codes_unless_detail() {
+        for detail in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("rec.jsonl");
+            let hooks = parse(&[
+                ("TETITUTS_SINK", "record"),
+                ("TETITUTS_RECORD_PATH", path.to_str().unwrap()),
+                ("TETITUTS_RECORD_DETAIL", if detail { "1" } else { "0" }),
+                ("TETITUTS_CAPTURE_MAX_SECS", "9"),
+                ("TETITUTS_LATENCY_LOG", "/tmp/lat.log"),
+            ])
+            .unwrap();
+            let mut adapters = testkit_adapters();
+            let mut cfg = cfg();
+            install(&hooks, &mut adapters, &mut cfg).unwrap();
+            adapters
+                .sink
+                .dispatch(Input::Down(Control::Key(4)))
+                .unwrap();
+            adapters
+                .sink
+                .dispatch(Input::Motion { dx: 1, dy: 1 })
+                .unwrap();
+            let lines: Vec<Value> = std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect();
+            assert_eq!(lines.len(), 2);
+            assert_eq!(lines[0]["kind"], "key_down");
+            assert_eq!(lines[1]["seq"], 2);
+            assert_eq!(lines[0].get("code").is_some(), detail);
+            assert_eq!(cfg.hooks.capture_max_secs, Some(9));
+            assert_eq!(
+                cfg.hooks.latency_log.as_deref(),
+                Some(Path::new("/tmp/lat.log"))
+            );
+        }
+    }
+
+    #[test]
+    fn script_source_makes_controller_and_plays_once_on_remote_focus() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("s.txt");
+        std::fs::write(&script, "motion 1 1\n").unwrap();
+        let hooks = parse(&[
+            ("TETITUTS_SOURCE", "script"),
+            ("TETITUTS_SCRIPT_PATH", script.to_str().unwrap()),
+        ])
+        .unwrap();
+        let mut adapters = testkit_adapters();
+        let mut cfg = cfg();
+        let hook = install(&hooks, &mut adapters, &mut cfg).unwrap();
+        assert!(hook.is_some() && cfg.controller);
+        let bad = parse(&[
+            ("TETITUTS_SOURCE", "script"),
+            ("TETITUTS_SCRIPT_PATH", "/tidak/ada"),
+        ])
+        .unwrap();
+        assert!(install(&bad, &mut testkit_adapters(), &mut cfg).is_err());
+    }
+
+    #[test]
+    fn memory_clipboard_seed_is_text_or_file_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let seed = dir.path().join("seed.txt");
+        std::fs::write(&seed, "halo").unwrap();
+        assert!(seeded_clipboard(Some(&seed)).is_ok());
+        assert!(seeded_clipboard(Some(&dir.path().join("hilang"))).is_err());
+        assert!(seeded_clipboard(None).is_ok());
     }
 }

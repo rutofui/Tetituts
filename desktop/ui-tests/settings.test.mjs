@@ -300,3 +300,16 @@ test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () =>
   m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), name: "Dari Backend" } });
   assert.equal(field(m, "name").value, "Sedang Mengetik");
 });
+
+// ---- WS-40/S3 (K-26): sakelar eksperimental + keterangan mulai ulang
+test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang; tersimpan lewat settings_set", async () => {
+  const m = await open();
+  for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);
+  assert.match(q(m, '[data-role="experimental_restart"]').textContent, /mulai ulang aplikasi/);
+  edit(m, "exp_wayland", true);
+  edit(m, "exp_drag_native", true);
+  edit(m, "exp_ble", false);
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.deepEqual(setCalls(m)[0].args.settings.experimental, { drag_native: true, ble: false, wayland: true });
+});

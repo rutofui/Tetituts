@@ -130,10 +130,16 @@ impl Profile {
         }
     }
 
+    /// Folder penerimaan profil non-bawaan: `<Downloads>/Tetituts-<profil>` (bukan
+    /// `<Downloads>/profiles/<profil>` yang janggal di folder Unduhan).
     pub fn dirs(&self, config: &Path, download: &Path, cache: &Path) -> ProfileDirs {
+        let receive = match &self.name {
+            None => download.to_path_buf(),
+            Some(name) => download.join(format!("Tetituts-{name}")),
+        };
         ProfileDirs {
             config: self.subdir(config),
-            receive: self.subdir(download),
+            receive,
             cache: self.subdir(cache),
         }
     }
@@ -285,7 +291,7 @@ mod tests {
         let p = args(&["--profile", "b"]).unwrap();
         let d = p.dirs(Path::new("/c"), Path::new("/d"), Path::new("/k"));
         assert_eq!(d.config, PathBuf::from("/c/profiles/b"));
-        assert_eq!(d.receive, PathBuf::from("/d/profiles/b"));
+        assert_eq!(d.receive, PathBuf::from("/d/Tetituts-b"));
         assert_eq!(d.cache, PathBuf::from("/k/profiles/b"));
         assert_eq!(p.keyring_account(), "device-identity-v1/b");
     }

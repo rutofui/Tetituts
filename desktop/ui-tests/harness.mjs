@@ -19,10 +19,10 @@ export class Element {
       ownerDocument: { ...hide, value: doc },
       parent: { ...hide, value: null },
       listeners: { ...hide, value: new Map() },
+      _text: { ...hide, value: "" },
     });
     this.attrs = new Map();
     this.children = [];
-    this.textContent = "";
     this.style = {};
     this.dataset = {};
     this.classList = {
@@ -31,6 +31,10 @@ export class Element {
       contains: (c) => (this.attrs.get("class") ?? "").split(/\s+/).includes(c),
     };
   }
+  // Seperti DOM: menyetel textContent membuang semua anak. Getter hanya teks elemen ini
+  // (penyederhanaan: tidak menggabungkan teks anak).
+  get textContent() { return this._text; }
+  set textContent(v) { this._text = String(v ?? ""); this.children.length = 0; }
   _cls(list, on) {
     const set = new Set((this.attrs.get("class") ?? "").split(/\s+/).filter(Boolean));
     for (const c of list) (on ? set.add(c) : set.delete(c));
@@ -42,6 +46,7 @@ export class Element {
   hasAttribute(k) { return this.attrs.has(k); }
   get hidden() { return this.attrs.has("hidden"); }
   set hidden(v) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
+  contains(n) { for (; n; n = n.parent) if (n === this) return true; return false; }
   appendChild(c) { c.parent = this; this.children.push(c); return c; }
   append(...cs) { for (const c of cs) this.appendChild(c); }
   replaceChildren(...cs) { this.children = []; this.append(...cs); }
@@ -67,7 +72,7 @@ export class Element {
   querySelector(sel) { return this.querySelectorAll(sel)[0] ?? null; }
 }
 
-/** Dokumen tiruan dengan nav + satu section per panel (cermin shell.html). */
+/** Dokumen tiruan dengan nav + satu section per panel (cermin index.html). */
 export function createDocument(panels = PANELS) {
   const doc = new Element("html");
   doc.ownerDocument = doc;

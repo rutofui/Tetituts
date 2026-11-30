@@ -1,10 +1,10 @@
-use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::Write;
-use std::path::PathBuf;
-use tauri::{Manager, WebviewWindow};
-use tetituts::layout::{Availability, Geometry, Monitor, MonitorId, Rect};
+//! Aplikasi desktop Tetituts (WS-40): runtime engine + adaptor OS + perintah K-5 +
+//! tray. `runtime.rs` merakit engine, `store.rs` menyimpan konfigurasi dan identitas,
+//! `cmd_*.rs` adalah perintah IPC (`tauri::State<'_, Rt>`), `tray.rs` menu bar/tray.
 
+use tauri::Manager;
+
+mod app_rt;
 mod cmd_control;
 mod cmd_layout;
 mod cmd_net;
@@ -14,169 +14,20 @@ mod cmd_settings;
 mod cmd_sharing;
 mod cmd_state;
 #[cfg(feature = "dev-hooks")]
-#[allow(dead_code)]
 mod dev_hooks;
 mod hex_arg;
 mod identify;
-mod lan;
-#[cfg(target_os = "macos")]
-mod macos_input;
-mod peer;
-// Dipakai WS-40; sementara hanya `parse_args` yang dipanggil.
-#[allow(dead_code)]
+#[cfg(test)]
+mod it_two_runtimes;
 mod profile;
-#[cfg(target_os = "windows")]
-mod windows_input;
-#[cfg(target_os = "linux")]
-mod x11_input;
+mod runtime;
+#[cfg(feature = "dev-hooks")]
+mod selftest_ui;
+mod store;
+mod tray;
 
-const MAP_WIDTH: i64 = 900;
-const MAP_HEIGHT: i64 = 500;
-
-#[derive(Serialize)]
-struct ScreenCard {
-    id: usize,
-    pc: &'static str,
-    name: String,
-    x: i64,
-    y: i64,
-    w: i64,
-    h: i64,
-}
-
-#[derive(Serialize)]
-struct Layout {
-    topology: String,
-    monitors: Vec<ScreenCard>,
-}
-
-#[derive(Deserialize, Serialize)]
-struct Placement {
-    topology: String,
-    x: i64,
-    y: i64,
-}
-
-fn config_path(window: &WebviewWindow) -> Result<PathBuf, String> {
-    window
-        .path()
-        .app_config_dir()
-        .map(|directory| directory.join("layout.json"))
-        .map_err(|error| format!("Folder konfigurasi tidak tersedia: {error}"))
-}
-
-fn monitor_layout(window: &WebviewWindow) -> Result<Layout, String> {
-    let screens: Vec<_> = identify::ordered_monitors(window)?
-        .into_iter()
-        .map(|monitor| {
-            (
-                i64::from(monitor.position().x),
-                i64::from(monitor.position().y),
-                i64::from(monitor.size().width),
-                i64::from(monitor.size().height),
-            )
-        })
-        .collect();
-    let Some(left) = screens.first().map(|screen| screen.0) else {
-        return Err("Tidak ada monitor aktif yang terdeteksi.".into());
-    };
-    let top = screens.iter().map(|screen| screen.1).min().unwrap();
-    let right = screens.iter().map(|&(x, _, w, _)| x + w).max().unwrap();
-    let bottom = screens.iter().map(|&(_, y, _, h)| y + h).max().unwrap();
-    let scale = (700.0 / (right - left) as f64).min(360.0 / (bottom - top) as f64);
-    let map = |coordinate: i64| (coordinate as f64 * scale).round() as i64;
-    let topology = format!("{screens:?}");
-    let monitors = screens
-        .into_iter()
-        .enumerate()
-        .map(|(index, (x, y, w, h))| ScreenCard {
-            id: index + 1,
-            pc: "local",
-            name: format!("{w} × {h} px"),
-            x: map(x - left),
-            y: map(y - top),
-            w: map(x + w - left) - map(x - left),
-            h: map(y + h - top) - map(y - top),
-        })
-        .collect();
-    Ok(Layout { topology, monitors })
-}
-
-fn place(layout: &mut Layout, x: i64, y: i64) -> Result<(), String> {
-    if !(0..MAP_WIDTH).contains(&x) || !(0..MAP_HEIGHT).contains(&y) {
-        return Err("Posisi berada di luar area peta.".into());
-    }
-    let monitors = layout.monitors.iter().map(|card| Monitor {
-        id: MonitorId {
-            device: card.pc.into(),
-            monitor: card.id.to_string(),
-        },
-        rect: Some(Rect {
-            x: card.x + x,
-            y: card.y + y,
-            width: card.w,
-            height: card.h,
-        }),
-        availability: Availability::Online,
-    });
-    if layout
-        .monitors
-        .iter()
-        .any(|card| card.x + x + card.w > MAP_WIDTH || card.y + y + card.h > MAP_HEIGHT)
-    {
-        return Err("Sebagian monitor berada di luar area peta.".into());
-    }
-    Geometry::new(monitors.collect())
-        .map_err(|error| format!("Tata letak tidak valid: {error:?}"))?;
-    for card in &mut layout.monitors {
-        card.x += x;
-        card.y += y;
-    }
-    Ok(())
-}
-
-#[tauri::command]
-fn get_layout(window: WebviewWindow) -> Result<Layout, String> {
-    let mut layout = monitor_layout(&window)?;
-    if let Ok(bytes) = fs::read(config_path(&window)?) {
-        if let Ok(saved) = serde_json::from_slice::<Placement>(&bytes) {
-            if saved.topology == layout.topology && place(&mut layout, saved.x, saved.y).is_ok() {
-                eprintln!(
-                    "Tetituts: {} monitor terdeteksi, posisi dipulihkan",
-                    layout.monitors.len()
-                );
-                return Ok(layout);
-            }
-        }
-    }
-    place(&mut layout, 80, 70)?;
-    eprintln!("Tetituts: {} monitor terdeteksi", layout.monitors.len());
-    Ok(layout)
-}
-
-#[tauri::command]
-fn save_layout(window: WebviewWindow, topology: String, x: i64, y: i64) -> Result<Layout, String> {
-    let mut layout = monitor_layout(&window)?;
-    if layout.topology != topology {
-        return Err("Susunan monitor berubah. Klik Muat ulang monitor.".into());
-    }
-    place(&mut layout, x, y)?;
-    let path = config_path(&window)?;
-    let directory = path.parent().ok_or("Folder konfigurasi tidak tersedia.")?;
-    let write = || -> Result<(), Box<dyn std::error::Error>> {
-        fs::create_dir_all(directory)?;
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        serde_json::to_writer(&mut file, &Placement { topology, x, y })?;
-        file.flush()?;
-        file.persist(&path)?;
-        Ok(())
-    };
-    write().map_err(|error| format!("Tata letak gagal disimpan: {error}"))?;
-    Ok(layout)
-}
-
-/// Seluruh perintah K-5 (kerangka) ditambah `$extra` (perintah lama yang terikat ke
-/// runtime Wry, dan `dev_fixtures` pada build `dev-hooks`). Satu daftar K-5 untuk
+/// Seluruh perintah K-5 ditambah `$extra` (`identify_monitors` yang terikat ke runtime
+/// Wry, dan `dev_fixtures` pada build `dev-hooks`). Satu daftar K-5 untuk
 /// aplikasi nyata dan tes runtime tiruan.
 macro_rules! app_handler {
     ($($extra:path),*) => {
@@ -231,40 +82,21 @@ fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ))
 }
 
-/// Plugin dan invoke handler aplikasi nyata. Perintah lama (`get_layout`,
-/// `save_layout`, `peer::*`, `lan::lan_devices`, `identify::identify_monitors`)
-/// tidak berubah; `dev_fixtures` hanya ada pada build `dev-hooks`.
+/// Plugin dan invoke handler aplikasi nyata: perintah K-5, `identify_monitors`, dan
+/// `dev_fixtures` (hanya build `dev-hooks`).
 fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     let builder = with_plugins(builder);
     #[cfg(feature = "dev-hooks")]
     let builder = builder.invoke_handler(app_handler![
-        get_layout,
-        save_layout,
-        peer::device_identity,
-        peer::start_peer,
-        peer::stop_peer,
-        peer::peer_status,
-        peer::send_test_input,
-        lan::lan_devices,
         identify::identify_monitors,
         dev_hooks::dev_fixtures
     ]);
     #[cfg(not(feature = "dev-hooks"))]
-    let builder = builder.invoke_handler(app_handler![
-        get_layout,
-        save_layout,
-        peer::device_identity,
-        peer::start_peer,
-        peer::stop_peer,
-        peer::peer_status,
-        peer::send_test_input,
-        lan::lan_devices,
-        identify::identify_monitors
-    ]);
+    let builder = builder.invoke_handler(app_handler![identify::identify_monitors]);
     builder
 }
 
-/// Sama dengan [`register`] tetapi tanpa perintah lama (terikat ke runtime Wry)
+/// Sama dengan [`register`] tetapi tanpa `identify_monitors` (terikat ke runtime Wry)
 /// dan tanpa plugin (global-shortcut membutuhkan event loop asli), agar dapat
 /// diuji dengan runtime tiruan.
 #[cfg(test)]
@@ -276,9 +108,113 @@ fn register_for_test<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder
 }
 
+/// `--self-test <mode> [--report <berkas>]` (K-9). Mengembalikan kode keluar bila argumen
+/// itu ada (proses harus langsung keluar, tanpa membuka aplikasi); `None` bila tidak ada.
+/// Tanpa fitur `dev-hooks`, `--self-test` DITOLAK (kode 2) dan tidak menjalankan apa pun.
+fn self_test(args: &[String]) -> Option<i32> {
+    let at = args
+        .iter()
+        .position(|a| a == "--self-test" || a.starts_with("--self-test="))?;
+    let (mode, rest) = match args[at].split_once('=') {
+        Some((_, mode)) => (Some(mode.to_string()), &args[at + 1..]),
+        None => (args.get(at + 1).cloned(), args.get(at + 2..).unwrap_or(&[])),
+    };
+    #[cfg(not(feature = "dev-hooks"))]
+    {
+        let _ = (mode, rest);
+        eprintln!("Tetituts: --self-test hanya tersedia pada build dengan fitur dev-hooks");
+        Some(2)
+    }
+    #[cfg(feature = "dev-hooks")]
+    {
+        let report = args
+            .iter()
+            .position(|a| a == "--report")
+            .and_then(|i| args.get(i + 1))
+            .map(std::path::PathBuf::from);
+        let _ = rest;
+        Some(run_self_test(mode.as_deref(), report))
+    }
+}
+
+#[cfg(feature = "dev-hooks")]
+fn run_self_test(mode: Option<&str>, report: Option<std::path::PathBuf>) -> i32 {
+    match mode {
+        // Webview nyata di thread utama (main), backend palsu dari dev_fixtures; lihat selftest_ui.rs.
+        Some("ui") => selftest_ui::run(report, context()),
+        Some(mode @ ("input" | "capture" | "clipboard")) => native_self_test(mode, report),
+        Some(other) => {
+            eprintln!("Tetituts: mode --self-test tidak dikenal: {other}");
+            2
+        }
+        None => {
+            eprintln!("Tetituts: --self-test membutuhkan mode (input|capture|clipboard|ui)");
+            2
+        }
+    }
+}
+
+#[cfg(all(feature = "dev-hooks", target_os = "macos"))]
+fn native_self_test(mode: &str, report: Option<std::path::PathBuf>) -> i32 {
+    let mode: platform_macos::selftest::Mode = match mode.parse() {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("Tetituts: {message}");
+            return 2;
+        }
+    };
+    let report = report.unwrap_or_else(|| {
+        std::env::temp_dir().join(format!("tetituts-selftest-{}.json", mode.as_str()))
+    });
+    platform_macos::selftest::run(mode, &report)
+}
+
+#[cfg(all(feature = "dev-hooks", not(target_os = "macos")))]
+fn native_self_test(mode: &str, _report: Option<std::path::PathBuf>) -> i32 {
+    eprintln!("Tetituts: --self-test {mode} baru tersedia di macOS");
+    2
+}
+
+/// `generate_context!` hanya boleh dipakai sekali per biner (menanam Info.plist); aplikasi dan
+/// `--self-test ui` memakai fungsi ini.
+fn context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+/// Pelepasan lease dan capture sebelum proses keluar: sekali saja.
+fn shutdown_once<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if let Some(rt) = handle.try_state::<app_rt::Rt>() {
+        if !DONE.swap(true, Ordering::SeqCst) {
+            runtime::shutdown(&rt);
+        }
+    }
+}
+
+/// Start gagal (keyring ditolak/rusak, folder profil, engine): tampilkan dialog native lalu
+/// keluar dengan kode 1, tanpa panik. Bundel tidak punya terminal, jadi pesan harus terlihat.
+fn fail_start(app: &tauri::AppHandle, detail: &str) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    eprintln!("Tetituts: gagal start: {detail}");
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    let handle = app.clone();
+    app.dialog()
+        .message(runtime::fatal_message(detail))
+        .title("Tetituts")
+        .kind(MessageDialogKind::Error)
+        .show(move |_| handle.exit(1));
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = self_test(&args) {
+        std::process::exit(code);
+    }
     // Argumen yang ditambahkan macOS/Tauri (mis. `-psn_...`) diabaikan oleh parse_args.
-    let profile = match profile::parse_args(std::env::args().skip(1)) {
+    let profile = match profile::parse_args(args) {
         Ok(profile) => profile,
         Err(message) => {
             eprintln!("Tetituts: {message}");
@@ -293,10 +229,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    register(tauri::Builder::default())
-        .manage(peer::DeviceRuntime::default())
-        .manage(lan::LanRuntime::default())
-        .manage(profile.clone())
+    let builder = register(tauri::Builder::default())
         .setup(move |app| {
             #[cfg(feature = "dev-hooks")]
             {
@@ -305,39 +238,70 @@ fn main() {
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
                 eprintln!("Tetituts: kait uji aktif, penanda {}", marker.display());
             }
-            #[cfg(target_os = "macos")]
-            eprintln!(
-                "Tetituts: izin pengiriman input macOS {}",
-                if macos_input::can_post() {
-                    "tersedia"
-                } else {
-                    "belum tersedia"
+            #[cfg(feature = "dev-hooks")]
+            let started = runtime::start(app.handle(), &profile, &hooks);
+            #[cfg(not(feature = "dev-hooks"))]
+            let started = runtime::start(app.handle(), &profile);
+            if let Err(detail) = started {
+                fail_start(app.handle(), &detail);
+                return Ok(());
+            }
+            // Tray gagal tidak fatal: tanpa tray, tombol tutup jendela keluar dari aplikasi
+            // (lihat on_window_event). Batasan: di Linux tray-icon memuat libappindicator
+            // secara dinamis dan panik sendiri bila pustakanya tidak ada (WS-71/WS-77).
+            if let Err(e) = tray::install(app.handle()) {
+                eprintln!("Tetituts: ikon tray tidak tersedia: {e}");
+                if let Some(rt) = app.try_state::<app_rt::Rt>() {
+                    rt.startup_notices
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((NOTICE_NO_TRAY, NO_TRAY_MESSAGE.into()));
                 }
-            );
-            let _ = app;
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
+            // Menutup jendela utama = sembunyikan; keluar lewat menu tray. Tanpa tray tidak ada
+            // cara memunculkannya lagi, jadi tutup = keluar.
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let runtime = window.state::<peer::DeviceRuntime>();
-                if runtime.has_active_session() {
-                    api.prevent_close();
-                    let _ = runtime.request_stop();
-                }
-            }
-        })
-        .build(tauri::generate_context!())
-        .expect("gagal menjalankan Tetituts")
-        .run(|handle, event| {
-            if let tauri::RunEvent::ExitRequested { api, .. } = event {
-                let runtime = handle.state::<peer::DeviceRuntime>();
-                if runtime.has_active_session() {
-                    api.prevent_exit();
-                    let _ = runtime.request_stop();
+                if window.label() == tray::MAIN_LABEL {
+                    let handle = window.app_handle();
+                    if handle.tray_by_id(tray::TRAY_ID).is_some() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    } else {
+                        handle.exit(0);
+                    }
                 }
             }
         });
+    // Galat setup (mis. jendela config gagal dibuat): pesan + kode keluar 1, tanpa panik.
+    let app = match builder.build(context()) {
+        Ok(app) => app,
+        Err(e) => {
+            eprintln!("Tetituts: gagal menjalankan Tetituts: {e}");
+            std::process::exit(1);
+        }
+    };
+    app.run(|handle, event| match event {
+        // Jendela utama hanya disembunyikan, jadi ExitRequested datang dari menu
+        // Keluar / Cmd+Q: lepas lease dan capture dulu (sekali saja).
+        tauri::RunEvent::ExitRequested { .. } => shutdown_once(handle),
+        tauri::RunEvent::Exit => shutdown_once(handle),
+        // Klik ikon Dock saat jendela utama tersembunyi (ditutup = disembunyikan). Tidak
+        // saat dialog fatal terbuka (`fail_start`, tanpa `Rt`): jendela itu tak berfungsi.
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen { .. } if handle.try_state::<app_rt::Rt>().is_some() => {
+            tray::show_main(handle, tray::Raise::User);
+        }
+        _ => {}
+    });
 }
+
+/// Kode dan pesan Notice bila ikon tray gagal dipasang (khusus desktop).
+const NOTICE_NO_TRAY: &str = "tray";
+const NO_TRAY_MESSAGE: &str =
+    "Ikon tray tidak tersedia; menutup jendela akan keluar dari Tetituts.";
 
 #[cfg(test)]
 mod tests {
@@ -345,15 +309,37 @@ mod tests {
     use serde_json::{json, Value};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
 
+    /// Runtime tanpa engine: semua `Rt::call` menghasilkan `belum_tersedia`.
+    fn idle_rt() -> app_rt::Rt {
+        app_rt::Rt {
+            engine: tetituts::engine::api::EngineHandle::disconnected(),
+            last_state: Default::default(),
+            perms: app_rt::SharedPerms::new(Box::new(tetituts::testkit::GrantedPermissions::new())),
+            emit: std::sync::Arc::new(|_, _| {}),
+            profile_dir: std::path::PathBuf::new(),
+            sharing: true,
+            startup_notices: Default::default(),
+        }
+    }
+
     fn call(cmd: &str, args: Value) -> Result<Value, Value> {
         let app = register_for_test(mock_builder())
+            .manage(idle_rt())
             .build(mock_context(noop_assets()))
             .expect("aplikasi tiruan");
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .expect("jendela tiruan");
+        invoke(&webview, cmd, args)
+    }
+
+    fn invoke(
+        webview: &tauri::WebviewWindow<MockRuntime>,
+        cmd: &str,
+        args: Value,
+    ) -> Result<Value, Value> {
         get_ipc_response::<tauri::WebviewWindow<MockRuntime>>(
-            &webview,
+            webview,
             tauri::webview::InvokeRequest {
                 cmd: cmd.into(),
                 callback: tauri::ipc::CallbackFn(0),
@@ -365,6 +351,50 @@ mod tests {
             },
         )
         .map(|body| body.deserialize::<Value>().unwrap())
+        .map_err(|mut err| {
+            // Pesan `belum_tersedia` berbeda per perintah; yang dibandingkan adalah kodenya.
+            if err["code"] == "belum_tersedia" {
+                err["message"] = json!("engine belum tersedia");
+            }
+            err
+        })
+    }
+
+    #[test]
+    fn startup_notices_reach_only_the_main_window_once() {
+        let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, Value)>::new()));
+        let rec = events.clone();
+        let rt = app_rt::Rt {
+            emit: std::sync::Arc::new(move |name, payload| {
+                rec.lock().unwrap().push((name.to_string(), payload))
+            }),
+            ..idle_rt()
+        };
+        rt.startup_notices
+            .lock()
+            .unwrap()
+            .push((NOTICE_NO_TRAY, NO_TRAY_MESSAGE.into()));
+        let app = register_for_test(mock_builder())
+            .manage(rt)
+            .build(mock_context(noop_assets()))
+            .expect("aplikasi tiruan");
+        let window = |label: &str| {
+            tauri::WebviewWindowBuilder::new(&app, label, Default::default())
+                .build()
+                .expect("jendela tiruan")
+        };
+        let (overlay, main) = (window(tray::INDICATOR_LABEL), window(tray::MAIN_LABEL));
+        let notices = || events.lock().unwrap().clone();
+        let _ = invoke(&overlay, "app_state", json!({}));
+        assert!(notices().is_empty(), "overlay tidak boleh menguras Notice");
+        let _ = invoke(&main, "app_state", json!({}));
+        let _ = invoke(&main, "app_state", json!({}));
+        let got = notices();
+        assert_eq!(got.len(), 1, "sekali saja: {got:?}");
+        assert_eq!(got[0].0, app_rt::EV_NOTICE);
+        assert_eq!(got[0].1["type"], "notice");
+        assert_eq!(got[0].1["code"], "tray");
+        assert!(got[0].1["message"].as_str().unwrap().contains("keluar"));
     }
 
     fn not_available() -> Value {
@@ -457,9 +487,10 @@ mod tests {
             "bluetooth",
             "pasteboard",
         ] {
+            // Izin OS dilayani adaptor bersama (`Rt.perms`), bukan engine: berhasil.
             assert_eq!(
-                call("os_permissions_request", json!({ "which": ok })).unwrap_err(),
-                not_available(),
+                call("os_permissions_request", json!({ "which": ok })).unwrap(),
+                Value::Null,
                 "{ok}"
             );
         }
@@ -534,12 +565,18 @@ mod tests {
             ("settings_get", json!({})),
             (
                 "settings_set",
-                json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::default()).unwrap() }),
+                json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::secure_defaults("Uji", 24832, "/tmp/r".into())).unwrap() }),
             ),
             ("pick_receive_dir", json!({})),
         ];
         assert_eq!(cases.len(), 34);
         for (cmd, args) in cases {
+            if cmd.starts_with("os_permissions_") {
+                continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine
+            }
+            if cmd == "pick_receive_dir" {
+                continue; // memanggil dialog native (plugin tidak dipasang di runtime tiruan)
+            }
             assert_eq!(call(cmd, args).unwrap_err(), not_available(), "{cmd}");
         }
     }
@@ -559,31 +596,33 @@ mod tests {
         assert_eq!(value["events"].as_object().unwrap().len(), 15);
     }
 
+    #[cfg(not(feature = "dev-hooks"))]
     #[test]
-    fn group_placement_preserves_monitor_spacing_and_rejects_outside_map() {
-        let mut layout = Layout {
-            topology: "two monitors".into(),
-            monitors: [0, 300]
-                .into_iter()
-                .enumerate()
-                .map(|(index, x)| ScreenCard {
-                    id: index + 1,
-                    pc: "local",
-                    name: format!("Monitor {}", index + 1),
-                    x,
-                    y: 0,
-                    w: 300,
-                    h: 200,
-                })
-                .collect(),
-        };
+    fn self_test_is_rejected_without_dev_hooks() {
+        for mode in ["input", "capture", "clipboard", "ui", "bogus"] {
+            let args = vec!["--self-test".to_string(), mode.to_string()];
+            assert_eq!(self_test(&args), Some(2), "{mode}");
+        }
+        assert_eq!(self_test(&["--self-test=input".to_string()]), Some(2));
+    }
 
-        assert!(place(&mut layout, 301, 30).is_err());
-        assert_eq!(layout.monitors[0].x, 0);
-        assert_eq!(layout.monitors[1].x, 300);
+    #[test]
+    fn self_test_is_absent_without_the_flag() {
+        assert_eq!(self_test(&["--profile".to_string(), "a".to_string()]), None);
+        assert_eq!(self_test(&[]), None);
+    }
 
-        place(&mut layout, 80, 70).unwrap();
-        assert_eq!((layout.monitors[0].x, layout.monitors[0].y), (80, 70));
-        assert_eq!((layout.monitors[1].x, layout.monitors[1].y), (380, 70));
+    #[cfg(feature = "dev-hooks")]
+    #[test]
+    fn self_test_rejects_bad_modes_with_dev_hooks() {
+        assert_eq!(self_test(&["--self-test".to_string()]), Some(2));
+        assert_eq!(self_test(&["--self-test".into(), "bogus".into()]), Some(2));
+    }
+
+    #[cfg(not(feature = "dev-hooks"))]
+    #[test]
+    fn selftest_ui_report_is_not_registered_without_dev_hooks() {
+        let err = call("selftest_ui_report", json!({ "report": {} })).unwrap_err();
+        assert!(err.to_string().contains("not found"), "{err}");
     }
 }

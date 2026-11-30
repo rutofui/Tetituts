@@ -72,6 +72,7 @@ export function mount(root, ctx) {
   const cards = new Map(); // offer -> { li, sig, prog, line }: kartu dipakai ulang selama tanda tangannya sama
   const sigs = { zones: null, clip: null };
   let stallTimer = null;
+  let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang panel/timer lagi
   let clipMsg = "";
 
   function h(tag, attrs, ...kids) {
@@ -273,9 +274,10 @@ export function mount(root, ctx) {
       if (!ready) { notes.set(t.offer, "Pilih tindakan untuk semua entri dulu."); render(); shout(announce, notes.get(t.offer)); return; }
       if (resolving.has(t.offer)) return; // klik ganda sebelum backend menjawab
       resolving.add(t.offer);
+      render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
       const actions = entries.map((entry) => ({ entry, action: ch.get(entry) }));
-      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim; menunggu backend.").finally(() => resolving.delete(t.offer));
-    }, { "data-fk": `t:${t.offer}|apply`, ...(ready ? {} : { "aria-disabled": "true" }) }));
+      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim; menunggu backend.").finally(() => { resolving.delete(t.offer); render(); });
+    }, { "data-fk": `t:${t.offer}|apply`, ...(ready && !resolving.has(t.offer) ? {} : { "aria-disabled": "true" }), ...(resolving.has(t.offer) ? { "aria-busy": "true" } : {}) }));
   }
 
   function renderDone(t, li) {
@@ -362,7 +364,7 @@ export function mount(root, ctx) {
   // Semua yang memengaruhi isi kartu selain `done` (progres diperbarui di tempat).
   function cardSig(t) {
     const { done, ...rest } = t; // eslint-disable-line no-unused-vars
-    return JSON.stringify([rest, nameOf(t.peer), notes.get(t.offer) ?? null, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer)]);
+    return JSON.stringify([rest, nameOf(t.peer), notes.get(t.offer) ?? null, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
   }
 
   // Progres + laju di tempat. Laju lebih tua dari STALL_MS tidak ditampilkan; kembalikan sisa waktu
@@ -452,8 +454,10 @@ export function mount(root, ctx) {
   // Kotak yang tanda tangannya berubah dibangun ulang; fokus dipulihkan ke elemen setara (kunci data-fk, dengan
   // posisi kursor), atau ke kartu transfernya bila tombolnya hilang.
   function render() {
+    if (dead) return;
     const a = doc.activeElement;
-    const key = a?.getAttribute?.("data-fk") ?? null;
+    // N3-2: fokus di luar panel ini bukan urusan panel ini.
+    const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
     const caret = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
     if (!state) root.replaceChildren(text("p", {}, "Memuat…"));
     else {
@@ -480,6 +484,7 @@ export function mount(root, ctx) {
   return {
     update(next) { if (next) ingest(next); render(); },
     unmount() {
+      dead = true;
       clearTimeout(stallTimer);
       if (typeof stopDrop === "function") stopDrop();
       if (typeof stopEvent === "function") stopEvent();

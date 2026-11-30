@@ -3,6 +3,8 @@
 // Kontrak: invoke(cmd, args) -> Promise; listen(event, handler) -> () => void (sinkron);
 //          useFake({ state, handlers }).
 // Tambahan aditif:
+//   listen(...).ready     - Promise yang selesai saat pendengar benar-benar terdaftar (listen
+//                           Tauri asinkron); event yang dipancarkan sebelumnya hilang.
 //   emit(event, payload)  - hanya backend palsu: memicu pendengar event.
 //   calls()               - salinan catatan panggilan invoke palsu [{cmd, args}].
 //   onFileDrop(fn)        - fn(paths: string[]) pada drop berkas native (event tauri://drag-drop);
@@ -72,26 +74,34 @@ export function listen(event, handler) {
     const set = fake.listeners.get(event) ?? new Set();
     fake.listeners.set(event, set);
     set.add(handler);
-    return () => set.delete(handler);
+    const stop = () => set.delete(handler);
+    stop.ready = Promise.resolve();
+    return stop;
   }
   const t = tauri();
-  if (!t?.event?.listen) return () => {};
+  if (!t?.event?.listen) {
+    const noop = () => {};
+    noop.ready = Promise.resolve();
+    return noop;
+  }
   let stopped = false;
   let unlisten = null;
-  Promise.resolve(t.event.listen(event, (e) => handler(e.payload))).then(
+  const ready = Promise.resolve(t.event.listen(event, (e) => handler(e.payload))).then(
     (u) => {
       if (stopped) u();
       else unlisten = u;
     },
     () => {},
   );
-  return () => {
+  const stop = () => {
     stopped = true;
     if (unlisten) {
       unlisten();
       unlisten = null;
     }
   };
+  stop.ready = ready;
+  return stop;
 }
 
 export function emit(event, payload) {

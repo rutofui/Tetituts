@@ -33,6 +33,7 @@ const HINT_CONTROLLER =
 
 const allPerms = (v) => Object.fromEntries(PERMS.map(([k]) => [k, !!v?.[k]]));
 const allOpts = (o) => ({ auto_connect: !!o?.auto_connect, swap_ctrl_cmd: !!o?.swap_ctrl_cmd });
+const HOLD_MS = 1000; // K-18 n-R2: jeda tombol Cocok saat permintaan berganti
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 export function mount(root, ctx) {
@@ -237,6 +238,7 @@ export function mount(root, ctx) {
     const a = btn("pair-accept", "Cocok", () => answer(true));
     const r = btn("pair-reject", "Tidak cocok", () => answer(false));
     for (const b of [a, r]) if (d.sent) { b.disabled = true; b.setAttribute("disabled", ""); }
+    if (d.hold) a.setAttribute("aria-disabled", "true"); // bukan disabled: fokus tidak boleh jatuh ke body
     kids.push(a, r);
     if (d.sent) kids.push(btn("pair-close", "Tutup", closeDialog));
     d.acts.replaceChildren(...kids);
@@ -251,6 +253,14 @@ export function mount(root, ctx) {
     box.append(el("p", { "data-field": "peer_name" }, `Nama perangkat: ${d.name}`));
     box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
       "Nama ini dilaporkan oleh perangkat lawan dan belum terverifikasi. Pastikan kode di kedua layar sama."));
+    // K-23 (TIKET K30-P10): lawan yang sudah menolak belum menutup dialog ini sampai tenggat 120 detik.
+    box.append(el("p", { class: "dev-hint", "data-field": "stale_note" },
+      "Bila perangkat lawan sudah menolak, dialog ini bisa tetap terbuka sampai 120 detik. Menyetujui di dialog yang sudah basi tidak memasangkan perangkat."));
+    if (d.changed) {
+      // K-18 n-R2: permintaan berganti saat dialog terbuka; Cocok ditahan sebentar agar klik lama tidak menyetujui yang baru.
+      box.append(el("p", { class: "dev-hint", role: "alert", "data-field": "changed_note" },
+        "Permintaan baru menggantikan permintaan sebelumnya. Periksa ulang kode dan nama perangkat."));
+    }
     const det = el("details", { "data-field": "fingerprint_box" });
     det.append(el("summary", {}, "Detail lanjutan (sidik jari)"));
     det.append(el("code", { "data-field": "fingerprint" }, d.fingerprint));
@@ -278,7 +288,7 @@ export function mount(root, ctx) {
   const rejectArgs = (attempt) => ({ attempt, accept: false, perms: allPerms({}), make_controller: false });
   async function answer(accept) {
     const d = dlg;
-    if (!d || d.sent) return;
+    if (!d || d.sent || (accept && d.hold)) return;
     const args = accept
       ? { attempt: d.attempt, accept: true, perms: allPerms(d.perms), make_controller: d.initiator ? !!d.make : false }
       : rejectArgs(d.attempt);
@@ -331,6 +341,15 @@ export function mount(root, ctx) {
         perms: ev.initiator ? allPerms({}) : allPerms({ control: true }),
         make: !!ev.initiator && state?.me?.controller === false,
       };
+      if (old && old.attempt !== ev.attempt) {
+        dlg.changed = dlg.hold = true;
+        const d = dlg;
+        setTimeout(() => {
+          if (dead || dlg !== d || !d.hold) return;
+          d.hold = false;
+          d.acts?.querySelector('[data-action="pair-accept"]')?.removeAttribute("aria-disabled");
+        }, HOLD_MS);
+      }
       renderDialog();
       // Dialog tetap ada di DOM panel walau tab lain aktif; beri tahu pengguna agar membuka tab ini.
       ctx.notify?.(
