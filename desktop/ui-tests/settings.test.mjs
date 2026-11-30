@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { mountPanel, readRawFixtures, UI_DIR } from "./harness.mjs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
+import fs from "node:fs";
 
 const mod = await import(pathToFileURL(path.join(UI_DIR, "panels", "settings.js")).href);
 const { validateSettings, chordValid } = mod;
@@ -307,9 +308,58 @@ test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang;
   for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);
   assert.match(q(m, '[data-role="experimental_restart"]').textContent, /mulai ulang aplikasi/);
   edit(m, "exp_wayland", true);
-  edit(m, "exp_drag_native", true);
   edit(m, "exp_ble", false);
   q(m, '[data-action="save"]').click();
   await tick();
-  assert.deepEqual(setCalls(m)[0].args.settings.experimental, { drag_native: true, ble: false, wayland: true });
+  assert.deepEqual(setCalls(m)[0].args.settings.experimental, { drag_native: false, ble: false, wayland: true });
+});
+
+// C-4 (review akhir): sakelar tanpa efek dinonaktifkan.
+test("C-4: drag_native selalu nonaktif; ble nonaktif hanya bila tidak ada di build", async () => {
+  const m = await open();
+  const off = (k) => field(m, `exp_${k}`).hasAttribute("disabled") && field(m, `exp_${k}`).getAttribute("aria-disabled") === "true";
+  assert.ok(off("drag_native"));
+  assert.ok(!off("ble"));
+  assert.ok(!off("wayland"));
+  const bleCell = (status) => ({ os: "macos", role: "both", feature: "clipboard_text", route: "ble", status });
+  m.panel.update({ ...m.raw.state, support: [bleCell("tidak-ada-di-build")] });
+  assert.ok(off("ble"));
+  assert.equal(q(m, '[data-support="ble"]').textContent, "Tidak disertakan di build ini");
+  m.panel.update({ ...m.raw.state, support: [bleCell("menunggu-gerbang")] });
+  assert.ok(!off("ble"));
+  assert.ok(!field(m, "exp_ble").hasAttribute("aria-disabled"));
+  assert.ok(off("drag_native"));
+});
+
+// U-1 (review akhir ulang 1): sel BLE `tidak-ada-di-build` tidak boleh mencemari label fitur lain.
+test("U-1: tidak-ada-di-build hanya memengaruhi label rute ble", async () => {
+  const m = await open();
+  const label = (k) => q(m, `[data-support="${k}"]`).textContent;
+  const cap = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
+  m.panel.update({ ...m.raw.state, support: [cap("lan", "menunggu-gerbang"), cap("ble", "tidak-ada-di-build")] });
+  assert.equal(label("controller"), "Belum terverifikasi pada perangkat nyata");
+  assert.equal(label("ble"), "Tidak disertakan di build ini");
+});
+
+test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Tidak disertakan di build ini'", async () => {
+  // Turunan sama dengan desktop/src/cmd_state.rs support_matrix() tanpa fitur `ble`.
+  const ipc = (e) =>
+    e.code_status === "belum dikerjakan" ? "belum dikerjakan"
+      : e.gate_status.startsWith("lulus-gerbang ") ? "lulus"
+      : ["adaptor-terkompilasi", "belum dikompilasi"].includes(e.code_status) ? e.code_status
+      : "menunggu-gerbang";
+  const entries = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
+  const support = entries.map((e) => ({
+    os: e.os, role: e.role, feature: e.feature, route: e.route,
+    status: e.route === "ble" ? "tidak-ada-di-build" : ipc(e),
+  }));
+  for (const os of ["macos", "windows", "linux"]) {
+    const m = await mountPanel("settings", { ctx: { os } });
+    await tick();
+    m.panel.update({ ...m.raw.state, support });
+    for (const k of ["controller", "auto_accept_files", "drag_native", "wayland"]) {
+      assert.notEqual(q(m, `[data-support="${k}"]`).textContent, "Tidak disertakan di build ini", `${os}/${k}`);
+    }
+    assert.equal(q(m, '[data-support="ble"]').textContent, "Tidak disertakan di build ini", os);
+  }
 });

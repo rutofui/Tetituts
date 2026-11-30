@@ -310,6 +310,144 @@ fn unknown_ca_rejection_removes_the_pending_entry_with_a_notice() {
     assert!(guest.store.peers().is_empty());
 }
 
+/// C-7 (review akhir): pairing ulang peer yang sudah terkonfirmasi lalu putus sebelum
+/// `ConfirmAck` tidak menurunkannya ke `pending` dengan `added_at` lama (yang langsung
+/// kedaluwarsa); entri tetap terkonfirmasi dan bertahan lewat 10 menit.
+#[test]
+fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::start(
+        PeerOpts::new("guest")
+            .manual_clock()
+            .tuning(|t| t.pair_confirm_timeout = Duration::from_secs(30)),
+    );
+    let relay = TcpRelay::in_front_of(&host);
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            via: Some(relay.endpoint()),
+            host_perms: Perms::default(),
+            guest_perms: Perms::default(),
+            make_controller: false,
+        },
+    );
+    let first = guest.store.peers();
+    assert!(first.iter().any(|p| p.id == host.id && !p.pending));
+    let added_at = first.iter().find(|p| p.id == host.id).unwrap().added_at;
+    guest.advance(Duration::from_secs(3600));
+    // Pairing ulang; `ConfirmAck` host ditahan seperti `pending_guest`.
+    let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+    let before = relay.bytes(Dir::ToClient);
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    assert!(relay.wait_bytes_above(Dir::ToClient, before, WAIT));
+    relay.freeze(Dir::ToClient);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    guest.advance(Duration::from_secs(31));
+    let (ok, why) = pairing_result(&guest, at.guest_attempt);
+    assert!(ok, "guest menyimpan pairing ulang (why={why:?})");
+    let stored = guest.store.peers();
+    let rec = stored
+        .iter()
+        .find(|p| p.id == host.id)
+        .expect("tetap tepercaya");
+    assert!(!rec.pending, "terkonfirmasi tidak turun ke pending");
+    assert_eq!(rec.added_at, added_at);
+    guest.expect_state("bukan pending", |s| {
+        s.peers.iter().any(|p| p.id == host.id && !p.pending_pair)
+    });
+    guest.advance(Duration::from_secs(601));
+    assert!(guest.store.peers().iter().any(|p| p.id == host.id));
+    guest.expect_state("tetap ada setelah 10 menit", |s| {
+        s.peers.iter().any(|p| p.id == host.id)
+    });
+}
+
+/// C-7 (D-08 atomik): peran pengendali dari dialog gagal disimpan -> entri kepercayaan
+/// juga tidak tersimpan (bukan peer tanpa pihak yang men-dial).
+#[test]
+fn controller_role_save_failure_rolls_back_the_trust_entry() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    guest.store.fail_next_settings_save();
+    confirm(&guest, at.guest_attempt, true, Perms::default(), true);
+    let (ok, _) = pairing_result(&guest, at.guest_attempt);
+    assert!(!ok, "simpan gagal = pairing gagal");
+    assert_eq!(guest.store.failed_saves(), 1);
+    assert!(guest.store.peers().iter().all(|p| p.id != host.id));
+    assert!(!guest.store.settings().is_some_and(|s| s.controller));
+    guest.expect_state("tidak tepercaya", |s| {
+        s.peers.iter().all(|p| p.id != host.id) && !s.settings.controller
+    });
+}
+
+/// C-1 (D-14): probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
+/// tanpa perintah `ProbeTailscale`; selang digandakan selama Tailscale tidak berjalan.
+#[cfg(unix)]
+#[test]
+fn tailscale_is_probed_at_start_and_periodically() {
+    use std::os::unix::fs::PermissionsExt;
+    use tetituts::engine::api::TailscaleState;
+    let dir = TempDir::new("ts-palsu");
+    let count = dir.path().join("hitung");
+    let mode = dir.path().join("mode");
+    std::fs::write(&mode, "jalan").unwrap();
+    let json = r#"{"BackendState":"Running","Self":{"HostName":"saya","TailscaleIPs":["100.64.0.1"],"Online":true},"Peer":{}}"#;
+    let cli = dir.path().join("tailscale");
+    std::fs::write(
+        &cli,
+        format!(
+            // Mode dibaca SEBELUM hitungan dicatat: begitu `wait_runs(n)` melihat probe ke-n,
+            // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut (U-2).
+            "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\nif [ \"$m\" = jalan ]; then echo '{json}'; else exit 1; fi\n",
+            mode.display(),
+            count.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let runs = || {
+        std::fs::read_to_string(&count)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let wait_runs = |n: usize| {
+        let end = std::time::Instant::now() + WAIT;
+        while runs() < n && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        runs()
+    };
+    let p = TestPeer::start(PeerOpts::new("ts").manual_clock().tuning(|t| {
+        t.tailscale_auto = Some(Duration::from_secs(60));
+        t.tailscale_cli = Some(cli.clone());
+    }));
+    p.expect_state("Running dari probe saat start", |s| {
+        s.me.tailscale.state == TailscaleState::Running
+    });
+    assert_eq!(wait_runs(1), 1);
+    p.advance(Duration::from_secs(59));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(runs(), 1, "belum waktunya");
+    p.advance(Duration::from_secs(2));
+    assert_eq!(wait_runs(2), 2, "probe berkala 60 s");
+    // Tailscale berhenti: probe berikutnya Stopped, lalu selang menjadi 120 s.
+    std::fs::write(&mode, "henti").unwrap();
+    p.advance(Duration::from_secs(61));
+    assert_eq!(wait_runs(3), 3);
+    p.expect_state("Stopped", |s| {
+        s.me.tailscale.state != TailscaleState::Running
+    });
+    p.advance(Duration::from_secs(61));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(runs(), 3, "backoff: belum 120 s");
+    p.advance(Duration::from_secs(60));
+    assert_eq!(wait_runs(4), 4);
+}
+
 #[test]
 fn forgotten_peer_is_refused_on_reconnect() {
     let host = TestPeer::new("host");

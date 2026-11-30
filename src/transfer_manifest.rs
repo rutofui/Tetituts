@@ -180,13 +180,23 @@ pub fn validate(entries: Vec<ManifestEntry>) -> Result<ValidatedManifest, Manife
     })
 }
 
+/// Karakter pengarah teks (bidi) dan pemisah baris/paragraf: dapat menyamarkan ekstensi
+/// nama berkas (mis. `a\u{202E}gpj.exe` tampil sebagai `aexe.jpg`). ZWJ/ZWNJ tetap boleh
+/// (dipakai emoji dan aksara tertentu).
+fn is_bidi_or_separator(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 fn validate_component(component: &str, path: &str) -> Result<(), ManifestError> {
     if component.is_empty()
         || component.ends_with('.')
         || component.ends_with(' ')
         || component
             .chars()
-            .any(|c| c.is_control() || "<>\"|?*".contains(c))
+            .any(|c| c.is_control() || is_bidi_or_separator(c) || "<>\"|?*".contains(c))
     {
         return Err(ManifestError::InvalidName(path.to_owned()));
     }
@@ -626,10 +636,11 @@ mod tests {
             dir("photos"),
             dir("photos/日本語"),
             file("photos/日本語/猫.txt", 0),
+            file("photos/keluarga\u{1F468}\u{200D}\u{1F469}.png", 0),
         ])
         .unwrap();
         assert_eq!(m.total_file_bytes(), 0);
-        assert_eq!(m.entries().len(), 3);
+        assert_eq!(m.entries().len(), 4);
     }
 
     #[test]
@@ -646,6 +657,12 @@ mod tests {
             "a.",
             "a ",
             "bad?name",
+            // C-7: bidi/pemisah baris menyamarkan ekstensi.
+            "foto\u{202E}gpj.exe",
+            "a\u{2066}b\u{2069}",
+            "a\u{200F}b",
+            "baris\u{2028}dua",
+            "d\u{061C}/x",
         ] {
             assert!(
                 matches!(

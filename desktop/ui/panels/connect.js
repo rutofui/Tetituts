@@ -6,12 +6,16 @@
 export const LABEL_UNVERIFIED = "Belum terverifikasi pada perangkat nyata";
 export const LABEL_NOT_BUILT = "Belum pernah dibangun untuk OS ini";
 export const LABEL_NOT_DONE = "Belum tersedia untuk OS ini";
+export const LABEL_NOT_IN_BUILD = "Tidak disertakan di build ini";
+/** Status sel yang ditulis desktop bila fitur Cargo-nya tidak ikut dikompilasi (C-4). */
+export const STATUS_NOT_IN_BUILD = "tidak-ada-di-build";
 const STATUS_LABEL = {
+  [STATUS_NOT_IN_BUILD]: LABEL_NOT_IN_BUILD,
   "belum dikerjakan": LABEL_NOT_DONE,
   "belum dikompilasi": LABEL_NOT_BUILT,
   "adaptor-terkompilasi": LABEL_NOT_BUILT,
 };
-const RANK = { [LABEL_UNVERIFIED]: 1, [LABEL_NOT_BUILT]: 2, [LABEL_NOT_DONE]: 3 };
+const RANK = { [LABEL_UNVERIFIED]: 1, [LABEL_NOT_BUILT]: 2, [LABEL_NOT_DONE]: 3, [LABEL_NOT_IN_BUILD]: 4 };
 
 /** Label satu status sel; null hanya bila gerbangnya lulus ("lulus"). Status tak dikenal = belum terverifikasi. */
 export function supportLabel(status) {
@@ -22,12 +26,14 @@ export function supportLabel(status) {
 /** Label terburuk di antara sel yang cocok dengan semua kunci `match` ({os, role, feature, route});
  *  tanpa sel cocok = belum terverifikasi. Tanpa `match.feature`, sel `drag_native` (fitur
  *  eksperimental berlabel sendiri, belum dikerjakan di OS mana pun) tidak ikut menentukan label
- *  rute/OS. */
+ *  rute/OS. Sel `tidak-ada-di-build` (rute BLE di build tanpa fitur `ble`) hanya dihitung bila
+ *  yang ditanya rute `ble`; fitur lain tetap ada di build lewat rute lain (U-1). */
 export function supportFor(support, match) {
   const cells = (support ?? []).filter(
     (c) =>
       Object.entries(match).every(([k, v]) => v == null || c[k] === v) &&
-      (match.feature != null || c.feature !== "drag_native"),
+      (match.feature != null || c.feature !== "drag_native") &&
+      (c.status !== STATUS_NOT_IN_BUILD || match.route === "ble"),
   );
   if (cells.length === 0) return LABEL_UNVERIFIED;
   let worst = null;

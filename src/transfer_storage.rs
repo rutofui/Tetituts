@@ -590,6 +590,23 @@ mod unix {
         operation(directory.as_ref().unwrap_or(root), name)
     }
 
+    /// macOS: tandai berkas dari peer dengan xattr `com.apple.quarantine` (C-7) agar
+    /// Gatekeeper memeriksa pembukaan pertamanya seperti berkas unduhan. Format
+    /// `flag;waktu-hex;agen;`. Gagal diabaikan (sistem berkas tanpa xattr).
+    #[cfg(target_os = "macos")]
+    pub(super) fn quarantine(file: &File) {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let value = format!("0081;{secs:08x};Tetituts;");
+        let _ = rustix::fs::fsetxattr(
+            file,
+            "com.apple.quarantine",
+            value.as_bytes(),
+            rustix::fs::XattrFlags::empty(),
+        );
+    }
+
     fn open_file(root: &OwnedFd, path: &str, flags: OFlags) -> io::Result<File> {
         with_parent(root, path, |parent, name| {
             let fd = openat(
@@ -738,6 +755,8 @@ mod unix {
             while let Some(entry) = self.manifest.entries().get(self.file_index) {
                 if entry.kind == EntryKind::File {
                     let file = open_file(&self.stage.directory, &entry.path, OFlags::WRONLY)?;
+                    #[cfg(target_os = "macos")]
+                    quarantine(&file);
                     let digest = Sha256::new();
                     if entry.size != 0 {
                         self.active = Some(ActiveFile {
@@ -1874,6 +1893,31 @@ mod tests {
         assert_eq!(fs::read(published.join("日本語/empty")).unwrap(), b"");
         assert!(published.join("empty-dir").is_dir());
         assert_eq!(fs::read_dir(path).unwrap().count(), 3);
+    }
+
+    /// C-7: berkas yang diterima di macOS membawa xattr `com.apple.quarantine`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn received_files_are_quarantined_on_macos() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[
+            ("a/isi", EntryKind::File, 3),
+            ("kosong", EntryKind::File, 0),
+        ]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b"abc"), hash(b"")], 3).unwrap();
+        let at = receiver.position().unwrap();
+        receiver.write_chunk(at, b"abc").unwrap();
+        receiver.publish("terima").unwrap();
+        for f in ["terima/a/isi", "terima/kosong"] {
+            let mut buf = [0u8; 128];
+            let n = rustix::fs::getxattr(path.join(f), "com.apple.quarantine", &mut buf)
+                .unwrap_or_else(|e| panic!("{f}: {e}"));
+            let v = std::str::from_utf8(&buf[..n]).unwrap();
+            assert!(
+                v.starts_with("0081;") && v.ends_with(";Tetituts;"),
+                "{f}: {v}"
+            );
+        }
     }
 
     #[test]

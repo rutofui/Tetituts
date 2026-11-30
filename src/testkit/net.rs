@@ -300,6 +300,8 @@ enum StoreFailure {
     None,
     Once,
     Always,
+    /// Hanya `save_settings` berikutnya yang gagal (sekali).
+    SettingsOnce,
 }
 
 struct StoreState {
@@ -358,7 +360,7 @@ impl Default for MemoryStore {
 
 fn store_failed(st: &mut StoreState) -> io::Result<()> {
     match st.failure {
-        StoreFailure::None => Ok(()),
+        StoreFailure::None | StoreFailure::SettingsOnce => Ok(()),
         f => {
             if f == StoreFailure::Once {
                 st.failure = StoreFailure::None;
@@ -393,6 +395,11 @@ impl Store for MemoryStore {
     fn save_settings(&self, settings: &Settings) -> io::Result<()> {
         let mut st = lock(&self.shared);
         st.save_settings_calls += 1;
+        if st.failure == StoreFailure::SettingsOnce {
+            st.failure = StoreFailure::None;
+            st.failed_saves += 1;
+            return Err(io::Error::other("injected settings failure"));
+        }
         store_failed(&mut st)?;
         st.data.settings = Some(settings.clone());
         Ok(())
@@ -443,6 +450,11 @@ impl StoreHandle {
     /// `save_*` berikutnya gagal sekali, lalu normal.
     pub fn fail_next_save(&self) {
         lock(&self.shared).failure = StoreFailure::Once;
+    }
+
+    /// Hanya `save_settings` berikutnya gagal sekali; `save_peers`/`save_layout` normal.
+    pub fn fail_next_settings_save(&self) {
+        lock(&self.shared).failure = StoreFailure::SettingsOnce;
     }
 
     /// Semua `save_*` gagal sampai `clear_failure`.
@@ -1089,6 +1101,7 @@ impl PeerOpts {
                     min: Duration::from_millis(100),
                     max: Duration::from_millis(800),
                 },
+                tailscale_auto: None,
                 ..NetTuning::default()
             },
             takeover_pause: None,

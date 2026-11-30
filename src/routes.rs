@@ -663,6 +663,11 @@ impl RouteBook {
         Some((*kind, route_class(*kind, p.direct)))
     }
 
+    /// Alamat terakhir yang berhasil (dial/autentikasi), bila masih tercatat.
+    pub fn last_ok(&self, peer: DeviceId) -> Option<&RouteTarget> {
+        self.peers.get(&peer)?.last_ok.as_ref()
+    }
+
     /// Alamat rute aktif, bila ada.
     pub fn active_target(&self, peer: DeviceId) -> Option<&RouteTarget> {
         self.peers.get(&peer)?.active.as_ref().map(|(t, _)| t)

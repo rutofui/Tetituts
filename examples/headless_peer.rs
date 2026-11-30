@@ -81,7 +81,9 @@ mod app {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use tetituts::engine::api::{Endpoint, FocusMode, PeerRecord, Persisted, Settings, Store};
-    use tetituts::engine::{start, EngineCommand, EngineConfig, EngineEvent};
+    use tetituts::engine::{
+        start_with, EngineCommand, EngineConfig, EngineEnv, EngineEvent, NetTuning,
+    };
     use tetituts::identity::Identity;
     use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutDoc, LayoutMonitor};
     use tetituts::lease::{Control, Input};
@@ -640,8 +642,22 @@ mod app {
         let identity = load_identity(&dir).map_err(|e| format!("identitas: {:?}", e.kind()))?;
         let fingerprint = identity.fingerprint();
         println!("headless_peer {profile}: fingerprint {}", hex(&fingerprint));
-        let (handle, events) = start(cfg, identity, adapters, Box::new(JsonStore(dir.clone())))
-            .map_err(|e| format!("engine gagal start: {:?}", e.kind()))?;
+        // Peer tanpa kepala tidak memprobe CLI `tailscale` host (tidak ikut mendial tailnet nyata).
+        let engine_env = EngineEnv {
+            net: NetTuning {
+                tailscale_auto: None,
+                ..NetTuning::default()
+            },
+            ..EngineEnv::default()
+        };
+        let (handle, events) = start_with(
+            cfg,
+            identity,
+            adapters,
+            Box::new(JsonStore(dir.clone())),
+            engine_env,
+        )
+        .map_err(|e| format!("engine gagal start: {:?}", e.kind()))?;
         write_marker(&dir, env.active).map_err(|e| format!("penanda kait: {:?}", e.kind()))?;
         let note = |n: Note| {
             if let Some(tx) = &notes {

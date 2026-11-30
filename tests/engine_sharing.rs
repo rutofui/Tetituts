@@ -1177,10 +1177,11 @@ fn one_gib_transfer_hash_matches_source() {
 // ------------------------------------------------------------------ perbaikan 1 (review WS-31)
 
 /// B-1: relay yang konfliknya dijawab > 30 s tidak boleh dibunuh pengawas `DATA_WAIT`.
+/// C-6 (review akhir): hub memakai `ManualClock`; 32 s dimajukan bertahap (bukan tidur
+/// nyata) sehingga tes ini ikut suite bawaan. Pengawas `DATA_WAIT` berjalan di hub.
 #[test]
-#[ignore = "lama ±35 s: jalankan dengan --include-ignored"]
 fn relay_with_conflict_answered_after_32s_still_completes() {
-    let r = Rig::new();
+    let r = Rig::with(|name, o| if name == "hub" { o.manual_clock() } else { o });
     r.auto_accept_all();
     fs::write(recv_dir(&r.c).join("relay.bin"), b"lama").unwrap();
     let src = write_file(r.scratch.path(), "relay.bin", 50_000, 3);
@@ -1188,7 +1189,12 @@ fn relay_with_conflict_answered_after_32s_still_completes() {
     let at_c = wait_incoming(&r.c, &[], "konflik di C", |t| {
         matches!(&t.state, TransferState::Conflict { .. })
     });
-    std::thread::sleep(Duration::from_secs(32));
+    // Langkah 500 ms: keepalive hub (Ping 2 s / offline 6 s, jam manual) tetap dijawab
+    // peer berjam nyata di antara langkah.
+    for _ in 0..64 {
+        r.a.advance(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     r.c.call_ok(Cmd::ResolveTransfer {
         offer: at_c.offer,
         actions: vec![(

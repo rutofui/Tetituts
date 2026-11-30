@@ -515,14 +515,32 @@ fn classify_send(e: &io::Error) -> DataFailure {
     }
 }
 
+/// C-7: tolak lebih awal (`no_space`) bila ruang bebas folder penerimaan < ukuran tawaran.
+/// ponytail: hanya Unix (`statvfs`); Windows tanpa cek awal (ENOSPC saat menulis tetap gagal
+/// bersih), tambah `GetDiskFreeSpaceExW` bila perlu.
+fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(s) = rustix::fs::statvfs(dir) {
+        if s.f_bavail.saturating_mul(s.f_frsize) < need {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "ruang disk tidak cukup",
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (dir, need);
+    Ok(())
+}
+
 fn classify_receive(e: &io::Error) -> DataFailure {
     if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("SHA-256") {
         return DataFailure::VerifyFailed;
     }
-    if matches!(
-        e.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::StorageFull
-    ) {
+    if e.kind() == io::ErrorKind::StorageFull {
+        return DataFailure::Fatal("no_space".into());
+    }
+    if e.kind() == io::ErrorKind::PermissionDenied {
         return DataFailure::Fatal("io".into());
     }
     DataFailure::Disconnected
@@ -1037,10 +1055,14 @@ impl XferPart {
                 name: origin.name.clone(),
             }),
             relay,
-            entries: relay.then(|| entries.to_vec()),
+            entries: None,
             gen: [gen, 0],
             at: cx.now(),
         });
+        if relay {
+            // Diisi ulang bila tawaran ber-id sama datang lagi setelah `cleanup` mengosongkannya.
+            m.entries.get_or_insert_with(|| entries.to_vec());
+        }
         m.at = cx.now();
         // S-1: tawaran dikonfirmasi ulang di sesi ini (kaki `peer` = kaki 0).
         m.gen[0] = gen;
@@ -1507,6 +1529,7 @@ impl XferPart {
                         }
                     } else {
                         let dest = prepare_receive_dir(&dir)?;
+                        check_free_space(&dest, manifest.total_file_bytes())?;
                         let before = staging_names(&dest);
                         let r = Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES)?;
                         note_new_staging(&books, &dir, me, &dest, &before);
@@ -1591,6 +1614,10 @@ impl XferPart {
     ) {
         use crate::transfer_mgr::CleanupReason::Completed;
         self.parked.retain(|p| p.offer != offer);
+        // Manifest relay tidak dibutuhkan lagi; Meta tetap hidup selama tampilan (prune).
+        if let Some(m) = self.meta.get_mut(&offer) {
+            m.entries = None;
+        }
         let purpose = self.meta.get(&offer).map(|m| m.purpose);
         let kind = self.meta.get(&offer).map(|m| m.kind);
         if let Some(mut run) = self.run.remove(&offer) {
@@ -2749,6 +2776,20 @@ mod tests {
     const P: DeviceId = [2; 32];
     const Q: DeviceId = [3; 32];
 
+    /// C-7: cek ruang disk sebelum menerima -> `StorageFull` (dipetakan ke `no_space`).
+    #[test]
+    fn free_space_check_rejects_offers_larger_than_the_disk() {
+        let dir = TempDir::new("ruang");
+        check_free_space(dir.path(), 1).expect("1 byte muat");
+        let err = check_free_space(dir.path(), u64::MAX).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+        // ENOSPC saat menulis juga `no_space`, bukan `io`.
+        assert!(matches!(
+            classify_receive(&err),
+            DataFailure::Fatal(w) if w == "no_space"
+        ));
+    }
+
     fn part(dir: &std::path::Path) -> XferPart {
         let settings = Settings::secure_defaults("saya", 1, dir.to_path_buf());
         let cfg = EngineConfig::new("saya", 1, "uji", dir.to_path_buf(), dir.join("cache"));
@@ -3704,6 +3745,45 @@ mod tests {
     }
 
     /// B-3(b): Forget pada salah satu ujung relay membatalkan kedua kaki.
+    /// Manifest relay di `Meta` dilepas saat cleanup dan diisi lagi bila tawaran ber-id
+    /// sama datang ulang dari peer yang sama.
+    #[test]
+    fn relay_entries_dilepas_saat_cleanup_dan_diisi_ulang() {
+        let tmp = TempDir::new("xfer-relay-entries");
+        let offer = [0x7a; 16];
+        let (mut x, mut h, b, c) = relay_hub(tmp.path(), offer);
+        assert!(x.meta[&offer].entries.is_some());
+        let cancel = Message::TransferCancel {
+            offer,
+            why: crate::proto::CancelReason::User,
+        };
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, b, &cancel, false);
+        }
+        assert!(x.meta[&offer].entries.is_none(), "events={:?}", x.events);
+        let again = Message::TransferOffer {
+            offer,
+            origin: Origin {
+                id: b,
+                name: "B".into(),
+            },
+            destination: c,
+            purpose: Purpose::Drop,
+            entries: vec![EntryWire {
+                path: "r.bin".into(),
+                kind: EntryKindWire::File,
+                size: 10,
+            }],
+            hashes: vec![[1; 32]],
+        };
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, b, &again, false);
+        }
+        assert_eq!(x.meta[&offer].entries.as_ref().map(Vec::len), Some(1));
+    }
+
     #[test]
     fn forget_relay_membatalkan_kedua_kaki() {
         let tmp = TempDir::new("xfer-forget-relay");
@@ -3734,6 +3814,8 @@ mod tests {
         );
         assert!(!x.run.contains_key(&offer));
         assert!(x.parked.is_empty());
+        // Manifest relay dilepas saat cleanup walau tampilannya masih ada.
+        assert!(x.meta[&offer].entries.is_none());
     }
 
     /// S-1/R-2: sesi gen 1, percobaan dimulai, lalu sesi gen 2 SEBELUM tawaran

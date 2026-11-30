@@ -88,6 +88,7 @@ impl Node {
                     min: Duration::from_millis(100),
                     max: Duration::from_millis(400),
                 },
+                tailscale_auto: None,
                 ..NetTuning::default()
             },
             ..EngineEnv::default()
