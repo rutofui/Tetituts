@@ -1,1 +1,15 @@
-/* Gaya panel layout (diisi workstream pemilik). */
+/* Gaya panel layout (WS-51). Status tidak hanya lewat warna: garis putus = offline, lencana teks. */
+[data-panel="layout"] .layout-toolbar { display: flex; gap: 8px; margin: 8px 0; }
+[data-panel="layout"] button { font: inherit; padding: 4px 10px; cursor: pointer; }
+[data-panel="layout"] [data-status][data-error] { font-weight: 600; }
+[data-panel="layout"] [data-status][data-error]::before { content: "Peringatan: "; }
+.layout-map { position: relative; width: 100%; height: 420px; overflow: hidden; border: 1px solid #8886; border-radius: 8px; background: #8881; touch-action: none; user-select: none; }
+.layout-monitors, .layout-routes { position: absolute; inset: 0; }
+.layout-routes { pointer-events: none; }
+.layout-card { position: absolute; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 6px; border: 2px solid #4a6; border-radius: 6px; background: #4a62; color: inherit; text-align: left; cursor: grab; }
+.layout-card:focus-visible { outline: 3px solid #36f; outline-offset: 2px; }
+.layout-card.offline { border-style: dashed; opacity: 0.7; }
+.layout-card.collision { border-width: 4px; border-color: #d33; background: #d332; }
+.layout-card [data-badge] { font-size: 0.75em; padding: 0 4px; border: 1px solid currentColor; border-radius: 4px; }
+.layout-route { position: absolute; background: #22a77a; border-radius: 3px; }
+[data-panel="layout"] [data-conflicts] li::marker { content: "! "; }

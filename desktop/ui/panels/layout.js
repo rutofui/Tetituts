@@ -1,9 +1,391 @@
-// Panel "layout": kerangka kosong; diisi workstream pemilik panel.
-// Tidak pernah menyentuh global Tauri; semua lewat ctx.
+// Panel "layout" (WS-51): editor tata letak multi-perangkat (dokumen K-6).
+// Segmen rute SELALU dari backend (layout_get / layout_preview / layout_apply); panel hanya
+// menggambar. Tidak menyentuh global Tauri; semua lewat ctx.
+import { bounds, collisions, fitView, globalRects, snap, toLogical, toView } from "../lib/geometry.js";
+
+const PREVIEW_DELAY_MS = 100;
+const SNAP_VIEW_PX = 10; // ambang snap dalam piksel peta; dibagi skala jadi satuan logis
+const STEP = 10; // panah: 10 piksel logis
+const BIG_STEP = 100; // Shift+panah
+const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+const SIDE = { left: "kiri", right: "kanan", top: "atas", bottom: "bawah" };
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const emptyDoc = () => ({ version: 2, devices: [], unplaced: [], unplaced_monitors: [] });
+const short = (id) => (id === "self" ? "Komputer ini" : String(id).slice(0, 8));
+
 export function mount(root, ctx) {
-  void root; void ctx;
+  const dom = root.ownerDocument;
+  const h = (tag, attrs = {}, ...kids) => {
+    const e = dom.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "text") e.textContent = v;
+      else if (v !== null && v !== undefined && v !== false) e.setAttribute(k, v === true ? "" : v);
+    }
+    e.append(...kids);
+    return e;
+  };
+
+  let active = { doc: emptyDoc(), detected: [], routes: [], conflicts: [] };
+  let draft = clone(active.doc);
+  let shown = { routes: [], conflicts: [] }; // hanya dari jawaban backend
+  let st = ctx.state?.get?.() ?? null; // AppState terakhir (nama, daring, pengendali)
+  let drag = null;
+  let busy = false;
+  let req = 0;
+  let timer = null;
+  let lastStateLayout = null;
+  let view = { scale: 1, ox: 0, oy: 0, bx: 0, by: 0 };
+  let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
+
+  const status = h("p", { role: "status", "aria-live": "polite", "data-status": true, text: "Membaca tata letak..." });
+  const btn = (action, text) => {
+    const b = h("button", { type: "button", "data-action": action, text });
+    return b;
+  };
+  const bApply = btn("apply", "Terapkan");
+  const bCancel = btn("cancel", "Batal");
+  const bIdentify = btn("identify", "Identifikasi");
+  const monitors = h("div", { class: "layout-monitors" });
+  const overlay = h("div", { class: "layout-routes", "aria-hidden": "true" });
+  const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Peta tata letak monitor" }, monitors, overlay);
+  const devList = h("ul", { "data-devices": true, "aria-label": "Perangkat" });
+  const routeList = h("ul", { "data-route-list": true, "aria-label": "Rute aktif" });
+  const conflictList = h("ul", { "data-conflicts": true, "aria-label": "Konflik" });
+  const tray = h("div", { "data-unplaced": true });
+  root.replaceChildren(
+    h("h2", { text: "Tata letak monitor" }),
+    h("div", { class: "layout-toolbar" }, bApply, bCancel, bIdentify),
+    status,
+    map,
+    devList,
+    h("h3", { text: "Rute aktif" }),
+    routeList,
+    conflictList,
+    h("h3", { text: "Belum ditempatkan" }),
+    tray,
+  );
+
+  const say = (text, error = false) => {
+    status.textContent = text;
+    if (error) status.setAttribute("data-error", ""); else status.removeAttribute("data-error");
+  };
+  const fail = (e) => {
+    const text = e?.message ?? String(e);
+    say(text, true);
+    ctx.notify(text);
+  };
+
+  // --- nama dan status perangkat dari AppState ---
+  const peer = (id) => st?.peers?.find((p) => p.id === id);
+  const nameOf = (id) => (id === "self" ? st?.me?.name ?? short(id) : peer(id)?.name ?? short(id));
+  const isController = (id) => (id === "self" ? !!st?.me?.controller : st?.controlled_by?.peer === id);
+  const isOffline = (id) => id !== "self" && peer(id)?.online === false;
+  const monName = (ref) => `${ref[1]} (${nameOf(ref[0])})`;
+
+  // --- model tampilan: logis -> peta ---
+  const rectsNow = () => globalRects(draft);
+  function computeView(rects) {
+    const b = bounds(rects);
+    const wide = b ? { x: b.x - b.w / 4, y: b.y - b.h / 4, w: b.w * 1.5, h: b.h * 1.5 } : [];
+    return fitView(wide, { w: map.clientWidth || 800, h: map.clientHeight || 420 }, 8);
+  }
+
+  const conflictText = (c) => {
+    switch (c.type) {
+      case "monitor_unplaced": return `Monitor ${monName(c.monitor)} belum ditempatkan; rutenya tidak aktif.`;
+      case "monitor_resized": return `Ukuran monitor ${monName(c.monitor)} berubah dari ${c.was?.join("×")} menjadi ${c.now?.join("×")}; periksa susunan.`;
+      case "duplicate_device": return `Perangkat ${nameOf(c.device)} muncul lebih dari sekali di dokumen.`;
+      case "duplicate_monitor": return `Monitor ${monName(c.monitor)} muncul lebih dari sekali di dokumen.`;
+      case "device_unplaced": return `Perangkat ${nameOf(c.device)} belum ditempatkan.`;
+      case "invalid_rect": return `Ukuran monitor ${monName(c.monitor)} tidak sah.`;
+      case "overlap": return `Monitor ${monName(c.a)} dan ${monName(c.b)} tumpang tindih.`;
+      default: return `Konflik tata letak: ${c.type}.`;
+    }
+  };
+
+  // --- gambar ---
+  function render(focusKey) {
+    // Kartu dan baki dibangun ulang: pertahankan fokus elemen yang sedang aktif.
+    const a = dom.activeElement;
+    let trayKey = null;
+    if (focusKey === undefined && a) {
+      if ([...monitors.children].includes(a)) focusKey = `${a.getAttribute("data-device")}:${a.getAttribute("data-monitor")}`;
+      else trayKey = Object.keys(trayBtns).find((k) => trayBtns[k] === a) ?? null;
+    }
+    const rects = rectsNow();
+    view = drag ? drag.view : computeView(rects);
+    const hit = collisions(rects);
+    const cards = {};
+    monitors.replaceChildren(
+      ...rects.map((r) => {
+        const key = `${r.device}:${r.id}`;
+        const v = toView(r, view);
+        const offline = isOffline(r.device);
+        const controller = isController(r.device);
+        const colliding = hit && rects.some((o) => o !== r && o.device !== r.device && o.x < r.x + r.w && r.x < o.x + o.w && o.y < r.y + r.h && r.y < o.y + o.h);
+        const card = h("button", {
+          type: "button",
+          class: `layout-card${offline ? " offline" : ""}${colliding ? " collision" : ""}`,
+          tabindex: "0",
+          "data-device": r.device,
+          "data-monitor": r.id,
+          "data-x": r.x, "data-y": r.y, "data-w": r.w, "data-h": r.h,
+          "aria-label": `Monitor ${r.id}, ${nameOf(r.device)}${controller ? ", pengendali" : ""}${offline ? ", offline" : ""}${colliding ? ", bentrok" : ""}. Panah menggeser perangkat ${STEP} piksel, Shift dan panah ${BIG_STEP} piksel.`,
+        }, h("strong", { text: r.id }), h("small", { text: nameOf(r.device) }));
+        if (controller) card.append(h("span", { "data-badge": "pengendali", text: "Pengendali" }));
+        if (offline) card.append(h("span", { "data-badge": "offline", text: "Offline" }));
+        if (colliding) card.append(h("span", { "data-badge": "bentrok", text: "Bentrok" }));
+        Object.assign(card.style, { left: `${v.x}px`, top: `${v.y}px`, width: `${v.w}px`, height: `${v.h}px` });
+        card.addEventListener("pointerdown", (ev) => startDrag(ev, r.device));
+        card.addEventListener("keydown", (ev) => nudge(ev, r.device, key));
+        cards[key] = card;
+        return card;
+      }),
+    );
+    cards[focusKey]?.focus?.();
+
+    devList.replaceChildren(
+      ...draft.devices.map((d) =>
+        h("li", { "data-device-row": d.device },
+          h("strong", { text: nameOf(d.device) }),
+          h("span", { text: ` · ${d.monitors.length} monitor` }),
+          ...(isController(d.device) ? [h("span", { "data-badge": "pengendali", text: " · Pengendali" })] : []),
+          ...(isOffline(d.device) ? [h("span", { "data-badge": "offline", text: " · Offline" })] : []),
+        )),
+    );
+
+    overlay.replaceChildren(...shown.routes.map((rt) => routeBar(rt, rects)));
+    routeList.replaceChildren(
+      ...shown.routes.map((rt) => h("li", { text: `${monName(rt.from)} → ${monName(rt.to)}, sisi ${SIDE[rt.side] ?? rt.side}` })),
+    );
+    conflictList.replaceChildren(...shown.conflicts.map((c) => h("li", { "data-conflict": c.type, text: conflictText(c) })));
+
+    trayBtns = {};
+    tray.replaceChildren(
+      ...draft.unplaced.map((id) => trayRow(`d:${id}`, { "data-unplaced-device": id }, `Perangkat ${nameOf(id)}`, () => place(id))),
+      ...draft.unplaced_monitors.map((m) =>
+        trayRow(`m:${m.device}:${m.id}`, { "data-unplaced-monitor": `${m.device}:${m.id}` }, `Monitor ${monName([m.device, m.id])}`, () => place(m.device, m.id))),
+    );
+    // Baris yang terfokus hilang: jatuh ke tombol baki pertama, atau Terapkan bila baki kosong.
+    if (trayKey !== null) (trayBtns[trayKey] ?? Object.values(trayBtns)[0] ?? bApply).focus?.();
+    for (const b of [bApply, bCancel]) { if (busy) b.setAttribute("disabled", ""); else b.removeAttribute("disabled"); }
+  }
+
+  function trayRow(key, attrs, label, onPlace) {
+    const b = h("button", { type: "button", text: "Tempatkan", disabled: busy });
+    b.addEventListener("click", onPlace);
+    trayBtns[key] = b;
+    return h("li", attrs, h("span", { text: `${label} · ` }), b);
+  }
+
+  // Sorotan = segmen dari backend; panel hanya memosisikan berdasarkan koordinat start/end global.
+  function routeBar(rt, rects) {
+    const bar = h("div", {
+      class: "layout-route",
+      "data-route": true,
+      "data-from-device": rt.from[0], "data-from-monitor": rt.from[1],
+      "data-to-device": rt.to[0], "data-to-monitor": rt.to[1],
+      "data-side": rt.side, "data-start": rt.start, "data-end": rt.end,
+    });
+    const r = rects.find((m) => m.device === rt.from[0] && m.id === rt.from[1]);
+    if (r) {
+      const horizontal = rt.side === "left" || rt.side === "right";
+      const edge = rt.side === "right" ? r.x + r.w : rt.side === "bottom" ? r.y + r.h : horizontal ? r.x : r.y;
+      const p = horizontal
+        ? toView({ x: edge, y: rt.start, w: 0, h: rt.end - rt.start }, view)
+        : toView({ x: rt.start, y: edge, w: rt.end - rt.start, h: 0 }, view);
+      Object.assign(bar.style, horizontal
+        ? { left: `${p.x - 3}px`, top: `${p.y}px`, width: "6px", height: `${p.h}px` }
+        : { left: `${p.x}px`, top: `${p.y - 3}px`, width: `${p.w}px`, height: "6px" });
+    }
+    return bar;
+  }
+
+  // --- draf dan pratinjau backend ---
+  const shift = (doc, device, dx, dy) => {
+    const next = clone(doc);
+    const d = next.devices.find((x) => x.device === device);
+    d.x += dx;
+    d.y += dy;
+    return next;
+  };
+
+  function schedulePreview() {
+    clearTimeout(timer);
+    shown = { routes: [], conflicts: [] };
+    timer = setTimeout(() => {
+      timer = null;
+      const r = ++req;
+      ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
+    }, PREVIEW_DELAY_MS);
+  }
+  function setDraft(next, focusKey) {
+    draft = next;
+    schedulePreview();
+    render(focusKey);
+  }
+  const dirty = () => JSON.stringify(draft) !== JSON.stringify(active.doc);
+  // Buang semua jawaban pratinjau yang masih beredar.
+  const invalidatePreviews = () => { clearTimeout(timer); timer = null; req++; };
+
+  const stopPreview = ctx.ipc.listen(ctx.ipc.EVENTS.layout_preview, (ev) => {
+    if (!ev || ev.req !== req || timer || drag) return; // hanya req terbaru
+    shown = { routes: ev.routes ?? [], conflicts: ev.conflicts ?? [] };
+    render();
+  });
+
+  // Susunan aktif selalu mengikuti backend; draf pengguna hanya diganti lewat load().
+  function setActive(l) {
+    active = { doc: l.doc ?? emptyDoc(), detected: l.detected ?? active.detected, routes: l.routes ?? [], conflicts: l.conflicts ?? [] };
+  }
+  function load(l) {
+    setActive(l);
+    draft = clone(active.doc);
+    shown = { routes: active.routes, conflicts: active.conflicts };
+    invalidatePreviews();
+    render();
+  }
+
+  // --- drag kelompok (hanya pointer pertama yang memiliki drag) ---
+  function startDrag(ev, device) {
+    if (drag || busy || ev.button !== 0) return;
+    drag = { pointerId: ev.pointerId, device, x: ev.clientX, y: ev.clientY, start: clone(draft), valid: clone(draft), view: computeView(rectsNow()) };
+    map.setPointerCapture?.(ev.pointerId);
+    ev.preventDefault?.();
+  }
+  map.addEventListener("pointermove", (ev) => {
+    if (!drag || ev.pointerId !== drag.pointerId) return;
+    const { dx, dy } = toLogical(ev.clientX - drag.x, ev.clientY - drag.y, drag.view);
+    let next = shift(drag.start, drag.device, dx, dy);
+    const s = snap(globalRects(next), drag.device, Math.max(1, Math.round(SNAP_VIEW_PX / drag.view.scale)));
+    next = shift(next, drag.device, s.dx, s.dy);
+    draft = next;
+    if (collisions(globalRects(next))) {
+      say("Benturan: lepaskan untuk kembali ke posisi draf terakhir yang valid.", true);
+    } else {
+      drag.valid = clone(next);
+      say("Draf berubah. Pilih Terapkan untuk menyimpan.");
+      schedulePreview();
+    }
+    render();
+  });
+  function finishDrag(cancel) {
+    if (!drag) return;
+    const { pointerId, device } = drag;
+    const invalid = collisions(globalRects(draft));
+    const next = cancel ? drag.start : drag.valid;
+    drag = null;
+    if (map.hasPointerCapture?.(pointerId)) map.releasePointerCapture(pointerId);
+    setDraft(next, `${device}:${next.devices.find((d) => d.device === device)?.monitors[0]?.id}`);
+    if (cancel) say("Gerakan dibatalkan.");
+    else if (invalid) say("Benturan; kembali ke posisi draf terakhir yang valid.", true);
+    else say("Draf berubah. Pilih Terapkan untuk menyimpan.");
+  }
+  for (const [type, cancel] of [["pointerup", false], ["pointercancel", true], ["lostpointercapture", true]]) {
+    map.addEventListener(type, (ev) => { if (drag && ev.pointerId === drag.pointerId) finishDrag(cancel); });
+  }
+  const onKey = (ev) => {
+    if (ev.key === "Escape" && drag) { ev.preventDefault?.(); finishDrag(true); }
+  };
+  dom.addEventListener("keydown", onKey);
+
+  function nudge(ev, device, key) {
+    const v = KEYS[ev.key];
+    if (!v || busy || drag) return;
+    ev.preventDefault?.();
+    const step = ev.shiftKey ? BIG_STEP : STEP;
+    const next = shift(draft, device, v[0] * step, v[1] * step);
+    // Menolak hanya bila gerakan MENAMBAH benturan; dokumen yang sudah bentrok boleh diperbaiki.
+    if (collisions(globalRects(next)) && !collisions(rectsNow())) {
+      say("Benturan; gerakan dibatalkan.", true);
+      return;
+    }
+    say("Draf berubah. Gunakan Shift + panah untuk bergerak lebih jauh.");
+    setDraft(next, key);
+  }
+
+  // --- menempatkan perangkat/monitor dari baki ---
+  function place(device, monitorId) {
+    if (busy || drag) return;
+    const mons = (active.detected.find((d) => d.device === device)?.monitors ?? [])
+      .filter((m) => monitorId === undefined || m.id === monitorId)
+      .map(({ id, x, y, w, h: mh }) => ({ id, x, y, w, h: mh }));
+    if (!mons.length) return say("Monitor perangkat itu belum terdeteksi.", true);
+    const next = clone(draft);
+    const group = next.devices.find((d) => d.device === device);
+    if (group) group.monitors.push(...mons);
+    else {
+      const b = bounds(globalRects(next)); // taruh di kanan semua monitor: bebas benturan
+      next.devices.push({
+        device,
+        x: (b ? b.x + b.w : 0) - Math.min(...mons.map((m) => m.x)),
+        y: (b ? b.y : 0) - Math.min(...mons.map((m) => m.y)),
+        monitors: mons,
+      });
+    }
+    if (collisions(globalRects(next))) return say("Benturan: geser perangkat lebih dulu agar ada ruang.", true);
+    if (monitorId === undefined) next.unplaced = next.unplaced.filter((d) => d !== device);
+    next.unplaced_monitors = next.unplaced_monitors.filter((m) => m.device !== device || (monitorId !== undefined && m.id !== monitorId));
+    say(`${monitorId === undefined ? "Perangkat" : "Monitor"} ditempatkan. Pilih Terapkan untuk menyimpan.`);
+    setDraft(next, `${device}:${mons[0].id}`); // fokus ke kartu baru: langsung bisa digeser dengan panah
+  }
+
+  // --- tombol ---
+  bApply.addEventListener("click", async () => {
+    if (busy) return;
+    if (drag || collisions(rectsNow())) return say("Selesaikan gerakan tanpa benturan sebelum menerapkan.", true);
+    busy = true;
+    invalidatePreviews();
+    render();
+    try {
+      load(await ctx.ipc.invoke("layout_apply", { doc: clone(draft) })); // backend memvalidasi ulang
+      say("Tata letak diterapkan.");
+    } catch (e) {
+      fail(e);
+    } finally {
+      busy = false;
+      render();
+    }
+  });
+  bCancel.addEventListener("click", () => {
+    if (busy) return;
+    if (drag) finishDrag(true);
+    draft = clone(active.doc);
+    shown = { routes: active.routes, conflicts: active.conflicts };
+    invalidatePreviews();
+    render();
+    say("Draf dikembalikan ke susunan aktif.");
+  });
+  bIdentify.addEventListener("click", async () => {
+    try {
+      const r = await ctx.ipc.invoke("identify_monitors");
+      say(`Nomor ditampilkan pada ${r?.count ?? 0} monitor.`);
+    } catch (e) {
+      fail(e);
+    }
+  });
+
+  render();
+  ctx.ipc.invoke("layout_get").then((l) => {
+    if (!drag && !dirty()) { load(l); say("Tata letak dimuat."); } else setActive(l);
+  }, fail);
+
   return {
-    update(state) { void state; },
-    unmount() {},
+    update(state) {
+      st = state ?? st;
+      const key = state?.layout ? JSON.stringify(state.layout) : null;
+      if (key && key !== lastStateLayout) {
+        lastStateLayout = key;
+        if (!drag && !busy && !timer && !dirty()) return load(state.layout);
+        setActive(state.layout);
+      }
+      render();
+    },
+    unmount() {
+      clearTimeout(timer);
+      stopPreview();
+      dom.removeEventListener("keydown", onKey);
+      root.replaceChildren();
+    },
   };
 }
