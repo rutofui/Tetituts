@@ -2,7 +2,7 @@
 //! pengulangan ganda bila server X mengulang tuts yang ditahan lewat XTEST). Bentuk sama dengan desain macOS.
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `repeat::RepeatTiming { pub delay: Duration, pub interval: Duration }`,
-//! `repeat::system_timing() -> io::Result<RepeatTiming>` (kerangka: Unsupported),
+//! `repeat::system_timing() -> io::Result<RepeatTiming>` (Linux: XKB GetControls; lainnya Unsupported),
 //! `repeat::Repeater::new(timing: RepeatTiming) -> Repeater` dengan
 //! `press(&mut self, usage: u16, now: Instant)`, `release(&mut self, usage: u16)`,
 //! `cancel_all(&mut self)`, `due(&mut self, now: Instant) -> Option<u16>`.
@@ -29,11 +29,57 @@ impl Default for RepeatTiming {
     }
 }
 
-/// Waktu pengulangan sistem. Kerangka: `Unsupported` (WS-71 membaca XKB).
+/// Jeda/laju dari XKB `GetControls` (milidetik) -> `RepeatTiming`. Nol = tak bermakna (interval 0
+/// meledakkan `Repeater`) -> `InvalidData`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn timing_from_xkb(delay_ms: u16, interval_ms: u16) -> io::Result<RepeatTiming> {
+    if delay_ms == 0 || interval_ms == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "repeat: XKB melaporkan jeda/interval 0",
+        ));
+    }
+    Ok(RepeatTiming {
+        delay: Duration::from_millis(delay_ms.into()),
+        interval: Duration::from_millis(interval_ms.into()),
+    })
+}
+
+/// Waktu pengulangan sistem: XKB `GetControls` pada keyboard inti (`DISPLAY` lokal). Galat -> pemanggil
+/// memakai `RepeatTiming::default()`. Di luar Linux: `Unsupported`.
+#[cfg(target_os = "linux")]
+pub fn system_timing() -> io::Result<RepeatTiming> {
+    use x11rb::protocol::xkb::{ConnectionExt as _, ID};
+    let other = |e: &dyn std::fmt::Display| io::Error::other(format!("repeat: {e}"));
+    let display = std::env::var("DISPLAY")
+        .ok()
+        .and_then(|d| super::local_display(&d))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "repeat: tanpa DISPLAY lokal"))?;
+    let (connection, _) = x11rb::connect(Some(&display)).map_err(|e| other(&e))?;
+    let xkb = connection
+        .xkb_use_extension(1, 0)
+        .map_err(|e| other(&e))?
+        .reply()
+        .map_err(|e| other(&e))?;
+    if !xkb.supported {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "repeat: tanpa XKB",
+        ));
+    }
+    let controls = connection
+        .xkb_get_controls(ID::USE_CORE_KBD.into())
+        .map_err(|e| other(&e))?
+        .reply()
+        .map_err(|e| other(&e))?;
+    timing_from_xkb(controls.repeat_delay, controls.repeat_interval)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn system_timing() -> io::Result<RepeatTiming> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "repeat: belum diimplementasikan (kerangka WS-01)",
+        "repeat: hanya Linux (XKB GetControls)",
     ))
 }
 
@@ -158,12 +204,27 @@ mod tests {
     }
 
     #[test]
-    fn system_timing_is_unsupported_in_skeleton() {
+    fn xkb_timing_maps_ms_and_rejects_zero() {
+        let t = timing_from_xkb(660, 25).unwrap();
+        assert_eq!((t.delay, t.interval), (MS(660), MS(25)));
+        assert_eq!(
+            timing_from_xkb(0, 25).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            timing_from_xkb(660, 0).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let d = RepeatTiming::default();
+        assert!(d.delay > d.interval);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn system_timing_is_unsupported_off_linux() {
         assert_eq!(
             system_timing().unwrap_err().kind(),
             io::ErrorKind::Unsupported
         );
-        let d = RepeatTiming::default();
-        assert!(d.delay > d.interval);
     }
 }

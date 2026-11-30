@@ -80,6 +80,37 @@ pub fn logical_button(button: u16) -> Option<u8> {
     }
 }
 
+/// Kebalikan [`key_name`]: nama tuts fisik XKB -> HID usage (K-1), atau `None` bila tak dipetakan.
+pub fn usage_for_name(name: &[u8; 4]) -> Option<u16> {
+    // Hanya tabel di atas yang punya nama; 0x04..=0xe7 mencakup semua usage terpetakan.
+    (0x04u16..=0xe7).find(|&u| key_name(u) == Some(name))
+}
+
+/// Peta keycode X -> HID usage dari pasangan (keycode, nama XKB), mis. `XkbGetNames(KEY_NAMES)`.
+/// Nama tak dikenal (tuts media `I2xx`, `MUTE`, ...) dilewati.
+pub fn usage_by_keycode(
+    names: impl IntoIterator<Item = (u8, [u8; 4])>,
+) -> std::collections::BTreeMap<u8, u16> {
+    let by_name: std::collections::BTreeMap<[u8; 4], u16> = (0x04u16..=0xe7)
+        .filter_map(|u| key_name(u).map(|n| (*n, u)))
+        .collect();
+    names
+        .into_iter()
+        .filter_map(|(code, name)| by_name.get(&name).map(|&u| (code, u)))
+        .collect()
+}
+
+/// Kebalikan [`logical_button`]: tombol X11 (1 kiri, 2 tengah, 3 kanan) -> nomor tombol K-1
+/// (1 kiri, 2 kanan, 3 tengah). Tombol 4..7 (scroll) dan 8+ (tambahan) tidak dipetakan.
+pub fn button_from_logical(button: u8) -> Option<u16> {
+    match button {
+        1 => Some(1),
+        2 => Some(3),
+        3 => Some(2),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +156,40 @@ mod tests {
         assert_eq!(logical_button(3), Some(2));
         assert_eq!(logical_button(0), None);
         assert_eq!(logical_button(4), None);
+    }
+
+    #[test]
+    fn reverse_name_roundtrips_for_every_mapped_usage() {
+        for u in 0u16..=0xffff {
+            if let Some(n) = key_name(u) {
+                assert_eq!(usage_for_name(n), Some(u), "{u:#x}");
+            }
+        }
+        assert_eq!(usage_for_name(b"I248"), None);
+        assert_eq!(usage_for_name(b"\0\0\0\0"), None);
+    }
+
+    #[test]
+    fn keycode_map_skips_unknown_names() {
+        let m = usage_by_keycode([
+            (38, *b"AC01"),
+            (9, *b"ESC\0"),
+            (121, *b"MUTE"),
+            (50, *b"LFSH"),
+        ]);
+        assert_eq!(m.get(&38), Some(&0x04));
+        assert_eq!(m.get(&9), Some(&0x29));
+        assert_eq!(m.get(&50), Some(&0xe1));
+        assert_eq!(m.get(&121), None);
+    }
+
+    #[test]
+    fn buttons_reverse_is_inverse_of_logical() {
+        for k in 1u16..=3 {
+            assert_eq!(button_from_logical(logical_button(k).unwrap()), Some(k));
+        }
+        for x in [0u8, 4, 5, 6, 7, 8, 9] {
+            assert_eq!(button_from_logical(x), None);
+        }
     }
 }

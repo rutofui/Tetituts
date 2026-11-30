@@ -11,7 +11,8 @@
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters>`,
 //! `pub fn detect_backend(var: impl Fn(&str) -> Option<String>) -> Backend`,
-//! `AdapterOpts::new(profile: impl Into<String>) -> AdapterOpts`.
+//! `AdapterOpts::new(profile: impl Into<String>) -> AdapterOpts`. Aditif WS-71 (K-26): bidang
+//! `AdapterOpts.wayland` + `AdapterOpts::with_wayland(bool)`.
 //! Pengisi: WS-71 (X11, session, power), WS-72 (Wayland). Mengubah tanda tangan ini butuh
 //! tiket/prosedur perubahan kontrak.
 
@@ -32,13 +33,24 @@ pub struct AdapterOpts {
     /// Nama profil (`--profile`); kosong = bawaan. Dipakai sebagai bagian penanda asal clipboard
     /// dan alasan penjaga aktivitas.
     pub profile: String,
+    /// `settings.experimental.wayland` (K-26, tiket WS-40 → WS-71): backend Wayland hanya dirakit bila
+    /// fitur Cargo `wayland` aktif DAN bidang ini `true`; selain itu sesi Wayland mendapat komponen
+    /// nol (tidak jatuh ke XWayland). Bawaan `false`. Aditif (struktur `#[non_exhaustive]`).
+    pub wayland: bool,
 }
 
 impl AdapterOpts {
     pub fn new(profile: impl Into<String>) -> Self {
         Self {
             profile: profile.into(),
+            wayland: false,
         }
+    }
+
+    /// Menyalakan/mematikan backend Wayland eksperimental (lihat [`AdapterOpts::wayland`]).
+    pub fn with_wayland(mut self, on: bool) -> Self {
+        self.wayland = on;
+        self
     }
 }
 
@@ -85,9 +97,8 @@ pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
 fn adapters_for(backend: Backend, opts: &AdapterOpts) -> io::Result<Adapters> {
     let mut set = match backend {
         #[cfg(feature = "wayland")]
-        Backend::Wayland => wayland::adapters(opts)?,
-        // Wayland tanpa fitur: komponen nol, JANGAN jatuh ke XWayland.
-        #[cfg(not(feature = "wayland"))]
+        Backend::Wayland if opts.wayland => wayland::adapters(opts)?,
+        // Wayland tanpa fitur atau tanpa `experimental.wayland`: komponen nol, JANGAN jatuh ke XWayland.
         Backend::Wayland => zero::adapters(),
         #[cfg(target_os = "linux")]
         Backend::X11 => x11::adapters(opts)?,
@@ -360,6 +371,8 @@ mod tests {
     fn adapter_opts_new() {
         assert_eq!(AdapterOpts::default().profile, "");
         assert_eq!(AdapterOpts::new("dev").profile, "dev");
+        assert!(!AdapterOpts::new("dev").wayland);
+        assert!(AdapterOpts::new("dev").with_wayland(true).wayland);
     }
 
     #[test]
@@ -370,9 +383,10 @@ mod tests {
         assert!(set.ble.is_none());
     }
 
-    #[cfg(not(feature = "wayland"))]
+    /// Tanpa fitur `wayland`, atau dengan fitur tetapi `experimental.wayland` mati (bawaan):
+    /// komponen nol, bukan X11.
     #[test]
-    fn wayland_without_feature_is_zero_not_x11() {
+    fn wayland_without_feature_or_flag_is_zero_not_x11() {
         let set = adapters_for(Backend::Wayland, &AdapterOpts::default()).unwrap();
         assert_eq!(set.source.caps(), tetituts::ports::SourceCaps::default());
         assert_eq!(set.sink.caps(), tetituts::ports::SinkCaps::default());
