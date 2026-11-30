@@ -1,8 +1,9 @@
 //! Deteksi Tailscale dan kandidat tailnet (WS-16 sub-tugas 4, D-14).
 //!
 //! Tailscale dideteksi dengan menjalankan CLI `tailscale status --json` (batas waktu
-//! [`STATUS_TIMEOUT`] = 2 s); LocalAPI ditolak. Pemanggilan hanya atas permintaan pengguna
-//! (`EngineCommand::ProbeTailscale`, dipanggil engine WS-30). Berkas ini tidak menyentuh jaringan
+//! [`STATUS_TIMEOUT`] = 2 s); LocalAPI ditolak. Engine memanggilnya saat start, berkala
+//! (`NetTuning::tailscale_auto`, bawaan 60 s dengan backoff; C-1 review akhir), dan atas
+//! permintaan pengguna (`EngineCommand::ProbeTailscale`). Berkas ini tidak menyentuh jaringan
 //! sendiri.
 //!
 //! Keputusan desain:
@@ -13,7 +14,8 @@
 //! - [`parse_status`] murni dan mengembalikan `io::Result` (JSON rusak = `InvalidData`).
 //! - Kandidat: `addresses` = IP peer (urutan CLI) lalu nama MagicDNS (tanpa titik akhir) bila ada,
 //!   agar pengguna dapat memakai MagicDNS; alamat tetap ada di depan untuk pemakai yang hanya
-//!   membaca elemen pertama. `paired_hint` selalu `false` (engine yang menilai).
+//!   membaca elemen pertama. `paired_hint` di sini selalu `false`; engine (`Net::candidates`)
+//!   mengisinya untuk node yang IP-nya sudah diautentikasi sebagai peer tepercaya.
 //! - Keluaran CLI tidak dipercaya (nama dikendalikan peer, termasuk node bersama dari tailnet
 //!   lain): `HostName` disaring [`sanitize_name`]; `DNSName` hanya disimpan bila
 //!   `routes::valid_host` (huruf kecil); `TailscaleIPs` didedup dan hanya yang

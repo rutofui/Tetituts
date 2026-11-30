@@ -27,7 +27,9 @@ const CLOSED = {
   closed: "Ditutup",
   paired: "Berhasil dipasangkan",
 };
-const WHY = { rejected: "ditolak", failed: "gagal", expired: "waktu habis", attempts_exhausted: "percobaan habis", closed: "jendela pemasangan ditutup" };
+const WHY = { rejected: "ditolak", failed: "gagal", expired: "waktu habis", attempts_exhausted: "percobaan habis", closed: "jendela pemasangan ditutup",
+  // C-5: tujuan menolak sertifikat kita karena jendela pemasangannya belum dibuka.
+  target_window_closed: "buka 'Izinkan pemasangan' di perangkat tujuan, lalu coba lagi" };
 const HINT_CONTROLLER =
   "Komputer ini belum menjadi pengendali. Nyalakan peran pengendali di Pengaturan untuk menyambung.";
 

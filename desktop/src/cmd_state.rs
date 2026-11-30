@@ -101,6 +101,9 @@ impl MatrixEntry {
     }
 }
 
+/// `SupportCell.status` untuk sel yang fiturnya tidak dikompilasi di build ini (C-4).
+pub const STATUS_NOT_IN_BUILD: &str = "tidak-ada-di-build";
+
 /// Mengurai [`SUPPORT_MATRIX_JSON`] ke entri dua bidang.
 #[allow(dead_code)]
 pub fn support_entries() -> Result<Vec<MatrixEntry>, serde_json::Error> {
@@ -113,7 +116,13 @@ pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
     Ok(support_entries()?
         .into_iter()
         .map(|e| {
-            let status = e.ipc_status().to_owned();
+            // C-4: rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
+            // sakelar `experimental.ble` dan menulis "Tidak disertakan di build ini".
+            let status = if e.route == "ble" && !cfg!(feature = "ble") {
+                STATUS_NOT_IN_BUILD.to_owned()
+            } else {
+                e.ipc_status().to_owned()
+            };
             SupportCell {
                 os: e.os,
                 role: e.role,
@@ -377,12 +386,13 @@ mod tests {
             let drag = e.feature == "drag_native";
             assert_eq!(e.code_status == "belum dikerjakan", drag, "{e:?}");
             let expect = match e.code_status.as_str() {
+                _ if e.route == "ble" && !cfg!(feature = "ble") => STATUS_NOT_IN_BUILD,
                 "belum dikerjakan" => "belum dikerjakan",
                 s @ ("adaptor-terkompilasi" | "belum dikompilasi") => s,
                 _ => "menunggu-gerbang",
             };
             assert_eq!(cell.status, expect, "{cell:?}");
-            if e.os == "windows" && !drag {
+            if e.os == "windows" && !drag && cell.status != STATUS_NOT_IN_BUILD {
                 assert_eq!(cell.status, "adaptor-terkompilasi", "{cell:?}");
             }
             // Tidak ada sel di atas bukti: hanya macOS melampaui `adaptor-terkompilasi`.
@@ -417,6 +427,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ble_cells_follow_the_ble_build_feature() {
+        let cells = support_matrix().unwrap();
+        let ble: Vec<_> = cells.iter().filter(|c| c.route == "ble").collect();
+        assert!(!ble.is_empty(), "matriks memuat sel rute ble");
+        for c in ble {
+            assert_eq!(
+                c.status == STATUS_NOT_IN_BUILD,
+                !cfg!(feature = "ble"),
+                "{c:?}"
+            );
+        }
+        assert!(cells
+            .iter()
+            .filter(|c| c.route != "ble")
+            .all(|c| c.status != STATUS_NOT_IN_BUILD));
     }
 
     #[test]

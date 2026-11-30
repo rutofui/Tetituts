@@ -500,6 +500,8 @@ fn build(
         jobs_tx,
         jobs_rx,
         last_os_poll: None,
+        ts_next: None,
+        ts_misses: 0,
         shutting_down: false,
         gate,
         backoff_cfg,
@@ -767,6 +769,10 @@ pub(crate) struct Core {
     pub jobs_tx: mpsc::Sender<Box<dyn Any + Send>>,
     pub jobs_rx: mpsc::Receiver<Box<dyn Any + Send>>,
     pub last_os_poll: Option<Instant>,
+    /// Probe Tailscale otomatis berikutnya (C-1); `None` = segera (saat start).
+    pub ts_next: Option<Instant>,
+    /// Probe berturut-turut yang tidak `Running` (backoff selang probe otomatis).
+    pub ts_misses: u32,
     pub shutting_down: bool,
     /// Gerbang transport `pair/1`, disinkronkan dengan jendela WS-11 (K30-16).
     pub gate: PairAcceptGate,
@@ -1231,6 +1237,9 @@ impl Engine {
         let c = &self.core;
         let mut d = min_opt(c.pairing.next_deadline(), c.snapshot.next_deadline(now));
         d = min_opt(d, Some(c.last_os_poll.map_or(now, |t| t + OS_PERM_POLL)));
+        if c.net.tailscale_auto().is_some() {
+            d = min_opt(d, Some(c.ts_next.unwrap_or(now)));
+        }
         let mut any_live = false;
         for e in c.peers.values() {
             if let Some(s) = e.pending_since {
@@ -2156,7 +2165,12 @@ impl Engine {
         if let Some(o) = &old {
             tp.options = o.options;
             tp.addresses = o.addresses.clone();
-            tp.added_at = o.added_at;
+            // C-7: pairing ulang peer yang sudah terkonfirmasi tidak turun ke `pending`
+            // (dengan `added_at` lama entri itu langsung kedaluwarsa setelah restart).
+            tp.pending &= o.pending;
+            if !tp.pending {
+                tp.added_at = o.added_at;
+            }
         }
         // R-5: `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
         let routes_before = self.core.net.checkpoint_routes();
@@ -2178,7 +2192,23 @@ impl Engine {
         }
         let pending = tp.pending;
         self.core.trust.insert(tp);
-        if let Err(e) = self.persist_peers() {
+        // D-08 "disimpan atomik bersama entri kepercayaan": bila peran pengendali yang
+        // dipilih di dialog gagal disimpan, entri kepercayaan juga dibatalkan (C-7).
+        let mut peers_saved = false;
+        let saved = self
+            .persist_peers()
+            .map_err(|e| storage_err(&e))
+            .and_then(|()| {
+                peers_saved = true;
+                if p.make_controller && !self.core.settings.controller {
+                    let mut s = self.core.settings.clone();
+                    s.controller = true;
+                    self.apply_settings(s)
+                } else {
+                    Ok(())
+                }
+            });
+        if let Err(err) = saved {
             match old {
                 Some(o) => {
                     self.core.trust.insert(o);
@@ -2190,18 +2220,12 @@ impl Engine {
             // Alamat Manual yang baru ditambahkan jangan yatim (old=None) dan jangan ikut
             // tersimpan diam-diam pada persist berikutnya (old=Some).
             self.core.net.rollback_routes(routes_before);
-            self.notice(notice::STORE_FAILED, "pairing tidak dapat disimpan");
-            return Err(storage_err(&e));
-        }
-        if p.make_controller && !self.core.settings.controller {
-            let mut s = self.core.settings.clone();
-            s.controller = true;
-            if self.apply_settings(s).is_err() {
-                self.notice(
-                    notice::STORE_FAILED,
-                    "peran pengendali tidak dapat disimpan",
-                );
+            if peers_saved {
+                // Upaya terbaik: kembalikan peers.json ke keadaan sebelum pairing.
+                let _ = self.persist_peers();
             }
+            self.notice(notice::STORE_FAILED, "pairing tidak dapat disimpan");
+            return Err(err);
         }
         let controller = self.core.settings.controller;
         let e = self.entry_mut(id);
@@ -2297,6 +2321,15 @@ impl Engine {
             }
             NetEvent::LanStopped(_) => self.dirty(),
             NetEvent::Tailscale(status) => {
+                self.core.ts_misses = if status.state == api::TailscaleState::Running {
+                    0
+                } else {
+                    self.core.ts_misses.saturating_add(1)
+                };
+                if let Some(every) = self.core.net.tailscale_auto() {
+                    self.core.ts_next =
+                        Some(self.now() + every * (1 << self.core.ts_misses.min(4)));
+                }
                 self.core.net.apply_tailscale(status);
                 self.dirty();
             }
@@ -3029,6 +3062,7 @@ impl Engine {
         self.expire_pending(now);
         self.maybe_dial(now);
         self.poll_os(now);
+        self.auto_probe_tailscale(now);
         let any_live = self.core.peers.values().any(|e| e.live.is_some());
         if any_live
             && self
@@ -3067,6 +3101,21 @@ impl Engine {
             }
             self.core.net.dial_control(id);
         }
+    }
+
+    /// Probe Tailscale otomatis (C-1, D-14): saat start lalu tiap `tailscale_auto`; selang
+    /// digandakan (maks x16) selama Tailscale tidak `Running` (CLI tidak ada, mati, belum masuk).
+    /// Jadwal pasti dihitung saat hasil tiba (`NetEvent::Tailscale`); di sini jadwal sementara
+    /// agar probe yang tidak pernah menjawab tidak diulang tiap tick.
+    fn auto_probe_tailscale(&mut self, now: Instant) {
+        let Some(every) = self.core.net.tailscale_auto() else {
+            return;
+        };
+        if self.core.ts_next.is_some_and(|t| now < t) {
+            return;
+        }
+        self.core.ts_next = Some(now + every * (1 << self.core.ts_misses.min(4)));
+        self.core.net.probe_tailscale();
     }
 
     /// Polling izin OS dan pemeriksaan `caps()` (K30-43).
@@ -3595,6 +3644,7 @@ mod tests {
             net: NetTuning {
                 bind: BindMode::Loopback,
                 advertise: false,
+                tailscale_auto: None,
                 ..NetTuning::default()
             },
             ..EngineEnv::default()
@@ -3737,6 +3787,7 @@ mod tests {
             net: NetTuning {
                 bind: BindMode::Loopback,
                 advertise: false,
+                tailscale_auto: None,
                 ..NetTuning::default()
             },
             ..EngineEnv::default()
@@ -3886,6 +3937,7 @@ mod tests {
             net: NetTuning {
                 bind: BindMode::Loopback,
                 advertise: false,
+                tailscale_auto: None,
                 ..NetTuning::default()
             },
             ..EngineEnv::default()

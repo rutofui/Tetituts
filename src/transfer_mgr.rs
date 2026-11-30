@@ -47,6 +47,10 @@ pub const MAX_PENDING_PROMPTS: usize = 8;
 pub const MAX_DATA_RETRIES: u32 = 5;
 /// Lama transfer berstatus akhir tetap tampil di `views()`.
 pub const VIEW_RETAIN: Duration = Duration::from_secs(600);
+/// Batas catatan tawaran masuk/relay per peer (termasuk yang sudah berakhir).
+/// Bila penuh, catatan berakhir tertua milik peer itu digusur; bila semuanya
+/// masih aktif, tawaran baru ditolak `Busy`.
+pub const MAX_XFERS_PER_PEER: usize = 32;
 /// Laju awal token bucket D-21 (byte/detik); diukur ulang di L-14.
 pub const DEFAULT_RATE_BYTES_PER_SEC: u64 = 8 * 1024 * 1024;
 /// Burst bawaan token bucket (125 ms pada laju awal).
@@ -1598,6 +1602,14 @@ impl TransferMgr {
         x.terminal = Some(term);
         x.finished_at = Some(now);
         x.deadline = None;
+        // Catatan berakhir hanya dipakai tampilan (label/done/total/status):
+        // buang manifest agar retensi `VIEW_RETAIN` tidak menahan memori.
+        x.entries = Vec::new();
+        x.hashes = Vec::new();
+        x.top = Vec::new();
+        x.paths = Vec::new();
+        x.conflicts = Vec::new();
+        x.outcomes = BTreeMap::new();
         let (peer, peer2, role) = (x.peer, x.peer2, x.role);
         if let Some(why) = cancel {
             for leg in [Some(peer), peer2].into_iter().flatten() {
@@ -2085,7 +2097,10 @@ impl TransferMgr {
             .filter(|x| x.phase == Phase::AwaitUser)
             .count();
         let full = self.active_count() >= self.limits.max_concurrent_transfers as usize;
-        if full || (!self.auto_accept && prompts >= MAX_PENDING_PROMPTS) {
+        if full
+            || (!self.auto_accept && prompts >= MAX_PENDING_PROMPTS)
+            || !self.make_room(peer, offer)
+        {
             reject(out, RejectReason::Busy);
             return;
         }
@@ -2127,6 +2142,33 @@ impl TransferMgr {
             self.accept_in(now, offer, out);
         } else {
             self.emit(now, offer, true, out);
+        }
+    }
+
+    /// Pastikan ada tempat untuk catatan tawaran baru `offer` dari `peer`
+    /// (`MAX_XFERS_PER_PEER`): gusur catatan berakhir tertua milik peer itu bila
+    /// perlu. `false` = semua catatan peer itu masih aktif.
+    fn make_room(&mut self, peer: DeviceId, offer: OfferId) -> bool {
+        if self.xfers.contains_key(&offer) {
+            return true; // menimpa catatan berakhir dengan id sama
+        }
+        let mine = |x: &&Xfer| x.peer == peer && x.role != Role::Out;
+        if self.xfers.values().filter(mine).count() < MAX_XFERS_PER_PEER {
+            return true;
+        }
+        let oldest = self
+            .xfers
+            .values()
+            .filter(mine)
+            .filter(|x| x.is_terminal())
+            .min_by_key(|x| (x.finished_at, x.seq))
+            .map(|x| x.offer);
+        match oldest {
+            Some(o) => {
+                self.xfers.remove(&o);
+                true
+            }
+            None => false,
         }
     }
 
@@ -2225,7 +2267,9 @@ impl TransferMgr {
             reject(out, why);
             return;
         }
-        if self.active_count() >= self.limits.max_concurrent_transfers as usize {
+        if self.active_count() >= self.limits.max_concurrent_transfers as usize
+            || !self.make_room(peer, offer)
+        {
             reject(out, RejectReason::Busy);
             return;
         }
@@ -3076,6 +3120,117 @@ mod tests {
             Some(Effect::BuildManifest { offer, .. }) if *offer == [4; 16]
         ));
         assert_eq!(m.active_count(), 2);
+    }
+
+    /// C-2 (review akhir): offer+cancel berulang dari satu peer tidak boleh
+    /// menumpuk catatan (dan manifest) tanpa batas.
+    #[test]
+    fn offer_cancel_berulang_catatan_dan_memori_terbatas() {
+        let (mut m, now) = mgr_with(&[(B, true)]);
+        let entries: Vec<EntryWire> = (0..200).map(|i| fw(&format!("f{i}"), 1)).collect();
+        for n in 0..1000u32 {
+            let id = {
+                let mut id = [0u8; 16];
+                id[..4].copy_from_slice(&n.to_be_bytes());
+                id
+            };
+            let mut o = offer_to(ME, B, entries.clone());
+            if let Message::TransferOffer { offer, .. } = &mut o {
+                *offer = id;
+            }
+            m.on_message(now, B, &o);
+            m.on_message(
+                now,
+                B,
+                &Message::TransferCancel {
+                    offer: id,
+                    why: CancelReason::User,
+                },
+            );
+            assert!(m.xfers.len() <= MAX_XFERS_PER_PEER, "putaran {n}");
+        }
+        assert!(m
+            .xfers
+            .values()
+            .all(|x| x.is_terminal() && x.entries.is_empty() && x.hashes.is_empty()));
+        assert_eq!(m.views().len(), MAX_XFERS_PER_PEER);
+    }
+
+    #[test]
+    fn catatan_peer_penuh_aktif_semua_ditolak_busy() {
+        let (mut m, now) = mgr_with(&[(B, true)]);
+        m.set_limits(Limits {
+            max_concurrent_transfers: 100,
+            ..Limits::default()
+        });
+        m.set_auto_accept(true);
+        for n in 0..=MAX_XFERS_PER_PEER as u8 {
+            let mut o = offer_to(ME, B, vec![fw("a", 1)]);
+            if let Message::TransferOffer { offer, .. } = &mut o {
+                *offer = [n; 16];
+            }
+            let e = m.on_message(now, B, &o);
+            let busy = matches!(
+                msgs(&e, B).as_slice(),
+                [Message::TransferAnswer {
+                    why: Some(RejectReason::Busy),
+                    ..
+                }]
+            );
+            assert_eq!(busy, n as usize == MAX_XFERS_PER_PEER, "tawaran {n}");
+        }
+        assert_eq!(m.active_count(), MAX_XFERS_PER_PEER);
+    }
+
+    /// C-2 jalur relay: batas catatan per peer juga berlaku di `offer_relay`.
+    #[test]
+    fn relay_catatan_per_peer_terbatas() {
+        let relay = |n: u32| {
+            let mut o = offer_to(C, B, (0..200).map(|i| fw(&format!("f{i}"), 1)).collect());
+            if let Message::TransferOffer { offer, .. } = &mut o {
+                offer[..4].copy_from_slice(&n.to_be_bytes());
+            }
+            o
+        };
+        // Tawaran relay berulang yang berakhir: catatan dan manifest tetap terbatas.
+        let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+        for n in 0..1000u32 {
+            let o = relay(n);
+            let Message::TransferOffer { offer, .. } = o else {
+                unreachable!()
+            };
+            m.on_message(now, B, &o);
+            m.on_message(
+                now,
+                B,
+                &Message::TransferCancel {
+                    offer,
+                    why: CancelReason::User,
+                },
+            );
+            assert!(m.xfers.len() <= MAX_XFERS_PER_PEER, "putaran {n}");
+        }
+        assert!(m
+            .xfers
+            .values()
+            .all(|x| x.role == Role::Relay && x.is_terminal() && x.entries.is_empty()));
+        // Semua catatan relay aktif: tawaran berikutnya ditolak Busy.
+        let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+        m.set_limits(Limits {
+            max_concurrent_transfers: 100,
+            ..Limits::default()
+        });
+        for n in 0..=MAX_XFERS_PER_PEER as u32 {
+            let e = m.on_message(now, B, &relay(n));
+            let busy = matches!(
+                msgs(&e, B).as_slice(),
+                [Message::TransferAnswer {
+                    why: Some(RejectReason::Busy),
+                    ..
+                }]
+            );
+            assert_eq!(busy, n as usize == MAX_XFERS_PER_PEER, "tawaran {n}");
+        }
     }
 
     #[test]

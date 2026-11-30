@@ -134,6 +134,11 @@ pub struct NetTuning {
     /// Tenggat jabat tangan TLS (dan pembuka data) di atas pipa BLE (WS-74): rute
     /// lambat, jadi jauh lebih longgar daripada `handshake_timeout` (D-06 berlaku untuk IP).
     pub ble_handshake_timeout: Duration,
+    /// Probe Tailscale otomatis (C-1, D-14): saat start lalu tiap selang ini (backoff bila
+    /// Tailscale tidak berjalan). `None` = hanya atas permintaan (`ProbeTailscale`). Tes: `None`.
+    pub tailscale_auto: Option<Duration>,
+    /// Jalur CLI `tailscale` pengganti (tes: skrip tiruan); `None` = cari di PATH/lokasi baku.
+    pub tailscale_cli: Option<std::path::PathBuf>,
 }
 
 impl Default for NetTuning {
@@ -150,6 +155,8 @@ impl Default for NetTuning {
             pair_dialog_timeout: Duration::from_secs(120),
             pair_confirm_timeout: Duration::from_secs(30),
             ble_handshake_timeout: Duration::from_secs(20),
+            tailscale_auto: Some(Duration::from_secs(60)),
+            tailscale_cli: None,
         }
     }
 }
@@ -216,6 +223,9 @@ pub(crate) enum PairIo {
     Msg(PairMsg),
     /// Baca/tulis/dekode gagal atau tenggat habis (koneksi sudah ditutup pekerja).
     Failed(io::ErrorKind),
+    /// Lawan menolak sertifikat kita dengan alert `unknown_ca`: di `pair/1` artinya
+    /// jendela pemasangan lawan tertutup (D-07). Hanya memengaruhi pesan ke pengguna.
+    TargetClosed,
 }
 
 /// Pegangan aktor ke satu pekerja pairing.
@@ -460,6 +470,17 @@ fn dial_error_io(e: &io::Error) -> DialError {
     }
 }
 
+/// Galat jabat tangan kendali/data (`connect_trusted`): alert `unknown_ca` di sini
+/// belum datang dari server terverifikasi (penyerang di rute dapat mengirimnya
+/// polos), jadi TIDAK ditandai `unknown_ca`. Penolakan sah sertifikat kita baru
+/// dipercaya dari bacaan pertama (`read_first_msg`) setelah server lolos pin (C-3).
+fn dial_error_unverified(e: BoxErr) -> DialError {
+    DialError {
+        unknown_ca: false,
+        ..dial_error_box(e)
+    }
+}
+
 fn dial_error_box(e: BoxErr) -> DialError {
     let unknown_ca = transport::is_unknown_ca(&*e);
     let kind = e
@@ -498,6 +519,10 @@ fn resolve(target: &RouteTarget) -> io::Result<Vec<SocketAddr>> {
 fn tcp_connect(target: &RouteTarget, timeout: Duration) -> io::Result<(TcpStream, SocketAddr)> {
     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
     for addr in resolve(target)? {
+        // Tes saja: alamat tailnet 100.x tidak dapat diikat di loopback; dialihkan ke
+        // pendengar lokal (verifikasi sertifikat tetap berjalan seperti biasa).
+        #[cfg(test)]
+        let addr = test_remap::get(addr);
         match TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
@@ -507,6 +532,23 @@ fn tcp_connect(target: &RouteTarget, timeout: Duration) -> io::Result<(TcpStream
         }
     }
     Err(last)
+}
+
+#[cfg(test)]
+pub(crate) mod test_remap {
+    use std::net::SocketAddr;
+    use std::sync::Mutex;
+    static MAP: Mutex<Vec<(SocketAddr, SocketAddr)>> = Mutex::new(Vec::new());
+    pub fn set(from: SocketAddr, to: SocketAddr) {
+        MAP.lock().unwrap().push((from, to));
+    }
+    pub fn get(a: SocketAddr) -> SocketAddr {
+        MAP.lock()
+            .unwrap()
+            .iter()
+            .find(|(f, _)| *f == a)
+            .map_or(a, |(_, t)| *t)
+    }
 }
 
 fn msg_frame(msg: &Message) -> io::Result<Vec<u8>> {
@@ -818,7 +860,11 @@ fn pair_worker(
     let report = |io: PairIo| ev.net(NetEvent::Pair(PairNetEvent::Io { link: id, io }));
     let fail = |e: io::Error| {
         if !closed.load(Ordering::SeqCst) {
-            report(PairIo::Failed(e.kind()));
+            report(if transport::is_unknown_ca(&e) {
+                PairIo::TargetClosed
+            } else {
+                PairIo::Failed(e.kind())
+            });
         }
     };
     let mut watching = false;
@@ -916,7 +962,7 @@ fn dial_control_once(
         Channel::Control,
         cx.timeout,
     )
-    .map_err(dial_error_box)?;
+    .map_err(dial_error_unverified)?;
     // TLS 1.3: penolakan sertifikat kita (`unknown_ca`) baru tampak di bacaan pertama.
     let first = read_first_msg(&mut conn).map_err(|e| dial_error_io(&e))?;
     Ok((conn, first, addr))
@@ -1238,7 +1284,7 @@ fn dial_ble(
         Channel::Control,
         ble.timeout,
     )
-    .map_err(dial_error_box)?;
+    .map_err(dial_error_unverified)?;
     let first = read_first_msg(&mut conn).map_err(|e| dial_error_io(&e))?;
     lock(&ble.dialed).insert(peer, link);
     Ok((conn, first))
@@ -1318,6 +1364,8 @@ pub(crate) struct Net {
     routes: RouteBook,
     lan: LanCandidates,
     tailscale: Option<TailscaleStatus>,
+    /// Putaran sinkron rute Tailscale (rotasi kandidat node yang belum terikat).
+    ts_round: usize,
     port: Option<u16>,
     advert: Option<LanAdvertisement>,
     /// Bendera henti thread poll LAN; `Some` = sedang `BrowseLan`.
@@ -1362,6 +1410,7 @@ impl Net {
             routes: RouteBook::new(),
             lan: LanCandidates::new(),
             tailscale: None,
+            ts_round: 0,
             port: None,
             advert: None,
             browse: None,
@@ -2015,9 +2064,18 @@ impl Net {
     /// `ProbeTailscale`: pekerja `tailscale::status()` -> `NetEvent::Tailscale`.
     pub fn probe_tailscale(&mut self) {
         let ev = self.ev.clone();
+        let cli = self.init_tuning.tailscale_cli.clone();
         let _ = spawn_named("tetituts-tailscale", move || {
-            ev.net(NetEvent::Tailscale(tailscale::status()));
+            ev.net(NetEvent::Tailscale(match cli {
+                Some(cli) => tailscale::status_with(&cli, tailscale::STATUS_TIMEOUT),
+                None => tailscale::status(),
+            }));
         });
+    }
+
+    /// Selang probe otomatis (`NetTuning::tailscale_auto`).
+    pub fn tailscale_auto(&self) -> Option<Duration> {
+        self.init_tuning.tailscale_auto
     }
 
     /// `Diagnose`: pekerja `netdiag::diagnose(endpoint, DEFAULT_PORT, .., handshake)`;
@@ -2085,8 +2143,119 @@ impl Net {
         changed
     }
 
+    /// Simpan status Tailscale lalu (hanya bila `Running`) isi rute `Tailscale` tiap peer
+    /// tepercaya (C-1, D-14: urutan coba LAN -> manual -> Tailscale -> BLE dari `RouteBook`).
+    ///
+    /// Pencocokan node tailnet dengan peer TIDAK dipercaya dari keluaran CLI (nama node
+    /// dikendalikan pihak lain). Node "terikat" ke peer hanya bila IP tailnet-nya adalah rute
+    /// yang SUDAH berhasil diautentikasi untuk peer itu (`last_ok`/rute aktif: sesi TLS dengan
+    /// sertifikat ter-pin, dial atau masuk). Peer terikat mendapat satu target: IP itu. Peer
+    /// belum terikat mendapat paling banyak `MAX_TAILSCALE_TARGETS` node online yang belum
+    /// terikat ke peer lain (nama node sama dengan nama peer lebih dulu, sisanya bergilir tiap
+    /// putaran); dial tetap `connect_trusted` (pin sertifikat), jadi node yang salah hanya
+    /// gagal dial dan tidak pernah lolos sebagai peer.
+    /// ponytail: tebakan port = port rute IP lain peer itu, cadangan `DEFAULT_PORT`.
     pub fn apply_tailscale(&mut self, status: TailscaleStatus) {
+        let running = status.state == TailscaleState::Running;
         self.tailscale = Some(status);
+        if running {
+            self.sync_tailscale_routes();
+        }
+    }
+
+    /// IP tailnet yang sudah diautentikasi untuk `peer` (lihat [`Net::apply_tailscale`]).
+    fn tailscale_bound_ip(&self, peer: DeviceId) -> Option<IpAddr> {
+        [self.routes.last_ok(peer), self.routes.active_target(peer)]
+            .into_iter()
+            .flatten()
+            .find_map(|t| match t {
+                RouteTarget::Ip(a) if routes::is_tailscale_addr(a.ip()) => Some(a.ip()),
+                _ => None,
+            })
+    }
+
+    fn port_hint(&self, peer: DeviceId) -> u16 {
+        self.routes
+            .attempt_order(peer)
+            .iter()
+            .find_map(|(t, _)| match t {
+                RouteTarget::Ip(a) => Some(a.port()),
+                RouteTarget::Host { port, .. } => Some(*port),
+                RouteTarget::Ble(_) => None,
+            })
+            .unwrap_or(DEFAULT_PORT)
+    }
+
+    fn sync_tailscale_routes(&mut self) {
+        let Some(status) = self.tailscale.as_ref() else {
+            return;
+        };
+        let nodes: Vec<tailscale::TsNode> = status
+            .peers
+            .iter()
+            .filter(|n| !n.ips.is_empty())
+            .cloned()
+            .collect();
+        let pick = |n: &tailscale::TsNode| -> IpAddr {
+            n.ips
+                .iter()
+                .copied()
+                .find(IpAddr::is_ipv4)
+                .unwrap_or(n.ips[0])
+        };
+        let trusted: Vec<(DeviceId, String)> = self
+            .trust
+            .snapshot()
+            .iter()
+            .map(|(id, tp)| (*id, tp.name.to_lowercase()))
+            .collect();
+        let bound: BTreeMap<DeviceId, IpAddr> = trusted
+            .iter()
+            .filter_map(|(id, _)| self.tailscale_bound_ip(*id).map(|ip| (*id, ip)))
+            .collect();
+        let taken = |n: &tailscale::TsNode| bound.values().any(|ip| n.ips.contains(ip));
+        let round = self.ts_round;
+        self.ts_round = self.ts_round.wrapping_add(1);
+        let mut plan: Vec<(DeviceId, Vec<RouteTarget>, Option<bool>)> = Vec::new();
+        for (id, name) in &trusted {
+            let port = self.port_hint(*id);
+            let own = bound
+                .get(id)
+                .and_then(|ip| nodes.iter().find(|n| n.ips.contains(ip)).map(|n| (*ip, n)));
+            let (targets, direct) = match own {
+                Some((ip, n)) => (vec![RouteTarget::Ip(SocketAddr::new(ip, port))], n.direct),
+                None => {
+                    let named = |n: &tailscale::TsNode| {
+                        n.display_name().to_lowercase() == *name
+                            || n.dns_name.split('.').next() == Some(name.as_str())
+                    };
+                    let free: Vec<&tailscale::TsNode> =
+                        nodes.iter().filter(|n| n.online && !taken(n)).collect();
+                    let mut order: Vec<&tailscale::TsNode> =
+                        free.iter().copied().filter(|n| named(n)).collect();
+                    let rest: Vec<&tailscale::TsNode> =
+                        free.iter().copied().filter(|n| !named(n)).collect();
+                    if !rest.is_empty() {
+                        let k = (round * routes::MAX_TAILSCALE_TARGETS) % rest.len();
+                        order.extend(rest[k..].iter().chain(&rest[..k]));
+                    }
+                    let targets = order
+                        .into_iter()
+                        .take(routes::MAX_TAILSCALE_TARGETS)
+                        .map(|n| RouteTarget::Ip(SocketAddr::new(pick(n), port)))
+                        .collect();
+                    (targets, None)
+                }
+            };
+            plan.push((*id, targets, direct));
+        }
+        for (id, targets, direct) in plan {
+            self.routes
+                .replace_source(id, RouteSource::Tailscale, targets);
+            if direct.is_some() {
+                self.routes.set_tailscale_direct(id, direct);
+            }
+        }
     }
 
     /// `AppState.me.tailscale`.
@@ -2117,7 +2286,22 @@ impl Net {
                 .is_some_and(|id8| trusted_id8.contains_key(id8)),
             ble_id: None,
         });
-        let ts = self.tailscale.iter().flat_map(TailscaleStatus::candidates);
+        // `paired_hint` Tailscale: node yang IP-nya sudah diautentikasi untuk peer tepercaya.
+        let bound: Vec<String> = self
+            .trust
+            .snapshot()
+            .keys()
+            .filter_map(|id| self.tailscale_bound_ip(*id))
+            .map(|ip| ip.to_string())
+            .collect();
+        let ts = self
+            .tailscale
+            .iter()
+            .flat_map(TailscaleStatus::candidates)
+            .map(|mut c| {
+                c.paired_hint = c.addresses.iter().any(|a| bound.contains(a));
+                c
+            });
         let ble = self.ble_cands.iter().map(|c| {
             let known = RouteTarget::Ble(c.id.clone());
             CandidateView {
@@ -2165,7 +2349,7 @@ impl Net {
 /// Pemetaan `pairing::CloseReason` -> K-5 `PairingClosedReason` (kewajiban WS-11 m-3):
 /// `Expired->Expired`, `AttemptsExhausted->AttemptsExhausted`, `Paired->Paired`,
 /// `Cancelled|Rejected|Failed->Closed`. Sebab "ditolak"/"gagal" disampaikan lewat
-/// `PairingResult.why` ("rejected"/"failed"), bukan lewat `PairingView`.
+/// `PairingResult.why` ("rejected"/"failed"/"target_window_closed"), bukan lewat `PairingView`.
 pub(crate) fn closed_reason(reason: CloseReason) -> PairingClosedReason {
     match reason {
         CloseReason::Expired => PairingClosedReason::Expired,
@@ -2241,6 +2425,8 @@ struct OutLink {
     awaiting_decision: bool,
     decision: Option<(Perms, bool)>,
     reported: bool,
+    /// Lawan menolak dengan `unknown_ca` (jendela pemasangannya belum dibuka).
+    target_closed: bool,
 }
 
 /// Cara menutup satu sesi.
@@ -2406,6 +2592,7 @@ impl PairingFlow {
             awaiting_decision: false,
             decision: None,
             reported: false,
+            target_closed: false,
         });
         Ok(())
     }
@@ -2427,8 +2614,9 @@ impl PairingFlow {
                 exporter,
                 target,
             } => self.on_outbound(attempt, link, peer_cert, exporter, target, now),
-            PairNetEvent::OutboundFailed { attempt, .. } => {
-                if self.outbound.as_ref().is_some_and(|o| o.attempt == attempt) {
+            PairNetEvent::OutboundFailed { attempt, error } => {
+                if let Some(o) = self.outbound.as_mut().filter(|o| o.attempt == attempt) {
+                    o.target_closed = error.unknown_ca;
                     self.end_outbound(End::Hard);
                 }
             }
@@ -2653,7 +2841,7 @@ impl PairingFlow {
                     Ok(progress) => self.on_inbound_progress(id, progress, now),
                     Err(abort) => self.end_inbound(id, now, End::Abort(abort)),
                 },
-                PairIo::Failed(_) => self.end_inbound(id, now, End::Hard),
+                PairIo::Failed(_) | PairIo::TargetClosed => self.end_inbound(id, now, End::Hard),
             }
             return;
         }
@@ -2679,6 +2867,12 @@ impl PairingFlow {
                 }
             }
             PairIo::Failed(_) => self.end_outbound(End::Hard),
+            PairIo::TargetClosed => {
+                if let Some(o) = self.outbound.as_mut() {
+                    o.target_closed = true;
+                }
+                self.end_outbound(End::Hard)
+            }
         }
     }
 
@@ -2809,10 +3003,14 @@ impl PairingFlow {
         self.outbox.push(PairingOut::Dirty);
     }
 
-    fn emit_failed(&mut self, attempt: u64, abort: Option<&Abort>) {
+    /// `why`: "rejected" (Abort `UserRejected`), "target_window_closed" (lawan menolak
+    /// sertifikat kita: jendela pemasangannya belum dibuka, C-5), selain itu "failed".
+    fn emit_failed(&mut self, attempt: u64, abort: Option<&Abort>, target_closed: bool) {
         let why = if abort.is_some_and(|a| a.why == crate::pair_sas::PairAbortReason::UserRejected)
         {
             "rejected"
+        } else if target_closed {
+            "target_window_closed"
         } else {
             "failed"
         };
@@ -2859,7 +3057,7 @@ impl PairingFlow {
             }
             None if !il.reported => {
                 if let Some(attempt) = il.attempt {
-                    self.emit_failed(attempt, abort.as_ref());
+                    self.emit_failed(attempt, abort.as_ref(), false);
                 }
             }
             None => {}
@@ -2899,7 +3097,7 @@ impl PairingFlow {
         };
         match o.pairing.as_mut().and_then(OutboundPairing::disconnected) {
             Some(paired) => self.emit_paired(o.attempt, paired, o.decision, true, o.target.take()),
-            None if !o.reported => self.emit_failed(o.attempt, abort.as_ref()),
+            None if !o.reported => self.emit_failed(o.attempt, abort.as_ref(), o.target_closed),
             None => {}
         }
     }
@@ -3016,6 +3214,7 @@ mod tests {
         NetTuning {
             bind: BindMode::Loopback,
             advertise: false,
+            tailscale_auto: None,
             ..NetTuning::default()
         }
     }
@@ -3328,6 +3527,172 @@ mod tests {
             Some(NetEvent::DialFailed { errors, .. }) => assert!(errors.is_empty()),
             _ => panic!("harus DialFailed"),
         }
+    }
+
+    /// C-3: alert `unknown_ca` polos sebelum server terverifikasi (penyerang di rute)
+    /// tidak boleh ditandai `unknown_ca` (yang akan menghapus entri `pending`).
+    #[test]
+    fn plaintext_unknown_ca_before_server_auth_is_not_trusted() {
+        use std::io::{Read, Write};
+        let a = Side::new(loopback());
+        let mut b = Side::new(loopback());
+        b.trusts(&a);
+        let fake = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = fake.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut s, _) = fake.accept().unwrap();
+            let mut buf = [0u8; 512];
+            let _ = s.read(&mut buf); // ClientHello
+            s.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x30])
+                .unwrap();
+            thread::sleep(Duration::from_millis(200));
+        });
+        b.net.restore_addresses(a.device(), &[addr.to_string()]);
+        b.net.dial_control(a.device());
+        match next_net(&b.rx, WAIT) {
+            Some(NetEvent::DialFailed { peer, errors }) => {
+                assert_eq!(peer, a.device());
+                assert_eq!(errors.len(), 1);
+                assert!(!errors[0].1.unknown_ca, "{:?}", errors[0].1);
+            }
+            _ => panic!("harus DialFailed"),
+        }
+        server.join().unwrap();
+    }
+
+    fn ts_status(nodes: &[(&str, &str, bool)]) -> TailscaleStatus {
+        let peers: Vec<String> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, (name, ip, online))| {
+                format!(
+                    r#""n{i}":{{"HostName":"{name}","TailscaleIPs":["{ip}"],"Online":{online}}}"#
+                )
+            })
+            .collect();
+        let json = format!(
+            r#"{{"BackendState":"Running","Self":{{"HostName":"saya","TailscaleIPs":["100.64.0.1"],"Online":true}},"Peer":{{{}}}}}"#,
+            peers.join(",")
+        );
+        tailscale::parse_status(json.as_bytes()).expect("status tiruan")
+    }
+
+    fn ts_targets(net: &Net, peer: DeviceId) -> Vec<RouteTarget> {
+        net.routes
+            .attempt_order(peer)
+            .into_iter()
+            .filter(|(_, s)| *s == RouteSource::Tailscale)
+            .map(|(t, _)| t)
+            .collect()
+    }
+
+    /// C-1 (D-14): peer dipasangkan lewat LAN/manual; alamat itu gagal; probe Tailscale
+    /// (tiruan) memberi node tailnet -> dial berikutnya berhasil lewat tailnet, dengan
+    /// sertifikat ter-pin, lalu node itu terikat ke peer (rute tunggal + `paired_hint`).
+    #[test]
+    fn lan_fails_then_dial_succeeds_via_tailnet_and_binds_the_node() {
+        let mut a = Side::new(loopback());
+        let mut b = Side::new(loopback());
+        a.trusts(&b);
+        b.trusts(&a);
+        let live = a.listen();
+        // Alamat "LAN" lama yang kini mati (port yang sama, IP lain tidak menjawab).
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        b.net
+            .restore_addresses(a.device(), &[dead_addr.to_string()]);
+        let ts_ip: IpAddr = "100.101.102.103".parse().unwrap();
+        test_remap::set(SocketAddr::new(ts_ip, dead_addr.port()), live);
+        // Node lain yang juga menjalankan Tetituts (sertifikat berbeda) dicoba lebih dulu:
+        // pin sertifikat menolaknya, dial lanjut ke node berikutnya.
+        let mut c = Side::new(loopback());
+        let impostor = c.listen();
+        let other: IpAddr = "100.101.102.104".parse().unwrap();
+        test_remap::set(SocketAddr::new(other, dead_addr.port()), impostor);
+        b.net.apply_tailscale(ts_status(&[
+            ("aaa-lain", "100.101.102.104", true),
+            ("alfa", "100.101.102.103", true),
+            ("mati", "100.101.102.105", false),
+        ]));
+        let order = b.net.routes.attempt_order(a.device());
+        assert_eq!(order[0], (RouteTarget::Ip(dead_addr), RouteSource::Manual));
+        let ts = ts_targets(&b.net, a.device());
+        assert_eq!(
+            ts,
+            vec![
+                RouteTarget::Ip(SocketAddr::new(other, dead_addr.port())),
+                RouteTarget::Ip(SocketAddr::new(ts_ip, dead_addr.port())),
+            ],
+            "hanya node online; urutan setelah manual"
+        );
+        b.net.dial_control(a.device());
+        let Some(NetEvent::Incoming { mut conn, peer, .. }) = next_net(&a.rx, WAIT) else {
+            panic!("harus Incoming");
+        };
+        assert_eq!(peer, b.device());
+        first_ping(&mut conn);
+        let target = match next_net(&b.rx, WAIT) {
+            Some(NetEvent::Dialed { peer, target, .. }) => {
+                assert_eq!(peer, a.device());
+                target
+            }
+            _ => panic!("harus Dialed lewat tailnet"),
+        };
+        assert_eq!(
+            target,
+            RouteTarget::Ip(SocketAddr::new(ts_ip, dead_addr.port()))
+        );
+        b.net.note_connected(a.device(), Some(&target), None);
+        // Probe berikutnya: node terikat = satu-satunya target Tailscale peer itu.
+        b.net.apply_tailscale(ts_status(&[
+            ("aaa-lain", "100.101.102.104", true),
+            ("alfa", "100.101.102.103", true),
+        ]));
+        assert_eq!(ts_targets(&b.net, a.device()), vec![target.clone()]);
+        let cands = b.net.candidates(&BTreeMap::new());
+        let hint = |ip: &str| {
+            cands
+                .iter()
+                .find(|c| c.addresses.first().map(String::as_str) == Some(ip))
+                .map(|c| c.paired_hint)
+        };
+        assert_eq!(hint("100.101.102.103"), Some(true));
+        assert_eq!(hint("100.101.102.104"), Some(false));
+        // Tailscale tidak berjalan: rute tidak diubah.
+        let mut stopped = ts_status(&[]);
+        stopped.state = TailscaleState::Stopped;
+        b.net.apply_tailscale(stopped);
+        assert_eq!(ts_targets(&b.net, a.device()), vec![target]);
+    }
+
+    /// C-1: node yang terikat ke peer lain tidak ditawarkan ke peer belum terikat; node
+    /// bernama sama dengan peer didahulukan.
+    #[test]
+    fn unbound_peers_skip_nodes_bound_to_other_peers_and_prefer_matching_names() {
+        let mut b = Side::new(loopback());
+        let a = Side::new(loopback());
+        let c = Side::new(loopback());
+        b.trusts(&a);
+        b.trusts(&c);
+        let a_ts: SocketAddr = "100.70.0.1:24832".parse().unwrap();
+        b.net
+            .restore_addresses(a.device(), &[format!("last:{a_ts}")]);
+        let c_name = b.trust.get(&c.device()).unwrap().name.to_lowercase();
+        b.net.apply_tailscale(ts_status(&[
+            ("x1", "100.70.0.9", true),
+            ("x2", "100.70.0.1", true),
+            (c_name.as_str(), "100.70.0.5", true),
+        ]));
+        assert_eq!(ts_targets(&b.net, a.device()), vec![RouteTarget::Ip(a_ts)]);
+        let for_c = ts_targets(&b.net, c.device());
+        assert_eq!(
+            for_c,
+            vec![
+                RouteTarget::Ip("100.70.0.5:24832".parse().unwrap()),
+                RouteTarget::Ip("100.70.0.9:24832".parse().unwrap()),
+            ]
+        );
     }
 
     #[test]
@@ -3852,6 +4217,10 @@ mod tests {
     impl Pair {
         /// `a` menjawab (jendela terbuka), `b` memulai `PairWith`.
         fn start(tuning: NetTuning) -> Pair {
+            Self::start_with(tuning, true)
+        }
+
+        fn start_with(tuning: NetTuning, open: bool) -> Pair {
             let mut a = Side::new(tuning.clone());
             let b = Side::new(tuning.clone());
             let addr = a.listen();
@@ -3869,8 +4238,10 @@ mod tests {
                 addr,
             };
             let now = Instant::now();
-            p.fa.open(now).expect("buka jendela");
-            assert!(p.a.gate.is_open(), "gerbang dibuka bersama jendela");
+            if open {
+                p.fa.open(now).expect("buka jendela");
+                assert!(p.a.gate.is_open(), "gerbang dibuka bersama jendela");
+            }
             let attempt = p.fb.next_attempt();
             assert_eq!(attempt, 1);
             p.fb.expect_outbound(attempt, now).unwrap();
@@ -3965,6 +4336,21 @@ mod tests {
             Some(&(false, Some("rejected".to_owned())))
         );
         assert!(!p.a.gate.is_open(), "penolakan menutup jendela (D-08)");
+        p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+    }
+
+    /// C-5: jendela pemasangan tujuan belum dibuka -> pemrakarsa mendapat alasan
+    /// khusus, bukan "failed".
+    #[test]
+    fn pairing_to_a_closed_window_reports_target_window_closed() {
+        let mut p = Pair::start_with(loopback(), false);
+        p.run(None, Some(true), |p| !p.lb.results.is_empty());
+        assert!(p.lb.paired.is_empty() && p.lb.codes.is_empty());
+        assert_eq!(
+            p.lb.results.last(),
+            Some(&(false, Some("target_window_closed".to_owned())))
+        );
+        assert!(p.la.results.is_empty(), "tujuan tidak melihat apa pun");
         p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
     }
 

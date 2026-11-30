@@ -100,7 +100,8 @@ test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", as
 
 test("pairing gagal diterjemahkan", async () => {
   const m = await open();
-  for (const [why, txt] of [["rejected", "ditolak"], ["failed", "gagal"], ["expired", "waktu habis"], ["aneh", "aneh"]]) {
+  for (const [why, txt] of [["rejected", "ditolak"], ["failed", "gagal"], ["expired", "waktu habis"],
+    ["target_window_closed", "buka 'Izinkan pemasangan' di perangkat tujuan, lalu coba lagi"], ["aneh", "aneh"]]) {
     m.ipc.emit(PAIRING, prompt());
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, peer: null, why });
     assert.equal(q(m, '[role="status"]').textContent, `Pemasangan gagal: ${txt}`);

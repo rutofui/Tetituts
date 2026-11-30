@@ -1,6 +1,6 @@
 # Tetituts
 
-Satu mouse dan keyboard pada satu PC mengendalikan banyak PC (Windows, Linux, macOS) lewat LAN/Wi-Fi, IP atau hostname manual, Tailscale, dan Bluetooth, dengan clipboard teks dan file lintas PC. Rencana lengkap: [BUILDING_PLAN.md](BUILDING_PLAN.md).
+Tetituts dirancang agar satu mouse dan keyboard pada satu PC mengendalikan banyak PC (Windows, Linux, macOS) lewat LAN/Wi-Fi, IP atau hostname manual, Tailscale, dan Bluetooth, dengan clipboard teks dan file lintas PC. Saat ini baru jalur macOS yang dibangun dan diuji lokal di satu Mac; lihat Status di bawah sebelum memakainya. Rencana lengkap: [BUILDING_PLAN.md](BUILDING_PLAN.md).
 
 ## Status (jujur)
 

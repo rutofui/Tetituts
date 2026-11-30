@@ -1,6 +1,6 @@
 // Panel "settings" (WS-53): pengaturan perangkat (K-5 settings_get/settings_set/pick_receive_dir, K-7).
 // Tidak pernah menyentuh global Tauri; semua lewat ctx.
-import { supportFor, localOs } from "./connect.js";
+import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "./connect.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 const MODS = ["ctrl", "alt", "shift", "meta"];
@@ -163,6 +163,17 @@ export function mount(root, ctx) {
     for (const [k, node] of Object.entries(supports)) {
       node.textContent = labels[k] ?? "";
       node.hidden = !labels[k];
+    }
+    // C-4: sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
+    // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
+    const inert = {
+      drag_native: true,
+      ble: (support ?? []).some((c) => c.route === "ble" && c.status === STATUS_NOT_IN_BUILD),
+    };
+    for (const [k, off] of Object.entries(inert)) {
+      const c = controls[`exp_${k}`];
+      if (off) { c.setAttribute("disabled", ""); c.setAttribute("aria-disabled", "true"); }
+      else { c.removeAttribute("disabled"); c.removeAttribute("aria-disabled"); }
     }
   }
 
