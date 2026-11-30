@@ -1,0 +1,298 @@
+//! Tes integrasi WS-40: dua runtime desktop (profil `a` dan `b`) dalam satu proses,
+//! adaptor testkit, jaringan hanya loopback 127.0.0.1, keyring DIGANTI identitas dalam
+//! memori (keyring nyata tidak disentuh), runtime tiruan Tauri. Perintah dipanggil lewat
+//! IPC tiruan (`get_ipc_response`), event dibaca dari `emit` perekam.
+//!
+//! Alur: `pairing_open` di b -> `pair_with` di a -> prompt di kedua sisi ->
+//! `pairing_confirm` accept di kedua sisi -> saling `online`; lalu kedua runtime
+//! dihentikan dan dimulai ulang dari direktori yang sama -> peer bertahan.
+
+use crate::app_rt::{Emit, Rt, EV_PAIRING};
+use crate::profile::{Profile, ProfileDirs};
+use crate::runtime::{self, Parts};
+use crate::store::{self, FileStore};
+use serde_json::{json, Value};
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
+use tauri::{App, Manager, WebviewWindow};
+use tetituts::engine::api::{AppState, EngineCommand, Reply};
+use tetituts::engine::net::{BackoffCfg, BindMode, NetTuning};
+use tetituts::engine::EngineEnv;
+use tetituts::identity::Identity;
+use tetituts::ports::Adapters;
+use tetituts::proto::Caps;
+use tetituts::testkit::{
+    FixedMonitors, GrantedPermissions, ManualSession, MemoryClipboard, NoPower, RecordingSink,
+    ScriptedSource,
+};
+
+type Events = Arc<Mutex<Vec<(String, Value)>>>;
+
+struct Node {
+    app: App<MockRuntime>,
+    window: WebviewWindow<MockRuntime>,
+    events: Events,
+}
+
+fn wait_for<T>(what: &str, mut check: impl FnMut() -> Option<T>) -> T {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(v) = check() {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "tenggat habis menunggu: {what}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+fn testkit_adapters() -> Adapters {
+    Adapters {
+        sink: Box::new(RecordingSink::new()),
+        source: Box::new(ScriptedSource::observing()),
+        monitors: Box::new(FixedMonitors::single()),
+        clipboard: Box::new(MemoryClipboard::new()),
+        session: Box::new(ManualSession::new()),
+        permissions: Box::new(GrantedPermissions::new()),
+        power: Box::new(NoPower),
+        ble: None,
+    }
+}
+
+impl Node {
+    /// Satu runtime dari direktori `root` (bagian dari direktori sementara tes).
+    fn start(name: &str, root: &Path, identity: Identity) -> Node {
+        let profile = Profile {
+            name: Some(name.into()),
+            port: 0,
+        };
+        let dirs = ProfileDirs {
+            config: root.join("config"),
+            receive: root.join("receive"),
+            cache: root.join("cache"),
+        };
+        std::fs::create_dir_all(&dirs.cache).unwrap();
+        let receive = store::prepare_receive(&dirs.receive).unwrap();
+        let dirs = ProfileDirs { receive, ..dirs };
+        let events: Events = Default::default();
+        let sink = events.clone();
+        let emit: Emit = Arc::new(move |event, payload| {
+            sink.lock().unwrap().push((event.to_string(), payload));
+        });
+        let env = EngineEnv {
+            net: NetTuning {
+                bind: BindMode::Loopback,
+                advertise: false,
+                backoff: BackoffCfg {
+                    min: Duration::from_millis(100),
+                    max: Duration::from_millis(400),
+                },
+                ..NetTuning::default()
+            },
+            ..EngineEnv::default()
+        };
+        let (rt, bridge) = runtime::build(Parts {
+            cfg: runtime::engine_config(&profile, "host", &dirs),
+            identity,
+            adapters: testkit_adapters(),
+            store: Box::new(FileStore::new(&dirs.config).unwrap()),
+            env,
+            emit,
+            profile_dir: dirs.config.clone(),
+            on_state: Vec::new(),
+        })
+        .expect("engine start");
+        let app = crate::register_for_test(mock_builder())
+            .manage(rt)
+            .build(mock_context(noop_assets()))
+            .expect("aplikasi tiruan");
+        bridge.spawn().expect("thread jembatan");
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("jendela tiruan");
+        Node {
+            app,
+            window,
+            events,
+        }
+    }
+
+    fn rt(&self) -> tauri::State<'_, Rt> {
+        self.app.state::<Rt>()
+    }
+
+    /// Panggil perintah K-5 lewat IPC tiruan.
+    fn invoke(&self, cmd: &str, args: Value) -> Result<Value, Value> {
+        get_ipc_response::<WebviewWindow<MockRuntime>>(
+            &self.window,
+            tauri::webview::InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: tauri::test::INVOKE_KEY.to_string(),
+            },
+        )
+        .map(|body| body.deserialize::<Value>().unwrap())
+    }
+
+    fn state(&self) -> AppState {
+        wait_for("state pertama", || self.rt().state())
+    }
+
+    fn port(&self) -> u16 {
+        self.state().me.port
+    }
+
+    fn id(&self) -> String {
+        hex(&self.state().me.id)
+    }
+
+    fn pairing_attempt(&self) -> u64 {
+        wait_for("pairing_prompt", || {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_prompt")
+                .map(|(_, v)| v["attempt"].as_u64().unwrap())
+        })
+    }
+
+    fn stop(self) {
+        runtime::shutdown(&self.rt());
+    }
+}
+
+fn hex(id: &[u8; 32]) -> String {
+    id.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn perms() -> Value {
+    json!({ "control": true, "broadcast": false, "clip_read": false,
+        "clip_write": false, "files_send": false, "files_receive": true })
+}
+
+/// True bila `node` melihat peer `other` di `AppState` (`online` bila diminta).
+fn sees(node: &Node, other: &str, online: bool) -> bool {
+    node.rt().state().is_some_and(|s| {
+        s.peers
+            .iter()
+            .any(|p| hex(&p.id) == other && (p.online || !online))
+    })
+}
+
+#[test]
+fn two_runtimes_pair_connect_and_survive_restart() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (root_a, root_b) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (ident_a, ident_b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+    let (rec_a, rec_b) = (ident_a.credential_record(), ident_b.credential_record());
+    let a = Node::start("a", &root_a, ident_a);
+    let b = Node::start("b", &root_b, ident_b);
+    let (id_a, id_b) = (a.id(), b.id());
+    assert_ne!(id_a, id_b);
+
+    // b membuka jendela pairing; a memulai pairing ke 127.0.0.1:<port b>.
+    b.invoke("pairing_open", json!({})).expect("pairing_open");
+    let endpoint = json!({ "type": "ip", "value": format!("127.0.0.1:{}", b.port()) });
+    let started = a
+        .invoke("pair_with", json!({ "endpoint": endpoint }))
+        .expect("pair_with");
+    assert!(started["attempt"].as_u64().is_some(), "{started}");
+
+    // Kedua sisi mendapat prompt dengan kode yang sama; keduanya menerima.
+    let (att_a, att_b) = (a.pairing_attempt(), b.pairing_attempt());
+    let code = |n: &Node| {
+        n.events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_prompt")
+            .map(|(_, v)| v["code"].as_str().unwrap().to_string())
+    };
+    assert_eq!(code(&a), code(&b), "kode 6 digit harus sama di kedua sisi");
+    a.invoke(
+        "pairing_confirm",
+        json!({ "attempt": att_a, "accept": true, "perms": perms(), "make_controller": true }),
+    )
+    .expect("confirm a");
+    b.invoke(
+        "pairing_confirm",
+        json!({ "attempt": att_b, "accept": true, "perms": perms(), "make_controller": false }),
+    )
+    .expect("confirm b");
+
+    wait_for("a dan b saling online", || {
+        (sees(&a, &id_b, true) && sees(&b, &id_a, true)).then_some(())
+    });
+    // Tes penjaga (review ulang-1 N-4, ERATA T1 di papan): caps berbagi yang diiklankan engine
+    // lewat Hello harus sama dengan penanda desktop `Rt::sharing`. Gagal bila engine memasang
+    // kait berbaginya sendiri (T1) tanpa titik pasang WS-31 di `runtime::start`, atau bila
+    // desktop salah menurunkan penandanya.
+    for (node, peer, other) in [(&a, &id_b, &b), (&b, &id_a, &a)] {
+        let caps = wait_for("caps peer dari Hello", || {
+            node.rt()
+                .state()?
+                .peers
+                .into_iter()
+                .find(|p| hex(&p.id) == *peer)
+                .map(|p| p.caps)
+                .filter(|c| !c.is_empty())
+        });
+        let sharing = other.rt().sharing;
+        assert_eq!(caps.contains(Caps::FILE_SEND), sharing, "{caps:?}");
+        assert_eq!(caps.contains(Caps::FILE_RECEIVE), sharing, "{caps:?}");
+    }
+    // IPC `app_state` memberi snapshot yang sama dengan jembatan.
+    let via_ipc = a.invoke("app_state", json!({})).expect("app_state");
+    assert_eq!(via_ipc["me"]["id"], id_a);
+
+    // Hentikan, lalu mulai ulang dari direktori yang sama: peer bertahan.
+    a.stop();
+    b.stop();
+    assert!(root_a.join("config").join(store::PEERS).exists());
+    let a = Node::start(
+        "a",
+        &root_a,
+        Identity::from_credential_record(&rec_a).unwrap(),
+    );
+    let b = Node::start(
+        "b",
+        &root_b,
+        Identity::from_credential_record(&rec_b).unwrap(),
+    );
+    assert_eq!(a.id(), id_a, "identitas sama setelah restart");
+    wait_for("peer bertahan di a", || {
+        sees(&a, &id_b, false).then_some(())
+    });
+    wait_for("peer bertahan di b", || {
+        sees(&b, &id_a, false).then_some(())
+    });
+    a.stop();
+    b.stop();
+}
+
+/// Bagian runtime/store tanpa bergantung pada badan `cmd_*`: `Rt::call` langsung.
+#[test]
+fn rt_call_reaches_the_engine_and_state_is_published() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = Node::start("a", tmp.path(), Identity::generate().unwrap());
+    let state = node.state();
+    assert_eq!(state.me.port, node.port());
+    assert!(state.peers.is_empty());
+    assert!(matches!(
+        node.rt().call(EngineCommand::OpenPairing),
+        Ok(Reply::Done)
+    ));
+    // Izin OS lewat adaptor bersama (testkit: semua diberikan).
+    let perms = tetituts::ports::OsPermissions::status(&node.rt().perms);
+    assert_eq!(
+        perms,
+        tetituts::ports::OsPermissions::status(&GrantedPermissions::new())
+    );
+    node.stop();
+}

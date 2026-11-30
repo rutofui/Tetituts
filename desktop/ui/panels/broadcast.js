@@ -126,12 +126,15 @@ export function mount(root, ctx) {
   const frame = [el("h2", "Broadcast"), stateLive, body, msgLive];
   const setText = (e, t) => { if (e.textContent.replace(/\u00a0$/, "") !== t) e.textContent = t; };
   let lastSig = null;
+  let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang kerangka lagi
 
   // Fokus pulih ke kontrol setara; bila kontrol itu kini `disabled` (tak bisa difokus), ke tombol
   // Mulai/Berhenti yang relevan (keduanya aria-disabled, selalu bisa difokus).
   function render() {
+    if (dead) return;
     const a = doc.activeElement;
-    const key = a?.getAttribute?.("data-fk") ?? null;
+    // N3-2: fokus di luar panel ini bukan urusan panel ini.
+    const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
     draw();
     if (!key) return;
     const all = [...root.querySelectorAll("[data-fk]")];
@@ -199,6 +202,6 @@ export function mount(root, ctx) {
       wasActive = active();
       render();
     },
-    unmount() { root.replaceChildren(); },
+    unmount() { dead = true; root.replaceChildren(); },
   };
 }

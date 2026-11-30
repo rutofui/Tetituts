@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Indikator Tetituts</title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
+    body { display: flex; align-items: center; gap: 10px; padding: 0 12px; box-sizing: border-box; background: #17233a; color: #fff; font: 600 13px system-ui, sans-serif; border: 2px solid #8fc8ff; border-radius: 10px; user-select: none; }
+    #text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #hint { font-weight: 400; opacity: .75; }
+    button { font: inherit; color: #17233a; background: #8fc8ff; border: 0; border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+    [hidden] { display: none; }
+  </style>
+</head>
+<body>
+  <div id="text" role="status" aria-live="polite"></div>
+  <span id="hint" hidden></span>
+  <button id="take-over" type="button" hidden>Ambil alih</button>
+  <script type="module" src="indicator.js"></script>
+</body>
+</html>

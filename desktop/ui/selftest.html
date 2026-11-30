@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tetituts self-test ui</title>
+  <link rel="stylesheet" href="style/base.css">
+  <link rel="stylesheet" href="style/devices.css">
+  <link rel="stylesheet" href="style/layout.css">
+  <link rel="stylesheet" href="style/transfer.css">
+  <link rel="stylesheet" href="style/broadcast.css">
+  <link rel="stylesheet" href="style/connect.css">
+  <link rel="stylesheet" href="style/settings.css">
+</head>
+<body data-selftest>
+  <!-- Cangkang (nav + section per panel) dibangun selftest.js SETELAH app.js diimpor: app.js memulai
+       dirinya sendiri bila section sudah ada saat dimuat, dan di sini start() harus dipanggil sekali. -->
+  <script type="module" src="selftest.js"></script>
+</body>
+</html>

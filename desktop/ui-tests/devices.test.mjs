@@ -741,3 +741,56 @@ test("M-N2: tes WS-50 tidak memakai assert.equal/deepEqual atas elemen", () => {
   }
   assert.ok(hits.length === 0, `asersi atas elemen: ${hits.join(", ")}`);
 });
+
+// ---- WS-40/S3: K-23 dialog basi, K-18 n-R2 permintaan berganti
+test("K-23: dialog menyatakan bisa basi sampai 120 detik dan menyetujui dialog basi tidak memasangkan", async () => {
+  const m = await open();
+  m.ipc.emit(PAIRING, prompt());
+  const t = q(m, '[data-field="stale_note"]').textContent;
+  assert.ok(/120 detik/.test(t) && /menolak/.test(t) && /tidak memasangkan/.test(t));
+  m.panel.unmount();
+});
+
+test("n-R2: permintaan berganti memberi penanda dan menahan Cocok 1 detik; Tidak cocok tetap bisa", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1795949950000 });
+  try {
+    const m = await open();
+    m.ipc.emit(PAIRING, prompt({ attempt: 3 }));
+    assert.ok(q(m, '[data-field="changed_note"]') === null);
+    assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
+    m.ipc.emit(PAIRING, prompt({ attempt: 3 })); // attempt sama: bukan pergantian
+    assert.ok(q(m, '[data-field="changed_note"]') === null);
+    m.ipc.emit(PAIRING, prompt({ attempt: 4, name: "Lain", code: "111111" }));
+    assert.ok(q(m, '[data-field="changed_note"]') !== null);
+    const accept = q(m, '[data-action="pair-accept"]');
+    assert.equal(accept.getAttribute("aria-disabled"), "true");
+    assert.ok(!accept.hasAttribute("disabled"), "tidak boleh disabled: fokus jatuh ke body");
+    accept.click();
+    assert.equal(cmds(m, "pairing_confirm").filter((c) => c.args.accept).length, 0);
+    mock.timers.tick(999);
+    assert.equal(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled"), "true");
+    mock.timers.tick(1);
+    assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
+    q(m, '[data-action="pair-accept"]').click();
+    await tick();
+    const acc = cmds(m, "pairing_confirm").filter((c) => c.args.accept);
+    assert.ok(acc.length === 1 && acc[0].args.attempt === 4);
+    m.panel.unmount();
+  } finally { mock.timers.reset(); }
+});
+
+test("n-R2: pergantian ketiga memulai jeda baru; timer lama tidak membuka Cocok lebih awal", async () => {
+  mock.timers.enable({ apis: ["setTimeout", "setInterval", "Date"], now: 1795949950000 });
+  try {
+    const m = await open();
+    m.ipc.emit(PAIRING, prompt({ attempt: 3 }));
+    m.ipc.emit(PAIRING, prompt({ attempt: 4 }));
+    mock.timers.tick(600);
+    m.ipc.emit(PAIRING, prompt({ attempt: 5 }));
+    mock.timers.tick(500); // timer attempt 4 jatuh tempo, attempt 5 belum
+    assert.equal(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled"), "true");
+    mock.timers.tick(500);
+    assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
+    m.panel.unmount();
+  } finally { mock.timers.reset(); }
+});

@@ -6,9 +6,9 @@ publish = false
 
 [build-dependencies]
 tauri-build = "2"
+serde_json = "1"
 
 [dependencies]
-base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2.13", features = ["tray-icon"] }
@@ -17,14 +17,19 @@ tauri-plugin-dialog = { version = "2.8.4", default-features = false, features = 
 tauri-plugin-global-shortcut = "2.4"
 tempfile = "3"
 tetituts = { path = ".." }
+platform-ble = { package = "tetituts-platform-ble", path = "../platform/ble", optional = true }
 zeroize = "1"
 
 [dev-dependencies]
 tauri = { version = "2.13", features = ["test", "tray-icon"] }
 
 [features]
-# Kait uji (K-9), bawaan mati. Penerusan ke platform/macos ditambahkan WS-40.
-dev-hooks = ["tetituts/dev-hooks"]
+# Kait uji (K-9), bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.
+dev-hooks = ["tetituts/dev-hooks", "platform-macos/dev-hooks"]
+# Backend Wayland eksperimental Linux (bawaan mati).
+wayland = ["platform-linux/wayland"]
+# Transport BLE eksperimental (bawaan mati; diisi WS-74).
+ble = ["dep:platform-ble"]
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }
@@ -34,4 +39,12 @@ keyring = { version = "3.6.3", features = ["windows-native"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }
-x11rb = { version = "0.13", features = ["xtest", "xinput", "xkb"] }
+platform-linux = { package = "tetituts-platform-linux", path = "../platform/linux" }
+
+[target.'cfg(target_os = "macos")'.dependencies.platform-macos]
+package = "tetituts-platform-macos"
+path = "../platform/macos"
+
+[target.'cfg(target_os = "windows")'.dependencies.platform-windows]
+package = "tetituts-platform-windows"
+path = "../platform/windows"

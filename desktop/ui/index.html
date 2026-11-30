@@ -1,119 +1,37 @@
 <!doctype html>
 <html lang="id">
-  <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Prototipe tata letak · Tetituts</title>
-    <link rel="stylesheet" href="legacy/style.css" />
-    <script defer src="legacy/geometry.js"></script>
-    <script defer src="legacy/editor.js"></script>
-    <script defer src="legacy/devices.js"></script>
-  </head>
-  <body>
-    <main>
-      <header>
-        <div>
-          <p id="app-label" class="eyebrow">TETITUTS · PROTOTIPE LOKAL</p>
-          <h1>Tata letak layar</h1>
-          <p id="map-help">
-            Susun monitor seperti di meja untuk melihat jalur perpindahan
-            kursor.
-          </p>
-        </div>
-        <span id="mode" class="badge">Data simulasi</span>
-      </header>
-      <section class="intro">
-        <div>
-          <h2>Susun layar</h2>
-          <p>
-            Seret monitor atau pilih dengan Tab lalu gunakan tombol panah.
-            Monitor pada PC yang sama bergerak bersama. Tekan Escape untuk
-            membatalkan gerakan yang sedang diseret.
-          </p>
-        </div>
-        <button id="identify" type="button">Identifikasi simulasi</button>
-        <button id="refresh" type="button" hidden>Muat ulang monitor</button>
-      </section>
-      <div class="workspace">
-        <div class="map-wrap">
-          <div id="map" class="map" aria-label="Peta monitor simulasi">
-            <svg id="routes" aria-hidden="true"></svg>
-            <div id="monitors"></div>
-          </div>
-        </div>
-        <aside>
-          <h2 id="device-title">Perangkat simulasi</h2>
-          <ul id="devices">
-            <li>
-              <span class="dot blue"></span>
-              <div>
-                <strong>PC utama</strong
-                ><small>Pengendali · monitor 1 dan 2</small>
-              </div>
-            </li>
-            <li>
-              <span class="dot purple"></span>
-              <div><strong>Laptop</strong><small>Monitor 3</small></div>
-            </li>
-            <li>
-              <span class="dot gray"></span>
-              <div>
-                <strong>Studio</strong><small>Monitor 4 · offline</small>
-              </div>
-            </li>
-          </ul>
-          <div id="route-legend" class="legend"><span></span> Jalur antar-PC yang aktif</div>
-          <p id="device-note" class="note">
-            Perangkat offline tetap berada di peta, tetapi jalurnya tidak aktif.
-            Identifikasi hanya menampilkan nomor di peta ini.
-          </p>
-        </aside>
-      </div>
-      <section id="peer-panel" class="peer-panel" hidden aria-labelledby="peer-title">
-        <h2 id="peer-title">Koneksi perangkat</h2>
-        <p class="note">Tukar sertifikat publik dan periksa sidik jari SHA-256 melalui saluran terpisah sebelum menghubungkan.</p>
-        <div class="peer-fields">
-          <label>Alamat jaringan <input id="peer-endpoint" autocomplete="off" placeholder="Penerima: alamat numerik · Pengendali: host:port" /></label>
-          <label>Sertifikat publik perangkat lain <textarea id="peer-certificate" rows="3" spellcheck="false"></textarea></label>
-          <label>Sidik jari SHA-256 perangkat lain <input id="peer-fingerprint" autocomplete="off" spellcheck="false" /></label>
-        </div>
-        <div class="peer-actions">
-          <button id="peer-identity" type="button">Identitas perangkat</button>
-          <button id="peer-receive" type="button">Terima kendali</button>
-          <button id="peer-connect" type="button">Hubungkan</button>
-          <button id="peer-stop" type="button">Hentikan</button>
-        </div>
-        <div class="peer-actions">
-          <label><input id="peer-announce" type="checkbox" /> Umumkan penerima di LAN</label>
-          <button id="peer-lan" type="button" aria-pressed="false">Cari di LAN</button>
-          <label id="peer-candidates-wrap" hidden>Perangkat ditemukan
-            <select id="peer-candidates"></select>
-          </label>
-        </div>
-        <p id="peer-lan-status" class="note" role="status"></p>
-        <div id="peer-own" hidden>
-          <label>Sertifikat publik perangkat ini <textarea id="peer-own-certificate" rows="3" readonly></textarea></label>
-          <label>Sidik jari SHA-256 perangkat ini <input id="peer-own-fingerprint" readonly /></label>
-        </div>
-        <p id="peer-status" class="note" role="status" aria-live="polite">Tidak terhubung.</p>
-        <div id="peer-pad" class="peer-pad" tabindex="0" role="application" aria-label="Area uji kendali" aria-describedby="peer-pad-help">Area uji kendali</div>
-        <p id="peer-pad-help" class="note">Saat terhubung sebagai pengendali, fokuskan area ini untuk menguji mouse dan keyboard. Tekan Escape untuk berhenti; sesi juga berhenti ketika fokus meninggalkan area.</p>
-      </section>
-      <div class="footer">
-        <div>
-          <p id="status" role="status" aria-live="polite">
-            Susunan aktif simulasi ditampilkan.
-          </p>
-          <p id="save-note" class="note">
-            Terapkan hanya menyimpan selama halaman terbuka. Validasi memakai
-            data simulasi, bukan monitor atau sesi kendali nyata.
-          </p>
-        </div>
-        <div class="actions">
-          <button id="cancel" type="button">Batal</button
-          ><button id="apply" class="primary" type="button">Terapkan</button>
-        </div>
-      </div>
-    </main>
-  </body>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tetituts</title>
+  <link rel="stylesheet" href="style/base.css">
+  <link rel="stylesheet" href="style/devices.css">
+  <link rel="stylesheet" href="style/layout.css">
+  <link rel="stylesheet" href="style/transfer.css">
+  <link rel="stylesheet" href="style/broadcast.css">
+  <link rel="stylesheet" href="style/connect.css">
+  <link rel="stylesheet" href="style/settings.css">
+</head>
+<body>
+  <nav class="shell-nav" aria-label="Navigasi utama">
+    <button type="button" data-nav="devices">Perangkat</button>
+    <button type="button" data-nav="onboarding">Mulai</button>
+    <button type="button" data-nav="layout">Tata letak</button>
+    <button type="button" data-nav="transfer">Berkas</button>
+    <button type="button" data-nav="broadcast">Siaran</button>
+    <button type="button" data-nav="connect">Sambung</button>
+    <button type="button" data-nav="settings">Pengaturan</button>
+  </nav>
+  <main class="shell-main">
+    <section data-panel="devices" aria-label="Perangkat"></section>
+    <section data-panel="onboarding" aria-label="Mulai" hidden></section>
+    <section data-panel="layout" aria-label="Tata letak" hidden></section>
+    <section data-panel="transfer" aria-label="Berkas" hidden></section>
+    <section data-panel="broadcast" aria-label="Siaran" hidden></section>
+    <section data-panel="connect" aria-label="Sambung" hidden></section>
+    <section data-panel="settings" aria-label="Pengaturan" hidden></section>
+  </main>
+  <div class="shell-notice" role="status" aria-live="polite" data-notice></div>
+  <script type="module" src="app.js"></script>
+</body>
 </html>

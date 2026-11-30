@@ -1,18 +1,25 @@
 //! Perintah status aplikasi dan izin OS (K-5): app_state, set_listening, set_controller, os_permissions_status, os_permissions_request.
 //!
-//! Kerangka perintah K-5 (WS-02). Semua perintah mengembalikan
-//! `Err(EngineError::not_available())` (code `belum_tersedia`) tanpa state dan tanpa
-//! efek samping; WS-40 mengganti badan fungsi dengan pemanggilan engine.
+//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan). Tiap perintah memakai
+//! `tauri::State<'_, Rt>` (`app_rt.rs`) dan diteruskan ke engine lewat `Rt::call`;
+//! perintah yang memanggil engine memakai `#[tauri::command(async)]` agar tidak
+//! memblokir thread utama. Berkas ini juga memegang pembantu bersama `cmd_*.rs`
+//! (`done`, `invalid`, `to_json`, `check_abs_path`) dan perangkat uji (`testkit`).
+//!
+//! `app_state` membaca snapshot `Rt::state()`; sebelum engine menerbitkan state
+//! pertama hasilnya `belum_tersedia`.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe
 //! argumen:
 //! - `on`: `bool`; `which`: `ports::PermKind` (snake_case: `post_events`, `listen_events`,
 //!   `accessibility`, `local_network`, `bluetooth`, `pasteboard`; nilai lain ditolak).
 //! - Hasil: `serde_json::Value` (`AppState`/`PermStatus` diserialisasi WS-40) atau `()`.
 
+use crate::app_rt::Rt;
+use serde::Serialize;
 use serde_json::Value;
-use tetituts::engine::api::EngineError;
-use tetituts::engine::api::SupportCell;
-use tetituts::ports::PermKind;
+use std::path::{Component, Path};
+use tetituts::engine::api::{codes, EngineCommand, EngineError, Reply, SupportCell};
+use tetituts::ports::{OsPermissions, PermKind};
 use tetituts::proto::Os;
 
 /// Matriks dukungan yang disematkan ke biner (K-7). Diteruskan ke
@@ -63,34 +70,220 @@ pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
     serde_json::from_str(SUPPORT_MATRIX_JSON)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-#[allow(unused_variables)]
-pub fn app_state() -> Result<Value, EngineError> {
-    Err(EngineError::not_available())
+// ---------------------------------------------------------------- pembantu bersama
+
+/// Argumen ditolak di batas IPC (`argumen_tidak_valid`); engine tidak dipanggil.
+pub(crate) fn invalid(message: impl Into<String>) -> EngineError {
+    EngineError::new(codes::INVALID_ARGUMENT, message)
 }
 
-#[tauri::command(rename_all = "snake_case")]
-#[allow(unused_variables)]
-pub fn set_listening(on: bool) -> Result<(), EngineError> {
-    Err(EngineError::not_available())
+/// `Reply` yang tidak cocok dengan perintahnya (bug engine/kontrak): `belum_tersedia`.
+pub(crate) fn unexpected() -> EngineError {
+    EngineError::new(codes::NOT_AVAILABLE, "balasan engine tak terduga")
 }
 
-#[tauri::command(rename_all = "snake_case")]
-#[allow(unused_variables)]
-pub fn set_controller(on: bool) -> Result<(), EngineError> {
-    Err(EngineError::not_available())
+/// Kirim perintah yang hasilnya `()` (`Reply::Done`).
+pub(crate) fn done(rt: &Rt, cmd: EngineCommand) -> Result<(), EngineError> {
+    match rt.call(cmd)? {
+        Reply::Done => Ok(()),
+        _ => Err(unexpected()),
+    }
 }
 
-#[tauri::command(rename_all = "snake_case")]
-#[allow(unused_variables)]
-pub fn os_permissions_status() -> Result<Value, EngineError> {
-    Err(EngineError::not_available())
+pub(crate) fn to_json<T: Serialize>(value: &T) -> Result<Value, EngineError> {
+    serde_json::to_value(value)
+        .map_err(|e| EngineError::new("galat_serialisasi", format!("gagal menyerialkan: {e}")))
 }
 
-#[tauri::command(rename_all = "snake_case")]
-#[allow(unused_variables)]
-pub fn os_permissions_request(which: PermKind) -> Result<(), EngineError> {
-    Err(EngineError::not_available())
+/// Jalur dari webview: tidak kosong, panjang <= 4096, tanpa NUL, absolut, tanpa `..`.
+pub(crate) fn check_abs_path(what: &str, path: &str) -> Result<(), EngineError> {
+    if path.is_empty() || path.len() > 4096 || path.contains('\0') {
+        return Err(invalid(format!(
+            "{what}: jalur kosong, terlalu panjang, atau berisi NUL"
+        )));
+    }
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Err(invalid(format!("{what}: jalur harus absolut")));
+    }
+    if p.components().any(|c| c == Component::ParentDir) {
+        return Err(invalid(format!("{what}: jalur tidak boleh memuat '..'")));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------- perintah
+
+/// `AppState` terakhir (snapshot jembatan event). Notice tertunda sejak start dipancarkan
+/// hanya untuk jendela utama: overlay `indicator` juga memanggil `app_state` dan tidak
+/// boleh menguras Notice sebelum webview utama mendengarkannya.
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn app_state<R: tauri::Runtime>(
+    window: tauri::Window<R>,
+    rt: tauri::State<'_, Rt>,
+) -> Result<Value, EngineError> {
+    if window.label() == crate::tray::MAIN_LABEL {
+        rt.flush_startup_notices();
+    }
+    snapshot(&rt)
+}
+
+fn snapshot(rt: &Rt) -> Result<Value, EngineError> {
+    let state = rt
+        .state()
+        .ok_or_else(|| EngineError::new(codes::NOT_AVAILABLE, "engine belum menerbitkan state"))?;
+    to_json(&state)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn set_listening(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
+    done(&rt, EngineCommand::SetListening(on))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn set_controller(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
+    done(&rt, EngineCommand::SetController(on))
+}
+
+/// Status izin OS terkini. Bila berbeda dari `last_state.os_permissions`, state
+/// diubah atomik lalu diterbitkan (`Rt::patch_state`) agar semua panel
+/// konsisten (review WS-50 n-10).
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn os_permissions_status(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
+    let status = rt.perms.status();
+    rt.patch_state(|state| {
+        let changed = state.os_permissions != status;
+        state.os_permissions = status;
+        changed
+    });
+    to_json(&status)
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn os_permissions_request(
+    rt: tauri::State<'_, Rt>,
+    which: PermKind,
+) -> Result<(), EngineError> {
+    rt.perms
+        .request(which)
+        .map_err(|e| EngineError::new("izin_os_gagal", format!("permintaan izin OS gagal: {e}")))
+}
+
+/// Perangkat uji bersama semua `cmd_*.rs`: engine tiruan (thread yang menjawab `Call`
+/// dan merekam `EngineCommand`), `Rt` dengan `emit` perekam dan izin OS palsu,
+/// didaftarkan di aplikasi tiruan.
+#[cfg(test)]
+pub(crate) mod testkit {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tauri::test::{mock_app, MockRuntime};
+    use tauri::Manager;
+    use tetituts::engine::api::{AppState, EngineHandle};
+    use tetituts::ports::PermStatus;
+
+    type Replier = Box<dyn Fn(&EngineCommand) -> Result<Reply, EngineError> + Send>;
+
+    pub struct FakePerms {
+        pub status: Mutex<PermStatus>,
+        pub requested: Mutex<Vec<PermKind>>,
+        pub fail: Mutex<bool>,
+    }
+
+    struct PermsAdapter(Arc<FakePerms>);
+
+    impl OsPermissions for PermsAdapter {
+        fn status(&self) -> tetituts::ports::PermStatus {
+            *self.0.status.lock().unwrap()
+        }
+        fn request(&self, which: PermKind) -> std::io::Result<()> {
+            if *self.0.fail.lock().unwrap() {
+                return Err(std::io::Error::other("ditolak"));
+            }
+            self.0.requested.lock().unwrap().push(which);
+            Ok(())
+        }
+    }
+
+    pub struct Harness {
+        pub app: tauri::App<MockRuntime>,
+        pub commands: Arc<Mutex<Vec<EngineCommand>>>,
+        pub events: Arc<Mutex<Vec<(String, Value)>>>,
+        pub perms: Arc<FakePerms>,
+    }
+
+    impl Harness {
+        /// Engine tiruan yang menjawab `Reply::Done` untuk semua perintah.
+        pub fn new() -> Self {
+            Self::with_reply(|_| Ok(Reply::Done))
+        }
+
+        pub fn with_reply(
+            f: impl Fn(&EngineCommand) -> Result<Reply, EngineError> + Send + 'static,
+        ) -> Self {
+            Self::build(Box::new(f), true)
+        }
+
+        /// Engine tiruan tanpa kait berbagi (WS-31 belum terpasang).
+        pub fn without_sharing() -> Self {
+            Self::build(Box::new(|_| Ok(Reply::Done)), false)
+        }
+
+        fn build(f: Replier, sharing: bool) -> Self {
+            let replier = f;
+            let (engine, rx) = EngineHandle::channel();
+            let commands = Arc::new(Mutex::new(Vec::new()));
+            let rec = commands.clone();
+            std::thread::spawn(move || {
+                for call in rx {
+                    rec.lock().unwrap().push(call.cmd.clone());
+                    let _ = call.reply.send(replier(&call.cmd));
+                }
+            });
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let ev = events.clone();
+            let perms = Arc::new(FakePerms {
+                status: Mutex::new(PermStatus::uniform(tetituts::ports::PermState::Granted)),
+                requested: Mutex::new(Vec::new()),
+                fail: Mutex::new(false),
+            });
+            let rt = Rt {
+                engine,
+                last_state: Arc::new(Mutex::new(None)),
+                perms: crate::app_rt::SharedPerms::new(Box::new(PermsAdapter(perms.clone()))),
+                emit: Arc::new(move |name, payload| {
+                    ev.lock().unwrap().push((name.to_string(), payload))
+                }),
+                profile_dir: std::env::temp_dir(),
+                sharing,
+                startup_notices: Default::default(),
+            };
+            let app = mock_app();
+            app.manage(rt);
+            Harness {
+                app,
+                commands,
+                events,
+                perms,
+            }
+        }
+
+        pub fn rt(&self) -> tauri::State<'_, Rt> {
+            self.app.state::<Rt>()
+        }
+
+        /// Perintah engine yang terekam sejauh ini.
+        pub fn sent(&self) -> Vec<EngineCommand> {
+            self.commands.lock().unwrap().clone()
+        }
+
+        /// State contoh dari fixture beku, dipasang sebagai snapshot terakhir.
+        pub fn set_state(&self) -> AppState {
+            let state: AppState =
+                serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+            *self.rt().last_state.lock().unwrap() = Some(state.clone());
+            state
+        }
+    }
 }
 
 #[cfg(test)]
@@ -175,16 +368,110 @@ mod tests {
     }
 
     #[test]
-    fn state_commands_are_not_available() {
-        assert_eq!(app_state().unwrap_err().code, "belum_tersedia");
-        assert_eq!(set_listening(true).unwrap_err().code, "belum_tersedia");
-        assert_eq!(set_controller(false).unwrap_err().code, "belum_tersedia");
-        assert_eq!(os_permissions_status().unwrap_err().code, "belum_tersedia");
+    fn app_state_serializes_last_snapshot_or_reports_unavailable() {
+        let h = testkit::Harness::new();
+        assert_eq!(snapshot(&h.rt()).unwrap_err().code, "belum_tersedia");
+        let state = h.set_state();
         assert_eq!(
-            os_permissions_request(PermKind::Accessibility)
-                .unwrap_err()
-                .code,
+            snapshot(&h.rt()).unwrap(),
+            serde_json::to_value(&state).unwrap()
+        );
+        assert!(h.sent().is_empty());
+    }
+
+    #[test]
+    fn toggles_are_forwarded() {
+        let h = testkit::Harness::new();
+        set_listening(h.rt(), true).unwrap();
+        set_controller(h.rt(), false).unwrap();
+        assert_eq!(
+            h.sent(),
+            vec![
+                EngineCommand::SetListening(true),
+                EngineCommand::SetController(false)
+            ]
+        );
+    }
+
+    #[test]
+    fn engine_errors_and_unexpected_replies_are_surfaced() {
+        let h = testkit::Harness::with_reply(|_| Err(EngineError::new("bukan_pengendali", "x")));
+        assert_eq!(
+            set_controller(h.rt(), true).unwrap_err().code,
+            "bukan_pengendali"
+        );
+        let h = testkit::Harness::with_reply(|_| Ok(Reply::Count { count: 1 }));
+        assert_eq!(
+            set_listening(h.rt(), true).unwrap_err().code,
             "belum_tersedia"
         );
+    }
+
+    #[test]
+    fn permissions_status_publishes_state_only_when_changed() {
+        use tetituts::ports::{PermState, PermStatus};
+        let h = testkit::Harness::new();
+        // tanpa snapshot: hanya mengembalikan status
+        let v = os_permissions_status(h.rt()).unwrap();
+        assert_eq!(
+            v,
+            serde_json::to_value(PermStatus::uniform(PermState::Granted)).unwrap()
+        );
+        assert!(h.events.lock().unwrap().is_empty());
+        // sama dengan snapshot: tidak ada event
+        let mut state = h.set_state();
+        *h.perms.status.lock().unwrap() = state.os_permissions;
+        os_permissions_status(h.rt()).unwrap();
+        assert!(h.events.lock().unwrap().is_empty());
+        // berbeda: snapshot diganti dan tetituts://state dipancarkan
+        let new = PermStatus::uniform(PermState::Denied);
+        assert_ne!(state.os_permissions, new);
+        *h.perms.status.lock().unwrap() = new;
+        let v = os_permissions_status(h.rt()).unwrap();
+        assert_eq!(v, serde_json::to_value(new).unwrap());
+        state.os_permissions = new;
+        assert_eq!(h.rt().state().unwrap(), state);
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "tetituts://state");
+        assert_eq!(events[0].1, serde_json::to_value(&state).unwrap());
+        assert!(h.sent().is_empty());
+    }
+
+    #[test]
+    fn permissions_request_goes_to_os_port_not_engine() {
+        let h = testkit::Harness::new();
+        os_permissions_request(h.rt(), PermKind::Accessibility).unwrap();
+        assert_eq!(
+            *h.perms.requested.lock().unwrap(),
+            vec![PermKind::Accessibility]
+        );
+        *h.perms.fail.lock().unwrap() = true;
+        assert_eq!(
+            os_permissions_request(h.rt(), PermKind::Bluetooth)
+                .unwrap_err()
+                .code,
+            "izin_os_gagal"
+        );
+        assert!(h.sent().is_empty());
+    }
+
+    #[test]
+    fn check_abs_path_rules() {
+        let abs = if cfg!(windows) { "C:\\a\\b" } else { "/a/b" };
+        assert!(check_abs_path("p", abs).is_ok());
+        for bad in [
+            "",
+            "rel/x",
+            "/a/../b",
+            "/a\0b",
+            &format!("/{}", "a".repeat(4096)),
+        ] {
+            assert_eq!(
+                check_abs_path("p", bad).unwrap_err().code,
+                "argumen_tidak_valid",
+                "{bad:?}"
+            );
+        }
     }
 }

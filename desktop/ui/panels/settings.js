@@ -108,6 +108,7 @@ export function mount(root, ctx) {
   line("auto_accept_files", "Terima file otomatis", "auto_accept_files", "checkbox", true);
   line("autostart", "Mulai saat masuk", "autostart", "checkbox");
   form.append(el("h3", {}, "Fitur eksperimental"));
+  form.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Perlu mulai ulang aplikasi agar perubahan fitur eksperimental berlaku."));
   for (const [k, label] of EXPERIMENTAL) row(k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");

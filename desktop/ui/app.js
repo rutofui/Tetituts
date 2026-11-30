@@ -18,8 +18,20 @@ export async function start(doc = globalThis.document) {
       drops.add(fn);
       return () => drops.delete(fn);
     },
-    notify(text) {
-      if (noticeEl) noticeEl.textContent = String(text);
+    // notify(text, { panel }): teks selalu tampil; bila ada panel, tombol "Buka" di wilayah notice
+    // (tidak merebut navigasi; hanya pairing_prompt yang memindahkan tab, lihat di bawah).
+    notify(text, opts) {
+      if (!noticeEl) return;
+      noticeEl.textContent = String(text); // di DOM nyata ini juga membuang tombol lama
+      const target = opts?.panel;
+      if (typeof target === "string" && sections[target]) {
+        const b = doc.createElement("button");
+        b.setAttribute("type", "button");
+        b.setAttribute("data-action", "notice-open");
+        b.textContent = "Buka";
+        b.addEventListener("click", () => show(target));
+        noticeEl.append(b);
+      }
     },
   };
 
@@ -63,6 +75,27 @@ export async function start(doc = globalThis.document) {
   const stopDrop = ipc.onFileDrop((paths) => {
     for (const fn of [...drops]) fn(paths);
   });
+
+  // K-15/K-18: permintaan pemasangan harus terlihat dari tab mana pun. Tab Perangkat dibuka lalu dialognya
+  // difokuskan (dialog dirender panel saat section masih tersembunyi, tempat focus() tidak berefek).
+  const focusDialog = () => {
+    const d = sections.devices?.querySelector('[role="dialog"]');
+    d?.focus?.();
+    return !!d;
+  };
+  const stopPairing = ipc.listen(ipc.EVENTS.pairing, (ev) => {
+    if (ev?.type !== "pairing_prompt") return;
+    show("devices");
+    if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
+  });
+  // Pesan engine ("belum tersedia" dsb.) tampil di wilayah notice.
+  const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
+    const msg = typeof ev === "string" ? ev : ev?.message;
+    if (msg) ctx.notify(msg);
+  });
+  // Notice awal (mis. folder penerimaan, tray) dipancarkan backend saat app_state pertama dari
+  // jendela ini: pendengarnya harus sudah terdaftar (listen Tauri asinkron).
+  await stopNotice.ready;
   // push dipanggil lewat subscribe saat start() memasang snapshot atau event.
   await state.start();
 
@@ -72,6 +105,8 @@ export async function start(doc = globalThis.document) {
     mounted,
     stop() {
       stopDrop();
+      stopPairing();
+      stopNotice();
       for (const p of Object.values(mounted)) p.unmount();
     },
   };

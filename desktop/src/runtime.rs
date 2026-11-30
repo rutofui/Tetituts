@@ -1,0 +1,565 @@
+//! Runtime desktop (WS-40): merakit engine (`tetituts::engine`) dengan adaptor per OS,
+//! penyimpanan berkas, dan jembatan `EngineEvent` -> webview (K-5). Menghasilkan `Rt`
+//! (`app_rt.rs`) yang didaftarkan ke Tauri lewat `app.manage`.
+//!
+//! Lapisan tipis dan dapat diuji tanpa Wry: [`build`] menerima semua bagian (`Parts`)
+//! sehingga tes memberi adaptor testkit, identitas dalam memori, dan `emit` perekam.
+//! [`start`] hanya mengumpulkan bagian nyata (direktori Tauri, keyring, adaptor OS).
+
+use crate::app_rt::{Emit, Rt, SharedPerms, EV_DIAGNOSIS, EV_LAYOUT_PREVIEW, EV_NOTICE};
+use crate::app_rt::{EV_PAIRING, EV_TRANSFER};
+use crate::profile::{Profile, ProfileDirs};
+use crate::store::FileStore;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+use tetituts::engine::api::{AppState, EngineCommand, EngineConfig, EngineEvent, Settings, Store};
+use tetituts::engine::{start_with, EngineEnv};
+use tetituts::identity::Identity;
+use tetituts::ports::Adapters;
+
+/// Kait yang dipanggil jembatan untuk tiap `AppState` baru (tray, pemutar skrip uji).
+pub type StateHook = Box<dyn FnMut(&AppState) + Send>;
+
+/// Kait yang dipanggil jembatan saat `PairingPrompt` tiba (memunculkan jendela utama).
+pub type PromptHook = Box<dyn FnMut() + Send>;
+
+/// Semua bagian yang dibutuhkan satu runtime.
+pub struct Parts {
+    pub cfg: EngineConfig,
+    pub identity: Identity,
+    pub adapters: Adapters,
+    pub store: Box<dyn Store>,
+    pub env: EngineEnv,
+    pub emit: Emit,
+    pub profile_dir: std::path::PathBuf,
+    pub on_state: Vec<StateHook>,
+}
+
+/// Jembatan event yang belum berjalan: dijalankan SETELAH `Rt` didaftarkan
+/// (`tray::on_state` boleh membaca `app.state::<Rt>()`).
+pub struct Bridge {
+    rt: Rt,
+    events: Receiver<EngineEvent>,
+    hooks: Vec<StateHook>,
+    on_prompt: Vec<PromptHook>,
+}
+
+impl Bridge {
+    /// Tambah kait `PairingPrompt` (dipanggil sebelum event diteruskan ke webview).
+    pub fn on_pairing_prompt(mut self, hook: PromptHook) -> Self {
+        self.on_prompt.push(hook);
+        self
+    }
+
+    /// Satu thread: `State` -> `Rt::publish_state` + kait; lainnya -> `emit` (K-5).
+    /// Berhenti sendiri saat engine berhenti (kanal event ditutup). Galat membuat thread
+    /// diteruskan ke pemanggil (`start` -> dialog fatal), bukan panik.
+    pub fn spawn(self) -> io::Result<JoinHandle<()>> {
+        let Bridge {
+            rt,
+            events,
+            mut hooks,
+            mut on_prompt,
+        } = self;
+        std::thread::Builder::new()
+            .name("tetituts-events".into())
+            .spawn(move || {
+                while let Ok(event) = events.recv() {
+                    let name = match &event {
+                        EngineEvent::State(state) => {
+                            rt.publish_state(state.clone());
+                            for hook in &mut hooks {
+                                hook(state);
+                            }
+                            continue;
+                        }
+                        EngineEvent::PairingPrompt { .. } => {
+                            // Jendela utama bisa tersembunyi (tray): kode dan tombol Cocok
+                            // harus terlihat di perangkat tujuan.
+                            for hook in &mut on_prompt {
+                                hook();
+                            }
+                            EV_PAIRING
+                        }
+                        EngineEvent::PairingResult { .. } => EV_PAIRING,
+                        EngineEvent::LayoutPreview { .. } => EV_LAYOUT_PREVIEW,
+                        EngineEvent::Transfer { .. } => EV_TRANSFER,
+                        EngineEvent::Diagnosis { .. } => EV_DIAGNOSIS,
+                        EngineEvent::Notice { .. } => EV_NOTICE,
+                    };
+                    if let Ok(payload) = serde_json::to_value(&event) {
+                        (rt.emit)(name, payload);
+                    }
+                }
+            })
+    }
+}
+
+/// Menjalankan engine dan membangun `Rt` + jembatan (belum berjalan).
+/// `adapters.permissions` dibungkus `SharedPerms`: engine dan perintah
+/// `os_permissions_*` memegang adaptor yang sama.
+pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
+    let Parts {
+        cfg,
+        identity,
+        adapters,
+        store,
+        env,
+        emit,
+        profile_dir,
+        on_state,
+    } = parts;
+    let Adapters {
+        sink,
+        source,
+        monitors,
+        clipboard,
+        session,
+        permissions,
+        power,
+        ble,
+    } = adapters;
+    let perms = SharedPerms::new(permissions);
+    let adapters = Adapters {
+        sink,
+        source,
+        monitors,
+        clipboard,
+        session,
+        permissions: Box::new(perms.clone()),
+        power,
+        ble,
+    };
+    let sharing = env.hooks.is_some();
+    let (engine, events) = start_with(cfg, identity, adapters, store, env)?;
+    let rt = Rt {
+        engine,
+        last_state: Arc::new(Mutex::new(None)),
+        perms,
+        emit,
+        profile_dir,
+        sharing,
+        startup_notices: Default::default(),
+    };
+    // Salinan untuk thread jembatan (semua bidang berbagi state yang sama).
+    let bridge_rt = Rt {
+        engine: rt.engine.clone(),
+        last_state: rt.last_state.clone(),
+        perms: rt.perms.clone(),
+        emit: rt.emit.clone(),
+        profile_dir: rt.profile_dir.clone(),
+        sharing,
+        startup_notices: Default::default(),
+    };
+    Ok((
+        rt,
+        Bridge {
+            rt: bridge_rt,
+            events,
+            hooks: on_state,
+            on_prompt: Vec::new(),
+        },
+    ))
+}
+
+/// Hentikan engine (melepas lease dan capture). Aman dipanggil berulang.
+pub fn shutdown(rt: &Rt) {
+    let _ = rt
+        .engine
+        .call_timeout(EngineCommand::Shutdown, Duration::from_secs(5));
+}
+
+/// Keluaran perintah yang tidak kosong (sudah di-trim).
+fn command_text(program: &str, args: &[&str]) -> Option<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (out.status.success() && !text.is_empty()).then_some(text)
+}
+
+/// Nama host tanpa domain (`Mac.lan`, `pc.local` -> `Mac`, `pc`).
+fn short_host(raw: &str) -> &str {
+    let raw = raw.trim();
+    raw.split('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw)
+}
+
+/// Nama komputer; cadangan "Tetituts". macOS: nama komputer pilihan pengguna
+/// (`scutil --get ComputerName`, mis. "MacBook Pro Ahmad"), bukan nama host jaringan.
+pub fn host_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Some(name) = command_text("/usr/sbin/scutil", &["--get", "ComputerName"]) {
+        return name;
+    }
+    ["HOSTNAME", "COMPUTERNAME"]
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .or_else(|| command_text("hostname", &[]))
+        .map(|raw| short_host(&raw).to_string())
+        .unwrap_or_else(|| "Tetituts".into())
+}
+
+/// `receive_dir` tersimpan di `settings.json` yang akan dipakai engine (aturan
+/// `effective_settings` engine: tersimpan dan tidak kosong menang atas bawaan profil).
+pub fn saved_receive_dir(settings: Option<Settings>) -> Option<PathBuf> {
+    settings
+        .map(|s| s.receive_dir)
+        .filter(|d| !d.as_os_str().is_empty())
+}
+
+/// Periksa folder penerimaan yang benar-benar dipakai engine. Mengembalikan
+/// `EngineConfig::receive_dir` dan Notice bila folder itu tidak dapat dipakai. Tidak fatal.
+/// - Ada folder tersimpan: hanya folder itu yang diperiksa; bawaan (mis. ~/Downloads, prompt
+///   TCC) tidak disentuh dan dikembalikan apa adanya (engine tidak memakainya). Bila rusak,
+///   engine tetap memakainya, jadi pesannya "akan gagal", bukan "dimatikan".
+/// - Tanpa folder tersimpan: bawaan disiapkan; bila gagal, `receive_dir` kosong (engine
+///   mematikan kemampuan terima berkas, kendali tetap jalan).
+pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Option<String>) {
+    let unusable = |dir: &Path, e: io::Error, what: &str| {
+        format!(
+            "Folder penerimaan {} tidak dapat dipakai ({:?}). {what}",
+            dir.display(),
+            e.kind()
+        )
+    };
+    match saved {
+        Some(dir) => {
+            let notice = crate::store::prepare_receive(&dir).err().map(|e| {
+                unusable(
+                    &dir,
+                    e,
+                    "Penerimaan berkas akan gagal sampai Anda memilih folder lain di Pengaturan.",
+                )
+            });
+            (default.to_path_buf(), notice)
+        }
+        None => match crate::store::prepare_receive(default) {
+            Ok(dir) => (dir, None),
+            Err(e) => (
+                PathBuf::new(),
+                Some(unusable(
+                    default,
+                    e,
+                    "Penerimaan berkas dimatikan; pilih folder lain di Pengaturan.",
+                )),
+            ),
+        },
+    }
+}
+
+/// Kode Notice folder penerimaan (khusus desktop, di luar `api::codes`).
+pub const NOTICE_RECEIVE_DIR: &str = "folder_penerimaan";
+
+/// Pesan dialog fatal saat start gagal (identitas di keyring, folder profil, engine).
+pub fn fatal_message(detail: &str) -> String {
+    format!(
+        "Tetituts tidak dapat dimulai.\n\n{detail}\n\nBila sistem meminta akses ke Keychain \
+         (penyimpanan kredensial), izinkan, lalu buka ulang Tetituts. Pastikan juga folder \
+         konfigurasi aplikasi dapat ditulis."
+    )
+}
+
+/// Potong ke paling banyak `max` byte pada batas karakter.
+fn clip(mut s: String, max: usize) -> String {
+    while s.len() > max {
+        s.pop();
+    }
+    s
+}
+
+/// `EngineConfig` dari profil. `host` = nama komputer; direktori sudah disiapkan pemanggil.
+pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> EngineConfig {
+    let name = clip(profile.device_name(host), tetituts::proto::MAX_NAME_BYTES);
+    let mut cfg = EngineConfig::new(
+        name,
+        profile.port,
+        profile.name.clone().unwrap_or_default(),
+        dirs.receive.clone(),
+        dirs.cache.clone(),
+    );
+    cfg.support = crate::cmd_state::support_matrix().unwrap_or_default();
+    cfg
+}
+
+/// Adaptor OS (K-8). `ble` selalu `None` (WS-74 mengisinya di balik fitur `ble`).
+#[allow(unused_variables)]
+pub fn os_adapters(profile: &Profile) -> io::Result<Adapters> {
+    let profile_name = profile.name.clone().unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let adapters = platform_macos::adapters(&platform_macos::AdapterOpts::new(profile_name));
+    #[cfg(target_os = "windows")]
+    let adapters = platform_windows::adapters(&platform_windows::AdapterOpts::new(profile_name));
+    #[cfg(target_os = "linux")]
+    let adapters = platform_linux::adapters(&platform_linux::AdapterOpts::new(profile_name));
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let adapters: io::Result<Adapters> = Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "OS tidak didukung",
+    ));
+    let mut adapters = adapters?;
+    adapters.ble = None;
+    Ok(adapters)
+}
+
+/// Titik masuk nyata: direktori profil dari Tauri, identitas dari keyring, adaptor OS
+/// (diganti testkit oleh kait uji bila `dev-hooks`), lalu `app.manage(Rt)` dan jembatan.
+pub fn start<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    profile: &Profile,
+    #[cfg(feature = "dev-hooks")] hooks: &crate::dev_hooks::DevHooksEnv,
+) -> Result<(), String> {
+    use tauri::{Emitter, Manager};
+    let path = app.path();
+    let dirs = profile.dirs(
+        &path.app_config_dir().map_err(|e| e.to_string())?,
+        &path.download_dir().map_err(|e| e.to_string())?,
+        &path.app_cache_dir().map_err(|e| e.to_string())?,
+    );
+    std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
+    let store = FileStore::new(&dirs.config).map_err(|e| format!("penyimpanan: {:?}", e.kind()))?;
+    // Folder yang sama dengan engine: settings.json menang atas bawaan profil (N-2).
+    let saved = saved_receive_dir(store.load().ok().and_then(|p| p.settings));
+    let (receive, receive_notice) = receive_or_notice(saved, &dirs.receive);
+    let dirs = ProfileDirs { receive, ..dirs };
+    let identity = crate::store::keyring_identity(&profile.keyring_account())?;
+    #[allow(unused_mut)]
+    let mut cfg = engine_config(profile, &host_name(), &dirs);
+    #[allow(unused_mut)]
+    let mut adapters = os_adapters(profile).map_err(|e| format!("adaptor OS: {e}"))?;
+    let mut on_state: Vec<StateHook> = Vec::new();
+    #[cfg(feature = "dev-hooks")]
+    if let Some(hook) = crate::dev_hooks::install(hooks, &mut adapters, &mut cfg)? {
+        on_state.push(hook);
+    }
+    let handle = app.clone();
+    on_state.push(Box::new(move |state| crate::tray::on_state(&handle, state)));
+    let emitter = app.clone();
+    let emit: Emit = Arc::new(move |name, payload| {
+        let _ = emitter.emit(name, payload);
+    });
+    // ---- TITIK PASANG WS-31 (satu-satunya tempat) ----
+    // Saat integrasi G3, ganti `None` dengan kait berbagi (KONTRAK WS-31, papan):
+    //   let settings = store.load().ok().and_then(|p| p.settings).unwrap_or_else(|| {
+    //       Settings::secure_defaults(cfg.name.clone(), cfg.port, cfg.receive_dir.clone())
+    //   });
+    //   Some(Box::new(tetituts::engine::sharing::Sharing::new(identity.fingerprint(), &cfg, &settings)))
+    // `Rt::sharing` = `hooks.is_some()`: selama `None`, keenam perintah berbagi membalas Notice
+    // + `belum_tersedia` tanpa memanggil engine (cmd_sharing.rs). Bila engine kelak memasang
+    // kaitnya sendiri (TIKET T1 WS-31), kait tetap harus dipasang di sini agar penanda menyala.
+    let sharing_hooks: Option<Box<dyn tetituts::engine::api::SharingHooks>> = None;
+    let env = EngineEnv {
+        hooks: sharing_hooks,
+        ..EngineEnv::default()
+    };
+    let (rt, bridge) = build(Parts {
+        cfg,
+        identity,
+        adapters,
+        store: Box::new(store),
+        env,
+        emit,
+        profile_dir: dirs.config.clone(),
+        on_state,
+    })
+    .map_err(|e| format!("engine gagal start: {e}"))?;
+    if let Some(message) = receive_notice {
+        rt.startup_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((NOTICE_RECEIVE_DIR, message));
+    }
+    app.manage(rt);
+    let shower = app.clone();
+    bridge
+        .on_pairing_prompt(Box::new(move || {
+            crate::tray::show_main(&shower, crate::tray::Raise::Prompt);
+        }))
+        .spawn()
+        .map_err(|e| format!("thread jembatan event: {e}"))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dirs() -> ProfileDirs {
+        ProfileDirs {
+            config: "/c".into(),
+            receive: "/r".into(),
+            cache: "/k".into(),
+        }
+    }
+
+    #[test]
+    fn engine_config_follows_the_profile() {
+        let p = crate::profile::parse_args([
+            "--profile".into(),
+            "Uji".into(),
+            "--port".into(),
+            "24900".into(),
+        ])
+        .unwrap();
+        let cfg = engine_config(&p, "Mac", &dirs());
+        assert_eq!(cfg.name, "Mac (uji)");
+        assert_eq!((cfg.port, cfg.profile.as_str()), (24900, "uji"));
+        assert_eq!(cfg.receive_dir, std::path::PathBuf::from("/r"));
+        assert!(!cfg.controller, "pengendali mati secara bawaan (K-7)");
+        assert!(!cfg.support.is_empty(), "matriks dukungan disematkan");
+        let default = engine_config(&Profile::default(), "Mac", &dirs());
+        assert_eq!(
+            (default.name.as_str(), default.profile.as_str()),
+            ("Mac", "")
+        );
+    }
+
+    #[test]
+    fn device_name_is_clipped_to_the_protocol_limit() {
+        let long = "x".repeat(200);
+        let cfg = engine_config(&Profile::default(), &long, &dirs());
+        assert_eq!(cfg.name.len(), tetituts::proto::MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn pairing_prompt_runs_the_show_hook_before_forwarding() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let rec = events.clone();
+        let rt = Rt {
+            engine: tetituts::engine::api::EngineHandle::disconnected(),
+            last_state: Default::default(),
+            perms: SharedPerms::new(Box::new(tetituts::testkit::GrantedPermissions::new())),
+            emit: Arc::new(move |name, _| rec.lock().unwrap().push(name.to_string())),
+            profile_dir: Default::default(),
+            sharing: false,
+            startup_notices: Default::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let shown = Arc::new(AtomicUsize::new(0));
+        let count = shown.clone();
+        let bridge = Bridge {
+            rt,
+            events: rx,
+            hooks: Vec::new(),
+            on_prompt: Vec::new(),
+        }
+        .on_pairing_prompt(Box::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        }));
+        tx.send(EngineEvent::PairingResult {
+            attempt: 1,
+            ok: false,
+            peer: None,
+            why: None,
+        })
+        .unwrap();
+        tx.send(EngineEvent::PairingPrompt {
+            attempt: 2,
+            name: "B".into(),
+            code: "123456".into(),
+            fingerprint: "ab".into(),
+            initiator: false,
+        })
+        .unwrap();
+        drop(tx);
+        bridge.spawn().unwrap().join().unwrap();
+        assert_eq!(shown.load(Ordering::SeqCst), 1, "hanya PairingPrompt");
+        assert_eq!(*events.lock().unwrap(), vec![EV_PAIRING, EV_PAIRING]);
+    }
+
+    #[test]
+    fn short_host_drops_the_network_domain() {
+        assert_eq!(short_host("Mac.lan\n"), "Mac");
+        assert_eq!(short_host("pc.local"), "pc");
+        assert_eq!(short_host("DESKTOP-1"), "DESKTOP-1");
+        assert_eq!(short_host(".x"), ".x");
+    }
+
+    #[test]
+    fn saved_receive_dir_follows_the_engine_rule() {
+        let mut s = Settings::secure_defaults("A", 24832, "/simpan".into());
+        assert_eq!(saved_receive_dir(Some(s.clone())), Some("/simpan".into()));
+        s.receive_dir = PathBuf::new();
+        assert_eq!(saved_receive_dir(Some(s)), None, "kosong = bawaan profil");
+        assert_eq!(saved_receive_dir(None), None, "belum ada settings.json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unusable_receive_dir_is_not_fatal_and_explains_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let locked = d.path().join("terkunci");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let bad = locked.join("Tetituts-b");
+        let healthy = d.path().join("pilihan");
+        let no_saved = receive_or_notice(None, &bad);
+        let saved_bad = receive_or_notice(Some(bad.clone()), &healthy);
+        let default_untouched = !healthy.exists();
+        let saved_ok = receive_or_notice(Some(healthy.clone()), &bad);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Tanpa folder tersimpan: bawaan rusak -> kosong (terima berkas mati) + Notice.
+        assert_eq!(no_saved.0, PathBuf::new());
+        assert!(no_saved.1.unwrap().contains("dimatikan"));
+        // Folder tersimpan rusak: engine tetap memakainya -> "akan gagal", bukan "dimatikan";
+        // bawaan tidak disentuh.
+        let msg = saved_bad.1.unwrap();
+        assert!(
+            msg.contains("akan gagal") && msg.contains("Tetituts-b"),
+            "{msg}"
+        );
+        assert!(!msg.contains("dimatikan"), "{msg}");
+        assert_eq!(saved_bad.0, healthy);
+        assert!(
+            default_untouched,
+            "bawaan tidak boleh disentuh bila ada folder tersimpan"
+        );
+        // Folder tersimpan sehat, bawaan (mis. ~/Downloads ditolak TCC) rusak: tanpa Notice palsu.
+        assert!(saved_ok.1.is_none(), "{:?}", saved_ok.1);
+        assert_eq!(
+            saved_ok.0, bad,
+            "cfg.receive_dir bawaan tidak dipakai engine"
+        );
+        // Bawaan sehat tanpa folder tersimpan: disiapkan.
+        let (ok, none) = receive_or_notice(None, &d.path().join("masuk"));
+        assert!(ok.is_dir() && none.is_none());
+    }
+
+    #[test]
+    fn fatal_message_names_the_cause_and_the_remedy() {
+        let m = fatal_message("Penyimpanan kredensial terkunci");
+        assert!(m.contains("Penyimpanan kredensial terkunci") && m.contains("Keychain"));
+    }
+
+    /// Nama perangkat macOS = nama komputer pilihan pengguna, lewat jalur absolut (bukan PATH).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_device_name_is_the_computer_name() {
+        let Some(name) = command_text("/usr/sbin/scutil", &["--get", "ComputerName"]) else {
+            return; // ComputerName belum diatur di mesin ini
+        };
+        assert_eq!(host_name(), name);
+    }
+
+    #[test]
+    fn host_name_is_never_empty() {
+        assert!(!host_name().is_empty());
+    }
+
+    #[test]
+    fn os_adapters_have_no_ble_and_do_not_fail() {
+        // Tidak memanggil engine; hanya merakit adaptor OS (komponen nol bila izin hilang).
+        let adapters = os_adapters(&Profile::default()).expect("adaptor OS");
+        assert!(adapters.ble.is_none());
+    }
+}
