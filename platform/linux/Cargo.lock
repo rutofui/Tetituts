@@ -1081,6 +1081,7 @@ version = "0.1.0"
 dependencies = [
  "ashpd",
  "reis",
+ "rustix 0.38.44",
  "tetituts",
  "wayland-client",
  "wayland-protocols",
