@@ -15,6 +15,11 @@ pub const FLAG_ALT: u64 = 1 << 19;
 pub const FLAG_META: u64 = 1 << 20;
 
 /// HID usage -> kode tuts virtual macOS; `None` bila tidak dipetakan.
+///
+/// Batasan injeksi: Mute/Volume (0x7f..=0x81) dan tuts media lain pada sebagian sistem
+/// diproses lewat event `NX_SYSDEFINED`, bukan `CGEventCreateKeyboardEvent`; kVK-nya tetap
+/// dipetakan (agar capture dua arah konsisten), tetapi injeksi keyboard biasa mungkin
+/// tidak mengubah volume. Tuts lain di sini diinjeksi sebagai event keyboard biasa.
 pub fn keycode(key: u16) -> Option<u16> {
     Some(match key {
         0x04..=0x1d => [
@@ -52,6 +57,7 @@ pub fn keycode(key: u16) -> Option<u16> {
         0x50 => 123,
         0x51 => 125,
         0x52 => 126,
+        0x53 => 71,
         0x54 => 75,
         0x55 => 67,
         0x56 => 78,
@@ -60,7 +66,12 @@ pub fn keycode(key: u16) -> Option<u16> {
         0x59..=0x61 => [83, 84, 85, 86, 87, 88, 89, 91, 92][(key - 0x59) as usize],
         0x62 => 82,
         0x63 => 65,
+        0x64 => 10,
         0x67 => 81,
+        0x68..=0x6f => [105, 107, 113, 106, 64, 79, 80, 90][(key - 0x68) as usize],
+        0x7f => 74,
+        0x80 => 72,
+        0x81 => 73,
         0xe0..=0xe7 => [59, 56, 58, 55, 62, 60, 61, 54][(key - 0xe0) as usize],
         _ => return None,
     })
@@ -106,7 +117,7 @@ pub fn mouse_button(button: u16) -> Option<(u32, u32, u32)> {
 }
 
 #[cfg(test)]
-mod tests {
+mod input_tests {
     use super::*;
 
     #[test]
@@ -136,7 +147,138 @@ mod tests {
                 assert_eq!(usage_for(i64::from(code)), Some(usage), "usage {usage:#x}");
             }
         }
-        assert_eq!(n, 100);
+        assert_eq!(n, 113);
+    }
+
+    /// Tabel independen: pasangan (usage HID halaman 0x07, kVK) ditulis tangan dari Events.h
+    /// dan HID Usage Tables; sengaja TIDAK dihasilkan dari `keycode`.
+    const EXPECTED: [(u16, u16); 113] = [
+        (0x04, 0),   // A kVK_ANSI_A
+        (0x05, 11),  // B kVK_ANSI_B
+        (0x06, 8),   // C kVK_ANSI_C
+        (0x07, 2),   // D kVK_ANSI_D
+        (0x08, 14),  // E kVK_ANSI_E
+        (0x09, 3),   // F kVK_ANSI_F
+        (0x0a, 5),   // G kVK_ANSI_G
+        (0x0b, 4),   // H kVK_ANSI_H
+        (0x0c, 34),  // I kVK_ANSI_I
+        (0x0d, 38),  // J kVK_ANSI_J
+        (0x0e, 40),  // K kVK_ANSI_K
+        (0x0f, 37),  // L kVK_ANSI_L
+        (0x10, 46),  // M kVK_ANSI_M
+        (0x11, 45),  // N kVK_ANSI_N
+        (0x12, 31),  // O kVK_ANSI_O
+        (0x13, 35),  // P kVK_ANSI_P
+        (0x14, 12),  // Q kVK_ANSI_Q
+        (0x15, 15),  // R kVK_ANSI_R
+        (0x16, 1),   // S kVK_ANSI_S
+        (0x17, 17),  // T kVK_ANSI_T
+        (0x18, 32),  // U kVK_ANSI_U
+        (0x19, 9),   // V kVK_ANSI_V
+        (0x1a, 13),  // W kVK_ANSI_W
+        (0x1b, 7),   // X kVK_ANSI_X
+        (0x1c, 16),  // Y kVK_ANSI_Y
+        (0x1d, 6),   // Z kVK_ANSI_Z
+        (0x1e, 18),  // 1 kVK_ANSI_1
+        (0x1f, 19),  // 2 kVK_ANSI_2
+        (0x20, 20),  // 3 kVK_ANSI_3
+        (0x21, 21),  // 4 kVK_ANSI_4
+        (0x22, 23),  // 5 kVK_ANSI_5
+        (0x23, 22),  // 6 kVK_ANSI_6
+        (0x24, 26),  // 7 kVK_ANSI_7
+        (0x25, 28),  // 8 kVK_ANSI_8
+        (0x26, 25),  // 9 kVK_ANSI_9
+        (0x27, 29),  // 0 kVK_ANSI_0
+        (0x28, 36),  // Enter kVK_Return
+        (0x29, 53),  // Escape kVK_Escape
+        (0x2a, 51),  // Backspace kVK_Delete
+        (0x2b, 48),  // Tab kVK_Tab
+        (0x2c, 49),  // Space kVK_Space
+        (0x2d, 27),  // Minus kVK_ANSI_Minus
+        (0x2e, 24),  // Equal kVK_ANSI_Equal
+        (0x2f, 33),  // [ kVK_ANSI_LeftBracket
+        (0x30, 30),  // ] kVK_ANSI_RightBracket
+        (0x31, 42),  // \ kVK_ANSI_Backslash
+        (0x33, 41),  // ; kVK_ANSI_Semicolon
+        (0x34, 39),  // ' kVK_ANSI_Quote
+        (0x35, 50),  // ` kVK_ANSI_Grave
+        (0x36, 43),  // , kVK_ANSI_Comma
+        (0x37, 47),  // . kVK_ANSI_Period
+        (0x38, 44),  // / kVK_ANSI_Slash
+        (0x39, 57),  // CapsLock kVK_CapsLock
+        (0x3a, 122), // F1 kVK_F1
+        (0x3b, 120), // F2 kVK_F2
+        (0x3c, 99),  // F3 kVK_F3
+        (0x3d, 118), // F4 kVK_F4
+        (0x3e, 96),  // F5 kVK_F5
+        (0x3f, 97),  // F6 kVK_F6
+        (0x40, 98),  // F7 kVK_F7
+        (0x41, 100), // F8 kVK_F8
+        (0x42, 101), // F9 kVK_F9
+        (0x43, 109), // F10 kVK_F10
+        (0x44, 103), // F11 kVK_F11
+        (0x45, 111), // F12 kVK_F12
+        (0x49, 114), // Insert kVK_Help
+        (0x4a, 115), // Home kVK_Home
+        (0x4b, 116), // PageUp kVK_PageUp
+        (0x4c, 117), // Delete kVK_ForwardDelete
+        (0x4d, 119), // End kVK_End
+        (0x4e, 121), // PageDown kVK_PageDown
+        (0x4f, 124), // Right kVK_RightArrow
+        (0x50, 123), // Left kVK_LeftArrow
+        (0x51, 125), // Down kVK_DownArrow
+        (0x52, 126), // Up kVK_UpArrow
+        (0x53, 71),  // Keypad NumLock/Clear kVK_ANSI_KeypadClear
+        (0x54, 75),  // Keypad / kVK_ANSI_KeypadDivide
+        (0x55, 67),  // Keypad * kVK_ANSI_KeypadMultiply
+        (0x56, 78),  // Keypad - kVK_ANSI_KeypadMinus
+        (0x57, 69),  // Keypad + kVK_ANSI_KeypadPlus
+        (0x58, 76),  // Keypad Enter kVK_ANSI_KeypadEnter
+        (0x59, 83),  // Keypad 1 kVK_ANSI_Keypad1
+        (0x5a, 84),  // Keypad 2 kVK_ANSI_Keypad2
+        (0x5b, 85),  // Keypad 3 kVK_ANSI_Keypad3
+        (0x5c, 86),  // Keypad 4 kVK_ANSI_Keypad4
+        (0x5d, 87),  // Keypad 5 kVK_ANSI_Keypad5
+        (0x5e, 88),  // Keypad 6 kVK_ANSI_Keypad6
+        (0x5f, 89),  // Keypad 7 kVK_ANSI_Keypad7
+        (0x60, 91),  // Keypad 8 kVK_ANSI_Keypad8
+        (0x61, 92),  // Keypad 9 kVK_ANSI_Keypad9
+        (0x62, 82),  // Keypad 0 kVK_ANSI_Keypad0
+        (0x63, 65),  // Keypad . kVK_ANSI_KeypadDecimal
+        (0x64, 10),  // Non-US \ kVK_ISO_Section
+        (0x67, 81),  // Keypad = kVK_ANSI_KeypadEquals
+        (0x68, 105), // F13 kVK_F13
+        (0x69, 107), // F14 kVK_F14
+        (0x6a, 113), // F15 kVK_F15
+        (0x6b, 106), // F16 kVK_F16
+        (0x6c, 64),  // F17 kVK_F17
+        (0x6d, 79),  // F18 kVK_F18
+        (0x6e, 80),  // F19 kVK_F19
+        (0x6f, 90),  // F20 kVK_F20
+        (0x7f, 74),  // Mute kVK_Mute
+        (0x80, 72),  // Volume Up kVK_VolumeUp
+        (0x81, 73),  // Volume Down kVK_VolumeDown
+        (0xe0, 59),  // Left Control kVK_Control
+        (0xe1, 56),  // Left Shift kVK_Shift
+        (0xe2, 58),  // Left Alt kVK_Option
+        (0xe3, 55),  // Left GUI kVK_Command
+        (0xe4, 62),  // Right Control kVK_RightControl
+        (0xe5, 60),  // Right Shift kVK_RightShift
+        (0xe6, 61),  // Right Alt kVK_RightOption
+        (0xe7, 54),  // Right GUI kVK_RightCommand
+    ];
+
+    #[test]
+    fn independent_table_pins_every_mapping() {
+        for (usage, code) in EXPECTED {
+            assert_eq!(keycode(usage), Some(code), "usage {usage:#x}");
+            assert_eq!(usage_for(i64::from(code)), Some(usage), "kVK {code}");
+        }
+        for usage in 0..=0xffu16 {
+            if !EXPECTED.iter().any(|&(u, _)| u == usage) {
+                assert_eq!(keycode(usage), None, "usage {usage:#x} tak boleh dipetakan");
+            }
+        }
     }
 
     #[test]
@@ -145,7 +287,8 @@ mod tests {
         assert_eq!(usage_for(-1), None);
         assert_eq!(usage_for(65536), None);
         assert_eq!(usage_for(65535), None);
-        assert_eq!(usage_for(10), None); // kVK_ISO_Section tidak dipetakan
+        assert_eq!(usage_for(10), Some(0x64)); // kVK_ISO_Section
+        assert_eq!(usage_for(127), None); // kode virtual tak dikenal
     }
 
     #[test]
