@@ -1,5 +1,4 @@
-//! Pustaka uji-diri (K-9, K-LAPORAN; fitur `dev-hooks`). BEKU setelah WS-01: WS-20/WS-21 mengisi
-//! `input.rs` dan `clipboard.rs` TANPA mengubah berkas ini maupun biner `tetituts-selftest`.
+//! Pustaka uji-diri input dan clipboard (K-9, K-LAPORAN, fitur `dev-hooks`).
 //!
 //! Dipakai biner `tetituts-selftest` dan biner desktop (WS-40) lewat `selftest::run`, di thread utama.
 //! Format laporan: `{"version":1,"mode":"<mode>","actions":[{"name","status":"pass|fail|skip","detail"}]}`

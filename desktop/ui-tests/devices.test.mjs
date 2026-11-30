@@ -40,9 +40,9 @@ test("peer dan kandidat fixture dirender", async () => {
   const m = await open();
   const p3 = q(m, `[data-peer="${P3}"]`), p2 = q(m, `[data-peer="${P2}"]`);
   assert.equal(p3.querySelector('[data-field="name"]').textContent, "PC Kantor");
-  assert.equal(p3.querySelector('[data-field="status"]').textContent, "Daring");
+  assert.equal(p3.querySelector('[data-field="status"]').textContent, "Terhubung");
   assert.match(p3.querySelector('[data-field="route"]').textContent, /LAN.*cepat/);
-  assert.equal(p2.querySelector('[data-field="status"]').textContent, "Luring");
+  assert.equal(p2.querySelector('[data-field="status"]').textContent, "Terputus");
   assert.match(p2.querySelector('[data-field="last_error"]').textContent, /koneksi ditolak/);
   assert.match(p3.querySelector('[data-field="caps"]').textContent, /Dapat dikendalikan/);
   assert.match(p3.querySelector('[data-field="focus"]').textContent, /siaran/);
@@ -71,6 +71,15 @@ test("state null/kosong aman dan update berulang tidak menggandakan", async () =
   assert.equal(qa(m, "[data-candidate]").length, 2);
   assert.equal(qa(m, '[data-action="pairing-open"]').length, 1);
   m.panel.unmount();
+});
+
+test("pintasan dari daftar kosong membuka Koneksi dan Pengaturan", async () => {
+  const targets = [];
+  const s = base(); s.peers = []; s.candidates = []; s.me.controller = false;
+  const m = await open(s, { show: (name) => targets.push(name) });
+  q(m, '[data-action="connect-address"]').click();
+  q(m, '[data-action="settings"]').click();
+  assert.deepEqual(targets, ["connect", "settings"]);
 });
 
 test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", async () => {
@@ -218,8 +227,9 @@ test("aksi peer memakai argumen K-5", async () => {
   const m = await open();
   const row = q(m, `[data-peer="${P3}"]`);
   const click = async (a) => { row.querySelector(`[data-action="${a}"]`).click(); await tick(); };
-  await click("connect"); await click("disconnect"); await click("focus");
-  assert.deepEqual(cmds(m, "peer_connect")[0].args, { peer: P3 });
+  q(m, `[data-peer="${P2}"] [data-action="connect"]`).click();
+  await click("disconnect"); await click("focus");
+  assert.deepEqual(cmds(m, "peer_connect")[0].args, { peer: P2 });
   assert.deepEqual(cmds(m, "peer_disconnect")[0].args, { peer: P3 });
   assert.deepEqual(cmds(m, "focus_set")[0].args, { target: { type: "peer", peer: P3 } });
   q(m, '[data-action="focus-local"]').click(); await tick();
@@ -239,7 +249,7 @@ test("aksi peer memakai argumen K-5", async () => {
   const sw = q(m, `[data-peer="${P3}"] [data-option="swap_ctrl_cmd"]`);
   sw.checked = false; sw.dispatch("change"); await tick();
   assert.deepEqual(cmds(m, "peer_set_options")[0].args, { peer: P3, auto_connect: true, swap_ctrl_cmd: false });
-  assert.match(q(m, `[data-peer="${P3}"] [data-field="their_perms"]`).textContent, /membaca clipboard/);
+  assert.match(q(m, `[data-peer="${P3}"] [data-field="their_perms"]`).textContent, /membaca papan klip/);
 });
 
 test("Pasangkan kandidat: ip, ble, tanpa alamat disabled", async () => {
@@ -258,16 +268,16 @@ test("Pasangkan kandidat: ip, ble, tanpa alamat disabled", async () => {
 test("bukan pengendali: petunjuk tampil dan reject bukan_pengendali", async () => {
   const s = base(); s.me.controller = false;
   const m = await open(s);
-  assert.match(q(m, '[data-hint="controller"]').textContent, /belum menjadi pengendali/);
-  assert.ok(q(m, `[data-peer="${P3}"] [data-action="connect"]`));
+  assert.match(q(m, '[data-hint="controller"]').textContent, /Aktifkan pengendali/);
+  assert.ok(q(m, `[data-peer="${P2}"] [data-action="connect"]`));
   const m2 = await open();
   assert.equal(q(m2, '[data-hint="controller"]').textContent, "");
   await remount(m2, base(), { peer_connect: () => { throw { code: "bukan_pengendali", message: "x" }; } });
-  q(m2, `[data-peer="${P3}"] [data-action="connect"]`).click();
+  q(m2, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await tick();
-  assert.match(q(m2, '[role="status"]').textContent, /Nyalakan peran pengendali/);
+  assert.match(q(m2, '[role="status"]').textContent, /Aktifkan pengendali/);
   await remount(m2, base(), { peer_connect: () => { throw { code: "lain", message: "Gagal total" }; } });
-  q(m2, `[data-peer="${P3}"] [data-action="connect"]`).click();
+  q(m2, `[data-peer="${P2}"] [data-action="connect"]`).click();
   await tick();
   assert.equal(q(m2, '[role="status"]').textContent, "Gagal total");
 });
@@ -315,7 +325,7 @@ test("kedaluwarsa dan percobaan habis: transisi dari jendela terbuka menampilkan
 test("fingerprint penuh ada di <details>; penjelasan pengendali hanya di pemrakarsa", async () => {
   const m = await open();
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
-  const det = q(m, "details");
+  const det = q(m, '[role="dialog"] details');
   assert.equal(det.querySelector('[data-field="fingerprint"]').textContent, "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890");
   assert.ok(det.querySelector("summary"));
   assert.match(q(m, '[data-field="controller_note"]').textContent, /dapat membaca data yang diteruskannya/);
@@ -376,11 +386,16 @@ test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", a
     mock.timers.tick(3000);
     assert.ok(q(m, '[data-action="pairing-close"]') === closeBtn, "tombol tidak boleh dibangun ulang");
     assert.match(q(m, '[data-field="countdown"]').textContent, /47 detik/);
+    const details = () => q(m, `[data-peer="${P3}"] details`);
+    assert.ok(!details().hasAttribute("open"));
+    details().setAttribute("open", "");
     const old = q(m, `[data-peer="${P3}"] [data-option="auto_connect"]`);
     old.closest = (sel) => (sel === "[data-peer]" ? q(m, `[data-peer="${P3}"]`) : null);
     m.root.ownerDocument.activeElement = old;
     focused.length = 0;
     m.panel.update(base());
+    assert.ok(details().hasAttribute("open"), "izin tetap terbuka setelah pembaruan perangkat");
+    assert.ok(!q(m, `[data-peer="${P2}"] details`).hasAttribute("open"));
     const fresh = q(m, `[data-peer="${P3}"] [data-option="auto_connect"]`);
     assert.ok(fresh !== old);
     assert.ok(focused.length === 1 && focused[0] === fresh);
@@ -402,14 +417,13 @@ async function withDom(fn) {
 }
 const TAB = (shift = false) => ({ key: "Tab", shiftKey: shift, flag: {}, preventDefault() { this.flag.p = true; } });
 
-test("M-1: pairing_prompt memanggil notify(teks, {panel:'devices'}); notify opsional", async () => {
+test("permintaan pemasangan ditampilkan di dialog tanpa pemberitahuan kedua", async () => {
   const seen = [];
   const m = await open(base(), { notify: (t, o) => seen.push([t, o]) });
   m.ipc.emit(PAIRING, prompt({ name: "PC Kantor" }));
-  assert.deepEqual(seen[0], ["Permintaan pemasangan dari PC Kantor. Buka tab Perangkat untuk mencocokkan kode.", { panel: "devices" }]);
   m.ipc.emit(PAIRING, prompt({ attempt: 4, name: "Laptop", initiator: true }));
-  assert.match(seen[1][0], /Pemasangan dengan Laptop.*tab Perangkat/);
-  assert.deepEqual(seen[1][1], { panel: "devices" });
+  assert.deepEqual(seen, []);
+  assert.match(q(m, '[data-field="peer_name"]').textContent, /Laptop/);
   const bare = await open(base(), { notify: undefined });
   bare.ipc.emit(PAIRING, prompt());
   assert.ok(q(bare, '[role="dialog"]'));
@@ -602,7 +616,7 @@ test("m-7: Tab dan Shift+Tab terkurung di dalam dialog", async () => {
     const m = await open();
     const doc = m.root.ownerDocument;
     m.ipc.emit(PAIRING, prompt());
-    const first = q(m, "summary"), last = q(m, '[data-action="pair-reject"]');
+    const first = q(m, '[role="dialog"] summary'), last = q(m, '[data-action="pair-reject"]');
     doc.activeElement = last;
     let e = TAB(); focused.length = 0; doc.dispatch("keydown", e);
     assert.ok(e.flag.p); assert.ok(focused.length === 1 && focused[0] === first);
@@ -623,8 +637,8 @@ test("n-9: izin dari lawan jelas arahnya", async () => {
   s.peers[0].their_perms = { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: true, files_receive: true };
   const m = await open(s);
   const t = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`).textContent;
-  assert.match(t, /mengirim berkas kepada Anda/);
-  assert.match(t, /menerima berkas dari Anda/);
+  assert.match(t, /menerima berkas yang dikirim perangkat itu/);
+  assert.match(t, /mengirim berkas ke perangkat itu/);
 });
 
 test("n-11: teks yang terlihat tidak memuat kata 'pairing'", async () => {
@@ -643,7 +657,7 @@ test("n-11: teks yang terlihat tidak memuat kata 'pairing'", async () => {
   walk(m.root);
   assert.deepEqual(bad, []);
   const w = await open();
-  assert.equal(q(w, '[id="dev-h-win"]').textContent, "Jendela pemasangan");
+  assert.equal(q(w, '[id="dev-h-win"]').textContent, "Pemasangan masuk");
 });
 
 // ---- perbaikan putaran 2 (review-WS-50-ulang-1): M-N1, M-N2, m-N3
@@ -686,7 +700,7 @@ test("M-N1: section terlihat, fokus di luar dialog: Tab dan Escape tidak bereaks
   await withDom(async (focused) => {
     const m = await open();
     m.ipc.emit(PAIRING, prompt());
-    m.doc.activeElement = q(m, `[data-peer="${P3}"] [data-action="connect"]`);
+    m.doc.activeElement = q(m, `[data-peer="${P2}"] [data-action="connect"]`);
     const t = TAB(); focused.length = 0; m.doc.dispatch("keydown", t);
     assert.ok(!t.flag.p, "Tab dari luar tidak ditarik ke dialog");
     assert.equal(focused.length, 0);

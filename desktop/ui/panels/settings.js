@@ -1,38 +1,17 @@
-// Panel "settings" (WS-53): pengaturan perangkat (K-5 settings_get/settings_set/pick_receive_dir, K-7).
-// Tidak pernah menyentuh global Tauri; semua lewat ctx.
+import { KEY_LABELS } from "../lib/keyboard.js";
 import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "./connect.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 const MODS = ["ctrl", "alt", "shift", "meta"];
-const MOD_LABEL = { ctrl: "Ctrl", alt: "Alt/Option", shift: "Shift", meta: "Meta/Cmd/Win" };
 const EXPERIMENTAL = [
-  ["drag_native", "Seret berkas native"],
-  ["ble", "Bluetooth (BLE)"],
+  ["drag_native", "Seret berkas antarperangkat"],
+  ["ble", "Bluetooth"],
   ["wayland", "Wayland"],
 ];
 
-// ---- Port JS dari ports::key_name_usage (kosakata W3C KeyboardEvent.code) ----
-const NAMED_KEYS = new Set([
-  "Enter", "Escape", "Backspace", "Tab", "Space", "Minus", "Equal", "BracketLeft", "BracketRight",
-  "Backslash", "Semicolon", "Quote", "Backquote", "Comma", "Period", "Slash", "CapsLock",
-  "PrintScreen", "ScrollLock", "Pause", "Insert", "Home", "PageUp", "Delete", "End", "PageDown",
-  "ArrowRight", "ArrowLeft", "ArrowDown", "ArrowUp",
-]);
-
-function keyKnown(name) {
-  if (typeof name !== "string") return false;
-  if (/^Key[A-Z]$/.test(name)) return true;
-  // Bentuk kanonis saja: tanpa nol di depan (F01, Digit+1 ditolak).
-  const n = /^Digit(0|[1-9])$/.exec(name);
-  if (n) return true;
-  const f = /^F([1-9]\d?)$/.exec(name);
-  if (f) return Number(f[1]) <= 24;
-  return NAMED_KEYS.has(name);
-}
-
 /** Port `Chord::is_valid`: key dikenal dan minimal satu modifier aktif. */
 export function chordValid(chord) {
-  return !!chord && keyKnown(chord.key) && MODS.some((m) => chord[m] === true);
+  return !!chord && KEY_LABELS.has(chord.key) && MODS.some((m) => chord[m] === true);
 }
 
 const utf8Len = (s) => new TextEncoder().encode(s).length;
@@ -46,7 +25,7 @@ export function validateSettings(s) {
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
   if (!Number.isInteger(port) || port < 1 || port > 65535) errors.port = "Port harus bilangan bulat 1 sampai 65535.";
-  if (!chordValid(s?.chord)) errors.chord = "Chord harus punya minimal satu modifier dan tuts yang dikenal (mis. Escape, KeyQ, F12).";
+  if (!chordValid(s?.chord)) errors.chord = "Pilih setidaknya satu tombol pengubah dan satu tombol utama.";
   return { ok: Object.keys(errors).length === 0, errors };
 }
 
@@ -71,49 +50,67 @@ export function mount(root, ctx) {
 
   // ---- DOM ----
   const form = el("div", { class: "settings-form" });
+  const group = (title) => {
+    const section = el("section");
+    section.append(el("h3", {}, title));
+    form.append(section);
+    return section;
+  };
   const errs = {};
   const controls = {};
   const supports = {};
-  const row = (key, label, control, withSupport, forId) => {
+  const row = (section, key, label, control, withSupport, forId) => {
     const r = el("div", { class: "settings-row" });
     const l = el("label", forId ? { for: forId } : {}, label);
     r.append(l, control);
     if (withSupport) { supports[key] = el("span", { class: "settings-support", "data-support": key }); r.append(supports[key]); }
     errs[key] = el("span", { class: "settings-error", "data-error": key, role: "alert" });
     r.append(errs[key]);
-    form.append(r);
+    section.append(r);
   };
   const input = (field, type, id = `settings-${field}`) => (controls[field] = el("input", { type, "data-field": field, id }));
   const checkbox = (field, id) => input(field, "checkbox", id);
-  const line = (key, label, field, type, withSupport) => row(key, label, input(field, type), withSupport, `settings-${field}`);
+  const line = (section, key, label, type, withSupport) => row(section, key, label, input(key, type), withSupport, `settings-${key}`);
 
-  line("name", "Nama perangkat", "name", "text");
-  line("port", "Port", "port", "number");
-  line("listening", "Terima koneksi", "listening", "checkbox");
-  line("controller", "Gunakan komputer ini sebagai pengendali", "controller", "checkbox", true);
-  const dirVal = el("span", { class: "settings-dir", "data-field": "receive_dir", id: "settings-receive_dir" });
-  const pick = el("button", { type: "button", "data-action": "pick-dir", "aria-label": "Pilih folder penerimaan" }, "Pilih folder");
-  const dirBox = el("span", {});
-  dirBox.append(dirVal, pick);
-  row("receive_dir", "Folder penerimaan", dirBox, false, "settings-receive_dir");
-  const chordBox = el("span", { class: "settings-chord" });
+  const device = group("Komputer ini");
+  line(device, "name", "Nama perangkat", "text");
+  line(device, "port", "Port koneksi", "number");
+  controls.port.setAttribute("min", "1");
+  controls.port.setAttribute("max", "65535");
+  line(device, "listening", "Terima koneksi masuk", "checkbox");
+  line(device, "autostart", "Buka Tetituts saat masuk", "checkbox");
+
+  const control = group("Mouse dan keyboard");
+  line(control, "controller", "Kendalikan perangkat lain", "checkbox", true);
+  const os = ctx.os ?? localOs();
+  const modLabels = { ctrl: "Ctrl", alt: os === "macos" ? "Option" : "Alt", shift: "Shift", meta: os === "macos" ? "Cmd" : os === "windows" ? "Win" : "Super" };
+  const chordBox = el("span", { class: "settings-chord", role: "group", "aria-label": "Pintasan kembali ke komputer ini" });
   for (const m of MODS) {
-    const lab = el("label", {}, MOD_LABEL[m]);
+    const lab = el("label");
     const cb = (controls[`chord_${m}`] = el("input", { type: "checkbox", "data-field": `chord_${m}`, id: `settings-chord_${m}` }));
-    lab.append(cb);
+    lab.append(cb, el("span", {}, modLabels[m]));
     chordBox.append(lab);
   }
-  chordBox.append((controls.chord_key = el("input", { type: "text", "data-field": "chord_key", id: "settings-chord_key", "aria-label": "Tuts chord", placeholder: "Escape" })));
-  row("chord", "Chord kembali ke lokal", chordBox, false, "settings-chord_key");
-  line("auto_accept_files", "Terima file otomatis", "auto_accept_files", "checkbox", true);
-  line("autostart", "Mulai saat masuk", "autostart", "checkbox");
-  form.append(el("h3", {}, "Fitur eksperimental"));
-  form.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Perlu mulai ulang aplikasi agar perubahan fitur eksperimental berlaku."));
-  for (const [k, label] of EXPERIMENTAL) row(k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
+  controls.chord_key = el("select", { "data-field": "chord_key", id: "settings-chord_key", "aria-label": "Tombol utama pintasan kembali" });
+  for (const [value, label] of KEY_LABELS) controls.chord_key.append(el("option", { value }, label));
+  chordBox.append(controls.chord_key);
+  row(control, "chord", "Pintasan kembali ke komputer ini", chordBox, false, "settings-chord_key");
+
+  const files = group("Berkas masuk");
+  const dirVal = el("output", { class: "settings-dir", "data-field": "receive_dir", id: "settings-receive_dir" });
+  const pick = el("button", { type: "button", "data-action": "pick-dir" }, "Pilih folder");
+  const dirBox = el("span", { class: "settings-folder" });
+  dirBox.append(dirVal, pick);
+  row(files, "receive_dir", "Folder tujuan", dirBox, false, "settings-receive_dir");
+  line(files, "auto_accept_files", "Terima berkas otomatis", "checkbox", true);
+
+  const experiments = group("Fitur eksperimental");
+  experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Setelah menyimpan, mulai ulang aplikasi untuk menerapkan perubahan ini."));
+  for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
   form.append(formErr, save);
-  root.replaceChildren(form);
+  root.replaceChildren(el("h2", {}, "Pengaturan"), form);
 
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
@@ -183,7 +180,7 @@ export function mount(root, ctx) {
   async function doSave() {
     if (saving) return;
     clearErrors();
-    if (!latest) { formErr.textContent = "Pengaturan belum dimuat; tidak bisa menyimpan."; return; }
+    if (!latest) { formErr.textContent = "Tunggu sampai pengaturan selesai dimuat."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
     const sent = new Set(touched); // R-2: suntingan selama invoke tetap ditandai
     const s = collect();

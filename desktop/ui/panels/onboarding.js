@@ -1,11 +1,11 @@
 // Panel "onboarding": status izin OS dan tombol minta izin. Semua lewat ctx.ipc.
 const PERMS = [
-  ["post_events", "Mengirim input (Posting Event)", "Dibutuhkan agar perangkat ini dapat menggerakkan mouse dan papan ketik saat dikendalikan."],
-  ["listen_events", "Memantau input (Input Monitoring)", "Dibutuhkan agar perangkat ini dapat menangkap mouse dan papan ketik saat mengendalikan perangkat lain."],
-  ["accessibility", "Aksesibilitas", "Dibutuhkan macOS untuk mengirim dan memantau input di aplikasi lain."],
-  ["local_network", "Jaringan Lokal", "Dibutuhkan untuk menemukan dan terhubung ke perangkat di jaringan yang sama."],
-  ["bluetooth", "Bluetooth", "Dibutuhkan untuk menemukan perangkat terdekat lewat Bluetooth."],
-  ["pasteboard", "Clipboard (Pasteboard)", "Dibutuhkan untuk menyinkronkan isi clipboard antarperangkat."],
+  ["post_events", "Kontrol mouse dan keyboard", "Meneruskan gerakan mouse dan ketikan dari perangkat lain ke komputer ini."],
+  ["listen_events", "Pemantauan input", "Membaca gerakan mouse dan ketikan Anda untuk mengendalikan perangkat lain."],
+  ["accessibility", "Aksesibilitas", "Memberi Tetituts akses ke kontrol aplikasi lain di macOS."],
+  ["local_network", "Jaringan lokal", "Menemukan dan menghubungkan komputer di jaringan yang sama."],
+  ["bluetooth", "Bluetooth", "Menemukan perangkat terdekat lewat Bluetooth."],
+  ["pasteboard", "Papan klip", "Menyinkronkan salinan teks dan berkas antarperangkat."],
 ];
 const LABEL = {
   granted: "Diizinkan",
@@ -15,7 +15,6 @@ const LABEL = {
   unknown: "Tidak diketahui",
 };
 
-const UNKNOWN_NOTE = "Status tidak dapat diperiksa otomatis. Periksa di Pengaturan Sistem bila ada masalah.";
 const BTN = { denied: "Izinkan", not_determined: "Minta izin" };
 
 export function mount(root, ctx) {
@@ -40,7 +39,7 @@ export function mount(root, ctx) {
   const list = el("ul", { class: "onb-list", "data-role": "list" });
   const actions = el("div", { class: "onb-actions" });
   const recheckBtn = el("button", { type: "button", "data-action": "recheck" }, "Periksa ulang");
-  actions.append(recheckBtn);
+  actions.append(heading, recheckBtn);
 
   function stateOf(k) {
     const v = perms?.[k];
@@ -72,22 +71,24 @@ export function mount(root, ctx) {
     const keepPerm = act?.closest?.("[data-perm]")?.getAttribute?.("data-perm");
     const keepAction = keepPerm ? act.getAttribute("data-action") : null;
     if (!perms || typeof perms !== "object") {
-      summary.textContent = "Menunggu status izin...";
+      summary.textContent = "Memuat status izin…";
       list.replaceChildren();
       return;
     }
-    let need = 0;
+    let need = 0, unknown = 0, granted = 0;
     const rows = PERMS.map(([k, name, why]) => {
       const s = stateOf(k);
       const btnText = BTN[s];
       if (btnText) need++;
+      if (s === "unknown") unknown++;
+      if (s === "granted") granted++;
       const li = el("li", { class: "onb-row", "data-perm": k });
-      li.append(
+      const info = el("div");
+      info.append(
         el("strong", { "data-role": "name" }, name),
-        el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, LABEL[s]),
         el("p", { "data-role": "why" }, why),
       );
-      if (s === "unknown") li.append(el("p", { "data-role": "note" }, UNKNOWN_NOTE));
+      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, LABEL[s]));
       if (btnText) {
         const b = el("button", {
           type: "button",
@@ -104,7 +105,10 @@ export function mount(root, ctx) {
       const again = list.querySelector(`[data-perm="${keepPerm}"]`)?.querySelector(`[data-action="${keepAction}"]`);
       if (again) again.focus();
     }
-    summary.textContent = need === 0 ? "Semua izin yang dibutuhkan sudah diberikan" : `${need} izin perlu perhatian`;
+    const notes = [];
+    if (need) notes.push(`${need} izin belum diberikan.`);
+    if (unknown) notes.push(`Periksa status ${unknown} izin di pengaturan sistem.`);
+    summary.textContent = notes.join(" ") || (granted ? `${granted} izin diberikan.` : "Sistem ini tidak memerlukan izin tersebut.");
   }
 
   recheckBtn.addEventListener("click", () => {
@@ -116,7 +120,7 @@ export function mount(root, ctx) {
     }, fail);
   });
 
-  root.replaceChildren(heading, summary, message, list, actions);
+  root.replaceChildren(actions, summary, message, list);
   perms = last_state = ctx.state?.get?.()?.os_permissions ?? null;
   render();
 

@@ -51,10 +51,6 @@
 //! mendaftarkannya), dan hanya mengirim `Response`/`Input` setelah kita memberi
 //! `Grant` (aktor sudah mendaftarkannya). Frame yang tiba untuk peer yang belum
 //! atau tidak lagi terdaftar DIBUANG oleh thread penerima (bukan galat).
-//!
-//! # Pemilik
-//! WS-30 F1 (satu Sonnet). Kerangka dibuat arsitek: tanda tangan di berkas ini
-//! TETAP; badan bertanda `todo!("WS-30 F1: session.rs")` dibuat pemilik.
 #![allow(dead_code)]
 
 use crate::control_session::Frame;

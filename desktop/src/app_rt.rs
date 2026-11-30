@@ -1,6 +1,5 @@
-//! Kontrak internal WS-40 (dipegang Opus WS-40, BEKU di dalam WS-40): state Tauri
-//! bersama antara `runtime.rs` (yang membangunnya), `cmd_*.rs`, `identify.rs`, dan
-//! `tray.rs` (yang memakainya lewat `tauri::State<'_, Rt>` / `app.state::<Rt>()`).
+//! State Tauri yang dibangun `runtime.rs` untuk perintah desktop, identifikasi
+//! monitor, dan tray. Akses melalui `tauri::State<'_, Rt>` atau `app.state::<Rt>()`.
 
 use serde_json::Value;
 use std::io;

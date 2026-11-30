@@ -160,7 +160,7 @@ test("benturan lewat panah ditolak: kembali ke draf valid, tanpa pratinjau", asy
   key(card(m.root, "self", "a"), "ArrowRight");
   assert.equal(card(m.root, "self", "a").getAttribute("data-x"), "0");
   assert.equal(m.root.querySelector("[data-status]").hasAttribute("data-error"), true);
-  assert.match(statusText(m.root), /Benturan/);
+  assert.match(statusText(m.root), /bertumpuk/);
   await tick(DEBOUNCE);
   assert.equal(m.previews.length, 0);
   button(m.root, "apply"); // tombol berlabel
@@ -205,7 +205,7 @@ test("konflik tak dikenal tetap ditampilkan generik; aksesibilitas dasar", async
   const r = twoDevs();
   r.conflicts = [{ type: "tipe_baru" }];
   const m = await boot({ reply: r });
-  assert.equal(conflictsShown(m.root)[0].textContent, "Konflik tata letak: tipe_baru.");
+  assert.equal(conflictsShown(m.root)[0].textContent, "Susunan monitor perlu diperiksa.");
   assert.equal(m.root.querySelector("[data-status]").getAttribute("aria-live"), "polite");
   for (const c of cards(m.root)) { assert.equal(c.getAttribute("tabindex"), "0"); assert.ok(c.getAttribute("aria-label")); }
   m.panel.unmount();

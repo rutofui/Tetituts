@@ -1,5 +1,4 @@
-//! Verifier dan konfigurasi rustls untuk D-07 (WS-10 sub-tugas 3 dan 4).
-//! Pemilik: WS-10/S4.
+//! Verifier dan konfigurasi rustls untuk koneksi tepercaya dan pemasangan (D-07).
 //!
 //! Semua verifier bersifat kustom (tidak pernah membangun `WebPkiClientVerifier`,
 //! F-12) dan membaca keadaan HIDUP (`TrustStore`, `PairAcceptGate`) pada setiap

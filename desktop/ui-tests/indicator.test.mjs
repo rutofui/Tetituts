@@ -32,6 +32,7 @@ test("none dan peer tak dikenal", () => {
   assert.equal(describe(null).kind, "none");
   assert.equal(describe({ ...base, controlled_by: { peer: "ab", broadcast: false } }).text, "Dikendalikan oleh perangkat lain");
   assert.equal(chordLabel({ ctrl: true, key: "KeyA" }), "Ctrl+A");
+  assert.equal(chordLabel({ alt: true, key: "ArrowLeft" }, true), "Option+Panah kiri");
 });
 
 test("mount: render dari app_state + event, tombol memanggil take_over", async () => {

@@ -1,18 +1,17 @@
 //! Subsistem berbagi (clipboard, transfer, clipboard-file, zona drop) lewat
-//! `engine::api::SharingHooks` (K-4). Pemilik G-3: WS-31 (lalu WS-76 di G-5).
+//! `engine::api::SharingHooks` (K-4).
 //!
 //! Susunan (WS-31):
 //! - `sharing.rs` (berkas ini): [`Sharing`] = koordinator. Melacak sesi per peer
 //!   (generasi `cx.binding(peer).generation()`), meneruskan kait ke bagian clipboard
 //!   (`clip`) dan transfer (`xfer`), menjembatani clipboard-file (`ClipReq`), dan
-//!   menerbitkan tampilan parsial `AppState.transfers`/`clipboard` (TIKET mod.rs T2).
+//!   menerbitkan tampilan parsial `AppState.transfers`/`clipboard`.
 //! - `sharing/clip.rs`: `ClipSync` (D-12) + pemantau clipboard + tulis clipboard OS.
 //! - `sharing/xfer.rs`: `TransferMgr` (D-13) + pekerja kanal data, parkir, relay.
 //!
-//! Selama engine belum meneruskan `Hello` (TIKET T3), peran peer memakai pembungkus
-//! lokal: `peer_is_controller = mine.control && !cx.is_controller()`; bila `Hello`
-//! tiba di `on_message`, klaimnya hanya boleh mempersempit (R-1) dan sesi clipboard
-//! disegarkan.
+//! Sebelum `Hello` tiba, peer dianggap pengendali jika izin `mine.control`
+//! aktif dan perangkat lokal bukan pengendali. Klaim dalam `Hello` hanya
+//! boleh mempersempit izin itu (R-1).
 
 mod clip;
 mod xfer;
@@ -43,7 +42,7 @@ struct Sess {
     given: (String, bool),
 }
 
-/// Kait berbagi produksi. Dibuat engine (`start_with`, TIKET mod.rs) atau tes.
+/// Kait berbagi clipboard dan berkas untuk sesi kendali aktif.
 pub struct Sharing {
     clip: clip::ClipPart,
     xfer: xfer::XferPart,

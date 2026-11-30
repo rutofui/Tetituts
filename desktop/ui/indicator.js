@@ -1,18 +1,15 @@
-// Overlay indikator (WS-40 butir 6). Jendela dibuat tray.rs; hanya memakai lib/ipc.js
-// (app_state, take_over, tetituts://state), tidak menyentuh __TAURI__ langsung.
 import { invoke, listen, EVENTS } from "./lib/ipc.js";
-
-const KEY_LABEL = { Escape: "Esc", Backquote: "`", Space: "Spasi" };
+import { KEY_LABELS } from "./lib/keyboard.js";
 
 /** Label chord untuk manusia, mis. "Ctrl+Option+Shift+Esc" (mac) atau "Ctrl+Alt+Shift+Esc". */
 export function chordLabel(chord, mac = false) {
   if (!chord?.key) return "";
-  const key = KEY_LABEL[chord.key] ?? chord.key.replace(/^(Key|Digit)/, "");
+  const key = KEY_LABELS.get(chord.key) ?? chord.key;
   const parts = [];
   if (chord.ctrl) parts.push("Ctrl");
   if (chord.alt) parts.push(mac ? "Option" : "Alt");
   if (chord.shift) parts.push("Shift");
-  if (chord.meta) parts.push(mac ? "Cmd" : "Win");
+  if (chord.meta) parts.push(mac ? "Cmd" : /linux/i.test(globalThis.navigator?.platform) ? "Super" : "Win");
   return [...parts, key].join("+");
 }
 
@@ -48,7 +45,7 @@ export function describe(state, mac = false) {
 export function render(doc, state, mac = false) {
   const v = describe(state, mac);
   const text = doc.getElementById("text");
-  text.textContent = v.text;
+  if (text.textContent !== v.text) text.textContent = v.text;
   // Overlay tidak bisa difokus, jadi tooltip hampir tak pernah muncul: petunjuk ditulis terlihat.
   const hint = doc.getElementById("hint");
   hint.textContent = v.hint;

@@ -1,27 +1,97 @@
-/* Gaya panel devices. */
-.dev-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-.dev-peer, .dev-cand { border: 1px solid #8886; border-radius: 8px; padding: 10px; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
-.dev-badge { border: 1px solid #8886; border-radius: 10px; padding: 0 8px; font-size: 0.85em; }
-.dev-error { color: #b3261e; }
-.dev-hint { font-size: 0.9em; opacity: 0.85; }
-.dev-hint[hidden] { display: none; }
-.dev-status { min-height: 1.2em; }
-.dev-actions { display: flex; gap: 6px; flex-wrap: wrap; width: 100%; }
-.dev-perms, .dev-options { width: 100%; border: 1px solid #8884; border-radius: 6px; }
-.dev-check { display: flex; gap: 6px; align-items: center; }
-.dev-section button { font: inherit; padding: 3px 10px; border: 1px solid #8886; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
-.dev-section button:disabled { opacity: 0.5; cursor: not-allowed; }
-.dev-backdrop { position: fixed; inset: 0; background: #0006; z-index: 9; }
-.dev-dialog { position: fixed; inset: 10% 20%; overflow: auto; padding: 16px; border: 2px solid #8888; border-radius: 10px; background: Canvas; color: CanvasText; z-index: 10; }
-.dev-code { font-size: 2.4em; letter-spacing: 0.25em; font-variant-numeric: tabular-nums; font-weight: 600; margin: 8px 0; }
-.dev-dialog button { font: inherit; padding: 4px 12px; border: 1px solid #8886; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+.dev-list, .onb-list { list-style: none; padding: 0; margin: 0; }
+.dev-section { margin-block: 26px; }
+.dev-list-heading, .onb-actions, .dev-controller, .dev-section[data-section="pairing-window"] {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.dev-list-heading { margin: 0; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+.dev-list-heading h3, .onb-actions h2, .dev-section[data-section="pairing-window"] h3 { margin: 0; }
+.dev-empty { margin: 0; padding: 18px 0; color: var(--muted); }
 
-/* Blok onboarding: dipakai panel onboarding (onboarding.js tidak punya css sendiri). */
-.onb-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
-.onb-row { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; border: 1px solid #8886; border-radius: 8px; padding: 8px 10px; }
-.onb-state { font-weight: 600; }
-.onb-state[data-state="granted"] { color: #1b7a3a; }
-.onb-state[data-state="denied"] { color: #b3261e; }
-.onb-state[data-state="not_determined"] { color: #9a6700; }
-.onb-state[data-state="not_applicable"], .onb-state[data-state="unknown"] { opacity: 0.7; }
-.onb-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.dev-peer, .dev-cand {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  align-items: center;
+  gap: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  padding: 16px 0;
+}
+.dev-info { overflow-wrap: anywhere; }
+.dev-meta, .dev-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  align-items: center;
+}
+.dev-meta, .dev-details > p, .dev-hint, .dev-empty, .dev-section[data-section="pairing-window"] p {
+  color: var(--muted);
+}
+.dev-meta { font-size: .88em; margin-top: 3px; }
+.dev-meta [data-online="true"] { color: var(--accent); }
+.dev-meta [data-field="address"], .dev-code { font-family: ui-monospace, monospace; }
+.dev-details { grid-column: 1 / -1; }
+.dev-details > summary, .dev-dialog summary { width: fit-content; cursor: pointer; font-size: .91em; color: var(--accent); }
+.dev-details > p, .dev-dialog p { margin-block: 10px; }
+.dev-details .dev-actions { margin-top: 12px; }
+.dev-details .dev-perms, .dev-dialog fieldset { padding: 10px 14px; margin: 12px 0; border: 1px solid var(--line); }
+.dev-details legend, .dev-dialog legend { font-weight: 600; padding-inline: 4px; }
+.dev-check { display: flex; gap: 8px; align-items: baseline; padding-block: 3px; }
+.dev-check input { flex: none; }
+.dev-options { display: flex; flex-wrap: wrap; gap: 4px 18px; }
+.dev-status:not(:empty), .dev-controller { margin: 12px 0; }
+.dev-status:empty, .dev-hint[hidden], .dev-section[hidden] { display: none; }
+.dev-controller { border-inline-start: 2px solid var(--accent); padding-inline-start: 12px; }
+.dev-controller span { flex: 1 1 250px; }
+.dev-error { color: var(--danger); margin: 4px 0 0; }
+.dev-section[data-section="pairing-window"] { background: var(--soft); padding: 16px; }
+.dev-section[data-section="pairing-window"] > div { flex: 1 1 240px; }
+.dev-section[data-section="pairing-window"] p { margin: 4px 0 0; }
+
+.dev-backdrop { position: fixed; inset: 0; background: #111b2c66; z-index: 9; }
+.dev-dialog {
+  box-sizing: border-box;
+  position: fixed;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(480px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 22px;
+  z-index: 10;
+}
+.dev-dialog h3 { margin: 0; }
+.dev-dialog code { overflow-wrap: anywhere; }
+.dev-dialog .dev-code { font-size: 2.2em; letter-spacing: .14em; color: var(--accent); }
+.dev-dialog .dev-actions { margin-top: 18px; }
+.dev-dialog [aria-disabled="true"] { opacity: .55; }
+
+.onb-actions { margin-bottom: 14px; }
+.onb-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 9em 6.75em;
+  align-items: center;
+  gap: 6px 16px;
+  border-top: 1px solid var(--line);
+  padding: 16px 0;
+}
+.onb-row button { justify-self: end; }
+.onb-row p { margin: 3px 0 0; }
+.onb-row p, .onb-state { font-size: .9em; color: var(--muted); }
+.onb-state[data-state="granted"] { color: var(--accent); }
+.onb-state[data-state="denied"] { font-weight: 600; color: var(--ink); }
+[data-panel="onboarding"] [data-role="message"]:empty { display: none; }
+
+@media (max-width: 760px) {
+  .onb-row { grid-template-columns: minmax(0, 1fr) auto; }
+  .onb-row > div { grid-column: 1 / -1; }
+  .onb-row button { grid-column: 2; }
+  .dev-peer, .dev-cand { grid-template-columns: minmax(0, 1fr); justify-items: start; }
+}

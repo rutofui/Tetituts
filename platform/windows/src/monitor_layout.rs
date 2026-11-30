@@ -405,8 +405,8 @@ pub fn dedupe_ids(monitors: &mut [PhysicalMonitor]) {
     }
 }
 
-/// KONTRAK INTERNAL WS-70 (Opus; dipakai `inject`, `capture`, `cursor`): titik di ruang logis
-/// (keluaran [`arrange`]) → piksel fisik desktop virtual. Monitor logis yang memuat titik dipetakan
+/// Titik di ruang logis (keluaran [`arrange`]) → piksel fisik desktop virtual.
+/// Monitor logis yang memuat titik dipetakan
 /// proporsional ke persegi fisiknya; `None` bila titik di luar semua monitor.
 pub fn to_physical(physical: &[PhysicalMonitor], x: i32, y: i32) -> Option<(i32, i32)> {
     let logical = arranged(physical);
@@ -442,8 +442,8 @@ fn arranged(physical: &[PhysicalMonitor]) -> Vec<MonitorInfo> {
     logical
 }
 
-/// KONTRAK INTERNAL WS-70 (Opus, Perbaikan 1 n-1): [`to_logical`] dengan `logical = arrange(physical)`
-/// yang sudah dihitung pemanggil (indeks sejajar), agar callback hook tidak menyusun ulang per event.
+/// Seperti [`to_logical`], tetapi pemanggil menyediakan `logical = arrange(physical)`
+/// dengan indeks sejajar agar callback hook tidak menyusun ulang monitor tiap event.
 pub fn to_logical_in(
     physical: &[PhysicalMonitor],
     logical: &[MonitorInfo],

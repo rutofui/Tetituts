@@ -1,5 +1,4 @@
-//! Tipe API engine (K-4) dan bentuk IPC (K-5). Ditulis WS-00 (S5), dibuktikan
-//! WS-04, lalu beku. Pemilik berikutnya: WS-30 (aktor engine di `mod.rs`).
+//! Tipe API engine (K-4) dan bentuk IPC (K-5).
 //!
 //! Aturan serialisasi K-5 untuk semua tipe yang melintasi IPC: nama bidang
 //! `snake_case`; enum bertanda `{ "type": "<varian_snake_case>", ... }`;
@@ -7,11 +6,8 @@
 //! [`hexid`]; `u64` ukuran/penghitung = angka JSON (< 2^53); tipe proto yang
 //! externally tagged (postcard) dibungkus tipe view di sini.
 //!
-//! Tafsiran yang dipilih (K-4/K-5 ambigu), semuanya boleh diubah Opus:
-//! - `attempt` dan `req` adalah penghitung `u64` (angka JSON, selalu < 2^53,
-//!   sudah dites), bukan pengenal buram; engine menerbitkannya berurutan dari 1.
-//!   Ini PENGECUALIAN SADAR terhadap kalimat K-5 "pengenal buram selalu string"
-//!   (K-D4); `OfferId`/`DeviceId` tetap string hex.
+//! - `attempt` dan `req` adalah penghitung `u64` yang diterbitkan berurutan
+//!   dari 1 dan dikirim sebagai angka JSON (< 2^53).
 //! - Varian `Reply` bermuatan memakai bidang bernama (`Attempt { attempt }`,
 //!   `Offer { offer }`) agar bentuk bertanda `type` sah; `Reply::Count` ditambah
 //!   (aditif) untuk `identify_monitors -> { count }`.

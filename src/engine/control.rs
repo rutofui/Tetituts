@@ -28,7 +28,7 @@
 //! TIDAK pernah memanggil aktor secara sinkron dan aktor TIDAK pernah menunggu
 //! thread ini (semua kiriman tidak memblokir).
 //!
-//! # Aturan penting yang ditemukan saat desain (JANGAN dilanggar)
+//! # Aturan sesi kendali
 //!
 //! 1. **`LeaseEnded` setelah `end()`.** `ControllerLease::end` pada lease aktif
 //!    mengirim `End` lalu langsung `Idle`; `LeaseEnded { Released }` yang datang
@@ -37,9 +37,7 @@
 //!    terburuk (D-05 butir 2, aturan perilaku 4). Maka thread pengendali mencatat
 //!    `ending: Option<(SessionId, req)>` per peer saat memanggil `end` pada lease
 //!    aktif, dan MENYINTESIS `RouterIn::Lease { Ended(why) }` ketika
-//!    `LeaseItem::Msg(LeaseEnded { id })` dengan `id` itu tiba. Tanpa ini tes
-//!    "waktu pindah A -> B jauh di bawah masa lease" gagal. (Dicatat juga sebagai
-//!    tiket saran untuk `control_session.rs`.)
+//!    `LeaseItem::Msg(LeaseEnded { id })` dengan `id` itu tiba.
 //! 2. **Satu sumber `seq`.** Produksi memakai `MuxHandle::send_input(lease_id,
 //!    input)` (mux memberi `seq`); `ControllerLease::input_frame` TIDAK dipakai.
 //! 3. **`Grant` terlambat.** Ditangani `ControllerLease` (menjawab `End`, tidak
@@ -73,12 +71,6 @@
 //!    mengakhiri lease Broadcast juga; monitor terpilih (`LeasePurpose::Broadcast
 //!    { monitor }`) disimpan thread tujuan dan dipakai [`resolve_broadcast_input`]
 //!    sebagai `apply` untuk `TargetLease::on_frame` (galat -> lease berakhir `Error`).
-//!
-//! # Pemilik
-//! WS-30 F1 (satu Sonnet). Tanda tangan di berkas ini TETAP; semua badan fungsi sudah diisi.
-//! Fungsi murni di bawah ([`grant_policy`], [`resolve_broadcast_input`],
-//! [`force_reason_for_suppress_error`], [`controlling_flag`]) sudah diisi dan
-//! dites arsitek.
 #![allow(dead_code, unused_variables)]
 
 use super::EvTx;
@@ -112,10 +104,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Jeda grant setelah pengguna menekan "Ambil alih" di tujuan (aturan plan
-/// "jeda setelah ambil alih"). Nilai plan tidak ada: 2 detik adalah usulan
-/// arsitek (lihat "Pertanyaan untuk Opus" di dokumen desain); dapat ditimpa
-/// lewat `EngineEnv`.
+/// Jeda bawaan sebelum tujuan boleh memberi lease lagi setelah "Ambil alih".
+/// Dapat diatur lewat `EngineEnv::takeover_pause`.
 pub(crate) const TAKEOVER_PAUSE: Duration = Duration::from_secs(2);
 
 /// Selang `retry_releases` selagi ada tuts yang gagal dilepas (thread tujuan).

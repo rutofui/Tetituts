@@ -5,8 +5,7 @@
 //! Tag 1–5 = frame lease (`control_session`), 6 = `Msg` (satu [`Message`]
 //! ter-encode postcard, ≤ 16 KiB), 7 = `Part` (potongan pesan logis besar).
 //!
-//! Tipe di bawah adalah bentuk kontrak (ditulis WS-00, dibuktikan WS-04, lalu
-//! beku). Nama dan tipe bidang publik tidak berubah tanpa prosedur perubahan
+//! Nama dan tipe bidang publik tidak berubah tanpa prosedur perubahan
 //! kontrak. Batas bidang (`MAX_*` di bawah) ditegakkan decoder SEBELUM memori
 //! dipesan (lihat "Batas sebelum alokasi" di K-2).
 //!

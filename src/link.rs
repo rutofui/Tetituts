@@ -1,5 +1,4 @@
-//! Tautan non-blocking dan mux (K-3, fitur `net`). Tipe ditulis WS-00 tanpa
-//! implementasi; dibuktikan WS-04, diisi WS-12 (G-1).
+//! Tautan non-blocking dan mux (K-3, fitur `net`).
 //!
 //! Aturan `Mux` (mengikat WS-12): satu `mio::Poll` dan **satu** `mio::Waker`
 //! per mux (F-12). Antrean keluar `MuxHandle` dan `DuplexIo` non-soket

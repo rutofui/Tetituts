@@ -1,16 +1,52 @@
-/* Gaya panel layout (WS-51). Status tidak hanya lewat warna: garis putus = offline, lencana teks. */
-[data-panel="layout"] .layout-toolbar { display: flex; gap: 8px; margin: 8px 0; }
-[data-panel="layout"] button { font: inherit; padding: 4px 10px; cursor: pointer; }
-[data-panel="layout"] button[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
-[data-panel="layout"] [data-status][data-error] { font-weight: 600; }
-[data-panel="layout"] [data-status][data-error]::before { content: "Peringatan: "; }
-.layout-map { position: relative; width: 100%; height: 420px; overflow: hidden; border: 1px solid #8886; border-radius: 8px; background: #8881; touch-action: none; user-select: none; }
+.layout-hint { margin: -8px 0 16px; color: var(--muted); max-width: 62ch; }
+.layout-map {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: clamp(235px, 38vh, 420px);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: radial-gradient(var(--line) 1px, transparent 1px) var(--soft);
+  background-size: 16px 16px;
+  touch-action: none;
+  user-select: none;
+}
+.layout-empty { padding: 4px 8px; background: var(--soft); color: var(--muted); }
 .layout-monitors, .layout-routes { position: absolute; inset: 0; }
 .layout-routes { pointer-events: none; }
-.layout-card { position: absolute; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 4px 6px; border: 2px solid #4a6; border-radius: 6px; background: #4a62; color: inherit; text-align: left; cursor: grab; }
-.layout-card:focus-visible { outline: 3px solid #36f; outline-offset: 2px; }
-.layout-card.offline { border-style: dashed; opacity: 0.7; }
-.layout-card.collision { border-width: 4px; border-color: #d33; background: #d332; }
-.layout-card [data-badge] { font-size: 0.75em; padding: 0 4px; border: 1px solid currentColor; border-radius: 4px; }
-.layout-route { position: absolute; background: #22a77a; border-radius: 3px; }
-[data-panel="layout"] [data-conflicts] li::marker { content: "! "; }
+.layout-card {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 2px;
+  overflow: hidden;
+  min-width: 0;
+  padding: 4px 8px;
+  border: 2px solid var(--accent);
+  border-radius: 3px;
+  background: var(--surface);
+  color: var(--ink);
+  text-align: start;
+  cursor: grab;
+}
+.layout-card:active { cursor: grabbing; }
+.layout-card strong, .layout-card small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.layout-card small { color: var(--muted); }
+.layout-card.offline { border-style: dashed; }
+.layout-card.collision { border-color: var(--danger); }
+.layout-card [data-badge] { font-size: .76rem; color: var(--accent); }
+.layout-card [data-badge="bentrok"] { color: var(--danger); }
+.layout-route { position: absolute; background: var(--accent); }
+.layout-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.layout-toolbar [data-action="identify"] { margin-inline-end: auto; }
+.layout-toolbar [data-action="apply"] { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+[data-panel="layout"] [data-status]:empty, [data-panel="layout"] ul:empty { margin: 0; }
+[data-panel="layout"] [data-status][data-error], [data-panel="layout"] [data-conflicts] { color: var(--danger); }
+.layout-details { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 12px; }
+.layout-details summary { cursor: pointer; font-weight: 550; }
+.layout-details ul, [data-panel="layout"] [data-conflicts] { padding-inline-start: 1.4em; }
+[data-unplaced] { list-style: none; margin: 0; padding: 0; }
+[data-unplaced] li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }

@@ -36,12 +36,7 @@
 //! Masuk (tanpa `RouteTarget` dial): [`classify_inbound`] menurunkan jenis dari
 //! alamat soket lawan (loopback -> `Loopback`; `routes::is_tailscale_addr` ->
 //! `Tailscale`; selain itu `Lan`) lalu `routes::route_class`. `MuxConfig::for_route
-//! (class)` WAJIB dipakai (bukan `default()`), kewajiban GF-PERF di papan.
-//!
-//! # Pemilik
-//! WS-30 F1 (satu Sonnet). Tanda tangan di berkas ini TETAP; badan fungsi
-//! diisi pemilik. Fungsi murni kecil ([`Backoff`], [`classify_inbound`],
-//! [`closed_reason`]) sudah diisi dan dites arsitek.
+//! (class)` memilih batas mux sesuai kelas rute.
 #![allow(dead_code, unused_variables)]
 
 use super::api::{

@@ -1,10 +1,10 @@
-//! Clipboard Wayland (WS-72 S-CLIP; KT-3 C1/C3, keputusan Opus D-3).
+//! Clipboard Wayland melalui protokol data-control.
 //!
 //! C1 = protokol data-control latar belakang (`ext_data_control_v1`, cadangan
 //! `zwlr_data_control_manager_v1`), satu utas event pada koneksi Wayland sendiri (`os.rs`, hanya
 //! Linux). Tanpa koneksi Wayland atau tanpa manajer data-control = C3: `caps()` default,
 //! `change_token()` = 0 konstan, operasi lain `Unsupported`; tidak ada polling/akses latar belakang
-//! di jalur itu. Portal Clipboard (C2) TIDAK dikerjakan putaran ini.
+//! di jalur itu. Portal Clipboard (C2) belum didukung.
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>`
 //! (impl `ClipboardBackend`). Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.

@@ -1,8 +1,5 @@
-//! Aktor engine (K-4), WS-30 sub-tugas 8. Merangkai WS-10 (transport/trust),
-//! WS-11 (pairing), WS-12 (lease/mux), WS-13 (router/layout/broadcast) dan WS-16
-//! (rute/penemuan) menjadi satu aktor yang berjalan dengan adaptor palsu atau nyata.
-//! Tipe kontrak ada di [`api`] (beku). Rancangan lengkap:
-//! `.orchestrator/20261129-0700-tetituts-plan-final/rincian/WS-30-desain.md`.
+//! Aktor engine (K-4) mengoordinasikan koneksi, pemasangan, kendali, dan
+//! penemuan perangkat. Antarmuka perintah dan event ada di [`api`].
 //!
 //! # Model thread dan aliran event
 //!
@@ -23,8 +20,7 @@
 //! # Aturan aktor
 //! * Tidak ada jaringan yang memblokir di thread aktor; dial, jabat tangan,
 //!   pembukaan data, hashing, `InputSource::start`, `Mux` I/O ada di thread lain.
-//!   Satu-satunya I/O disk di aktor: `Store::save_*` (JSON kecil, sinkron, atomik;
-//!   LIHAT "Pertanyaan untuk Opus" no. 1 di dokumen desain).
+//!   Aktor menyimpan JSON kecil lewat `Store::save_*` secara sinkron dan atomik.
 //! * Tiap iterasi: ambil satu `Ev` (atau habis tenggat), proses, kuras antrean
 //!   job (`jobs_rx`) -> `SharingHooks::on_job`, panggil `tick` bila perlu,
 //!   terbitkan snapshot bila kotor dan sudah >= 100 ms sejak terakhir (<= 10 Hz).
@@ -41,10 +37,7 @@
 //! `ControllerLease`, `TargetLease`, `InputSink`. `session.rs`: `SessionCore` per sesi.
 //! `net.rs`: soket, `RouteBook`, penemuan, link pairing.
 //!
-//! # Pemilik
-//! WS-30 F1 (satu Sonnet). Tanda tangan item `pub(crate)` TETAP; `start` aktif.
-//! Keputusan: `Store::save_*` sinkron di thread aktor diterima (Opus D3);
-//! entri `peers.json` rusak dibuang satu per satu dengan `Notice` (K30-21).
+//! Entri `peers.json` yang rusak dibuang satu per satu dengan `Notice` (K30-21).
 #![allow(dead_code, unused_variables)]
 
 pub mod api;

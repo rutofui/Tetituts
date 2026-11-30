@@ -23,7 +23,7 @@ test("render: enam izin dengan teks status benar", async () => {
   const want = { post_events: "Diizinkan", listen_events: "Diizinkan", accessibility: "Belum diizinkan", local_network: "Diizinkan", bluetooth: "Belum ditanyakan", pasteboard: "Tidak berlaku di sistem ini" };
   for (const [k, t] of Object.entries(want)) assert.equal(stateText(m, k), t, k);
   assert.equal(row(m, "accessibility").querySelector('[data-state]').getAttribute("data-state"), "denied");
-  assert.equal(summary(m), "2 izin perlu perhatian");
+  assert.equal(summary(m), "2 izin belum diberikan.");
 });
 
 test("tombol sesuai status dan memanggil request persis", async () => {
@@ -57,7 +57,7 @@ test("Periksa ulang memanggil status dan merender hasil", async () => {
   m.root.querySelector('[data-action="recheck"]').click();
   await tick();
   assert.deepEqual(m.ipc.calls(), [{ cmd: "os_permissions_status", args: undefined }]);
-  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  assert.equal(summary(m), "6 izin diberikan.");
   assert.equal(stateText(m, "accessibility"), "Diizinkan");
   assert.ok(btn(m, "accessibility") === null, "accessibility: tanpa tombol");
 });
@@ -86,18 +86,17 @@ test("state null aman; update berulang tidak menggandakan baris; mount tanpa pan
   assert.deepEqual(m.ipc.calls(), []);
 });
 
-test("unknown/nilai asing: informasi + penjelasan, tanpa tombol, tidak dihitung", async () => {
+test("izin dengan status tak dikenal memerlukan pemeriksaan manual", async () => {
   const raw = structuredClone(readRawFixtures());
   for (const k of Object.keys(raw.state.os_permissions)) raw.state.os_permissions[k] = "granted";
   raw.state.os_permissions.local_network = "unknown";
   raw.state.os_permissions.bluetooth = "aneh";
   raw.state.os_permissions.pasteboard = "toString"; // n-N6: properti warisan bukan status
   const m = await mounted(raw);
-  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  assert.equal(summary(m), "Periksa status 3 izin di pengaturan sistem.");
   for (const k of ["local_network", "bluetooth", "pasteboard"]) {
     assert.equal(stateText(m, k), "Tidak diketahui", k);
     assert.ok(btn(m, k) === null, `${k}: tanpa tombol`);
-    assert.match(row(m, k).querySelector('[data-role="note"]').textContent, /tidak dapat diperiksa otomatis/);
   }
   assert.equal(m.root.querySelectorAll('[data-action="request"]').length, 0);
 });
@@ -138,16 +137,16 @@ test("hasil Periksa ulang bertahan sampai os_permissions di state berubah", asyn
   m.panel.update(raw.state);
   m.root.querySelector('[data-action="recheck"]').click();
   await tick();
-  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  assert.equal(summary(m), "6 izin diberikan.");
   m.panel.update(structuredClone(raw.state)); // isi sama, referensi beda
-  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  assert.equal(summary(m), "6 izin diberikan.");
   assert.equal(stateText(m, "accessibility"), "Diizinkan");
   const other = structuredClone(raw.state);
   other.os_permissions.accessibility = "granted";
   other.os_permissions.bluetooth = "denied";
   m.panel.update(other);
   assert.equal(stateText(m, "bluetooth"), "Belum diizinkan");
-  assert.equal(summary(m), "1 izin perlu perhatian");
+  assert.equal(summary(m), "1 izin belum diberikan.");
   m.panel.update(structuredClone(raw.state)); // kembali ke state lama: mengikuti state
   assert.equal(stateText(m, "accessibility"), "Belum diizinkan");
 });

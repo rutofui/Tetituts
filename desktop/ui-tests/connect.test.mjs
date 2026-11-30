@@ -178,7 +178,7 @@ test("manual: port bawaan 24832; Periksa koneksi mengirim STRING; Pasangkan meng
   man.querySelector('[data-action="pair"]').click();
   await tick();
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "[fe80::1]:24832" } } }]);
-  assert.match(txt(m.root.querySelector('[data-role="status"]')), /percobaan 5/);
+  assert.match(txt(m.root.querySelector('[data-role="status"]')), /Permintaan pemasangan dikirim/);
   // port di kolom alamat menang atas kolom port
   man.querySelector('[data-field="host"]').value = "10.0.0.2:8080";
   man.querySelector('[data-field="port"]').value = "9999";
@@ -363,6 +363,9 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   assert.equal(lbl("lan"), LABEL_UNVERIFIED); // macos/lan menunggu-gerbang
   assert.equal(lbl("manual"), LABEL_UNVERIFIED);
   assert.equal(lbl("tailscale"), LABEL_UNVERIFIED); // tanpa sel
+  const shared = m.root.querySelector('[data-role="common-support"]');
+  assert.ok(!shared.hidden && txt(shared).includes(LABEL_UNVERIFIED));
+  assert.equal(sec(m, "lan").querySelector('[data-role="support"]').hidden, true);
   const s = structuredClone(m.raw.state);
   const cell = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
   s.support = [cell("lan", "adaptor-terkompilasi"), cell("tailscale", "belum dikerjakan"), cell("ble", "lulus")];
@@ -370,6 +373,8 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   assert.equal(lbl("lan"), LABEL_NOT_BUILT);
   assert.equal(lbl("manual"), LABEL_NOT_BUILT);
   assert.equal(lbl("tailscale"), LABEL_NOT_DONE);
+  assert.equal(shared.hidden, true);
+  assert.equal(sec(m, "lan").querySelector('[data-role="support"]').hidden, false);
   assert.equal(sec(m, "ble").querySelector('[data-role="support"]').hidden, true); // lulus: tanpa label
   s.support.push({ ...cell("lan", "belum dikerjakan"), feature: "inject" });
   m.panel.update(s);
@@ -463,21 +468,21 @@ test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak",
   assert.equal(st(), "Tailscale aktif");
   assert.match(txt(ts.querySelector('[data-role="ts-ips"]')), /100\.101\.102\.103/);
   assert.equal(ts.querySelector('[data-role="ts-name"]').hidden, true);
-  assert.match(txt(ts.querySelector('[data-role="ts-explain"]')), /hanya menyediakan jalur jaringan.*pairing Tetituts tetap diperlukan/i);
+  assert.match(txt(ts.querySelector('[data-role="ts-explain"]')), /Pasangkan kedua perangkat di Tetituts.*jaringan Tailscale yang sama/);
   s.me.tailscale = { state: "running", addresses: ["100.64.0.1", "fd7a:115c:a1e0::1", "mac.tail1.ts.net"] };
   m.panel.update(s);
   assert.match(txt(ts.querySelector('[data-role="ts-ips"]')), /100\.64\.0\.1, fd7a:115c:a1e0::1/);
   assert.equal(txt(ts.querySelector('[data-role="ts-name"]')), "Nama MagicDNS: mac.tail1.ts.net");
   s.me.tailscale = { state: "stopped", addresses: [] };
   m.panel.update(s);
-  assert.equal(st(), "Tailscale mati atau belum masuk");
+  assert.equal(st(), "Tailscale berhenti atau belum masuk");
   assert.equal(ts.querySelector('[data-role="ts-detail"]').hidden, true);
   s.me.tailscale = { state: "stopped", addresses: [], detail: "Belum login ke tailnet" };
   m.panel.update(s);
   assert.equal(txt(ts.querySelector('[data-role="ts-detail"]')), "Belum login ke tailnet");
   s.me.tailscale = { state: "absent", addresses: [] };
   m.panel.update(s);
-  assert.equal(st(), "Tailscale belum terpasang");
+  assert.equal(st(), "Tailscale tidak ditemukan");
   assert.match(txt(ts.querySelector('[data-role="ts-advice"]')), /Pasang Tailscale/);
   s.me.tailscale = { state: "unknown", addresses: [] };
   m.panel.update(s);
@@ -628,23 +633,23 @@ test("BLE: tersembunyi saat experimental.ble mati, terlihat dan berlabel Eksperi
   assert.equal(bleSec(off).hidden, true);
   const on = await mountVis();
   assert.equal(bleSec(on).hidden, false);
-  assert.match(txt(bleSec(on).querySelector('[data-role="experimental"]')), /^Eksperimental/);
+  assert.match(txt(bleSec(on).querySelector('[data-role="experimental"]')), /eksperimental/i);
   assert.equal(bleSec(on).querySelector('[data-role="ble-status"]').getAttribute("aria-live"), "polite");
 });
 
 test("BLE: pindai memanggil ble_browse on lalu off; tombol dan status mengikuti", async () => {
   const m = await mountVis();
   const btn = bleSec(m).querySelector('[data-action="ble-scan"]');
-  assert.equal(txt(btn), "Mulai pindai Bluetooth");
+  assert.equal(txt(btn), "Cari perangkat");
   btn.click();
   await tick();
   assert.deepEqual(bleOnOff(m), [true]);
-  assert.equal(txt(btn), "Berhenti pindai Bluetooth");
-  assert.match(txt(bleSec(m).querySelector('[data-role="ble-status"]')), /Memindai/);
+  assert.equal(txt(btn), "Hentikan pencarian");
+  assert.match(txt(bleSec(m).querySelector('[data-role="ble-status"]')), /Mencari/);
   btn.click();
   await tick();
   assert.deepEqual(bleOnOff(m), [true, false]);
-  assert.equal(txt(btn), "Mulai pindai Bluetooth");
+  assert.equal(txt(btn), "Cari perangkat");
   assert.equal(bleSec(m).querySelector('[data-role="ble-status"]').hidden, true);
 });
 
@@ -667,7 +672,7 @@ test("BLE: kandidat ble dirender (nama, rssi bila ada) dan Pasangkan mengirim en
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ble", value: "AA:BB:CC:DD:EE:FF" } } }]);
 });
 
-const BLE_OFF_TEXT = "Bluetooth belum aktif: mulai ulang aplikasi setelah menyalakan Bluetooth eksperimental, atau build ini tanpa dukungan Bluetooth.";
+const BLE_OFF_TEXT = "Bluetooth belum tersedia. Setelah mengaktifkannya di Pengaturan, mulai ulang Tetituts.";
 test("BLE: galat belum_tersedia tampil di section dan pindai tidak dianggap menyala", async () => {
   const m = await mountVis({
     ble_browse: () => { throw { code: "belum_tersedia", message: "x" }; },
@@ -679,7 +684,7 @@ test("BLE: galat belum_tersedia tampil di section dan pindai tidak dianggap meny
   const err = bleSec(m).querySelector('[data-role="ble-error"]');
   assert.equal(txt(err), BLE_OFF_TEXT);
   assert.equal(err.hidden, false);
-  assert.equal(txt(btn), "Mulai pindai Bluetooth");
+  assert.equal(txt(btn), "Cari perangkat");
   // klik lagi = coba ulang on (bukan off)
   btn.click();
   await tick();
@@ -700,7 +705,7 @@ test("BLE: pindai berhenti saat panel disembunyikan, saat experimental.ble dimat
   await tick();
   m.root.setAttribute("hidden", "");
   assert.deepEqual(bleOnOff(m), [true, false]);
-  assert.equal(txt(bleSec(m).querySelector('[data-action="ble-scan"]')), "Mulai pindai Bluetooth");
+  assert.equal(txt(bleSec(m).querySelector('[data-action="ble-scan"]')), "Cari perangkat");
   // experimental.ble dimatikan
   m = await mountVis();
   bleSec(m).querySelector('[data-action="ble-scan"]').click();

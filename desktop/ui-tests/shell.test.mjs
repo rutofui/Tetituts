@@ -182,10 +182,21 @@ test("app.js dapat dimuat dengan DOM tiruan + backend palsu", async () => {
   const env = await setupFake();
   const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
   const doc = createDocument();
+  const main = doc.createElement("main");
+  const local = doc.createElement("div");
+  const name = doc.createElement("strong");
+  local.setAttribute("data-local", "");
+  name.setAttribute("data-local-name", "");
+  local.append(name);
+  doc.append(main, local);
   const shell = await app.start(doc);
   assert.deepEqual(Object.keys(shell.mounted).sort(), [...PANELS].sort());
+  assert.equal(name.textContent, env.raw.state.me.name);
+  assert.equal(local.hidden, false);
   // navigasi
+  main.scrollTop = 250;
   doc.querySelector('[data-nav="settings"]').click();
+  assert.equal(main.scrollTop, 0);
   assert.equal(doc.querySelector('[data-panel="settings"]').hidden, false);
   assert.equal(doc.querySelector('[data-panel="devices"]').hidden, true);
   // notify dan drop berkas
@@ -223,8 +234,7 @@ test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan 
     assert.ok(dlg, "dialog tidak dirender");
     assert.ok(focused.at(-1) === dlg, "fokus tidak pindah ke dialog");
     assert.ok(doc.querySelector('[data-panel="devices"]').querySelector('[data-field="code"]'));
-    // notify dari panel devices ber-panel -> tombol Buka (tidak merebut navigasi lagi)
-    assert.ok(doc.querySelector("[data-notice]").querySelector('[data-action="notice-open"]'));
+    assert.equal(doc.querySelector("[data-notice]").querySelector('[data-action="notice-open"]'), null);
   } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
 });
 

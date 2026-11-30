@@ -1,5 +1,3 @@
-// Cangkang: memasang panel, meneruskan state, navigasi, notify, drop berkas.
-// Tidak menyentuh global Tauri (hanya lewat lib/ipc.js). Tidak boleh gagal di bawah backend palsu.
 import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
 
@@ -10,26 +8,28 @@ export async function start(doc = globalThis.document) {
   const sections = {};
   for (const s of doc.querySelectorAll("[data-panel]")) sections[s.getAttribute("data-panel")] = s;
   const noticeEl = doc.querySelector("[data-notice]");
+  const main = doc.querySelector("main");
+  const local = doc.querySelector("[data-local]");
+  const localName = doc.querySelector("[data-local-name]");
 
   const ctx = {
     ipc,
     state,
+    show(name) { show(name, true); },
     on_file_drop(fn) {
       drops.add(fn);
       return () => drops.delete(fn);
     },
-    // notify(text, { panel }): teks selalu tampil; bila ada panel, tombol "Buka" di wilayah notice
-    // (tidak merebut navigasi; hanya pairing_prompt yang memindahkan tab, lihat di bawah).
     notify(text, opts) {
       if (!noticeEl) return;
-      noticeEl.textContent = String(text); // di DOM nyata ini juga membuang tombol lama
+      noticeEl.textContent = String(text);
       const target = opts?.panel;
       if (typeof target === "string" && sections[target]) {
         const b = doc.createElement("button");
         b.setAttribute("type", "button");
         b.setAttribute("data-action", "notice-open");
         b.textContent = "Buka";
-        b.addEventListener("click", () => show(target));
+        b.addEventListener("click", () => ctx.show(target));
         noticeEl.append(b);
       }
     },
@@ -43,11 +43,13 @@ export async function start(doc = globalThis.document) {
       const mod = await import(`./panels/${name}.js`);
       mounted[name] = mod.mount(root, ctx);
     } catch (e) {
-      ctx.notify(`Panel ${name} gagal dimuat: ${e?.message ?? e}`);
+      ctx.notify(`${root.getAttribute("aria-label") ?? name} gagal dibuka. ${e?.message ?? e}`);
     }
   }
 
-  function show(name) {
+  function show(name, focus = false) {
+    if (!sections[name]) return;
+    const changed = sections[name].hidden;
     for (const [n, el] of Object.entries(sections)) {
       if (n === name) el.removeAttribute("hidden");
       else el.setAttribute("hidden", "");
@@ -56,6 +58,11 @@ export async function start(doc = globalThis.document) {
       if (b.getAttribute("data-nav") === name) b.setAttribute("aria-current", "page");
       else b.removeAttribute("aria-current");
     }
+    if (main && changed) main.scrollTop = 0;
+    if (focus) {
+      sections[name].setAttribute("tabindex", "-1");
+      sections[name].focus?.();
+    }
   }
   for (const b of doc.querySelectorAll("[data-nav]")) {
     b.addEventListener("click", () => show(b.getAttribute("data-nav")));
@@ -63,6 +70,11 @@ export async function start(doc = globalThis.document) {
   show("devices");
 
   const push = (s) => {
+    if (local && localName) {
+      const name = s?.me?.name ?? "";
+      if (localName.textContent !== name) localName.textContent = name;
+      local.hidden = !name;
+    }
     for (const p of Object.values(mounted)) {
       try {
         p.update(s);
@@ -71,13 +83,12 @@ export async function start(doc = globalThis.document) {
       }
     }
   };
-  state.subscribe(push);
+  const stopState = state.subscribe(push);
   const stopDrop = ipc.onFileDrop((paths) => {
     for (const fn of [...drops]) fn(paths);
   });
 
-  // K-15/K-18: permintaan pemasangan harus terlihat dari tab mana pun. Tab Perangkat dibuka lalu dialognya
-  // difokuskan (dialog dirender panel saat section masih tersembunyi, tempat focus() tidak berefek).
+  // Dialog baru bisa menerima fokus setelah panelnya terlihat.
   const focusDialog = () => {
     const d = sections.devices?.querySelector('[role="dialog"]');
     d?.focus?.();
@@ -88,15 +99,12 @@ export async function start(doc = globalThis.document) {
     show("devices");
     if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
   });
-  // Pesan engine ("belum tersedia" dsb.) tampil di wilayah notice.
   const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
     const msg = typeof ev === "string" ? ev : ev?.message;
     if (msg) ctx.notify(msg);
   });
-  // Notice awal (mis. folder penerimaan, tray) dipancarkan backend saat app_state pertama dari
-  // jendela ini: pendengarnya harus sudah terdaftar (listen Tauri asinkron).
+  // Daftarkan pendengar sebelum app_state memancarkan pemberitahuan awal.
   await stopNotice.ready;
-  // push dipanggil lewat subscribe saat start() memasang snapshot atau event.
   await state.start();
 
   return {
@@ -104,6 +112,7 @@ export async function start(doc = globalThis.document) {
     show,
     mounted,
     stop() {
+      stopState();
       stopDrop();
       stopPairing();
       stopNotice();

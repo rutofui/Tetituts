@@ -1,6 +1,5 @@
-//! Keputusan capture Windows (D-17, D-20), murni tanpa API Win32 agar dites di host. `capture.rs`
-//! (cfg(windows)) hanya lapisan tipis FFI di atas modul ini; modul ini dideklarasikan tanpa `cfg`
-//! oleh `lib.rs` (milik Opus), jadi semua keputusan tinggal di sini:
+//! Pemrosesan input Windows (D-17, D-20). Panggilan Win32 ada di `capture.rs`
+//! sehingga logika berikut dapat diuji di platform lain.
 //! - `ChordState`: chord darurat + watchdog (`Chord::matches`, tanpa tabel nama tuts sendiri).
 //! - `translate_key`/`translate_mouse`: bidang `KBDLLHOOKSTRUCT`/`MSLLHOOKSTRUCT` -> `KeyEv`/`MouseEv`
 //!   (konstanta dikunci ke `windows-sys` lewat `const` assert di capture.rs).

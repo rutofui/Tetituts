@@ -1,5 +1,4 @@
-//! Transport multi-peer: `accept_any`, `connect_trusted`, `connect_pairing`
-//! (WS-10 sub-tugas 2 dan 5). Pemilik: WS-10/S4.
+//! Transport multi-peer: `accept_any`, `connect_trusted`, `connect_pairing`.
 //!
 //! Aturan D-07 dan tempat penegakannya:
 //! 1. Hanya peer di `TrustStore` hidup yang diterima di ALPN control/data;

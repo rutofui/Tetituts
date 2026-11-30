@@ -9,8 +9,8 @@
 //! - `ListenEvents` <- `org.freedesktop.portal.InputCapture`
 //!   tersedia -> `NotDetermined` (tidak ada cara membaca persetujuan sebelumnya; dialog muncul saat sesi dibuat);
 //!   tidak ada antarmuka -> `NotApplicable` (portal/compositor ini tak mendukung); bus tak terjangkau -> `Unknown`.
-//! - `Pasteboard`: `NotApplicable`. Clipboard WS-72 hanya jalur data-control (C1, tanpa izin); jalur portal
-//!   Clipboard (C2, persetujuan dalam sesi RemoteDesktop) belum dikerjakan (keputusan Opus WS-72 D-3).
+//! - `Pasteboard`: `NotApplicable`. Clipboard menggunakan data-control tanpa
+//!   izin portal. Portal Clipboard dalam sesi RemoteDesktop belum didukung.
 //! - `Accessibility`, `LocalNetwork`, `Bluetooth`: `NotApplicable` (sama seperti x11).
 //!
 //! Probe D-Bus berjalan di utas latar yang dimulai `new()` (tidak memblokir); selama belum selesai

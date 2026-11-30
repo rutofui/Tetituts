@@ -1,5 +1,5 @@
 //! Port adaptor (K-3). Modul murni: tanpa fitur `net`, tidak memuat tipe
-//! `mio`/`rustls`. Ditulis WS-00, dibuktikan WS-04, lalu beku.
+//! `mio`/`rustls`.
 //!
 //! Semua koordinat port (`Captured::Pointer`, `Activated`, `Barrier`, `warp`,
 //! `release`) berada di ruang logis yang sama dengan `MonitorInfo` adaptor itu;

@@ -49,7 +49,7 @@ test("render dari fixture: anggota, monitor, mode, tombol", async () => {
   assert.equal(row(m.root, A).querySelector("select").children.length, 2);
   assert.equal(m.root.querySelectorAll("select").length, 3); // 2 monitor + mode
   assert.ok(btn(m.root, "start") && btn(m.root, "stop"));
-  assert.equal(btn(m.root, "start").textContent, "Mulai Broadcast");
+  assert.equal(btn(m.root, "start").textContent, "Mulai siaran");
 });
 
 test("mulai: anggota + monitor + mode -> broadcast_start berbentuk K-5", async () => {
@@ -58,7 +58,7 @@ test("mulai: anggota + monitor + mode -> broadcast_start berbentuk K-5", async (
   pick(m, C);
   const sel = row(m.root, A).querySelector("select");
   sel.value = "1"; sel.dispatch("change");
-  const mode = m.root.querySelector('select[aria-label="Mode Broadcast"]');
+  const mode = m.root.querySelector('select[data-fk="mode"]');
   mode.value = "pointer"; mode.dispatch("change");
   btn(m.root, "start").click();
   const c = calls(m, "broadcast_start");
@@ -71,7 +71,7 @@ test("tiga mode memakai nilai serde persis", async () => {
   for (const v of ["keyboard", "pointer", "both"]) {
     const { m } = await idle();
     pick(m, A);
-    const mode = m.root.querySelector('select[aria-label="Mode Broadcast"]');
+    const mode = m.root.querySelector('select[data-fk="mode"]');
     mode.value = v; mode.dispatch("change");
     btn(m.root, "start").click();
     assert.equal(calls(m, "broadcast_start")[0].args.mode, v);
@@ -93,14 +93,14 @@ test("tanpa anggota: mulai nonaktif dan tidak memanggil", async () => {
 test("perangkat offline/tanpa izin tidak dikirim; status tidak tersedia", async () => {
   const { m, raw } = await idle();
   assert.equal(row(m.root, B).getAttribute("data-status"), "tidak tersedia");
-  assert.ok(text(row(m.root, B)).includes("tidak tersedia"));
+  assert.ok(text(row(m.root, B)).includes("Tidak terhubung"));
   assert.ok(row(m.root, B).querySelector("input").hasAttribute("disabled"));
   assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
   // izin Broadcast dicabut -> tidak tersedia
   raw.state.peers[0].my_perms.broadcast = false;
   m.panel.update(raw.state);
   assert.equal(row(m.root, A).getAttribute("data-status"), "tidak tersedia");
-  assert.ok(text(row(m.root, A)).includes("izin Broadcast mati"));
+  assert.ok(text(row(m.root, A)).includes("Izin siaran belum diberikan"));
 });
 
 test("status berjalan: siap untuk anggota aktif, dikeluarkan bila hilang dari focus.members", async () => {
@@ -111,13 +111,13 @@ test("status berjalan: siap untuk anggota aktif, dikeluarkan bila hilang dari fo
   // engine menerbitkan Broadcast dengan kedua anggota
   m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
   assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
-  assert.ok(text(m.root).includes("Broadcast berjalan dengan 2 anggota"));
+  assert.ok(text(m.root).includes("Siaran aktif di 2 perangkat"));
   assert.ok(isOff(btn(m.root, "start")));
   assert.ok(!isOff(btn(m.root, "stop")));
   // C gagal: dikeluarkan, A lanjut
   m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
   assert.equal(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
-  assert.ok(text(row(m.root, C)).includes("dikeluarkan"));
+  assert.ok(text(row(m.root, C)).includes("Terputus dari siaran"));
   assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
   // anggota aktif yang kemudian offline -> tidak tersedia
   const off = setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]);
@@ -131,10 +131,17 @@ test("status berjalan: siap untuk anggota aktif, dikeluarkan bila hilang dari fo
 
 test("fixture asli (focus broadcast): anggota terdaftar tampil aktif", async () => {
   const m = await mountPanel("broadcast");
-  m.panel.update(m.raw.state);
-  assert.ok(text(m.root).includes("Broadcast berjalan dengan 2 anggota"));
+  const state = structuredClone(m.raw.state);
+  m.panel.update(state);
+  assert.ok(text(m.root).includes("Siaran aktif di 2 perangkat"));
   assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
   assert.equal(row(m.root, B).getAttribute("data-status"), "tidak tersedia"); // offline
+  assert.equal(row(m.root, A).querySelector("input").checked, true);
+  state.focus.broadcast_mode = "pointer";
+  state.focus.members[0].monitor = 1;
+  m.panel.update(state);
+  assert.equal(row(m.root, A).querySelector("select").value, "1");
+  assert.equal(m.root.querySelector('select[data-fk="mode"]').value, "pointer");
 });
 
 test("berhenti memanggil broadcast_stop", async () => {
@@ -343,7 +350,7 @@ test("R2-2e: jumlah monitor berubah -> opsi <select> ikut berubah", async () => 
   m.panel.update(s2);
   const sel = fk(m, `b:${A}|monitor`);
   assert.equal(sel.children.length, 3);
-  assert.match(sel.children[2].textContent, /Monitor 3 800x600/);
+  assert.match(sel.children[2].textContent, /Monitor 3 · 800 × 600/);
 });
 
 // ---------------------------------------------------------------- WS-40/S3 (tiket K-19, review-WS-52-ulang-3 N3-1/N3-2)

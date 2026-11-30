@@ -9,7 +9,7 @@
 //! `Pasteboard`/`LocalNetwork` = `NotApplicable`. Satu pengecualian yang jujur: proses ber-integritas
 //! Rendah (sandbox) tidak bisa menyuntik/memasang hook ke jendela integritas Sedang ke atas (UIPI),
 //! jadi `PostEvents`/`ListenEvents` = `Denied`. `Bluetooth` = `Unknown` (akses radio WinRT belum
-//! tersedia di windows-sys; milik WS-74). Integritas tak terbaca -> tetap `NotApplicable`.
+//! tersedia di windows-sys). Integritas tak terbaca -> tetap `NotApplicable`.
 //! `request` tidak punya dialog untuk dipicu: selalu `Unsupported`.
 //!
 //! Gerbang `lib.rs` agar tes murni jalan di host: `#[cfg(any(windows, test))] pub mod permissions;`.

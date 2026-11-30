@@ -13,22 +13,29 @@
   <link rel="stylesheet" href="style/settings.css">
 </head>
 <body>
-  <nav class="shell-nav" aria-label="Navigasi utama">
-    <button type="button" data-nav="devices">Perangkat</button>
-    <button type="button" data-nav="onboarding">Mulai</button>
-    <button type="button" data-nav="layout">Tata letak</button>
-    <button type="button" data-nav="transfer">Berkas</button>
-    <button type="button" data-nav="broadcast">Siaran</button>
-    <button type="button" data-nav="connect">Sambung</button>
-    <button type="button" data-nav="settings">Pengaturan</button>
-  </nav>
+  <aside class="shell-sidebar">
+    <div class="shell-brand"><img src="tetituts.png" width="28" height="28" alt="">Tetituts</div>
+    <nav class="shell-nav" aria-label="Navigasi utama">
+      <button type="button" data-nav="devices" aria-current="page">Perangkat</button>
+      <button type="button" data-nav="connect">Koneksi</button>
+      <button type="button" data-nav="layout">Tata letak</button>
+      <button type="button" data-nav="transfer">Berkas</button>
+      <button type="button" data-nav="broadcast">Siaran</button>
+      <button type="button" data-nav="onboarding">Izin sistem</button>
+      <button type="button" data-nav="settings">Pengaturan</button>
+    </nav>
+    <div class="shell-local" data-local hidden>
+      <span>Komputer ini</span>
+      <strong data-local-name></strong>
+    </div>
+  </aside>
   <main class="shell-main">
     <section data-panel="devices" aria-label="Perangkat"></section>
-    <section data-panel="onboarding" aria-label="Mulai" hidden></section>
+    <section data-panel="onboarding" aria-label="Izin sistem" hidden></section>
     <section data-panel="layout" aria-label="Tata letak" hidden></section>
     <section data-panel="transfer" aria-label="Berkas" hidden></section>
     <section data-panel="broadcast" aria-label="Siaran" hidden></section>
-    <section data-panel="connect" aria-label="Sambung" hidden></section>
+    <section data-panel="connect" aria-label="Koneksi" hidden></section>
     <section data-panel="settings" aria-label="Pengaturan" hidden></section>
   </main>
   <div class="shell-notice" role="status" aria-live="polite" data-notice></div>

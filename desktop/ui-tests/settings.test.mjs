@@ -35,6 +35,8 @@ test("memuat dari settings_get", async () => {
   assert.equal(field(m, "chord_ctrl").checked, true);
   assert.equal(field(m, "chord_meta").checked, false);
   assert.equal(field(m, "chord_key").value, "Escape");
+  assert.equal(field(m, "chord_key").tagName, "SELECT");
+  assert.equal(field(m, "chord_key").querySelector('option[value="KeyQ"]').textContent, "Q");
   assert.equal(field(m, "exp_ble").checked, true);
   assert.match(field(m, "receive_dir").textContent, /\/Users\/ahmad\/Tetituts/);
   assert.ok(m.ipc.calls().some((c) => c.cmd === "settings_get"));
@@ -91,11 +93,11 @@ test("validasi: nama kosong, port tak sah, chord tak sah, tanpa invoke", async (
   edit(m, "port", "80");
   for (const k of ["ctrl", "alt", "shift", "meta"]) edit(m, `chord_${k}`, false);
   await save();
-  assert.match(err(m, "chord"), /modifier/);
+  assert.match(err(m, "chord"), /tombol pengubah/);
   edit(m, "chord_ctrl", true);
   edit(m, "chord_key", "Foo");
   await save();
-  assert.match(err(m, "chord"), /dikenal/);
+  assert.match(err(m, "chord"), /tombol utama/);
   assert.equal(setCalls(m).length, 0);
   assert.deepEqual(m.notes, []);
 });
@@ -249,7 +251,7 @@ test("W-3: tiap kontrol [data-field] punya nama aksesibel dan id unik", async ()
     const aria = (n.getAttribute("aria-label") ?? "").trim() !== "";
     assert.ok(wrapped || forLabel || aria, `${f} tanpa label`);
   }
-  assert.equal(field(m, "chord_key").getAttribute("aria-label"), "Tuts chord");
+  assert.equal(field(m, "chord_key").getAttribute("aria-label"), "Tombol utama pintasan kembali");
 });
 
 // settings_set yang ditahan sampai release() dipanggil.

@@ -122,7 +122,7 @@ export function buildReport(actions, errors = []) {
 }
 
 function buildShell(doc, app) {
-  const labels = { devices: "Perangkat", onboarding: "Mulai", layout: "Tata letak", transfer: "Berkas", broadcast: "Siaran", connect: "Sambung", settings: "Pengaturan" };
+  const labels = { devices: "Perangkat", onboarding: "Izin sistem", layout: "Tata letak", transfer: "Berkas", broadcast: "Siaran", connect: "Koneksi", settings: "Pengaturan" };
   const nav = doc.createElement("nav");
   nav.className = "shell-nav";
   const main = doc.createElement("main");

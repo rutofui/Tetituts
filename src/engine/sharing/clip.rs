@@ -2,8 +2,6 @@
 //! clipboard (polling token 250 ms lewat `peek`) + tulis clipboard OS dengan token
 //! harapan. Tanpa I/O jaringan/disk di thread engine.
 //!
-//! Antarmuka ke koordinator (`sharing.rs`) TETAP (kerangka Opus WS-31).
-//!
 //! Catatan perilaku:
 //! - `ClipSync` dibuat malas pada panggilan pertama (butuh `cx.clipboard().caps()`).
 //! - Caps peer tidak tersedia ke kait: diasumsikan teks+berkas. Aman, sebab tiap ujung

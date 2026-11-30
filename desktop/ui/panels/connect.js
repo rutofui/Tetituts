@@ -1,6 +1,3 @@
-// Panel "connect" (WS-53/WS-74): sambungan manual, Tailscale, LAN ringkas, BLE eksperimental.
-// Tidak pernah menyentuh global Tauri; semua lewat ctx.
-
 // ---- Label status dukungan (AppState.support, K-7). Dipakai juga oleh settings.js. ----
 // Taksonomi "Aturan klaim" plan: tidak ada yang diklaim didukung sebelum gerbangnya lulus.
 export const LABEL_UNVERIFIED = "Belum terverifikasi pada perangkat nyata";
@@ -58,7 +55,7 @@ export function localOs(nav = globalThis.navigator) {
 export const DEFAULT_PORT = 24832;
 export const MAX_MANUAL_TARGETS = 8;
 export const LIMIT_MESSAGE =
-  "Perangkat ini sudah punya 8 alamat manual, batas maksimum. Alamat baru tidak disimpan; hapus salah satu alamat manual lama perangkat ini dulu, lalu coba lagi.";
+  "Perangkat ini sudah punya 8 alamat manual. Alamat baru tidak disimpan. Hapus satu alamat lama lalu coba lagi.";
 
 // Teks = Display RouteParseError di Rust (bahasa Indonesia).
 const PARSE_MESSAGES = {
@@ -262,8 +259,6 @@ const ERROR_TEXT = {
   alamat_manual_penuh: LIMIT_MESSAGE,
   belum_tersedia: "Fitur ini belum tersedia di versi ini.",
 };
-const BLE_UNAVAILABLE = "Bluetooth belum aktif: mulai ulang aplikasi setelah menyalakan Bluetooth eksperimental, atau build ini tanpa dukungan Bluetooth.";
-const bleErrorText = (e) => (e?.code === "belum_tersedia" ? BLE_UNAVAILABLE : errorText(e));
 export function errorText(e) {
   if (e && ERROR_TEXT[e.code]) return ERROR_TEXT[e.code];
   return String(e?.message ?? e ?? "Galat tak dikenal");
@@ -272,15 +267,15 @@ export function errorText(e) {
 // ---- Tailscale ----
 const TS_TEXT = {
   running: "Tailscale aktif",
-  stopped: "Tailscale mati atau belum masuk",
-  absent: "Tailscale belum terpasang",
+  stopped: "Tailscale berhenti atau belum masuk",
+  absent: "Tailscale tidak ditemukan",
   unknown: "Status Tailscale belum diketahui",
 };
-const TS_ABSENT_ADVICE = "Pasang Tailscale (tailscale.com/download), masuk ke tailnet, lalu tekan Periksa Tailscale.";
-const TS_EXPLAIN = "Tailscale hanya menyediakan jalur jaringan antar perangkat. Pairing Tetituts tetap diperlukan.";
+const TS_ABSENT_ADVICE = "Pasang Tailscale dari tailscale.com/download, lalu masuk ke jaringan Tailscale Anda.";
+const TS_EXPLAIN = "Pasangkan kedua perangkat di Tetituts setelah keduanya terhubung ke jaringan Tailscale yang sama.";
 const isIpLiteral = (s) => parseV4(s) !== null || parseV6(s) !== null;
 
-const STEP_LABEL = { resolve: "Urai nama", tcp: "Sambung TCP", tls: "Jabat tangan TLS", trust: "Kepercayaan perangkat" };
+const STEP_LABEL = { resolve: "Pencarian alamat", tcp: "Koneksi TCP", tls: "Koneksi aman (TLS)", trust: "Identitas perangkat" };
 const STATUS_TEXT = { ok: "Berhasil", failed: "Gagal", skipped: "Dilewati" };
 
 export function mount(root, ctx) {
@@ -309,7 +304,8 @@ export function mount(root, ctx) {
 
   // ---- kerangka tetap (input tidak pernah dibuat ulang) ----
   const errorEl = h("p", { "data-role": "error", role: "alert" });
-  const statusEl = h("p", { "data-role": "status" });
+  const statusEl = h("p", { "data-role": "status", role: "status" });
+  const commonSupport = h("p", { "data-role": "common-support" });
   errorEl.hidden = true;
   statusEl.hidden = true;
 
@@ -320,60 +316,65 @@ export function mount(root, ctx) {
     s.append(h("h3", {}, title), support);
     return { s, support };
   }
-  const lan = section("lan", "Jaringan lokal (LAN)");
-  const lanError = h("p", { "data-role": "lan-error" });
+  const lan = section("lan", "Perangkat di jaringan lokal");
+  const lanError = h("p", { "data-role": "lan-error", role: "alert" });
   lanError.hidden = true;
   const lanList = h("ul", { "data-role": "lan-list" });
-  lan.s.append(lanError, lanList);
+  const lanEmpty = h("p", { "data-role": "lan-empty" }, "Belum ada perangkat yang ditemukan. Buka Tetituts di perangkat tujuan atau masukkan alamatnya.");
+  lan.s.append(lanError, lanEmpty, lanList);
 
   const manual = section("manual", "Alamat manual");
-  const hostInput = h("input", { type: "text", "data-field": "host", placeholder: "IP atau nama host" });
+  const hostInput = h("input", { type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none" });
   const portInput = h("input", { type: "text", "data-field": "port", inputmode: "numeric" });
   hostInput.value = "";
   portInput.value = String(DEFAULT_PORT);
   const peerSelect = h("select", { "data-field": "peer" });
   peerSelect.value = "";
   const field = (label, el) => { const l = h("label", {}, label); l.append(el); return l; };
-  manual.s.append(
-    field("Alamat ", hostInput),
-    field("Port ", portInput),
-    field("Untuk perangkat ", peerSelect),
-    button("check", "Periksa koneksi", () => act(checkManual)),
+  const fields = h("div", { class: "connect-fields" });
+  fields.append(field("IP atau nama host", hostInput), field("Port", portInput), field("Perangkat tujuan", peerSelect));
+  const actions = h("div", { class: "connect-actions" });
+  actions.append(
     button("pair", "Pasangkan", () => act(pairManual)),
+    button("check", "Periksa koneksi", () => act(checkManual)),
   );
+  manual.s.append(fields, actions);
 
   const ts = section("tailscale", "Tailscale");
   const tsStatus = h("p", { "data-role": "ts-status" });
   const tsDetail = h("p", { "data-role": "ts-detail" });
+  const tsDetails = h("details");
+  tsDetails.append(h("summary", {}, "Detail pemeriksaan"), tsDetail);
   const tsAdvice = h("p", { "data-role": "ts-advice" });
+  const tsExplain = h("p", { "data-role": "ts-explain" }, TS_EXPLAIN);
   const tsIps = h("p", { "data-role": "ts-ips" });
   const tsName = h("p", { "data-role": "ts-name" });
   const tsList = h("ul", { "data-role": "ts-list" });
   for (const e of [tsDetail, tsAdvice, tsIps, tsName]) e.hidden = true;
   ts.s.append(
-    tsStatus, tsDetail, tsAdvice, tsIps, tsName,
-    h("p", { "data-role": "ts-explain" }, TS_EXPLAIN),
+    tsStatus, tsAdvice, tsIps, tsName, tsDetails,
+    tsExplain,
     button("ts-probe", "Periksa Tailscale", () => act(() => ipc.invoke("tailscale_probe", {}))),
     tsList,
   );
 
-  const ble = section("ble", "Bluetooth (BLE)");
+  const ble = section("ble", "Bluetooth");
   const bleStatus = h("p", { "data-role": "ble-status", role: "status", "aria-live": "polite" });
   const bleError = h("p", { "data-role": "ble-error", role: "alert" });
   const bleList = h("ul", { "data-role": "ble-list" });
   bleStatus.hidden = true;
   bleError.hidden = true;
-  const bleScan = button("ble-scan", "Mulai pindai Bluetooth", () => toggleBle());
+  const bleScan = button("ble-scan", "Cari perangkat", () => toggleBle());
   ble.s.append(
-    h("p", { "data-role": "experimental" }, "Eksperimental: pencarian lewat Bluetooth masih tahap uji dan mungkin tidak stabil."),
+    h("p", { "data-role": "experimental" }, "Fitur eksperimental"),
     bleScan, bleStatus, bleError, bleList,
   );
   ble.s.hidden = true;
 
-  const diagEl = h("div", { "data-role": "diagnosis" });
+  const diagEl = h("div", { "data-role": "diagnosis", "aria-live": "polite" });
   diagEl.hidden = true;
 
-  root.append(h("h2", {}, "Sambung"), errorEl, statusEl, lan.s, manual.s, ts.s, ble.s, diagEl);
+  root.append(h("h2", {}, "Koneksi"), commonSupport, errorEl, statusEl, manual.s, diagEl, lan.s, ts.s, ble.s);
 
   // ---- aksi ----
   function showError(msg) { setText(errorEl, msg); }
@@ -400,7 +401,7 @@ export function mount(root, ctx) {
 
   async function diagnose(canonical) {
     lastEndpoint = canonical;
-    diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Memeriksa ${canonical}...`));
+    diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Memeriksa ${canonical}…`));
     diagEl.hidden = false;
     try {
       await ipc.invoke("diagnose", { endpoint: canonical }); // string, bukan objek (K-5)
@@ -412,19 +413,24 @@ export function mount(root, ctx) {
   }
 
   async function pairEndpoint(endpoint, statusTarget = statusEl) {
-    const r = await ipc.invoke("pair_with", { endpoint });
-    if (alive) setText(statusTarget, r?.attempt != null ? `Pairing dimulai (percobaan ${r.attempt}).` : "Pairing dimulai.");
+    await ipc.invoke("pair_with", { endpoint });
+    if (alive) setText(statusTarget, "Permintaan pemasangan dikirim.");
   }
   const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
 
   // ---- BLE: pindai hanya selagi panel terlihat dan experimental.ble hidup ----
   let bleActive = false; // ble_browse(true) sudah diterima engine
   const bleEnabled = () => !!current?.settings?.experimental?.ble;
+  function bleErrorText(e) {
+    if (e?.code !== "belum_tersedia") return errorText(e);
+    if (ble.support.textContent === LABEL_NOT_IN_BUILD) return "Versi Tetituts ini belum menyertakan Bluetooth.";
+    return "Bluetooth belum tersedia. Setelah mengaktifkannya di Pengaturan, mulai ulang Tetituts.";
+  }
   const visible = () => alive && !root.hasAttribute("hidden");
   function renderBleButton() {
-    bleScan.textContent = bleActive ? "Berhenti pindai Bluetooth" : "Mulai pindai Bluetooth";
+    bleScan.textContent = bleActive ? "Hentikan pencarian" : "Cari perangkat";
     bleScan.setAttribute("aria-pressed", String(bleActive));
-    setText(bleStatus, bleActive ? "Memindai perangkat Bluetooth..." : "");
+    setText(bleStatus, bleActive ? "Mencari perangkat Bluetooth…" : "");
   }
   async function setBle(on) {
     if (on === bleActive) return;
@@ -449,7 +455,10 @@ export function mount(root, ctx) {
     lanOn = true;
     setText(lanError, "");
     ipc.invoke("lan_browse", { on: true }).catch((e) => {
-      if (alive) setText(lanError, errorText(e));
+      if (alive) {
+        setText(lanError, errorText(e));
+        lanEmpty.hidden = true;
+      }
     });
   }
   // Visibilitas hanya memengaruhi BLE (pindai Bluetooth berhenti saat panel tersembunyi atau experimental.ble mati).
@@ -474,7 +483,7 @@ export function mount(root, ctx) {
   // Alamat kandidat -> bentuk kanonis; tidak sah = galat tanpa invoke.
   function candidateAddr(c) {
     const first = c.addresses?.[0];
-    if (!first) { showError("Kandidat ini belum punya alamat."); return null; }
+    if (!first) { showError("Perangkat ini belum punya alamat."); return null; }
     const p = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (!p.ok) { showError(`${first}: ${p.message}`); return null; }
     return p.canonical;
@@ -484,8 +493,8 @@ export function mount(root, ctx) {
     const li = h("li", { "data-candidate": c.name });
     li.append(h("span", { "data-role": "name" }, c.name));
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
-    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, " (sudah dipasangkan)"));
-    li.append(button("pair", "Pasangkan", () => {
+    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Sudah dipasangkan"));
+    li.append(button("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => {
       setText(bleError, "");
       return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
@@ -495,11 +504,11 @@ export function mount(root, ctx) {
   function candidateRow(c, withTry) {
     const li = h("li", { "data-candidate": c.name });
     li.append(h("span", { "data-role": "name" }, c.name), h("span", { "data-role": "addr" }, ` ${(c.addresses ?? []).join(", ")}`));
-    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, " (sudah dipasangkan)"));
+    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Sudah dipasangkan"));
     if (withTry) {
-      li.append(button("try", "Coba", () => act(async () => { const a = candidateAddr(c); if (a) await diagnose(a); })));
+      li.append(button("try", "Periksa koneksi", () => act(async () => { const a = candidateAddr(c); if (a) await diagnose(a); })));
     }
-    li.append(button("pair", "Pasangkan", () => act(async () => { const a = candidateAddr(c); if (a) await pair(a); })));
+    li.append(button("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => act(async () => { const a = candidateAddr(c); if (a) await pair(a); })));
     return li;
   }
 
@@ -520,7 +529,7 @@ export function mount(root, ctx) {
       }
       return row;
     });
-    diagEl.replaceChildren(h("h3", {}, `Hasil periksa ${lastEndpoint}`), ...rows);
+    diagEl.replaceChildren(h("h3", {}, `Hasil pemeriksaan ${lastEndpoint}`), ...rows);
     diagEl.hidden = false;
   }
 
@@ -543,9 +552,16 @@ export function mount(root, ctx) {
     renderSupport(ts.support, "tailscale");
     renderSupport(ble.support, "ble");
     ble.s.hidden = !bleEnabled();
+    const shown = ble.s.hidden ? [lan, manual, ts] : [lan, manual, ts, ble];
+    const label = lan.support.textContent;
+    const shared = label && shown.every((part) => part.support.textContent === label);
+    setText(commonSupport, shared ? label : "");
+    if (shared) for (const part of shown) part.support.hidden = true;
 
     const cands = s?.candidates ?? [];
-    lanList.replaceChildren(...cands.filter((c) => c.source === "lan").map((c) => candidateRow(c, false)));
+    const lanCandidates = cands.filter((c) => c.source === "lan");
+    lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false)));
+    lanEmpty.hidden = !s || lanCandidates.length > 0 || !lanError.hidden;
     tsList.replaceChildren(...cands.filter((c) => c.source === "tailscale").map((c) => candidateRow(c, true)));
     bleList.replaceChildren(...cands.filter((c) => c.source === "ble" && c.ble_id).map(bleRow));
     syncVisibility();
@@ -563,9 +579,11 @@ export function mount(root, ctx) {
 
     const t = s?.me?.tailscale;
     const st = t?.state ?? "unknown";
+    tsExplain.hidden = st !== "running";
     tsStatus.textContent = TS_TEXT[st] ?? TS_TEXT.unknown;
     tsStatus.setAttribute("data-state", st);
     setText(tsDetail, typeof t?.detail === "string" ? t.detail : "");
+    tsDetails.hidden = tsDetail.hidden;
     setText(tsAdvice, st === "absent" ? TS_ABSENT_ADVICE : "");
     const addrs = t?.addresses ?? [];
     const ips = addrs.filter(isIpLiteral);

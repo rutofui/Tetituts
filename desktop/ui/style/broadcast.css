@@ -1,7 +1,42 @@
-/* Gaya panel broadcast. */
-[data-panel="broadcast"] ul { list-style: none; padding: 0; margin: 0 0 12px; }
-[data-panel="broadcast"] li { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #8883; }
-[data-panel="broadcast"] li[data-status="tidak tersedia"] { opacity: 0.7; }
-[data-panel="broadcast"] li[data-status="dikeluarkan"] { border-left: 3px solid currentColor; padding-left: 6px; }
-[data-panel="broadcast"] button { font: inherit; padding: 4px 12px; margin-right: 8px; }
-[data-panel="broadcast"] button[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
+[data-panel="broadcast"] [data-role="state"] { color: var(--muted); }
+
+[data-panel="broadcast"] ul {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 1.5rem;
+  border-top: 1px solid var(--line);
+}
+[data-panel="broadcast"] li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem 1rem;
+  padding: .8rem 0;
+  border-bottom: 1px solid var(--line);
+}
+[data-panel="broadcast"] li label,
+.broadcast-actions {
+  display: flex;
+  align-items: center;
+  gap: .55rem;
+}
+[data-panel="broadcast"] li label { overflow-wrap: anywhere; }
+[data-panel="broadcast"] li select { margin-inline-start: auto; max-width: 100%; }
+.member-status { color: var(--muted); }
+.broadcast-mode {
+  display: grid;
+  justify-items: start;
+  gap: .4rem;
+  margin-bottom: 1rem;
+}
+.broadcast-actions { flex-wrap: wrap; }
+[data-panel="broadcast"] button:not([aria-disabled="true"]) {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+}
+
+@media (max-width: 660px) {
+  [data-panel="broadcast"] li { flex-direction: column; align-items: start; }
+  [data-panel="broadcast"] li select { margin: 0; }
+}

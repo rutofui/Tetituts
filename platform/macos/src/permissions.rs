@@ -1,8 +1,6 @@
-//! Izin macOS (TCC): Post Events, Listen Events, Accessibility. Diimplementasikan WS-01 supaya
-//! `tetituts-selftest request` bisa dipakai H-1b sebelum adaptor input ada.
+//! Pemeriksaan dan permintaan izin macOS (TCC).
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `permissions::Os::new() -> io::Result<Os>` (impl `OsPermissions`).
-//! Pengisi: WS-01 (tiga izin input), WS-21 (`pasteboard`, panel Pengaturan); `bluetooth` milik WS-74.
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! `status()`: `post_events` = `CGPreflightPostEventAccess`, `listen_events` = `CGPreflightListenEventAccess`,
@@ -100,8 +98,8 @@ extern "C" {
 
 /// Anchor panel Pengaturan Sistem untuk izin ini; murni. Nama anchor diverifikasi terhadap
 /// `SecurityPrivacyExtension.appex` di macOS 27 (Privacy_Accessibility, Privacy_ListenEvent,
-/// Privacy_Pasteboard ada). Posting event ditampilkan di panel Accessibility. `LocalNetwork` tidak
-/// punya anchor yang ditemukan; `Bluetooth` milik WS-74.
+/// Privacy_Pasteboard ada). Posting event ditampilkan di panel Accessibility.
+/// Fungsi ini tidak menyediakan tautan untuk `LocalNetwork` dan `Bluetooth`.
 pub fn settings_url(kind: PermKind) -> Option<&'static str> {
     match kind {
         PermKind::PostEvents | PermKind::Accessibility => {

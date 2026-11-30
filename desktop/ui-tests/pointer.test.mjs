@@ -120,7 +120,7 @@ test("benturan saat drag: lepas kembali ke posisi draf valid terakhir", async ()
   m.down(7);
   m.map.dispatch("pointermove", m.ev(7, 30, 0)); // valid
   m.map.dispatch("pointermove", m.ev(7, 150, 200)); // menabrak b1
-  assert.match(m.root.querySelector("[data-status]").textContent, /Benturan/);
+  assert.match(m.root.querySelector("[data-status]").textContent, /bertumpuk/);
   m.map.dispatch("pointerup", m.ev(7));
   assert.deepEqual(m.pos("self", "a1"), [30, 0]);
   m.panel.unmount();

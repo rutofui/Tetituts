@@ -46,15 +46,15 @@ test("tanpa akses __TAURI__ dan tanpa innerHTML", () => {
 });
 
 const variants = [
-  [{ type: "offered" }, /Menunggu jawaban tawaran \(lewat PC Kantor\)/],
+  [{ type: "offered" }, /Menunggu jawaban penerima/],
   [{ type: "accepted" }, /Tawaran diterima/],
   [{ type: "running" }, /Berjalan/],
   [{ type: "suspended" }, /Terputus, akan dilanjutkan/],
   [{ type: "verified" }, /Terverifikasi/],
-  [{ type: "conflict", entries: ["a.txt"] }, /Bentrok nama/],
+  [{ type: "conflict", entries: ["a.txt"] }, /Nama sudah ada di tujuan/],
   [{ type: "failed", why: "disk penuh" }, /Gagal: alasan tidak dikenal/],
   [{ type: "cancelled" }, /Dibatalkan/],
-  [{ type: "done", entries: [{ entry: "x", outcome: { type: "skipped" } }] }, /Hasil akhir/],
+  [{ type: "done", entries: [{ entry: "x", outcome: { type: "skipped" } }] }, /0 dari 1 item disimpan/],
 ];
 for (const [st, re] of variants) {
   test(`render TransferState ${st.type}`, async () => {
@@ -107,7 +107,7 @@ test("pembatalan tanpa status palsu sampai backend berubah", async () => {
   await tick();
   let body = txt(m.root);
   assert.ok(!/dibatalkan|selesai/i.test(body), body);
-  assert.match(body, /Permintaan pembatalan dikirim/);
+  assert.match(body, /Menunggu konfirmasi pembatalan/);
   const s2 = structuredClone(m.s);
   s2.transfers[0].state = { type: "cancelled" };
   m.panel.update(s2);
@@ -116,7 +116,7 @@ test("pembatalan tanpa status palsu sampai backend berubah", async () => {
 
 test("tawaran masuk: Terima/Tolak memanggil transfer_answer; asal tidak ditebak", async () => {
   const m = await open((s) => { s.transfers = [{ ...s.transfers[1], state: { type: "offered" } }]; });
-  assert.match(txt(m.root), /Tawaran berkas lewat Mac Mini\. Terima\?/);
+  assert.match(txt(m.root), /Menerima lewat Mac Mini.*Terima kiriman ini\?/);
   assert.ok(!/dari Mac Mini|Mac Mini menawarkan/.test(txt(m.root)), txt(m.root));
   one(m.root, /^Terima$/).click();
   one(m.root, /^Tolak$/).click();
@@ -138,7 +138,7 @@ test("Done: 'Selesai' hanya untuk entri published", async () => {
   assert.match(byEntry["catatan.txt"], /Dilewati/);
   assert.match(byEntry["besar.iso"], /Gagal/);
   assert.equal(all(m.root).filter((e) => /selesai/i.test(e.textContent) && e.children.length === 0).length, 1);
-  assert.match(txt(m.root), /1 dari 3 entri berhasil/);
+  assert.match(txt(m.root), /1 dari 3 item disimpan/);
 });
 
 test("Done tanpa entri published tidak menampilkan 'selesai' sama sekali", async () => {
@@ -163,7 +163,7 @@ test("entri pertama terbit lalu konflik, lalu hasil akhir parsial", async () => 
     { entry: "docs/laporan.txt", outcome: { type: "skipped" } },
   ] };
   m.panel.update(s2);
-  assert.match(txt(m.root), /1 dari 2 entri berhasil/);
+  assert.match(txt(m.root), /1 dari 2 item disimpan/);
   assert.match(txt(m.root.querySelector('li[data-entry="ok.txt"]')), /Selesai/);
   assert.match(txt(m.root.querySelector('li[data-entry="docs/laporan.txt"]')), /Dilewati/);
 });
@@ -214,7 +214,7 @@ test("relay putus di C (peer = hub, why peer_gone): teks netral, tanpa tebakan a
   });
   let body = txt(m.root);
   assert.match(body, /Menerima lewat PC Kantor/);
-  assert.match(body, /Tawaran berkas lewat PC Kantor\. Terima\?/);
+  assert.match(body, /Terima kiriman ini\?/);
   assert.ok(!/dari PC Kantor|PC Kantor menawarkan/.test(body), body);
   const s2 = structuredClone(m.s);
   s2.transfers[0].state = { type: "failed", why: "peer_gone" };
@@ -228,7 +228,7 @@ test("relay putus di C (peer = hub, why peer_gone): teks netral, tanpa tebakan a
 test("relay putus di hub (why relay_broken): teks Indonesia, tidak dapat dilanjutkan", async () => {
   const m = await open(withTransfer({ type: "failed", why: "relay_broken" }));
   const body = txt(m.root);
-  assert.match(body, /Gagal: relay lewat pengendali terputus; transfer relay tidak dapat dilanjutkan/);
+  assert.match(body, /Gagal: sambungan lewat pengendali terputus\. Transfer tidak bisa dilanjutkan\. Kirim ulang berkasnya/);
   assert.ok(!/relay_broken/.test(body));
 });
 
@@ -247,11 +247,11 @@ test("origin/relay dari backend (kontrak aditif G3) dibaca bila ada", async () =
     s.me.controller = false;
     s.transfers = [{ ...s.transfers[1], peer: PC, origin: { device: X, name: "Laptop B" }, relay: true, state: { type: "offered" } }];
   });
-  assert.match(txt(m.root), /Tawaran berkas lewat PC Kantor dari Laptop B/);
+  assert.match(txt(m.root), /Menerima lewat PC Kantor dari Laptop B/);
   const s2 = structuredClone(m.s);
   s2.transfers[0].state = { type: "failed", why: "peer_gone" };
   m.panel.update(s2);
-  assert.match(txt(m.root), /Gagal: koneksi ke perangkat terputus\. Transfer relay tidak dapat dilanjutkan/);
+  assert.match(txt(m.root), /Gagal: koneksi ke perangkat terputus\. Transfer lewat pengendali tidak bisa dilanjutkan\. Kirim ulang berkasnya/);
 });
 
 test("zona drop: drop ke zona terpilih memanggil files_send", async () => {
@@ -259,15 +259,15 @@ test("zona drop: drop ke zona terpilih memanggil files_send", async () => {
   assert.equal(m.drops.length, 1);
   assert.match(txt(m.root), /PC Kantor/);
   assert.match(txt(m.root), /Folder tujuan: Unduhan/);
-  one(m.root.querySelector(`[data-zone="${PC}"]`), /Jadikan PC Kantor tujuan/).click();
+  one(m.root.querySelector(`[data-zone="${PC}"]`), /^Pilih$/).click();
   await m.drops[0](["/tmp/a.txt", "/tmp/b.txt"]);
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send"), [{ cmd: "files_send", args: { peer: PC, paths: ["/tmp/a.txt", "/tmp/b.txt"] } }]);
-  assert.match(txt(m.root), /Tawaran 2 berkas dikirim ke PC Kantor/);
+  assert.match(txt(m.root), /Tawaran 2 item dikirim ke PC Kantor/);
 });
 
 test("zona drop menolak bila izin file mati (pengendali)", async () => {
   const m = await open((s) => { s.peers[1].online = true; });
-  one(m.root.querySelector(`[data-zone="${MAC}"]`), /Jadikan Mac Mini tujuan/).click();
+  one(m.root.querySelector(`[data-zone="${MAC}"]`), /^Pilih$/).click();
   await m.drops[0](["/tmp/a.txt"]);
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
   assert.match(m.notes.join(" "), /Mac Mini.*izin kirim berkas/);
@@ -290,16 +290,16 @@ test("zona drop di tujuan memakai roster; ditolak bila files_receive mati", asyn
 // C-3: tujuan terpilih hilang -> tidak pernah jatuh ke zona lain; minta pilih ulang.
 test("tujuan terpilih hilang: drop tidak dikirim ke perangkat lain", async () => {
   const m = await open((s) => { const c = structuredClone(s.peers[0]); c.id = X; c.name = "Laptop X"; s.peers.push(c); });
-  one(m.root.querySelector(`[data-zone="${X}"]`), /Jadikan Laptop X tujuan/).click();
+  one(m.root.querySelector(`[data-zone="${X}"]`), /^Pilih$/).click();
   const s2 = structuredClone(m.s);
   s2.peers = s2.peers.filter((p) => p.id === PC); // tersisa satu zona
   m.panel.update(s2);
-  assert.match(txt(m.root.querySelector("[data-drop-msg]")), /tidak tersedia lagi; pilih ulang/);
+  assert.match(txt(m.root.querySelector("[data-drop-msg]")), /tidak lagi tersedia\. Pilih perangkat lain/);
   await m.drops[0](["/tmp/rahasia.pdf"]);
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
-  assert.match(m.notes.join(" "), /pilih ulang/);
+  assert.match(m.notes.join(" "), /Pilih perangkat tujuan lagi/);
   // setelah pengguna memilih ulang, drop berjalan
-  one(m.root.querySelector(`[data-zone="${PC}"]`), /Jadikan PC Kantor tujuan/).click();
+  one(m.root.querySelector(`[data-zone="${PC}"]`), /^Pilih$/).click();
   await m.drops[0](["/tmp/rahasia.pdf"]);
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, paths: ["/tmp/rahasia.pdf"] }]);
 });
@@ -316,7 +316,7 @@ test("tujuan -> hub: entri pengendali di roster tampil dan menerima drop", async
     s.me.controller = false;
     s.roster = [{ id: PC, name: "PC Kantor", files_receive: true, receive_label: "Unduhan" }, ...s.roster];
   });
-  one(m.root.querySelector(`[data-zone="${PC}"]`), /Jadikan PC Kantor tujuan/).click();
+  one(m.root.querySelector(`[data-zone="${PC}"]`), /^Pilih$/).click();
   await m.drops[0](["/tmp/a"]);
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, paths: ["/tmp/a"] }]);
 });
@@ -374,8 +374,8 @@ test("drop tanpa tujuan jelas diminta memilih; unmount melepas drop dan event", 
 
 test("clipboard: jeda, status, dan teks Indonesia", async () => {
   const m = await open((s) => { s.clipboard = { paused: false, status: "receiving" }; });
-  assert.match(txt(m.root.querySelector("[data-clip-status]")), /Menyiapkan file\. Clipboard lokal masih aktif/);
-  one(m.root, /^Jeda clipboard$/).click();
+  assert.match(txt(m.root.querySelector("[data-clip-status]")), /Menyiapkan berkas\. Papan klip lokal masih bisa dipakai/);
+  one(m.root, /^Jeda sinkronisasi$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_pause").map((c) => c.args), [{ on: true }]);
   const s2 = structuredClone(m.s);
@@ -385,7 +385,7 @@ test("clipboard: jeda, status, dan teks Indonesia", async () => {
   s2.clipboard = { paused: true, status: "idle" };
   m.panel.update(s2);
   assert.match(txt(m.root.querySelector("[data-clip-status]")), /dijeda/);
-  one(m.root, /^Lanjutkan clipboard$/).click();
+  one(m.root, /^Lanjutkan sinkronisasi$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_pause").at(-1).args, { on: false });
 });
@@ -398,13 +398,13 @@ test("clipboard: asal dan penerima ditampilkan bila backend menyertakan (alur B 
 test("kirim clipboard saat Broadcast aktif: clipboard_send tanpa broadcast_stop", async () => {
   const m = await open();
   assert.equal(m.s.focus.mode, "broadcast");
-  one(m.root, /^Kirim clipboard ke PC Kantor$/).click();
+  one(m.root, /^Kirim ke PC Kantor$/).click();
   await tick();
   const cmds = m.ipc.calls().map((c) => c.cmd);
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").map((c) => c.args), [{ peer: PC }]);
   assert.ok(!cmds.includes("broadcast_stop"));
   // perangkat dengan izin clipboard mati: tidak memanggil
-  one(m.root, /^Kirim clipboard ke Mac Mini$/).click();
+  one(m.root, /^Kirim ke Mac Mini$/).click();
   await tick();
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").length, 1);
 });
@@ -412,14 +412,14 @@ test("kirim clipboard saat Broadcast aktif: clipboard_send tanpa broadcast_stop"
 // C-1: gerbang = my_perms.clip_read && their_perms.clip_write (dest_leg_ok, src/clip_sync.rs).
 test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_write lawan)", async () => {
   const m = await open((s) => { const p = s.peers[0]; p.my_perms.clip_write = false; p.my_perms.clip_read = true; p.their_perms.clip_write = true; });
-  const b = one(m.root, /^Kirim clipboard ke PC Kantor$/);
+  const b = one(m.root, /^Kirim ke PC Kantor$/);
   assert.equal(b.getAttribute("aria-disabled"), null);
   b.click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").map((c) => c.args), [{ peer: PC }]);
   for (const [read, write] of [[false, true], [true, false]]) {
     const m2 = await open((s) => { const p = s.peers[0]; p.my_perms.clip_write = true; p.their_perms.clip_read = true; p.my_perms.clip_read = read; p.their_perms.clip_write = write; });
-    const b2 = one(m2.root, /^Kirim clipboard ke PC Kantor$/);
+    const b2 = one(m2.root, /^Kirim ke PC Kantor$/);
     assert.equal(b2.getAttribute("aria-disabled"), "true", `read=${read} write=${write}`);
     b2.click();
     await tick();
@@ -429,8 +429,8 @@ test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_writ
 
 test("tujuan: tidak ada tombol kirim clipboard eksplisit", async () => {
   const m = await open((s) => { s.me.controller = false; });
-  assert.equal(buttons(m.root, /Kirim clipboard/).length, 0);
-  assert.equal(buttons(m.root, /Jeda clipboard/).length, 1);
+  assert.equal(buttons(m.root, /^Kirim ke /).length, 0);
+  assert.equal(buttons(m.root, /Jeda sinkronisasi/).length, 1);
 });
 
 // ---------------------------------------------------------------- Perbaikan 2 (review ulang 1: N-1..N-6)
@@ -516,7 +516,7 @@ test("N-4c: transfer_cancel gagal -> bendera batal dibersihkan, tombol muncul la
   await tick();
   const card = m.root.querySelector(`[data-transfer="${OFFER}"]`);
   assert.equal(n, 1);
-  assert.ok(!/Permintaan pembatalan dikirim/.test(txt(m.root)), txt(m.root));
+  assert.ok(!/Menunggu konfirmasi pembatalan/.test(txt(m.root)), txt(m.root));
   assert.match(txt(card), /Gagal: koneksi putus/);
   one(card, /^Batalkan transfer$/).click();
   await tick();
@@ -529,7 +529,7 @@ test("N-4c: klik batal ganda sebelum backend menjawab hanya mengirim satu transf
   const b = one(m.root, /^Batalkan transfer$/);
   b.click();
   b.click();
-  assert.match(txt(m.root), /Permintaan pembatalan dikirim/);
+  assert.match(txt(m.root), /Menunggu konfirmasi pembatalan/);
   await tick();
   assert.equal(n, 1);
 });
@@ -578,7 +578,7 @@ test("N-6: pengumuman yang sama berturut-turut tetap diumumkan ulang", async () 
   const t1 = ann.textContent;
   one(m.root, /^Terapkan pilihan$/).click();
   const t2 = ann.textContent;
-  assert.match(t1, /Pilih tindakan untuk semua entri dulu/);
+  assert.match(t1, /Pilih tindakan untuk setiap nama yang bentrok/);
   assert.notEqual(t1, t2);
   assert.equal(t1.trim(), t2.trim());
   const drop = m.root.querySelector("[data-drop-msg]");
@@ -643,12 +643,13 @@ test("R2-1: tombol Batalkan berfokus tetap berfokus saat transfer baru di-unshif
   });
 });
 
-test("R2-2a: klik zona -> tombol aria-pressed dan berlabel 'Tujuan terpilih'", async () => {
+test("R2-2a: klik zona -> tombol menandai perangkat terpilih", async () => {
   const m = await open();
   fkEl(m, `z:${PC}|pick`).click();
   const b = fkEl(m, `z:${PC}|pick`);
   assert.equal(b.getAttribute("aria-pressed"), "true");
-  assert.equal(b.textContent, "Tujuan terpilih: PC Kantor");
+  assert.equal(b.textContent, "Terpilih");
+  assert.equal(b.getAttribute("aria-label"), "Pilih PC Kantor sebagai tujuan");
   assert.equal(fkEl(m, `z:${MAC}|pick`).getAttribute("aria-pressed"), "false");
 });
 
@@ -668,7 +669,7 @@ test("R2-2c: nama peer berubah -> teks kartu, zona, dan tombol clipboard ikut be
   m.panel.update(s2);
   assert.match(txt(m.root.querySelector(`[data-transfer="${OFFER}"]`)), /Mengirim lewat PC Rumah/);
   assert.match(txt(m.root.querySelector(`[data-zone="${PC}"]`)), /PC Rumah/);
-  assert.equal(fkEl(m, `c|send|${PC}`).textContent, "Kirim clipboard ke PC Rumah");
+  assert.equal(fkEl(m, `c|send|${PC}`).textContent, "Kirim ke PC Rumah");
 });
 
 test("R2-2d: their_perms.clip_write / online berubah -> aria-disabled tombol clipboard ikut berubah", async () => {

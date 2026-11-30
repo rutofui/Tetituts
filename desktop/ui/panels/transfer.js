@@ -1,15 +1,8 @@
-// Panel "transfer": zona drop per perangkat, daftar transfer, penyelesaian konflik, clipboard.
-// Tidak pernah menyentuh global Tauri; semua lewat ctx (K-5).
-// Prinsip: status akhir ("Selesai", "Dibatalkan", ...) HANYA berasal dari state backend;
-// klik pengguna tidak pernah mengubah status yang ditampilkan.
-// Asal/relay TIDAK ditebak (KEPUTUSAN-KONTRAK 2026-11-30): `t.peer` adalah peer koneksi,
-// jadi teksnya "lewat <peer>"; `t.origin`/`t.relay` hanya dibaca bila backend mengisinya.
-
 const TRANSFER_EVENT = "tetituts://transfer";
 
 // Kode `why` dari src/transfer_mgr.rs (reject_text, cancel_text, dan literal Failed{why}).
 const WHY = {
-  relay_broken: "relay lewat pengendali terputus; transfer relay tidak dapat dilanjutkan, kirim ulang berkasnya",
+  relay_broken: "sambungan lewat pengendali terputus. Transfer tidak bisa dilanjutkan. Kirim ulang berkasnya",
   peer_gone: "koneksi ke perangkat terputus",
   peer_cancelled: "dibatalkan oleh perangkat lain",
   peer_revoked: "izin atau kepercayaan dicabut oleh perangkat lain",
@@ -25,7 +18,7 @@ const WHY = {
   expired: "tawaran kedaluwarsa",
   no_answer: "tawaran tidak dijawab",
   declined: "tawaran ditolak",
-  no_permission: "izin berkas mati",
+  no_permission: "pengiriman berkas belum diizinkan",
   busy: "perangkat tujuan sedang sibuk",
   no_space: "ruang disk tidak cukup",
   invalid_manifest: "daftar berkas tidak valid",
@@ -103,11 +96,12 @@ export function mount(root, ctx) {
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
   const zoneBox = h("div", {});
+  const heading = text("h2", {}, "Berkas");
+  const dropHint = text("p", { class: "drop-hint" }, "Pilih perangkat tujuan, lalu seret berkas ke jendela ini.");
   const dropLive = text("p", { "aria-live": "polite", "data-drop-msg": "" }, "");
   const secZones = h("section", { "aria-labelledby": "tr-zona-judul", "data-zones": "" },
     text("h3", { id: "tr-zona-judul" }, "Kirim berkas"),
-    text("p", {}, "Pilih perangkat tujuan, lalu lepas berkas di mana saja di jendela ini; berkas dikirim ke tujuan terpilih."),
-    zoneBox, dropLive);
+    dropHint, zoneBox, dropLive);
   const listBox = h("div", {});
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
   const secTransfers = h("section", { "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
@@ -117,7 +111,7 @@ export function mount(root, ctx) {
   const clipBox = h("div", {});
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
   const secClip = h("section", { "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
-    text("h3", { id: "tr-clip-judul" }, "Clipboard"), clipStatus, clipRoute, clipBox, clipLive);
+    text("h3", { id: "tr-clip-judul" }, "Papan klip"), clipStatus, clipRoute, clipBox, clipLive);
 
   const nameOf = (id) => {
     const p = state?.peers?.find((x) => x.id === id) ?? state?.roster?.find((x) => x.id === id);
@@ -147,7 +141,7 @@ export function mount(root, ctx) {
     if (selected !== null && !zones().some((z) => z.id === selected)) {
       selected = null;
       lostSel = true;
-      dropMsg = "Perangkat tujuan yang dipilih tidak tersedia lagi; pilih ulang.";
+      dropMsg = "Perangkat tujuan tidak lagi tersedia. Pilih perangkat lain.";
     }
   }
 
@@ -166,7 +160,7 @@ export function mount(root, ctx) {
     if (state.me?.controller) {
       return (state.peers ?? []).map((p) => ({
         id: p.id, name: p.name, label: p.receive_label,
-        why: !p.online ? "perangkat tidak terhubung" : !p.my_perms?.files_send ? "izin kirim berkas ke perangkat ini mati" : null,
+        why: !p.online ? "perangkat tidak terhubung" : !p.my_perms?.files_send ? "izin kirim berkas belum diberikan" : null,
       }));
     }
     // Tujuan: roster dari hub. Hub sendiri hanya tampil bila roster memuatnya (TIKET WS-30).
@@ -190,13 +184,13 @@ export function mount(root, ctx) {
     if (!z && selected === null && !lostSel && zs.length === 1) z = zs[0];
     if (!z) {
       return say(lostSel
-        ? "Berkas tidak dikirim: perangkat tujuan yang dipilih tidak tersedia lagi; pilih ulang."
-        : "Pilih perangkat tujuan dulu, lalu lepas berkas.");
+        ? "Berkas tidak dikirim. Pilih perangkat tujuan lagi."
+        : "Pilih perangkat tujuan sebelum menyeret berkas.");
     }
     if (z.why) return say(`Berkas tidak dikirim ke ${z.name}: ${z.why}.`);
     try {
       await ctx.ipc.invoke("files_send", { peer: z.id, paths });
-      dropMsg = `Tawaran ${paths.length} berkas dikirim ke ${z.name}. Pantau di daftar transfer.`;
+      dropMsg = `Tawaran ${paths.length} item dikirim ke ${z.name}.`;
     } catch (e) {
       dropMsg = `Gagal mengirim ke ${z.name}: ${errText(e)}`;
     }
@@ -211,15 +205,17 @@ export function mount(root, ctx) {
     if (sig === sigs.zones) return;
     sigs.zones = sig;
     const kids = [];
-    if (!zs.length) kids.push(text("p", {}, "Belum ada perangkat yang dapat dituju."));
+    dropHint.hidden = !zs.length;
+    if (!zs.length) kids.push(text("p", {}, "Belum ada perangkat tujuan."));
     for (const z of zs) {
       const on = selected === z.id;
       const li = h("div", { "data-zone": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
-      li.appendChild(text("strong", {}, z.name));
-      li.appendChild(text("span", {}, z.label ? ` Folder tujuan: ${z.label}` : ""));
-      if (z.why) li.appendChild(text("span", { class: "zone-why" }, ` (tidak tersedia: ${z.why})`));
-      li.appendChild(btn(on ? `Tujuan terpilih: ${z.name}` : `Jadikan ${z.name} tujuan`, () => { selected = z.id; lostSel = false; dropMsg = ""; render(); },
-        { "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
+      const details = h("div", {}, text("strong", {}, z.name));
+      if (z.label) details.appendChild(text("span", {}, `Folder tujuan: ${z.label}`));
+      if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
+      li.appendChild(details);
+      li.appendChild(btn(on ? "Terpilih" : "Pilih", () => { selected = z.id; lostSel = false; dropMsg = ""; render(); },
+        { "aria-label": `Pilih ${z.name} sebagai tujuan`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
       kids.push(li);
     }
     zoneBox.replaceChildren(...kids);
@@ -246,7 +242,6 @@ export function mount(root, ctx) {
     choices.set(t.offer, ch);
     drafts.set(t.offer, dr);
     const fk = (what, entry) => `t:${t.offer}|${what}|${entry}`;
-    li.appendChild(text("p", {}, "Ada entri yang bentrok. Pilih tindakan untuk tiap entri."));
     const ul = h("ul", { "data-conflicts": "" });
     for (const entry of entries) {
       const row = h("li", { "data-entry": entry });
@@ -271,19 +266,17 @@ export function mount(root, ctx) {
     li.appendChild(ul);
     const ready = entries.length > 0 && entries.every((e) => ch.has(e));
     li.appendChild(btn("Terapkan pilihan", () => {
-      if (!ready) { notes.set(t.offer, "Pilih tindakan untuk semua entri dulu."); render(); shout(announce, notes.get(t.offer)); return; }
+      if (!ready) { notes.set(t.offer, "Pilih tindakan untuk setiap nama yang bentrok."); render(); shout(announce, notes.get(t.offer)); return; }
       if (resolving.has(t.offer)) return; // klik ganda sebelum backend menjawab
       resolving.add(t.offer);
       render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
       const actions = entries.map((entry) => ({ entry, action: ch.get(entry) }));
-      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim; menunggu backend.").finally(() => { resolving.delete(t.offer); render(); });
+      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim.").finally(() => { resolving.delete(t.offer); render(); });
     }, { "data-fk": `t:${t.offer}|apply`, ...(ready && !resolving.has(t.offer) ? {} : { "aria-disabled": "true" }), ...(resolving.has(t.offer) ? { "aria-busy": "true" } : {}) }));
   }
 
   function renderDone(t, li) {
     const entries = t.state.entries ?? [];
-    const ok = entries.filter((e) => e.outcome?.type === "published").length;
-    li.appendChild(text("p", {}, `Hasil per entri: ${ok} dari ${entries.length} entri berhasil diterbitkan.`));
     const ul = h("ul", { "data-results": "" });
     for (const e of entries) {
       const o = e.outcome?.type;
@@ -310,16 +303,22 @@ export function mount(root, ctx) {
     let status = "";
     let cancelable = true;
     switch (st.type) {
-      case "offered": status = t.direction === "receive" ? `Tawaran berkas lewat ${via}${from}. Terima?` : `Menunggu jawaban tawaran (lewat ${via})`; break;
+      case "offered": status = t.direction === "receive" ? "Terima kiriman ini?" : "Menunggu jawaban penerima"; break;
       case "accepted": status = "Tawaran diterima, menyiapkan transfer"; break;
       case "running": status = "Berjalan"; break;
       case "suspended": status = "Terputus, akan dilanjutkan"; break;
-      case "verified": status = "Terverifikasi, menunggu penerbitan"; break;
-      case "conflict": status = "Bentrok nama, butuh keputusan Anda"; break;
-      case "done": status = "Hasil akhir tersedia"; cancelable = false; break;
+      case "verified": status = "Terverifikasi, menunggu penyimpanan"; break;
+      case "conflict": status = "Nama sudah ada di tujuan. Pilih tindakan untuk setiap nama."; break;
+      case "done": {
+        const entries = st.entries ?? [];
+        const saved = entries.filter((e) => e.outcome?.type === "published").length;
+        status = `${saved} dari ${entries.length} item disimpan.`;
+        cancelable = false;
+        break;
+      }
       case "failed": {
         status = `Gagal: ${whyText(st.why)}`;
-        if (t.relay === true && st.why !== "relay_broken") status += ". Transfer relay tidak dapat dilanjutkan; kirim ulang berkasnya";
+        if (t.relay === true && st.why !== "relay_broken") status += ". Transfer lewat pengendali tidak bisa dilanjutkan. Kirim ulang berkasnya";
         cancelable = false;
         break;
       }
@@ -346,13 +345,13 @@ export function mount(root, ctx) {
     if (st.type === "done") renderDone(t, li);
 
     if (cancelable) {
-      if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Permintaan pembatalan dikirim; menunggu konfirmasi backend."));
+      if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Menunggu konfirmasi pembatalan."));
       else li.appendChild(btn("Batalkan transfer", () => {
         if (cancelling.has(t.offer)) return;
         cancelling.add(t.offer);
         notes.delete(t.offer);
         render();
-        shout(announce, `Permintaan pembatalan ${t.label} dikirim; menunggu konfirmasi backend.`);
+        shout(announce, `Menunggu konfirmasi pembatalan ${t.label}.`);
         call(t.offer, "transfer_cancel", { offer: t.offer });
       }, { "data-fk": `t:${t.offer}|cancel` }));
     }
@@ -408,16 +407,16 @@ export function mount(root, ctx) {
   function drawClipboard() {
     const cb = state?.clipboard ?? { paused: false, status: "idle" };
     let s;
-    if (cb.paused) s = "Clipboard dijeda";
+    if (cb.paused) s = "Sinkronisasi dijeda";
     else {
       s = ({
-        idle: "Clipboard aktif",
-        sending: "Mengirim clipboard",
-        receiving: "Menyiapkan file. Clipboard lokal masih aktif",
+        idle: "Sinkronisasi aktif",
+        sending: "Mengirim isi papan klip",
+        receiving: "Menyiapkan berkas. Papan klip lokal masih bisa dipakai.",
         applied: "Siap ditempel",
-        too_large: "Isi clipboard terlalu besar untuk dikirim",
-        failed: "Clipboard gagal diproses",
-      })[cb.status] ?? "Status clipboard tidak dikenal";
+        too_large: "Isi papan klip terlalu besar untuk dikirim",
+        failed: "Gagal menyinkronkan papan klip",
+      })[cb.status] ?? "Status sinkronisasi tidak diketahui";
     }
     setText(clipStatus, s);
     // Alur B -> C: origin/recipient hanya bila backend mengisinya (KEPUTUSAN-KONTRAK, diisi di G3).
@@ -429,7 +428,7 @@ export function mount(root, ctx) {
       (state?.peers ?? []).map((p) => [p.id, p.name, p.online, p.my_perms?.clip_read, p.their_perms?.clip_write])]);
     if (sig === sigs.clip) return;
     sigs.clip = sig;
-    const kids = [btn(cb.paused ? "Lanjutkan clipboard" : "Jeda clipboard", async () => {
+    const kids = [btn(cb.paused ? "Lanjutkan sinkronisasi" : "Jeda sinkronisasi", async () => {
       try { await ctx.ipc.invoke("clipboard_pause", { on: !cb.paused }); clipMsg = ""; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
       if (clipMsg) shout(clipLive, clipMsg);
       render();
@@ -438,10 +437,10 @@ export function mount(root, ctx) {
       for (const p of state.peers ?? []) {
         // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
         // mengizinkan clipboard-nya ditulis.
-        const why = !p.online ? "tidak terhubung" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "izin clipboard mati" : null;
-        kids.push(btn(`Kirim clipboard ke ${p.name}`, async () => {
-          if (why) { clipMsg = `Clipboard tidak dikirim ke ${p.name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
-          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = `Clipboard dikirim ke ${p.name}.`; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
+        const why = !p.online ? "perangkat tidak terhubung" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "akses papan klip belum diizinkan" : null;
+        kids.push(btn(`Kirim ke ${p.name}`, async () => {
+          if (why) { clipMsg = `Papan klip tidak dikirim ke ${p.name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
+          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = `Isi papan klip dikirim ke ${p.name}.`; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
           shout(clipLive, clipMsg);
           render();
         }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why } : {}) }));
@@ -459,9 +458,9 @@ export function mount(root, ctx) {
     // N3-2: fokus di luar panel ini bukan urusan panel ini.
     const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
     const caret = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
-    if (!state) root.replaceChildren(text("p", {}, "Memuat…"));
+    if (!state) root.replaceChildren(heading, text("p", {}, "Memuat daftar transfer…"));
     else {
-      if (root.children[0] !== secZones) root.replaceChildren(secZones, secTransfers, secClip);
+      if (root.children[1] !== secZones) root.replaceChildren(heading, secZones, secTransfers, secClip);
       drawZones();
       drawTransfers();
       drawClipboard();

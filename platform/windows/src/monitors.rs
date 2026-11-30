@@ -97,9 +97,8 @@ fn interface_path(device_name: &[u16; 32]) -> Option<String> {
     (ok != 0 && !id.is_empty()).then_some(id)
 }
 
-/// KONTRAK INTERNAL WS-70 (Opus; dipakai `inject`, `capture`, `cursor`): monitor aktif dalam piksel
-/// fisik desktop virtual (Per-Monitor-V2), dengan id stabil = `MonitorInfo.id` dan urutan sama dengan
-/// `Provider::monitors()`.
+/// Monitor aktif dalam piksel fisik desktop virtual (Per-Monitor-V2). ID dan
+/// urutannya sama dengan `Provider::monitors()`.
 ///
 /// Id = `monitor_layout::stable_device_id(device interface path)`, yaitu `DISPLAY#<kode produk>#
 /// <instans/port>` tanpa GUID kelas: stabil antar boot dan urutan colok, tetapi instans bergantung
