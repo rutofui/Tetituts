@@ -200,8 +200,201 @@ bash desktop/packaging/tests/test-build.sh            # bundel ad-hoc, Info.plis
 bash desktop/packaging/tests/test-identity.sh         # create-dev-identity.sh (keychain sekali-pakai)
 bash desktop/packaging/tests/test-launch.sh           # install-dev, run-profile, selftest (bundel palsu)
 bash desktop/packaging/tests/test-identity-bundle.sh  # jalur --identity ujung-ke-ujung (identitas uji tak dipercaya)
+bash desktop/packaging/tests/test-sign-notarize.sh    # sign-notarize.sh dengan stub (tanpa kredensial); lihat bagian Distribusi
+bash desktop/packaging/tests/test-dist.sh             # biner/bundel distribusi tanpa kait uji; lihat bagian Distribusi
 ```
 
 Di bawah orkestrator, setiap baris dijalankan lewat
 `~/.claude/skills/orchestrator/jalankan-aman.sh`. Uji yang meluncurkan bundel
 memakai sesi GUI: jalankan satu per satu.
+
+# Distribusi (WS-77)
+
+Bagian ini untuk artefak yang diedarkan, berbeda dari bundel pengembangan di atas.
+Tidak ada yang diterbitkan oleh skrip di sini.
+
+## Status bundler
+
+`cargo-tauri` **tidak terpasang** di mesin ini, jadi `cargo tauri build`
+(bundler macOS, NSIS, deb, AppImage dari `desktop/tauri.conf.json`) **belum
+pernah dijalankan**; konfigurasi bundler hanya tervalidasi oleh `cargo build`
+(skema dibaca `tauri-build`). Bundel macOS lokal tetap dibuat lewat
+`build-macos-app.sh`. Bundel itu ad-hoc atau bertanda tangan identitas dev:
+bukan artefak rilis dan tidak dihitung untuk GF-DIST.
+
+Bila kelak `cargo tauri build` dipakai: tauri-cli membaca variabel `APPLE_*`
+yang sama dan sudah menandatangani + menotarisasi `.app` sendiri. Jangan
+jalankan `sign-notarize.sh` lagi pada `.app` itu (notarisasi dua kali), atau
+kosongkan variabel `APPLE_*` saat bundler berjalan. `sign-notarize.sh` hanya
+menangani `.app`; `.dmg` (target bundle `dmg`) perlu ditandatangani,
+dinotarisasi, dan di-staple terpisah (`codesign` + `notarytool submit` +
+`stapler staple` pada berkas `.dmg`).
+
+Build distribusi selalu **tanpa** fitur `dev-hooks`:
+
+```sh
+cargo build --release --locked --manifest-path desktop/Cargo.toml   # biner: desktop/target/release/tetituts-desktop
+bash desktop/packaging/tests/test-dist.sh desktop/target/release/tetituts-desktop
+```
+
+(GF-DIST Langkah 0 memakai `--release`; `test-dist.sh` tanpa argumen memeriksa
+biner debug `desktop/target/debug/tetituts-desktop`.)
+
+## sign-notarize.sh: tanda tangan Developer ID dan notarisasi
+
+```sh
+desktop/packaging/sign-notarize.sh <Tetituts.app> [--entitlements <plist>] [--dry-run]
+```
+
+Urutan: `codesign --options runtime --timestamp` (entitlements bawaan
+`desktop/packaging/entitlements.plist` bila ada) → `ditto` ke zip →
+`xcrun notarytool submit --wait` → `xcrun stapler staple` + `validate` →
+`codesign --verify --deep --strict` → `spctl -a -vv`. Hasil notarisasi harus
+berstatus `Accepted` (notarytool bisa keluar 0 untuk submission yang ditolak;
+skrip memeriksa teksnya). Kredensial hanya dari lingkungan (nama sama dengan
+tauri-cli); bila ada yang kosong, skrip keluar 1 dengan nama variabel yang
+hilang, sebelum `codesign`/`xcrun` dipanggil. Argumen salah: keluar 2.
+`--dry-run` mencetak perintah (kata sandi disamarkan `***`) tanpa menjalankan.
+
+Sebelum `codesign` (juga pada `--dry-run`) skrip **menolak bundel dev-hooks**
+(keluar 1, tanpa memanggil alat apa pun): bila ada berkas `*selftest*` di dalam
+bundel, atau `strings` salah satu executable di `Contents/MacOS/` memuat pola
+dari `desktop/packaging/hook-markers.txt` (sumber yang sama dengan
+`test-dist.sh`). Gagal-tertutup: bila `strings` gagal (mis. Xcode CLT tidak aktif
+atau lisensi belum disetujui), keluarannya tidak memuat kunci aset `/index.html`,
+atau `Contents/MacOS/` tidak berisi executable, skrip juga menolak.
+
+| Variabel | Keterangan |
+|---|---|
+| `APPLE_SIGNING_IDENTITY` | wajib; mis. `Developer ID Application: Nama (TEAMID)` atau SHA-1 |
+| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | rute kunci API App Store Connect (disarankan; tidak ada rahasia di baris perintah). Bila salah satu diisi, rute ini dipakai dan ketiganya wajib |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | rute Apple ID (kata sandi khusus-aplikasi). Skrip ini meneruskannya ke `notarytool` lewat argumen `--password`, sehingga terlihat di daftar proses selama notarisasi; di mesin bersama pilih rute kunci API (atau, di luar skrip ini, `xcrun notarytool store-credentials` + `--keychain-profile`, yang menyimpan kredensial di keychain) |
+
+**H-DIST (langkah manusia, belum dikerjakan):** penandatanganan nyata butuh
+akun Apple Developer Program dan sertifikat "Developer ID Application" di
+keychain (atau kunci API). Agen tidak menjalankan skrip ini dengan kredensial
+nyata. Langkah: bangun bundel distribusi, `sign-notarize.sh --dry-run` untuk
+memeriksa perintah, jalankan sungguhan dengan variabel di atas, lalu lanjutkan
+GF-DIST.2 (`docs/gerbang/GF-DIST.md`). Log notarisasi gagal disimpan utuh
+(`xcrun notarytool log <id>`).
+
+## test-dist.sh: biner dan bundel distribusi tanpa kait uji
+
+```sh
+bash desktop/packaging/tests/test-dist.sh [biner]           # bawaan desktop/target/debug/tetituts-desktop
+TETITUTS_DEVHOOKS_BIN=<biner --features dev-hooks> bash desktop/packaging/tests/test-dist.sh
+```
+
+Membuktikan (GF-DIST.4/.5, X-DIST-NOHOOKS):
+
+- a. `--self-test input` dan `ui` ditolak kode 2 dengan pesan "hanya tersedia
+  pada build dengan fitur dev-hooks", stdout kosong, tanpa menjalankan apa pun.
+- b. Variabel K-9 (`TETITUTS_SINK=record TETITUTS_RECORD_PATH TETITUTS_SOURCE=script
+  TETITUTS_SCRIPT_PATH TETITUTS_LATENCY_LOG`) diabaikan: tidak ada berkas
+  rekaman/log/laporan dan tidak ada `dev-hooks-active.json` (HOME, `TMPDIR`, dan
+  `--profile wsdist<pid>` sementara, sehingga regresi yang mengabaikan
+  `--self-test` tidak menyentuh profil/akun keyring bawaan). Catatan: HOME
+  sementara TIDAK mengisolasi WebKit (`~/Library/WebKit/<nama biner>`,
+  `~/Library/Caches/<nama biner>`), Keychain, atau TCC: itu sebabnya biner yang
+  memuat penanda kait tidak pernah dijalankan.
+  Aplikasi **tidak diluncurkan**: GUI membutuhkan sesi tampilan dan akan menulis
+  identitas ke keyring login sungguhan (`device-identity-v1/<profil>`), yang tidak
+  boleh dilakukan tes otomatis. Buktinya lewat biner: tidak satu pun pola di
+  `desktop/packaging/hook-markers.txt` (`dev_fixtures`, `selftest_ui_report`,
+  `dev-hooks-active.json`, `dev-selftest`, `tetituts-selftest`,
+  `selftest.(html|js)`, dan semua variabel kait `TETITUTS_*`, mis. `_SINK`,
+  `_SOURCE`, `_RECORD_PATH`, `_RECORD_DETAIL`, `_SCRIPT_PATH`, `_LATENCY_LOG`,
+  `_REQUIRE_TCC`, `_CLIPBOARD`, `_CLIPBOARD_SEED`, `_CAPTURE_MAX_SECS`) ada di
+  `strings` biner;
+  kode yang tidak dikompilasi tidak dapat membaca variabel itu. Peluncuran GUI
+  nyata dengan variabel K-9 (GF-DIST.5 penuh pada artefak terpasang) tetap
+  langkah manusia di mesin bersih.
+- c. `selftest.html`/`selftest.js` tidak tertanam (`build.rs` menyalin `ui/` tanpa `selftest.*`
+  untuk build tanpa `dev-hooks`).
+- d. Bundel dari `build-macos-app.sh` tidak memuat berkas `*selftest*`, biner di
+  dalamnya bebas nama kait, dan `codesign --verify --deep --strict` lulus.
+
+Tes memakai kontrol: bila `TETITUTS_DEVHOOKS_BIN` diberikan, pemeriksaan yang sama
+**harus gagal** pada biner itu (nama kait ada); tanpa itu, kontrol dilewati
+(SKIP). Biner yang memuat nama kait **tidak pernah dijalankan** (di build
+dev-hooks `--self-test` menyuntik input/membuka jendela WebKit sungguhan); kontrol
+hanya membaca `strings`-nya, dan harus cocok dengan setiap pola kecuali `dev-selftest`
+(hanya ada di build debug). Bila `strings` gagal atau keluarannya tidak memuat
+`/index.html` (kunci aset yang selalu tertanam), biner dianggap gagal dan **tidak
+dijalankan**; kontrol "strings rusak" (stub `strings` yang keluar 1 + biner palsu)
+membuktikannya. Catatan: `desktop/permissions/autogenerated/` (di pohon sumber)
+menyimpan izin `dev_fixtures`/`selftest_ui_report` dari build dev-hooks; build
+distribusi berikutnya di pohon yang sama ikut menanamnya dan test-dist.sh/
+sign-notarize.sh menolaknya (hapus dua berkas `.toml` itu lalu bangun ulang).
+Biner dev-hooks tidak dibangun khusus: pakai yang sudah
+ada, mis. hasil `cargo build --features dev-hooks` ke direktori target terpisah,
+karena membangunnya di `desktop/target` menimpa biner distribusi.
+
+## Batasan Linux: libappindicator
+
+Di Linux, `tray-icon` memuat libappindicator secara dinamis dan **panik** bila
+pustakanya tidak ada (lihat catatan di `desktop/src/main.rs`, pemasangan tray).
+Paket `.deb` wajib mendeklarasikan `depends: libayatana-appindicator3-1`
+(konfigurasi di `desktop/tauri.conf.json`), dan AppImage harus menyertakannya;
+CI Ubuntu memasangnya sebelum tes. Sampai diuji di Linux bersih (GF-DIST.3),
+status paket Linux: belum diuji.
+
+## Catatan upgrade: yang harus bertahan
+
+Pairing bertahan saat versi N diganti N+1 hanya bila dua hal tetap: lokasi data
+dan akun keyring. Keduanya diturunkan dari **identifier bundel
+`local.tetituts.desktop`** (`desktop/tauri.conf.json`, `build-macos-app.sh`,
+`KEYRING_SERVICE` di `desktop/src/store.rs`). **Identifier itu tidak boleh
+berubah**; mengubahnya mengosongkan data dan membuat identitas baru
+(peer harus dipasangkan ulang). Bila diubah suatu hari, perlu skrip migrasi dan
+catatan rilis.
+
+| Apa | Lokasi nyata | Sumber |
+|---|---|---|
+| Konfigurasi profil bawaan | `app_config_dir()` = `~/Library/Application Support/local.tetituts.desktop/` (macOS; padanan OS lain dari Tauri) berisi `peers.json`, `settings.json`, `layout.json` (+ `*.corrupt`, `layout.v1.bak`) | `desktop/src/store.rs` (`PEERS`, `SETTINGS`, `LAYOUT`), `runtime.rs` |
+| Profil bernama | `<app_config_dir>/profiles/<profil>/` | `Profile::subdir` di `desktop/src/profile.rs` |
+| Kunci privat perangkat | keyring OS, layanan `local.tetituts.desktop`, akun `device-identity-v1` (bawaan) atau `device-identity-v1/<profil>`; **bukan** berkas konfigurasi | `store.rs` (`KEYRING_SERVICE`), `profile.rs` (`KEYRING_ACCOUNT`, `keyring_account`) |
+| Folder terima | `Downloads` (bawaan) atau `Downloads/Tetituts-<profil>`; boleh diubah pengguna di `settings.json` | `Profile::dirs` |
+| Cache | `app_cache_dir()` (boleh hilang) | `runtime.rs` |
+
+Instalasi harus menimpa/memperbarui aplikasi saja: jangan menghapus direktori
+konfigurasi atau entri keyring saat pasang, perbarui, maupun copot. Izin macOS
+(Accessibility, Input Monitoring, Jaringan Lokal) melekat pada identifier +
+designated requirement: bila identitas tanda tangan N+1 berbeda dari N, izin
+diminta ulang dan Keychain dapat bertanya sekali. Prosedur uji: GF-DIST.7-.8.
+Status: belum diuji pada dua versi terpasang (butuh artefak bertanda tangan,
+H-DIST).
+
+## Uji manual C-4 (K-10/T-30): Reopen saat start gagal
+
+Latar: di `desktop/src/runtime.rs` (akhir `start`) `app.manage(rt)` kini dipanggil
+**setelah** `Bridge::spawn` berhasil, dan penjaga `RunEvent::Reopen` di `main.rs`
+hanya menampilkan jendela bila `Rt` dikelola. Jadi saat `fail_start` menampilkan
+dialog fatal (tanpa `Rt`), klik ikon Dock tidak boleh memunculkan jendela utama
+yang tidak berfungsi. Hanya dibuktikan dengan membaca kode; perilaku nyata
+**belum dijalankan** (langkah manusia, butuh GUI dan debugger).
+
+1. Bangun biner debug tanpa `dev-hooks`:
+   `cargo build --locked --manifest-path desktop/Cargo.toml`.
+2. Bungkus dan luncurkan di bawah debugger (identitas dev agar izin stabil), mis.
+   `lldb desktop/target/debug/tetituts-desktop -- --profile c4`
+   (profil `c4` hanya untuk uji ini; hapus entri keyring `device-identity-v1/c4`
+   sesudahnya).
+3. Di lldb: `breakpoint set --name 'tetituts_desktop::runtime::start'`, `run`.
+   Setelah berhenti, lanjutkan sampai tepat sebelum `.spawn()` pada jembatan
+   (`breakpoint set --file runtime.rs --line <baris .spawn()>`), lalu paksa kegagalan
+   dengan membuat pemanggilan mengembalikan `Err`: `thread return` pada frame
+   `Bridge::spawn`, atau ubah nilai kembaliannya
+   (`expr` pada register hasil) sehingga `map_err(|e| format!("thread jembatan event: {e}"))`
+   terpicu. Bila tidak praktis, sementara (di cabang kerja, tidak dikomit) buat
+   `Bridge::spawn` mengembalikan `Err`.
+4. `continue`. Harapan: dialog fatal "Tetituts" muncul dari `fail_start`.
+5. Saat dialog masih terbuka, klik ikon Tetituts di Dock.
+6. **Harapan:** tidak ada jendela utama baru (tidak ada jendela tanpa event);
+   dialog tetap satu-satunya; menutup dialog mengakhiri proses dengan **kode
+   keluar 1** (`echo` kode keluar di lldb: `process status`, atau jalankan tanpa
+   debugger dengan jalur gagal buatan dan `echo $?`).
+7. Kontrol: tanpa memaksa kegagalan, klik Dock setelah jendela ditutup (hanya
+   disembunyikan) harus memunculkan jendela utama kembali.
+
+Catat hasil (lulus/gagal, versi, tanggal) di lembar GF-DIST atau papan.
