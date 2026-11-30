@@ -38,6 +38,11 @@ pub fn scan_code(usage: u16) -> Option<u16> {
     })
 }
 
+/// Modifier (halaman keyboard 0xe0..=0xe7) tidak diulang otomatis oleh keyboard.
+pub fn is_modifier(usage: u16) -> bool {
+    (0xe0..=0xe7).contains(&usage)
+}
+
 /// Pecah scan code menjadi `(byte rendah, extended)`.
 pub fn split(scan: u16) -> (u16, bool) {
     (scan & 0xff, scan >> 8 == EXTENDED_PREFIX)
@@ -74,6 +79,12 @@ mod tests {
         for usage in [0x00, 0x01, 0x32, 0x46, 0x48, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
             assert_eq!(scan_code(usage), None, "{usage:#x}");
         }
+    }
+
+    #[test]
+    fn modifiers_are_detected() {
+        assert!((0xe0..=0xe7).all(is_modifier));
+        assert!(![0x04, 0xdf, 0xe8].into_iter().any(is_modifier));
     }
 
     #[test]

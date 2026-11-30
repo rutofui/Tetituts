@@ -1,6 +1,9 @@
 //! Paket platform Windows (K-8, WS-01). Modul murni (`keymap`, `scroll`, `monitor_layout`, `repeat`)
-//! tidak digerbangi `cfg` agar tesnya berjalan di host mana pun; adaptor ber-API Win32 hanya
-//! dikompilasi di Windows. Semua modul dideklarasikan di sini (WS-70 tidak menambah modul).
+//! tidak digerbangi `cfg` agar tesnya berjalan di host mana pun; `chord_state` (keputusan capture)
+//! juga murni. `clipboard`, `permissions`, `power`, `session` digerbangi `cfg(any(windows, test))`:
+//! bagian murninya (logika) dites di host, bagian FFI-nya `cfg(windows)` di dalam berkas. `capture`,
+//! `cursor`, `drag`, `inject`, `monitors` hanya dikompilasi di Windows. Semua modul dideklarasikan di
+//! sini (WS-70 tidak menambah modul); `drag` tetap kerangka (Q-9 (b)).
 //!
 //! `adapters(opts)`: tiap komponen mencoba konstruktor nyata; bila `Err`, dipakai komponen nol dari
 //! `mod zero` (kemampuan kosong). Di bukan-Windows semuanya komponen nol.
@@ -10,13 +13,13 @@ pub mod monitor_layout;
 pub mod repeat;
 pub mod scroll;
 
-// Dipakai capture::Control (cfg(windows)); metode pencocokan baru dipakai WS-70.
+// Dipakai capture (cfg(windows)); di host hanya tesnya yang memakai sebagian, maka dead_code diizinkan.
 #[allow(dead_code)]
 mod chord_state;
 
 #[cfg(windows)]
 pub mod capture;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod clipboard;
 #[cfg(windows)]
 pub mod cursor;
@@ -26,11 +29,11 @@ pub mod drag;
 pub mod inject;
 #[cfg(windows)]
 pub mod monitors;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod permissions;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod power;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub mod session;
 
 use std::io;
@@ -53,7 +56,7 @@ impl AdapterOpts {
     }
 }
 
-/// Merakit adaptor Windows. Selalu `Ok` selama tidak ada galat fatal (kerangka: tidak pernah `Err`).
+/// Merakit adaptor Windows. Komponen yang konstruktornya `Err` diganti komponen nol; sendiri tidak pernah `Err`.
 #[cfg(windows)]
 pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
     Ok(Adapters {
