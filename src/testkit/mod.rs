@@ -11,7 +11,11 @@
 //! - [`duplex_pair`] / [`MemDuplex`]: pasangan `DuplexIo` (MTU, laju, jitter, putus).
 //! - [`ManualClock`]: jam manual (dipakai duplex dan `net::TestClock`).
 //!
-//! Bagian `net` (`testkit::net`): `TestClock`, pasangan Connection/NbConnection, `MemoryStore`.
+//! Bagian `net` (`testkit::net`): `TestClock`, pasangan Connection/NbConnection, `MemoryStore`,
+//! rig engine (`TestPeer`, `TcpRelay`). Tambahan WS-31 (aditif): `PeerOpts::{sharing, limits}`,
+//! `TestPeer::{sharing_view, wait_sharing, transfer_history}` (membaca tampilan berbagi dari
+//! `State` parsial kait ATAU `State` engine penuh), `TcpRelay::{freeze_existing, throttle,
+//! refuse, hold_new}`, `clone_identity`.
 #![allow(dead_code)]
 
 pub mod clipboard;
@@ -41,6 +45,8 @@ pub use misc::{
     FixedMonitors, GrantedPermissions, ManualSession, MonitorsHandle, NoPower, PermissionsHandle,
     SessionHandle,
 };
+#[cfg(feature = "net")]
+pub use net::TempDir;
 pub use sink::{RecordingSink, SinkHandle};
 pub use source::{ScriptedSource, SourceHandle};
 

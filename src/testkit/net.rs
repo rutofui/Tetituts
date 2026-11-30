@@ -452,9 +452,10 @@ impl StoreHandle {
 // ===================================================================== rig engine (WS-30 F2a): dokumentasi di awal berkas.
 
 use crate::engine::api::{
-    AppState, Endpoint, EngineCommand, EngineConfig, EngineError, EngineEvent, EngineHandle,
-    FocusView, HookCtx, PeerView, Reply, SharingHooks,
+    AppState, ClipboardView, Endpoint, EngineCommand, EngineConfig, EngineError, EngineEvent,
+    EngineHandle, FocusView, HookCtx, PeerView, Reply, SharingHooks, TransferView,
 };
+use crate::engine::sharing::Sharing;
 use crate::engine::{start_with, BackoffCfg, BindMode, EngineEnv, NetTuning};
 use crate::pair_sas::{
     decode_pair, encode_pair, Abort, OsNonces, PairMsg, SasInitiator, SasResponder, SasSession,
@@ -462,7 +463,7 @@ use crate::pair_sas::{
 };
 use crate::pairing::fingerprint;
 use crate::ports::{Adapters, PowerHint};
-use crate::proto::Perms;
+use crate::proto::{Limits, Perms};
 use crate::testkit::{
     ClipHandle, FixedMonitors, GrantedPermissions, ManualSession, MemoryClipboard, MonitorsHandle,
     NoPower, PermissionsHandle, RecordingSink, ScriptedSource, SessionHandle, SinkHandle,
@@ -531,6 +532,16 @@ struct RelayShared {
     accepted: AtomicU64,
     pumps: AtomicUsize,
     epoch: AtomicU64,
+    /// Koneksi dengan nomor < nilai ini ditahan pada arahnya (WS-31 S-C): menahan
+    /// koneksi yang SUDAH ada saja, koneksi baru tetap lancar.
+    frozen_below: [AtomicU64; 2],
+    /// Batas laju per arah per koneksi (byte/detik); 0 = tanpa batas.
+    rate: AtomicU64,
+    /// Koneksi baru ditahan dua arah sampai dilepas (jabat tangan lambat).
+    hold_new: AtomicBool,
+    held: Mutex<Vec<Arc<AtomicBool>>>,
+    /// Koneksi baru langsung ditutup (tautan mati; sesi tak bisa tersambung ulang).
+    refuse: AtomicBool,
 }
 
 /// Penerus TCP loopback di depan satu alamat; lihat komentar modul rig.
@@ -552,18 +563,31 @@ impl TcpRelay {
             accepted: AtomicU64::new(0),
             pumps: AtomicUsize::new(0),
             epoch: AtomicU64::new(0),
+            frozen_below: [AtomicU64::new(0), AtomicU64::new(0)],
+            rate: AtomicU64::new(0),
+            hold_new: AtomicBool::new(false),
+            held: Mutex::new(Vec::new()),
+            refuse: AtomicBool::new(false),
         });
         let s = shared.clone();
         let accept_thread = thread::spawn(move || {
             while !s.stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((client, _)) => {
+                        if s.refuse.load(Ordering::SeqCst) {
+                            let _ = client.shutdown(Shutdown::Both);
+                            continue;
+                        }
                         let Ok(up) = TcpStream::connect(target) else {
                             continue;
                         };
                         let _ = client.set_nonblocking(false);
-                        s.accepted.fetch_add(1, Ordering::SeqCst);
+                        let id = s.accepted.fetch_add(1, Ordering::SeqCst) + 1;
                         let epoch = s.epoch.load(Ordering::SeqCst);
+                        let hold = Arc::new(AtomicBool::new(s.hold_new.load(Ordering::SeqCst)));
+                        if hold.load(Ordering::SeqCst) {
+                            lock(&s.held).push(hold.clone());
+                        }
                         for (dir, from, to) in
                             [(Dir::ToTarget, &client, &up), (Dir::ToClient, &up, &client)]
                         {
@@ -572,8 +596,9 @@ impl TcpRelay {
                             };
                             s.pumps.fetch_add(1, Ordering::SeqCst);
                             let s2 = s.clone();
+                            let hold = hold.clone();
                             thread::spawn(move || {
-                                pump(&s2, from, to, dir, epoch);
+                                pump(&s2, from, to, dir, epoch, id, &hold);
                                 s2.pumps.fetch_sub(1, Ordering::SeqCst);
                             });
                         }
@@ -627,6 +652,58 @@ impl TcpRelay {
         self.shared.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Tahan arah `dir` hanya pada koneksi yang SUDAH terbuka; koneksi baru lancar
+    /// (mis. tahan kanal kendali selagi koneksi data baru lewat).
+    pub fn freeze_existing(&self, dir: Dir) {
+        let n = self.shared.accepted.load(Ordering::SeqCst) + 1;
+        self.shared.frozen_below[dir as usize].store(n, Ordering::SeqCst);
+    }
+
+    pub fn thaw_existing(&self, dir: Dir) {
+        self.shared.frozen_below[dir as usize].store(0, Ordering::SeqCst);
+    }
+
+    /// Batasi laju tiap arah tiap koneksi (`None` = lepas). Memberi jendela putus
+    /// di tengah transfer tanpa sleep tetap di tes.
+    pub fn throttle(&self, bytes_per_sec: Option<u64>) {
+        self.shared
+            .rate
+            .store(bytes_per_sec.unwrap_or(0), Ordering::SeqCst);
+    }
+
+    /// Koneksi baru langsung ditutup selama `on` (tautan mati total setelah `cut`).
+    pub fn refuse(&self, on: bool) {
+        self.shared.refuse.store(on, Ordering::SeqCst);
+    }
+
+    /// Koneksi BARU ditahan dua arah (jabat tangan lambat) sampai `release_*`.
+    pub fn hold_new(&self, on: bool) {
+        self.shared.hold_new.store(on, Ordering::SeqCst);
+    }
+
+    /// Jumlah koneksi yang masih ditahan.
+    pub fn held(&self) -> usize {
+        lock(&self.shared.held)
+            .iter()
+            .filter(|h| h.load(Ordering::SeqCst))
+            .count()
+    }
+
+    /// Lepas koneksi tertahan urutan ke-`i` (urutan tiba sejak `hold_new`).
+    pub fn release_nth(&self, i: usize) {
+        if let Some(h) = lock(&self.shared.held).get(i) {
+            h.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Matikan `hold_new` dan lepas semua koneksi tertahan.
+    pub fn release_held(&self) {
+        self.shared.hold_new.store(false, Ordering::SeqCst);
+        for h in lock(&self.shared.held).drain(..) {
+            h.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Jumlah byte yang sudah diteruskan ke arah `dir`.
     pub fn bytes(&self, dir: Dir) -> u64 {
         self.shared.moved[dir as usize].load(Ordering::SeqCst)
@@ -657,7 +734,15 @@ impl Drop for TcpRelay {
     }
 }
 
-fn pump(shared: &RelayShared, mut src: TcpStream, mut dst: TcpStream, dir: Dir, epoch: u64) {
+fn pump(
+    shared: &RelayShared,
+    mut src: TcpStream,
+    mut dst: TcpStream,
+    dir: Dir,
+    epoch: u64,
+    id: u64,
+    hold: &AtomicBool,
+) {
     let i = dir as usize;
     let _ = src.set_read_timeout(Some(Duration::from_millis(20)));
     let mut buf = [0u8; 16 * 1024];
@@ -668,7 +753,11 @@ fn pump(shared: &RelayShared, mut src: TcpStream, mut dst: TcpStream, dir: Dir, 
         match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                while shared.frozen[i].load(Ordering::SeqCst) && alive() {
+                while (shared.frozen[i].load(Ordering::SeqCst)
+                    || id < shared.frozen_below[i].load(Ordering::SeqCst)
+                    || hold.load(Ordering::SeqCst))
+                    && alive()
+                {
                     thread::sleep(Duration::from_millis(5));
                 }
                 if !alive() || dst.write_all(&buf[..n]).is_err() {
@@ -676,6 +765,11 @@ fn pump(shared: &RelayShared, mut src: TcpStream, mut dst: TcpStream, dir: Dir, 
                     break;
                 }
                 shared.moved[i].fetch_add(n as u64, Ordering::SeqCst);
+                if let Some(us) =
+                    (n as u64 * 1_000_000).checked_div(shared.rate.load(Ordering::SeqCst))
+                {
+                    thread::sleep(Duration::from_micros(us));
+                }
             }
             Err(e)
                 if matches!(
@@ -964,6 +1058,9 @@ pub struct PeerOpts {
     pub takeover_pause: Option<Duration>,
     pub hooks: Option<Box<dyn SharingHooks>>,
     pub power: Option<Box<dyn PowerHint>>,
+    /// Pasang kait berbagi produksi (`engine::sharing::Sharing`) bila `hooks` kosong.
+    pub sharing: bool,
+    pub limits: Option<Limits>,
 }
 
 impl PeerOpts {
@@ -989,7 +1086,24 @@ impl PeerOpts {
             takeover_pause: None,
             hooks: None,
             power: None,
+            sharing: false,
+            limits: None,
         }
+    }
+
+    /// Pasang kait berbagi produksi `Sharing::new(id, &cfg, &settings)` (WS-31).
+    /// Sampai engine memasangnya sendiri (TIKET T1), tes berbagi memakai ini; sesudah
+    /// itu bendera ini tak berpengaruh buruk (kait eksplisit tetap menang).
+    pub fn sharing(mut self) -> Self {
+        self.sharing = true;
+        self
+    }
+
+    /// Ganti `EngineConfig::limits` (mis. batas berkas rute cepat kecil untuk uji
+    /// penolakan ukuran; loopback selalu rute cepat).
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     /// Ganti kait berbagi (mis. [`DialerProbe`]).
@@ -1046,6 +1160,72 @@ struct Inbox {
     backlog: VecDeque<EngineEvent>,
     state: Option<AppState>,
     closed: bool,
+    /// Tampilan berbagi terakhir (dua bentuk, lihat [`SharingView`]).
+    sharing: SharingView,
+    /// Sudah pernah melihat `State` parsial dari kait (T2 belum masuk di engine).
+    seen_partial: bool,
+    /// Riwayat tampilan transfer (satu entri per perubahan), untuk menegaskan keadaan
+    /// sementara (`Suspended`, `Conflict`) yang sudah lewat saat tes memeriksa.
+    history: Vec<TransferView>,
+}
+
+/// Tampilan berbagi: hanya `transfers` dan `clipboard` yang bermakna.
+///
+/// Dua bentuk sumbernya, keduanya dibaca sama: (1) `State` PARSIAL dari kait berbagi
+/// (`me.id` nol; keadaan sekarang, sebelum TIKET T2), (2) `State` engine penuh yang
+/// sudah memuat tampilan kait (setelah T2). Tes memakai [`TestPeer::sharing_view`]
+/// dan tidak perlu diubah saat T2 digabung.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharingView {
+    pub transfers: Vec<TransferView>,
+    pub clipboard: ClipboardView,
+}
+
+impl SharingView {
+    fn of(s: &AppState) -> Self {
+        SharingView {
+            transfers: s.transfers.clone(),
+            clipboard: s.clipboard.clone(),
+        }
+    }
+
+    pub fn transfer(&self, offer: crate::proto::OfferId) -> Option<&TransferView> {
+        self.transfers.iter().find(|t| t.offer == offer)
+    }
+}
+
+/// `State` yang diterbitkan kait memuat `me.id` nol.
+fn is_partial(s: &AppState) -> bool {
+    s.me.id == [0u8; 32]
+}
+
+impl Inbox {
+    /// Masukkan satu event: `State` dipisah antara tampilan engine dan berbagi.
+    fn absorb(&mut self, ev: EngineEvent) {
+        match ev {
+            EngineEvent::State(s) if is_partial(&s) => {
+                self.seen_partial = true;
+                self.set_sharing(SharingView::of(&s));
+            }
+            EngineEvent::State(s) => {
+                if !self.seen_partial {
+                    self.set_sharing(SharingView::of(&s));
+                }
+                self.state = Some(s);
+            }
+            other => self.backlog.push_back(other),
+        }
+    }
+
+    fn set_sharing(&mut self, v: SharingView) {
+        for t in &v.transfers {
+            let last = self.history.iter().rev().find(|h| h.offer == t.offer);
+            if last != Some(t) {
+                self.history.push(t.clone());
+            }
+        }
+        self.sharing = v;
+    }
 }
 
 /// Satu engine nyata + pegangan adaptor palsu; lihat komentar modul rig.
@@ -1083,6 +1263,18 @@ impl TestPeer {
         let profile = format!("rig-{}", RIG_SEQ.fetch_add(1, Ordering::Relaxed));
         let mut cfg = EngineConfig::new(opts.name.clone(), opts.port, profile, receive, cache);
         cfg.controller = opts.controller;
+        if let Some(l) = opts.limits.clone() {
+            cfg.limits = l;
+        }
+        let hooks = match opts.hooks {
+            Some(h) => Some(h),
+            None if opts.sharing => {
+                let settings =
+                    crate::engine::effective_settings(opts.persisted.settings.clone(), &cfg);
+                Some(Box::new(Sharing::new(id, &cfg, &settings)) as Box<dyn SharingHooks>)
+            }
+            None => None,
+        };
 
         let sink = RecordingSink::new();
         let source = ScriptedSource::observing();
@@ -1120,7 +1312,7 @@ impl TestPeer {
         if let Some(d) = opts.takeover_pause {
             env.takeover_pause = d;
         }
-        env.hooks = opts.hooks;
+        env.hooks = hooks;
         let (handle, rx) =
             start_with(cfg, identity, adapters, Box::new(mem), env).expect("engine start");
         let mut inbox = Inbox {
@@ -1128,13 +1320,23 @@ impl TestPeer {
             backlog: VecDeque::new(),
             state: None,
             closed: false,
+            sharing: SharingView {
+                transfers: Vec::new(),
+                clipboard: ClipboardView {
+                    paused: false,
+                    status: crate::engine::api::ClipboardStatus::Idle,
+                    origin: None,
+                    recipient: None,
+                },
+            },
+            seen_partial: false,
+            history: Vec::new(),
         };
         let deadline = Instant::now() + WAIT;
         while inbox.state.is_none() {
             let left = deadline.saturating_duration_since(Instant::now());
             match inbox.rx.recv_timeout(left) {
-                Ok(EngineEvent::State(s)) => inbox.state = Some(s),
-                Ok(other) => inbox.backlog.push_back(other),
+                Ok(ev) => inbox.absorb(ev),
                 Err(e) => panic!("{}: State pertama tidak datang: {e:?}", opts.name),
             }
         }
@@ -1189,12 +1391,8 @@ impl TestPeer {
     /// Menerima satu event (atau diam sebentar); `false` bila tidak ada.
     fn pump_once(inbox: &mut Inbox, wait: Duration) -> bool {
         match inbox.rx.recv_timeout(wait) {
-            Ok(EngineEvent::State(s)) => {
-                inbox.state = Some(s);
-                true
-            }
             Ok(ev) => {
-                inbox.backlog.push_back(ev);
+                inbox.absorb(ev);
                 true
             }
             Err(RecvTimeoutError::Timeout) => false,
@@ -1284,6 +1482,69 @@ impl TestPeer {
         let mut inbox = lock(&self.inbox);
         while Self::pump_once(&mut inbox, Duration::ZERO) {}
         inbox.state.clone().expect("State pertama selalu ada")
+    }
+
+    /// Tampilan berbagi terakhir (`transfers`, `clipboard`) dari `State` parsial kait
+    /// atau `State` engine penuh; lihat [`SharingView`].
+    pub fn sharing_view(&self) -> SharingView {
+        let mut inbox = lock(&self.inbox);
+        while Self::pump_once(&mut inbox, Duration::ZERO) {}
+        inbox.sharing.clone()
+    }
+
+    /// Tampilan berbagi terbaru yang memenuhi `pred`.
+    pub fn wait_sharing(
+        &self,
+        mut pred: impl FnMut(&SharingView) -> bool,
+        timeout: Duration,
+    ) -> Option<SharingView> {
+        let deadline = Instant::now() + timeout;
+        let mut inbox = lock(&self.inbox);
+        loop {
+            if pred(&inbox.sharing) {
+                return Some(inbox.sharing.clone());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if inbox.closed || left.is_zero() {
+                return None;
+            }
+            if !Self::pump_once(&mut inbox, left.min(IDLE_NUDGE)) && !inbox.closed {
+                self.idle();
+            }
+        }
+    }
+
+    pub fn expect_sharing(
+        &self,
+        what: &str,
+        pred: impl FnMut(&SharingView) -> bool,
+    ) -> SharingView {
+        self.wait_sharing(pred, WAIT).unwrap_or_else(|| {
+            panic!(
+                "{}: tampilan berbagi tidak memenuhi syarat dalam {WAIT:?}: {what}; terakhir: {:#?}",
+                self.name,
+                self.sharing_view()
+            )
+        })
+    }
+
+    /// Riwayat tampilan transfer `offer` (satu entri per perubahan), terlama dulu.
+    pub fn transfer_history(&self, offer: crate::proto::OfferId) -> Vec<TransferView> {
+        let mut inbox = lock(&self.inbox);
+        while Self::pump_once(&mut inbox, Duration::ZERO) {}
+        inbox
+            .history
+            .iter()
+            .filter(|t| t.offer == offer)
+            .cloned()
+            .collect()
+    }
+
+    /// Semua tampilan transfer yang pernah terlihat (semua tawaran), terlama dulu.
+    pub fn all_transfer_history(&self) -> Vec<TransferView> {
+        let mut inbox = lock(&self.inbox);
+        while Self::pump_once(&mut inbox, Duration::ZERO) {}
+        inbox.history.clone()
     }
 
     /// Event non-State yang sudah menunggu (tanpa menunggu); dikonsumsi.
@@ -1525,6 +1786,12 @@ impl Fleet {
     pub fn cut(&self, i: usize) {
         self.relays[i].cut();
     }
+}
+
+/// Salinan identitas (via catatan kredensial) untuk memulai ulang peer yang sama
+/// (`PeerOpts::identity`), mis. hub restart dengan kepercayaan dan id yang sama.
+pub fn clone_identity(identity: &Identity) -> Identity {
+    Identity::from_credential_record(&identity.credential_record()).expect("salinan identitas")
 }
 
 #[cfg(test)]

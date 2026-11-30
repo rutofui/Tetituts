@@ -1,0 +1,3945 @@
+//! Bagian transfer subsistem berbagi (WS-31): `TransferMgr` (D-13) + pekerja kanal
+//! data (dial/bind/parkir/kirim/terima/relay/terbit), batas kelas rute, D-21.
+//!
+//! `TransferMgr` adalah mesin status tanpa I/O; berkas ini mengeksekusi semua
+//! [`Effect`]-nya di atas `HookCtx`: pesan lewat `cx.send`, event lewat `cx.emit`,
+//! dan seluruh I/O (hash manifest, `Receiver::begin`, dial/bind koneksi data,
+//! kirim/terima/relay, terbit, pembersihan) di pekerja `cx.spawn`. Hasil pekerja
+//! kembali lewat `on_job` dan SELALU diperiksa ulang terhadap (offer, peer,
+//! generasi sesi kendali, attempt) sebelum dipakai (kait.md butir 5, 11).
+//!
+//! Aturan kanal data (kait.md "Kewajiban pemanggil" M-2):
+//! - pembuka = `cx.data_dialer(peer).is_some()` dibaca ulang tiap keputusan, bukan
+//!   `is_controller()`; koneksi masuk hanya sah bila sisi ini BUKAN pembuka;
+//! - validasi M-2 lewat `TransferMgr::claim_data_connection` (tawaran milik peer,
+//!   status, sekali pakai, belum kedaluwarsa) di thread engine, SEBELUM bind;
+//! - ikat-lalu-parkir: bind SEGERA di pekerja (`MAX_BINDS`), lalu parkir koneksi
+//!   TERIKAT (4/peer, 16 total, TTL 5 s) sampai `StartSend`/`StartReceive`/
+//!   `StartRelay` tiba; `set_io_timeout` kelas rute setelah terikat;
+//! - `flags.is_cancelled()` tepat sebelum dial dan sebelum bind (N-2);
+//! - `shutdown_handle` diambil SEBELUM koneksi pindah ke pekerja.
+//!
+//! Nilai `why` yang keluar ke UI selalu dari [`WHY_CODES`] (tabel WHY panel
+//! transfer WS-52); kode lain dipetakan ke `io`.
+
+use std::any::Any;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
+
+use crate::clip_sync::Endpoint;
+use crate::engine::api::{
+    EngineCommand, EngineConfig, EngineEvent, HookCtx, JobTx, PeerName, Settings, TransferState,
+    TransferView,
+};
+use crate::link::ControlBinding;
+use crate::proto::{
+    DeviceId, EntryKindWire, EntryWire, Limits, Message, OfferId, Origin, Perms, Purpose,
+    RejectReason, RouteClass,
+};
+use crate::transfer_channel;
+use crate::transfer_manifest::{
+    self, build_manifest, is_source_changed, EntryKind, ManifestEntry, SourceSet,
+    ValidatedManifest, MAX_TOTAL_BYTES,
+};
+use crate::transfer_mgr::{
+    DataFailure, DataReject, Effect, JobFlags, ManifestOutcome, PeerEnv, SetupError, TokenBucket,
+    TransferMgr,
+};
+use crate::transfer_storage::{
+    prepare_receive_dir, Cache, PublishAction, PublishOutcome, Receiver,
+};
+use crate::transport::{Connection, ShutdownHandle};
+
+/// B-2(b): bind serentak dimiliki kait sendiri (bukan slot engine); penuh -> tutup.
+pub(crate) const MAX_BINDS: usize = 8;
+/// m-1: batas parkir per peer, ditambah batas global.
+pub(crate) const MAX_PARKED_PER_PEER: usize = 4;
+pub(crate) const MAX_PARKED_TOTAL: usize = 16;
+/// TTL koneksi data terparkir.
+pub(crate) const PARK_TTL: Duration = Duration::from_secs(5);
+/// Setelah `StartSend/StartReceive/StartRelay`, batas menunggu koneksi data sebelum
+/// pekerja gagal (`Disconnected`).
+const DATA_WAIT: Duration = Duration::from_secs(30);
+/// Laju paling cepat laporan progres pekerja (4 Hz, sama dengan mgr).
+const PROGRESS_EVERY: Duration = Duration::from_millis(250);
+/// Info tawaran tanpa tampilan dan tanpa kegiatan dibuang setelah ini.
+const META_TTL: Duration = Duration::from_secs(120);
+/// Batas info tawaran yang diingat.
+const META_MAX: usize = 256;
+/// Selang sapuan cache clipboard-file.
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+/// K-32: fase tanpa tenggat di mgr tidak boleh memegang slot selamanya. Prompt konflik
+/// penerima (pengguna memilih nama), `Publishing` (pekerja terbit macet), dan
+/// `Verified` pengirim (menunggu `TransferDone`; harus melebihi tenggat konflik).
+const CONFLICT_TIMEOUT: Duration = Duration::from_secs(300);
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
+const VERIFIED_TIMEOUT: Duration = Duration::from_secs(360);
+
+/// Kunci proses untuk buku catatan staging (baca-ubah-tulis).
+static LEDGER_LOCK: Mutex<()> = Mutex::new(());
+
+/// K-2/R-1: buku catatan staging di direktori MILIK APLIKASI (`books` =
+/// `cfg.cache_dir/staging-ledger`), tidak pernah di folder terima: folder terima bisa
+/// ditulis pihak lain (symlink tertanam) dan nama buku bisa ditebak dari device id.
+/// Satu buku per (jalur kanonik folder terima, `me`). Nama dir staging
+/// (`.tetituts-<32 hex>`) dibuat acak di dalam `transfer_storage` dan tidak
+/// dilaporkan ke kait; pekerja penerima mencatat selisih isi folder sebelum/sesudah
+/// `Receiver::begin`. Entri relatif terhadap folder terima, disaring `valid_rel`.
+/// `books` kosong (tanpa `cache_dir`) atau folder tak bisa dikanonikkan -> tanpa buku.
+fn ledger_path(books: &Path, dir: &Path, me: DeviceId) -> Option<PathBuf> {
+    if books.as_os_str().is_empty() {
+        return None;
+    }
+    let canon = dir.canonicalize().ok()?;
+    let h = Sha256::digest(canon.as_os_str().as_encoded_bytes());
+    Some(books.join(format!("{}-{}", hex(&h[..16]), hex(&me))))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `.tetituts-<32 hex>` murni.
+fn is_staging_name(name: &str) -> bool {
+    name.strip_prefix(".tetituts-")
+        .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Entri buku: `<nama>` atau `Tetituts/<nama>` (subfolder `prepare_receive_dir`).
+fn valid_rel(rel: &str) -> bool {
+    is_staging_name(rel.strip_prefix("Tetituts/").unwrap_or(rel))
+}
+
+/// Hanya berkas biasa (symlink/dir/perangkat ditolak -> buku kosong).
+fn ledger_read(path: &Path) -> Vec<String> {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    std::fs::read_to_string(path)
+        .map(|t| {
+            t.lines()
+                .filter(|l| valid_rel(l))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Tulis atomik tanpa mengikuti symlink: berkas sementara `create_new` (O_EXCL) di
+/// direktori yang sama, lalu `rename` (mengganti entri, bukan target symlink).
+fn ledger_write(path: &Path, text: &str) -> io::Result<()> {
+    use std::io::Write;
+    if let Some(books) = path.parent() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        b.create(books)?;
+    }
+    let tmp = path.with_extension("tmp");
+    let _ = std::fs::remove_file(&tmp); // sisa crash; remove_file tidak mengikuti symlink
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
+    f.write_all(text.as_bytes())?;
+    drop(f);
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// Catat `rel` milik `me` untuk folder terima `dir`; entri yang dirinya sudah tidak
+/// ada dibuang (buku tetap kecil: hanya staging yang masih hidup).
+pub(crate) fn ledger_note(books: &Path, dir: &Path, me: DeviceId, rel: &str) {
+    if !valid_rel(rel) {
+        return;
+    }
+    let Some(path) = ledger_path(books, dir, me) else {
+        return;
+    };
+    let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut keep: Vec<String> = ledger_read(&path)
+        .into_iter()
+        .filter(|r| dir.join(r).exists())
+        .collect();
+    if !keep.iter().any(|r| r == rel) {
+        keep.push(rel.to_owned());
+    }
+    let mut text = keep.join("\n");
+    text.push('\n');
+    let _ = ledger_write(&path, &text);
+}
+
+/// Nama dir staging di `base` (hanya direktori sungguhan).
+fn staging_names(base: &Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(base) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_owned();
+            (is_staging_name(&name) && e.file_type().ok()?.is_dir()).then_some(name)
+        })
+        .collect()
+}
+
+/// Catat staging baru di `dest` (hasil `prepare_receive_dir(dir)`) milik `me`:
+/// semua dir staging di `dest` yang tidak ada di `before`.
+/// ponytail: dua profil yang memulai `Receiver::begin` di folder yang sama pada
+/// milidetik yang sama bisa saling mencatat staging; akibatnya hanya terbatas pada
+/// sapuan setelah crash. Perbaikan tuntas butuh nama staging dari `transfer_storage`.
+fn note_new_staging(books: &Path, dir: &Path, me: DeviceId, dest: &Path, before: &[String]) {
+    let sub = dir.canonicalize().is_ok_and(|c| c.as_path() != dest);
+    for n in staging_names(dest) {
+        if !before.contains(&n) {
+            let rel = if sub { format!("Tetituts/{n}") } else { n };
+            ledger_note(books, dir, me, &rel);
+        }
+    }
+}
+
+/// K-22/K-2: hapus sisa staging yatim yang TERCATAT di buku `me` untuk `dir`
+/// (instans/profil lain di folder yang sama tidak tersentuh, juga berkas pengguna).
+/// Hanya direktori sungguhan (tidak mengikuti symlink, juga subfolder `Tetituts`)
+/// berpola `.tetituts-<32 hex>`. Dipanggil saat start (tak ada transfer hidup) dan
+/// saat folder terima berganti. Mengembalikan jumlah yang dihapus; bukunya dihapus.
+pub(crate) fn sweep_orphans(books: &Path, dir: &Path, me: DeviceId) -> usize {
+    let Some(path) = ledger_path(books, dir, me) else {
+        return 0;
+    };
+    let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    let sub_ok = real_dir(&dir.join("Tetituts"));
+    let mut n = 0;
+    for rel in ledger_read(&path) {
+        if rel.starts_with("Tetituts/") && !sub_ok {
+            continue;
+        }
+        let p = dir.join(&rel);
+        if real_dir(&p) && std::fs::remove_dir_all(&p).is_ok() {
+            n += 1;
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    n
+}
+
+/// Kode `why` yang dipetakan tabel WHY `desktop/ui/panels/transfer.js`. Kode baru
+/// WAJIB lewat TIKET (tambahkan di tabel UI lalu di sini).
+pub(crate) const WHY_CODES: [&str; 23] = [
+    "relay_broken",
+    "peer_gone",
+    "peer_cancelled",
+    "peer_revoked",
+    "revoked",
+    "peer_timeout",
+    "peer_error",
+    "peer_unavailable",
+    "verify_failed",
+    "source_changed",
+    "manifest_changed",
+    "nothing_to_send",
+    "file_too_large",
+    "expired",
+    "no_answer",
+    "declined",
+    "no_permission",
+    "busy",
+    "no_space",
+    "invalid_manifest",
+    "unsupported",
+    "bad_resume",
+    "io",
+];
+
+/// Kode `why` aman untuk UI: kode tabel apa adanya, selain itu `io`.
+pub(crate) fn why_code(why: &str) -> String {
+    if WHY_CODES.contains(&why) {
+        why.to_owned()
+    } else {
+        "io".to_owned()
+    }
+}
+
+fn sanitize(ev: EngineEvent) -> EngineEvent {
+    match ev {
+        EngineEvent::Transfer {
+            offer,
+            done,
+            total,
+            state: TransferState::Failed { why },
+        } => EngineEvent::Transfer {
+            offer,
+            done,
+            total,
+            state: TransferState::Failed {
+                why: why_code(&why),
+            },
+        },
+        other => other,
+    }
+}
+
+// ------------------------------------------------------------------ NFC
+
+/// Komposisi kanonik (NFC) minimal untuk nama berkas dari macOS (NFD).
+///
+/// ponytail: hanya huruf Latin dasar + SATU tanda kombinasi umum (U+0300..U+036F
+/// yang punya bentuk prakomposisi Latin: grave, acute, circumflex, tilde, macron,
+/// breve, titik atas, diaeresis, cincin, double acute, caron, cedilla, ogonek).
+/// Tidak ditangani: tanda bertumpuk/urutan kanonik, Vietnam (dua tanda), Hangul,
+/// kana ber-dakuten, Yunani/Sirilik. Batas lain sama dengan USULAN-KONTRAK di
+/// papan: crate `unicode-normalization` penuh di WS-80.
+pub(crate) fn nfc(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if ('\u{300}'..='\u{36F}').contains(&c) {
+            if let Some(last) = out.chars().last() {
+                if let Some(joined) = compose(last, c) {
+                    out.pop();
+                    out.push(joined);
+                    continue;
+                }
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// (tanda, huruf dasar, hasil prakomposisi), sejajar per indeks karakter.
+const COMPOSE: [(char, &str, &str); 13] = [
+    ('\u{300}', "AEIOUaeiou", "ÀÈÌÒÙàèìòù"),
+    (
+        '\u{301}',
+        "AEIOUYaeiouyCLNRSZclnrsz",
+        "ÁÉÍÓÚÝáéíóúýĆĹŃŔŚŹćĺńŕśź",
+    ),
+    (
+        '\u{302}',
+        "AEIOUaeiouCGHJSWYcghjswy",
+        "ÂÊÎÔÛâêîôûĈĜĤĴŜŴŶĉĝĥĵŝŵŷ",
+    ),
+    ('\u{303}', "ANOanoIiUu", "ÃÑÕãñõĨĩŨũ"),
+    ('\u{304}', "AEIOUaeiou", "ĀĒĪŌŪāēīōū"),
+    ('\u{306}', "AEGIOUaegiou", "ĂĔĞĬŎŬăĕğĭŏŭ"),
+    ('\u{307}', "CEGIZcegz", "ĊĖĠİŻċėġż"),
+    ('\u{308}', "AEIOUaeiouyY", "ÄËÏÖÜäëïöüÿŸ"),
+    ('\u{30A}', "AaUu", "ÅåŮů"),
+    ('\u{30B}', "OUou", "ŐŰőű"),
+    (
+        '\u{30C}',
+        "CDELNRSTZcdelnrstzAaIiOoUu",
+        "ČĎĚĽŇŘŠŤŽčďěľňřšťžǍǎǏǐǑǒǓǔ",
+    ),
+    ('\u{327}', "CcGgKkLlNnRrSsTt", "ÇçĢģĶķĻļŅņŖŗŞşŢţ"),
+    ('\u{328}', "AEIUaeiu", "ĄĘĮŲąęįų"),
+];
+
+fn compose(base: char, mark: char) -> Option<char> {
+    let (_, bases, joined) = COMPOSE.iter().find(|(m, _, _)| *m == mark)?;
+    let i = bases.chars().position(|b| b == base)?;
+    joined.chars().nth(i)
+}
+
+/// `build_manifest` + normalisasi NFC nama entri (sisi PENGIRIM, WS-21 TIKET).
+/// Urutan entri tetap, jadi `SourceSet` (indeks -> jalur asli) dan `hashes` tetap
+/// cocok; manifest divalidasi ulang (tabrakan setelah NFC = `InvalidInput`).
+fn build_nfc(paths: &[PathBuf]) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
+    let (manifest, hashes, source) = build_manifest(paths)?;
+    if manifest.entries().iter().all(|e| e.path.is_ascii()) {
+        return Ok((manifest, hashes, source));
+    }
+    let entries = manifest
+        .entries()
+        .iter()
+        .map(|e| ManifestEntry {
+            path: nfc(&e.path),
+            kind: e.kind,
+            size: e.size,
+        })
+        .collect();
+    let manifest = transfer_manifest::validate(entries)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
+    Ok((manifest, hashes, source))
+}
+
+// ------------------------------------------------------------------ pembantu
+
+/// `EntryWire` -> manifest tervalidasi.
+fn manifest_of(entries: &[EntryWire]) -> io::Result<ValidatedManifest> {
+    transfer_manifest::validate(
+        entries
+            .iter()
+            .map(|e| ManifestEntry {
+                path: e.path.clone(),
+                kind: match e.kind {
+                    EntryKindWire::File => EntryKind::File,
+                    EntryKindWire::Directory => EntryKind::Directory,
+                },
+                size: e.size,
+            })
+            .collect(),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "transfer dibatalkan")
+}
+
+/// `authorize` pekerja: pembatalan mgr (batal/cabut izin/kedaluwarsa) dan umur sesi.
+fn authorizer(
+    bindings: Vec<ControlBinding>,
+    flags: JobFlags,
+) -> impl FnMut() -> io::Result<()> + Send + 'static {
+    move || {
+        if flags.is_cancelled() {
+            Err(cancelled())
+        } else if bindings.iter().any(|b| !b.is_alive()) {
+            Err(io::ErrorKind::BrokenPipe.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// D-21: tidur sebesar `wait` dalam irisan kecil agar pembatalan tetap cepat.
+fn pace_sleep(wait: Duration, flags: &JobFlags) -> io::Result<()> {
+    let end = Instant::now() + wait;
+    loop {
+        if flags.is_cancelled() {
+            return Err(cancelled());
+        }
+        let left = end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(());
+        }
+        std::thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// Byte berkas yang sudah dilewati menurut `resume` (`None` = semuanya).
+fn bytes_before(m: &ValidatedManifest, resume: Option<(u32, u64)>) -> u64 {
+    let Some((idx, off)) = resume else {
+        return m.total_file_bytes();
+    };
+    let before: u64 = m
+        .entries()
+        .iter()
+        .take(idx as usize)
+        .filter(|e| e.kind == EntryKind::File)
+        .map(|e| e.size)
+        .sum();
+    before + off
+}
+
+/// Penghitung kemajuan terima: mengikuti pemotongan chunk pengirim persis
+/// (`PAYLOAD_LIMIT`, urutan manifest), satu langkah per frame.
+struct Cursor {
+    sizes: Vec<(u64, bool)>,
+    idx: usize,
+    off: u64,
+    done: u64,
+    stepped: u64,
+}
+
+impl Cursor {
+    fn new(m: &ValidatedManifest, start: Option<(u32, u64)>) -> Self {
+        let sizes: Vec<(u64, bool)> = m
+            .entries()
+            .iter()
+            .map(|e| (e.size, e.kind == EntryKind::File && e.size > 0))
+            .collect();
+        let (idx, off) = match start {
+            Some((i, o)) => (i as usize, o),
+            None => (sizes.len(), 0),
+        };
+        Cursor {
+            done: bytes_before(m, start),
+            sizes,
+            idx,
+            off,
+            stepped: 0,
+        }
+    }
+
+    fn step_to(&mut self, frames: u64) -> u64 {
+        while self.stepped < frames {
+            self.stepped += 1;
+            let Some(&(size, _)) = self.sizes.get(self.idx) else {
+                break;
+            };
+            let n = (size - self.off).min(transfer_channel::PAYLOAD_LIMIT as u64);
+            self.done += n;
+            self.off += n;
+            if self.off >= size {
+                self.off = 0;
+                self.idx = (self.idx + 1..self.sizes.len())
+                    .find(|&i| self.sizes[i].1)
+                    .unwrap_or(self.sizes.len());
+            }
+        }
+        self.done
+    }
+}
+
+fn fresh_offer() -> OfferId {
+    let mut id = [0u8; 16];
+    // getrandom gagal praktis mustahil; id nol hanya menabrak tawaran sama (ditolak mgr).
+    let _ = getrandom::fill(&mut id);
+    id
+}
+
+fn classify_send(e: &io::Error) -> DataFailure {
+    if is_source_changed(e) {
+        return DataFailure::SourceChanged;
+    }
+    match e.kind() {
+        // `InvalidInput` (EINVAL) sengaja TIDAK fatal: macOS mengembalikannya untuk
+        // soket yang sudah ditutup lawan/penerus, yaitu putus yang dapat dipulihkan.
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied => {
+            DataFailure::Fatal("io".into())
+        }
+        _ => DataFailure::Disconnected,
+    }
+}
+
+fn classify_receive(e: &io::Error) -> DataFailure {
+    if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("SHA-256") {
+        return DataFailure::VerifyFailed;
+    }
+    if matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::StorageFull
+    ) {
+        return DataFailure::Fatal("io".into());
+    }
+    DataFailure::Disconnected
+}
+
+// ------------------------------------------------------------------ keadaan
+
+/// Berkas clipboard-file yang diterima ke pekerja (jembatan ke `ClipPart`).
+#[derive(Debug)]
+pub(crate) enum Bridge {
+    Ready {
+        from: DeviceId,
+        offer: OfferId,
+        paths: Vec<PathBuf>,
+    },
+    Failed {
+        from: DeviceId,
+        offer: OfferId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Out,
+    In,
+    Relay,
+}
+
+/// Data tawaran yang hidup selama tampilan (asal, relay, generasi sesi).
+struct Meta {
+    kind: Kind,
+    peer: DeviceId,
+    peer2: Option<DeviceId>,
+    purpose: Purpose,
+    origin: Option<PeerName>,
+    relay: bool,
+    /// Entri tawaran (hanya relay: manifest relay dibangun dari ini).
+    entries: Option<Vec<EntryWire>>,
+    /// Generasi sesi kendali tiap kaki saat tawaran terakhir dikonfirmasi di sesi itu
+    /// (dibuat/dikirim/diterima ulang); TIDAK disamakan oleh `session` (S-1).
+    /// Percobaan yang berjalan memakai `Start.gen`.
+    gen: [u64; 2],
+    at: Instant,
+}
+
+impl Meta {
+    fn involves(&self, p: DeviceId) -> bool {
+        self.peer == p || self.peer2 == Some(p)
+    }
+    fn leg(&self, p: DeviceId) -> Option<usize> {
+        if self.peer == p {
+            Some(0)
+        } else if self.peer2 == Some(p) {
+            Some(1)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Start {
+    attempt: u64,
+    flags: JobFlags,
+    resume: Option<(u32, u64)>,
+    route: RouteClass,
+    at: Instant,
+    /// S-1: generasi sesi kendali tiap kaki saat PERCOBAAN ini dimulai.
+    gen: [u64; 2],
+}
+
+#[derive(Default)]
+struct Leg {
+    dialing: bool,
+    conn: Option<Connection>,
+}
+
+/// Keadaan jalur data satu tawaran; dibuang saat `Cleanup`.
+#[derive(Default)]
+struct Run {
+    start: Option<Start>,
+    manifest: Option<Arc<ValidatedManifest>>,
+    source: Option<Arc<SourceSet>>,
+    receiver: Option<Receiver>,
+    cache_dir: Option<PathBuf>,
+    tops: Vec<(u32, String)>,
+    /// Pengirim: jawaban diproses (StartSend). Penerima: `TransferAnswer` terkirim.
+    answered: bool,
+    /// Pekerja kirim/terima/relay berjalan.
+    worker: bool,
+    legs: [Leg; 2],
+    handles: Vec<ShutdownHandle>,
+    cancel0: Option<Arc<AtomicBool>>,
+    /// Penerima: StartReceive{resume} menunggu pekerja lama mengembalikan `Receiver`.
+    resume_pending: bool,
+    /// B-1: pekerja percobaan ini kembali SUKSES; pengawas `DATA_WAIT` tidak berlaku.
+    finished: bool,
+}
+
+impl Run {
+    fn reset_attempt(&mut self) {
+        for h in self.handles.drain(..) {
+            let _ = h.shutdown();
+        }
+        self.legs = [Leg::default(), Leg::default()];
+        self.answered = false;
+        self.finished = false;
+    }
+}
+
+struct Parked {
+    offer: OfferId,
+    peer: DeviceId,
+    conn: Connection,
+    since: Instant,
+}
+
+/// Hasil pekerja (`Box<dyn Any + Send>` di `on_job`). Semua membawa (offer, peer,
+/// generasi); yang terkait percobaan juga `attempt`.
+enum Job {
+    Manifest {
+        offer: OfferId,
+        gen: u64,
+        res: io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)>,
+    },
+    ReceiverReady {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        res: io::Result<(Receiver, Option<PathBuf>)>,
+    },
+    Dialed {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        res: io::Result<Connection>,
+    },
+    Bound {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        res: io::Result<Connection>,
+    },
+    Progress {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        done: u64,
+    },
+    Sent {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        res: io::Result<()>,
+    },
+    Received {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        receiver: Receiver,
+        res: io::Result<()>,
+    },
+    Relayed {
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+        res: io::Result<u64>,
+    },
+    Published {
+        offer: OfferId,
+        peer: DeviceId,
+        receiver: Receiver,
+        res: io::Result<Vec<(u32, PublishOutcome)>>,
+    },
+}
+
+/// Satu peer: generasi sesi kendali dan keadaan yang terakhir diberikan ke mgr.
+struct Sess {
+    gen: u64,
+    key: (Perms, RouteClass, bool, bool),
+}
+
+pub(crate) struct XferPart {
+    me: Origin,
+    mgr: TransferMgr,
+    auto_accept: bool,
+    receive_dir: PathBuf,
+    cache_dir: PathBuf,
+    /// R-1: direktori buku staging (milik aplikasi); kosong = tanpa buku.
+    books: PathBuf,
+    cache_quota: u64,
+    cache: Arc<Mutex<Option<Cache>>>,
+    last_sweep: Option<Instant>,
+    /// K-32: (jenis fase, sejak kapan) per tawaran yang sedang dipantau.
+    watch: HashMap<OfferId, (u8, Instant)>,
+    sess: HashMap<DeviceId, Sess>,
+    /// `PeerEnv` terakhir per peer (tetap ada setelah sesi putus): `SetPerms` untuk
+    /// peer terputus diterapkan ke mgr dari sini (T5).
+    envs: HashMap<DeviceId, PeerEnv>,
+    meta: HashMap<OfferId, Meta>,
+    run: HashMap<OfferId, Run>,
+    parked: Vec<Parked>,
+    binds: usize,
+    buckets: HashMap<DeviceId, Arc<Mutex<TokenBucket>>>,
+    bridges: Vec<Bridge>,
+    /// K-3: tawaran clipboard-file yang referensi cache-nya belum bisa dilepas
+    /// (kunci cache dipegang pekerja); dicoba lagi tiap `tick`.
+    pending_release: Vec<OfferId>,
+    /// Catatan keputusan (kode pendek); untuk tes dan diagnosis. Dibatasi 256.
+    events: Vec<&'static str>,
+}
+
+impl XferPart {
+    pub fn new(me: DeviceId, cfg: &EngineConfig, settings: &Settings) -> Self {
+        let receive_dir = if settings.receive_dir.as_os_str().is_empty() {
+            cfg.receive_dir.clone()
+        } else {
+            settings.receive_dir.clone()
+        };
+        let mut mgr = TransferMgr::new(
+            Origin {
+                id: me,
+                name: settings.name.clone(),
+            },
+            cfg.limits.clone(),
+        );
+        mgr.set_auto_accept(settings.auto_accept_files);
+        let books = if cfg.cache_dir.as_os_str().is_empty() {
+            PathBuf::new()
+        } else {
+            cfg.cache_dir.join("staging-ledger")
+        };
+        if !receive_dir.as_os_str().is_empty() {
+            // K-22: sapuan staging yatim di luar thread engine (disk).
+            let dir = receive_dir.clone();
+            let books = books.clone();
+            let _ = std::thread::Builder::new()
+                .name("tetituts-xfer-sweep".into())
+                .spawn(move || {
+                    sweep_orphans(&books, &dir, me);
+                });
+        }
+        XferPart {
+            me: Origin {
+                id: me,
+                name: settings.name.clone(),
+            },
+            mgr,
+            auto_accept: settings.auto_accept_files,
+            receive_dir,
+            // `Cache::open` mengosongkan direktorinya: pakai subfolder khusus.
+            cache_dir: cfg.cache_dir.join("clip-files"),
+            books,
+            cache_quota: cfg.limits.cache_quota_bytes,
+            cache: Arc::new(Mutex::new(None)),
+            last_sweep: None,
+            watch: HashMap::new(),
+            sess: HashMap::new(),
+            envs: HashMap::new(),
+            meta: HashMap::new(),
+            run: HashMap::new(),
+            parked: Vec::new(),
+            binds: 0,
+            buckets: HashMap::new(),
+            bridges: Vec::new(),
+            pending_release: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn ev(&mut self, what: &'static str) {
+        if self.events.len() >= 256 {
+            self.events.remove(0);
+        }
+        self.events.push(what);
+    }
+
+    /// Jembatan clipboard-file yang menunggu koordinator (`ClipPart::files_*`).
+    pub fn take_bridges(&mut self) -> Vec<Bridge> {
+        std::mem::take(&mut self.bridges)
+    }
+
+    /// Tampilan: `origin`/`relay` dari info tawaran, `why` hanya kode tabel, label NFC.
+    pub fn views(&self) -> Vec<TransferView> {
+        self.mgr
+            .views()
+            .into_iter()
+            .map(|mut v| {
+                if let Some(m) = self.meta.get(&v.offer) {
+                    // B-2: relay di hub menampilkan asal sebenarnya (B) walau `peer == B`.
+                    v.origin = m.origin.clone().filter(|o| m.relay || o.device != v.peer);
+                    v.relay = m.relay;
+                }
+                v.label = nfc(&v.label);
+                if let TransferState::Failed { why } = &mut v.state {
+                    *why = why_code(why);
+                }
+                v
+            })
+            .collect()
+    }
+
+    fn is_controller(&self, peer: DeviceId) -> bool {
+        self.sess.get(&peer).is_some_and(|s| s.key.2)
+    }
+
+    fn bucket(&mut self, peer: DeviceId) -> Arc<Mutex<TokenBucket>> {
+        self.buckets.entry(peer).or_default().clone()
+    }
+
+    // ------------------------------------------------------------ sesi peer
+
+    /// Peer hidup dengan generasi `gen`: perbarui keadaan di mgr. Generasi berganti
+    /// = sesi lama mati (penangguhan) lalu sesi baru (kirim ulang tawaran).
+    pub fn session(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        gen: u64,
+        mine: Perms,
+        peer_is_controller: bool,
+    ) {
+        let route = cx.route_class(peer).unwrap_or(RouteClass::Slow);
+        let lease = cx.lease_active(peer);
+        let key = (mine, route, peer_is_controller, lease);
+        let known = self.sess.get(&peer).map(|s| (s.gen, s.key));
+        if known == Some((gen, key)) {
+            return;
+        }
+        if known.is_some_and(|(g, _)| g != gen) {
+            self.peer_gone(cx, peer);
+        }
+        self.sess.insert(peer, Sess { gen, key });
+        let env = PeerEnv {
+            connected: true,
+            perms: mine,
+            route,
+            peer_is_controller,
+            lease_active: lease,
+        };
+        self.envs.insert(peer, env.clone());
+        let eff = self.mgr.set_peer(cx.now(), peer, env);
+        self.run(cx, eff);
+    }
+
+    /// Sesi kendali ke `peer` hilang: putuskan kanal data, parkir dibuang, mgr
+    /// menangguhkan (langsung) atau menggagalkan (relay).
+    pub fn peer_gone(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
+        self.sess.remove(&peer);
+        self.parked.retain(|p| p.peer != peer);
+        let offers: Vec<OfferId> = self
+            .meta
+            .iter()
+            .filter(|(_, m)| m.involves(peer))
+            .map(|(o, _)| *o)
+            .collect();
+        for o in offers {
+            if let Some(r) = self.run.get_mut(&o) {
+                r.reset_attempt();
+            }
+        }
+        let eff = self.mgr.peer_gone(cx.now(), peer);
+        self.run(cx, eff);
+    }
+
+    /// `EngineCommand::Forget`: kepercayaan `peer` dicabut. Semua tawaran yang
+    /// melibatkan `peer` (Out/In/Relay, kedua kaki) dibatalkan dengan alasan dicabut
+    /// (`Cleanup{Revoked}`, BUKAN penangguhan) sehingga staging dibersihkan, dan
+    /// parkir milik `peer` dibuang. Engine meneruskannya SEBELUM membuang keadaan
+    /// peer (sesi masih hidup, izin lama masih terbaca): `TransferCancel{Revoked}`
+    /// masih terkirim. `sess` sengaja dibiarkan: tanpa `env` di mgr, sesi yang masih
+    /// tersisa tidak dapat membuka tawaran baru.
+    fn forget(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
+        self.envs.remove(&peer);
+        self.parked.retain(|p| p.peer != peer);
+        for (o, _) in self.meta.iter().filter(|(_, m)| m.involves(peer)) {
+            if let Some(r) = self.run.get_mut(o) {
+                r.reset_attempt();
+            }
+        }
+        let eff = self.mgr.peer_revoked(cx.now(), peer);
+        self.run(cx, eff);
+    }
+
+    // ------------------------------------------------------------ pesan
+
+    /// Pesan `Transfer*` dari `peer`. `clip_expects`: bagian clipboard menunggu
+    /// berkas untuk tawaran ini dari `peer` (hanya relevan untuk tawaran masuk).
+    pub fn on_message(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        msg: &Message,
+        clip_expects: bool,
+    ) {
+        let now = cx.now();
+        let mut auto = false;
+        let mut offered = None;
+        if let Message::TransferOffer {
+            offer,
+            origin,
+            destination,
+            purpose,
+            entries,
+            ..
+        } = msg
+        {
+            let relay = *destination != self.me.id;
+            if !relay && *purpose == Purpose::Clipboard {
+                if !clip_expects {
+                    // Tawaran clipboard-file tak terduga: tolak, jangan tanya pengguna.
+                    self.ev("clip_offer_unexpected");
+                    let _ = cx.send(
+                        peer,
+                        Message::TransferAnswer {
+                            offer: *offer,
+                            accept: false,
+                            resume: None,
+                            why: Some(RejectReason::Declined),
+                        },
+                    );
+                    return;
+                }
+                auto = true;
+            }
+            offered = Some((*offer, origin, *destination, *purpose, entries, relay));
+        }
+        if let Message::TransferAnswer {
+            offer,
+            accept: false,
+            ..
+        } = msg
+        {
+            // D-13: jawaban menolak -> koneksi terparkir `(offer, peer)` ditutup.
+            if let Some(pos) = self
+                .parked
+                .iter()
+                .position(|k| k.offer == *offer && k.peer == peer)
+            {
+                self.parked.remove(pos);
+                self.ev("park_declined_dropped");
+            }
+        }
+        if auto {
+            self.mgr.set_auto_accept(true);
+        }
+        let eff = self.mgr.on_message(now, peer, msg);
+        if auto {
+            self.mgr.set_auto_accept(self.auto_accept);
+        }
+        // K-1: info tawaran dicatat hanya bila mgr benar-benar menyimpannya (tawaran
+        // yang ditolak tidak boleh memenuhi `META_MAX`). Efek baru dijalankan sesudah
+        // ini, jadi `start_*` selalu menemukan info-nya.
+        if let Some((offer, origin, destination, purpose, entries, relay)) = offered {
+            if self
+                .mgr
+                .views()
+                .iter()
+                .any(|v| v.offer == offer && v.peer == peer)
+            {
+                self.remember(
+                    cx,
+                    peer,
+                    offer,
+                    origin,
+                    destination,
+                    purpose,
+                    entries,
+                    relay,
+                );
+            }
+        }
+        self.run(cx, eff);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn remember(
+        &mut self,
+        cx: &HookCtx<'_>,
+        peer: DeviceId,
+        offer: OfferId,
+        origin: &Origin,
+        destination: DeviceId,
+        purpose: Purpose,
+        entries: &[EntryWire],
+        relay: bool,
+    ) {
+        if self.meta.get(&offer).is_some_and(|m| m.peer != peer) {
+            return; // tawaran milik peer lain: mgr menolaknya
+        }
+        if self.meta.len() >= META_MAX && !self.meta.contains_key(&offer) {
+            self.prune(cx.now());
+            if self.meta.len() >= META_MAX {
+                return;
+            }
+        }
+        let gen = cx.binding(peer).map_or(0, |b| b.generation());
+        let m = self.meta.entry(offer).or_insert_with(|| Meta {
+            kind: if relay { Kind::Relay } else { Kind::In },
+            peer,
+            peer2: relay.then_some(destination),
+            purpose,
+            // B-2: relay menyimpan asal walau `origin.id == peer` (hub: peer = B).
+            origin: (relay || origin.id != peer).then(|| PeerName {
+                device: origin.id,
+                name: origin.name.clone(),
+            }),
+            relay,
+            entries: relay.then(|| entries.to_vec()),
+            gen: [gen, 0],
+            at: cx.now(),
+        });
+        m.at = cx.now();
+        // S-1: tawaran dikonfirmasi ulang di sesi ini (kaki `peer` = kaki 0).
+        m.gen[0] = gen;
+    }
+
+    // ------------------------------------------------------------ perintah
+
+    pub fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) {
+        let now = cx.now();
+        let eff = match cmd {
+            EngineCommand::SendFiles { peer, paths } => {
+                self.send_files(cx, *peer, paths.clone(), Purpose::Drop, None);
+                return;
+            }
+            EngineCommand::Forget { peer } => {
+                self.forget(cx, *peer);
+                return;
+            }
+            // T5: peer TERPUTUS (tanpa sesi, `cx.perms` = None): izin baru langsung ke
+            // mgr (Suspended yang izinnya dicabut dibatalkan, staging dibersihkan).
+            // Peer tersambung sudah dibaca ulang lewat `reconcile`.
+            EngineCommand::SetPerms { peer, perms } if !self.sess.contains_key(peer) => {
+                let Some(env) = self.envs.get_mut(peer) else {
+                    return;
+                };
+                env.perms = *perms;
+                env.connected = false;
+                let env = env.clone();
+                self.mgr.set_peer(now, *peer, env)
+            }
+            EngineCommand::AnswerTransfer { offer, accept } => {
+                self.mgr.answer(now, *offer, *accept)
+            }
+            EngineCommand::ResolveTransfer { offer, actions } => {
+                self.mgr.resolve(now, *offer, actions.clone())
+            }
+            EngineCommand::CancelTransfer { offer } => self.mgr.cancel(now, *offer),
+            EngineCommand::UpdateSettings(s) => {
+                self.auto_accept = s.auto_accept_files;
+                self.mgr.set_auto_accept(s.auto_accept_files);
+                if !s.receive_dir.as_os_str().is_empty() && s.receive_dir != self.receive_dir {
+                    self.receive_dir = s.receive_dir.clone();
+                    // Sapu folder baru hanya bila tak ada penerimaan hidup (staging
+                    // milik transfer berjalan tidak boleh ikut terhapus).
+                    let busy = self
+                        .meta
+                        .iter()
+                        .any(|(o, m)| m.kind == Kind::In && self.run.contains_key(o));
+                    if !busy {
+                        let dir = self.receive_dir.clone();
+                        let books = self.books.clone();
+                        let me = self.me.id;
+                        cx.spawn(
+                            "xfer-sweep-staging",
+                            Box::new(move |_tx: JobTx| {
+                                sweep_orphans(&books, &dir, me);
+                            }),
+                        );
+                    }
+                }
+                // ponytail: `TransferMgr` tidak punya setter nama; `Origin.name` pada
+                // tawaran keluar tetap nama saat start sampai engine dimulai ulang
+                // (hanya tampilan, bukan otorisasi).
+                return;
+            }
+            _ => return,
+        };
+        self.run(cx, eff);
+    }
+
+    /// Kirim berkas ke `peer`. Peer langsung = kiriman langsung; peer yang bukan
+    /// peer langsung (zona drop B -> C) dikirim lewat pengendali sebagai
+    /// `destination`. `purpose`/`dst`: jalur clipboard-file memakai `Clipboard`
+    /// dan `offer` yang sudah ditentukan (`dst.0`).
+    fn send_files(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        paths: Vec<PathBuf>,
+        purpose: Purpose,
+        fixed_offer: Option<OfferId>,
+    ) -> Option<OfferId> {
+        let now = cx.now();
+        let direct = cx.peers().contains(&peer);
+        let hop = if direct {
+            Some(peer)
+        } else {
+            cx.peers().into_iter().find(|p| self.is_controller(*p))
+        };
+        let Some(hop) = hop.filter(|_| peer != self.me.id) else {
+            cx.emit(EngineEvent::Notice {
+                code: "files_peer_offline",
+                message: "Perangkat tujuan tidak tersambung.".into(),
+            });
+            return None;
+        };
+        let gen = cx.binding(hop).map_or(0, |b| b.generation());
+        let offer = fixed_offer.unwrap_or_else(fresh_offer);
+        if self.meta.len() >= META_MAX {
+            self.prune(now);
+        }
+        self.meta.insert(
+            offer,
+            Meta {
+                kind: Kind::Out,
+                peer: hop,
+                peer2: None,
+                purpose,
+                origin: None,
+                relay: false,
+                entries: None,
+                gen: [gen, 0],
+                at: now,
+            },
+        );
+        let eff = self.mgr.send_files(now, offer, hop, peer, paths, purpose);
+        self.run(cx, eff);
+        let known = self.mgr.views().iter().any(|v| v.offer == offer);
+        if !known {
+            self.meta.remove(&offer);
+        }
+        known.then_some(offer)
+    }
+
+    /// Jembatan clipboard-file (hub): mulai transfer `Purpose::Clipboard`. Mengembalikan
+    /// `offer` bila transfer dimulai (koordinator lalu memanggil `files_offered`).
+    pub fn clip_need_files(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        source: Endpoint,
+        version: u64,
+        dst: Endpoint,
+        paths: Vec<PathBuf>,
+    ) -> Option<OfferId> {
+        match (source, dst) {
+            (Endpoint::Local, Endpoint::Peer(d)) => {
+                self.send_files(cx, d, paths, Purpose::Clipboard, None)
+            }
+            (Endpoint::Peer(s), dst) => {
+                let destination = match dst {
+                    Endpoint::Local => self.me.id,
+                    Endpoint::Peer(d) => d,
+                };
+                if !cx.peers().contains(&s) {
+                    return None;
+                }
+                let offer = fresh_offer();
+                // Sumber (B) menyiapkan berkas dan menawarkannya ke hub dengan offer ini.
+                let sent = cx.send(
+                    s,
+                    Message::TransferRequest {
+                        offer,
+                        version,
+                        destination,
+                    },
+                );
+                sent.ok().map(|()| offer)
+            }
+            _ => None,
+        }
+    }
+
+    /// Hub meminta kita (sumber) menyiapkan berkas clipboard: tawarkan ke hub
+    /// (`destination` = tujuan akhir) dengan `offer` dari hub. Hanya dari pengendali.
+    pub fn on_transfer_request(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        hub: DeviceId,
+        offer: OfferId,
+        destination: DeviceId,
+        paths: Vec<PathBuf>,
+    ) {
+        if !self.is_controller(hub) || self.meta.contains_key(&offer) {
+            self.ev("transfer_request_ignored");
+            return;
+        }
+        let now = cx.now();
+        let gen = cx.binding(hub).map_or(0, |b| b.generation());
+        self.meta.insert(
+            offer,
+            Meta {
+                kind: Kind::Out,
+                peer: hub,
+                peer2: None,
+                purpose: Purpose::Clipboard,
+                origin: None,
+                relay: false,
+                entries: None,
+                gen: [gen, 0],
+                at: now,
+            },
+        );
+        let eff = self
+            .mgr
+            .send_files(now, offer, hub, destination, paths, Purpose::Clipboard);
+        self.run(cx, eff);
+    }
+
+    /// `ClipReq::CancelFiles`: batalkan tawaran `offer` ke/dari `peer`.
+    pub fn clip_cancel(&mut self, cx: &mut HookCtx<'_>, peer: Endpoint, offer: OfferId) {
+        let now = cx.now();
+        if self.mgr.views().iter().any(|v| v.offer == offer) {
+            let eff = self.mgr.cancel(now, offer);
+            self.run(cx, eff);
+        } else if let Endpoint::Peer(p) = peer {
+            let _ = cx.send(
+                p,
+                Message::TransferCancel {
+                    offer,
+                    why: crate::proto::CancelReason::User,
+                },
+            );
+        }
+    }
+
+    // ------------------------------------------------------------ eksekusi efek
+
+    fn run(&mut self, cx: &mut HookCtx<'_>, effects: Vec<Effect>) {
+        for eff in effects {
+            self.exec(cx, eff);
+        }
+    }
+
+    fn exec(&mut self, cx: &mut HookCtx<'_>, eff: Effect) {
+        match eff {
+            Effect::Send { peer, msg } => {
+                if let Message::TransferOffer { offer, .. } = &msg {
+                    // S-1: tawaran (dikirim ulang/diteruskan) di sesi sekarang.
+                    if let (Some(m), Some(b)) = (self.meta.get_mut(offer), cx.binding(peer)) {
+                        if let Some(leg) = m.leg(peer) {
+                            m.gen[leg] = b.generation();
+                        }
+                    }
+                }
+                if cx.send(peer, msg).is_err() {
+                    self.ev("send_failed");
+                }
+            }
+            Effect::Emit(ev) => cx.emit(sanitize(ev)),
+            Effect::BuildManifest {
+                offer,
+                paths,
+                cancel,
+            } => self.start_manifest(cx, offer, paths, cancel),
+            Effect::StartSend {
+                offer,
+                peer,
+                resume,
+                flags,
+                route,
+            } => self.start_attempt(cx, offer, peer, None, resume, flags, route),
+            Effect::StartReceive {
+                offer,
+                peer,
+                entries,
+                hashes,
+                resume,
+                flags,
+                route,
+            } => self.start_receive(cx, offer, peer, entries, hashes, resume, flags, route),
+            Effect::StartRelay {
+                offer,
+                from,
+                to,
+                resume,
+                flags,
+                route_from,
+                ..
+            } => self.start_attempt(cx, offer, from, Some(to), resume, flags, route_from),
+            Effect::Publish {
+                offer,
+                peer,
+                actions,
+            } => self.start_publish(cx, offer, peer, actions),
+            Effect::Cleanup {
+                offer,
+                peer,
+                reason,
+                ..
+            } => self.cleanup(cx, offer, peer, reason),
+            Effect::CloseConnection { peer, why } => {
+                // HookCtx tidak punya penutup koneksi (TIKET papan): minimal beri tahu UI.
+                self.ev("close_connection_requested");
+                cx.emit(EngineEvent::Notice {
+                    code: "transfer_protocol_violation",
+                    message: format!(
+                        "Perangkat {} melanggar protokol transfer ({why}).",
+                        hex8(peer)
+                    ),
+                });
+            }
+        }
+    }
+
+    fn start_manifest(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        paths: Vec<PathBuf>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let Some(m) = self.meta.get(&offer) else {
+            self.ev("manifest_no_meta");
+            return;
+        };
+        let gen = m.gen[0];
+        self.run.entry(offer).or_default().cancel0 = Some(cancel.clone());
+        cx.spawn(
+            "xfer-manifest",
+            Box::new(move |tx| {
+                let res = if cancel.load(Ordering::SeqCst) {
+                    Err(cancelled())
+                } else {
+                    build_nfc(&paths)
+                };
+                tx.send(Box::new(Job::Manifest { offer, gen, res }));
+            }),
+        );
+    }
+
+    /// `StartSend` (kaki `peer`) atau `StartRelay` (kaki `peer`/`to`).
+    #[allow(clippy::too_many_arguments)]
+    fn start_attempt(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        to: Option<DeviceId>,
+        resume: Option<(u32, u64)>,
+        flags: JobFlags,
+        route: RouteClass,
+    ) {
+        let Some(b) = cx.binding(peer) else {
+            self.ev("start_no_session");
+            return;
+        };
+        let b2 = match to {
+            Some(t) => match cx.binding(t) {
+                Some(b) => Some(b),
+                None => {
+                    self.ev("start_no_session");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let Some(m) = self.meta.get_mut(&offer) else {
+            self.ev("start_no_meta");
+            return;
+        };
+        let gen = [b.generation(), b2.as_ref().map_or(0, |b| b.generation())];
+        m.gen = gen;
+        let run = self.run.entry(offer).or_default();
+        run.reset_attempt();
+        run.worker = false;
+        run.answered = true;
+        run.start = Some(Start {
+            attempt: flags.attempt,
+            flags,
+            resume,
+            route,
+            at: cx.now(),
+            gen,
+        });
+        self.drive(cx, offer);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_receive(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        entries: Vec<EntryWire>,
+        hashes: Vec<[u8; 32]>,
+        resume: bool,
+        flags: JobFlags,
+        route: RouteClass,
+    ) {
+        let Some(b) = cx.binding(peer) else {
+            self.ev("start_no_session");
+            let eff = self.mgr.receiver_ready(
+                cx.now(),
+                offer,
+                flags.attempt,
+                Err(SetupError::Failed("peer_gone".into())),
+            );
+            self.run(cx, eff);
+            return;
+        };
+        let gen = b.generation();
+        let (purpose, ok) = match self.meta.get_mut(&offer) {
+            Some(m) => {
+                m.gen[0] = gen;
+                (m.purpose, true)
+            }
+            None => (Purpose::Drop, false),
+        };
+        if !ok {
+            self.ev("start_no_meta");
+            return;
+        }
+        let attempt = flags.attempt;
+        let run = self.run.entry(offer).or_default();
+        run.reset_attempt();
+        // Manifest penerima (untuk kursor progres); validasi murni tanpa I/O.
+        if run.manifest.is_none() {
+            run.manifest = manifest_of(&entries).ok().map(Arc::new);
+        }
+        run.start = Some(Start {
+            attempt,
+            flags: flags.clone(),
+            resume: None,
+            route,
+            at: cx.now(),
+            gen: [gen, 0],
+        });
+        if resume {
+            // Pekerja lama mungkin masih memegang `Receiver`: ia dihentikan
+            // (`reset_attempt`), lalu hasilnya mengembalikan penerima.
+            if run.receiver.is_some() && !run.worker {
+                self.receiver_ready(cx, offer, attempt);
+            } else if run.worker || run.receiver.is_none() {
+                run.resume_pending = true;
+                if !run.worker {
+                    run.resume_pending = false;
+                    let eff = self.mgr.receiver_ready(
+                        cx.now(),
+                        offer,
+                        attempt,
+                        Err(SetupError::Failed("io".into())),
+                    );
+                    self.run(cx, eff);
+                }
+            }
+            return;
+        }
+        let (cache, cache_dir, quota) =
+            (self.cache.clone(), self.cache_dir.clone(), self.cache_quota);
+        let dir = self.receive_dir.clone();
+        let books = self.books.clone();
+        let me = self.me.id;
+        cx.spawn(
+            "xfer-receiver",
+            Box::new(move |tx| {
+                let res = (|| -> io::Result<(Receiver, Option<PathBuf>)> {
+                    if flags.is_cancelled() {
+                        return Err(cancelled());
+                    }
+                    let manifest = manifest_of(&entries)?;
+                    if purpose == Purpose::Clipboard {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(Cache::open(&cache_dir, quota)?);
+                        }
+                        let c = guard.as_mut().expect("dibuka di atas");
+                        let dest = c.reserve(offer, manifest.total_file_bytes(), Instant::now())?;
+                        match Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES) {
+                            Ok(r) => Ok((r, Some(dest))),
+                            Err(e) => {
+                                let _ = c.revoke(offer);
+                                Err(e)
+                            }
+                        }
+                    } else {
+                        let dest = prepare_receive_dir(&dir)?;
+                        let before = staging_names(&dest);
+                        let r = Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES)?;
+                        note_new_staging(&books, &dir, me, &dest, &before);
+                        Ok((r, None))
+                    }
+                })();
+                tx.send(Box::new(Job::ReceiverReady {
+                    offer,
+                    peer,
+                    gen,
+                    attempt,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    /// Penerima siap: laporkan posisi ke mgr (yang mengirim `TransferAnswer`).
+    fn receiver_ready(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, attempt: u64) {
+        let Some(run) = self.run.get_mut(&offer) else {
+            return;
+        };
+        let Some(pos) = run.receiver.as_ref().map(|r| r.position()) else {
+            return;
+        };
+        run.answered = true;
+        let wire = transfer_channel::resume_to_wire(pos);
+        let eff = self.mgr.receiver_ready(cx.now(), offer, attempt, Ok(wire));
+        self.run(cx, eff);
+        self.drive(cx, offer);
+    }
+
+    fn start_publish(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        actions: Vec<(u32, PublishAction)>,
+    ) {
+        let Some(run) = self.run.get_mut(&offer) else {
+            let eff = self.mgr.publish_failed(cx.now(), offer, "io".into());
+            self.run(cx, eff);
+            return;
+        };
+        let Some(mut receiver) = run.receiver.take() else {
+            let eff = self.mgr.publish_failed(cx.now(), offer, "io".into());
+            self.run(cx, eff);
+            return;
+        };
+        run.tops = receiver.top_level();
+        let cancel = run
+            .start
+            .as_ref()
+            .map(|s| s.flags.cancel.clone())
+            .unwrap_or_default();
+        cx.spawn(
+            "xfer-publish",
+            Box::new(move |tx| {
+                let res = receiver.publish_entries(&actions, || {
+                    if cancel.load(Ordering::SeqCst) {
+                        Err(cancelled())
+                    } else {
+                        Ok(())
+                    }
+                });
+                tx.send(Box::new(Job::Published {
+                    offer,
+                    peer,
+                    receiver,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    fn cleanup(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        reason: crate::transfer_mgr::CleanupReason,
+    ) {
+        use crate::transfer_mgr::CleanupReason::Completed;
+        self.parked.retain(|p| p.offer != offer);
+        let purpose = self.meta.get(&offer).map(|m| m.purpose);
+        let kind = self.meta.get(&offer).map(|m| m.kind);
+        if let Some(mut run) = self.run.remove(&offer) {
+            for h in run.handles.drain(..) {
+                let _ = h.shutdown();
+            }
+            if let Some(r) = run.receiver.take() {
+                if reason == Completed {
+                    drop(r);
+                } else {
+                    self.dispose(cx, offer, r);
+                }
+            }
+        }
+        if purpose == Some(Purpose::Clipboard) && kind == Some(Kind::In) && reason != Completed {
+            self.bridges.push(Bridge::Failed { from: peer, offer });
+        }
+    }
+
+    /// Hapus staging `Receiver` yatim di pekerja (disk) dan cabut entri cache.
+    fn dispose(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, receiver: Receiver) {
+        let cache = self.cache.clone();
+        let clip = self
+            .meta
+            .get(&offer)
+            .is_some_and(|m| m.purpose == Purpose::Clipboard);
+        cx.spawn(
+            "xfer-cleanup",
+            Box::new(move |_tx| {
+                let _ = receiver.cancel();
+                if clip {
+                    if let Some(c) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        let _ = c.revoke(offer);
+                    }
+                }
+            }),
+        );
+    }
+
+    // ------------------------------------------------------------ kanal data
+
+    /// Jalankan langkah berikut jalur data tawaran: dial (bila pembuka), ambil dari
+    /// parkir, atau mulai pekerja bila semua prasyarat ada.
+    fn drive(&mut self, cx: &mut HookCtx<'_>, offer: OfferId) {
+        let (kind, peer, peer2) = match self.meta.get(&offer) {
+            Some(m) => (m.kind, m.peer, m.peer2),
+            None => return,
+        };
+        let Some(run) = self.run.get(&offer) else {
+            return;
+        };
+        let (Some(start), false) = (run.start.clone(), run.worker) else {
+            return;
+        };
+        let ready = match kind {
+            Kind::Out | Kind::Relay => run.answered,
+            Kind::In => run.answered && run.receiver.is_some(),
+        };
+        if !ready {
+            return;
+        }
+        let legs: Vec<(usize, DeviceId)> = match (kind, peer2) {
+            (Kind::Relay, Some(p2)) => vec![(0, peer), (1, p2)],
+            _ => vec![(0, peer)],
+        };
+        for &(leg, p) in &legs {
+            let have = self.run[&offer].legs[leg].conn.is_some();
+            let dialing = self.run[&offer].legs[leg].dialing;
+            if have || dialing {
+                continue;
+            }
+            if let Some(k) = self.take_parked(offer, p) {
+                self.ev("unparked");
+                if let Some(r) = self.run.get_mut(&offer) {
+                    r.legs[leg].conn = Some(k.conn);
+                }
+            } else if cx.data_dialer(p).is_some() {
+                self.spawn_dial(cx, offer, p, leg, &start);
+            }
+            // Selain itu: sisi ini penerima koneksi; tunggu `on_data_connection`.
+        }
+        let all = legs
+            .iter()
+            .all(|&(leg, _)| self.run[&offer].legs[leg].conn.is_some());
+        if all {
+            match kind {
+                Kind::Out => self.spawn_send(cx, offer, &start),
+                Kind::In => self.spawn_receive(cx, offer, &start),
+                Kind::Relay => self.spawn_relay(cx, offer, &start),
+            }
+        }
+    }
+
+    /// Lepas parkir: HARUS cocok `(offer, peer)` (kait.md M-2 #8); offer relay yang
+    /// sama punya satu koneksi per kaki.
+    fn take_parked(&mut self, offer: OfferId, peer: DeviceId) -> Option<Parked> {
+        let pos = self
+            .parked
+            .iter()
+            .position(|k| k.offer == offer && k.peer == peer)?;
+        Some(self.parked.remove(pos))
+    }
+
+    fn spawn_dial(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        leg: usize,
+        start: &Start,
+    ) {
+        let (Some(dialer), Some(b)) = (cx.data_dialer(peer), cx.binding(peer)) else {
+            return;
+        };
+        let (gen, attempt, flags) = (b.generation(), start.attempt, start.flags.clone());
+        if let Some(r) = self.run.get_mut(&offer) {
+            r.legs[leg].dialing = true;
+        }
+        cx.spawn(
+            "xfer-dial",
+            Box::new(move |tx| {
+                // N-2: batal dicek tepat sebelum dial.
+                let res = if flags.is_cancelled() {
+                    Err(cancelled())
+                } else {
+                    dialer.open(offer)
+                };
+                tx.send(Box::new(Job::Dialed {
+                    offer,
+                    peer,
+                    gen,
+                    attempt,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    fn take_conn(&mut self, offer: OfferId, leg: usize) -> Option<(Connection, ShutdownHandle)> {
+        let run = self.run.get_mut(&offer)?;
+        let conn = run.legs[leg].conn.take()?;
+        match conn.shutdown_handle() {
+            Ok(h) => Some((conn, h)),
+            Err(_) => None,
+        }
+    }
+
+    fn fail(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, attempt: u64, f: DataFailure) {
+        let eff = self.mgr.data_failed(cx.now(), offer, attempt, f);
+        self.run(cx, eff);
+    }
+
+    fn spawn_send(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, start: &Start) {
+        let peer = self.meta[&offer].peer;
+        let run = &self.run[&offer];
+        let (Some(manifest), Some(source), Some(binding)) =
+            (run.manifest.clone(), run.source.clone(), cx.binding(peer))
+        else {
+            self.ev("send_not_ready");
+            self.fail(cx, offer, start.attempt, DataFailure::Fatal("io".into()));
+            return;
+        };
+        let Some((conn, handle)) = self.take_conn(offer, 0) else {
+            self.fail(cx, offer, start.attempt, DataFailure::Disconnected);
+            return;
+        };
+        let gen = binding.generation();
+        let run = self.run.get_mut(&offer).expect("ada");
+        run.handles.push(handle);
+        run.worker = true;
+        let (flags, attempt, resume) = (start.flags.clone(), start.attempt, start.resume);
+        let base = bytes_before(&manifest, resume);
+        let bucket = self.bucket(peer);
+        let auth = authorizer(vec![binding], flags.clone());
+        cx.spawn(
+            "xfer-send",
+            Box::new(move |tx| {
+                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
+                let mut sent = 0u64;
+                let res = transfer_channel::send_with(
+                    conn,
+                    &manifest,
+                    |i, _| source.open(i),
+                    transfer_channel::resume_from_wire(resume),
+                    auth,
+                    |n| {
+                        let wait = bucket.lock().unwrap_or_else(|e| e.into_inner()).reserve(
+                            Instant::now(),
+                            n as u64,
+                            flags.is_throttled(),
+                        );
+                        pace_sleep(wait, &flags)?;
+                        sent += n as u64;
+                        report.at(base + sent);
+                        Ok(())
+                    },
+                );
+                tx.send(Box::new(Job::Sent {
+                    offer,
+                    peer,
+                    gen,
+                    attempt,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    fn spawn_receive(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, start: &Start) {
+        let peer = self.meta[&offer].peer;
+        let Some(binding) = cx.binding(peer) else {
+            self.ev("receive_no_session");
+            return;
+        };
+        let Some((conn, handle)) = self.take_conn(offer, 0) else {
+            self.fail(cx, offer, start.attempt, DataFailure::Disconnected);
+            return;
+        };
+        let run = self.run.get_mut(&offer).expect("ada");
+        let Some(mut receiver) = run.receiver.take() else {
+            return;
+        };
+        run.handles.push(handle);
+        run.worker = true;
+        let gen = binding.generation();
+        let (flags, attempt) = (start.flags.clone(), start.attempt);
+        let pos = transfer_channel::resume_to_wire(receiver.position());
+        let cursor = run.manifest.as_ref().map(|m| Cursor::new(m, pos));
+        let mut auth = authorizer(vec![binding], flags);
+        cx.spawn(
+            "xfer-receive",
+            Box::new(move |tx| {
+                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
+                let (mut calls, mut cursor) = (0u64, cursor);
+                let res = transfer_channel::receive(conn, &mut receiver, || {
+                    // `receive` memanggil authorize dua kali per frame (sebelum baca dan
+                    // sesudah baca): setengahnya = frame yang sudah tiba.
+                    calls += 1;
+                    if let Some(c) = cursor.as_mut() {
+                        let done = c.step_to(calls / 2);
+                        report.at(done);
+                    }
+                    auth()
+                });
+                tx.send(Box::new(Job::Received {
+                    offer,
+                    peer,
+                    gen,
+                    attempt,
+                    receiver,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    fn spawn_relay(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, start: &Start) {
+        let (peer, to, entries) = {
+            let m = &self.meta[&offer];
+            (m.peer, m.peer2, m.entries.clone())
+        };
+        let (Some(to), Some(entries)) = (to, entries) else {
+            return;
+        };
+        let (Some(b1), Some(b2)) = (cx.binding(peer), cx.binding(to)) else {
+            self.ev("relay_no_session");
+            return;
+        };
+        let Ok(manifest) = manifest_of(&entries) else {
+            self.fail(
+                cx,
+                offer,
+                start.attempt,
+                DataFailure::Fatal("invalid_manifest".into()),
+            );
+            return;
+        };
+        let (Some((from_conn, h1)), Some((to_conn, h2))) =
+            (self.take_conn(offer, 0), self.take_conn(offer, 1))
+        else {
+            self.fail(cx, offer, start.attempt, DataFailure::Disconnected);
+            return;
+        };
+        let run = self.run.get_mut(&offer).expect("ada");
+        run.handles.extend([h1, h2]);
+        run.worker = true;
+        let gen = b1.generation();
+        let (flags, attempt, resume) = (start.flags.clone(), start.attempt, start.resume);
+        let base = bytes_before(&manifest, resume);
+        let bucket = self.bucket(to);
+        let auth = authorizer(vec![b1, b2], flags.clone());
+        cx.spawn(
+            "xfer-relay",
+            Box::new(move |tx| {
+                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
+                let mut moved = 0u64;
+                let res = transfer_channel::relay_with(
+                    from_conn,
+                    to_conn,
+                    &manifest,
+                    transfer_channel::resume_from_wire(resume),
+                    auth,
+                    |n| {
+                        // D-21: lease kaki penerima (`to`) menentukan `is_throttled`.
+                        let wait = bucket.lock().unwrap_or_else(|e| e.into_inner()).reserve(
+                            Instant::now(),
+                            n as u64,
+                            flags.is_throttled(),
+                        );
+                        pace_sleep(wait, &flags)?;
+                        moved += n as u64;
+                        report.at(base + moved);
+                        Ok(())
+                    },
+                );
+                tx.send(Box::new(Job::Relayed {
+                    offer,
+                    peer,
+                    gen,
+                    attempt,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    /// Koneksi data masuk dari `peer` (kewajiban M-2, kait.md). Gagal validasi ->
+    /// `conn` dijatuhkan (ditutup), tidak diparkir, tidak diikat.
+    pub fn on_data_connection(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        offer: OfferId,
+        conn: Connection,
+    ) {
+        // Arah D-13: koneksi masuk sah hanya bila sisi ini BUKAN pembuka untuk `peer`.
+        if cx.data_dialer(peer).is_some() {
+            self.ev("reject_direction");
+            return;
+        }
+        let Some(binding) = cx.binding(peer) else {
+            self.ev("reject_no_session");
+            return;
+        };
+        match self.meta.get(&offer) {
+            None => {
+                self.ev("reject_unknown");
+                return;
+            }
+            Some(m) if !m.involves(peer) => {
+                self.ev("reject_owner");
+                return;
+            }
+            Some(m) => {
+                // S-1/R-2: generasi saat tawaran terakhir dikonfirmasi di sesi (`m.gen`:
+                // `remember`, kirim ulang `TransferOffer`, `StartX`; `session` tidak
+                // menyamakannya). Koneksi untuk tawaran yang sudah dikirim ulang di sesi
+                // baru sah walau `StartSend` baru belum ada (ikat-lalu-parkir, D-13).
+                let leg = m.leg(peer).unwrap_or(0);
+                let want = m.gen[leg];
+                if want != binding.generation() {
+                    self.ev("reject_stale");
+                    return;
+                }
+            }
+        }
+        // B-2(b): batas bind serentak milik kait; penuh -> tutup, tawaran TIDAK terpakai
+        // (dicek sebelum klaim).
+        if self.binds >= MAX_BINDS {
+            self.ev("bind_full");
+            return;
+        }
+        match self.mgr.claim_data_connection(cx.now(), peer, offer) {
+            Ok(_role) => {}
+            Err(DataReject::Unknown) => {
+                self.ev("reject_unknown");
+                return;
+            }
+            Err(DataReject::BadState) => {
+                self.ev("reject_state");
+                return;
+            }
+            Err(DataReject::AlreadyClaimed) => {
+                self.ev("reject_reused");
+                return;
+            }
+            Err(DataReject::Expired) => {
+                self.ev("reject_expired");
+                return;
+            }
+        }
+        let gen = binding.generation();
+        let io_timeout = crate::routes::params(
+            cx.route_class(peer).unwrap_or(RouteClass::Fast),
+            &Limits::default(),
+        )
+        .data_io_timeout;
+        let cancel = self.cancel_flag(offer);
+        let mut conn = conn;
+        self.binds += 1;
+        self.ev("bind_start");
+        cx.spawn(
+            "xfer-bind",
+            Box::new(move |tx| {
+                // N-2: batal dicek tepat sebelum bind. Pekerja SELALU mengirim `Bound`
+                // (juga saat gagal): itulah yang menurunkan penghitung `binds`.
+                let res = if cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                    Err(cancelled())
+                } else {
+                    conn.bind_data_with(&binding, offer)
+                        .map_err(|e| io::Error::other(e.to_string()))
+                        // D-13: setelah terikat, tenggat per frame = kelas rute.
+                        .and_then(|()| conn.set_io_timeout(io_timeout))
+                        .map(|()| conn)
+                };
+                tx.send(Box::new(Job::Bound {
+                    offer,
+                    peer,
+                    gen,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    fn cancel_flag(&self, offer: OfferId) -> Option<Arc<AtomicBool>> {
+        let run = self.run.get(&offer)?;
+        run.start
+            .as_ref()
+            .map(|s| s.flags.cancel.clone())
+            .or_else(|| run.cancel0.clone())
+    }
+
+    fn park(&mut self, cx: &HookCtx<'_>, offer: OfferId, peer: DeviceId, conn: Connection) {
+        let of_peer = self.parked.iter().filter(|p| p.peer == peer).count();
+        if of_peer < MAX_PARKED_PER_PEER && self.parked.len() < MAX_PARKED_TOTAL {
+            self.parked.push(Parked {
+                offer,
+                peer,
+                conn,
+                since: cx.now(),
+            });
+            self.ev("parked");
+        } else {
+            self.ev("park_full_dropped");
+        }
+    }
+
+    // ------------------------------------------------------------ hasil pekerja
+
+    /// Sesi kendali `peer` masih hidup dengan generasi `gen`.
+    fn session_ok(cx: &HookCtx<'_>, peer: DeviceId, gen: u64) -> bool {
+        cx.binding(peer)
+            .is_some_and(|b| b.is_alive() && b.generation() == gen)
+    }
+
+    /// B-1: pekerja percobaan berjalan tuntas; tidak ada lagi koneksi data yang
+    /// ditunggu (pengawas `DATA_WAIT` hanya untuk percobaan yang belum berjalan).
+    fn mark_finished(&mut self, offer: OfferId) {
+        if let Some(r) = self.run.get_mut(&offer) {
+            r.finished = true;
+        }
+    }
+
+    /// Percobaan `attempt` masih yang berlaku untuk `offer` dan sesi `peer`/`gen` hidup.
+    fn fresh(
+        &self,
+        cx: &HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        gen: u64,
+        attempt: u64,
+    ) -> bool {
+        self.meta.get(&offer).is_some_and(|m| m.involves(peer))
+            && self
+                .run
+                .get(&offer)
+                .and_then(|r| r.start.as_ref())
+                .is_some_and(|s| s.attempt == attempt)
+            && Self::session_ok(cx, peer, gen)
+    }
+
+    /// `Err(job)` bila bukan job transfer.
+    pub fn on_job(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        job: Box<dyn Any + Send>,
+    ) -> Result<(), Box<dyn Any + Send>> {
+        let job = *job.downcast::<Job>()?;
+        let now = cx.now();
+        match job {
+            Job::Manifest { offer, gen: _, res } => {
+                let Some(run) = self
+                    .run
+                    .get_mut(&offer)
+                    .filter(|_| self.meta.contains_key(&offer))
+                else {
+                    self.ev("stale_manifest");
+                    return Ok(());
+                };
+                let outcome = match res {
+                    Ok((manifest, hashes, source)) => {
+                        run.manifest = Some(Arc::new(manifest.clone()));
+                        run.source = Some(Arc::new(source));
+                        ManifestOutcome::Ready { manifest, hashes }
+                    }
+                    Err(e) if is_source_changed(&e) => ManifestOutcome::SourceChanged,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.ev("manifest_cancelled");
+                        return Ok(());
+                    }
+                    Err(e) => ManifestOutcome::Failed(match e.kind() {
+                        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => {
+                            "invalid_manifest".into()
+                        }
+                        _ => "io".into(),
+                    }),
+                };
+                let eff = self.mgr.manifest_ready(now, offer, outcome);
+                self.run(cx, eff);
+            }
+            Job::ReceiverReady {
+                offer,
+                peer,
+                gen,
+                attempt,
+                res,
+            } => {
+                if !self.fresh(cx, offer, peer, gen, attempt) {
+                    self.ev("stale_receiver");
+                    if let Ok((r, _)) = res {
+                        self.dispose(cx, offer, r);
+                    }
+                    return Ok(());
+                }
+                match res {
+                    Ok((receiver, dir)) => {
+                        if let Some(run) = self.run.get_mut(&offer) {
+                            run.receiver = Some(receiver);
+                            run.cache_dir = dir;
+                        }
+                        self.receiver_ready(cx, offer, attempt);
+                    }
+                    Err(e) => {
+                        let err = if e.kind() == io::ErrorKind::StorageFull
+                            || e.kind() == io::ErrorKind::QuotaExceeded
+                        {
+                            SetupError::NoSpace
+                        } else {
+                            SetupError::Failed("io".into())
+                        };
+                        let eff = self.mgr.receiver_ready(now, offer, attempt, Err(err));
+                        self.run(cx, eff);
+                    }
+                }
+            }
+            Job::Dialed {
+                offer,
+                peer,
+                gen,
+                attempt,
+                res,
+            } => {
+                // Hasil dial basi (generasi/percobaan/tawaran berganti): `res` dijatuhkan,
+                // koneksi ditutup.
+                if !self.fresh(cx, offer, peer, gen, attempt) {
+                    self.ev("stale_dialed");
+                    return Ok(());
+                }
+                let leg = self.meta[&offer].leg(peer).unwrap_or(0);
+                if let Some(r) = self.run.get_mut(&offer) {
+                    r.legs[leg].dialing = false;
+                }
+                match res {
+                    Ok(conn) => {
+                        if let Some(r) = self.run.get_mut(&offer) {
+                            r.legs[leg].conn = Some(conn);
+                        }
+                        self.drive(cx, offer);
+                    }
+                    Err(_) => {
+                        self.ev("dial_err");
+                        self.fail(cx, offer, attempt, DataFailure::Disconnected);
+                    }
+                }
+            }
+            Job::Bound {
+                offer,
+                peer,
+                gen,
+                res,
+            } => {
+                // Selalu turunkan: sukses, gagal, maupun basi (B-2(b)).
+                self.binds = self.binds.saturating_sub(1);
+                let ok = self.meta.get(&offer).is_some_and(|m| m.involves(peer))
+                    && self.run.contains_key(&offer)
+                    && Self::session_ok(cx, peer, gen);
+                let (true, Ok(conn)) = (ok, res) else {
+                    self.ev("stale_bound");
+                    return Ok(());
+                };
+                self.ev("bound_ok");
+                let leg = self.meta[&offer].leg(peer).unwrap_or(0);
+                let ready = self
+                    .run
+                    .get(&offer)
+                    .is_some_and(|r| r.start.is_some() && r.answered);
+                if ready {
+                    if let Some(r) = self.run.get_mut(&offer) {
+                        r.legs[leg].conn = Some(conn);
+                    }
+                    self.drive(cx, offer);
+                } else {
+                    // Ikat-lalu-parkir: jawaban/penerima belum siap.
+                    self.park(cx, offer, peer, conn);
+                }
+            }
+            Job::Progress {
+                offer,
+                peer,
+                gen,
+                attempt,
+                done,
+            } => {
+                if self.fresh(cx, offer, peer, gen, attempt) {
+                    let eff = self.mgr.progress(now, offer, attempt, done);
+                    self.run(cx, eff);
+                }
+            }
+            Job::Sent {
+                offer,
+                peer,
+                gen,
+                attempt,
+                res,
+            } => {
+                let live = self.fresh(cx, offer, peer, gen, attempt);
+                if let Some(r) = self.run.get_mut(&offer) {
+                    if r.start.as_ref().is_some_and(|s| s.attempt == attempt) {
+                        r.worker = false;
+                    }
+                }
+                match (res, live) {
+                    (Ok(()), true) => {
+                        self.mark_finished(offer);
+                        self.ev("sent_ok");
+                    }
+                    (Ok(()), false) => self.ev("sent_ok_stale"),
+                    (Err(_), false) => self.ev("stale_sent"),
+                    (Err(e), true) => {
+                        if e.kind() == io::ErrorKind::Interrupted {
+                            self.ev("send_cancelled");
+                        } else {
+                            self.ev("sent_err");
+                            self.fail(cx, offer, attempt, classify_send(&e));
+                        }
+                    }
+                }
+            }
+            Job::Received {
+                offer,
+                peer,
+                gen,
+                attempt,
+                receiver,
+                res,
+            } => {
+                // `Receiver` selalu dikembalikan ke keadaan (resume memakainya lagi);
+                // tanpa tawaran lagi, staging dihapus.
+                let live = self.fresh(cx, offer, peer, gen, attempt);
+                match self.run.get_mut(&offer) {
+                    Some(run) => {
+                        run.receiver = Some(receiver);
+                        // Pekerja terima selalu tunggal per tawaran dan baru kembali bila
+                        // ia selesai: bendera SELALU diturunkan, juga untuk hasil sesi mati
+                        // (kembali sebelum `StartReceive{resume}` tiba). Dulu hanya bila
+                        // `live`, sehingga resume menunggu pekerja yang sudah kembali
+                        // selamanya (transfer macet di `Offered`).
+                        run.worker = false;
+                    }
+                    None => {
+                        self.dispose(cx, offer, receiver);
+                        self.ev("received_orphan");
+                        return Ok(());
+                    }
+                }
+                let resumed = self
+                    .run
+                    .get_mut(&offer)
+                    .is_some_and(|r| std::mem::take(&mut r.resume_pending));
+                if resumed {
+                    let a = self.run[&offer].start.as_ref().map(|s| s.attempt);
+                    if let Some(a) = a {
+                        self.receiver_ready(cx, offer, a);
+                    }
+                }
+                if !live {
+                    self.ev("stale_received");
+                    return Ok(());
+                }
+                match res {
+                    Ok(()) => {
+                        self.mark_finished(offer);
+                        self.ev("received_ok");
+                        let eff = self.mgr.receive_complete(now, offer, attempt);
+                        self.run(cx, eff);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                        self.ev("receive_cancelled");
+                    }
+                    Err(e) => {
+                        self.ev("received_err");
+                        self.fail(cx, offer, attempt, classify_receive(&e));
+                    }
+                }
+            }
+            Job::Relayed {
+                offer,
+                peer,
+                gen,
+                attempt,
+                res,
+            } => {
+                let live = self.fresh(cx, offer, peer, gen, attempt);
+                if let Some(r) = self.run.get_mut(&offer) {
+                    if r.start.as_ref().is_some_and(|s| s.attempt == attempt) {
+                        r.worker = false;
+                    }
+                }
+                match (res, live) {
+                    (Ok(_), true) => {
+                        self.mark_finished(offer);
+                        self.ev("relayed_ok");
+                    }
+                    (Ok(_), false) => self.ev("relayed_ok"),
+                    (Err(_), false) => self.ev("stale_relayed"),
+                    (Err(e), true) => {
+                        if e.kind() != io::ErrorKind::Interrupted {
+                            self.ev("relay_err");
+                            // Relay putus: gagal bersih (`relay_broken`), tanpa resume.
+                            self.fail(cx, offer, attempt, DataFailure::Disconnected);
+                        }
+                    }
+                }
+            }
+            Job::Published {
+                offer,
+                peer,
+                receiver,
+                res,
+            } => {
+                let known = self.meta.contains_key(&offer);
+                let Some(run) = self.run.get_mut(&offer).filter(|_| known) else {
+                    self.dispose(cx, offer, receiver);
+                    self.ev("published_orphan");
+                    return Ok(());
+                };
+                run.receiver = Some(receiver);
+                let tops = run.tops.clone();
+                let dir = run.cache_dir.clone();
+                match res {
+                    Ok(results) => {
+                        if self.meta[&offer].purpose == Purpose::Clipboard {
+                            self.clip_result(cx, offer, peer, &tops, dir, &results);
+                        }
+                        let eff = self.mgr.publish_finished(now, offer, results);
+                        self.run(cx, eff);
+                    }
+                    Err(_) => {
+                        self.ev("publish_err");
+                        if self.meta[&offer].purpose == Purpose::Clipboard {
+                            self.bridges.push(Bridge::Failed { from: peer, offer });
+                        }
+                        let eff = self.mgr.publish_failed(now, offer, "io".into());
+                        self.run(cx, eff);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Clipboard-file: semua entri terbit -> `files_ready` dengan jalur di `Cache`.
+    fn clip_result(
+        &mut self,
+        cx: &HookCtx<'_>,
+        offer: OfferId,
+        from: DeviceId,
+        tops: &[(u32, String)],
+        dir: Option<PathBuf>,
+        results: &[(u32, PublishOutcome)],
+    ) {
+        let mut paths = Vec::new();
+        let all = dir.is_some()
+            && results.len() == tops.len()
+            && results.iter().all(|(i, o)| match o {
+                PublishOutcome::Published { renamed } => {
+                    let name = renamed
+                        .clone()
+                        .or_else(|| tops.iter().find(|(t, _)| t == i).map(|(_, n)| n.clone()));
+                    match (&dir, name) {
+                        (Some(d), Some(n)) => {
+                            paths.push(d.join(n));
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                _ => false,
+            });
+        if all {
+            self.bridges.push(Bridge::Ready { from, offer, paths });
+            // Referensi clipboard dilepas segera: entri baru tidak terblokir kuota;
+            // `Cache::sweep` menegakkan tenggang 10 menit dan batas usia 24 jam.
+            // K-3: kunci dipegang pekerja -> catat, dilepas pada `tick` berikut.
+            match self.cache.try_lock() {
+                Ok(mut g) => {
+                    if let Some(c) = g.as_mut() {
+                        c.release(offer, cx.now());
+                    }
+                }
+                Err(_) => self.pending_release.push(offer),
+            }
+        } else {
+            self.bridges.push(Bridge::Failed { from, offer });
+        }
+    }
+
+    // ------------------------------------------------------------ jam
+
+    pub fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
+        let eff = self.mgr.tick(now);
+        self.run(cx, eff);
+        // Parkir kedaluwarsa (TTL).
+        let before = self.parked.len();
+        self.parked
+            .retain(|p| now.saturating_duration_since(p.since) < PARK_TTL);
+        if self.parked.len() != before {
+            self.ev("park_expired");
+        }
+        // Koneksi data yang tak kunjung tiba setelah StartX: gagal (suspend/relay putus).
+        let stuck: Vec<(OfferId, u64)> = self
+            .run
+            .iter()
+            .filter_map(|(o, r)| {
+                let s = r.start.as_ref()?;
+                (!r.worker
+                    && !r.finished
+                    && r.answered
+                    && now.saturating_duration_since(s.at) >= DATA_WAIT)
+                    .then_some((*o, s.attempt))
+            })
+            .collect();
+        for (offer, attempt) in stuck {
+            if let Some(s) = self.run.get_mut(&offer).and_then(|r| r.start.as_mut()) {
+                s.at = now;
+            }
+            self.ev("data_wait_timeout");
+            self.fail(cx, offer, attempt, DataFailure::Disconnected);
+        }
+        // K-3: lepaskan referensi cache yang tertunda (kunci tadinya dipegang pekerja).
+        if !self.pending_release.is_empty() {
+            if let Ok(mut g) = self.cache.try_lock() {
+                if let Some(c) = g.as_mut() {
+                    for o in self.pending_release.drain(..) {
+                        c.release(o, now);
+                    }
+                } else {
+                    self.pending_release.clear();
+                }
+            }
+        }
+        // Sapuan cache (disk) di pekerja.
+        if self
+            .last_sweep
+            .is_none_or(|t| now.saturating_duration_since(t) >= SWEEP_EVERY)
+        {
+            self.last_sweep = Some(now);
+            if self.cache.try_lock().is_ok_and(|g| g.is_some()) {
+                let cache = self.cache.clone();
+                cx.spawn(
+                    "xfer-sweep",
+                    Box::new(move |_tx: JobTx| {
+                        if let Some(c) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                            let _ = c.sweep(Instant::now());
+                        }
+                    }),
+                );
+            }
+        }
+        self.watch_phases(cx, now);
+        self.prune(now);
+    }
+
+    /// K-32: batalkan fase yang terlalu lama tanpa tenggat di mgr.
+    fn watch_phases(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
+        use crate::engine::api::TransferDirection::{Receive, Send};
+        let mut expired: Vec<(OfferId, u8)> = Vec::new();
+        let mut seen: Vec<OfferId> = Vec::new();
+        for v in self.mgr.views() {
+            let (kind, limit) = match (v.direction, &v.state) {
+                (Receive, TransferState::Conflict { .. }) => (1u8, CONFLICT_TIMEOUT),
+                (Receive, TransferState::Verified) => (2, PUBLISH_TIMEOUT),
+                (Send, TransferState::Verified) => (3, VERIFIED_TIMEOUT),
+                _ => continue,
+            };
+            seen.push(v.offer);
+            let since = match self.watch.get(&v.offer) {
+                Some((k, t)) if *k == kind => *t,
+                _ => {
+                    self.watch.insert(v.offer, (kind, now));
+                    now
+                }
+            };
+            if now.saturating_duration_since(since) >= limit {
+                expired.push((v.offer, kind));
+            }
+        }
+        self.watch.retain(|o, _| seen.contains(o));
+        for (offer, kind) in expired {
+            self.watch.remove(&offer);
+            self.ev("phase_timeout");
+            let eff = match kind {
+                // Penerbitan macet: `Failed{expired}` + `TransferCancel{Error}` + Cleanup.
+                2 => self.mgr.publish_failed(now, offer, "expired".into()),
+                // Konflik tak dijawab / `Verified` pengirim: batal (staging bersih).
+                _ => self.mgr.cancel(now, offer),
+            };
+            self.run(cx, eff);
+        }
+    }
+
+    /// Buang info tawaran yang tak lagi tampil, tak aktif, dan sudah lama.
+    fn prune(&mut self, now: Instant) {
+        if self.meta.is_empty() {
+            return;
+        }
+        let shown: Vec<OfferId> = self.mgr.views().iter().map(|v| v.offer).collect();
+        let run = &self.run;
+        self.meta.retain(|o, m| {
+            shown.contains(o)
+                || run.contains_key(o)
+                || now.saturating_duration_since(m.at) < META_TTL
+        });
+    }
+}
+
+fn hex8(id: DeviceId) -> String {
+    id.iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Laporan progres pekerja ke `on_job` (<= 4 Hz).
+struct Reporter {
+    tx: JobTx,
+    offer: OfferId,
+    peer: DeviceId,
+    gen: u64,
+    attempt: u64,
+    last: Option<Instant>,
+}
+
+impl Reporter {
+    fn new(tx: JobTx, offer: OfferId, peer: DeviceId, gen: u64, attempt: u64) -> Self {
+        Reporter {
+            tx,
+            offer,
+            peer,
+            gen,
+            attempt,
+            last: None,
+        }
+    }
+
+    fn at(&mut self, done: u64) {
+        let now = Instant::now();
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < PROGRESS_EVERY)
+        {
+            return;
+        }
+        self.last = Some(now);
+        self.tx.send(Box::new(Job::Progress {
+            offer: self.offer,
+            peer: self.peer,
+            gen: self.gen,
+            attempt: self.attempt,
+            done,
+        }));
+    }
+}
+
+/// Alat bantu tes (juga dipakai tes koordinator).
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use crate::engine::api::{DataDialer, HookHost};
+    use crate::link::SendError;
+    use crate::ports::ClipboardBackend;
+    use crate::testkit::MemoryClipboard;
+    use std::sync::mpsc;
+    use std::sync::Weak;
+
+    pub type Held = (String, Box<dyn FnOnce(JobTx) + Send>);
+
+    pub struct PeerCfg {
+        pub life: Arc<()>,
+        pub gen: u64,
+        pub perms: Perms,
+        pub dialer: bool,
+        pub route: RouteClass,
+        pub lease: bool,
+    }
+
+    /// `HookHost` tiruan: pekerja berjalan inline (`inline`) atau ditahan di `held`.
+    pub struct MockHost {
+        pub peers: HashMap<DeviceId, PeerCfg>,
+        pub sent: Vec<(DeviceId, Message)>,
+        pub emitted: Vec<EngineEvent>,
+        pub held: Vec<Held>,
+        pub inline: bool,
+        pub jobs_tx: mpsc::Sender<Box<dyn Any + Send>>,
+        pub jobs_rx: mpsc::Receiver<Box<dyn Any + Send>>,
+        pub clip: MemoryClipboard,
+        pub controller: bool,
+        pub now: Instant,
+    }
+
+    pub fn full_perms() -> Perms {
+        Perms {
+            control: false,
+            broadcast: false,
+            clip_read: true,
+            clip_write: true,
+            files_send: true,
+            files_receive: true,
+        }
+    }
+
+    impl MockHost {
+        pub fn new() -> Self {
+            let (jobs_tx, jobs_rx) = mpsc::channel();
+            MockHost {
+                peers: HashMap::new(),
+                sent: Vec::new(),
+                emitted: Vec::new(),
+                held: Vec::new(),
+                inline: true,
+                jobs_tx,
+                jobs_rx,
+                clip: MemoryClipboard::new(),
+                controller: false,
+                now: Instant::now(),
+            }
+        }
+
+        pub fn add_peer(&mut self, id: DeviceId, gen: u64, dialer: bool) {
+            self.peers.insert(
+                id,
+                PeerCfg {
+                    life: Arc::new(()),
+                    gen,
+                    perms: full_perms(),
+                    dialer,
+                    route: RouteClass::Fast,
+                    lease: false,
+                },
+            );
+        }
+
+        /// Sesi baru untuk `id` dengan generasi `gen` (token umur lama dijatuhkan).
+        pub fn reconnect(&mut self, id: DeviceId, gen: u64) {
+            if let Some(p) = self.peers.get_mut(&id) {
+                p.life = Arc::new(());
+                p.gen = gen;
+            }
+        }
+
+        pub fn drain_jobs(&mut self) -> Vec<Box<dyn Any + Send>> {
+            self.jobs_rx.try_iter().collect()
+        }
+
+        pub fn events(&self) -> Vec<&EngineEvent> {
+            self.emitted.iter().collect()
+        }
+    }
+
+    impl HookHost for MockHost {
+        fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError> {
+            if self.peers.contains_key(&peer) {
+                self.sent.push((peer, msg));
+                Ok(())
+            } else {
+                Err(SendError::Closed)
+            }
+        }
+        fn data_dialer(&self, peer: DeviceId) -> Option<DataDialer> {
+            self.peers
+                .get(&peer)
+                .filter(|p| p.dialer)
+                .map(|_| DataDialer::from_fn(|_| Err(io::ErrorKind::NotConnected.into())))
+        }
+        fn binding(&self, peer: DeviceId) -> Option<ControlBinding> {
+            self.peers.get(&peer).map(|p| {
+                let weak: Weak<()> = Arc::downgrade(&p.life);
+                ControlBinding::new([7; 32], weak, peer, p.gen)
+            })
+        }
+        fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
+            self.peers.get(&peer).map(|p| p.route)
+        }
+        fn emit(&mut self, ev: EngineEvent) {
+            self.emitted.push(ev);
+        }
+        fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)> {
+            self.peers.get(&peer).map(|p| (p.perms, p.perms))
+        }
+        fn peers(&self) -> Vec<DeviceId> {
+            self.peers.keys().copied().collect()
+        }
+        fn focus(&self) -> crate::proto::FocusView {
+            crate::proto::FocusView::Local
+        }
+        fn is_controller(&self) -> bool {
+            self.controller
+        }
+        fn lease_active(&self, peer: DeviceId) -> bool {
+            self.peers.get(&peer).is_some_and(|p| p.lease)
+        }
+        fn clipboard(&mut self) -> &mut dyn ClipboardBackend {
+            &mut self.clip
+        }
+        fn spawn(&mut self, name: &str, job: Box<dyn FnOnce(JobTx) + Send>) {
+            if self.inline {
+                let tx = self.jobs_tx.clone();
+                job(JobTx::new(tx, Arc::new(|| {})));
+            } else {
+                self.held.push((name.to_owned(), job));
+            }
+        }
+        fn now(&self) -> Instant {
+            self.now
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+    use crate::engine::api::HookCtx;
+    use crate::testkit::net::tcp_connection_pair;
+    use crate::testkit::TempDir;
+
+    const ME: DeviceId = [1; 32];
+    const P: DeviceId = [2; 32];
+    const Q: DeviceId = [3; 32];
+
+    fn part(dir: &std::path::Path) -> XferPart {
+        let settings = Settings::secure_defaults("saya", 1, dir.to_path_buf());
+        let cfg = EngineConfig::new("saya", 1, "uji", dir.to_path_buf(), dir.join("cache"));
+        XferPart::new(ME, &cfg, &settings)
+    }
+
+    fn perms_for(h: &MockHost, p: DeviceId) -> Perms {
+        h.peers[&p].perms
+    }
+
+    fn up(x: &mut XferPart, h: &mut MockHost, p: DeviceId) {
+        let gen = h.peers[&p].gen;
+        let perms = perms_for(h, p);
+        let mut cx = HookCtx::new(h);
+        x.session(&mut cx, p, gen, perms, false);
+    }
+
+    fn pump(x: &mut XferPart, h: &mut MockHost) {
+        for job in h.drain_jobs() {
+            let mut cx = HookCtx::new(h);
+            assert!(x.on_job(&mut cx, job).is_ok());
+        }
+    }
+
+    /// Tawaran keluar ke `P` sampai `TransferOffer` terkirim (fase Offered).
+    fn offered(dir: &std::path::Path) -> (XferPart, MockHost, OfferId, PathBuf) {
+        let file = dir.join("data.bin");
+        std::fs::write(&file, vec![9u8; 4096]).unwrap();
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(dir);
+        up(&mut x, &mut h, P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_command(
+                &mut cx,
+                &EngineCommand::SendFiles {
+                    peer: P,
+                    paths: vec![file.clone()],
+                },
+            );
+        }
+        pump(&mut x, &mut h);
+        let offer = h
+            .sent
+            .iter()
+            .find_map(|(_, m)| match m {
+                Message::TransferOffer { offer, .. } => Some(*offer),
+                _ => None,
+            })
+            .expect("TransferOffer terkirim");
+        (x, h, offer, file)
+    }
+
+    fn data_conn() -> Connection {
+        // Koneksi apa pun cukup: validasi M-2 terjadi sebelum bind dan `conn` dijatuhkan
+        // pada penolakan.
+        tcp_connection_pair().unwrap().0
+    }
+
+    #[test]
+    fn reject_unknown_owner_reused_direction() {
+        let tmp = TempDir::new("xfer-m2");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.add_peer(Q, 1, false);
+        h.inline = false;
+
+        // unknown
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, [0xEE; 16], data_conn());
+        }
+        assert!(x.events.contains(&"reject_unknown"));
+        assert!(h.held.is_empty());
+
+        // owner: peer ketiga mencoba tawaran milik P
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, Q, offer, data_conn());
+        }
+        assert!(x.events.contains(&"reject_owner"));
+        assert!(h.held.is_empty());
+
+        // direction: sisi ini pembuka untuk P (punya dialer)
+        h.peers.get_mut(&P).unwrap().dialer = true;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert!(x.events.contains(&"reject_direction"));
+        assert!(h.held.is_empty());
+        h.peers.get_mut(&P).unwrap().dialer = false;
+
+        // diterima sekali, kedua ditolak (sekali pakai)
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert_eq!(h.held.len(), 1);
+        assert_eq!(x.binds, 1);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert!(x.events.contains(&"reject_reused"));
+        assert_eq!(h.held.len(), 1);
+    }
+
+    #[test]
+    fn bind_full_menutup_tanpa_menandai_tawaran_terpakai() {
+        let tmp = TempDir::new("xfer-bindfull");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.inline = false;
+        x.binds = MAX_BINDS; // 8 bind serentak sedang berjalan
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert!(x.events.contains(&"bind_full"));
+        assert!(h.held.is_empty(), "bind ke-9 tidak boleh membuat pekerja");
+        assert_eq!(x.binds, MAX_BINDS);
+        // Tawaran tidak terpakai: setelah satu bind selesai, koneksi berikutnya sah.
+        x.binds = MAX_BINDS - 1;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert_eq!(h.held.len(), 1);
+        assert!(!x.events.contains(&"reject_reused"));
+    }
+
+    #[test]
+    fn hasil_job_generasi_lama_ditolak() {
+        let tmp = TempDir::new("xfer-stale");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        // Jawaban diterima: StartSend, pembuka (dialer) men-dial -> hasil ditahan.
+        h.peers.get_mut(&P).unwrap().dialer = true;
+        h.inline = false;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(
+                &mut cx,
+                P,
+                &Message::TransferAnswer {
+                    offer,
+                    accept: true,
+                    resume: Some((0, 0)),
+                    why: None,
+                },
+                false,
+            );
+        }
+        assert!(h.held.iter().any(|(n, _)| n == "xfer-dial"));
+        let attempt = x.run[&offer].start.as_ref().unwrap().attempt;
+        // Sesi tersambung ulang (generasi 2); hasil dial generasi 1 tiba terlambat.
+        h.reconnect(P, 2);
+        up(&mut x, &mut h, P);
+        let conn = data_conn();
+        let mut cx = HookCtx::new(&mut h);
+        let job: Box<dyn Any + Send> = Box::new(Job::Dialed {
+            offer,
+            peer: P,
+            gen: 1,
+            attempt,
+            res: Ok(conn),
+        });
+        assert!(x.on_job(&mut cx, job).is_ok());
+        assert!(x.events.contains(&"stale_dialed"));
+        assert!(x.run[&offer].legs[0].conn.is_none());
+    }
+
+    #[test]
+    fn nfc_nama_beraksen() {
+        assert_eq!(nfc("e\u{301}"), "\u{e9}");
+        assert_eq!(nfc("Cafe\u{301}.txt"), "Caf\u{e9}.txt");
+        assert_eq!(nfc("n\u{303}o\u{308}"), "\u{f1}\u{f6}");
+        assert_eq!(nfc("polos"), "polos");
+        // tanda tanpa huruf dasar yang dikenal dibiarkan
+        assert_eq!(nfc("x\u{301}"), "x\u{301}");
+        // sudah NFC tidak berubah
+        assert_eq!(nfc("\u{e9}"), "\u{e9}");
+    }
+
+    #[test]
+    fn manifest_pengirim_ternormalisasi_nfc_dan_sumber_tetap_terbuka() {
+        let tmp = TempDir::new("xfer-nfc");
+        let nfd = tmp.path().join("re\u{301}sume\u{301}.txt");
+        std::fs::write(&nfd, b"isi").unwrap();
+        let (manifest, hashes, source) = build_nfc(&[nfd]).unwrap();
+        assert_eq!(manifest.entries()[0].path, "r\u{e9}sum\u{e9}.txt");
+        assert_eq!(hashes.len(), 1);
+        let mut buf = String::new();
+        std::io::Read::read_to_string(&mut source.open(0).unwrap(), &mut buf).unwrap();
+        assert_eq!(buf, "isi");
+    }
+
+    #[test]
+    fn why_selalu_kode_tabel() {
+        assert_eq!(why_code("peer_gone"), "peer_gone");
+        assert_eq!(why_code("Permission denied (os error 13)"), "io");
+        // Tabel UI = daftar kait.
+        let js = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/ui/panels/transfer.js"),
+        );
+        if let Ok(js) = js {
+            let body = js
+                .split("const WHY = {")
+                .nth(1)
+                .and_then(|r| r.split("};").next())
+                .expect("tabel WHY");
+            let mut keys: Vec<&str> = body
+                .lines()
+                .filter_map(|l| l.trim().split_once(':').map(|(k, _)| k.trim()))
+                .collect();
+            let mut mine: Vec<&str> = WHY_CODES.to_vec();
+            keys.sort_unstable();
+            mine.sort_unstable();
+            assert_eq!(keys, mine);
+        }
+        // Event Failed dari mgr dengan kode tak dikenal tidak bocor mentah.
+        let ev = sanitize(EngineEvent::Transfer {
+            offer: [0; 16],
+            done: 0,
+            total: 0,
+            state: TransferState::Failed {
+                why: "teks bebas".into(),
+            },
+        });
+        assert!(matches!(
+            ev,
+            EngineEvent::Transfer { state: TransferState::Failed { why }, .. } if why == "io"
+        ));
+    }
+
+    #[test]
+    fn hub_relay_meneruskan_tawaran_men_dial_dua_kaki_dan_gagal_bersih() {
+        let tmp = TempDir::new("xfer-relay");
+        let (b, c) = (P, Q);
+        let mut h = MockHost::new();
+        h.controller = true;
+        h.add_peer(b, 1, true);
+        h.add_peer(c, 1, true);
+        h.inline = false;
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, b);
+        up(&mut x, &mut h, c);
+        let offer = [0x77; 16];
+        let offer_msg = Message::TransferOffer {
+            offer,
+            origin: Origin {
+                id: b,
+                name: "B".into(),
+            },
+            destination: c,
+            purpose: Purpose::Drop,
+            entries: vec![EntryWire {
+                path: "r.bin".into(),
+                kind: EntryKindWire::File,
+                size: 10,
+            }],
+            hashes: vec![[1; 32]],
+        };
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, b, &offer_msg, false);
+        }
+        assert!(
+            h.sent
+                .iter()
+                .any(|(to, m)| *to == c && matches!(m, Message::TransferOffer { .. })),
+            "hub harus meneruskan tawaran ke C"
+        );
+        let v = x.views();
+        // B-2: origin relay di hub = asal sebenarnya (B), bukan None walau peer == B.
+        assert!(v[0].relay && v[0].peer == b);
+        assert_eq!(
+            v[0].origin,
+            Some(PeerName {
+                device: b,
+                name: "B".into()
+            })
+        );
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(
+                &mut cx,
+                c,
+                &Message::TransferAnswer {
+                    offer,
+                    accept: true,
+                    resume: Some((0, 0)),
+                    why: None,
+                },
+                false,
+            );
+        }
+        // Jawaban C diteruskan ke B dan kedua kaki di-dial (hub = pembuka untuk keduanya).
+        assert!(h
+            .sent
+            .iter()
+            .any(|(to, m)| *to == b && matches!(m, Message::TransferAnswer { accept: true, .. })));
+        assert_eq!(h.held.iter().filter(|(n, _)| n == "xfer-dial").count(), 2);
+        // Satu kaki gagal di-dial: relay gagal bersih (tanpa resume).
+        let attempt = x.run[&offer].start.as_ref().unwrap().attempt;
+        let mut cx = HookCtx::new(&mut h);
+        let job: Box<dyn Any + Send> = Box::new(Job::Dialed {
+            offer,
+            peer: b,
+            gen: 1,
+            attempt,
+            res: Err(io::ErrorKind::NotConnected.into()),
+        });
+        assert!(x.on_job(&mut cx, job).is_ok());
+        assert!(matches!(
+            &x.views()[0].state,
+            TransferState::Failed { why } if why == "relay_broken"
+        ));
+    }
+
+    #[test]
+    fn izin_dicabut_saat_tertangguh_membatalkan_pada_sinkron_ulang() {
+        let tmp = TempDir::new("xfer-revoke");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.peer_gone(&mut cx, P);
+        }
+        assert_eq!(
+            x.views().iter().find(|v| v.offer == offer).unwrap().state,
+            TransferState::Suspended
+        );
+        // Tersambung ulang dengan izin kirim dicabut: tawaran dibatalkan (`revoked`).
+        h.reconnect(P, 2);
+        h.peers.get_mut(&P).unwrap().perms.files_send = false;
+        up(&mut x, &mut h, P);
+        assert!(matches!(
+            &x.views().iter().find(|v| v.offer == offer).unwrap().state,
+            TransferState::Failed { why } if why == "revoked"
+        ));
+        assert!(!x.run.contains_key(&offer));
+    }
+
+    /// T5: `SetPerms` untuk peer TERPUTUS (Suspended) membatalkan seketika, tanpa
+    /// menunggu peer tersambung lagi.
+    #[test]
+    fn setperms_peer_terputus_membatalkan_yang_tertangguh() {
+        let tmp = TempDir::new("xfer-revoke-off");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        let mut perms = perms_for(&h, P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.peer_gone(&mut cx, P);
+        }
+        perms.files_send = false;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_command(&mut cx, &EngineCommand::SetPerms { peer: P, perms });
+        }
+        assert!(matches!(
+            &x.views().iter().find(|v| v.offer == offer).unwrap().state,
+            TransferState::Failed { why } if why == "revoked"
+        ));
+        assert!(!x.run.contains_key(&offer));
+    }
+
+    fn inbound_offer(offer: OfferId) -> Message {
+        Message::TransferOffer {
+            offer,
+            origin: Origin {
+                id: P,
+                name: "P".into(),
+            },
+            destination: ME,
+            purpose: Purpose::Drop,
+            entries: vec![EntryWire {
+                path: "f.bin".into(),
+                kind: EntryKindWire::File,
+                size: 10,
+            }],
+            hashes: vec![[3; 32]],
+        }
+    }
+
+    fn answers(h: &MockHost) -> usize {
+        h.sent
+            .iter()
+            .filter(|(_, m)| matches!(m, Message::TransferAnswer { accept: true, .. }))
+            .count()
+    }
+
+    /// Regresi balapan resume: pekerja terima lama kembali (sesi mati) SEBELUM
+    /// `StartReceive{resume}` tiba; resume tetap harus menjawab (bukan menunggu
+    /// pekerja yang sudah kembali).
+    #[test]
+    fn resume_terima_setelah_pekerja_lama_kembali_lebih_dulu_tetap_menjawab() {
+        let tmp = TempDir::new("xfer-resume");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = [0x55; 16];
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+            x.on_command(
+                &mut cx,
+                &EngineCommand::AnswerTransfer {
+                    offer,
+                    accept: true,
+                },
+            );
+        }
+        pump(&mut x, &mut h);
+        assert_eq!(answers(&h), 1);
+        // Pekerja terima "berjalan" memegang Receiver, lalu sesi putus.
+        let (receiver, attempt) = {
+            let run = x.run.get_mut(&offer).unwrap();
+            run.worker = true;
+            (
+                run.receiver.take().unwrap(),
+                run.start.as_ref().unwrap().attempt,
+            )
+        };
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.peer_gone(&mut cx, P);
+        }
+        h.reconnect(P, 2);
+        up(&mut x, &mut h, P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            let job: Box<dyn Any + Send> = Box::new(Job::Received {
+                offer,
+                peer: P,
+                gen: 1,
+                attempt,
+                receiver,
+                res: Err(io::ErrorKind::BrokenPipe.into()),
+            });
+            assert!(x.on_job(&mut cx, job).is_ok());
+            // Pengirim mengirim ulang tawaran di sesi baru.
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+        }
+        assert_eq!(answers(&h), 2, "resume harus menjawab TransferAnswer lagi");
+        assert!(!x.run[&offer].worker);
+    }
+
+    fn park_conn(x: &mut XferPart, h: &mut MockHost, offer: OfferId, peer: DeviceId) {
+        let cx = HookCtx::new(h);
+        x.park(&cx, offer, peer, data_conn());
+    }
+
+    #[test]
+    fn peer_gone_hanya_membuang_parkir_milik_peer_itu() {
+        let tmp = TempDir::new("xfer-k07a");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.add_peer(Q, 1, false);
+        up(&mut x, &mut h, Q);
+        park_conn(&mut x, &mut h, offer, P);
+        park_conn(&mut x, &mut h, [0x31; 16], Q);
+        assert_eq!(x.parked.len(), 2);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.peer_gone(&mut cx, P);
+        }
+        assert_eq!(x.parked.len(), 1);
+        assert_eq!(
+            x.parked[0].peer, Q,
+            "parkir peer lain tidak boleh terganggu"
+        );
+    }
+
+    #[test]
+    fn jawaban_menolak_menjatuhkan_koneksi_terparkir() {
+        let tmp = TempDir::new("xfer-k07b");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        park_conn(&mut x, &mut h, offer, P);
+        park_conn(&mut x, &mut h, [0x32; 16], P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(
+                &mut cx,
+                P,
+                &Message::TransferAnswer {
+                    offer,
+                    accept: false,
+                    resume: None,
+                    why: Some(RejectReason::Declined),
+                },
+                false,
+            );
+        }
+        assert!(x.events.contains(&"park_declined_dropped"));
+        assert_eq!(x.parked.len(), 1);
+        assert_eq!(x.parked[0].offer, [0x32; 16]);
+    }
+
+    /// K-2: hanya staging yang tercatat di buku MILIK instans ini yang disapu.
+    #[test]
+    fn sapuan_staging_yatim_hanya_yang_tercatat_milik_instans_ini() {
+        let tmp = TempDir::new("xfer-k22");
+        let root = &tmp.path().join("terima");
+        std::fs::create_dir(root).unwrap();
+        let books = tmp.path().join("cache/staging-ledger");
+        let mine = ".tetituts-0123456789abcdef0123456789abcdef";
+        let mine_sub = ".tetituts-ffffffffffffffffffffffffffffffff";
+        let theirs = ".tetituts-1111111111111111111111111111111a";
+        let theirs2 = ".tetituts-2222222222222222222222222222222b";
+        let sub = root.join("Tetituts");
+        std::fs::create_dir_all(root.join(mine).join("sub")).unwrap();
+        std::fs::write(root.join(mine).join("sub/x"), b"x").unwrap();
+        std::fs::create_dir_all(sub.join(mine_sub)).unwrap();
+        // Staging profil lain (tercatat di bukunya, atau tak tercatat sama sekali).
+        std::fs::create_dir(root.join(theirs)).unwrap();
+        std::fs::create_dir(root.join(theirs2)).unwrap();
+        ledger_note(&books, root, ME, mine);
+        ledger_note(&books, root, ME, &format!("Tetituts/{mine_sub}"));
+        ledger_note(&books, root, Q, theirs);
+        // Nama mirip, berkas biasa, berkas/folder pengguna, entri buku palsu.
+        let user_dir = root.join(".tetituts-bukan-staging");
+        std::fs::create_dir(&user_dir).unwrap();
+        let hex_file = root.join(".tetituts-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        std::fs::write(&hex_file, b"milik pengguna").unwrap();
+        let doc = root.join("dokumen.txt");
+        std::fs::write(&doc, b"d").unwrap();
+        ledger_note(&books, root, ME, "../dokumen.txt");
+        ledger_note(
+            &books,
+            root,
+            ME,
+            ".tetituts-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        );
+        assert_eq!(sweep_orphans(&books, root, ME), 2);
+        assert!(!root.join(mine).exists());
+        assert!(!sub.join(mine_sub).exists());
+        assert!(
+            root.join(theirs).exists() && root.join(theirs2).exists(),
+            "staging profil lain tidak boleh tersapu"
+        );
+        assert!(user_dir.exists() && doc.exists() && sub.exists());
+        // Berkas pengguna berpola hex ikut tersapu hanya bila SENGAJA dicatat: dicatat
+        // palsu di atas (bukan direktori) -> tetap ada.
+        assert!(hex_file.exists());
+        // Buku milik lain tetap ada; sapuan kedua tidak menyentuh apa pun.
+        assert_eq!(sweep_orphans(&books, root, ME), 0);
+        assert_eq!(sweep_orphans(&books, root, Q), 1);
+        assert!(!root.join(theirs).exists() && root.join(theirs2).exists());
+    }
+
+    #[test]
+    fn staging_baru_di_folder_terima_dicatat_di_buku_instans() {
+        let tmp = TempDir::new("xfer-k2note");
+        let root = tmp.path().canonicalize().unwrap().join("terima");
+        std::fs::create_dir(&root).unwrap();
+        let books = tmp.path().join("cache/staging-ledger");
+        let old = ".tetituts-3333333333333333333333333333333c";
+        std::fs::create_dir(root.join(old)).unwrap();
+        let before = staging_names(&root);
+        let new = ".tetituts-4444444444444444444444444444444d";
+        std::fs::create_dir(root.join(new)).unwrap();
+        note_new_staging(&books, &root, ME, &root, &before);
+        // R-1: tidak ada buku di folder terima; buku ada di direktori aplikasi.
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&books).unwrap().count(), 1);
+        assert_eq!(sweep_orphans(&books, &root, ME), 1);
+        assert!(!root.join(new).exists());
+        assert!(
+            root.join(old).exists(),
+            "sudah ada sebelum begin: bukan milik kita"
+        );
+    }
+
+    /// R-1 (regresi): folder terima 0777 milik bersama; penyerang lokal menanam
+    /// symlink bernama buku lama (`.tetituts-staging-<hex me>`) ke berkas korban, dan
+    /// (andai bisa) symlink di jalur buku baru. Mencatat dan menyapu staging tidak
+    /// pernah menulis/menghapus lewat symlink, dan tidak ada yang ditulis ke folder
+    /// terima selain staging itu sendiri.
+    #[cfg(unix)]
+    #[test]
+    fn rv_buku_staging_menulis_lewat_symlink() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let tmp = TempDir::new("xfer-rv-k2");
+        let base = tmp.path().canonicalize().unwrap();
+        let bersama = base.join("bersama");
+        std::fs::create_dir(&bersama).unwrap();
+        std::fs::set_permissions(&bersama, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let korban = base.join("korban.txt");
+        std::fs::write(&korban, b"asli").unwrap();
+        let korban2 = base.join("korban2.txt");
+        std::fs::write(&korban2, b"asli2").unwrap();
+        let lama = bersama.join(format!(".tetituts-staging-{}", hex(&ME)));
+        symlink(&korban, &lama).unwrap();
+        let books = base.join("cache/staging-ledger");
+        let path = ledger_path(&books, &bersama, ME).unwrap();
+        std::fs::create_dir_all(&books).unwrap();
+        symlink(&korban2, &path).unwrap();
+
+        let dest = prepare_receive_dir(&bersama).unwrap();
+        assert_eq!(
+            dest,
+            bersama.join("Tetituts"),
+            "folder bersama -> subfolder privat"
+        );
+        let before = staging_names(&dest);
+        let st = ".tetituts-5555555555555555555555555555555e";
+        std::fs::create_dir(dest.join(st)).unwrap();
+        note_new_staging(&books, &bersama, ME, &dest, &before);
+
+        assert_eq!(
+            std::fs::read(&korban).unwrap(),
+            b"asli",
+            "korban ditimpa lewat symlink buku lama"
+        );
+        assert_eq!(
+            std::fs::read(&korban2).unwrap(),
+            b"asli2",
+            "korban ditimpa lewat symlink buku baru"
+        );
+        assert!(
+            std::fs::symlink_metadata(&path).unwrap().is_file(),
+            "buku = berkas biasa"
+        );
+        let mut isi: Vec<String> = std::fs::read_dir(&bersama)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        isi.sort();
+        assert_eq!(
+            isi,
+            [lama.file_name().unwrap().to_str().unwrap(), "Tetituts"]
+        );
+        assert_eq!(sweep_orphans(&books, &bersama, ME), 1);
+        assert!(!dest.join(st).exists());
+        assert_eq!(std::fs::read(&korban).unwrap(), b"asli");
+
+        // Buku berupa symlink ke daftar palsu: tidak dibaca, tidak ada yang disapu,
+        // hanya symlink-nya yang dihapus (target tetap).
+        let other = ".tetituts-6666666666666666666666666666666f";
+        std::fs::create_dir(dest.join(other)).unwrap();
+        let palsu = base.join("palsu.txt");
+        std::fs::write(&palsu, format!("Tetituts/{other}\n")).unwrap();
+        symlink(&palsu, &path).unwrap();
+        assert_eq!(sweep_orphans(&books, &bersama, ME), 0);
+        assert!(dest.join(other).exists());
+        assert!(palsu.exists() && std::fs::symlink_metadata(&path).is_err());
+    }
+
+    #[test]
+    fn fase_tanpa_tenggat_dibatalkan_oleh_kait() {
+        let tmp = TempDir::new("xfer-k32");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &Message::TransferVerified { offer }, false);
+        }
+        let state = |x: &XferPart| {
+            x.views()
+                .iter()
+                .find(|v| v.offer == offer)
+                .unwrap()
+                .state
+                .clone()
+        };
+        assert_eq!(state(&x), TransferState::Verified);
+        let t0 = h.now;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.tick(&mut cx, t0);
+        }
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.tick(&mut cx, t0 + VERIFIED_TIMEOUT - Duration::from_secs(1));
+        }
+        assert_eq!(state(&x), TransferState::Verified, "belum waktunya");
+        h.now = t0 + VERIFIED_TIMEOUT;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.tick(&mut cx, t0 + VERIFIED_TIMEOUT);
+        }
+        assert_eq!(state(&x), TransferState::Cancelled);
+        assert!(x.events.contains(&"phase_timeout"));
+    }
+
+    #[test]
+    fn kursor_progres_mengikuti_pemotongan_chunk() {
+        let m = transfer_manifest::validate(vec![
+            ManifestEntry {
+                path: "a".into(),
+                kind: EntryKind::File,
+                size: 10,
+            },
+            ManifestEntry {
+                path: "b".into(),
+                kind: EntryKind::File,
+                size: 0,
+            },
+            ManifestEntry {
+                path: "c".into(),
+                kind: EntryKind::File,
+                size: 5,
+            },
+        ])
+        .unwrap();
+        let mut c = Cursor::new(&m, Some((0, 0)));
+        assert_eq!(c.step_to(1), 10);
+        assert_eq!(c.step_to(2), 15);
+        assert_eq!(c.step_to(9), 15);
+        assert_eq!(Cursor::new(&m, None).step_to(5), 15);
+    }
+
+    // ---------------------------------------------------------------- PERBAIKAN 1
+
+    fn staging_of(dir: &std::path::Path) -> Vec<String> {
+        let mut v = staging_names(dir);
+        v.extend(staging_names(&dir.join("Tetituts")));
+        v
+    }
+
+    fn state_of(x: &XferPart, offer: OfferId) -> TransferState {
+        x.views()
+            .iter()
+            .find(|v| v.offer == offer)
+            .expect("tampilan ada")
+            .state
+            .clone()
+    }
+
+    fn relay_hub(
+        dir: &std::path::Path,
+        offer: OfferId,
+    ) -> (XferPart, MockHost, DeviceId, DeviceId) {
+        let (b, c) = (P, Q);
+        let mut h = MockHost::new();
+        h.controller = true;
+        h.add_peer(b, 1, true);
+        h.add_peer(c, 1, true);
+        h.inline = false;
+        let mut x = part(dir);
+        up(&mut x, &mut h, b);
+        up(&mut x, &mut h, c);
+        let offer_msg = Message::TransferOffer {
+            offer,
+            origin: Origin {
+                id: b,
+                name: "B".into(),
+            },
+            destination: c,
+            purpose: Purpose::Drop,
+            entries: vec![EntryWire {
+                path: "r.bin".into(),
+                kind: EntryKindWire::File,
+                size: 10,
+            }],
+            hashes: vec![[1; 32]],
+        };
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, b, &offer_msg, false);
+        }
+        (x, h, b, c)
+    }
+
+    fn answer_yes(offer: OfferId) -> Message {
+        Message::TransferAnswer {
+            offer,
+            accept: true,
+            resume: Some((0, 0)),
+            why: None,
+        }
+    }
+
+    /// B-1: relay yang pekerjanya sudah selesai tidak dibunuh `DATA_WAIT` (30 s).
+    #[test]
+    fn relay_selesai_tidak_dibunuh_data_wait() {
+        let tmp = TempDir::new("xfer-relay-wait");
+        let offer = [0x78; 16];
+        let (mut x, mut h, b, c) = relay_hub(tmp.path(), offer);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, c, &answer_yes(offer), false);
+        }
+        let attempt = x.run[&offer].start.as_ref().unwrap().attempt;
+        // Pekerja relay berjalan lalu selesai sukses (semua byte + ACK lewat).
+        x.run.get_mut(&offer).unwrap().worker = true;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            let job: Box<dyn Any + Send> = Box::new(Job::Relayed {
+                offer,
+                peer: b,
+                gen: 1,
+                attempt,
+                res: Ok(10),
+            });
+            assert!(x.on_job(&mut cx, job).is_ok());
+            // C memverifikasi (lalu, misalnya, menampilkan konflik nama ke pengguna).
+            x.on_message(&mut cx, c, &Message::TransferVerified { offer }, false);
+        }
+        assert_eq!(x.views()[0].state, TransferState::Verified);
+        // 31 s kemudian (pengguna C masih memilih nama): relay tidak boleh gagal.
+        h.now += Duration::from_secs(31);
+        let t = h.now;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.tick(&mut cx, t);
+        }
+        assert_eq!(
+            x.views()[0].state,
+            TransferState::Verified,
+            "relay dibunuh DATA_WAIT; events={:?}",
+            x.events
+        );
+        assert!(!x.events.contains(&"data_wait_timeout"));
+    }
+
+    /// B-1: pengirim langsung yang sudah `Sent` ok tidak menawarkan ulang karena
+    /// `DATA_WAIT` (celah antara `Sent` dan `TransferVerified`).
+    #[test]
+    fn pengirim_sent_ok_lalu_tick_31s_tidak_mengulang() {
+        let tmp = TempDir::new("xfer-out-wait");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.inline = false;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &answer_yes(offer), false);
+        }
+        let attempt = x.run[&offer].start.as_ref().unwrap().attempt;
+        x.run.get_mut(&offer).unwrap().worker = true;
+        h.now += Duration::from_secs(31);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            let job: Box<dyn Any + Send> = Box::new(Job::Sent {
+                offer,
+                peer: P,
+                gen: 1,
+                attempt,
+                res: Ok(()),
+            });
+            assert!(x.on_job(&mut cx, job).is_ok());
+        }
+        let n_before = h.sent.len();
+        let t = h.now;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.tick(&mut cx, t);
+        }
+        let attempt2 = x
+            .run
+            .get(&offer)
+            .and_then(|r| r.start.as_ref())
+            .map(|s| s.attempt);
+        assert!(
+            !x.events.contains(&"data_wait_timeout") && attempt2 == Some(attempt),
+            "pengirim yang sudah Sent ok diulang: events={:?} pesan baru={:?}",
+            x.events,
+            &h.sent[n_before..]
+        );
+        assert_eq!(h.sent.len(), n_before, "tidak boleh ada TransferOffer baru");
+    }
+
+    /// B-3(a): Forget pada peer tersambung membatalkan penerimaan yang berjalan:
+    /// bukan `Suspended`, staging hilang, peer diberi `TransferCancel{Revoked}`.
+    #[test]
+    fn forget_membatalkan_penerimaan_berjalan_dan_membersihkan_staging() {
+        let tmp = TempDir::new("xfer-forget-in");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = [0x56; 16];
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+            x.on_command(
+                &mut cx,
+                &EngineCommand::AnswerTransfer {
+                    offer,
+                    accept: true,
+                },
+            );
+        }
+        pump(&mut x, &mut h);
+        assert_eq!(answers(&h), 1);
+        assert_eq!(staging_of(tmp.path()).len(), 1, "staging dibuat penerima");
+        // Satu koneksi terparkir milik P ikut dibuang.
+        park_conn(&mut x, &mut h, [0x99; 16], P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_command(&mut cx, &EngineCommand::Forget { peer: P });
+        }
+        pump(&mut x, &mut h);
+        assert!(matches!(
+            state_of(&x, offer),
+            TransferState::Failed { ref why } if why == "revoked"
+        ));
+        assert!(
+            staging_of(tmp.path()).is_empty(),
+            "staging harus dibersihkan"
+        );
+        assert!(x.parked.is_empty());
+        assert!(!x.run.contains_key(&offer));
+        assert!(h.sent.iter().any(|(to, m)| *to == P
+            && matches!(
+                m,
+                Message::TransferCancel {
+                    why: crate::proto::CancelReason::Revoked,
+                    ..
+                }
+            )));
+    }
+
+    /// B-3(a'): tawaran keluar yang menunggu jawaban ikut dicabut, dan tawaran peer
+    /// lain tidak tersentuh.
+    #[test]
+    fn forget_hanya_membatalkan_tawaran_peer_itu() {
+        let tmp = TempDir::new("xfer-forget-out");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.add_peer(Q, 1, false);
+        up(&mut x, &mut h, Q);
+        let other = [0x57; 16];
+        let mut cx = HookCtx::new(&mut h);
+        let mut im = inbound_offer(other);
+        if let Message::TransferOffer { origin, .. } = &mut im {
+            origin.id = Q;
+        }
+        x.on_message(&mut cx, Q, &im, false);
+        x.on_command(&mut cx, &EngineCommand::Forget { peer: P });
+        assert!(matches!(
+            state_of(&x, offer),
+            TransferState::Failed { ref why } if why == "revoked"
+        ));
+        assert!(
+            !matches!(state_of(&x, other), TransferState::Failed { .. }),
+            "tawaran Q tidak boleh ikut dicabut"
+        );
+    }
+
+    /// B-3(b): Forget pada salah satu ujung relay membatalkan kedua kaki.
+    #[test]
+    fn forget_relay_membatalkan_kedua_kaki() {
+        let tmp = TempDir::new("xfer-forget-relay");
+        let offer = [0x79; 16];
+        let (mut x, mut h, b, c) = relay_hub(tmp.path(), offer);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, c, &answer_yes(offer), false);
+        }
+        park_conn(&mut x, &mut h, offer, c);
+        let n = h.sent.len();
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_command(&mut cx, &EngineCommand::Forget { peer: c });
+        }
+        assert!(matches!(
+            state_of(&x, offer),
+            TransferState::Failed { ref why } if why == "revoked"
+        ));
+        let cancelled: Vec<DeviceId> = h.sent[n..]
+            .iter()
+            .filter(|(_, m)| matches!(m, Message::TransferCancel { .. }))
+            .map(|(p, _)| *p)
+            .collect();
+        assert!(
+            cancelled.contains(&b) && cancelled.contains(&c),
+            "kedua kaki diberi TransferCancel: {cancelled:?}"
+        );
+        assert!(!x.run.contains_key(&offer));
+        assert!(x.parked.is_empty());
+    }
+
+    /// S-1/R-2: sesi gen 1, percobaan dimulai, lalu sesi gen 2 SEBELUM tawaran
+    /// dikonfirmasi ulang di sesi itu: koneksi data gen 2 ditolak `reject_stale`.
+    /// Koneksi yang diikat di sesi gen 1 dan baru selesai setelah reconnect juga
+    /// ditolak (`stale_bound`), tidak dipasang ke percobaan mana pun.
+    #[test]
+    fn koneksi_data_sesudah_reconnect_untuk_percobaan_lama_ditolak() {
+        let tmp = TempDir::new("xfer-s1a");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.inline = false;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &answer_yes(offer), false);
+        }
+        assert_eq!(x.run[&offer].start.as_ref().unwrap().gen, [1, 0]);
+        h.reconnect(P, 2); // sesi baru, tawaran belum dikirim ulang (`m.gen` = 1)
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert!(x.events.contains(&"reject_stale"), "events={:?}", x.events);
+        assert!(h.held.is_empty(), "tidak boleh ada bind");
+        assert_eq!(x.binds, 0);
+        // Ikatan dari generasi lama yang selesai sesudah reconnect: dibuang.
+        x.binds = 1;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            let job: Box<dyn Any + Send> = Box::new(Job::Bound {
+                offer,
+                peer: P,
+                gen: 1,
+                res: Ok(data_conn()),
+            });
+            assert!(x.on_job(&mut cx, job).is_ok());
+        }
+        assert!(x.events.contains(&"stale_bound"), "events={:?}", x.events);
+        assert!(x.parked.is_empty());
+        assert!(x.run[&offer].legs[0].conn.is_none());
+        assert_eq!(x.binds, 0);
+    }
+
+    /// R-2 (regresi rv_reoffer_gen2_conn_before_answer): setelah reconnect mgr
+    /// mengirim ulang tawaran di gen 2; koneksi gen 2 yang tiba SEBELUM
+    /// `TransferAnswer` baru sah: diikat, diparkir (bukan dipasang ke percobaan
+    /// gen 1), lalu dipakai `StartSend` percobaan gen 2.
+    #[test]
+    fn rv_reoffer_gen2_conn_before_answer() {
+        let tmp = TempDir::new("xfer-rv1");
+        let (mut x, mut h, offer, _f) = offered(tmp.path());
+        h.inline = false;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &answer_yes(offer), false);
+        }
+        h.reconnect(P, 2);
+        let n = h.sent.len();
+        up(&mut x, &mut h, P);
+        assert!(
+            h.sent[n..].iter().any(|(p, m)| *p == P
+                && matches!(m, Message::TransferOffer { offer: o, .. } if *o == offer)),
+            "tawaran dikirim ulang di gen 2"
+        );
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert!(!x.events.contains(&"reject_stale"), "events={:?}", x.events);
+        assert!(x.events.contains(&"bind_start"), "events={:?}", x.events);
+        assert!(h.held.iter().any(|(n, _)| n == "xfer-bind"));
+        // Pekerja bind selesai (disimulasikan): diparkir, bukan dipasang ke gen 1.
+        {
+            let mut cx = HookCtx::new(&mut h);
+            let job: Box<dyn Any + Send> = Box::new(Job::Bound {
+                offer,
+                peer: P,
+                gen: 2,
+                res: Ok(data_conn()),
+            });
+            assert!(x.on_job(&mut cx, job).is_ok());
+        }
+        assert!(x.events.contains(&"parked"), "events={:?}", x.events);
+        assert_eq!(x.parked.len(), 1);
+        assert!(x.run[&offer].legs[0].conn.is_none());
+        // Jawaban di gen 2 -> StartSend percobaan baru memakai koneksi terparkir.
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &answer_yes(offer), false);
+        }
+        assert_eq!(x.run[&offer].start.as_ref().unwrap().gen, [2, 0]);
+        assert!(x.events.contains(&"unparked"), "events={:?}", x.events);
+        assert!(x.parked.is_empty());
+    }
+
+    /// S-1: tawaran masuk belum dikonfirmasi ulang di sesi gen 2 -> koneksi gen 2
+    /// ditolak; setelah tawaran dikirim ulang di sesi itu, cek generasi lolos.
+    #[test]
+    fn koneksi_data_untuk_tawaran_belum_dilanjutkan_di_sesi_baru_ditolak() {
+        let tmp = TempDir::new("xfer-s1b");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        h.inline = false;
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = [0x58; 16];
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+        }
+        h.reconnect(P, 2);
+        up(&mut x, &mut h, P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        let stale = |x: &XferPart| x.events.iter().filter(|e| **e == "reject_stale").count();
+        assert_eq!(stale(&x), 1, "events={:?}", x.events);
+        assert!(h.held.is_empty() && x.binds == 0);
+        // Pengirim mengirim ulang tawaran di sesi gen 2: tidak lagi basi.
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+            x.on_data_connection(&mut cx, P, offer, data_conn());
+        }
+        assert_eq!(stale(&x), 1, "events={:?}", x.events);
+    }
+
+    /// S-2 (3), M7: dua koneksi terparkir untuk offer relay yang SAMA dari peer
+    /// berbeda; `drive` memasang masing-masing ke kakinya (`(offer, peer)`).
+    #[test]
+    fn lepas_parkir_relay_mencocokkan_offer_dan_peer() {
+        let tmp = TempDir::new("xfer-m7");
+        let offer = [0x7a; 16];
+        let (mut x, mut h, b, c) = relay_hub(tmp.path(), offer);
+        // Hub bukan pembuka: kedua kaki datang sebagai koneksi masuk (diparkir).
+        h.peers.get_mut(&b).unwrap().dialer = false;
+        h.peers.get_mut(&c).unwrap().dialer = false;
+        park_conn(&mut x, &mut h, offer, c); // urutan sengaja terbalik: C dulu
+        park_conn(&mut x, &mut h, offer, b);
+        // Pemilihan: tiap kaki mendapat koneksi peer-nya sendiri.
+        let kb = x.take_parked(offer, b).expect("parkir B");
+        assert_eq!(kb.peer, b);
+        assert_eq!(x.parked.len(), 1);
+        assert_eq!(x.parked[0].peer, c);
+        x.parked.push(kb);
+        // drive: kedua kaki terpasang, parkir kosong, pekerja relay mulai.
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, c, &answer_yes(offer), false);
+        }
+        assert!(x.parked.is_empty());
+        assert!(h.held.iter().any(|(n, _)| n == "xfer-relay"));
+        assert!(x.events.iter().filter(|e| **e == "unparked").count() == 2);
+    }
+
+    /// K-1: tawaran yang ditolak mgr (tanpa izin terima) tidak menambah `meta`.
+    #[test]
+    fn tawaran_ditolak_mgr_tidak_menambah_meta() {
+        let tmp = TempDir::new("xfer-k1");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        h.peers.get_mut(&P).unwrap().perms.files_receive = false;
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            for i in 0..5u8 {
+                x.on_message(&mut cx, P, &inbound_offer([0x60 + i; 16]), false);
+            }
+        }
+        assert!(x.views().is_empty(), "mgr tidak menyimpan tawaran");
+        assert!(x.meta.is_empty(), "meta tawaran ditolak: {}", x.meta.len());
+        // Bandingan: dengan izin, tawaran tersimpan dan meta dicatat.
+        h.peers.get_mut(&P).unwrap().perms.files_receive = true;
+        up(&mut x, &mut h, P);
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer([0x70; 16]), false);
+        }
+        assert_eq!(x.views().len(), 1);
+        assert_eq!(x.meta.len(), 1);
+    }
+
+    /// K-3: kunci cache dipegang pekerja saat `clip_result`: pelepasan dicatat dan
+    /// dilakukan pada `tick` berikut.
+    #[test]
+    fn pelepasan_cache_tertunda_dilakukan_pada_tick_berikut() {
+        let tmp = TempDir::new("xfer-k3");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        let (offer, other) = ([0x5a; 16], [0x5b; 16]);
+        let dest = {
+            let mut c = Cache::open(&tmp.path().join("kc"), 100).unwrap();
+            let d = c.reserve(offer, 80, h.now).unwrap();
+            *x.cache.lock().unwrap() = Some(c);
+            d
+        };
+        let tops = vec![(0u32, "f.txt".to_owned())];
+        let results = vec![(0u32, PublishOutcome::Published { renamed: None })];
+        let held = x.cache.clone();
+        let guard = held.lock().unwrap(); // pekerja memegang kunci
+        {
+            let cx = HookCtx::new(&mut h);
+            x.clip_result(&cx, offer, P, &tops, Some(dest), &results);
+        }
+        assert_eq!(x.pending_release, vec![offer]);
+        drop(guard);
+        let t = h.now;
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.tick(&mut cx, t);
+        }
+        assert!(x.pending_release.is_empty());
+        // Terlepas: kuota penuh (80/100) tetap bisa digusur setelah tenggang.
+        let later = h.now + Duration::from_secs(11 * 60);
+        let ok = x
+            .cache
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .reserve(other, 80, later)
+            .is_ok();
+        assert!(ok, "entri yang dilepas harus bisa digusur");
+    }
+}
