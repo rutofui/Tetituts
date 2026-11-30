@@ -1,0 +1,347 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { UI_DIR, readRawFixtures, mountPanel, lib, Element } from "./harness.mjs";
+
+const A = "3333333333333333333333333333333333333333333333333333333333333333"; // online, 2 monitor
+const B = "2222222222222222222222222222222222222222222222222222222222222222"; // offline, 0 monitor
+const C = "4444444444444444444444444444444444444444444444444444444444444444";
+
+const byAttr = (root, a, v) => root.querySelectorAll(`[${a}="${v}"]`);
+const row = (root, id) => byAttr(root, "data-peer", id)[0];
+const btn = (root, act) => byAttr(root, "data-action", act)[0];
+const calls = (m, cmd) => m.ipc.calls().filter((c) => c.cmd === cmd);
+const text = (e) => [e.textContent, ...e.children.map(text)].join(" ");
+const isOff = (b) => b.getAttribute("aria-disabled") === "true"; // Mulai/Berhenti: aria-disabled (tetap bisa difokus)
+
+// Turunan fixture nyata: tidak ada Broadcast berjalan, peer C online ber-izin, B tetap offline.
+function idleRaw() {
+  const raw = structuredClone(readRawFixtures());
+  const st = raw.state;
+  st.focus = { mode: "local" };
+  const c = structuredClone(st.peers[0]);
+  c.id = C; c.name = "Laptop Tamu"; c.monitors = [c.monitors[0]];
+  st.peers.push(c);
+  return raw;
+}
+const setActive = (st, members) => { st.focus = { mode: "broadcast", members, broadcast_mode: "both" }; return st; };
+
+// ok=true: backend palsu menjawab perintah tanpa handler dengan sukses (panggilan tetap tercatat).
+async function idle({ ok = false } = {}) {
+  const raw = idleRaw();
+  let ctx;
+  if (ok) {
+    const real = await lib("ipc");
+    ctx = { ipc: { ...real, invoke: (c, a) => real.invoke(c, a).catch((e) => { if (e.code === "belum_tersedia") return undefined; throw e; }) } };
+  }
+  const m = await mountPanel("broadcast", { raw, ctx });
+  m.panel.update(raw.state);
+  return { m, raw };
+}
+const pick = (m, id, on = true) => { const b = row(m.root, id).querySelector("input"); b.checked = on; b.dispatch("change"); };
+
+test("render dari fixture: anggota, monitor, mode, tombol", async () => {
+  const m = await mountPanel("broadcast");
+  m.panel.update(m.raw.state);
+  assert.ok(text(m.root).includes("PC Kantor"));
+  assert.ok(text(m.root).includes("Mac Mini"));
+  assert.equal(row(m.root, A).querySelector("select").children.length, 2);
+  assert.equal(m.root.querySelectorAll("select").length, 3); // 2 monitor + mode
+  assert.ok(btn(m.root, "start") && btn(m.root, "stop"));
+  assert.equal(btn(m.root, "start").textContent, "Mulai Broadcast");
+});
+
+test("mulai: anggota + monitor + mode -> broadcast_start berbentuk K-5", async () => {
+  const { m } = await idle();
+  pick(m, A);
+  pick(m, C);
+  const sel = row(m.root, A).querySelector("select");
+  sel.value = "1"; sel.dispatch("change");
+  const mode = m.root.querySelector('select[aria-label="Mode Broadcast"]');
+  mode.value = "pointer"; mode.dispatch("change");
+  btn(m.root, "start").click();
+  const c = calls(m, "broadcast_start");
+  assert.equal(c.length, 1);
+  assert.deepEqual(c[0].args, { members: [{ peer: A, monitor: 1 }, { peer: C, monitor: 0 }], mode: "pointer" });
+  assert.equal(calls(m, "broadcast_stop").length, 0);
+});
+
+test("tiga mode memakai nilai serde persis", async () => {
+  for (const v of ["keyboard", "pointer", "both"]) {
+    const { m } = await idle();
+    pick(m, A);
+    const mode = m.root.querySelector('select[aria-label="Mode Broadcast"]');
+    mode.value = v; mode.dispatch("change");
+    btn(m.root, "start").click();
+    assert.equal(calls(m, "broadcast_start")[0].args.mode, v);
+  }
+});
+
+test("tanpa anggota: mulai nonaktif dan tidak memanggil", async () => {
+  const { m } = await idle();
+  assert.ok(isOff(btn(m.root, "start")));
+  assert.ok(!btn(m.root, "start").hasAttribute("disabled"));
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+  pick(m, A);
+  assert.ok(!isOff(btn(m.root, "start")));
+  pick(m, A, false);
+  assert.ok(isOff(btn(m.root, "start")));
+});
+
+test("perangkat offline/tanpa izin tidak dikirim; status tidak tersedia", async () => {
+  const { m, raw } = await idle();
+  assert.equal(row(m.root, B).getAttribute("data-status"), "tidak tersedia");
+  assert.ok(text(row(m.root, B)).includes("tidak tersedia"));
+  assert.ok(row(m.root, B).querySelector("input").hasAttribute("disabled"));
+  assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
+  // izin Broadcast dicabut -> tidak tersedia
+  raw.state.peers[0].my_perms.broadcast = false;
+  m.panel.update(raw.state);
+  assert.equal(row(m.root, A).getAttribute("data-status"), "tidak tersedia");
+  assert.ok(text(row(m.root, A)).includes("izin Broadcast mati"));
+});
+
+test("status berjalan: siap untuk anggota aktif, dikeluarkan bila hilang dari focus.members", async () => {
+  const { m, raw } = await idle({ ok: true });
+  pick(m, A); pick(m, C);
+  btn(m.root, "start").click();
+  await new Promise((r) => setTimeout(r, 0)); // ipc selesai
+  // engine menerbitkan Broadcast dengan kedua anggota
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
+  assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
+  assert.ok(text(m.root).includes("Broadcast berjalan dengan 2 anggota"));
+  assert.ok(isOff(btn(m.root, "start")));
+  assert.ok(!isOff(btn(m.root, "stop")));
+  // C gagal: dikeluarkan, A lanjut
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+  assert.equal(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
+  assert.ok(text(row(m.root, C)).includes("dikeluarkan"));
+  assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
+  // anggota aktif yang kemudian offline -> tidak tersedia
+  const off = setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]);
+  off.peers[0].online = false;
+  m.panel.update(off);
+  assert.equal(row(m.root, A).getAttribute("data-status"), "tidak tersedia");
+  // Broadcast berakhir: status dikeluarkan dilupakan
+  m.panel.update(raw.state);
+  assert.equal(row(m.root, C).getAttribute("data-status"), "siap");
+});
+
+test("fixture asli (focus broadcast): anggota terdaftar tampil aktif", async () => {
+  const m = await mountPanel("broadcast");
+  m.panel.update(m.raw.state);
+  assert.ok(text(m.root).includes("Broadcast berjalan dengan 2 anggota"));
+  assert.equal(row(m.root, A).getAttribute("data-status"), "siap");
+  assert.equal(row(m.root, B).getAttribute("data-status"), "tidak tersedia"); // offline
+});
+
+test("berhenti memanggil broadcast_stop", async () => {
+  const m = await mountPanel("broadcast");
+  m.panel.update(m.raw.state); // fixture: Broadcast berjalan
+  btn(m.root, "stop").click();
+  const c = calls(m, "broadcast_stop");
+  assert.equal(c.length, 1);
+  assert.equal(c[0].args, undefined);
+});
+
+test("berhenti nonaktif saat tidak ada Broadcast", async () => {
+  const { m } = await idle();
+  assert.ok(isOff(btn(m.root, "stop")));
+  btn(m.root, "stop").click();
+  assert.equal(calls(m, "broadcast_stop").length, 0);
+});
+
+test("galat ipc dilaporkan lewat notify dan aria-live", async () => {
+  const { m } = await idle();
+  pick(m, A);
+  btn(m.root, "start").click(); // fake tanpa handler -> belum_tersedia
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(m.notes.some((n) => n.startsWith("Gagal:")));
+  assert.equal(byAttr(m.root, "data-role", "message")[0].getAttribute("aria-live"), "polite");
+});
+
+test("tanpa akses __TAURI__ dan unmount bersih", async () => {
+  const src = fs.readFileSync(path.join(UI_DIR, "panels", "broadcast.js"), "utf8");
+  assert.ok(!src.includes("__TAURI__"));
+  const m = await mountPanel("broadcast");
+  m.panel.unmount();
+  assert.equal(m.root.children.length, 0);
+});
+
+// C-7: broadcast_start gagal -> tidak ada penanda "dikeluarkan" meski Broadcast kemudian aktif dari tempat lain.
+test("dikeluarkan hanya setelah broadcast_start berhasil", async () => {
+  const { m, raw } = await idle(); // tanpa handler -> broadcast_start gagal
+  pick(m, A); pick(m, C);
+  btn(m.root, "start").click();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(m.notes.some((n) => n.startsWith("Gagal:")));
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+  assert.notEqual(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
+});
+
+test("dikeluarkan hanya untuk anggota yang pernah terlihat di focus.members", async () => {
+  const { m, raw } = await idle({ ok: true });
+  pick(m, A); pick(m, C);
+  btn(m.root, "start").click();
+  await new Promise((r) => setTimeout(r, 0));
+  // engine hanya pernah menerbitkan A (C ditolak sebelum aktif)
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+  assert.notEqual(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
+});
+
+// C-6: monitor pilihan hilang dari snapshot -> indeks divalidasi ulang, tidak mengirim indeks basi.
+test("monitor terpilih hilang: indeks dikembalikan ke 0 dan pengguna diberi tahu", async () => {
+  const { m, raw } = await idle();
+  pick(m, A);
+  const sel = row(m.root, A).querySelector("select");
+  sel.value = "1"; sel.dispatch("change");
+  const s2 = structuredClone(raw.state);
+  s2.peers[0].monitors = [s2.peers[0].monitors[0]];
+  m.panel.update(s2);
+  assert.match(byAttr(m.root, "data-role", "message")[0].textContent, /Monitor pilihan untuk PC Kantor tidak ada lagi/);
+  btn(m.root, "start").click();
+  assert.deepEqual(calls(m, "broadcast_start")[0].args.members, [{ peer: A, monitor: 0 }]);
+});
+
+// C-4: fokus pulih ke kontrol setara dan wilayah aria-live tidak dibuat ulang antar snapshot.
+test("fokus dan wilayah aria-live bertahan antar snapshot", async () => {
+  const had = Object.hasOwn(Element.prototype, "focus");
+  Element.prototype.focus = function () { this.ownerDocument.activeElement = this; };
+  try {
+    const { m, raw } = await idle();
+    const live = [byAttr(m.root, "data-role", "state")[0], byAttr(m.root, "data-role", "message")[0]];
+    const box = row(m.root, A).querySelector("input");
+    box.focus();
+    box.checked = true; box.dispatch("change");
+    m.panel.update(structuredClone(raw.state));
+    const now = m.doc.activeElement;
+    assert.equal(now.getAttribute("aria-label"), "Pilih PC Kantor");
+    assert.ok(m.root.querySelectorAll("input").includes(now), "elemen berfokus harus tetap di dalam panel");
+    assert.ok(byAttr(m.root, "data-role", "state")[0] === live[0]);
+    assert.ok(byAttr(m.root, "data-role", "message")[0] === live[1]);
+  } finally { if (!had) delete Element.prototype.focus; }
+});
+
+// ---------------------------------------------------------------- Perbaikan 2 (review ulang 1)
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const fk = (m, k) => m.root.querySelectorAll("[data-fk]").find((e) => e.getAttribute("data-fk") === k);
+/** Fokus tiruan yang menolak elemen `disabled` (seperti browser) dan mencatat opsi focus(). */
+async function withFocus(fn) {
+  const opts = [];
+  Element.prototype.focus = function (o) { if (this.hasAttribute("disabled")) return; opts.push(o); this.ownerDocument.activeElement = this; };
+  try { await fn(opts); } finally { delete Element.prototype.focus; }
+}
+const inside = (m, e) => m.root.querySelectorAll("[data-fk]").includes(e);
+
+test("N-1: snapshot identik / perubahan di luar Broadcast tidak membangun ulang select dan tombol", async () => {
+  const { m, raw } = await idle();
+  pick(m, A);
+  const keys = [`b:${A}|monitor`, `b:${A}|pick`, "mode", "start", "stop"];
+  const before = keys.map((k) => fk(m, k));
+  before.forEach((e, i) => assert.ok(e, keys[i]));
+  m.panel.update(structuredClone(raw.state));
+  const s2 = structuredClone(raw.state);
+  s2.transfers[0].done += 1000; // snapshot progres transfer
+  m.panel.update(s2);
+  keys.forEach((k, i) => assert.ok(fk(m, k) === before[i], `${k} dibangun ulang`));
+  // perubahan yang relevan tetap dirender
+  const s3 = structuredClone(raw.state);
+  s3.peers[0].online = false;
+  m.panel.update(s3);
+  assert.equal(row(m.root, A).getAttribute("data-status"), "tidak tersedia");
+});
+
+test("N-3/N-2: fokus keyboard tidak jatuh ke body setelah Mulai dan Berhenti; focus() memakai preventScroll", async () => {
+  await withFocus(async (opts) => {
+    const { m, raw } = await idle({ ok: true });
+    pick(m, A);
+    fk(m, `b:${A}|pick`).focus();
+    btn(m.root, "start").focus();
+    opts.length = 0; // hanya focus() dari panel yang diperiksa
+    btn(m.root, "start").click(); // busy
+    assert.ok(inside(m, m.doc.activeElement), "saat busy");
+    await tick();
+    m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+    assert.ok(inside(m, m.doc.activeElement), "setelah aktif");
+    // kotak centang berfokus yang menjadi disabled saat aktif -> fokus ke Berhenti
+    const s2 = setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]);
+    s2.peers[0].name = "PC Kantor 2"; // paksa render ulang
+    m.doc.activeElement = fk(m, `b:${A}|pick`);
+    m.panel.update(s2);
+    assert.equal(m.doc.activeElement.getAttribute("data-fk"), "stop");
+    btn(m.root, "stop").click();
+    assert.ok(inside(m, m.doc.activeElement), "Berhenti busy");
+    await tick();
+    m.panel.update(structuredClone(raw.state));
+    assert.ok(inside(m, m.doc.activeElement), "setelah berhenti");
+    assert.ok(opts.length >= 1, "focus() dipanggil");
+    assert.ok(opts.every((o) => o?.preventScroll === true), JSON.stringify(opts));
+  });
+});
+
+test("N-4d: Broadcast berakhir lalu Broadcast lain dari sumber lain: tidak ada penanda dikeluarkan basi", async () => {
+  const { m, raw } = await idle({ ok: true });
+  pick(m, A); pick(m, C);
+  btn(m.root, "start").click();
+  await tick();
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
+  m.panel.update(structuredClone(raw.state)); // berakhir
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }])); // dari tempat lain
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+  assert.notEqual(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
+});
+
+test("N-4d: Berhenti berhasil melupakan penanda walau snapshot non-aktif tergabung", async () => {
+  const { m, raw } = await idle({ ok: true });
+  pick(m, A); pick(m, C);
+  btn(m.root, "start").click();
+  await tick();
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
+  btn(m.root, "stop").click();
+  await tick();
+  // snapshot berikutnya sudah Broadcast lain (dari tempat lain), tanpa snapshot non-aktif di antaranya
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }, { peer: C, monitor: 0 }]));
+  m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+  assert.notEqual(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
+});
+
+test("N-6: pesan yang sama berturut-turut tetap diumumkan ulang", async () => {
+  const { m } = await idle(); // tanpa handler -> broadcast_start gagal
+  pick(m, A);
+  const live = byAttr(m.root, "data-role", "message")[0];
+  btn(m.root, "start").click();
+  await tick();
+  const t1 = live.textContent;
+  btn(m.root, "start").click();
+  await tick();
+  assert.match(t1, /^Gagal:/);
+  assert.notEqual(live.textContent, t1);
+  assert.equal(live.textContent.trim(), t1.trim());
+});
+
+// ---------------------------------------------------------------- Perbaikan 3 (review ulang 2: R2-2)
+
+test("R2-2c: nama peer berubah -> label baris dan kontrol ikut berubah", async () => {
+  const { m, raw } = await idle();
+  const s2 = structuredClone(raw.state);
+  s2.peers.find((p) => p.id === A).name = "PC Rumah";
+  m.panel.update(s2);
+  assert.ok(text(row(m.root, A)).includes("PC Rumah"), text(row(m.root, A)));
+  assert.equal(fk(m, `b:${A}|pick`).getAttribute("aria-label"), "Pilih PC Rumah");
+  assert.equal(fk(m, `b:${A}|monitor`).getAttribute("aria-label"), "Monitor untuk PC Rumah");
+});
+
+test("R2-2e: jumlah monitor berubah -> opsi <select> ikut berubah", async () => {
+  const { m, raw } = await idle();
+  assert.equal(fk(m, `b:${A}|monitor`).children.length, 2);
+  const s2 = structuredClone(raw.state);
+  const p = s2.peers.find((x) => x.id === A);
+  p.monitors.push({ ...p.monitors[1], id: "win-3", w: 800, h: 600 });
+  m.panel.update(s2);
+  const sel = fk(m, `b:${A}|monitor`);
+  assert.equal(sel.children.length, 3);
+  assert.match(sel.children[2].textContent, /Monitor 3 800x600/);
+});

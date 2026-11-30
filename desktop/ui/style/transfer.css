@@ -1,1 +1,10 @@
-/* Gaya panel transfer (diisi workstream pemilik). */
+/* Panel transfer. Status tidak bergantung warna: selalu ada teks. */
+[data-panel="transfer"] section { margin-block: 1rem; }
+[data-panel="transfer"] ul { list-style: none; padding: 0; }
+[data-panel="transfer"] li[data-transfer], [data-panel="transfer"] .zone { border: 1px solid currentColor; border-radius: 6px; padding: .5rem .75rem; margin-block: .5rem; }
+[data-panel="transfer"] .zone-on { border-width: 3px; }
+[data-panel="transfer"] .zone-off { opacity: .7; border-style: dashed; }
+[data-panel="transfer"] progress { width: 100%; }
+[data-panel="transfer"] button { margin-inline-end: .5rem; min-height: 2rem; }
+[data-panel="transfer"] button[aria-disabled="true"] { opacity: .6; }
+[data-panel="transfer"] button:focus-visible, [data-panel="transfer"] input:focus-visible { outline: 3px solid currentColor; outline-offset: 2px; }
