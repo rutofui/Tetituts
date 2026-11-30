@@ -20,7 +20,10 @@ die_usage() { echo "$1" >&2; usage >&2; exit 2; }
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 [[ $# -ge 2 ]] || die_usage "Expected <profile> and <port>"
 profile=$1; port=$2; shift 2
-[[ "$profile" =~ ^[A-Za-z0-9._-]+$ ]] || die_usage "Invalid profile: $profile"
+# Same rule as desktop/src/profile.rs (K-9 on papan): 1..32 chars, not . / .., no leading -, not "default".
+lower=$(printf '%s' "$profile" | tr '[:upper:]' '[:lower:]')
+[[ "$profile" =~ ^[A-Za-z0-9._-]{1,32}$ && "$profile" != "." && "$profile" != ".." && "$profile" != -* && "$lower" != "default" ]] \
+  || die_usage "Invalid profile: $profile"
 [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( 10#$port >= 1 && 10#$port <= 65535 )) || die_usage "Invalid port (1..65535): $port"
 port=$((10#$port))
 env_args=(); env_names=()

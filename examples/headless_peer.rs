@@ -27,7 +27,7 @@
 //!
 //! Pairing tanpa UI (kedua sisi saling memeriksa fingerprint lawan):
 //! * `--trust <fp>`: buka jendela pairing (OpenPairing, 60 detik) dan, pada setiap
-//!   `PairingPrompt`, kirim `ConfirmPairing{accept:true}` (izin control + files_receive) HANYA
+//!   `PairingPrompt`, kirim `ConfirmPairing{accept:true}` (izin control + clip_read/clip_write + files_send/files_receive) HANYA
 //!   bila fingerprint prompt (milik LAWAN) sama persis dengan `<fp>`. Tanpa `--trust` semua
 //!   prompt ditolak; fingerprint lain ditolak.
 //! * `--pair-with <host:port>`: memulai `PairWith` ke lawan (lawan menjalankan `--trust`).
@@ -58,7 +58,11 @@
 //!   menambah `code` tuts.
 //! * `TETITUTS_SOURCE=script` + `TETITUTS_SCRIPT_PATH`: satu event per baris `down|up key|button
 //!   <kode>`, `motion <dx> <dy>`, `scroll <dx> <dy>`; `#` komentar. Diputar sekali
-//!   begitu fokus pengendali berpindah ke peer (mode Remote).
+//!   begitu fokus pengendali berpindah ke peer (mode Remote). Tanpa arahan di bawah, seluruh
+//!   skrip diputar SEKALI JALAN (burst: antrean, bukan latensi per event). Arahan pacing:
+//!   `wait-us <n>` jeda n mikrodetik (jadwal absolut; pemutar di thread sendiri), dan
+//!   `clip-files <path-absolut> [<path>...]` mengubah clipboard memori pengendali pada titik
+//!   itu (seperti salinan pengguna nyata; engine mengumumkannya). Path tanpa spasi.
 //! * `TETITUTS_CLIPBOARD=memory` (bawaan) + `TETITUTS_CLIPBOARD_SEED`: bila setiap baris berkas
 //!   adalah path yang ada, isi awal = daftar berkas; selain itu = teks seluruh berkas.
 //! * `TETITUTS_LATENCY_LOG`, `TETITUTS_CAPTURE_MAX_SECS`: diteruskan ke `EngineConfig.hooks`.
@@ -84,8 +88,8 @@ mod app {
     use tetituts::ports::{Adapters, Captured, InputSink, SinkCaps, SourceCaps};
     use tetituts::proto::{DeviceId, FocusTarget, MonitorInfo, Perms};
     use tetituts::testkit::{
-        FixedMonitors, GrantedPermissions, ManualSession, MemoryClipboard, NoPower, RecordingSink,
-        ScriptedSource,
+        ClipHandle, FixedMonitors, GrantedPermissions, ManualSession, MemoryClipboard, NoPower,
+        RecordingSink, ScriptedSource, SourceHandle,
     };
 
     static STOP: AtomicBool = AtomicBool::new(false);
@@ -181,7 +185,17 @@ mod app {
         }
     }
 
-    fn parse_script(text: &str) -> Result<Vec<Input>, String> {
+    /// Satu langkah skrip: input, jeda, atau perubahan clipboard memori pengendali.
+    #[derive(Debug)]
+    enum Step {
+        Input(Input),
+        /// `wait-us <n>`: jeda n mikrodetik (jadwal absolut, tanpa drift).
+        WaitUs(u64),
+        /// `clip-files <path-absolut>...`: salinan pengguna nyata (token clipboard naik).
+        ClipFiles(Vec<PathBuf>),
+    }
+
+    fn parse_script(text: &str) -> Result<Vec<Step>, String> {
         let mut events = Vec::new();
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
@@ -192,6 +206,16 @@ mod app {
             let words: Vec<&str> = line.split_whitespace().collect();
             let num = |s: &str| s.parse::<i32>().map_err(|_| bad());
             let input = match words[..] {
+                ["wait-us", n] => Step::WaitUs(n.parse().map_err(|_| bad())?),
+                ["clip-files", ref paths @ ..] if !paths.is_empty() => {
+                    if !paths.iter().all(|p| Path::new(p).is_absolute()) {
+                        return Err(format!(
+                            "skrip baris {}: clip-files butuh path absolut",
+                            n + 1
+                        ));
+                    }
+                    Step::ClipFiles(paths.iter().map(PathBuf::from).collect())
+                }
                 [edge @ ("down" | "up"), dev @ ("key" | "button"), code] => {
                     let code = code.parse::<u16>().map_err(|_| bad())?;
                     let control = if dev == "key" {
@@ -199,20 +223,20 @@ mod app {
                     } else {
                         Control::Button(code)
                     };
-                    if edge == "down" {
+                    Step::Input(if edge == "down" {
                         Input::Down(control)
                     } else {
                         Input::Up(control)
-                    }
+                    })
                 }
-                ["motion", dx, dy] => Input::Motion {
+                ["motion", dx, dy] => Step::Input(Input::Motion {
                     dx: num(dx)?,
                     dy: num(dy)?,
-                },
-                ["scroll", dx, dy] => Input::Scroll {
+                }),
+                ["scroll", dx, dy] => Step::Input(Input::Scroll {
                     dx: num(dx)?,
                     dy: num(dy)?,
-                },
+                }),
                 _ => return Err(bad()),
             };
             events.push(input);
@@ -504,6 +528,39 @@ mod app {
         }
     }
 
+    /// Menghentikan pemutar skrip saat `run` selesai (juga lewat `?`).
+    struct Cancel(Arc<AtomicBool>);
+    impl Drop for Cancel {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// Putar skrip. Tanpa `wait-us` = burst (seluruhnya sekaligus, perilaku lama).
+    fn play(steps: Vec<Step>, source: &SourceHandle, clip: &ClipHandle, cancel: &AtomicBool) {
+        let mut due = Instant::now();
+        for step in steps {
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            match step {
+                Step::Input(input) => source.emit(Captured::Input {
+                    input,
+                    at: Instant::now(),
+                }),
+                Step::WaitUs(us) => {
+                    due += Duration::from_micros(us);
+                    if let Some(left) = due.checked_duration_since(Instant::now()) {
+                        std::thread::sleep(left);
+                    }
+                }
+                Step::ClipFiles(files) => {
+                    clip.external_set_files(files);
+                }
+            }
+        }
+    }
+
     /// Satu peer sampai `stop` menjadi benar. Tidak menyentuh sinyal/stdin/variabel proses.
     fn run(
         cli: Cli,
@@ -540,7 +597,7 @@ mod app {
         };
         // Skrip TIDAK diputar saat capture mulai (lease belum ada, event akan hilang): ia
         // dilepas lewat `SourceHandle` begitu fokus berpindah ke peer (lihat `run`).
-        let script = match &env.script {
+        let mut script = match &env.script {
             Some(text) => parse_script(text)?,
             None => Vec::new(),
         };
@@ -551,6 +608,8 @@ mod app {
             },
             Vec::new(),
         );
+        let clip = clipboard(env.clipboard_seed.as_deref())?;
+        let clip_handle = clip.handle();
         let adapters = Adapters {
             sink: Box::new(Recorder {
                 inner: RecordingSink::new(),
@@ -560,7 +619,7 @@ mod app {
             }),
             source: Box::new(source),
             monitors: Box::new(FixedMonitors::single()),
-            clipboard: Box::new(clipboard(env.clipboard_seed.as_deref())?),
+            clipboard: Box::new(clip),
             session: Box::new(ManualSession::new()),
             permissions: Box::new(GrantedPermissions::new()),
             power: Box::new(NoPower),
@@ -590,12 +649,17 @@ mod app {
             }
         };
         // Izin yang diberikan ke lawan yang fingerprint-nya cocok (minimal untuk kendali + berkas).
+        // `clip_*` dan `files_send` dibutuhkan agar `clip-files` di skrip sampai ke lawan.
         let perms = Perms {
             control: true,
+            clip_read: true,
+            clip_write: true,
+            files_send: true,
             files_receive: true,
             ..Perms::default()
         };
 
+        let cancel = Cancel(Arc::new(AtomicBool::new(false)));
         let (mut announced, mut focused, mut played) = (false, false, false);
         let focus_deadline = Instant::now() + Duration::from_secs(15);
         let mut focus_warned = false;
@@ -632,12 +696,14 @@ mod app {
                     }
                     if !played && state.focus.mode == FocusMode::Remote {
                         played = true;
-                        for input in &script {
-                            source_handle.emit(Captured::Input {
-                                input: *input,
-                                at: Instant::now(),
-                            });
-                        }
+                        // Pemutar sendiri: arahan `wait-us` tidak boleh menahan loop kejadian.
+                        let (script, source, clip, cancel) = (
+                            std::mem::take(&mut script),
+                            source_handle.clone(),
+                            clip_handle.clone(),
+                            cancel.0.clone(),
+                        );
+                        std::thread::spawn(move || play(script, &source, &clip, &cancel));
                     }
                     let online = |id| state.peers.iter().any(|p| p.id == id && p.online);
                     if let Some(id) = focus.filter(|id| !focused && online(*id)) {
@@ -719,6 +785,34 @@ mod app {
     mod tests {
         use super::*;
         use std::thread::scope;
+
+        #[test]
+        fn script_directives_wait_us_and_clip_files() {
+            let steps = parse_script(
+                "down key 4\nwait-us 1000 # jeda\nclip-files /tmp/a /tmp/b\nup key 4\n",
+            )
+            .expect("arahan baru harus dikenali");
+            assert_eq!(steps.len(), 4);
+            assert!(matches!(steps[1], Step::WaitUs(1000)));
+            assert!(matches!(&steps[2], Step::ClipFiles(f) if f.len() == 2));
+            // tanpa arahan baru: tetap daftar input polos (burst)
+            let old = parse_script("down key 4\nup key 4\n").unwrap();
+            assert!(old.iter().all(|s| matches!(s, Step::Input(_))));
+        }
+
+        #[test]
+        fn script_bad_directives_rejected() {
+            for bad in [
+                "wait-us",
+                "wait-us abc",
+                "wait-us -1",
+                "wait-us 1 2",
+                "clip-files",
+                "clip-files relatif/path",
+            ] {
+                assert!(parse_script(bad).is_err(), "{bad}");
+            }
+        }
 
         const WAIT: Duration = Duration::from_secs(20);
 

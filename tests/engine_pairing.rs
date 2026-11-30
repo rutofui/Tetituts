@@ -30,6 +30,19 @@ fn expect_failed(peer: &TestPeer, attempt: u64) {
     assert!(!ok, "{}: pairing seharusnya gagal (why={why:?})", peer.name);
 }
 
+/// Jawaban dialog yang sudah ditutup engine ditolak sebagai percobaan tak dikenal.
+fn expect_stale_confirm(peer: &TestPeer, attempt: u64) {
+    let err = peer
+        .call(Cmd::ConfirmPairing {
+            attempt,
+            accept: true,
+            perms: Perms::default(),
+            make_controller: false,
+        })
+        .expect_err("dialog basi harus ditolak");
+    assert_eq!(err.code, codes::INVALID_ARGUMENT);
+}
+
 #[test]
 fn pairing_success_trusts_both_sides_and_applies_dialog_choices() {
     let host = TestPeer::new("host");
@@ -105,10 +118,11 @@ fn rejection_on_the_host_side_fails_both_and_trusts_nobody() {
     host.expect_state("jendela ditutup", |s| {
         s.pairing.closed_reason == Some(PairingClosedReason::Closed)
     });
-    // Dialog guest tetap terbuka sampai pengguna menjawab (engine tidak membaca tautan
-    // selama dialog); jawaban "terima" pun berujung gagal karena host sudah menolak.
-    confirm(&guest, at.guest_attempt, true, Perms::default(), true);
-    expect_failed(&guest, at.guest_attempt);
+    // K30-P10: dialog guest tertutup SEGERA oleh penolakan host (tanpa menunggu tenggat
+    // dialog 120 s); jawaban "terima" yang basi sesudahnya ditolak (percobaan tak dikenal).
+    let (ok, why) = pairing_result(&guest, at.guest_attempt);
+    assert!(!ok && why.as_deref() == Some("rejected"), "{why:?}");
+    expect_stale_confirm(&guest, at.guest_attempt);
     assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
     assert!(host.state().peers.is_empty() && guest.state().peers.is_empty());
 }
@@ -120,9 +134,10 @@ fn rejection_on_the_guest_side_fails_both_and_closes_the_window() {
     let at = start_pairing(&host, &guest, None);
     confirm(&guest, at.guest_attempt, false, Perms::default(), true);
     expect_failed(&guest, at.guest_attempt);
-    // Dialog host tetap terbuka sampai pengguna menjawab; jawaban "terima" berujung gagal.
-    confirm(&host, at.host_attempt, true, control(), false);
-    expect_failed(&host, at.host_attempt);
+    // K30-P10: dialog host tertutup segera oleh penolakan guest; jawaban basi ditolak.
+    let (ok, why) = pairing_result(&host, at.host_attempt);
+    assert!(!ok && why.as_deref() == Some("rejected"), "{why:?}");
+    expect_stale_confirm(&host, at.host_attempt);
     host.expect_state("jendela ditutup", |s| {
         s.pairing.closed_reason == Some(PairingClosedReason::Closed)
     });

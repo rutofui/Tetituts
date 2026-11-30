@@ -69,7 +69,7 @@ use crate::transport::{
 use crate::trust::TrustStore;
 use rustls::pki_types::CertificateDer;
 use socket2::{Domain, Protocol, Socket, Type};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io;
 use std::net::{
     IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket,
@@ -192,6 +192,13 @@ pub(crate) enum PairCmd {
     /// `read_frame`), tolak frame > `MAX_PAIR_MSG_BYTES` SEBELUM menyangga,
     /// `decode_pair`. Hasil: `PairIo::Msg` atau `PairIo::Failed`.
     Read(Duration),
+    /// Amati koneksi selama dialog SAS terbuka (K30-P10) lewat
+    /// `Connection::poll_frame` tanpa membuang byte. `Abort` lawan atau galat/EOF
+    /// dilaporkan segera (`Msg`/`Failed`); frame lain DITAHAN di pekerja dan
+    /// diserahkan berurutan oleh `Read` berikutnya (keputusan lokal); amatan
+    /// berlanjut (EOF/galat tetap dilaporkan) sampai `Read` atau `Abort`.
+    /// `Send`/`Close` tetap dilayani selama mengamati.
+    Watch,
     /// Tutup (`Connection` di-drop) lalu thread berhenti. Tanpa balasan.
     Close,
 }
@@ -228,6 +235,10 @@ impl PairLink {
     }
     pub fn read(&self, timeout: Duration) -> bool {
         self.tx.send(PairCmd::Read(timeout)).is_ok()
+    }
+    /// Mulai mengamati koneksi sampai `read` berikutnya (dialog SAS terbuka).
+    pub fn watch(&self) -> bool {
+        self.tx.send(PairCmd::Watch).is_ok()
     }
     /// Tutup SEKARANG: bacaan yang menunggu dibangunkan, kiriman yang belum
     /// terkirim dibuang (K30-20: engine menutup koneksi pairing sendiri).
@@ -763,14 +774,23 @@ fn spawn_pair_worker(conn: Connection, ids: &AtomicU64, ev: EvTx) -> io::Result<
 fn read_pair(conn: &mut Connection, timeout: Duration) -> io::Result<PairMsg> {
     conn.set_io_timeout(timeout)?;
     let frame = conn.read_frame()?;
+    decode_pair_frame(&frame)
+}
+
+fn decode_pair_frame(frame: &[u8]) -> io::Result<PairMsg> {
     if frame.len() > MAX_PAIR_MSG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "frame pair/1 terlalu besar",
         ));
     }
-    decode_pair(&frame)
+    decode_pair(frame)
 }
+
+/// Irama pengamat dialog: jeda antarpoll sekaligus kelambatan melayani `Send`/`Close`.
+const PAIR_WATCH_SLICE: Duration = Duration::from_millis(50);
+/// Batas frame non-Abort yang ditahan selama dialog (protokol sah hanya butuh beberapa).
+const PAIR_HELD_MAX: usize = 8;
 
 fn pair_worker(
     id: PairLinkId,
@@ -780,35 +800,78 @@ fn pair_worker(
     closed: Arc<AtomicBool>,
 ) {
     let report = |io: PairIo| ev.net(NetEvent::Pair(PairNetEvent::Io { link: id, io }));
-    while let Ok(cmd) = rx.recv() {
+    let fail = |e: io::Error| {
+        if !closed.load(Ordering::SeqCst) {
+            report(PairIo::Failed(e.kind()));
+        }
+    };
+    let mut watching = false;
+    // Frame non-Abort yang ditahan sampai `Read` (keputusan lokal). Pengamatan
+    // berlanjut agar EOF/galat tetap tertangkap (N-1); antrean dibatasi.
+    let mut held: VecDeque<PairMsg> = VecDeque::new();
+    loop {
+        let cmd = if watching {
+            match rx.try_recv() {
+                Ok(cmd) => Some(cmd),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        } else {
+            match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => return,
+            }
+        };
         if closed.load(Ordering::SeqCst) {
             return;
         }
         match cmd {
-            PairCmd::Close => return,
-            PairCmd::Send(msgs) => {
+            None => match conn.poll_frame(PAIR_WATCH_SLICE) {
+                Ok(None) => {}
+                Ok(Some(frame)) => match decode_pair_frame(&frame) {
+                    Ok(msg @ PairMsg::Abort { .. }) => {
+                        watching = false;
+                        if !report(PairIo::Msg(msg)) {
+                            return;
+                        }
+                    }
+                    Ok(msg) => {
+                        if held.len() >= PAIR_HELD_MAX {
+                            return fail(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "terlalu banyak frame pair/1 selama dialog",
+                            ));
+                        }
+                        held.push_back(msg);
+                    }
+                    Err(e) => return fail(e),
+                },
+                Err(e) => return fail(e),
+            },
+            Some(PairCmd::Close) => return,
+            Some(PairCmd::Watch) => watching = true,
+            Some(PairCmd::Send(msgs)) => {
                 for msg in msgs {
                     if let Err(e) = encode_pair(&msg).and_then(|b| conn.write_frame(&b)) {
-                        if !closed.load(Ordering::SeqCst) {
-                            report(PairIo::Failed(e.kind()));
-                        }
-                        return;
+                        return fail(e);
                     }
                 }
             }
-            PairCmd::Read(timeout) => match read_pair(&mut conn, timeout) {
-                Ok(msg) => {
-                    if !report(PairIo::Msg(msg)) {
-                        return;
+            Some(PairCmd::Read(timeout)) => {
+                watching = false;
+                let result = match held.pop_front() {
+                    Some(msg) => Ok(msg),
+                    None => read_pair(&mut conn, timeout),
+                };
+                match result {
+                    Ok(msg) => {
+                        if !report(PairIo::Msg(msg)) {
+                            return;
+                        }
                     }
+                    Err(e) => return fail(e),
                 }
-                Err(e) => {
-                    if !closed.load(Ordering::SeqCst) {
-                        report(PairIo::Failed(e.kind()));
-                    }
-                    return;
-                }
-            },
+            }
         }
     }
 }
@@ -2015,6 +2078,7 @@ impl PairingFlow {
             return;
         }
         if il.awaiting_decision {
+            il.link.watch();
             return;
         }
         let timeout = if il.decision.is_some() {
@@ -2061,6 +2125,9 @@ impl PairingFlow {
             return;
         }
         if o.awaiting_decision {
+            if let Some(link) = &o.link {
+                link.watch();
+            }
             return;
         }
         let timeout = if o.decision.is_some() {
@@ -2300,7 +2367,6 @@ mod tests {
     use crate::engine::Ev;
     use crate::proto::{MAX_PART_BYTES, MAX_PART_BYTES_SLOW};
     use crate::trust::TrustedPeer;
-    use std::collections::VecDeque;
     use std::io::Read;
 
     const WAIT: Duration = Duration::from_secs(5);
@@ -2930,6 +2996,8 @@ mod tests {
     #[derive(Default)]
     struct Log {
         codes: Vec<String>,
+        /// (attempt, initiator) tiap prompt, untuk keputusan yang ditunda.
+        prompts: Vec<(u64, bool)>,
         paired: Vec<PairedPeer>,
         results: Vec<(bool, Option<String>)>,
         closed: Vec<CloseReason>,
@@ -2947,6 +3015,7 @@ mod tests {
                     ..
                 } => {
                     log.codes.push(code);
+                    log.prompts.push((attempt, initiator));
                     if let Some(accept) = decide {
                         let more = flow
                             .confirm(attempt, accept, Perms::default(), initiator, Instant::now())
@@ -3112,6 +3181,153 @@ mod tests {
         assert!(p.fa.inbound.is_empty(), "sesi masuk dibebaskan");
         p.fb.expect_outbound(2, Instant::now())
             .expect("koneksi keluar ditutup sendiri");
+    }
+
+    /// K30-P10: dialog lawan harus tertutup segera, jauh sebelum tenggat dialog
+    /// (bawaan 120 s) bila satu sisi menolak atau koneksinya hilang.
+    const P10_BUDGET: Duration = Duration::from_secs(4);
+
+    fn prompts_shown(p: &Pair) -> bool {
+        !p.la.prompts.is_empty() && !p.lb.prompts.is_empty()
+    }
+
+    #[test]
+    fn rejection_by_the_initiator_closes_the_responder_dialog_at_once() {
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let t0 = Instant::now();
+        let (attempt, _) = p.lb.prompts[0];
+        let outs =
+            p.fb.confirm(attempt, false, Perms::default(), false, Instant::now())
+                .unwrap();
+        absorb(&mut p.fb, outs, None, &mut p.lb);
+        p.run(None, None, |p| !p.la.results.is_empty());
+        assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+        assert_eq!(
+            p.la.results.last(),
+            Some(&(false, Some("rejected".to_owned())))
+        );
+        assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+        assert!(p.fa.inbound.is_empty(), "sesi masuk dibebaskan");
+    }
+
+    #[test]
+    fn rejection_by_the_responder_closes_the_initiator_dialog_at_once() {
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let t0 = Instant::now();
+        let (attempt, _) = p.la.prompts[0];
+        let outs =
+            p.fa.confirm(attempt, false, Perms::default(), false, Instant::now())
+                .unwrap();
+        absorb(&mut p.fa, outs, None, &mut p.la);
+        p.run(None, None, |p| !p.lb.results.is_empty());
+        assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+        assert_eq!(
+            p.lb.results.last(),
+            Some(&(false, Some("rejected".to_owned())))
+        );
+        assert!(p.lb.paired.is_empty() && p.la.paired.is_empty());
+        p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+    }
+
+    #[test]
+    fn peer_connection_loss_closes_the_responder_dialog() {
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let t0 = Instant::now();
+        p.fb.shutdown();
+        p.run(None, None, |p| !p.la.results.is_empty());
+        assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+        assert_eq!(
+            p.la.results.last(),
+            Some(&(false, Some("failed".to_owned())))
+        );
+        assert!(p.la.paired.is_empty());
+        assert!(p.fa.inbound.is_empty(), "sesi masuk dibebaskan");
+    }
+
+    #[test]
+    fn peer_connection_loss_closes_the_initiator_dialog() {
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let t0 = Instant::now();
+        p.fa.shutdown();
+        p.run(None, None, |p| !p.lb.results.is_empty());
+        assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+        assert_eq!(
+            p.lb.results.last(),
+            Some(&(false, Some("failed".to_owned())))
+        );
+        assert!(p.lb.paired.is_empty());
+        p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+    }
+
+    #[test]
+    fn early_peer_confirm_is_kept_until_the_local_decision() {
+        // B menyetujui lebih dulu (Confirm terkirim); A masih membuka dialog dan
+        // mengamati koneksi. Confirm itu tidak boleh hilang saat A menyetujui.
+        let mut p = Pair::start(loopback());
+        p.run(None, Some(true), prompts_shown);
+        // Beri kesempatan pengamat A menerima Confirm (benar dengan ataupun tanpa
+        // pengamatan dini; ini hanya menajamkan jalur "tertahan").
+        let settle = Instant::now() + Duration::from_millis(250);
+        p.run(None, Some(true), |_| Instant::now() >= settle);
+        assert!(
+            p.la.results.is_empty() && p.la.paired.is_empty(),
+            "A masih menunggu"
+        );
+        let (attempt, _) = p.la.prompts[0];
+        let outs =
+            p.fa.confirm(attempt, true, Perms::default(), false, Instant::now())
+                .unwrap();
+        absorb(&mut p.fa, outs, None, &mut p.la);
+        p.run(None, Some(true), |p| {
+            !p.la.results.is_empty() && !p.lb.results.is_empty()
+        });
+        assert!(p.la.results.contains(&(true, None)), "{:?}", p.la.results);
+        assert!(p.lb.results.contains(&(true, None)), "{:?}", p.lb.results);
+        assert_eq!(p.la.paired.len(), 1);
+        assert_eq!(p.lb.paired.len(), 1);
+        assert!(!p.la.paired[0].paired.pending && !p.lb.paired[0].paired.pending);
+    }
+
+    #[test]
+    fn peer_loss_after_early_confirm_closes_the_dialog_at_once() {
+        // N-1: B menyetujui (Confirm tertahan di A) lalu koneksi B putus; dialog
+        // A harus tertutup segera, bukan menunggu tenggat 120 s.
+        let mut p = Pair::start(loopback());
+        p.run(None, Some(true), prompts_shown);
+        let settle = Instant::now() + Duration::from_millis(250);
+        p.run(None, Some(true), |_| Instant::now() >= settle);
+        assert!(p.la.results.is_empty(), "A masih menunggu");
+        let t0 = Instant::now();
+        p.fb.shutdown();
+        p.run(None, None, |p| !p.la.results.is_empty());
+        assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+        assert_eq!(
+            p.la.results.last(),
+            Some(&(false, Some("failed".to_owned())))
+        );
+        assert!(p.la.paired.is_empty());
+        assert!(p.fa.inbound.is_empty(), "sesi masuk dibebaskan");
+    }
+
+    #[test]
+    fn flood_of_pair_frames_during_the_dialog_fails_the_session() {
+        // E-2: peer belum dipercaya membanjiri frame non-Abort selama dialog SAS;
+        // frame ke-(PAIR_HELD_MAX+1) harus menggagalkan sesi, bukan antre tanpa batas.
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let t0 = Instant::now();
+        let link = p.fb.outbound.as_ref().unwrap().link.as_ref().unwrap();
+        // Sengaja literal: 9 = PAIR_HELD_MAX (8) + 1, agar mutasi batas ikut terdeteksi.
+        assert!(link.send(vec![PairMsg::Confirm; 9]));
+        p.run(None, None, |p| !p.la.results.is_empty());
+        assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+        assert_eq!(p.la.results, [(false, Some("failed".to_owned()))]);
+        assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+        assert!(p.fa.inbound.is_empty(), "sesi masuk dibebaskan");
     }
 
     #[test]
