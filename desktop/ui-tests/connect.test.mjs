@@ -582,3 +582,155 @@ test("pair_with menolak alamat_manual_penuh -> LIMIT_MESSAGE yang jelas", async 
   assert.equal(e.hidden, false);
   assert.match(LIMIT_MESSAGE, /8 alamat manual.*tidak disimpan.*hapus/i);
 });
+
+// ---- WS-74: BLE fungsional + visibilitas panel (tiket WS-60) ----
+/** Pasang connect dengan handler tambahan; opsi hidden = root disembunyikan sebelum mount (seperti index.html). */
+async function mountVis(handlers = {}, { hidden = false, ble = true } = {}) {
+  const env = await setupFake();
+  env.ipc.useFake({ ...env.fake, handlers: { ...env.fake.handlers, lan_browse: () => ({}), ble_browse: () => ({}), ...handlers } });
+  const doc = createDocument(["connect"]);
+  const root = doc.querySelector('[data-panel="connect"]');
+  if (hidden) root.setAttribute("hidden", "");
+  const s = structuredClone(env.raw.state);
+  s.settings.experimental.ble = ble;
+  env.state.reset();
+  const panel = connect.mount(root, { ipc: env.ipc, state: { get: () => s }, on_file_drop() { return () => {}; }, notify() {}, os: "macos" });
+  return { ...env, root, panel, s };
+}
+const bleSec = (m) => sec(m, "ble");
+const bleOnOff = (m) => cmds(m, "ble_browse").map((c) => c.args.on);
+
+test("BLE: tersembunyi saat experimental.ble mati, terlihat dan berlabel Eksperimental saat hidup", async () => {
+  const off = await mountVis({}, { ble: false });
+  assert.equal(bleSec(off).hidden, true);
+  const on = await mountVis();
+  assert.equal(bleSec(on).hidden, false);
+  assert.match(txt(bleSec(on).querySelector('[data-role="experimental"]')), /^Eksperimental/);
+  assert.equal(bleSec(on).querySelector('[data-role="ble-status"]').getAttribute("aria-live"), "polite");
+});
+
+test("BLE: pindai memanggil ble_browse on lalu off; tombol dan status mengikuti", async () => {
+  const m = await mountVis();
+  const btn = bleSec(m).querySelector('[data-action="ble-scan"]');
+  assert.equal(txt(btn), "Mulai pindai Bluetooth");
+  btn.click();
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true]);
+  assert.equal(txt(btn), "Berhenti pindai Bluetooth");
+  assert.match(txt(bleSec(m).querySelector('[data-role="ble-status"]')), /Memindai/);
+  btn.click();
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true, false]);
+  assert.equal(txt(btn), "Mulai pindai Bluetooth");
+  assert.equal(bleSec(m).querySelector('[data-role="ble-status"]').hidden, true);
+});
+
+test("BLE: kandidat ble dirender (nama, rssi bila ada) dan Pasangkan mengirim endpoint ble persis", async () => {
+  const m = await mountVis();
+  const s = structuredClone(m.s);
+  s.candidates = [
+    { name: "Ponsel", addresses: [], source: "ble", paired_hint: false, ble_id: "AA:BB:CC:DD:EE:FF", rssi: -62 },
+    { name: "Jam", addresses: [], source: "ble", paired_hint: false, ble_id: "id-2" },
+    { name: "Laptop Linux", addresses: ["192.168.1.31:24832"], source: "lan", paired_hint: false, ble_id: null },
+  ];
+  m.panel.update(s);
+  const rows = bleSec(m).querySelectorAll("li");
+  assert.equal(rows.length, 2);
+  assert.match(txt(rows[0].querySelector('[data-role="rssi"]')), /-62 dBm/);
+  assert.equal(rows[1].querySelector('[data-role="rssi"]'), null);
+  assert.equal(sec(m, "lan").querySelector('[data-candidate="Ponsel"]'), null);
+  rows[0].querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ble", value: "AA:BB:CC:DD:EE:FF" } } }]);
+});
+
+const BLE_OFF_TEXT = "Bluetooth belum aktif: mulai ulang aplikasi setelah menyalakan Bluetooth eksperimental, atau build ini tanpa dukungan Bluetooth.";
+test("BLE: galat belum_tersedia tampil di section dan pindai tidak dianggap menyala", async () => {
+  const m = await mountVis({
+    ble_browse: () => { throw { code: "belum_tersedia", message: "x" }; },
+    pair_with: () => { throw { code: "belum_tersedia", message: "x" }; },
+  });
+  const btn = bleSec(m).querySelector('[data-action="ble-scan"]');
+  btn.click();
+  await tick();
+  const err = bleSec(m).querySelector('[data-role="ble-error"]');
+  assert.equal(txt(err), BLE_OFF_TEXT);
+  assert.equal(err.hidden, false);
+  assert.equal(txt(btn), "Mulai pindai Bluetooth");
+  // klik lagi = coba ulang on (bukan off)
+  btn.click();
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true, true]);
+  // pasangkan gagal -> galat di section BLE
+  const s = structuredClone(m.s);
+  s.candidates = [{ name: "Ponsel", addresses: [], source: "ble", paired_hint: false, ble_id: "AA" }];
+  m.panel.update(s);
+  bleSec(m).querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(txt(err), BLE_OFF_TEXT);
+});
+
+test("BLE: pindai berhenti saat panel disembunyikan, saat experimental.ble dimatikan, dan saat unmount", async () => {
+  // disembunyikan
+  let m = await mountVis();
+  bleSec(m).querySelector('[data-action="ble-scan"]').click();
+  await tick();
+  m.root.setAttribute("hidden", "");
+  assert.deepEqual(bleOnOff(m), [true, false]);
+  assert.equal(txt(bleSec(m).querySelector('[data-action="ble-scan"]')), "Mulai pindai Bluetooth");
+  // experimental.ble dimatikan
+  m = await mountVis();
+  bleSec(m).querySelector('[data-action="ble-scan"]').click();
+  await tick();
+  const off = structuredClone(m.s);
+  off.settings.experimental.ble = false;
+  m.panel.update(off);
+  assert.deepEqual(bleOnOff(m), [true, false]);
+  assert.equal(bleSec(m).hidden, true);
+  // unmount
+  m = await mountVis();
+  bleSec(m).querySelector('[data-action="ble-scan"]').click();
+  await tick();
+  m.panel.unmount();
+  assert.deepEqual(bleOnOff(m), [true, false]);
+  // unmount tanpa pindai: tidak memanggil ble_browse
+  m = await mountVis();
+  m.panel.unmount();
+  assert.deepEqual(bleOnOff(m), []);
+});
+
+test("LAN (K-33): browse sejak dipasang walau tersembunyi; tidak berhenti saat disembunyikan/ditampilkan; berhenti saat unmount", async () => {
+  const m = await mountVis({}, { hidden: true });
+  await tick();
+  assert.deepEqual(cmds(m, "lan_browse"), [{ cmd: "lan_browse", args: { on: true } }]);
+  m.root.removeAttribute("hidden");
+  m.root.setAttribute("hidden", "");
+  m.root.removeAttribute("hidden");
+  assert.equal(cmds(m, "lan_browse").length, 1);
+  m.panel.unmount();
+  assert.deepEqual(cmds(m, "lan_browse").map((c) => c.args.on), [true, false]);
+  // dipasang tersembunyi lalu unmount: tetap on lalu off
+  const h = await mountVis({}, { hidden: true });
+  h.panel.unmount();
+  assert.deepEqual(cmds(h, "lan_browse").map((c) => c.args.on), [true, false]);
+});
+
+test("visibilitas: jalur MutationObserver (browser nyata) memicu sinkronisasi yang sama", async () => {
+  const prev = globalThis.MutationObserver;
+  let cb, disconnected = false;
+  globalThis.MutationObserver = class { constructor(f) { cb = f; } observe() {} disconnect() { disconnected = true; } };
+  try {
+    const m = await mountVis();
+    const bleSecEl = bleSec(m);
+    bleSecEl.querySelector('[data-action="ble-scan"]').click();
+    await tick();
+    m.root.attrs.set("hidden", ""); // mutasi atribut tanpa melewati setAttribute
+    cb();
+    assert.deepEqual(bleOnOff(m), [true, false]);
+    assert.equal(cmds(m, "lan_browse").length, 1); // LAN tidak terpengaruh visibilitas
+    m.panel.unmount();
+    assert.equal(disconnected, true);
+  } finally {
+    globalThis.MutationObserver = prev;
+  }
+});

@@ -301,7 +301,7 @@ pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> Engin
     cfg
 }
 
-/// Adaptor OS (K-8). `ble` selalu `None` (WS-74 mengisinya di balik fitur `ble`).
+/// Adaptor OS (K-8). `ble` selalu `None`; `start` mengisinya lewat [`ble_transport`].
 #[allow(unused_variables)]
 pub fn os_adapters(profile: &Profile) -> io::Result<Adapters> {
     let profile_name = profile.name.clone().unwrap_or_default();
@@ -321,6 +321,30 @@ pub fn os_adapters(profile: &Profile) -> io::Result<Adapters> {
     Ok(adapters)
 }
 
+/// Kode Notice BLE gagal dibuat (khusus desktop, di luar `api::codes`).
+pub const NOTICE_BLE: &str = "ble";
+
+/// BLE dicoba hanya bila fitur Cargo `ble` aktif DAN `experimental.ble` true di
+/// `settings.json` tersimpan (K74-4). Absen/false = mati. Berlaku setelah aplikasi dimulai ulang.
+pub fn want_ble(settings: Option<&Settings>) -> bool {
+    cfg!(feature = "ble") && settings.is_some_and(|s| s.experimental.ble)
+}
+
+/// Bangun transport BLE bila [`want_ble`]; `make` tidak dipanggil bila gerbang tertutup
+/// (di macOS `platform_ble::transport()` bisa memunculkan dialog izin Bluetooth). Galat
+/// bukan fatal: `Err(pesan)` untuk Notice, `ble` tetap `None`.
+pub fn ble_transport(
+    settings: Option<&Settings>,
+    make: impl FnOnce() -> io::Result<Box<dyn tetituts::ports::BleTransport>>,
+) -> Result<Option<Box<dyn tetituts::ports::BleTransport>>, String> {
+    if !want_ble(settings) {
+        return Ok(None);
+    }
+    make()
+        .map(Some)
+        .map_err(|e| format!("Bluetooth tidak dapat dimulai: {e}"))
+}
+
 /// Titik masuk nyata: direktori profil dari Tauri, identitas dari keyring, adaptor OS
 /// (diganti testkit oleh kait uji bila `dev-hooks`), lalu `app.manage(Rt)` dan jembatan.
 pub fn start<R: tauri::Runtime>(
@@ -338,12 +362,25 @@ pub fn start<R: tauri::Runtime>(
     std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
     let store = FileStore::new(&dirs.config).map_err(|e| format!("penyimpanan: {:?}", e.kind()))?;
     let (receive, receive_notice) = receive_from_store(&store, &dirs.receive);
+    let saved_settings = store.load().ok().and_then(|p| p.settings);
     let dirs = ProfileDirs { receive, ..dirs };
     let identity = crate::store::keyring_identity(&profile.keyring_account())?;
     #[allow(unused_mut)]
     let mut cfg = engine_config(profile, &host_name(), &dirs);
     #[allow(unused_mut)]
     let mut adapters = os_adapters(profile).map_err(|e| format!("adaptor OS: {e}"))?;
+    let ble_notice = match ble_transport(saved_settings.as_ref(), || {
+        #[cfg(feature = "ble")]
+        return platform_ble::transport();
+        #[cfg(not(feature = "ble"))]
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }) {
+        Ok(ble) => {
+            adapters.ble = ble;
+            None
+        }
+        Err(message) => Some(message),
+    };
     let mut on_state: Vec<StateHook> = Vec::new();
     #[cfg(feature = "dev-hooks")]
     if let Some(hook) = crate::dev_hooks::install(hooks, &mut adapters, &mut cfg)? {
@@ -376,6 +413,12 @@ pub fn start<R: tauri::Runtime>(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push((NOTICE_RECEIVE_DIR, message));
+    }
+    if let Some(message) = ble_notice {
+        rt.startup_notices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((NOTICE_BLE, message));
     }
     bridge
         .on_pairing_prompt(crate::tray::prompt_hook(crate::tray::main_window(app)))
@@ -589,5 +632,44 @@ mod tests {
         // Tidak memanggil engine; hanya merakit adaptor OS (komponen nol bila izin hilang).
         let adapters = os_adapters(&Profile::default()).expect("adaptor OS");
         assert!(adapters.ble.is_none());
+    }
+
+    fn settings(ble: bool) -> Settings {
+        let mut s = Settings::default();
+        s.experimental.ble = ble;
+        s
+    }
+
+    #[test]
+    fn ble_gate_needs_feature_and_flag() {
+        use std::cell::Cell;
+        let called = Cell::new(0);
+        let make = || {
+            called.set(called.get() + 1);
+            Err(io::Error::other("tiruan"))
+        };
+        assert!(!want_ble(None) && !want_ble(Some(&settings(false))));
+        assert!(ble_transport(None, make).unwrap().is_none());
+        assert!(ble_transport(Some(&settings(false)), make)
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            called.get(),
+            0,
+            "gerbang tertutup: konstruktor tidak dipanggil"
+        );
+        let on = ble_transport(Some(&settings(true)), make);
+        if cfg!(feature = "ble") {
+            assert!(want_ble(Some(&settings(true))));
+            assert_eq!(called.get(), 1);
+            assert!(
+                on.err().expect("galat").contains("tiruan"),
+                "galat jadi pesan, bukan fatal"
+            );
+        } else {
+            assert!(!want_ble(Some(&settings(true))), "fitur mati: selalu None");
+            assert!(on.unwrap().is_none());
+            assert_eq!(called.get(), 0);
+        }
     }
 }

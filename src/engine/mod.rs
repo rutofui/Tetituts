@@ -319,7 +319,7 @@ pub fn start_with(
         session,
         permissions,
         power,
-        ble: _ble,
+        ble,
     } = adapters;
 
     // Watcher OS lewat thread penerus (adaptor menulis ke `Sender`, kita meneruskan ke aktor).
@@ -394,6 +394,9 @@ pub fn start_with(
         tuning: env.net,
         ev: ev.clone(),
     });
+    if let Some(b) = ble {
+        net.attach_ble(b);
+    }
     let pairing = PairingFlow::new(&identity, settings.name.clone(), gate.clone());
 
     // Entri peer hidup dari trust; alamat tersimpan ke RouteBook.
@@ -2288,6 +2291,14 @@ impl Engine {
             }
             NetEvent::LocalAddresses(addresses) => {
                 self.core.local_addresses = addresses;
+                self.dirty();
+            }
+            NetEvent::BleFound(found) => {
+                self.core.net.apply_ble_found(found);
+                self.dirty();
+            }
+            NetEvent::BleStopped(_) => {
+                self.core.net.apply_ble_stopped();
                 self.dirty();
             }
         }

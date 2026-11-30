@@ -1,4 +1,4 @@
-// Panel "connect" (WS-53): sambungan manual, Tailscale, LAN ringkas, placeholder BLE.
+// Panel "connect" (WS-53/WS-74): sambungan manual, Tailscale, LAN ringkas, BLE eksperimental.
 // Tidak pernah menyentuh global Tauri; semua lewat ctx.
 
 // ---- Label status dukungan (AppState.support, K-7). Dipakai juga oleh settings.js. ----
@@ -250,6 +250,8 @@ const ERROR_TEXT = {
   alamat_manual_penuh: LIMIT_MESSAGE,
   belum_tersedia: "Fitur ini belum tersedia di versi ini.",
 };
+const BLE_UNAVAILABLE = "Bluetooth belum aktif: mulai ulang aplikasi setelah menyalakan Bluetooth eksperimental, atau build ini tanpa dukungan Bluetooth.";
+const bleErrorText = (e) => (e?.code === "belum_tersedia" ? BLE_UNAVAILABLE : errorText(e));
 export function errorText(e) {
   if (e && ERROR_TEXT[e.code]) return ERROR_TEXT[e.code];
   return String(e?.message ?? e ?? "Galat tak dikenal");
@@ -344,7 +346,16 @@ export function mount(root, ctx) {
   );
 
   const ble = section("ble", "Bluetooth (BLE)");
-  ble.s.append(h("p", { "data-role": "placeholder" }, "Pencarian perangkat lewat Bluetooth disiapkan di tahap lain."));
+  const bleStatus = h("p", { "data-role": "ble-status", role: "status", "aria-live": "polite" });
+  const bleError = h("p", { "data-role": "ble-error", role: "alert" });
+  const bleList = h("ul", { "data-role": "ble-list" });
+  bleStatus.hidden = true;
+  bleError.hidden = true;
+  const bleScan = button("ble-scan", "Mulai pindai Bluetooth", () => toggleBle());
+  ble.s.append(
+    h("p", { "data-role": "experimental" }, "Eksperimental: pencarian lewat Bluetooth masih tahap uji dan mungkin tidak stabil."),
+    bleScan, bleStatus, bleError, bleList,
+  );
   ble.s.hidden = true;
 
   const diagEl = h("div", { "data-role": "diagnosis" });
@@ -388,9 +399,50 @@ export function mount(root, ctx) {
     }
   }
 
-  async function pair(canonical) {
-    const r = await ipc.invoke("pair_with", { endpoint: { type: "ip", value: canonical } });
-    if (alive) setText(statusEl, r?.attempt != null ? `Pairing dimulai (percobaan ${r.attempt}).` : "Pairing dimulai.");
+  async function pairEndpoint(endpoint, statusTarget = statusEl) {
+    const r = await ipc.invoke("pair_with", { endpoint });
+    if (alive) setText(statusTarget, r?.attempt != null ? `Pairing dimulai (percobaan ${r.attempt}).` : "Pairing dimulai.");
+  }
+  const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
+
+  // ---- BLE: pindai hanya selagi panel terlihat dan experimental.ble hidup ----
+  let bleActive = false; // ble_browse(true) sudah diterima engine
+  const bleEnabled = () => !!current?.settings?.experimental?.ble;
+  const visible = () => alive && !root.hasAttribute("hidden");
+  function renderBleButton() {
+    bleScan.textContent = bleActive ? "Berhenti pindai Bluetooth" : "Mulai pindai Bluetooth";
+    bleScan.setAttribute("aria-pressed", String(bleActive));
+    setText(bleStatus, bleActive ? "Memindai perangkat Bluetooth..." : "");
+  }
+  async function setBle(on) {
+    if (on === bleActive) return;
+    bleActive = on;
+    renderBleButton();
+    try {
+      await ipc.invoke("ble_browse", { on });
+    } catch (e) {
+      if (on) bleActive = false; // gagal menyala: engine tidak memindai
+      if (alive) { if (on) setText(bleError, bleErrorText(e)); renderBleButton(); }
+    }
+  }
+  function toggleBle() {
+    setText(bleError, "");
+    return setBle(!bleActive);
+  }
+  const stopBle = () => (bleActive ? setBle(false) : undefined);
+
+  // ---- LAN: penemuan otomatis sejak panel dipasang (K-33), apa pun visibilitasnya; berhenti saat unmount ----
+  let lanOn = false;
+  function startLan() {
+    lanOn = true;
+    setText(lanError, "");
+    ipc.invoke("lan_browse", { on: true }).catch((e) => {
+      if (alive) setText(lanError, errorText(e));
+    });
+  }
+  // Visibilitas hanya memengaruhi BLE (pindai Bluetooth berhenti saat panel tersembunyi atau experimental.ble mati).
+  function syncVisibility() {
+    if (!visible() || !bleEnabled()) stopBle();
   }
 
   async function checkManual() {
@@ -414,6 +466,18 @@ export function mount(root, ctx) {
     const p = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (!p.ok) { showError(`${first}: ${p.message}`); return null; }
     return p.canonical;
+  }
+
+  function bleRow(c) {
+    const li = h("li", { "data-candidate": c.name });
+    li.append(h("span", { "data-role": "name" }, c.name));
+    if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
+    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, " (sudah dipasangkan)"));
+    li.append(button("pair", "Pasangkan", () => {
+      setText(bleError, "");
+      return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
+    }));
+    return li;
   }
 
   function candidateRow(c, withTry) {
@@ -466,11 +530,13 @@ export function mount(root, ctx) {
     renderSupport(manual.support, "lan");
     renderSupport(ts.support, "tailscale");
     renderSupport(ble.support, "ble");
-    ble.s.hidden = !s?.settings?.experimental?.ble;
+    ble.s.hidden = !bleEnabled();
 
     const cands = s?.candidates ?? [];
     lanList.replaceChildren(...cands.filter((c) => c.source === "lan").map((c) => candidateRow(c, false)));
     tsList.replaceChildren(...cands.filter((c) => c.source === "tailscale").map((c) => candidateRow(c, true)));
+    bleList.replaceChildren(...cands.filter((c) => c.source === "ble" && c.ble_id).map(bleRow));
+    syncVisibility();
 
     // pilihan perangkat: bangun ulang hanya bila daftar berubah, pertahankan pilihan.
     const peers = s?.peers ?? [];
@@ -496,13 +562,24 @@ export function mount(root, ctx) {
     setText(tsName, names.length ? `Nama MagicDNS: ${names.join(", ")}` : "");
   }
 
-  // LAN: mulai browse selama panel terpasang.
-  ipc.invoke("lan_browse", { on: true }).catch((e) => {
-    if (alive) setText(lanError, errorText(e));
-  });
+  // Sinyal visibilitas: shell (app.js) menyembunyikan panel lewat atribut `hidden` pada root ini.
+  let stopWatch;
+  if (typeof globalThis.MutationObserver === "function") {
+    const mo = new globalThis.MutationObserver(syncVisibility);
+    mo.observe(root, { attributes: true, attributeFilter: ["hidden"] });
+    stopWatch = () => mo.disconnect();
+  } else {
+    // Tanpa MutationObserver (DOM tiruan): bungkus setAttribute/removeAttribute pada root.
+    for (const m of ["setAttribute", "removeAttribute"]) {
+      const orig = root[m];
+      root[m] = function (...a) { const r = orig.apply(this, a); syncVisibility(); return r; };
+    }
+    stopWatch = () => { delete root.setAttribute; delete root.removeAttribute; };
+  }
 
   current = ctx.state?.get?.() ?? null;
   render();
+  startLan();
 
   return {
     update(state) {
@@ -512,11 +589,15 @@ export function mount(root, ctx) {
     },
     unmount() {
       if (!alive) return;
+      const wasLan = lanOn;
+      const wasBle = bleActive;
       alive = false;
+      stopWatch();
       offDiag();
       for (const [el, type, fn] of bound) el.removeEventListener(type, fn);
       bound.length = 0;
-      ipc.invoke("lan_browse", { on: false }).catch(() => {});
+      if (wasLan) ipc.invoke("lan_browse", { on: false }).catch(() => {});
+      if (wasBle) ipc.invoke("ble_browse", { on: false }).catch(() => {});
       root.replaceChildren();
     },
   };

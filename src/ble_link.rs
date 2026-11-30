@@ -1,5 +1,1429 @@
-//! KERANGKA (dibuat WS-00, G-0). Pembagi `ports::MessagePipe` GATT menjadi kanal logis `ports::DuplexIo` (K-8).
+//! Pembagi `ports::MessagePipe` (pipa pesan GATT) menjadi kanal logis `ports::DuplexIo` (K-8, D-18).
 //!
-//! Pemilik berikutnya: WS-74 (G-5). Sampai diisi, modul ini sengaja kosong;
-//! `#![allow(dead_code)]` hanya sementara dan dihapus pemiliknya.
-#![allow(dead_code)]
+//! Satu pipa membawa tiga kanal: kanal 0 (kontrol, dibawa TLS oleh engine) dan
+//! kanal data 1..=2 (transfer). Modul murni (std + `ports` + `ble_fragments`),
+//! tanpa thread sendiri: pemompaan pipa terjadi di dalam `try_read`/`try_write`/
+//! `open_data`/`accept_data`/`shutdown` pemanggil.
+//!
+//! # Format kawat
+//!
+//! Satu pesan pipa (<= `mtu` byte) = 1 byte kepala + isi:
+//!
+//! ```text
+//! byte 0 = (jenis << 4) | kanal          kanal in {0,1,2}
+//! jenis 0 DATA   : isi = satu fragmen `ble_fragments` (kepala 8 byte + payload) dari satu
+//!                  potongan byte aliran kanal; batas payload fragmen = mtu - 9
+//! jenis 1 CREDIT : isi = u32 BE jumlah byte aliran yang diberikan penerima ke pengirim
+//! jenis 2 OPEN   : isi kosong; ControlClient membuka kanal data 1..=2 (bukan kanal 0)
+//! jenis 3 CLOSE  : isi kosong; penutupan kanal oleh pengirim (setelah semua DATA-nya)
+//! ```
+//!
+//! Tiap kanal punya `Reassembler` sendiri, jadi fragmen kanal berbeda boleh
+//! berselang-seling (inilah yang memungkinkan prioritas kanal 0).
+//!
+//! # Penjadwal dan tekanan balik
+//!
+//! Urutan kirim per pesan: antrean kendali (CREDIT/OPEN) -> kanal 0 -> kanal data
+//! bergiliran. Tiap kanal punya kredit byte: pengirim hanya menerima `try_write`
+//! sebanyak kredit yang tersisa; penerima memberi kredit saat aplikasi MEMBACA.
+//! Awal kredit = jendela (`CONTROL_WINDOW` untuk kanal 0, `LinkOpts::data_window`
+//! untuk kanal data; kedua ujung wajib memakai nilai yang sama). Karena penerima
+//! selalu menguras pipa ke penyangga per kanal yang dibatasi jendela, kanal data
+//! yang tidak dibaca tidak pernah menahan kanal 0. Antrean keluar kanal 0 dibatasi
+//! `CONTROL_OUT_LIMIT` (satu record TLS).
+//!
+//! # Pemompaan
+//!
+//! Tanpa thread: antrean keluar baru dikirim ke pipa dan pesan masuk baru dibaca
+//! saat ada `try_read`/`try_write`/`open_data`/`accept_data`/`shutdown`/`close`
+//! pada salah satu kanal. Pemilik kanal (mux engine atau thread `BlockingDuplex`)
+//! wajib tetap memolling kanalnya (lewat waker) selama ada data yang menunggu
+//! terkirim; waker pipa membangunkan semua kanal untuk keperluan ini.
+//!
+//! # Penutupan dan galat
+//!
+//! `shutdown()` kanal mengirim CLOSE; `try_read` lawan: sisa byte lalu `Ok(0)`,
+//! `try_write`: `BrokenPipe`. Kanal data bebas dipakai ulang setelah kedua arah
+//! tutup dan CLOSE lokal terkirim. Pegangan kanal yang di-drop = `shutdown`.
+//! Pipa putus/galat, pesan rusak (jenis/kanal tak dikenal, fragmen rusak, kredit
+//! tak sah, data melebihi jendela), OPEN dari ControlServer, OPEN pada kanal yang
+//! sedang dipakai, atau `close()` mematikan SEMUA kanal: `try_read`/`try_write`/
+//! `open_data`/`accept_data` memberi `ConnectionReset`, `is_closed()` true, dan
+//! semua waker (kanal + accept) dibangunkan.
+//!
+//! # Waker
+//!
+//! Waker kanal dipanggil saat data masuk, kanal ditutup lawan, kredit/ruang tulis
+//! tersedia setelah `WouldBlock` tulis, dan saat link mati; waker pipa membangunkan
+//! semua kanal. Waker accept dipanggil saat kanal data masuk (server), saat slot
+//! kanal data bebas (client), dan saat link mati. Waker TIDAK pernah dipanggil
+//! sambil memegang mutex internal; waker pipa yang dipanggil sinkron di dalam
+//! `try_send`/`try_recv` ditunda sampai mutex dilepas.
+
+use crate::ble_fragments::{fragment, Reassembler};
+use crate::ports::{DuplexIo, MessagePipe};
+use std::cell::Cell;
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+
+pub const CONTROL_CHANNEL: u8 = 0;
+pub const DATA_CHANNELS: [u8; 2] = [1, 2];
+/// Minimum MTU pipa yang diterima (payload GATT ATT_MTU-3 terkecil = 20).
+pub const MIN_MTU: usize = 20;
+
+/// Satu record TLS maksimum (16 KiB + kepala/MAC/padding); batas antrean keluar kanal 0.
+pub const CONTROL_OUT_LIMIT: usize = 16 * 1024 + 512;
+/// Jendela kredit kanal 0 (dua record).
+pub const CONTROL_WINDOW: usize = 2 * CONTROL_OUT_LIMIT;
+/// Jendela kredit kanal data bawaan.
+pub const DEFAULT_DATA_WINDOW: usize = 32 * 1024;
+/// Potongan terbesar per `try_write` kanal data.
+const DATA_CHUNK: usize = 4096;
+/// Kepala per pesan pipa: 1 byte jenis/kanal + 8 byte kepala `ble_fragments`.
+const WIRE_OVERHEAD: usize = 9;
+/// Jatah pesan kendali tak berkredit (CREDIT/OPEN/CLOSE) dalam `max_inbound_wire_bytes`.
+const CTL_ALLOWANCE_MSGS: usize = 64;
+/// Pesan kendali terbesar di kawat: CREDIT = 1 byte kepala + u32.
+const CTL_MSG_BYTES: usize = 5;
+
+/// Batas atas byte KAWAT (jumlah panjang pesan pipa) yang boleh dikirim lawan JUJUR sebelum
+/// penerima memompa (mengosongkan antrean masuk pipa). Adaptor nyata wajib membatasi antrean
+/// masuknya dengan nilai ini (bukan jumlah pesan): lewat batas = lawan melanggar kredit.
+///
+/// Bukti batas:
+/// - DATA: dikirim hanya sebanyak `send_credit` <= jendela kanal (kanal 0 `CONTROL_WINDOW`,
+///   kanal data `data_window`); kredit baru hanya datang dari penerima yang membaca, jadi selama
+///   penerima tidak memompa total DATA <= jumlah jendela. Tiap `try_write` menjadi satu pesan
+///   aplikasi berkepala `WIRE_OVERHEAD` per fragmen; kasus terburuk tulis 1 byte = 1 + 9 byte
+///   kawat, jadi pengali terburuk `WIRE_OVERHEAD + 1` per byte aliran, TIDAK bergantung pada MTU
+///   (pesan yang lebih besar memakai kepala lebih sedikit per byte).
+/// - CREDIT: dikirim hanya saat `try_read` lawan sudah menguras >= `window/4` byte; pembaca hanya
+///   bisa menguras isi `rx` (<= jendela per kanal, dijaga kredit), jadi <= 5 CREDIT per kanal
+///   selama penerima tidak memompa (4 + sisa `grant_pending` < `window/4`), masing-masing 5 byte.
+/// - OPEN: <= 2 (hanya kanal data bebas). CLOSE: sekali per inkarnasi kanal; inkarnasi baru
+///   butuh CLOSE lawan yang sudah diproses. Seluruh pesan kendali ini dijatah
+///   `CTL_ALLOWANCE_MSGS` x `CTL_MSG_BYTES` (jauh di atas 15 CREDIT + 2 OPEN + 3 CLOSE).
+///
+/// `_mtu` hanya menjaga bentuk antarmuka: batas terburuk sama untuk semua MTU >= `MIN_MTU`.
+pub fn max_inbound_wire_bytes_with(_mtu: usize, data_window: usize) -> usize {
+    let stream = CONTROL_WINDOW + 2 * data_window;
+    stream * (WIRE_OVERHEAD + 1) + CTL_ALLOWANCE_MSGS * CTL_MSG_BYTES
+}
+
+/// `max_inbound_wire_bytes_with` untuk jendela data bawaan (`LinkOpts::default()`).
+pub fn max_inbound_wire_bytes(mtu: usize) -> usize {
+    max_inbound_wire_bytes_with(mtu, DEFAULT_DATA_WINDOW)
+}
+
+const K_DATA: u8 = 0;
+const K_CREDIT: u8 = 1;
+const K_OPEN: u8 = 2;
+const K_CLOSE: u8 = 3;
+
+const WAKE_ACCEPT: u8 = 1 << 3;
+const WAKE_ALL: u8 = 0b1111;
+
+/// Peran TLS di kanal 0 (D-13/D-18), BUKAN peran radio. Pihak yang memanggil
+/// `BleTransport::connect` = `ControlClient`; pihak yang menerima pipa dari `advertise` = `ControlServer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkRole {
+    ControlClient,
+    ControlServer,
+}
+
+#[derive(Clone, Debug)]
+pub struct LinkOpts {
+    /// Jendela kredit tiap kanal data (byte). WAJIB sama di kedua ujung.
+    pub data_window: usize,
+}
+
+impl Default for LinkOpts {
+    fn default() -> Self {
+        Self {
+            data_window: DEFAULT_DATA_WINDOW,
+        }
+    }
+}
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+fn reset() -> io::Error {
+    io::Error::new(io::ErrorKind::ConnectionReset, "ble link closed")
+}
+
+fn bad(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+struct Item {
+    msg: Vec<u8>,
+    /// Byte aliran yang dibebaskan dari `out_pending` saat pesan ini terkirim.
+    acct: usize,
+    close: bool,
+}
+
+struct Chan {
+    open: bool,
+    gen: u64,
+    /// Pegangan sudah diambil (client: saat open; server: saat accept).
+    taken: bool,
+    rx: VecDeque<u8>,
+    reasm: Reassembler,
+    send_credit: usize,
+    grant_pending: usize,
+    local_shut: bool,
+    close_sent: bool,
+    remote_closed: bool,
+    write_blocked: bool,
+    q: VecDeque<Item>,
+    out_pending: usize,
+}
+
+struct Inner {
+    pipe: Option<Box<dyn MessagePipe>>,
+    /// Pipa yang dijatuhkan `fail`; dibuang `op` SETELAH mutex dilepas.
+    graveyard: Option<Box<dyn MessagePipe>>,
+    role: LinkRole,
+    payload_limit: usize,
+    data_window: usize,
+    chans: [Chan; 3],
+    ctl: VecDeque<Vec<u8>>,
+    rr: usize,
+    dead: bool,
+    control_taken: bool,
+    wake: u8,
+}
+
+struct Shared {
+    inner: Mutex<Inner>,
+    /// Terpisah dari `inner` agar waker pipa yang sinkron tidak mengunci `inner`.
+    wakers: Mutex<[Option<Waker>; 4]>,
+    deferred: AtomicBool,
+}
+
+thread_local! {
+    /// Alamat `Shared` yang sedang memanggil pipanya di thread ini (0 = tidak ada).
+    static IN_PIPE: Cell<usize> = const { Cell::new(0) };
+}
+
+struct PipeGuard(usize);
+impl Drop for PipeGuard {
+    fn drop(&mut self) {
+        IN_PIPE.with(|c| c.set(self.0));
+    }
+}
+
+fn bit(ch: usize) -> u8 {
+    1 << ch
+}
+
+impl Inner {
+    fn window(&self, ch: usize) -> usize {
+        if ch == 0 {
+            CONTROL_WINDOW
+        } else {
+            self.data_window
+        }
+    }
+
+    fn fail(&mut self) {
+        self.dead = true;
+        self.graveyard = self.pipe.take();
+        self.ctl.clear();
+        for c in self.chans.iter_mut() {
+            c.q.clear();
+            c.rx.clear();
+            c.out_pending = 0;
+        }
+        self.wake = WAKE_ALL;
+    }
+
+    fn open_chan(&mut self, ch: usize, taken: bool) {
+        let window = self.window(ch);
+        let reasm = Reassembler::new(self.payload_limit).expect("payload_limit valid");
+        let c = &mut self.chans[ch];
+        c.open = true;
+        c.gen += 1;
+        c.taken = taken;
+        c.rx.clear();
+        c.reasm = reasm;
+        c.send_credit = window;
+        c.grant_pending = 0;
+        c.local_shut = false;
+        c.close_sent = false;
+        c.remote_closed = false;
+        c.write_blocked = false;
+        c.q.clear();
+        c.out_pending = 0;
+    }
+
+    fn maybe_free(&mut self, ch: usize) {
+        let c = &mut self.chans[ch];
+        if ch != 0 && c.open && c.local_shut && c.close_sent && c.remote_closed {
+            c.open = false;
+            c.rx.clear();
+            self.wake |= WAKE_ACCEPT;
+        }
+    }
+
+    fn on_msg(&mut self, m: &[u8]) -> io::Result<()> {
+        let (&b, rest) = m.split_first().ok_or_else(|| bad("empty ble message"))?;
+        let kind = b >> 4;
+        let ch = (b & 0xf) as usize;
+        if ch > 2 {
+            return Err(bad("unknown ble channel"));
+        }
+        match kind {
+            K_DATA => {
+                let window = self.window(ch);
+                let c = &mut self.chans[ch];
+                if !c.open || c.remote_closed {
+                    return Err(bad("data on closed channel"));
+                }
+                // Fragmen pertama (urutan 0) membawa `total`: tolak bila sudah pasti melebihi
+                // sisa jendela, sebelum `Reassembler` mengumpulkan byte.
+                if let Some((seq, total)) = rest.get(..8).map(|h| {
+                    (
+                        u32::from_be_bytes(h[..4].try_into().unwrap()),
+                        u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize,
+                    )
+                }) {
+                    if seq == 0 && total > window.saturating_sub(c.rx.len()) {
+                        return Err(bad("message exceeds channel window"));
+                    }
+                }
+                if let Some(msg) = c.reasm.push(rest)? {
+                    if c.rx.len() + msg.len() > window {
+                        return Err(bad("channel window exceeded"));
+                    }
+                    c.rx.extend(msg);
+                    self.wake |= bit(ch);
+                }
+            }
+            K_CREDIT => {
+                let window = self.window(ch);
+                let c = &mut self.chans[ch];
+                let amt: [u8; 4] = rest.try_into().map_err(|_| bad("bad credit length"))?;
+                if !c.open {
+                    return Err(bad("credit on closed channel"));
+                }
+                let total = c
+                    .send_credit
+                    .checked_add(u32::from_be_bytes(amt) as usize)
+                    .filter(|t| *t <= window)
+                    .ok_or_else(|| bad("credit overflow"))?;
+                c.send_credit = total;
+                if c.write_blocked {
+                    self.wake |= bit(ch);
+                }
+            }
+            K_OPEN => {
+                if self.role != LinkRole::ControlServer || ch == 0 || !rest.is_empty() {
+                    return Err(bad("illegal channel open"));
+                }
+                if self.chans[ch].open {
+                    return Err(bad("channel already open"));
+                }
+                self.open_chan(ch, false);
+                self.wake |= WAKE_ACCEPT;
+            }
+            K_CLOSE => {
+                let c = &mut self.chans[ch];
+                if !rest.is_empty() || !c.open || c.remote_closed {
+                    return Err(bad("illegal channel close"));
+                }
+                c.remote_closed = true;
+                self.wake |= bit(ch);
+                self.maybe_free(ch);
+            }
+            _ => return Err(bad("unknown ble message kind")),
+        }
+        Ok(())
+    }
+
+    fn pump_rx(&mut self) {
+        while !self.dead {
+            let r = match self.pipe.as_mut() {
+                Some(p) => p.try_recv(),
+                None => return,
+            };
+            match r {
+                Ok(Some(m)) => {
+                    if self.on_msg(&m).is_err() {
+                        self.fail();
+                    }
+                }
+                Ok(None) => return,
+                Err(_) => self.fail(),
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        while !self.dead {
+            // Pilih sumber: kendali > kanal 0 > data bergiliran.
+            enum Src {
+                Ctl,
+                Chan(usize),
+            }
+            let src = if !self.ctl.is_empty() {
+                Src::Ctl
+            } else if !self.chans[0].q.is_empty() {
+                Src::Chan(0)
+            } else {
+                match (0..2)
+                    .map(|i| 1 + (self.rr + i) % 2)
+                    .find(|&ch| !self.chans[ch].q.is_empty())
+                {
+                    Some(ch) => Src::Chan(ch),
+                    None => return,
+                }
+            };
+            let (msg, item) = match src {
+                Src::Ctl => (self.ctl.pop_front().unwrap(), None),
+                Src::Chan(ch) => {
+                    let Item { msg, acct, close } = self.chans[ch].q.pop_front().unwrap();
+                    (msg, Some((ch, acct, close)))
+                }
+            };
+            let Some(pipe) = self.pipe.as_mut() else {
+                return;
+            };
+            match pipe.try_send(&msg) {
+                Ok(()) => {
+                    if let Some((ch, acct, close)) = item {
+                        let c = &mut self.chans[ch];
+                        c.out_pending -= acct;
+                        if acct > 0 && c.write_blocked {
+                            self.wake |= bit(ch);
+                        }
+                        if close {
+                            c.close_sent = true;
+                            self.maybe_free(ch);
+                        }
+                        if ch != 0 {
+                            self.rr = ch % 2; // berikutnya: kanal data lain
+                        }
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    match item {
+                        None => self.ctl.push_front(msg),
+                        Some((ch, acct, close)) => {
+                            self.chans[ch].q.push_front(Item { msg, acct, close })
+                        }
+                    }
+                    return;
+                }
+                Err(_) => self.fail(),
+            }
+        }
+    }
+
+    fn header(kind: u8, ch: usize) -> u8 {
+        (kind << 4) | ch as u8
+    }
+
+    fn enqueue_stream(&mut self, ch: usize, data: &[u8]) -> io::Result<()> {
+        // `Fragmenter` (beku) mengeluarkan satu fragmen kosong ekstra bila panjang pesan kelipatan
+        // tepat payload_limit; `Reassembler` sudah selesai di fragmen penuh terakhir, jadi dipotong di sini.
+        let want = data.len().div_ceil(self.payload_limit).max(1);
+        let frames: Vec<Vec<u8>> = fragment(data, self.payload_limit)?.take(want).collect();
+        let n = frames.len();
+        let c = &mut self.chans[ch];
+        for (i, f) in frames.into_iter().enumerate() {
+            let mut msg = Vec::with_capacity(1 + f.len());
+            msg.push(Self::header(K_DATA, ch));
+            msg.extend_from_slice(&f);
+            let acct = if i + 1 == n { data.len() } else { 0 };
+            c.q.push_back(Item {
+                msg,
+                acct,
+                close: false,
+            });
+        }
+        c.out_pending += data.len();
+        Ok(())
+    }
+
+    fn do_shutdown(&mut self, ch: usize, gen: u64) {
+        let c = &mut self.chans[ch];
+        if self.dead || !c.open || c.gen != gen || c.local_shut {
+            return;
+        }
+        c.local_shut = true;
+        c.q.push_back(Item {
+            msg: vec![Self::header(K_CLOSE, ch)],
+            acct: 0,
+            close: true,
+        });
+    }
+}
+
+impl Shared {
+    fn addr(&self) -> usize {
+        self as *const Shared as usize
+    }
+
+    /// Jalankan `f` di bawah mutex dengan pompa masuk/keluar di sekitarnya, lalu
+    /// bangunkan waker SETELAH mutex dilepas.
+    fn op<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
+        let (r, mask, grave) = {
+            let mut g = lock(&self.inner);
+            let _guard = PipeGuard(IN_PIPE.with(|c| c.replace(self.addr())));
+            g.pump_rx();
+            let r = f(&mut g);
+            g.flush();
+            let mut mask = std::mem::take(&mut g.wake);
+            if self.deferred.swap(false, Ordering::AcqRel) {
+                mask = WAKE_ALL;
+            }
+            (r, mask, g.graveyard.take())
+        };
+        drop(grave);
+        self.fire(mask);
+        r
+    }
+
+    fn fire(&self, mask: u8) {
+        if mask == 0 {
+            return;
+        }
+        let list: Vec<Waker> = {
+            let w = lock(&self.wakers);
+            (0..4)
+                .filter(|i| mask & (1 << i) != 0)
+                .filter_map(|i| w[i].clone())
+                .collect()
+        };
+        for w in list {
+            w();
+        }
+    }
+
+    fn set_waker(&self, slot: usize, gen: Option<u64>, wake: Waker) {
+        let g = lock(&self.inner);
+        if gen.is_some_and(|gn| g.chans[slot].gen != gn) {
+            return;
+        }
+        lock(&self.wakers)[slot] = Some(wake);
+        drop(g);
+    }
+}
+
+/// Pegangan bersama (Clone + Send + Sync). Semua kanal mati bila pipa putus/galat atau `close()`.
+#[derive(Clone)]
+pub struct BleLink {
+    shared: Arc<Shared>,
+}
+
+impl BleLink {
+    /// `mtu < MIN_MTU` -> `InvalidInput`. MTU dibaca sekali di sini.
+    pub fn new(
+        mut pipe: Box<dyn MessagePipe>,
+        role: LinkRole,
+        opts: LinkOpts,
+    ) -> io::Result<BleLink> {
+        let mtu = pipe.mtu();
+        if mtu < MIN_MTU {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ble pipe mtu below minimum",
+            ));
+        }
+        if opts.data_window == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "data_window must be > 0",
+            ));
+        }
+        let mtu = mtu.min(WIRE_OVERHEAD + u16::MAX as usize);
+        let payload_limit = mtu - WIRE_OVERHEAD;
+        let mk = || Chan {
+            open: false,
+            gen: 0,
+            taken: false,
+            rx: VecDeque::new(),
+            reasm: Reassembler::new(payload_limit).expect("payload_limit valid"),
+            send_credit: 0,
+            grant_pending: 0,
+            local_shut: false,
+            close_sent: false,
+            remote_closed: false,
+            write_blocked: false,
+            q: VecDeque::new(),
+            out_pending: 0,
+        };
+        let mut inner = Inner {
+            pipe: None,
+            graveyard: None,
+            role,
+            payload_limit,
+            data_window: opts.data_window,
+            chans: [mk(), mk(), mk()],
+            ctl: VecDeque::new(),
+            rr: 0,
+            dead: false,
+            control_taken: false,
+            wake: 0,
+        };
+        inner.open_chan(0, false);
+        let shared = Arc::new(Shared {
+            inner: Mutex::new(inner),
+            wakers: Mutex::new([None, None, None, None]),
+            deferred: AtomicBool::new(false),
+        });
+        let weak: Weak<Shared> = Arc::downgrade(&shared);
+        pipe.set_waker(Arc::new(move || {
+            let Some(s) = weak.upgrade() else { return };
+            if IN_PIPE.with(|c| c.get()) == s.addr() {
+                // Dipanggil sinkron dari pipa saat kita memegang mutex: tunda.
+                s.deferred.store(true, Ordering::Release);
+            } else {
+                s.fire(WAKE_ALL);
+            }
+        }));
+        lock(&shared.inner).pipe = Some(pipe);
+        Ok(BleLink { shared })
+    }
+
+    /// Kanal 0 sebagai DuplexIo; hanya sekali (kedua kali -> AlreadyExists).
+    pub fn control(&self) -> io::Result<Box<dyn DuplexIo>> {
+        let mut g = lock(&self.shared.inner);
+        if g.control_taken {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "control channel already taken",
+            ));
+        }
+        g.control_taken = true;
+        g.chans[0].taken = true;
+        let gen = g.chans[0].gen;
+        drop(g);
+        Ok(self.handle(0, gen))
+    }
+
+    fn handle(&self, ch: usize, gen: u64) -> Box<dyn DuplexIo> {
+        Box::new(ChanIo {
+            shared: self.shared.clone(),
+            ch,
+            gen,
+        })
+    }
+
+    /// Hanya ControlClient (lainnya -> PermissionDenied). Ambil kanal data bebas 1..=2; habis -> WouldBlock.
+    pub fn open_data(&self) -> io::Result<Box<dyn DuplexIo>> {
+        let r = self.shared.op(|i| {
+            if i.role != LinkRole::ControlClient {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "only ControlClient opens data channels",
+                ));
+            }
+            if i.dead {
+                return Err(reset());
+            }
+            let ch = DATA_CHANNELS
+                .iter()
+                .map(|&c| c as usize)
+                .find(|&c| !i.chans[c].open)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "no free data channel"))?;
+            i.open_chan(ch, true);
+            i.ctl.push_back(vec![Inner::header(K_OPEN, ch)]);
+            Ok((ch, i.chans[ch].gen))
+        })?;
+        Ok(self.handle(r.0, r.1))
+    }
+
+    /// Hanya ControlServer (lainnya -> PermissionDenied). Kanal data yang dibuka lawan; Ok(None) bila belum ada.
+    pub fn accept_data(&self) -> io::Result<Option<Box<dyn DuplexIo>>> {
+        let r = self.shared.op(|i| {
+            if i.role != LinkRole::ControlServer {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "only ControlServer accepts data channels",
+                ));
+            }
+            if i.dead {
+                return Err(reset());
+            }
+            Ok(DATA_CHANNELS
+                .iter()
+                .map(|&c| c as usize)
+                .find(|&c| i.chans[c].open && !i.chans[c].taken)
+                .map(|c| {
+                    i.chans[c].taken = true;
+                    (c, i.chans[c].gen)
+                }))
+        })?;
+        Ok(r.map(|(c, g)| self.handle(c, g)))
+    }
+
+    /// Dipanggil saat ada kanal data masuk baru (sisi ControlServer), saat slot
+    /// kanal data bebas (sisi ControlClient), atau link mati.
+    pub fn set_accept_waker(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        lock(&self.shared.wakers)[3] = Some(wake);
+    }
+
+    pub fn is_closed(&self) -> bool {
+        lock(&self.shared.inner).dead
+    }
+
+    /// Mematikan semua kanal dan menjatuhkan pipa (lawan melihat pipa putus).
+    pub fn close(&self) {
+        self.shared.op(|i| i.fail());
+    }
+}
+
+/// Satu kanal sebagai `DuplexIo`. Di-drop = `shutdown`.
+struct ChanIo {
+    shared: Arc<Shared>,
+    ch: usize,
+    gen: u64,
+}
+
+impl ChanIo {
+    /// `Some(())` bila kanal ini masih inkarnasi yang sama dan terbuka.
+    fn live(&self, i: &Inner) -> io::Result<bool> {
+        if i.dead {
+            return Err(reset());
+        }
+        let c = &i.chans[self.ch];
+        Ok(c.open && c.gen == self.gen)
+    }
+}
+
+impl DuplexIo for ChanIo {
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let ch = self.ch;
+        self.shared.op(|i| {
+            if !self.live(i)? {
+                return Ok(0);
+            }
+            let window = i.window(ch);
+            let c = &mut i.chans[ch];
+            if c.local_shut {
+                return Ok(0);
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            if c.rx.is_empty() {
+                return if c.remote_closed {
+                    Ok(0)
+                } else {
+                    Err(io::Error::new(io::ErrorKind::WouldBlock, "no data"))
+                };
+            }
+            let n = buf.len().min(c.rx.len());
+            for (d, s) in buf.iter_mut().zip(c.rx.drain(..n)) {
+                *d = s;
+            }
+            if !c.remote_closed {
+                c.grant_pending += n;
+                if c.grant_pending >= (window / 4).max(1) {
+                    let mut m = vec![Inner::header(K_CREDIT, ch)];
+                    m.extend_from_slice(&(c.grant_pending as u32).to_be_bytes());
+                    c.grant_pending = 0;
+                    i.ctl.push_back(m);
+                }
+            }
+            Ok(n)
+        })
+    }
+
+    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let ch = self.ch;
+        self.shared.op(|i| {
+            if !self.live(i)? || i.chans[ch].local_shut || i.chans[ch].remote_closed {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "channel closed"));
+            }
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let c = &i.chans[ch];
+            let room = if ch == 0 {
+                CONTROL_OUT_LIMIT.saturating_sub(c.out_pending)
+            } else {
+                DATA_CHUNK
+            };
+            let n = buf.len().min(room).min(c.send_credit);
+            if n == 0 {
+                i.chans[ch].write_blocked = true;
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "channel full"));
+            }
+            i.enqueue_stream(ch, &buf[..n])?;
+            let c = &mut i.chans[ch];
+            c.send_credit -= n;
+            c.write_blocked = false;
+            Ok(n)
+        })
+    }
+
+    fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.shared.set_waker(self.ch, Some(self.gen), wake);
+    }
+
+    fn shutdown(&mut self) {
+        let (ch, gen) = (self.ch, self.gen);
+        self.shared.op(|i| i.do_shutdown(ch, gen));
+    }
+}
+
+impl Drop for ChanIo {
+    fn drop(&mut self) {
+        self.shutdown();
+        // lepas waker agar tidak ada siklus kepemilikan; hanya bila masih inkarnasi ini
+        // (urutan kunci: inner lalu wakers, sama dengan `set_waker`)
+        let g = lock(&self.shared.inner);
+        if g.chans[self.ch].gen == self.gen {
+            lock(&self.shared.wakers)[self.ch] = None;
+        }
+        drop(g);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testkit::ble::{pipe_pair, MemPipe, PipeHandle, PipeOpts};
+    use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
+
+    const SEED: u64 = 0xB1E;
+
+    fn opts(mtu: usize) -> PipeOpts {
+        PipeOpts {
+            mtu,
+            seed: SEED,
+            ..PipeOpts::default()
+        }
+    }
+
+    fn links(o: PipeOpts, lo: LinkOpts) -> (BleLink, BleLink, PipeHandle) {
+        let (a, b, h) = pipe_pair(o);
+        (
+            BleLink::new(Box::new(a), LinkRole::ControlClient, lo.clone()).unwrap(),
+            BleLink::new(Box::new(b), LinkRole::ControlServer, lo).unwrap(),
+            h,
+        )
+    }
+
+    fn data(n: usize) -> Vec<u8> {
+        (0..n)
+            .map(|i| (i.wrapping_mul(31) ^ (i >> 8)) as u8)
+            .collect()
+    }
+
+    /// Pompa dua sisi sampai `total` byte dari `tx` terbaca di `rx`.
+    fn transfer(tx: &mut dyn DuplexIo, rx: &mut dyn DuplexIo, msg: &[u8]) -> Vec<u8> {
+        let mut sent = 0;
+        let mut got = Vec::new();
+        let mut buf = vec![0u8; 3000];
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while got.len() < msg.len() {
+            assert!(
+                Instant::now() < deadline,
+                "transfer stuck {sent}/{}",
+                got.len()
+            );
+            let mut progress = false;
+            if sent < msg.len() {
+                match tx.try_write(&msg[sent..]) {
+                    Ok(n) => {
+                        sent += n;
+                        progress = true;
+                    }
+                    Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+                }
+            }
+            match rx.try_read(&mut buf) {
+                Ok(n) => {
+                    got.extend_from_slice(&buf[..n]);
+                    progress = true;
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+            }
+            // pompa sisi pengirim juga (kredit masuk, sisa antrean keluar)
+            let _ = tx.try_read(&mut buf[..1]);
+            if !progress {
+                std::thread::yield_now();
+            }
+        }
+        got
+    }
+
+    #[test]
+    fn large_message_all_mtus_both_channel_kinds() {
+        let msg = data(256 * 1024 + 7);
+        for mtu in [20, 23, 185, 244] {
+            let (c, s, _h) = links(opts(mtu), LinkOpts::default());
+            let mut c0 = c.control().unwrap();
+            let mut s0 = s.control().unwrap();
+            assert_eq!(
+                transfer(&mut *c0, &mut *s0, &msg),
+                msg,
+                "ctl c->s mtu {mtu}"
+            );
+            assert_eq!(
+                transfer(&mut *s0, &mut *c0, &msg),
+                msg,
+                "ctl s->c mtu {mtu}"
+            );
+            let mut cd = c.open_data().unwrap();
+            // server tak tahu kanal sampai OPEN terbaca; pompa lewat accept
+            let mut sd = loop {
+                if let Some(d) = s.accept_data().unwrap() {
+                    break d;
+                }
+                std::thread::yield_now();
+            };
+            assert_eq!(
+                transfer(&mut *cd, &mut *sd, &msg),
+                msg,
+                "data c->s mtu {mtu}"
+            );
+            assert_eq!(
+                transfer(&mut *sd, &mut *cd, &msg),
+                msg,
+                "data s->c mtu {mtu}"
+            );
+        }
+    }
+
+    #[test]
+    fn mtu_below_min_rejected() {
+        struct Tiny;
+        impl MessagePipe for Tiny {
+            fn mtu(&self) -> usize {
+                MIN_MTU - 1
+            }
+            fn try_send(&mut self, _: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+                Ok(None)
+            }
+            fn set_waker(&mut self, _: Arc<dyn Fn() + Send + Sync>) {}
+        }
+        let e = BleLink::new(Box::new(Tiny), LinkRole::ControlClient, LinkOpts::default())
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn roles_and_channel_limits_and_reuse() {
+        let (c, s, _h) = links(opts(185), LinkOpts::default());
+        assert_eq!(
+            s.open_data().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert_eq!(
+            c.accept_data().err().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(c.control().is_ok());
+        assert_eq!(
+            c.control().err().unwrap().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+
+        let mut d1 = c.open_data().unwrap();
+        let mut d2 = c.open_data().unwrap();
+        assert_eq!(
+            c.open_data().err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let mut s1 = s.accept_data().unwrap().unwrap();
+        let mut s2 = s.accept_data().unwrap().unwrap();
+        assert!(s.accept_data().unwrap().is_none());
+
+        // tutup dua arah kanal pertama -> bisa dipakai ulang
+        d1.shutdown();
+        s1.shutdown();
+        let mut b = [0u8; 4];
+        assert_eq!(d1.try_read(&mut b).unwrap(), 0);
+        assert_eq!(
+            d1.try_write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        // pompa sampai slot bebas
+        let mut again = None;
+        for _ in 0..1000 {
+            let _ = s2.try_read(&mut b);
+            let _ = d2.try_read(&mut b);
+            match c.open_data() {
+                Ok(d) => {
+                    again = Some(d);
+                    break;
+                }
+                Err(e) => assert_eq!(e.kind(), io::ErrorKind::WouldBlock),
+            }
+            let _ = s.accept_data();
+        }
+        let mut again = again.expect("slot reused");
+        let mut s_again = loop {
+            if let Some(d) = s.accept_data().unwrap() {
+                break d;
+            }
+        };
+        assert_eq!(transfer(&mut *again, &mut *s_again, b"baru"), b"baru");
+        // pegangan basi tidak mengganggu inkarnasi baru
+        d1.shutdown();
+        assert_eq!(transfer(&mut *s_again, &mut *again, b"ok"), b"ok");
+    }
+
+    #[test]
+    fn shutdown_gives_eof_after_remaining_bytes() {
+        let (c, s, _h) = links(opts(244), LinkOpts::default());
+        let mut c0 = c.control().unwrap();
+        let mut s0 = s.control().unwrap();
+        assert_eq!(c0.try_write(b"selamat").unwrap(), 7);
+        c0.shutdown();
+        let mut buf = [0u8; 16];
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            match s0.try_read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        assert_eq!(got, b"selamat");
+        assert_eq!(
+            s0.try_write(b"x").unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[test]
+    fn control_priority_over_flooded_data() {
+        // laju terbatas -> antrean keluar menumpuk; pesan kecil kanal 0 harus menyalip.
+        let o = PipeOpts {
+            rate_bytes_per_sec: Some(400_000),
+            ..opts(185)
+        };
+        let lo = LinkOpts {
+            data_window: 64 * 1024,
+        };
+        let (c, s, _h) = links(o, lo);
+        let mut c0 = c.control().unwrap();
+        let mut s0 = s.control().unwrap();
+        let mut cd = c.open_data().unwrap();
+        let mut sd = loop {
+            if let Some(d) = s.accept_data().unwrap() {
+                break d;
+            }
+        };
+        let flood = data(60 * 1024);
+        let mut sent = 0;
+        while sent < flood.len() {
+            match cd.try_write(&flood[sent..]) {
+                Ok(n) => sent += n,
+                Err(_) => break,
+            }
+        }
+        assert!(sent >= 32 * 1024, "flood queued {sent}");
+        assert_eq!(c0.try_write(b"PING").unwrap(), 4);
+        // baca sisi server: kanal 0 harus tiba sementara data belum habis
+        let mut data_got = 0;
+        let mut buf = vec![0u8; 4096];
+        let mut ping = None;
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while ping.is_none() {
+            assert!(Instant::now() < deadline);
+            if let Ok(n) = sd.try_read(&mut buf) {
+                data_got += n;
+            }
+            let _ = c0.try_read(&mut buf[..1]); // pompa sisi pengirim
+            let mut b = [0u8; 8];
+            if let Ok(n) = s0.try_read(&mut b) {
+                assert_eq!(&b[..n], b"PING");
+                ping = Some(data_got);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            ping.unwrap() < sent / 2,
+            "ping arrived after {} of {sent} data bytes",
+            ping.unwrap()
+        );
+    }
+
+    #[test]
+    fn control_out_buffer_is_one_record() {
+        let (c, _s, _h) = links(opts(20), LinkOpts::default());
+        let mut c0 = c.control().unwrap();
+        let big = vec![7u8; CONTROL_OUT_LIMIT * 3];
+        // MTU 20 + tanpa pompa dari sisi lain: pipa penuh, antrean tertahan
+        let mut total = 0;
+        loop {
+            match c0.try_write(&big) {
+                Ok(n) => total += n,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        // pipa (kedalaman bawaan) menampung sebagian; sisanya <= satu record
+        let depth_bytes = PipeOpts::default().depth * (20 - WIRE_OVERHEAD);
+        assert!(total <= CONTROL_OUT_LIMIT + depth_bytes, "total {total}");
+        assert!(total <= CONTROL_WINDOW);
+    }
+
+    #[test]
+    fn unread_data_channel_does_not_stall_control() {
+        let lo = LinkOpts { data_window: 4096 };
+        let (c, s, _h) = links(opts(244), lo);
+        let mut c0 = c.control().unwrap();
+        let mut s0 = s.control().unwrap();
+        let mut cd = c.open_data().unwrap();
+        let _sd = loop {
+            if let Some(d) = s.accept_data().unwrap() {
+                break d;
+            }
+        };
+        // isi kanal data sampai macet (server tidak pernah membaca)
+        let chunk = [1u8; 1024];
+        let mut total = 0;
+        for _ in 0..1000 {
+            match cd.try_write(&chunk) {
+                Ok(n) => total += n,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                    break;
+                }
+            }
+        }
+        assert_eq!(total, 4096, "macet tepat di jendela");
+        // kanal 0 tetap mengalir dua arah, jauh melebihi jendela data
+        let msg = data(100 * 1024);
+        assert_eq!(transfer(&mut *c0, &mut *s0, &msg), msg);
+        assert_eq!(transfer(&mut *s0, &mut *c0, &msg), msg);
+        assert_eq!(
+            cd.try_write(&chunk).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn cut_kills_all_channels_and_wakes() {
+        let (c, s, h) = links(opts(185), LinkOpts::default());
+        let mut c0 = c.control().unwrap();
+        let mut cd = c.open_data().unwrap();
+        let mut s0 = s.control().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        for w in [&mut *c0, &mut *cd, &mut *s0] {
+            let h = hits.clone();
+            w.set_waker(Arc::new(move || {
+                h.fetch_add(1, Ordering::SeqCst);
+            }));
+        }
+        let acc = Arc::new(AtomicUsize::new(0));
+        let a2 = acc.clone();
+        s.set_accept_waker(Arc::new(move || {
+            a2.fetch_add(1, Ordering::SeqCst);
+        }));
+        let before = hits.load(Ordering::SeqCst);
+        h.cut();
+        // la waker pipa membangunkan semua kanal
+        assert!(hits.load(Ordering::SeqCst) > before);
+        let mut b = [0u8; 8];
+        for e in [
+            c0.try_read(&mut b).unwrap_err(),
+            c0.try_write(b"x").unwrap_err(),
+            cd.try_read(&mut b).unwrap_err(),
+            s0.try_read(&mut b).unwrap_err(),
+        ] {
+            assert_eq!(e.kind(), io::ErrorKind::ConnectionReset);
+        }
+        assert!(c.is_closed() && s.is_closed());
+        assert!(acc.load(Ordering::SeqCst) >= 1, "accept waker");
+        assert_eq!(
+            c.open_data().err().unwrap().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            s.accept_data().err().unwrap().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn local_close_kills_both_sides() {
+        let (c, s, _h) = links(opts(185), LinkOpts::default());
+        let mut c0 = c.control().unwrap();
+        let mut s0 = s.control().unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let w2 = wakes.clone();
+        c0.set_waker(Arc::new(move || {
+            w2.fetch_add(1, Ordering::SeqCst);
+        }));
+        c.close();
+        assert!(c.is_closed());
+        assert!(wakes.load(Ordering::SeqCst) >= 1);
+        let mut b = [0u8; 4];
+        assert_eq!(
+            c0.try_read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert_eq!(
+            s0.try_read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert!(s.is_closed());
+    }
+
+    /// Ujung mentah untuk menyuntik pesan rusak.
+    fn raw_peer(role: LinkRole) -> (BleLink, MemPipe) {
+        let (a, b, _h) = pipe_pair(opts(185));
+        (
+            BleLink::new(Box::new(a), role, LinkOpts::default()).unwrap(),
+            b,
+        )
+    }
+
+    fn assert_dead_after(role: LinkRole, bytes: &[u8]) {
+        let (l, mut raw) = raw_peer(role);
+        let mut c0 = l.control().unwrap();
+        raw.try_send(bytes).unwrap();
+        let mut b = [0u8; 4];
+        assert_eq!(
+            c0.try_read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset,
+            "{bytes:?}"
+        );
+        assert!(l.is_closed());
+    }
+
+    #[test]
+    fn malformed_or_illegal_messages_kill_link() {
+        use LinkRole::*;
+        assert_dead_after(ControlServer, &[]); // kosong
+        assert_dead_after(ControlServer, &[0x70]); // jenis tak dikenal
+        assert_dead_after(ControlServer, &[0x03]); // kanal 3
+        assert_dead_after(ControlServer, &[0x00, 1, 2, 3]); // fragmen rusak
+        assert_dead_after(ControlServer, &[0x10, 0, 0, 0, 1]); // kredit di luar jendela
+        assert_dead_after(ControlServer, &[0x11, 0, 0, 0, 1]); // kredit kanal tertutup
+        assert_dead_after(ControlServer, &[0x20]); // OPEN kanal 0
+        assert_dead_after(ControlServer, &[0x21, 9]); // OPEN dengan isi
+        assert_dead_after(ControlClient, &[0x21]); // OPEN ke ControlClient
+        assert_dead_after(ControlServer, &[0x31]); // CLOSE kanal tertutup
+                                                   // DATA setelah CLOSE dari lawan (F-5)
+        let (l, mut raw) = raw_peer(ControlServer);
+        let mut c0 = l.control().unwrap();
+        let mut b = [0u8; 4];
+        raw.try_send(&[0x21]).unwrap(); // OPEN kanal 1
+        raw.try_send(&[0x31]).unwrap(); // CLOSE kanal 1
+        assert!(c0
+            .try_read(&mut b)
+            .is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock));
+        assert!(!l.is_closed(), "OPEN + CLOSE sah");
+        let mut m = vec![0x01];
+        m.extend_from_slice(
+            &crate::ble_fragments::fragment(b"x", 10)
+                .unwrap()
+                .next()
+                .unwrap(),
+        );
+        raw.try_send(&m).unwrap();
+        assert_eq!(
+            c0.try_read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        // OPEN ganda pada kanal yang sudah terbuka
+        let (l, mut raw) = raw_peer(ControlServer);
+        let mut c0 = l.control().unwrap();
+        raw.try_send(&[0x21]).unwrap();
+        raw.try_send(&[0x21]).unwrap();
+        let mut b = [0u8; 4];
+        assert_eq!(
+            c0.try_read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn first_fragment_total_beyond_window_kills_link_early() {
+        // satu fragmen pertama valid dengan total 1 MiB: mati tanpa menunggu fragmen lain (F-6)
+        let (l, mut raw) = raw_peer(LinkRole::ControlServer);
+        let mut c0 = l.control().unwrap();
+        let mut m = vec![0x00];
+        m.extend_from_slice(&0u32.to_be_bytes());
+        m.extend_from_slice(&(1024u32 * 1024).to_be_bytes());
+        m.extend_from_slice(&[0u8; 185 - WIRE_OVERHEAD]);
+        raw.try_send(&m).unwrap();
+        let mut b = [0u8; 4];
+        assert_eq!(
+            c0.try_read(&mut b).unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+        assert!(l.is_closed());
+    }
+
+    /// Pipa tiruan lokal: menampung tanpa batas dan menghitung byte kawat yang dikirim.
+    struct Sink {
+        mtu: usize,
+        bytes: Arc<AtomicUsize>,
+    }
+    impl MessagePipe for Sink {
+        fn mtu(&self) -> usize {
+            self.mtu
+        }
+        fn try_send(&mut self, msg: &[u8]) -> io::Result<()> {
+            assert!(msg.len() <= self.mtu);
+            self.bytes.fetch_add(msg.len(), Ordering::SeqCst);
+            Ok(())
+        }
+        fn try_recv(&mut self) -> io::Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn set_waker(&mut self, _: Arc<dyn Fn() + Send + Sync>) {}
+    }
+
+    #[test]
+    fn honest_sender_never_exceeds_inbound_wire_bound() {
+        for mtu in [20, 244] {
+            for step in [usize::MAX, 1] {
+                let bytes = Arc::new(AtomicUsize::new(0));
+                let sink = Sink {
+                    mtu,
+                    bytes: bytes.clone(),
+                };
+                let l = BleLink::new(Box::new(sink), LinkRole::ControlClient, LinkOpts::default())
+                    .unwrap();
+                let mut chans = [
+                    l.control().unwrap(),
+                    l.open_data().unwrap(),
+                    l.open_data().unwrap(),
+                ];
+                let big = vec![0xA5u8; CONTROL_OUT_LIMIT];
+                let mut stream = 0;
+                for c in chans.iter_mut() {
+                    loop {
+                        match c.try_write(&big[..step.min(big.len())]) {
+                            Ok(n) => stream += n,
+                            Err(e) => {
+                                assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                                break;
+                            }
+                        }
+                    }
+                }
+                assert_eq!(
+                    stream,
+                    CONTROL_WINDOW + 2 * DEFAULT_DATA_WINDOW,
+                    "semua kredit terpakai"
+                );
+                let wire = bytes.load(Ordering::SeqCst);
+                let bound = max_inbound_wire_bytes(mtu);
+                assert!(wire > stream, "kawat membawa kepala: {wire}");
+                assert!(
+                    wire <= bound,
+                    "mtu {mtu} step {step}: kawat {wire} > batas {bound}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn data_beyond_window_kills_link() {
+        let (l, mut raw) = raw_peer(LinkRole::ControlServer);
+        let mut c0 = l.control().unwrap();
+        // satu pesan lebih besar dari CONTROL_WINDOW (fragmen valid)
+        let big = vec![0u8; CONTROL_WINDOW + 1];
+        let mut b = [0u8; 4];
+        for f in crate::ble_fragments::fragment(&big, 185 - WIRE_OVERHEAD).unwrap() {
+            let mut m = vec![0x00];
+            m.extend_from_slice(&f);
+            while let Err(e) = raw.try_send(&m) {
+                if e.kind() != io::ErrorKind::WouldBlock {
+                    break;
+                }
+                let _ = c0.try_read(&mut b);
+            }
+        }
+        let mut dead = false;
+        for _ in 0..100 {
+            if c0
+                .try_read(&mut b)
+                .is_err_and(|e| e.kind() == io::ErrorKind::ConnectionReset)
+            {
+                dead = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(dead);
+    }
+
+    #[test]
+    fn reentrant_waker_from_pipe_does_not_deadlock() {
+        // waker kanal memanggil try_read sinkron; dipicu oleh try_send/try_recv pipa.
+        let (c, s, _h) = links(opts(185), LinkOpts::default());
+        let mut c0 = c.control().unwrap();
+        let s0 = Arc::new(Mutex::new(s.control().unwrap()));
+        let s0b = s0.clone();
+        let hit = Arc::new(AtomicUsize::new(0));
+        let h2 = hit.clone();
+        lock(&s0).set_waker(Arc::new(move || {
+            h2.fetch_add(1, Ordering::SeqCst);
+            let mut b = [0u8; 16];
+            if let Ok(mut g) = s0b.try_lock() {
+                let _ = g.try_read(&mut b);
+            }
+        }));
+        for _ in 0..50 {
+            c0.try_write(b"abc").unwrap();
+            let mut b = [0u8; 16];
+            let _ = lock(&s0).try_read(&mut b);
+        }
+        assert!(hit.load(Ordering::SeqCst) > 0);
+    }
+
+    #[cfg(feature = "net")]
+    #[test]
+    fn blocking_duplex_over_control_channel() {
+        use crate::transport::BlockingDuplex;
+        use std::io::{Read, Write};
+        let (c, s, _h) = links(
+            PipeOpts {
+                rate_bytes_per_sec: Some(2_000_000),
+                jitter: Some(Duration::from_millis(1)),
+                ..opts(185)
+            },
+            LinkOpts::default(),
+        );
+        let mut a = BlockingDuplex::new(c.control().unwrap());
+        let mut b = BlockingDuplex::new(s.control().unwrap());
+        let deadline = Some(Instant::now() + Duration::from_secs(15));
+        a.set_deadline(deadline);
+        b.set_deadline(deadline);
+        let msg = data(200 * 1024);
+        let m2 = msg.clone();
+        let t = std::thread::spawn(move || {
+            a.write_all(&m2).unwrap();
+            let mut back = vec![0u8; m2.len()];
+            a.read_exact(&mut back).unwrap();
+            assert_eq!(back, m2);
+        });
+        let mut got = vec![0u8; msg.len()];
+        b.read_exact(&mut got).unwrap();
+        assert_eq!(got, msg);
+        b.write_all(&got).unwrap();
+        // Link tanpa thread: sisi pengirim terakhir harus tetap di-poll agar sisa antrean keluar terkirim.
+        while !t.is_finished() {
+            b.set_deadline(Some(Instant::now() + Duration::from_millis(5)));
+            let _ = b.read(&mut [0u8; 1]);
+        }
+        t.join().unwrap();
+    }
+}

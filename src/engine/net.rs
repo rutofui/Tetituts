@@ -1,7 +1,8 @@
 //! Semua yang bergantung pada rute (WS-30 sub-tugas 2, 3, 4): pendengar dan
 //! pekerja jabat tangan, dial, `RouteBook`, penemuan, Tailscale, diagnosis, dan
 //! alur pairing ujung ke ujung. `mod.rs` memanggil berkas ini SECARA GENERIK
-//! (tanpa mengetahui TCP/IP/BLE) sehingga WS-74 menambah rute BLE hanya di sini.
+//! (tanpa mengetahui TCP/IP/BLE) sehingga rute BLE (WS-74) hidup di sini; mod.rs hanya
+//! meneruskan `Adapters.ble` (`Net::attach_ble`) dan dua event `BleFound`/`BleStopped`.
 //!
 //! # Model
 //! [`Net`] dan [`PairingFlow`] hidup di thread aktor (dimiliki `Core`) dan
@@ -48,6 +49,7 @@ use super::api::{
     PairingClosedReason, PairingView, PeerRoute, TailscaleState, TailscaleView, DEFAULT_PORT,
 };
 use super::EvTx;
+use crate::ble_link::{BleLink, LinkOpts, LinkRole};
 use crate::discovery::{DiscoveryChange, LanAdvertisement, LanBrowser, LanCandidates};
 use crate::identity::Identity;
 use crate::link::{ControlBinding, MuxConfig};
@@ -56,6 +58,7 @@ use crate::pair_sas::{decode_pair, encode_pair, Abort, OsNonces, PairMsg, EXPORT
 use crate::pairing::{
     self, CloseReason, InboundId, OutboundPairing, Paired, PairingWindow, WindowState,
 };
+use crate::ports::{BleCandidate, BleTransport, DuplexIo, MessagePipe};
 use crate::proto::{
     self, ByeReason, DeviceId, FrameTag, Limits, Message, OfferId, Perms, RouteClass, RouteKind,
     MAX_PAIR_MSG_BYTES,
@@ -76,7 +79,7 @@ use std::net::{
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -128,6 +131,9 @@ pub struct NetTuning {
     pub pair_dialog_timeout: Duration,
     /// Tenggat `Confirm`/`ConfirmAck` setelah keputusan lokal.
     pub pair_confirm_timeout: Duration,
+    /// Tenggat jabat tangan TLS (dan pembuka data) di atas pipa BLE (WS-74): rute
+    /// lambat, jadi jauh lebih longgar daripada `handshake_timeout` (D-06 berlaku untuk IP).
+    pub ble_handshake_timeout: Duration,
 }
 
 impl Default for NetTuning {
@@ -143,6 +149,7 @@ impl Default for NetTuning {
             lan_poll: Duration::from_millis(250),
             pair_dialog_timeout: Duration::from_secs(120),
             pair_confirm_timeout: Duration::from_secs(30),
+            ble_handshake_timeout: Duration::from_secs(20),
         }
     }
 }
@@ -330,6 +337,10 @@ pub(crate) enum NetEvent {
     },
     /// Alamat lokal (hasil pekerja `local_addresses`).
     LocalAddresses(Vec<String>),
+    /// Kandidat BLE terlihat (`BrowseBle`, WS-74); mod.rs -> `Net::apply_ble_found`.
+    BleFound(BleCandidate),
+    /// Browse/iklan BLE berhenti atau gagal; mod.rs -> `Net::apply_ble_stopped`.
+    BleStopped(io::ErrorKind),
 }
 
 // ------------------------------------------------------------------ backoff (murni)
@@ -655,6 +666,8 @@ struct ListenCx {
     slots: Slots,
     stop: AtomicBool,
     link_ids: Arc<AtomicU64>,
+    /// Tenggat jabat tangan BLE (`NetTuning::ble_handshake_timeout`).
+    ble_timeout: Duration,
 }
 
 fn accept_loop(listener: TcpListener, cx: Arc<ListenCx>) {
@@ -728,25 +741,28 @@ fn serve(socket: TcpStream, remote: SocketAddr, cx: &ListenCx) {
     }
 }
 
-fn serve_trusted(mut conn: Connection, peer: DeviceId, remote: SocketAddr, cx: &ListenCx) {
+fn serve_trusted(conn: Connection, peer: DeviceId, remote: SocketAddr, cx: &ListenCx) {
     match conn.channel() {
         Channel::Control => {
             cx.ev.net(NetEvent::Incoming { conn, peer, remote });
         }
-        Channel::Data => {
-            // K30-01: peer dari koneksi itu sendiri. Pembuka dibaca dalam tenggat 2 detik
-            // yang sama; tanpa pembuka sah koneksi ditutup. Pemeriksaan offer/arah/izin
-            // (K30-04) dilakukan engine (mod.rs) sebelum `bind_data_with`.
-            let Ok(offer) = conn.read_data_offer() else {
-                return;
-            };
-            let Ok(peer) = conn.peer_device() else {
-                return;
-            };
-            cx.ev.net(NetEvent::DataConn { peer, offer, conn });
-        }
+        Channel::Data => serve_data(conn, cx),
         Channel::Pair => {}
     }
+}
+
+/// Koneksi data masuk (TCP atau kanal data BLE).
+fn serve_data(mut conn: Connection, cx: &ListenCx) {
+    // K30-01: peer dari koneksi itu sendiri. Pembuka dibaca dalam tenggat 2 detik
+    // yang sama; tanpa pembuka sah koneksi ditutup. Pemeriksaan offer/arah/izin
+    // (K30-04) dilakukan engine (mod.rs) sebelum `bind_data_with`.
+    let Ok(offer) = conn.read_data_offer() else {
+        return;
+    };
+    let Ok(peer) = conn.peer_device() else {
+        return;
+    };
+    cx.ev.net(NetEvent::DataConn { peer, offer, conn });
 }
 
 // ---- pekerja pairing
@@ -906,6 +922,371 @@ fn dial_control_once(
     Ok((conn, first, addr))
 }
 
+// ---- BLE (WS-74)
+//
+// Pipa GATT dari `Adapters.ble` -> `BleLink` (kanal logis, D-18) -> `DuplexIo` ->
+// TLS/pairing yang SAMA dengan jalur TCP (`accept_any`/`connect_trusted`/
+// `connect_pairing` menerima `Box<dyn DuplexIo>`). Pihak yang memanggil
+// `BleTransport::connect` = `ControlClient`; pipa dari `advertise` = `ControlServer`.
+//
+// Koneksi masuk BLE tidak punya alamat IP. `NetEvent::Incoming`/`PairNetEvent::Inbound`
+// (mod.rs beku) membawa `remote: SocketAddr`, jadi diisi penanda `0.0.0.0:<id>` (alamat
+// tak-ditentukan TIDAK PERNAH alamat lawan sungguhan; port = id link, bukan port jaringan).
+// `Net::note_connected` mengenalinya, mengklaim link-nya, dan mencatat rute `ble` aktif TANPA
+// menyimpan alamat apa pun ke `RouteBook`.
+
+/// Pekerjaan untuk thread transport BLE (satu thread: `BleTransport` hanya `Send`).
+type BleJob = Box<dyn FnOnce(&dyn BleTransport) + Send>;
+
+/// Pegangan ke thread yang memiliki `Box<dyn BleTransport>`. Pemanggilan platform
+/// (browse/advertise/connect) berurutan dan tidak pernah memblokir thread aktor.
+#[derive(Clone)]
+struct BleHost {
+    jobs: Sender<BleJob>,
+}
+
+impl BleHost {
+    fn spawn(transport: Box<dyn BleTransport>) -> io::Result<BleHost> {
+        let (jobs, rx) = mpsc::channel::<BleJob>();
+        spawn_named("tetituts-ble", move || {
+            while let Ok(job) = rx.recv() {
+                job(&*transport);
+            }
+        })?;
+        Ok(BleHost { jobs })
+    }
+
+    fn post(&self, job: impl FnOnce(&dyn BleTransport) + Send + 'static) -> bool {
+        self.jobs.send(Box::new(job)).is_ok()
+    }
+
+    /// `BleTransport::connect` di thread transport; menunggu paling lama `timeout`.
+    fn connect(&self, id: &str, timeout: Duration) -> io::Result<Box<dyn MessagePipe>> {
+        let (tx, rx) = mpsc::channel();
+        let id = id.to_owned();
+        if !self.post(move |t| {
+            let _ = tx.send(t.connect(&id));
+        }) {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        rx.recv_timeout(timeout)
+            .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
+    }
+}
+
+/// Keadaan BLE bersama aktor dan pekerja (`Net::attach_ble`).
+struct BleShared {
+    host: BleHost,
+    opts: LinkOpts,
+    timeout: Duration,
+    next_id: AtomicU64,
+    /// Link masuk yang sesinya belum dibentuk aktor (kunci = id penanda `remote`).
+    incoming: Mutex<HashMap<u16, BleLink>>,
+    /// Link hasil dial kendali yang belum dibentuk aktor.
+    dialed: Mutex<HashMap<DeviceId, BleLink>>,
+    /// Link sesi kendali hidup (untuk `open_data` milik `DataDialer`).
+    live: Mutex<HashMap<DeviceId, BleLink>>,
+    /// Slot jabat tangan BLE sendiri: lawan BLE yang diam tidak pernah mengambil slot IP.
+    slots: Slots,
+}
+
+/// Slot jabat tangan BLE serentak (tenggat BLE 20 s, jadi kecil; terpisah dari slot IP).
+const BLE_HANDSHAKE_SLOTS: usize = 2;
+
+impl BleShared {
+    fn next_id(&self) -> u16 {
+        // 0 dicadangkan (bukan id link).
+        (self.next_id.fetch_add(1, Ordering::Relaxed) % u64::from(u16::MAX) + 1) as u16
+    }
+
+    fn close_all(&self) {
+        let mut all: Vec<BleLink> = Vec::new();
+        all.extend(lock(&self.incoming).drain().map(|(_, l)| l));
+        all.extend(lock(&self.dialed).drain().map(|(_, l)| l));
+        all.extend(lock(&self.live).drain().map(|(_, l)| l));
+        for link in all {
+            link.close();
+        }
+    }
+}
+
+/// Penanda `remote` untuk koneksi masuk BLE (lihat komentar bagian).
+fn ble_remote(id: u16) -> SocketAddr {
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), id)
+}
+
+/// `Some(id)` bila `remote` adalah penanda BLE (alamat tak-ditentukan; lawan IP sungguhan tidak pernah begitu).
+fn ble_remote_id(remote: SocketAddr) -> Option<u16> {
+    remote.ip().is_unspecified().then_some(remote.port())
+}
+
+/// Lama menunggu lawan menutup sebelum link ditutup paksa setelah kanal 0 dilepas.
+const BLE_REAP: Duration = Duration::from_secs(3);
+
+/// Kanal 0 sebuah `BleLink` yang memiliki siklus hidup link: saat dijatuhkan (sesi,
+/// pairing, atau penolakan selesai) kanal ditutup anggun, antrean keluar dikuras oleh
+/// thread pendek (link tak punya thread sendiri), lalu link ditutup.
+struct LinkChan {
+    io: Option<Box<dyn DuplexIo>>,
+    link: BleLink,
+}
+
+impl LinkChan {
+    fn boxed(io: Box<dyn DuplexIo>, link: BleLink) -> Box<dyn DuplexIo> {
+        Box::new(LinkChan { io: Some(io), link })
+    }
+
+    fn io(&mut self) -> io::Result<&mut Box<dyn DuplexIo>> {
+        self.io
+            .as_mut()
+            .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))
+    }
+}
+
+impl DuplexIo for LinkChan {
+    fn try_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.io()?.try_read(buf)
+    }
+    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.io()?.try_write(buf)
+    }
+    fn set_waker(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(io) = self.io() {
+            io.set_waker(wake);
+        }
+    }
+    fn shutdown(&mut self) {
+        if let Ok(io) = self.io() {
+            io.shutdown();
+        }
+    }
+}
+
+impl Drop for LinkChan {
+    fn drop(&mut self) {
+        let Some(mut io) = self.io.take() else { return };
+        if self.link.is_closed() {
+            return;
+        }
+        io.shutdown();
+        let link = self.link.clone();
+        let reaper = link.clone();
+        // ponytail: satu thread pendek per link yang berakhir; ganti dengan pengurasan
+        // berbasis waker bila `BleLink` kelak menyediakan sinyal "antrean keluar kosong".
+        if spawn_named("tetituts-ble-reap", move || {
+            let end = Instant::now() + BLE_REAP;
+            let mut probe = [0u8; 1];
+            while !reaper.is_closed() && Instant::now() < end {
+                let _ = io.try_read(&mut probe); // memompa pipa (mengirim sisa antrean)
+                thread::sleep(Duration::from_millis(10));
+            }
+            reaper.close();
+        })
+        .is_err()
+        {
+            link.close();
+        }
+    }
+}
+
+/// Pipa -> link -> kanal 0 sebagai `Box<dyn DuplexIo>` yang memiliki link.
+fn ble_control_io(
+    ble: &BleShared,
+    pipe: Box<dyn MessagePipe>,
+    role: LinkRole,
+) -> io::Result<(BleLink, Box<dyn DuplexIo>)> {
+    let link = BleLink::new(pipe, role, ble.opts.clone())?;
+    let ctl = link.control()?;
+    Ok((link.clone(), LinkChan::boxed(ctl, link)))
+}
+
+/// Pendengar BLE: pipa masuk dari `advertise` -> batas laju dan kuota yang sama dengan TCP.
+fn ble_listen_loop(rx: Receiver<Box<dyn MessagePipe>>, ble: Arc<BleShared>, cx: Arc<ListenCx>) {
+    while !cx.stop.load(Ordering::Relaxed) {
+        match rx.recv_timeout(ACCEPT_POLL) {
+            Ok(pipe) => admit_ble(pipe, &ble, &cx),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+fn admit_ble(pipe: Box<dyn MessagePipe>, ble: &Arc<BleShared>, cx: &Arc<ListenCx>) {
+    // Semua lawan BLE berbagi satu kunci laju: tidak ada alamat per lawan.
+    if !lock(&cx.limiter).allow(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Instant::now()) {
+        return;
+    }
+    let Some(slot) = ble.slots.try_acquire() else {
+        return;
+    };
+    let (ble, cx) = (ble.clone(), cx.clone());
+    let _ = spawn_named("tetituts-ble-handshake", move || {
+        let _slot = slot;
+        serve_ble(pipe, &ble, &cx);
+    });
+}
+
+/// Rute BLE (lambat; connect + TLS bisa puluhan detik) dicoba paling akhir bila ada target IP;
+/// urutan relatif lainnya tetap (sort stabil). Peer yang hanya punya BLE tak berubah.
+fn ble_last(order: &mut [(RouteTarget, RouteSource)]) {
+    order.sort_by_key(|(t, _)| matches!(t, RouteTarget::Ble(_)));
+}
+
+fn serve_ble(pipe: Box<dyn MessagePipe>, ble: &Arc<BleShared>, cx: &Arc<ListenCx>) {
+    let Ok((link, io)) = ble_control_io(ble, pipe, LinkRole::ControlServer) else {
+        return;
+    };
+    let accepted = accept_any(io, &cx.identity, &cx.trust, &cx.gate, ble.timeout);
+    if cx.stop.load(Ordering::Relaxed) {
+        return;
+    }
+    match accepted {
+        // Kanal 0 hanya membawa kendali atau pairing; kanal `Data` di sini ditolak.
+        Ok(Accepted::Trusted { conn, peer }) if conn.channel() == Channel::Control => {
+            let id = ble.next_id();
+            {
+                let mut map = lock(&ble.incoming);
+                map.retain(|_, l| !l.is_closed());
+                map.insert(id, link.clone());
+            }
+            let (link, cx2, slots) = (link.clone(), cx.clone(), ble.slots.clone());
+            let _ = spawn_named("tetituts-ble-accept", move || {
+                ble_accept_loop(link, cx2, slots)
+            });
+            cx.ev.net(NetEvent::Incoming {
+                conn,
+                peer,
+                remote: ble_remote(id),
+            });
+        }
+        Ok(Accepted::Pairing { conn, peer_cert }) => {
+            let Ok(exporter) = conn.exporter(EXPORTER_PAIR, b"") else {
+                return;
+            };
+            if let Ok(plink) = spawn_pair_worker(conn, &cx.link_ids, cx.ev.clone()) {
+                cx.ev.net(NetEvent::Pair(PairNetEvent::Inbound {
+                    link: plink,
+                    peer_cert,
+                    exporter,
+                    remote: ble_remote(0),
+                }));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Kanal data masuk (dibuka klien TLS kendali) -> jabat tangan TLS data -> `DataConn`,
+/// dalam tenggat BLE yang sama dan kuota jabat tangan BLE (`BleShared.slots`).
+fn ble_accept_loop(link: BleLink, cx: Arc<ListenCx>, slots: Slots) {
+    let signal = Arc::new((Mutex::new(false), Condvar::new()));
+    let waker = signal.clone();
+    link.set_accept_waker(Arc::new(move || {
+        *lock(&waker.0) = true;
+        waker.1.notify_all();
+    }));
+    let timeout = cx.ble_timeout;
+    while !cx.stop.load(Ordering::Relaxed) && !link.is_closed() {
+        match link.accept_data() {
+            Ok(Some(io)) => {
+                let Some(slot) = slots.try_acquire() else {
+                    continue; // io dijatuhkan = kanal ditutup
+                };
+                let cx = cx.clone();
+                let _ = spawn_named("tetituts-ble-data", move || {
+                    let _slot = slot;
+                    let accepted = accept_any(io, &cx.identity, &cx.trust, &cx.gate, timeout);
+                    if cx.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Ok(Accepted::Trusted { conn, .. }) = accepted {
+                        if conn.channel() == Channel::Data {
+                            serve_data(conn, &cx);
+                        }
+                    }
+                });
+            }
+            Ok(None) => {
+                let guard = lock(&signal.0);
+                let mut guard = signal
+                    .1
+                    .wait_timeout_while(guard, ACCEPT_POLL * 10, |woken| !*woken)
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                *guard = false;
+            }
+            Err(_) => return,
+        }
+    }
+}
+
+/// Dial kendali lewat BLE: connect -> link `ControlClient` -> TLS pinned di kanal 0 ->
+/// bacaan awal. Link dititipkan ke `BleShared.dialed` sampai aktor membentuk sesinya.
+fn dial_ble(
+    cx: &DialCx,
+    ble: &BleShared,
+    peer: DeviceId,
+    id: &str,
+) -> Result<(Connection, Message), DialError> {
+    let pipe = ble
+        .host
+        .connect(id, ble.timeout)
+        .map_err(|e| dial_error_io(&e))?;
+    let (link, io) =
+        ble_control_io(ble, pipe, LinkRole::ControlClient).map_err(|e| dial_error_io(&e))?;
+    let mut conn = connect_trusted(
+        io,
+        &cx.identity,
+        &cx.trust,
+        peer,
+        Channel::Control,
+        ble.timeout,
+    )
+    .map_err(dial_error_box)?;
+    let first = read_first_msg(&mut conn).map_err(|e| dial_error_io(&e))?;
+    lock(&ble.dialed).insert(peer, link);
+    Ok((conn, first))
+}
+
+/// Koneksi data keluar di atas link kendali yang SAMA (`open_data`); habis kanal
+/// (maks 2) = tunggu sampai ada yang bebas dalam tenggat BLE.
+fn ble_open_data(
+    cx: &DialCx,
+    ble: &BleShared,
+    peer: DeviceId,
+    offer: OfferId,
+    binding: &ControlBinding,
+    io_timeout: Duration,
+) -> io::Result<Connection> {
+    let link = lock(&ble.live)
+        .get(&peer)
+        .cloned()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "link BLE tidak tersedia"))?;
+    let deadline = Instant::now() + ble.timeout;
+    let io = loop {
+        match link.open_data() {
+            Ok(io) => break io,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let mut conn = connect_trusted(
+        io,
+        &cx.identity,
+        &cx.trust,
+        peer,
+        Channel::Data,
+        ble.timeout,
+    )
+    .map_err(io_of)?;
+    conn.send_data_offer(offer)?;
+    conn.bind_data_with(binding, offer).map_err(io_of)?;
+    conn.set_io_timeout(io_timeout)?;
+    Ok(conn)
+}
+
 /// Alamat lokal terbaik-upaya (tanpa dependensi baru): soket UDP "tersambung" ke
 /// alamat dokumentasi tidak mengirim paket, hanya memilih antarmuka keluar.
 fn local_ips() -> Vec<IpAddr> {
@@ -960,7 +1341,17 @@ pub(crate) struct Net {
     /// dibaca `DataDialer` SAAT `open` (K30-12), bukan saat konstruksi.
     dial_targets: Arc<Mutex<BTreeMap<DeviceId, RouteTarget>>>,
     down: bool,
+    /// Transport BLE (`attach_ble`); `None` = semua perilaku BLE `belum_tersedia`.
+    ble: Option<Arc<BleShared>>,
+    /// Bendera henti pekerja browse BLE; `Some` = sedang `BrowseBle`.
+    ble_browse: Option<Arc<AtomicBool>>,
+    ble_cands: Vec<BleCandidate>,
 }
+
+/// Batas kandidat BLE yang diingat.
+const MAX_BLE_CANDIDATES: usize = 32;
+/// Nama target BLE untuk rute aktif sesi MASUK (bukan alamat; tidak pernah dipakai dial).
+const BLE_INBOUND: &str = "masuk";
 
 impl Net {
     pub fn new(init: NetInit) -> Net {
@@ -989,7 +1380,29 @@ impl Net {
             link_ids: Arc::new(AtomicU64::new(0)),
             dial_targets: Arc::new(Mutex::new(BTreeMap::new())),
             down: false,
+            ble: None,
+            ble_browse: None,
+            ble_cands: Vec::new(),
         }
+    }
+
+    /// Pasang transport BLE (`Adapters.ble`). WAJIB sebelum `set_listening` (iklan BLE
+    /// mengikuti pendengar). Tanpa ini semua perilaku BLE tetap `belum_tersedia`.
+    /// Gagal membuat thread transport = tetap tanpa BLE.
+    pub fn attach_ble(&mut self, transport: Box<dyn BleTransport>) {
+        let Ok(host) = BleHost::spawn(transport) else {
+            return;
+        };
+        self.ble = Some(Arc::new(BleShared {
+            host,
+            opts: LinkOpts::default(),
+            timeout: self.init_tuning.ble_handshake_timeout,
+            next_id: AtomicU64::new(0),
+            incoming: Mutex::new(HashMap::new()),
+            dialed: Mutex::new(HashMap::new()),
+            live: Mutex::new(HashMap::new()),
+            slots: Slots::new(BLE_HANDSHAKE_SLOTS),
+        }));
     }
 
     fn dial_cx(&self) -> DialCx {
@@ -1041,7 +1454,23 @@ impl Net {
             slots: self.slots.clone(),
             stop: AtomicBool::new(false),
             link_ids: self.link_ids.clone(),
+            ble_timeout: self.init_tuning.ble_handshake_timeout,
         });
+        if let Some(ble) = &self.ble {
+            // Iklan BLE berpasangan dengan pendengar TCP; gagal = `BleStopped`, TCP tetap jalan.
+            let (tx, rx) = mpsc::channel::<Box<dyn MessagePipe>>();
+            let ev = self.ev.clone();
+            ble.host.post(move |t| {
+                if let Err(e) = t.advertise(true, tx) {
+                    ev.net(NetEvent::BleStopped(e.kind()));
+                }
+            });
+            let (ble, cx) = (ble.clone(), cx.clone());
+            self.threads
+                .push(spawn_named("tetituts-ble-listen", move || {
+                    ble_listen_loop(rx, ble, cx)
+                })?);
+        }
         for listener in listeners {
             let cx = cx.clone();
             self.threads.push(spawn_named("tetituts-listen", move || {
@@ -1061,6 +1490,12 @@ impl Net {
     fn stop_listeners(&mut self) {
         if let Some(listening) = self.listening.take() {
             listening.cx.stop.store(true, Ordering::SeqCst);
+            if let Some(ble) = &self.ble {
+                ble.host.post(|t| {
+                    let (tx, _rx) = mpsc::channel();
+                    let _ = t.advertise(false, tx);
+                });
+            }
         }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
@@ -1104,19 +1539,44 @@ impl Net {
     /// ponytail: gagal membuat thread pekerja tak dilaporkan (aktor tak boleh mengirim
     /// ke kanalnya sendiri secara blocking); `DialState.inflight` aktor perlu tenggat sendiri.
     pub fn dial_control(&mut self, peer: DeviceId) {
-        let order = self.routes.attempt_order(peer);
+        let mut order = self.routes.attempt_order(peer);
+        if order.is_empty() && self.ble.is_some() {
+            // Peer tepercaya tanpa alamat (mis. pengendali yang MENERIMA pairing lewat BLE):
+            // coba kandidat BLE hasil browse. Aman: dial dipaku ke sertifikat `peer`
+            // (`connect_trusted`), perangkat lain menolak. Maks `MAX_BLE_TARGETS` per percobaan.
+            // ponytail: tiap percobaan menyambung ke kandidat yang mungkin perangkat lain;
+            // ganti dengan petunjuk id8 di iklan BLE bila platform menyediakannya.
+            order = self
+                .ble_cands
+                .iter()
+                .take(routes::MAX_BLE_TARGETS)
+                .map(|c| (RouteTarget::Ble(c.id.clone()), RouteSource::Ble))
+                .collect();
+        }
+        ble_last(&mut order);
         let cx = self.dial_cx();
+        let ble = self.ble.clone();
         let _ = spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
             for (target, _source) in order {
-                match dial_control_once(&cx, peer, &target) {
+                let dialed = match (&target, &ble) {
+                    (RouteTarget::Ble(id), Some(ble)) => {
+                        dial_ble(&cx, ble, peer, id).map(|(conn, first)| (conn, first, None))
+                    }
+                    (RouteTarget::Ble(_), None) => {
+                        Err(dial_error_io(&io::Error::from(io::ErrorKind::Unsupported)))
+                    }
+                    _ => dial_control_once(&cx, peer, &target)
+                        .map(|(conn, first, remote)| (conn, first, Some(remote))),
+                };
+                match dialed {
                     Ok((conn, first, remote)) => {
                         cx.ev.net(NetEvent::Dialed {
                             peer,
                             target,
                             conn,
                             first,
-                            remote: Some(remote),
+                            remote,
                         });
                         return;
                     }
@@ -1158,8 +1618,33 @@ impl Net {
     ) {
         match (dialed, inbound) {
             (Some(target), _) => {
+                if let (RouteTarget::Ble(_), Some(ble)) = (target, &self.ble) {
+                    // Alamat BLE yang berhasil (juga hasil percobaan kandidat) diingat.
+                    self.routes.add(peer, target.clone(), RouteSource::Ble);
+                    lock(&ble.live).remove(&peer);
+                    if let Some(link) = lock(&ble.dialed).remove(&peer) {
+                        lock(&ble.live).insert(peer, link);
+                    }
+                } else if let Some(ble) = &self.ble {
+                    lock(&ble.live).remove(&peer);
+                }
                 self.routes.mark_ok(peer, target);
                 lock(&self.dial_targets).insert(peer, target.clone());
+            }
+            (None, Some(remote)) if ble_remote_id(remote).is_some() => {
+                // Sesi masuk lewat BLE: tanpa alamat IP; rute aktif `ble` (lambat) tidak
+                // dimasukkan ke RouteBook (target tak tercatat hanya menjadi rute aktif).
+                let id = ble_remote_id(remote).unwrap_or(0);
+                if let Some(ble) = &self.ble {
+                    let mut live = lock(&ble.live);
+                    live.remove(&peer);
+                    if let Some(link) = lock(&ble.incoming).remove(&id) {
+                        live.insert(peer, link);
+                    }
+                }
+                self.routes
+                    .mark_ok(peer, &RouteTarget::Ble(BLE_INBOUND.to_owned()));
+                lock(&self.dial_targets).remove(&peer);
             }
             (None, Some(remote)) => {
                 // `mark_ok` pada alamat tak tercatat hanya menjadi rute aktif; jenisnya
@@ -1167,6 +1652,9 @@ impl Net {
                 let remote = SocketAddr::new(remote.ip().to_canonical(), remote.port());
                 self.routes.mark_ok(peer, &RouteTarget::Ip(remote));
                 lock(&self.dial_targets).remove(&peer);
+                if let Some(ble) = &self.ble {
+                    lock(&ble.live).remove(&peer);
+                }
             }
             (None, None) => {}
         }
@@ -1180,6 +1668,10 @@ impl Net {
         }
         self.routes.clear_active(peer);
         lock(&self.dial_targets).remove(&peer);
+        if let Some(ble) = &self.ble {
+            // Link ditutup oleh kanal 0-nya sendiri saat sesi dilepas (`LinkChan`).
+            lock(&ble.live).remove(&peer);
+        }
     }
 
     /// Setelah `DialFailed`: `mark_failed` tiap target yang gagal.
@@ -1215,7 +1707,13 @@ impl Net {
         target: RouteTarget,
     ) -> Result<(), EngineError> {
         if matches!(target, RouteTarget::Ble(_)) {
-            self.routes.add(peer, target, RouteSource::Ble);
+            // `last_ok` agar alamat BLE tersimpan (`last:ble://<id>`) sebelum sambung pertama.
+            let was_active = self.routes.active(peer).is_some();
+            self.routes.add(peer, target.clone(), RouteSource::Ble);
+            if !was_active {
+                self.routes.mark_ok(peer, &target);
+                self.routes.clear_active(peer);
+            }
             return Ok(());
         }
         let manual: Vec<String> = self
@@ -1238,6 +1736,9 @@ impl Net {
     pub fn forget(&mut self, peer: DeviceId) {
         self.routes.forget(peer);
         lock(&self.dial_targets).remove(&peer);
+        if let Some(ble) = &self.ble {
+            lock(&ble.live).remove(&peer);
+        }
     }
 
     /// Rute aktif (`PeerView.route`); `None` bila offline.
@@ -1265,7 +1766,8 @@ impl Net {
     /// `connect_trusted(.., Channel::Data, handshake_timeout)` ->
     /// `send_data_offer(offer)` -> `bind_data_with(&binding, offer)` ->
     /// `set_io_timeout(routes::params(class, ..).data_io_timeout)`. Rute tak
-    /// tersedia (mis. BLE belum ada) = `open` gagal, BUKAN `None`.
+    /// tersedia (mis. link BLE sudah putus) = `open` gagal, BUKAN `None`. Rute BLE membuka
+    /// kanal data logis pada link kendali yang sama (`ble_open_data`).
     pub fn data_dialer(
         &self,
         peer: DeviceId,
@@ -1274,12 +1776,20 @@ impl Net {
     ) -> Option<DataDialer> {
         let cx = self.dial_cx();
         let targets = self.dial_targets.clone();
+        let ble = self.ble.clone();
         let io_timeout = routes::params(class, &Limits::default()).data_io_timeout;
         Some(DataDialer::from_fn(move |offer: OfferId| {
             // Rute dipilih SAAT open (K30-12): koneksi kendali yang sama.
             let target = lock(&targets).get(&peer).cloned().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::NotConnected, "rute data tidak tersedia")
             })?;
+            if matches!(target, RouteTarget::Ble(_)) {
+                // Sesi BLE: kanal data logis pada link kendali yang sama, bukan TCP.
+                let ble = ble.as_ref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "rute BLE belum tersedia")
+                })?;
+                return ble_open_data(&cx, ble, peer, offer, &binding, io_timeout);
+            }
             let (stream, _) = tcp_connect(&target, cx.timeout)?;
             let mut conn = connect_trusted(
                 stream,
@@ -1312,19 +1822,40 @@ impl Net {
         let target = match endpoint {
             Endpoint::Ip(text) => RouteTarget::parse_input(text, DEFAULT_PORT)
                 .map_err(|e| EngineError::new(codes::INVALID_ARGUMENT, e.to_string()))?,
-            Endpoint::Ble(_) => return Err(EngineError::not_available()),
+            Endpoint::Ble(id) => {
+                // Tanpa `attach_ble`: `belum_tersedia`. Id kandidat harus bentuk `ble://<id>` sah.
+                if self.ble.is_none() {
+                    return Err(EngineError::not_available());
+                }
+                format!("ble://{id}")
+                    .parse::<RouteTarget>()
+                    .map_err(|e| EngineError::new(codes::INVALID_ARGUMENT, e.to_string()))?
+            }
         };
-        if matches!(target, RouteTarget::Ble(_)) {
-            return Err(EngineError::not_available());
-        }
         let cx = self.dial_cx();
         let ids = self.link_ids.clone();
+        let ble = self.ble.clone();
         spawn_named("tetituts-pair-dial", move || {
             let result = (|| -> Result<_, DialError> {
-                let (stream, _) =
-                    tcp_connect(&target, cx.timeout).map_err(|e| dial_error_io(&e))?;
-                let (conn, peer_cert) =
-                    connect_pairing(stream, &cx.identity, cx.timeout).map_err(dial_error_box)?;
+                let (conn, peer_cert) = match (&target, &ble) {
+                    (RouteTarget::Ble(id), Some(ble)) => {
+                        let pipe = ble
+                            .host
+                            .connect(id, ble.timeout)
+                            .map_err(|e| dial_error_io(&e))?;
+                        let (_link, io) = ble_control_io(ble, pipe, LinkRole::ControlClient)
+                            .map_err(|e| dial_error_io(&e))?;
+                        connect_pairing(io, &cx.identity, ble.timeout).map_err(dial_error_box)?
+                    }
+                    (RouteTarget::Ble(_), None) => {
+                        return Err(dial_error_io(&io::Error::from(io::ErrorKind::Unsupported)))
+                    }
+                    _ => {
+                        let (stream, _) =
+                            tcp_connect(&target, cx.timeout).map_err(|e| dial_error_io(&e))?;
+                        connect_pairing(stream, &cx.identity, cx.timeout).map_err(dial_error_box)?
+                    }
+                };
                 let exporter = conn
                     .exporter(EXPORTER_PAIR, b"")
                     .map_err(|e| dial_error_io(&e))?;
@@ -1392,10 +1923,87 @@ impl Net {
         Ok(())
     }
 
-    /// `BrowseBle(on)`: selama `Adapters.ble` kosong -> `Err(belum_tersedia)`.
-    /// WS-74 mengisi (browse, advertise, connect) tanpa mengubah `mod.rs`.
+    /// `BrowseBle(on)`: selama `Adapters.ble` kosong (`attach_ble` tak dipanggil) ->
+    /// `Err(belum_tersedia)`. Selain itu `BleTransport::browse` di thread transport;
+    /// kandidat -> `NetEvent::BleFound`. Berhenti membuang kandidat BLE.
+    /// Iklan (peripheral) dan `connect` ada di `set_listening`/dial/pairing.
     pub fn browse_ble(&mut self, on: bool) -> Result<(), EngineError> {
-        Err(EngineError::not_available())
+        let Some(ble) = self.ble.clone() else {
+            return Err(EngineError::not_available());
+        };
+        if !on {
+            if let Some(stop) = self.ble_browse.take() {
+                stop.store(true, Ordering::SeqCst);
+                ble.host.post(|t| {
+                    let (tx, _rx) = mpsc::channel();
+                    let _ = t.browse(false, tx);
+                });
+            }
+            self.ble_cands.clear();
+            return Ok(());
+        }
+        if self.ble_browse.is_some() {
+            return Ok(());
+        }
+        if self.down {
+            return Err(EngineError::stopped());
+        }
+        let (tx, rx) = mpsc::channel::<BleCandidate>();
+        let ev = self.ev.clone();
+        let err_ev = ev.clone();
+        ble.host.post(move |t| {
+            if let Err(e) = t.browse(true, tx) {
+                err_ev.net(NetEvent::BleStopped(e.kind()));
+            }
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        spawn_named("tetituts-ble-browse", move || {
+            while !flag.load(Ordering::Relaxed) {
+                match rx.recv_timeout(ACCEPT_POLL * 5) {
+                    Ok(found) => {
+                        if !ev.net(NetEvent::BleFound(found)) {
+                            return;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        })
+        .map_err(|e| EngineError::new("gagal_penemuan", e.kind().to_string()))?;
+        self.ble_browse = Some(stop);
+        Ok(())
+    }
+
+    /// Terapkan `NetEvent::BleFound`; `true` bila daftar kandidat berubah. Hanya selama
+    /// `BrowseBle` hidup; id yang tidak membentuk `ble://<id>` sah dibuang.
+    pub fn apply_ble_found(&mut self, found: BleCandidate) -> bool {
+        if self.ble_browse.is_none()
+            || format!("ble://{}", found.id)
+                .parse::<RouteTarget>()
+                .is_err()
+        {
+            return false;
+        }
+        if let Some(old) = self.ble_cands.iter_mut().find(|c| c.id == found.id) {
+            let changed = *old != found;
+            *old = found;
+            return changed;
+        }
+        if self.ble_cands.len() >= MAX_BLE_CANDIDATES {
+            self.ble_cands.remove(0);
+        }
+        self.ble_cands.push(found);
+        true
+    }
+
+    /// Browse/iklan BLE berhenti sendiri (galat platform): lepas keadaan browse.
+    pub fn apply_ble_stopped(&mut self) {
+        if let Some(stop) = self.ble_browse.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        self.ble_cands.clear();
     }
 
     /// `ProbeTailscale`: pekerja `tailscale::status()` -> `NetEvent::Tailscale`.
@@ -1504,7 +2112,22 @@ impl Net {
             ble_id: None,
         });
         let ts = self.tailscale.iter().flat_map(TailscaleStatus::candidates);
-        lan.chain(ts).collect()
+        let ble = self.ble_cands.iter().map(|c| {
+            let known = RouteTarget::Ble(c.id.clone());
+            CandidateView {
+                name: c.name.clone(),
+                addresses: Vec::new(),
+                source: CandidateSource::Ble,
+                paired_hint: trusted_id8.values().any(|peer| {
+                    self.routes
+                        .attempt_order(*peer)
+                        .iter()
+                        .any(|(t, _)| *t == known)
+                }),
+                ble_id: Some(c.id.clone()),
+            }
+        });
+        lan.chain(ts).chain(ble).collect()
     }
 
     /// Hentikan semua thread dan soket (join dengan batas waktu). Idempoten.
@@ -1513,6 +2136,18 @@ impl Net {
         self.stop_listeners();
         if let Some(stop) = self.browse.take() {
             stop.store(true, Ordering::SeqCst);
+        }
+        if let Some(stop) = self.ble_browse.take() {
+            stop.store(true, Ordering::SeqCst);
+            if let Some(ble) = &self.ble {
+                ble.host.post(|t| {
+                    let (tx, _rx) = mpsc::channel();
+                    let _ = t.browse(false, tx);
+                });
+            }
+        }
+        if let Some(ble) = &self.ble {
+            ble.close_all();
         }
         self.drop_advert();
         self.port = None;
@@ -2952,6 +3587,133 @@ mod tests {
             codes::NOT_AVAILABLE
         );
         assert_eq!(s.net.tailscale_view().state, TailscaleState::Unknown);
+    }
+
+    #[test]
+    fn ble_remote_marker_is_never_a_real_remote() {
+        assert_eq!(ble_remote_id(ble_remote(7)), Some(7));
+        for real in ["127.0.0.1:5", "192.168.1.5:7", "[::1]:7"] {
+            assert_eq!(ble_remote_id(real.parse().unwrap()), None, "{real}");
+        }
+    }
+
+    #[test]
+    fn ble_inbound_session_records_a_slow_ble_route_without_any_address() {
+        let mut s = Side::new(loopback());
+        let fake = crate::testkit::FakeBle::new();
+        s.net.attach_ble(fake.transport("sisi"));
+        let peer = [9; 32];
+        s.net.note_connected(peer, None, Some(ble_remote(3)));
+        let route = s.net.active_route(peer).expect("rute aktif");
+        assert_eq!(
+            (route.kind, route.class),
+            (RouteKind::Ble, RouteClass::Slow)
+        );
+        assert!(s.net.persisted_addresses(peer).is_empty());
+        s.net.note_disconnected(peer, None);
+        assert_eq!(s.net.active_route(peer), None);
+    }
+
+    #[test]
+    fn ble_dials_last_when_ip_targets_exist() {
+        let t = |s: &str| RouteTarget::Ble(s.into());
+        let ip = |s: &str| RouteTarget::Ip(s.parse().unwrap());
+        let mut order = vec![
+            (t("x"), RouteSource::Ble),
+            (ip("10.0.0.2:1"), RouteSource::Lan),
+            (t("y"), RouteSource::Ble),
+            (ip("10.0.0.3:1"), RouteSource::Manual),
+        ];
+        ble_last(&mut order);
+        let got: Vec<_> = order.into_iter().map(|(t, _)| t).collect();
+        assert_eq!(got, [ip("10.0.0.2:1"), ip("10.0.0.3:1"), t("x"), t("y")]);
+        // Hanya BLE: urutan tak berubah.
+        let mut only = vec![(t("b"), RouteSource::Ble), (t("a"), RouteSource::Ble)];
+        ble_last(&mut only);
+        assert_eq!(only[0].0, t("b"));
+    }
+
+    #[test]
+    fn silent_ble_pipes_never_take_ip_handshake_slots() {
+        let mut s = Side::new(NetTuning {
+            ble_handshake_timeout: Duration::from_secs(3),
+            ..loopback()
+        });
+        let fake = crate::testkit::FakeBle::new();
+        let other = fake.transport("lain");
+        s.net.attach_ble(fake.transport("sisi"));
+        let addr = s.listen();
+        let mut pipes = Vec::new();
+        for _ in 0..(BLE_HANDSHAKE_SLOTS + 6) {
+            pipes.push(other.connect("fake-ble-1").expect("pipa BLE diam"));
+        }
+        thread::sleep(Duration::from_millis(300));
+        let ble_used = s
+            .net
+            .ble
+            .as_ref()
+            .unwrap()
+            .slots
+            .used
+            .load(Ordering::SeqCst);
+        assert_eq!(
+            ble_used, BLE_HANDSHAKE_SLOTS,
+            "BLE dibatasi slotnya sendiri"
+        );
+        assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 0, "slot IP utuh");
+        // Delapan sambungan TCP diam semuanya diterima (kuota IP penuh tersedia).
+        let mut conns: Vec<TcpStream> = (0..8)
+            .map(|_| TcpStream::connect(addr).expect("tcp"))
+            .collect();
+        thread::sleep(Duration::from_millis(200));
+        let mut byte = [0u8; 1];
+        let last = &mut conns[7];
+        last.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        assert!(
+            matches!(last.read(&mut byte), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+            "TCP ke-8 harus ditahan (diterima), bukan ditutup"
+        );
+        assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 8);
+        drop(pipes);
+    }
+
+    #[test]
+    fn ble_browse_lists_advertisers_and_stops_cleanly() {
+        let mut s = Side::new(loopback());
+        let fake = crate::testkit::FakeBle::new();
+        let other = fake.transport("lain");
+        s.net.attach_ble(fake.transport("sisi"));
+        let (tx, _rx) = mpsc::channel();
+        other.advertise(true, tx).expect("iklan lawan");
+        s.net.browse_ble(true).expect("browse");
+        let found = loop {
+            match next_net(&s.rx, WAIT) {
+                Some(NetEvent::BleFound(c)) => break c,
+                Some(_) => {}
+                None => panic!("kandidat BLE tidak datang"),
+            }
+        };
+        assert!(s.net.apply_ble_found(found.clone()));
+        assert!(
+            !s.net.apply_ble_found(found.clone()),
+            "kandidat sama = tak berubah"
+        );
+        let cands = s.net.candidates(&BTreeMap::new());
+        assert_eq!(cands.len(), 1);
+        assert_eq!(cands[0].source, CandidateSource::Ble);
+        assert_eq!(cands[0].ble_id.as_deref(), Some(found.id.as_str()));
+        assert!(cands[0].addresses.is_empty());
+        s.net.browse_ble(false).expect("berhenti");
+        assert!(s.net.candidates(&BTreeMap::new()).is_empty());
+        // Id yang bukan `ble://<id>` sah dibuang (spasi).
+        s.net.browse_ble(true).expect("browse lagi");
+        let bad = BleCandidate {
+            id: "ada spasi".into(),
+            name: "x".into(),
+            rssi: None,
+        };
+        assert!(!s.net.apply_ble_found(bad));
     }
 
     #[test]
