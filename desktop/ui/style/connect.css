@@ -1,1 +1,18 @@
-/* Gaya panel connect (diisi workstream pemilik). */
+/* Gaya panel connect (WS-53). */
+[data-panel="connect"] section[data-section] { border: 1px solid #8884; border-radius: 8px; padding: 8px 12px; margin: 0 0 12px; }
+[data-panel="connect"] section[data-section][hidden] { display: none; }
+[data-panel="connect"] h3 { margin: 0 0 6px; font-size: 1em; }
+[data-panel="connect"] [data-role="support"] { font-size: 0.85em; opacity: 0.75; margin: 0 0 6px; }
+[data-panel="connect"] [data-role="error"] { color: #c0392b; }
+[data-panel="connect"] [data-role="status"] { opacity: 0.85; }
+[data-panel="connect"] [hidden] { display: none; }
+[data-panel="connect"] label { display: inline-block; margin: 0 12px 6px 0; }
+[data-panel="connect"] input, [data-panel="connect"] select { font: inherit; }
+[data-panel="connect"] input[data-field="port"] { width: 6em; }
+[data-panel="connect"] button { font: inherit; margin-right: 6px; }
+[data-panel="connect"] ul { list-style: none; padding: 0; margin: 6px 0 0; }
+[data-panel="connect"] li { margin: 4px 0; }
+[data-panel="connect"] [data-step] { padding: 4px 0; border-top: 1px solid #8883; }
+[data-panel="connect"] [data-step][data-status="failed"] [data-role="result"] { color: #c0392b; }
+[data-panel="connect"] [data-step][data-status="ok"] [data-role="result"] { color: #1e8449; }
+[data-panel="connect"] [data-role="advice"] { opacity: 0.85; margin: 2px 0; }
