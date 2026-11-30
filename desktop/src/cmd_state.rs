@@ -223,7 +223,7 @@ pub(crate) mod testkit {
             Self::build(Box::new(f), true)
         }
 
-        /// Engine tiruan tanpa kait berbagi (WS-31 belum terpasang).
+        /// Engine tiruan tanpa kait berbagi (jalur `belum_tersedia`).
         pub fn without_sharing() -> Self {
             Self::build(Box::new(|_| Ok(Reply::Done)), false)
         }

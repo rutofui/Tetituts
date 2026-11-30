@@ -8,9 +8,9 @@
 //! - `paths`: 1..=10000 jalur absolut (<= 4096 karakter, tanpa `..`/NUL); `actions`: <= 10000 `ResolveAction`
 //!   (`entry` jalur relatif tanpa `..`/NUL; nama `rename` satu komponen tanpa pemisah/`.`/`..`/NUL, <= 255).
 //! - Hasil `files_send`: `Reply::Offer` -> `{ offer: "<32 hex>" }`.
-//! - Selama kait berbagi WS-31 belum terpasang (`Rt::sharing == false`, lihat titik pasang di
-//!   `runtime::start`), keenam perintah memancarkan Notice dan membalas `belum_tersedia` tanpa
-//!   memanggil engine: engine dengan `NoopHooks` membalas `Done` dan UI akan mengira berhasil.
+//! - Engine produksi selalu memasang kait berbagi WS-31 (TIKET T1), jadi `runtime::build`
+//!   menyalakan `Rt::sharing`. Penjaga `belum_tersedia` (Notice, tanpa memanggil engine) tetap
+//!   ada untuk `Rt` tanpa kait (runtime uji `Harness::without_sharing`).
 
 use crate::app_rt::Rt;
 use crate::cmd_state::{check_abs_path, done, invalid, unexpected};

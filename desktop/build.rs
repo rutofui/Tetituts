@@ -26,6 +26,12 @@ fn with_frontend_dist(existing: Option<&str>, dist: &str) -> String {
     let mut config: serde_json::Value = existing
         .map(|raw| serde_json::from_str(raw).expect("TAURI_CONFIG bukan JSON"))
         .unwrap_or_else(|| serde_json::json!({}));
+    // C-3: `IndexMut` serde_json panik dengan pesan generik pada non-objek.
+    let build_ok = config.get("build").is_none_or(serde_json::Value::is_object);
+    assert!(
+        config.is_object() && build_ok,
+        "TAURI_CONFIG harus objek JSON dan `build` (bila ada) objek: {config}"
+    );
     config["build"]["frontendDist"] = dist.into();
     config.to_string()
 }

@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
 use tauri::{App, Manager, WebviewWindow};
-use tetituts::engine::api::{AppState, EngineCommand, Reply};
+use tetituts::engine::api::{AppState, EngineCommand, Reply, Store};
 use tetituts::engine::net::{BackoffCfg, BindMode, NetTuning};
 use tetituts::engine::EngineEnv;
 use tetituts::identity::Identity;
@@ -244,6 +244,10 @@ fn two_runtimes_pair_connect_and_survive_restart() {
                 .filter(|c| !c.is_empty())
         });
         let sharing = other.rt().sharing;
+        assert!(
+            sharing,
+            "runtime produksi menyalakan berbagi (T1 + titik pasang WS-31)"
+        );
         assert_eq!(caps.contains(Caps::FILE_SEND), sharing, "{caps:?}");
         assert_eq!(caps.contains(Caps::FILE_RECEIVE), sharing, "{caps:?}");
     }
@@ -274,6 +278,31 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     });
     a.stop();
     b.stop();
+}
+
+/// C-2 (review-WS-40-ulang-2): `runtime::saved_receive_dir` menyalin aturan privat
+/// `effective_settings` engine. Tripwire: folder yang dipakai engine (dari settings.json
+/// tersimpan) == aturan desktop, untuk folder terisi dan string kosong.
+#[test]
+fn saved_receive_dir_matches_the_engine_rule() {
+    for chosen in ["pilihan", ""] {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = if chosen.is_empty() {
+            std::path::PathBuf::new()
+        } else {
+            tmp.path().join(chosen)
+        };
+        let saved = tetituts::engine::api::Settings::secure_defaults("a", 0, dir);
+        FileStore::new(tmp.path().join("config"))
+            .unwrap()
+            .save_settings(&saved)
+            .unwrap();
+        let node = Node::start("a", tmp.path(), Identity::generate().unwrap());
+        let cfg_receive = store::prepare_receive(&tmp.path().join("receive")).unwrap();
+        let want = runtime::saved_receive_dir(Some(saved)).unwrap_or(cfg_receive);
+        assert_eq!(node.state().settings.receive_dir, want, "{chosen:?}");
+        node.stop();
+    }
 }
 
 /// Bagian runtime/store tanpa bergantung pada badan `cmd_*`: `Rt::call` langsung.

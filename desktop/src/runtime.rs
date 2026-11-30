@@ -134,7 +134,10 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
         power,
         ble,
     };
-    let sharing = env.hooks.is_some();
+    // TITIK PASANG WS-31: engine selalu memasang kait berbagi (T1: produksi bila `env.hooks`
+    // kosong, atau kait uji), jadi perintah berbagi selalu diteruskan ke engine. `Rt` dengan
+    // `sharing: false` (Notice `belum_tersedia`) kini hanya dibuat oleh runtime uji.
+    let sharing = true;
     let (engine, events) = start_with(cfg, identity, adapters, store, env)?;
     let rt = Rt {
         engine,
@@ -255,6 +258,15 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
     }
 }
 
+/// Folder penerimaan untuk `start`: sama dengan engine, `settings.json` tersimpan menang
+/// atas bawaan profil (N-2). Lihat [`receive_or_notice`].
+pub fn receive_from_store(store: &FileStore, default: &Path) -> (PathBuf, Option<String>) {
+    receive_or_notice(
+        saved_receive_dir(store.load().ok().and_then(|p| p.settings)),
+        default,
+    )
+}
+
 /// Kode Notice folder penerimaan (khusus desktop, di luar `api::codes`).
 pub const NOTICE_RECEIVE_DIR: &str = "folder_penerimaan";
 
@@ -325,9 +337,7 @@ pub fn start<R: tauri::Runtime>(
     );
     std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
     let store = FileStore::new(&dirs.config).map_err(|e| format!("penyimpanan: {:?}", e.kind()))?;
-    // Folder yang sama dengan engine: settings.json menang atas bawaan profil (N-2).
-    let saved = saved_receive_dir(store.load().ok().and_then(|p| p.settings));
-    let (receive, receive_notice) = receive_or_notice(saved, &dirs.receive);
+    let (receive, receive_notice) = receive_from_store(&store, &dirs.receive);
     let dirs = ProfileDirs { receive, ..dirs };
     let identity = crate::store::keyring_identity(&profile.keyring_account())?;
     #[allow(unused_mut)]
@@ -345,20 +355,11 @@ pub fn start<R: tauri::Runtime>(
     let emit: Emit = Arc::new(move |name, payload| {
         let _ = emitter.emit(name, payload);
     });
-    // ---- TITIK PASANG WS-31 (satu-satunya tempat) ----
-    // Saat integrasi G3, ganti `None` dengan kait berbagi (KONTRAK WS-31, papan):
-    //   let settings = store.load().ok().and_then(|p| p.settings).unwrap_or_else(|| {
-    //       Settings::secure_defaults(cfg.name.clone(), cfg.port, cfg.receive_dir.clone())
-    //   });
-    //   Some(Box::new(tetituts::engine::sharing::Sharing::new(identity.fingerprint(), &cfg, &settings)))
-    // `Rt::sharing` = `hooks.is_some()`: selama `None`, keenam perintah berbagi membalas Notice
-    // + `belum_tersedia` tanpa memanggil engine (cmd_sharing.rs). Bila engine kelak memasang
-    // kaitnya sendiri (TIKET T1 WS-31), kait tetap harus dipasang di sini agar penanda menyala.
-    let sharing_hooks: Option<Box<dyn tetituts::engine::api::SharingHooks>> = None;
-    let env = EngineEnv {
-        hooks: sharing_hooks,
-        ..EngineEnv::default()
-    };
+    // ---- TITIK PASANG WS-31 ----
+    // Kait berbagi dipasang engine sendiri (TIKET T1, `start_with` saat `hooks` None) dengan
+    // settings efektif engine; desktop TIDAK memasang kait kedua. Penanda `Rt::sharing` di
+    // `build` mengikuti itu (tes penjaga: it_two_runtimes, caps FILE_* == `Rt::sharing`).
+    let env = EngineEnv::default();
     let (rt, bridge) = build(Parts {
         cfg,
         identity,
@@ -376,14 +377,13 @@ pub fn start<R: tauri::Runtime>(
             .unwrap_or_else(|e| e.into_inner())
             .push((NOTICE_RECEIVE_DIR, message));
     }
-    app.manage(rt);
-    let shower = app.clone();
     bridge
-        .on_pairing_prompt(Box::new(move || {
-            crate::tray::show_main(&shower, crate::tray::Raise::Prompt);
-        }))
+        .on_pairing_prompt(crate::tray::prompt_hook(crate::tray::main_window(app)))
         .spawn()
         .map_err(|e| format!("thread jembatan event: {e}"))?;
+    // C-4: `Rt` dikelola hanya bila jembatan hidup (penjaga `RunEvent::Reopen` di main.rs).
+    // `Bridge` memegang salinan `Rt` sendiri; `tray::on_state` memeriksa `TrayCtl`.
+    app.manage(rt);
     Ok(())
 }
 
@@ -490,6 +490,34 @@ mod tests {
         s.receive_dir = PathBuf::new();
         assert_eq!(saved_receive_dir(Some(s)), None, "kosong = bawaan profil");
         assert_eq!(saved_receive_dir(None), None, "belum ada settings.json");
+    }
+
+    /// C-2 (review-WS-40-ulang-2, mutan M5): `start` memeriksa folder dari settings.json,
+    /// bukan bawaan profil.
+    #[cfg(unix)]
+    #[test]
+    fn start_checks_the_saved_receive_dir_from_the_store() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let store = FileStore::new(d.path().join("config")).unwrap();
+        let default = d.path().join("bawaan");
+        let fresh = receive_from_store(&store, &default);
+        assert_eq!(fresh.1, None, "tanpa settings.json: bawaan disiapkan");
+        let locked = d.path().join("terkunci");
+        std::fs::create_dir(&locked).unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let saved = locked.join("pilihan");
+        store
+            .save_settings(&Settings::secure_defaults("A", 24832, saved.clone()))
+            .unwrap();
+        let (dir, notice) = receive_from_store(&store, &default);
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            dir, default,
+            "cfg tetap bawaan; engine memakai folder tersimpan"
+        );
+        let notice = notice.expect("folder tersimpan rusak = Notice");
+        assert!(notice.contains(&saved.display().to_string()), "{notice}");
     }
 
     #[cfg(unix)]

@@ -382,7 +382,7 @@ pub(crate) enum Raise {
 }
 
 /// Operasi jendela untuk [`raise`]; tes memakai perekam (MockRuntime tidak melacak visibilitas).
-trait Surface {
+pub(crate) trait Surface {
     fn show(&self);
     fn unminimize(&self);
     fn set_focus(&self);
@@ -420,11 +420,33 @@ fn raise(w: &impl Surface, why: Raise) {
 /// Munculkan dan fokuskan jendela utama (menu Tampilkan/Izinkan pemasangan, prompt
 /// pairing, klik ikon Dock). `false` bila jendela utama tidak ada.
 pub(crate) fn show_main<R: Runtime>(app: &AppHandle<R>, why: Raise) -> bool {
-    let Some(w) = app.get_webview_window(MAIN_LABEL) else {
+    show_found(app.get_webview_window(MAIN_LABEL), why)
+}
+
+fn show_found(found: Option<impl Surface>, why: Raise) -> bool {
+    let Some(w) = found else {
         return false;
     };
     raise(&w, why);
     true
+}
+
+/// Kait prompt pairing untuk jembatan: jendela dari `find` (nyata: jendela utama) dimunculkan
+/// dengan `Raise::Prompt` (Dock memantul). Tes memberi `find` berupa perekam.
+pub(crate) fn prompt_hook<S: Surface>(
+    find: impl Fn() -> Option<S> + Send + 'static,
+) -> crate::runtime::PromptHook {
+    Box::new(move || {
+        show_found(find(), Raise::Prompt);
+    })
+}
+
+/// Pencari jendela utama untuk [`prompt_hook`].
+pub(crate) fn main_window<R: Runtime>(
+    app: &AppHandle<R>,
+) -> impl Fn() -> Option<tauri::WebviewWindow<R>> + Send + 'static {
+    let app = app.clone();
+    move || app.get_webview_window(MAIN_LABEL)
 }
 
 /// Menu yang memunculkan jendela utama: "Izinkan pemasangan" juga, agar hitung mundur dan
@@ -689,20 +711,28 @@ mod tests {
         assert_eq!(h.webview_windows().len(), 1);
     }
 
-    #[derive(Default)]
-    struct Recorder(std::cell::RefCell<Vec<&'static str>>);
+    #[derive(Clone, Default)]
+    struct Recorder(std::sync::Arc<Mutex<Vec<&'static str>>>);
+    impl Recorder {
+        fn ops(&self) -> Vec<&'static str> {
+            self.0.lock().unwrap().clone()
+        }
+        fn push(&self, op: &'static str) {
+            self.0.lock().unwrap().push(op);
+        }
+    }
     impl Surface for Recorder {
         fn show(&self) {
-            self.0.borrow_mut().push("show");
+            self.push("show");
         }
         fn unminimize(&self) {
-            self.0.borrow_mut().push("unminimize");
+            self.push("unminimize");
         }
         fn set_focus(&self) {
-            self.0.borrow_mut().push("focus");
+            self.push("focus");
         }
         fn request_attention(&self) {
-            self.0.borrow_mut().push("attention");
+            self.push("attention");
         }
     }
 
@@ -710,13 +740,23 @@ mod tests {
     fn raise_restores_before_focusing_and_prompts_ask_for_attention() {
         let user = Recorder::default();
         raise(&user, Raise::User);
-        assert_eq!(*user.0.borrow(), ["show", "unminimize", "focus"]);
+        assert_eq!(user.ops(), ["show", "unminimize", "focus"]);
         let prompt = Recorder::default();
         raise(&prompt, Raise::Prompt);
-        assert_eq!(
-            *prompt.0.borrow(),
-            ["show", "unminimize", "focus", "attention"]
-        );
+        assert_eq!(prompt.ops(), ["show", "unminimize", "focus", "attention"]);
+    }
+
+    /// C-1 (review-WS-40-ulang-2): kait prompt yang dipasang `runtime::start` memunculkan
+    /// jendela lewat jalur nyata (`show_found` -> `raise`) dan meminta perhatian.
+    #[test]
+    fn prompt_hook_raises_the_found_window_and_asks_for_attention() {
+        let w = Recorder::default();
+        let found = w.clone();
+        let mut hook = prompt_hook(move || Some(found.clone()));
+        hook();
+        assert_eq!(w.ops(), ["show", "unminimize", "focus", "attention"]);
+        let mut none = prompt_hook(|| None::<Recorder>);
+        none();
     }
 
     #[test]

@@ -23,15 +23,16 @@ use std::time::{Duration, Instant};
 use tetituts::broadcast::Mode;
 use tetituts::engine::api::{
     ClipboardStatus, EngineCommand as Cmd, EngineEvent, EntryAction, EntryOutcomeView, EntryResult,
-    FocusMode, FocusTarget, LayoutDoc, Reply, Settings, TransferDirection, TransferState,
-    TransferView,
+    FocusMode, FocusTarget, FocusView, HookCtx, LayoutDoc, Reply, Settings, TransferDirection,
+    TransferState, TransferView,
 };
 use tetituts::identity::Identity;
 use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{Captured, ClipContent};
-use tetituts::proto::{DeviceId, Limits, OfferId, Perms};
+use tetituts::proto::{DeviceId, LeasePurpose, Limits, Message, OfferId, Perms};
 use tetituts::testkit::net::*;
+use tetituts::transport::Connection;
 
 /// Jendela pendek untuk menegaskan sesuatu TIDAK terjadi.
 const QUIET: Duration = Duration::from_millis(900);
@@ -538,7 +539,6 @@ fn file_target_to_hub_is_byte_exact_and_direct() {
 }
 
 #[test]
-#[ignore = "menunggu TIKET mod.rs T4 (papan): require_live menolak SendFiles ke peer yang hanya ada di roster"]
 fn file_target_to_target_is_relayed_by_the_hub() {
     let r = Rig::new();
     r.auto_accept_all();
@@ -665,7 +665,6 @@ fn control_session_switch_mid_transfer_resumes_at_positive_offset() {
 }
 
 #[test]
-#[ignore = "menunggu TIKET mod.rs T5 (papan): kait tidak diberi tahu SetPerms/Forget untuk peer yang sedang terputus"]
 fn permission_revoked_while_suspended_cleans_staging() {
     let r = Rig::new();
     r.auto_accept_all();
@@ -1068,6 +1067,87 @@ fn nfd_file_name_is_received_as_nfc() {
     assert_same_file(&src, &recv_dir(&r.b).join(nfc));
 }
 
+// ------------------------------------------------------------------ jalur produksi (T1/T2)
+
+/// Tanpa `PeerOpts::sharing()`/`hooks`: engine memasang kait berbaginya sendiri, jalur
+/// yang sama dengan `engine::start` (T1). Clipboard dan berkas mengalir, dan transfer
+/// terlihat di `AppState` engine penuh (T2), bukan hanya di `State` parsial kait.
+#[test]
+fn production_engine_without_explicit_hooks_shares_clipboard_and_files() {
+    let r = Rig::with(|_, o| PeerOpts {
+        sharing: false,
+        ..o
+    });
+    r.auto_accept_all();
+    r.a.clipboard.external_set_text("jalur produksi");
+    settle(&r.a);
+    r.focus(&r.b);
+    wait_clip(&r.b, text("jalur produksi"));
+    let src = write_file(r.scratch.path(), "produksi.bin", 200_000, 23);
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    wait_done(&r.a, offer);
+    r.b.expect_state("transfer Done di AppState engine B", |s| {
+        s.transfers
+            .iter()
+            .any(|t| t.offer == offer && is_done(&t.state))
+    });
+    assert_same_file(&src, &recv_dir(&r.b).join("produksi.bin"));
+}
+
+// ------------------------------------------------------------------ T3: Hello ke kait
+
+/// Kait yang mencatat `Hello` yang diteruskan engine: (peer, nama).
+struct HelloProbe(std::sync::Arc<std::sync::Mutex<Vec<(DeviceId, String)>>>);
+
+impl tetituts::engine::api::SharingHooks for HelloProbe {
+    fn on_message(&mut self, _: &mut HookCtx<'_>, peer: DeviceId, msg: &Message) {
+        if let Message::Hello { name, .. } = msg {
+            self.0.lock().unwrap().push((peer, name.clone()));
+        }
+    }
+    fn on_command(&mut self, _: &mut HookCtx<'_>, _: &Cmd) {}
+    fn on_focus_changed(&mut self, _: &mut HookCtx<'_>, _: FocusView, _: FocusView) {}
+    fn on_target_lease_changed(
+        &mut self,
+        _: &mut HookCtx<'_>,
+        _: Option<(DeviceId, LeasePurpose)>,
+    ) {
+    }
+    fn on_peer_gone(&mut self, _: &mut HookCtx<'_>, _: DeviceId) {}
+    fn on_data_connection(&mut self, _: &mut HookCtx<'_>, _: DeviceId, _: OfferId, _: Connection) {}
+    fn on_job(&mut self, _: &mut HookCtx<'_>, _: Box<dyn std::any::Any + Send>) {}
+    fn tick(&mut self, _: &mut HookCtx<'_>, _: Instant) {}
+}
+
+/// T3: setelah sesi naik, kait menerima `Hello` lawan (nama, caps, peran pengendali)
+/// yang sebelumnya ditelan engine.
+#[test]
+fn engine_forwards_the_peer_hello_to_the_sharing_hook() {
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let a = TestPeer::start(PeerOpts::new("hub").hooks(HelloProbe(log.clone())));
+    let b = TestPeer::start(PeerOpts::new("tujuan-hello"));
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            via: None,
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            make_controller: true,
+        },
+    );
+    wait_session(&a, &b);
+    assert!(
+        poll_until(WAIT, || log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(p, n)| *p == b.id && n == "tujuan-hello")),
+        "kait tidak melihat Hello B: {:?}",
+        log.lock().unwrap()
+    );
+}
+
 // ------------------------------------------------------------------ 1 GiB (hanya konduktor)
 
 /// Jalankan eksplisit: `cargo test --test engine_sharing -- --ignored one_gib`.
@@ -1098,7 +1178,7 @@ fn one_gib_transfer_hash_matches_source() {
 
 /// B-1: relay yang konfliknya dijawab > 30 s tidak boleh dibunuh pengawas `DATA_WAIT`.
 #[test]
-#[ignore = "menunggu TIKET T4 (mod.rs SendFiles ke peer roster); lama >30 s"]
+#[ignore = "lama ±35 s: jalankan dengan --include-ignored"]
 fn relay_with_conflict_answered_after_32s_still_completes() {
     let r = Rig::new();
     r.auto_accept_all();
@@ -1132,7 +1212,6 @@ fn relay_with_conflict_answered_after_32s_still_completes() {
 /// dan membersihkan staging hub. (Pelepasan isi clipboard asal peer tidak diuji: tidak ada
 /// pengamat di testkit untuk "isi dilepas".)
 #[test]
-#[ignore = "menunggu TIKET T5 (engine meneruskan Forget/SetPerms ke kait)"]
 fn forget_of_a_connected_sender_cancels_transfer_and_cleans_hub_staging() {
     let r = Rig::new();
     r.auto_accept_all();

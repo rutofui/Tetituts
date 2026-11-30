@@ -425,9 +425,13 @@ pub fn start_with(
 
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let os_status = permissions.status();
-    let sharing = env.hooks.is_some();
-    let hooks = env.hooks.unwrap_or_else(|| Box::new(NoopHooks));
+    // T1: produksi memasang kait berbagi WS-31 (tes tetap boleh mengganti lewat env).
+    let sharing = true;
+    let hooks = env
+        .hooks
+        .unwrap_or_else(|| Box::new(sharing::Sharing::new(id, &cfg, &settings)));
     let mut core = Core {
+        share: None,
         cfg,
         env_takeover_pause: env.takeover_pause,
         id,
@@ -708,6 +712,8 @@ const JOIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// Seluruh state aktor kecuali kait.
 pub(crate) struct Core {
+    /// T2: tampilan berbagi terakhir dari kait (`transfers`, `clipboard`).
+    pub share: Option<(Vec<api::TransferView>, api::ClipboardView)>,
     pub cfg: EngineConfig,
     pub env_takeover_pause: Duration,
     pub id: DeviceId,
@@ -852,6 +858,12 @@ impl HookHost for HostView<'_> {
         Some(self.core.net.route_class(peer).unwrap_or(live.class))
     }
     fn emit(&mut self, ev: EngineEvent) {
+        // T2: `State` dari kait = tampilan parsial; masuk snapshot engine, bukan ke UI.
+        if let EngineEvent::State(st) = ev {
+            self.core.share = Some((st.transfers, st.clipboard));
+            self.core.snapshot.mark();
+            return;
+        }
         if self.first_offer.is_none() {
             if let EngineEvent::Transfer { offer, .. } = &ev {
                 self.first_offer = Some(*offer);
@@ -1670,6 +1682,8 @@ impl Engine {
             .store
             .save_peers(&remaining)
             .map_err(|e| storage_err(&e))?;
+        // T5: kait membatalkan transfer + melepas clipboard sebelum keadaan peer dibuang.
+        self.forward_to_hooks(&Cmd::Forget { peer });
         self.core.trust.remove(&peer);
         self.remove_peer_state(peer, ByeReason::Revoked);
         Ok(Reply::Done)
@@ -1725,6 +1739,8 @@ impl Engine {
                 why: EndReason::Revoked,
             });
         }
+        // T5: kait membaca ulang izin (peer tersambung maupun terputus).
+        self.forward_to_hooks(&Cmd::SetPerms { peer, perms });
         // Roster tujuan memuat `files_receive` hub dari izin ini.
         self.core.peers_dirty = true;
         self.dirty();
@@ -1923,7 +1939,10 @@ impl Engine {
                 if paths.is_empty() {
                     return Err(invalid("tidak ada berkas untuk dikirim"));
                 }
-                self.require_live(peer)?;
+                // T4: peer yang hanya ada di roster hub = zona drop B -> C lewat hub.
+                if !self.core.roster.iter().any(|r| r.id == *peer) {
+                    self.require_live(peer)?;
+                }
             }
             Cmd::AnswerTransfer { .. }
             | Cmd::ResolveTransfer { .. }
@@ -2652,6 +2671,16 @@ impl Engine {
             self.ctl_cmd(CtlCmd::PeerUp(up));
             self.tgt_cmd(TgtCmd::PeerUp { peer, gen, mux });
         }
+        // T3: kait melihat Hello lawan (nama, caps, peran pengendali).
+        if let Some(msg) = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.last_hello.as_ref())
+            .map(HelloInfo::to_message)
+        {
+            self.call_hooks(|h, cx| h.on_message(cx, peer, &msg));
+        }
         self.core.peers_dirty = true;
         self.push_layout();
         self.update_power_guard();
@@ -3151,8 +3180,14 @@ impl Engine {
         st.candidates = candidates;
         st.focus = focus_state(&self.core.focus, self.core.broadcast.as_ref());
         st.controlled_by = self.core.controlled_by;
-        // `transfers` dan `clipboard.status` diisi subsistem berbagi (WS-31); kait
-        // belum punya jalur ke snapshot (lihat laporan WS-30 F1).
+        // T2: `transfers` dan `clipboard` dari kait WS-31; `paused` tetap dari settings.
+        if let Some((t, c)) = &self.core.share {
+            st.transfers = t.clone();
+            st.clipboard = api::ClipboardView {
+                paused: st.clipboard.paused,
+                ..c.clone()
+            };
+        }
         st.layout = layout;
         st.pairing = pairing;
         st.support = self.core.cfg.support.clone();

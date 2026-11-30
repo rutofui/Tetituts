@@ -56,8 +56,9 @@ pub struct Rt {
     pub emit: Emit,
     /// Direktori profil (config) tempat `peers.json`, `settings.json`, `layout.json`.
     pub profile_dir: PathBuf,
-    /// Kait berbagi (WS-31) terpasang di engine. `false` = keenam perintah berbagi
-    /// membalas Notice + galat `belum_tersedia` tanpa memanggil engine (`cmd_sharing`).
+    /// Kait berbagi (WS-31) terpasang di engine; `runtime::build` selalu `true` (T1).
+    /// `false` (hanya runtime uji) = keenam perintah berbagi membalas Notice + galat
+    /// `belum_tersedia` tanpa memanggil engine (`cmd_sharing`).
     pub sharing: bool,
     /// Notice dari `runtime::start` (mis. folder penerimaan tak dapat dipakai). Dipancarkan
     /// saat webview pertama memanggil `app_state`: event sebelum halaman dimuat hilang.

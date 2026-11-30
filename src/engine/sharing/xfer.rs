@@ -3394,6 +3394,24 @@ mod tests {
         assert_eq!(sweep_orphans(&books, &bersama, ME), 0);
         assert!(dest.join(other).exists());
         assert!(palsu.exists() && std::fs::symlink_metadata(&path).is_err());
+
+        // C-1 (review-WS-31-ulang-2): `Tetituts` diganti symlink ke direktori lain yang
+        // berisi staging bernama sama dengan yang tercatat; sapuan tidak mengikutinya.
+        let before = staging_names(&dest);
+        let st2 = ".tetituts-7777777777777777777777777777777a";
+        std::fs::create_dir(dest.join(st2)).unwrap();
+        note_new_staging(&books, &bersama, ME, &dest, &before);
+        std::fs::rename(&dest, bersama.join("asli")).unwrap();
+        let lain = base.join("lain");
+        std::fs::create_dir_all(lain.join(st2)).unwrap();
+        symlink(&lain, &dest).unwrap();
+        assert_eq!(
+            sweep_orphans(&books, &bersama, ME),
+            0,
+            "sapuan mengikuti symlink `Tetituts`"
+        );
+        assert!(lain.join(st2).exists());
+        assert!(bersama.join("asli").join(st2).exists());
     }
 
     #[test]
