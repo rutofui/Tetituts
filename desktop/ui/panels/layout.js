@@ -168,7 +168,9 @@ export function mount(root, ctx) {
     );
     // Baris yang terfokus hilang: jatuh ke tombol baki pertama, atau Terapkan bila baki kosong.
     if (trayKey !== null) (trayBtns[trayKey] ?? Object.values(trayBtns)[0] ?? bApply).focus?.();
-    for (const b of [bApply, bCancel]) { if (busy) b.setAttribute("disabled", ""); else b.removeAttribute("disabled"); }
+    // aria-disabled, bukan disabled: tombol terfokus yang di-disable menjatuhkan fokus ke body. Klik saat
+    // busy ditolak oleh guard di handler.
+    for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", busy ? "true" : "false");
   }
 
   function trayRow(key, attrs, label, onPlace) {

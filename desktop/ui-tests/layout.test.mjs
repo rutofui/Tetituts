@@ -413,6 +413,30 @@ test("Tempatkan ditolak dan tombolnya nonaktif selama Terapkan berjalan", async 
   m.panel.unmount();
 });
 
+test("Terapkan/Batal saat sibuk: aria-disabled (bukan atribut disabled), klik tidak memanggil apa pun", async () => {
+  const done = deferred();
+  let calls = 0;
+  const m = await boot({ reply: twoDevs(), handlers: { layout_apply: (a) => { calls++; return done.p.then(() => ({ doc: a.doc, routes: [], conflicts: [] })); } } });
+  up(m);
+  const apply = button(m.root, "apply"), cancel = button(m.root, "cancel");
+  assert.ok(apply.getAttribute("aria-disabled") === "false", "aktif sebelum Terapkan");
+  apply.click();
+  for (const b of [apply, cancel]) {
+    assert.ok(!b.hasAttribute("disabled"), "tanpa atribut disabled (fokus tidak jatuh ke body)");
+    assert.ok(b.getAttribute("aria-disabled") === "true", "aria-disabled saat sibuk");
+  }
+  const before = statusText(m.root);
+  apply.click();
+  cancel.click();
+  assert.ok(calls === 1, "Terapkan kedua tidak memanggil layout_apply");
+  assert.ok(card(m.root, "self", "a").getAttribute("data-y") === "-10", "Batal tidak mengembalikan draf");
+  assert.ok(statusText(m.root) === before, "Batal tidak mengubah status");
+  done.resolve();
+  await tick();
+  for (const b of [apply, cancel]) assert.ok(b.getAttribute("aria-disabled") === "false", "aktif lagi");
+  m.panel.unmount();
+});
+
 test("fokus kartu bertahan setelah event layout_preview dan update(state)", async () => {
   const proto = Element.prototype;
   const had = Object.hasOwn(proto, "focus");

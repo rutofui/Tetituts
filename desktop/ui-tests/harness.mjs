@@ -12,11 +12,16 @@ export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast
 export class Element {
   constructor(tag = "div", doc = null) {
     this.tagName = tag.toUpperCase();
-    this.ownerDocument = doc;
+    // Tautan balik tidak enumerable: asersi gagal atas elemen tidak menelusuri seluruh pohon/dokumen
+    // (diff Myers Node membengkak ~8·N² byte; pernah memicu kode 97).
+    const hide = { writable: true, configurable: true, enumerable: false };
+    Object.defineProperties(this, {
+      ownerDocument: { ...hide, value: doc },
+      parent: { ...hide, value: null },
+      listeners: { ...hide, value: new Map() },
+    });
     this.attrs = new Map();
     this.children = [];
-    this.parent = null;
-    this.listeners = new Map();
     this.textContent = "";
     this.style = {};
     this.dataset = {};

@@ -1,6 +1,7 @@
 /* Gaya panel layout (WS-51). Status tidak hanya lewat warna: garis putus = offline, lencana teks. */
 [data-panel="layout"] .layout-toolbar { display: flex; gap: 8px; margin: 8px 0; }
 [data-panel="layout"] button { font: inherit; padding: 4px 10px; cursor: pointer; }
+[data-panel="layout"] button[aria-disabled="true"] { opacity: 0.5; cursor: not-allowed; }
 [data-panel="layout"] [data-status][data-error] { font-weight: 600; }
 [data-panel="layout"] [data-status][data-error]::before { content: "Peringatan: "; }
 .layout-map { position: relative; width: 100%; height: 420px; overflow: hidden; border: 1px solid #8886; border-radius: 8px; background: #8881; touch-action: none; user-select: none; }

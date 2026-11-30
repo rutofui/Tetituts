@@ -565,6 +565,19 @@ test("m-7: Escape = Tidak cocok sebelum menunggu hasil", async () => {
   assert.equal(cmds(m, "pairing_confirm").length, 1);
 });
 
+test("m-R1: within() menelusuri parentNode (DOM nyata): Escape dari anak dialog = Tidak cocok sekali", async () => {
+  const m = await open();
+  m.ipc.emit(PAIRING, prompt());
+  // Simpul DOM-nyata tanpa `parent` harness: hanya jalur parentNode yang mencapai dialog.
+  m.root.ownerDocument.activeElement = { parentNode: q(m, '[role="dialog"]') };
+  const e = ESC(); m.root.ownerDocument.dispatch("keydown", e);
+  await tick();
+  assert.ok(e.flag.p === true, "Escape ditangani");
+  const c = cmds(m, "pairing_confirm");
+  assert.ok(c.length === 1, "pairing_confirm tepat sekali");
+  assert.ok(c[0].args.accept === false, "accept=false");
+});
+
 test("m-7: setelah Cocok ada tombol Tutup lokal dan Escape menutup tanpa kirim lagi", async () => {
   const m = await open();
   await remount(m, base(), { pairing_confirm: () => new Promise(() => {}) });

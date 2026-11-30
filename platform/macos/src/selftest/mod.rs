@@ -282,17 +282,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn skeleton_modes_fail_with_not_implemented() {
-        let dir = scratch("skeleton");
-        for m in [Mode::Input, Mode::Capture, Mode::Clipboard] {
-            let path = dir.join(format!("{}.json", m.as_str()));
-            assert_eq!(run(m, &path), 1);
-            let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-            assert_eq!(v["mode"], m.as_str());
-            assert_eq!(v["actions"][0]["status"], "fail");
-            assert_eq!(v["actions"][0]["detail"], "belum diimplementasikan");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
+    // `skeleton_modes_fail_with_not_implemented` dihapus (TUGAS-MERGE G2): ketiga mode sudah diisi
+    // (Input/Capture oleh WS-20, Clipboard oleh WS-21), jadi tidak ada mode kerangka tersisa. Menjalankan
+    // `run()` di tes unit akan menyentuh input/clipboard pengguna nyata; uji mode-mode itu ada di
+    // selftest/{input,clipboard}.rs dan tests/.
 }

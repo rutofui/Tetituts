@@ -438,5 +438,32 @@ mod system_clipboard {
             assert_eq!(r.actions.len(), 12, "{names:?}");
             assert_eq!(Snapshot::take(Some(&b.name)), before);
         }
+
+        /// C-1 (review-WS-21-ulang-1): `run_on` memeriksa isi tak terbaca SEBELUM Guard, lalu
+        /// berhenti tanpa menyentuh pasteboard. Cabang pasteboard umum (`name.is_none()`) tidak
+        /// dites karena akan menyentuh clipboard pengguna.
+        #[test]
+        fn system_unreadable_content_is_left_intact() {
+            let b = Board::new();
+            // Tipe dideklarasikan tanpa pemilik/data: dataForType -> nil (mirip promise yang gagal).
+            let t0 = autoreleasepool(|_| {
+                let pb = b.pb();
+                let types = NSArray::from_retained_slice(&[NSString::from_str("com.example.lazy")]);
+                let n: isize = unsafe {
+                    msg_send![&*pb, declareTypes: &*types, owner: std::ptr::null::<objc2::runtime::AnyObject>()]
+                };
+                n
+            });
+            let mut r = Report::new("clipboard");
+            run_on(&mut r, Some(&b.name));
+            assert_eq!(
+                autoreleasepool(|_| b.pb().changeCount()),
+                t0,
+                "pasteboard disentuh"
+            );
+            assert_eq!(r.actions.len(), 1);
+            assert_eq!(r.actions[0].name, "clipboard-access");
+            assert_eq!(r.actions[0].status, Status::Fail);
+        }
     }
 }
