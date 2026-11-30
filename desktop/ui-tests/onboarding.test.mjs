@@ -1,0 +1,187 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { UI_DIR, Element, mountPanel, readRawFixtures } from "./harness.mjs";
+
+const tick = () => new Promise((r) => setImmediate(r));
+const row = (m, k) => m.root.querySelector(`[data-perm="${k}"]`);
+const stateText = (m, k) => row(m, k).querySelector('[data-role="state"]').textContent;
+const btn = (m, k) => row(m, k).querySelector('[data-action="request"]');
+const summary = (m) => m.root.querySelector('[data-role="summary"]').textContent;
+const message = (m) => m.root.querySelector('[role="status"]').textContent;
+
+async function mounted(raw = readRawFixtures()) {
+  const m = await mountPanel("onboarding", { raw });
+  m.panel.update(raw.state);
+  return m;
+}
+
+test("render: enam izin dengan teks status benar", async () => {
+  const m = await mounted();
+  assert.equal(m.root.querySelectorAll("li").length, 6);
+  const want = { post_events: "Diizinkan", listen_events: "Diizinkan", accessibility: "Belum diizinkan", local_network: "Diizinkan", bluetooth: "Belum ditanyakan", pasteboard: "Tidak berlaku di sistem ini" };
+  for (const [k, t] of Object.entries(want)) assert.equal(stateText(m, k), t, k);
+  assert.equal(row(m, "accessibility").querySelector('[data-state]').getAttribute("data-state"), "denied");
+  assert.equal(summary(m), "2 izin perlu perhatian");
+});
+
+test("tombol sesuai status dan memanggil request persis", async () => {
+  const m = await mounted();
+  assert.equal(btn(m, "accessibility").textContent, "Izinkan");
+  assert.equal(btn(m, "bluetooth").textContent, "Minta izin");
+  for (const k of ["post_events", "listen_events", "local_network", "pasteboard"]) assert.ok(btn(m, k) === null, `${k}: tanpa tombol`);
+  btn(m, "accessibility").click();
+  btn(m, "bluetooth").click();
+  await tick();
+  const c = m.ipc.calls();
+  assert.deepEqual(c, [
+    { cmd: "os_permissions_request", args: { which: "accessibility" } },
+    { cmd: "os_permissions_request", args: { which: "bluetooth" } },
+  ]);
+});
+
+test("request ditolak: pesan tampil, tidak crash", async () => {
+  const m = await mounted();
+  btn(m, "bluetooth").click();
+  await tick();
+  assert.match(message(m), /belum tersedia/);
+});
+
+test("Periksa ulang memanggil status dan merender hasil", async () => {
+  const raw = readRawFixtures();
+  const all = Object.fromEntries(Object.keys(raw.state.os_permissions).map((k) => [k, "granted"]));
+  const m = await mountPanel("onboarding", { raw });
+  m.ipc.useFake({ state: raw.state, handlers: { os_permissions_status: () => all } });
+  m.panel.update(raw.state);
+  m.root.querySelector('[data-action="recheck"]').click();
+  await tick();
+  assert.deepEqual(m.ipc.calls(), [{ cmd: "os_permissions_status", args: undefined }]);
+  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  assert.equal(stateText(m, "accessibility"), "Diizinkan");
+  assert.ok(btn(m, "accessibility") === null, "accessibility: tanpa tombol");
+});
+
+test("Periksa ulang belum_tersedia: pesan tampil, tampilan lama tetap", async () => {
+  const m = await mounted();
+  m.root.querySelector('[data-action="recheck"]').click();
+  await tick();
+  assert.match(message(m), /belum tersedia/);
+  assert.equal(stateText(m, "accessibility"), "Belum diizinkan");
+});
+
+test("state null aman; update berulang tidak menggandakan baris; mount tanpa panggilan", async () => {
+  const raw = readRawFixtures();
+  const m = await mountPanel("onboarding", { raw });
+  assert.equal(m.root.querySelectorAll("li").length, 0);
+  m.panel.update(null);
+  m.panel.update({});
+  assert.equal(m.root.querySelectorAll("li").length, 0);
+  m.panel.update(raw.state);
+  m.panel.update(raw.state);
+  m.panel.update(raw.state);
+  assert.equal(m.root.querySelectorAll("li").length, 6);
+  assert.equal(m.root.querySelectorAll("button").length, 3);
+  await tick();
+  assert.deepEqual(m.ipc.calls(), []);
+});
+
+test("unknown/nilai asing: informasi + penjelasan, tanpa tombol, tidak dihitung", async () => {
+  const raw = structuredClone(readRawFixtures());
+  for (const k of Object.keys(raw.state.os_permissions)) raw.state.os_permissions[k] = "granted";
+  raw.state.os_permissions.local_network = "unknown";
+  raw.state.os_permissions.bluetooth = "aneh";
+  raw.state.os_permissions.pasteboard = "toString"; // n-N6: properti warisan bukan status
+  const m = await mounted(raw);
+  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  for (const k of ["local_network", "bluetooth", "pasteboard"]) {
+    assert.equal(stateText(m, k), "Tidak diketahui", k);
+    assert.ok(btn(m, k) === null, `${k}: tanpa tombol`);
+    assert.match(row(m, k).querySelector('[data-role="note"]').textContent, /tidak dapat diperiksa otomatis/);
+  }
+  assert.equal(m.root.querySelectorAll('[data-action="request"]').length, 0);
+});
+
+test("fokus tombol izin dipulihkan saat state berubah", async () => {
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  try {
+    const raw = structuredClone(readRawFixtures());
+    const m = await mounted(raw);
+    const old = btn(m, "bluetooth");
+    old.closest = (sel) => (sel === "[data-perm]" ? row(m, "bluetooth") : null);
+    m.root.ownerDocument.activeElement = old;
+    focused.length = 0;
+    const ns = structuredClone(raw.state);
+    ns.os_permissions.accessibility = "granted";
+    m.panel.update(ns);
+    const fresh = btn(m, "bluetooth");
+    assert.ok(fresh !== old, "tombol dibangun ulang");
+    assert.ok(focused.length === 1 && focused[0] === fresh, "fokus ke tombol baru");
+    m.panel.unmount();
+  } finally { delete Element.prototype.focus; }
+});
+
+test("update dengan os_permissions sama tidak merender ulang", async () => {
+  const raw = readRawFixtures();
+  const m = await mounted(raw);
+  const b = btn(m, "bluetooth");
+  m.panel.update(structuredClone(raw.state));
+  assert.ok(btn(m, "bluetooth") === b, "tombol tidak boleh dibangun ulang");
+});
+
+test("hasil Periksa ulang bertahan sampai os_permissions di state berubah", async () => {
+  const raw = readRawFixtures();
+  const all = Object.fromEntries(Object.keys(raw.state.os_permissions).map((k) => [k, "granted"]));
+  const m = await mountPanel("onboarding", { raw });
+  m.ipc.useFake({ state: raw.state, handlers: { os_permissions_status: () => all } });
+  m.panel.update(raw.state);
+  m.root.querySelector('[data-action="recheck"]').click();
+  await tick();
+  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  m.panel.update(structuredClone(raw.state)); // isi sama, referensi beda
+  assert.equal(summary(m), "Semua izin yang dibutuhkan sudah diberikan");
+  assert.equal(stateText(m, "accessibility"), "Diizinkan");
+  const other = structuredClone(raw.state);
+  other.os_permissions.accessibility = "granted";
+  other.os_permissions.bluetooth = "denied";
+  m.panel.update(other);
+  assert.equal(stateText(m, "bluetooth"), "Belum diizinkan");
+  assert.equal(summary(m), "1 izin perlu perhatian");
+  m.panel.update(structuredClone(raw.state)); // kembali ke state lama: mengikuti state
+  assert.equal(stateText(m, "accessibility"), "Belum diizinkan");
+});
+
+test("teks UI memakai 'pemasangan', bukan 'pairing'", () => {
+  const src = fs.readFileSync(path.join(UI_DIR, "panels", "onboarding.js"), "utf8");
+  assert.ok(!/pairing/i.test(src));
+});
+
+test("unmount bersih: aksi async selesai setelah unmount tidak melempar", async () => {
+  const raw = readRawFixtures();
+  const m = await mountPanel("onboarding", { raw });
+  let release;
+  m.ipc.useFake({ state: raw.state, handlers: { os_permissions_status: () => new Promise((r) => { release = r; }), os_permissions_request: () => Promise.reject({ code: "x", message: "gagal" }) } });
+  m.panel.update(raw.state);
+  m.root.querySelector('[data-action="recheck"]').click();
+  btn(m, "bluetooth").click();
+  m.panel.unmount();
+  release(raw.state.os_permissions);
+  await tick();
+  assert.equal(m.root.querySelectorAll("li").length, 0);
+});
+
+test("aria: status polite dan aria-label tombol menyebut izin", async () => {
+  const m = await mounted();
+  const st = m.root.querySelector('[role="status"]');
+  assert.equal(st.getAttribute("aria-live"), "polite");
+  assert.equal(m.root.querySelector('[data-role="summary"]').getAttribute("aria-live"), "polite");
+  assert.equal(btn(m, "accessibility").getAttribute("aria-label"), "Izinkan Aksesibilitas");
+  assert.equal(btn(m, "bluetooth").getAttribute("aria-label"), "Minta izin Bluetooth");
+  for (const b of m.root.querySelectorAll("button")) assert.equal(b.getAttribute("type"), "button");
+});
+
+test("onboarding.js tanpa string global Tauri", () => {
+  const src = fs.readFileSync(path.join(UI_DIR, "panels", "onboarding.js"), "utf8");
+  assert.ok(!src.includes("__TAURI__"));
+});

@@ -1,1 +1,27 @@
-/* Gaya panel devices (diisi workstream pemilik). */
+/* Gaya panel devices. */
+.dev-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.dev-peer, .dev-cand { border: 1px solid #8886; border-radius: 8px; padding: 10px; display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; }
+.dev-badge { border: 1px solid #8886; border-radius: 10px; padding: 0 8px; font-size: 0.85em; }
+.dev-error { color: #b3261e; }
+.dev-hint { font-size: 0.9em; opacity: 0.85; }
+.dev-hint[hidden] { display: none; }
+.dev-status { min-height: 1.2em; }
+.dev-actions { display: flex; gap: 6px; flex-wrap: wrap; width: 100%; }
+.dev-perms, .dev-options { width: 100%; border: 1px solid #8884; border-radius: 6px; }
+.dev-check { display: flex; gap: 6px; align-items: center; }
+.dev-section button { font: inherit; padding: 3px 10px; border: 1px solid #8886; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+.dev-section button:disabled { opacity: 0.5; cursor: not-allowed; }
+.dev-backdrop { position: fixed; inset: 0; background: #0006; z-index: 9; }
+.dev-dialog { position: fixed; inset: 10% 20%; overflow: auto; padding: 16px; border: 2px solid #8888; border-radius: 10px; background: Canvas; color: CanvasText; z-index: 10; }
+.dev-code { font-size: 2.4em; letter-spacing: 0.25em; font-variant-numeric: tabular-nums; font-weight: 600; margin: 8px 0; }
+.dev-dialog button { font: inherit; padding: 4px 12px; border: 1px solid #8886; border-radius: 6px; background: none; color: inherit; cursor: pointer; }
+
+/* Blok onboarding: dipakai panel onboarding (onboarding.js tidak punya css sendiri). */
+.onb-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.onb-row { display: flex; flex-wrap: wrap; gap: 6px 12px; align-items: center; border: 1px solid #8886; border-radius: 8px; padding: 8px 10px; }
+.onb-state { font-weight: 600; }
+.onb-state[data-state="granted"] { color: #1b7a3a; }
+.onb-state[data-state="denied"] { color: #b3261e; }
+.onb-state[data-state="not_determined"] { color: #9a6700; }
+.onb-state[data-state="not_applicable"], .onb-state[data-state="unknown"] { opacity: 0.7; }
+.onb-actions { display: flex; gap: 6px; flex-wrap: wrap; }
