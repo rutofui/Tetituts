@@ -1,7 +1,11 @@
 //! Adaptor Wayland (portal InputCapture/RemoteDesktop/Clipboard lewat ashpd, libei lewat reis,
 //! data-control lewat wayland-client). Hanya dengan fitur Cargo `wayland` (bawaan mati).
-//! Kerangka WS-01: semua komponen mengimplementasikan trait K-3 dengan galat `Unsupported`;
-//! tidak memakai API OS sehingga dikompilasi di host mana pun.
+//! Diisi WS-72 (status `adaptor-terkompilasi` + `menunggu-gerbang` GF-WL; belum pernah dijalankan
+//! di compositor nyata). Kode ber-API OS digerbangi `cfg(target_os = "linux")`; logika murni
+//! (keymap, mesin keadaan capture, penerjemah inject, uri-list, perakitan monitor) dites di host.
+//! Di luar Linux tiap komponen berperilaku seperti kerangka (caps kosong / `Unsupported`).
+//! Catatan: merakit adaptor di Linux memulai sesi portal RemoteDesktop di latar (dialog izin),
+//! jadi pemilih backend (`lib.rs`, WS-71) memanggil `adapters` hanya bila `experimental.wayland`.
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::available() -> bool`,
 //! `wayland::adapters(opts: &AdapterOpts) -> io::Result<Adapters>`.
@@ -9,7 +13,10 @@
 
 pub mod capture;
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+mod ei_io;
 pub mod inject;
+pub mod keymap;
 pub mod monitors;
 pub mod permissions;
 
@@ -53,7 +60,8 @@ pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
     })
 }
 
-#[cfg(test)]
+// Di Linux `adapters()` nyata: memunculkan dialog RemoteDesktop dan caps bergantung compositor.
+#[cfg(all(test, not(target_os = "linux")))]
 mod tests {
     use super::*;
 
