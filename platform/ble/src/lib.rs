@@ -16,8 +16,64 @@ use tetituts::ports::{BleCandidate, BleTransport, MessagePipe};
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+// Pipa antrean dipakai backend OS; pada OS tanpa backend tidak terpakai.
+#[allow(dead_code)]
+mod pipe;
 #[cfg(target_os = "windows")]
 mod windows;
+
+// Antarmuka backend yang diharapkan lib.rs dari tiap modul OS (kontrak WS-74 bagian 3):
+//   pub(crate) struct Central;    Send
+//     fn new() -> io::Result<Central>
+//     fn browse(&self, on: bool, found: Sender<BleCandidate>) -> io::Result<()>
+//     fn connect(&self, id: &str) -> io::Result<Box<dyn MessagePipe>>
+//   pub(crate) struct Peripheral; Send
+//     fn new() -> io::Result<Peripheral>
+//     fn advertise(&self, on: bool, incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()>
+#[cfg(target_os = "linux")]
+use linux as backend;
+#[cfg(target_os = "macos")]
+use macos as backend;
+#[cfg(target_os = "windows")]
+use windows as backend;
+
+/// OS tanpa backend BLE: semua operasi `Unsupported`.
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+mod backend {
+    use super::*;
+
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "ble: OS ini tidak didukung")
+    }
+
+    pub(crate) struct Central;
+    pub(crate) struct Peripheral;
+
+    impl Central {
+        pub(crate) fn new() -> io::Result<Central> {
+            Err(unsupported())
+        }
+        pub(crate) fn browse(&self, _on: bool, _found: Sender<BleCandidate>) -> io::Result<()> {
+            Err(unsupported())
+        }
+        pub(crate) fn connect(&self, _id: &str) -> io::Result<Box<dyn MessagePipe>> {
+            Err(unsupported())
+        }
+    }
+
+    impl Peripheral {
+        pub(crate) fn new() -> io::Result<Peripheral> {
+            Err(unsupported())
+        }
+        pub(crate) fn advertise(
+            &self,
+            _on: bool,
+            _incoming: Sender<Box<dyn MessagePipe>>,
+        ) -> io::Result<()> {
+            Err(unsupported())
+        }
+    }
+}
 
 /// UUID layanan GATT Tetituts (128-bit, huruf kecil, 8-4-4-4-12).
 pub const SERVICE_UUID: &str = "cdb18989-71d0-489a-b9a9-688f00c90804";
@@ -29,53 +85,59 @@ pub const CHAR_RX_UUID: &str = "3d2a50f1-a170-4bd9-a54b-f97417e2b941";
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("ble: {what}: belum diimplementasikan (kerangka WS-01)"),
+        format!("ble: {what}: bukan tugas peran ini"),
     )
 }
 
 /// Sisi central: browse dan connect. `advertise` -> `Unsupported`.
 pub struct BleCentral {
-    _private: (),
+    inner: backend::Central,
 }
 
 /// Sisi peripheral: advertise. `browse` dan `connect` -> `Unsupported`.
 pub struct BlePeripheral {
-    _private: (),
+    inner: backend::Peripheral,
 }
 
 impl BleCentral {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Pengisi: WS-74.
+    /// KONSTRUKTOR BEKU (K-8, WS-01). Membuat manager OS (macOS: memicu dialog izin Bluetooth).
     pub fn new() -> io::Result<BleCentral> {
-        Err(unsupported("central"))
+        Ok(BleCentral {
+            inner: backend::Central::new()?,
+        })
     }
 
-    #[cfg(test)]
-    fn skeleton() -> BleCentral {
-        BleCentral { _private: () }
+    /// Status adaptor terakhir yang dilaporkan OS (diagnostik; hanya macOS).
+    #[cfg(target_os = "macos")]
+    pub fn adapter_state(&self) -> &'static str {
+        self.inner.state_name()
     }
 }
 
 impl BlePeripheral {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Pengisi: WS-74.
+    /// KONSTRUKTOR BEKU (K-8, WS-01). Membuat manager OS (macOS: memicu dialog izin Bluetooth).
     pub fn new() -> io::Result<BlePeripheral> {
-        Err(unsupported("peripheral"))
+        Ok(BlePeripheral {
+            inner: backend::Peripheral::new()?,
+        })
     }
 
-    #[cfg(test)]
-    fn skeleton() -> BlePeripheral {
-        BlePeripheral { _private: () }
+    /// Status adaptor terakhir yang dilaporkan OS (diagnostik; hanya macOS).
+    #[cfg(target_os = "macos")]
+    pub fn adapter_state(&self) -> &'static str {
+        self.inner.state_name()
     }
 }
 
 impl BleTransport for BleCentral {
-    fn browse(&self, _on: bool, _found: Sender<BleCandidate>) -> io::Result<()> {
-        Err(unsupported("browse"))
+    fn browse(&self, on: bool, found: Sender<BleCandidate>) -> io::Result<()> {
+        self.inner.browse(on, found)
     }
     fn advertise(&self, _on: bool, _incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
         Err(unsupported("advertise (central tidak mengiklankan)"))
     }
-    fn connect(&self, _candidate: &str) -> io::Result<Box<dyn MessagePipe>> {
-        Err(unsupported("connect"))
+    fn connect(&self, candidate: &str) -> io::Result<Box<dyn MessagePipe>> {
+        self.inner.connect(candidate)
     }
 }
 
@@ -83,8 +145,8 @@ impl BleTransport for BlePeripheral {
     fn browse(&self, _on: bool, _found: Sender<BleCandidate>) -> io::Result<()> {
         Err(unsupported("browse (peripheral tidak memindai)"))
     }
-    fn advertise(&self, _on: bool, _incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
-        Err(unsupported("advertise"))
+    fn advertise(&self, on: bool, incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
+        self.inner.advertise(on, incoming)
     }
     fn connect(&self, _candidate: &str) -> io::Result<Box<dyn MessagePipe>> {
         Err(unsupported("connect (peripheral tidak menyambung)"))
@@ -120,7 +182,6 @@ pub fn transport() -> io::Result<Box<dyn BleTransport>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc::channel;
 
     fn is_uuid(s: &str) -> bool {
         let parts: Vec<&str> = s.split('-').collect();
@@ -134,23 +195,6 @@ mod tests {
     }
 
     #[test]
-    fn constructors_are_unsupported_in_skeleton() {
-        assert_eq!(
-            BleCentral::new().err().unwrap().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            BlePeripheral::new().err().unwrap().kind(),
-            io::ErrorKind::Unsupported
-        );
-        let e = transport().err().unwrap();
-        assert_eq!(e.kind(), io::ErrorKind::Unsupported);
-        assert!(e
-            .to_string()
-            .contains("belum diimplementasikan (kerangka WS-01)"));
-    }
-
-    #[test]
     fn uuids_are_valid_and_distinct() {
         let all = [SERVICE_UUID, CHAR_TX_UUID, CHAR_RX_UUID];
         assert!(all.iter().all(|u| is_uuid(u)));
@@ -159,39 +203,31 @@ mod tests {
         assert!(CHAR_TX_UUID != CHAR_RX_UUID);
     }
 
+    // Tes TIDAK membuat CBCentralManager/CBPeripheralManager: tanpa Info.plist, TCC dapat mematikan
+    // biner tes atau memunculkan dialog izin Bluetooth. Konstruktor OS diuji manual (H-2).
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     #[test]
-    fn trait_objects_and_role_split() {
-        let c: Box<dyn BleTransport> = Box::new(BleCentral::skeleton());
-        let p: Box<dyn BleTransport> = Box::new(BlePeripheral::skeleton());
-        let (tx, _rx) = channel();
-        let (itx, _irx) = channel();
+    fn constructors_are_unsupported_on_this_os() {
         assert_eq!(
-            c.advertise(true, itx.clone()).unwrap_err().kind(),
+            BleCentral::new().err().unwrap().kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(
-            c.browse(true, tx.clone()).unwrap_err().kind(),
+            BlePeripheral::new().err().unwrap().kind(),
             io::ErrorKind::Unsupported
         );
         assert_eq!(
-            p.browse(true, tx).unwrap_err().kind(),
+            transport().err().unwrap().kind(),
             io::ErrorKind::Unsupported
         );
-        assert_eq!(
-            p.advertise(true, itx).unwrap_err().kind(),
-            io::ErrorKind::Unsupported
-        );
-        assert_eq!(
-            p.connect("x").err().unwrap().kind(),
-            io::ErrorKind::Unsupported
-        );
-        let both = Combined {
-            central: BleCentral::skeleton(),
-            peripheral: BlePeripheral::skeleton(),
-        };
-        assert_eq!(
-            both.connect("x").err().unwrap().kind(),
-            io::ErrorKind::Unsupported
-        );
+    }
+
+    #[test]
+    fn frozen_constructor_signatures() {
+        // Gagal kompilasi bila tanda tangan K-8 berubah.
+        let _: fn() -> io::Result<BleCentral> = BleCentral::new;
+        let _: fn() -> io::Result<BlePeripheral> = BlePeripheral::new;
+        let _: fn() -> io::Result<Box<dyn BleTransport>> = transport;
     }
 }

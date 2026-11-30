@@ -1,13 +1,928 @@
-//! Kerangka BLE Linux (BlueZ lewat D-Bus, crate `zbus`). Belum ada logika; pengisi: WS-74.
+//! Backend BLE Linux: BlueZ lewat D-Bus (crate `zbus`, API blocking, Rust murni).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `BleCentral::new() -> io::Result<BleCentral>` dan
-//! `BlePeripheral::new() -> io::Result<BlePeripheral>` (didefinisikan di `lib.rs`).
-//! Pengisi: WS-74. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! Antarmuka ke `lib.rs` (kontrak WS-74 bagian 3): `Central` (browse/connect) dan `Peripheral`
+//! (advertise). Pesan = satu nilai karakteristik <= mtu.
+//!
+//! Penyederhanaan (disengaja, terdokumentasi):
+//! - Satu adaptor: yang pertama (urut path) yang menyediakan antarmuka yang dibutuhkan.
+//! - Browse = polling `GetManagedObjects` tiap detik selama `StartDiscovery` aktif (bukan sinyal
+//!   `InterfacesAdded`: iterator sinyal blocking tidak bisa dihentikan). Kandidat dikirim sekali
+//!   per path. id kandidat = object path perangkat (`/org/bluez/hci0/dev_AA_BB_..`); `connect`
+//!   juga menerima alamat `AA:BB:CC:DD:EE:FF` (dicari di perangkat yang dikenal BlueZ).
+//! - Peripheral: satu central sekaligus (`StartNotify` kedua saat pipa aktif ditolak, karena
+//!   BlueZ tidak menyebut perangkat di `StartNotify`). mtu awal 20, diperbarui dari opsi `mtu`
+//!   pada `WriteValue` (BlueZ >= 5.5x). Iklan memuat UUID 128-bit + nama lokal `Tetituts`
+//!   (31 byte, persis muat).
+//! - Pipa peripheral yang di-drop memutus central lewat `Device1.Disconnect` pada perangkat yang
+//!   terakhir menulis.
+//! - Tidak diimplementasikan: pairing/bonding, beberapa adaptor, `AcquireWrite/AcquireNotify`
+//!   (L2CAP/fd). Galat adaptor/izin dipetakan: Bluetooth mati -> galat jelas, tanpa BlueZ ->
+//!   `Unsupported`, ditolak polkit/D-Bus -> `PermissionDenied`.
+//!
+//! Benang: setiap koneksi memakai satu benang penguras (pipa -> radio) dan satu benang sinyal
+//! (radio -> pipa). Waker pipa tidak dipanggil sambil memegang `Mutex`. Tes unit tidak menyentuh
+//! radio maupun bus.
 
-use std::marker::PhantomData;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use zbus::Connection;
+use tetituts::ports::{BleCandidate, MessagePipe};
+use zbus::blocking::{Connection, MessageIterator, Proxy};
+use zbus::fdo;
+use zbus::message::Type as MsgType;
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{DBusError, MatchRule};
 
-/// Bukti dependensi terkompilasi; WS-74 menggantinya dengan koneksi D-Bus sungguhan.
-#[allow(dead_code)]
-pub(crate) struct Backend(PhantomData<fn() -> Connection>);
+use crate::pipe::{pipe, PipeDriver};
+use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
+
+/// Batas `connect` (hubung + resolusi layanan + subscribe).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+/// Kedalaman antrean pipa per arah (pesan).
+const PIPE_DEPTH: usize = 256;
+/// mtu cadangan (payload ATT default 23 - 3).
+const FALLBACK_MTU: usize = 20;
+/// Nama lokal di iklan.
+const LOCAL_NAME: &str = "Tetituts";
+/// Selang polling browse.
+const POLL: Duration = Duration::from_secs(1);
+
+const BLUEZ: &str = "org.bluez";
+const ADAPTER: &str = "org.bluez.Adapter1";
+const DEVICE: &str = "org.bluez.Device1";
+const CHAR: &str = "org.bluez.GattCharacteristic1";
+const GATT_MGR: &str = "org.bluez.GattManager1";
+const ADV_MGR: &str = "org.bluez.LEAdvertisingManager1";
+
+const APP: &str = "/org/tetituts/ble";
+const SVC_PATH: &str = "/org/tetituts/ble/service0";
+const TX_PATH: &str = "/org/tetituts/ble/service0/char0";
+const RX_PATH: &str = "/org/tetituts/ble/service0/char1";
+const ADV_PATH: &str = "/org/tetituts/ble/advertisement0";
+
+type Props = HashMap<String, OwnedValue>;
+type Managed = HashMap<OwnedObjectPath, HashMap<String, Props>>;
+
+// ---------------------------------------------------------------- utilitas
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn other(msg: impl Into<String>) -> io::Error {
+    io::Error::other(format!("ble: {}", msg.into()))
+}
+
+/// Petakan nama galat D-Bus (+ rincian) ke `io::Error` yang jelas. Murni.
+fn classify(name: &str, detail: &str) -> io::Error {
+    use io::ErrorKind::*;
+    let (kind, text) = match name {
+        "org.bluez.Error.NotReady" => (
+            NotConnected,
+            "Bluetooth mati atau adaptor belum siap; nyalakan Bluetooth".to_string(),
+        ),
+        "org.bluez.Error.NotAuthorized"
+        | "org.bluez.Error.NotPermitted"
+        | "org.freedesktop.DBus.Error.AccessDenied" => (
+            PermissionDenied,
+            "akses Bluetooth ditolak (polkit/D-Bus); pastikan pengguna boleh memakai BlueZ"
+                .to_string(),
+        ),
+        "org.freedesktop.DBus.Error.ServiceUnknown"
+        | "org.freedesktop.DBus.Error.NameHasNoOwner" => (
+            Unsupported,
+            "layanan BlueZ (bluetoothd) tidak berjalan".to_string(),
+        ),
+        "org.bluez.Error.NotSupported" => {
+            (Unsupported, "operasi tidak didukung adaptor".to_string())
+        }
+        "org.bluez.Error.Failed" | "org.bluez.Error.ConnectionAttemptFailed" => {
+            (ConnectionRefused, format!("hubungan gagal: {detail}"))
+        }
+        "org.bluez.Error.InProgress" | "org.bluez.Error.AlreadyExists" => {
+            (Other, format!("sedang berjalan: {detail}"))
+        }
+        _ => (Other, format!("{name} {detail}").trim().to_string()),
+    };
+    io::Error::new(kind, format!("ble: {text}"))
+}
+
+fn zb(e: zbus::Error) -> io::Error {
+    match &e {
+        zbus::Error::MethodError(n, d, _) => classify(n.as_str(), d.as_deref().unwrap_or("")),
+        zbus::Error::FDO(f) => classify(f.name().as_str(), &f.to_string()),
+        zbus::Error::InputOutput(_) | zbus::Error::Address(_) => io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("ble: bus sistem D-Bus tidak tersedia ({e})"),
+        ),
+        _ => other(e.to_string()),
+    }
+}
+
+/// Id kandidat yang diterima `connect`.
+#[derive(Debug, PartialEq, Eq)]
+enum Id {
+    Path(String),
+    Address(String),
+}
+
+/// `/org/bluez/.../dev_XX` -> `Path`; `AA:BB:CC:DD:EE:FF` -> `Address` (huruf besar); lainnya galat.
+fn parse_id(id: &str) -> io::Result<Id> {
+    if let Some(rest) = id.strip_prefix("/org/bluez/") {
+        if !rest.is_empty() && ObjectPath::try_from(id).is_ok() {
+            return Ok(Id::Path(id.to_string()));
+        }
+    }
+    let parts: Vec<&str> = id.split(':').collect();
+    if parts.len() == 6
+        && parts
+            .iter()
+            .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Ok(Id::Address(id.to_ascii_uppercase()));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!("ble: id kandidat tidak dikenal: {id:?}"),
+    ))
+}
+
+fn s(props: &Props, k: &str) -> Option<String> {
+    props
+        .get(k)
+        .and_then(|v| <&str>::try_from(&**v).ok())
+        .map(str::to_string)
+}
+fn b(props: &Props, k: &str) -> Option<bool> {
+    props.get(k).and_then(|v| bool::try_from(&**v).ok())
+}
+fn strs(props: &Props, k: &str) -> Vec<String> {
+    props
+        .get(k)
+        .and_then(|v| v.try_clone().ok())
+        .and_then(|v| Vec::<String>::try_from(v).ok())
+        .unwrap_or_default()
+}
+fn bytes(v: &OwnedValue) -> Option<Vec<u8>> {
+    Vec::<u8>::try_from(v.try_clone().ok()?).ok()
+}
+
+/// Kandidat dari satu objek terkelola: `Device1` yang UUID-nya memuat `SERVICE_UUID`. Murni.
+fn candidate(path: &str, ifaces: &HashMap<String, Props>) -> Option<BleCandidate> {
+    let d = ifaces.get(DEVICE)?;
+    if !strs(d, "UUIDs")
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(SERVICE_UUID))
+    {
+        return None;
+    }
+    let name = s(d, "Alias")
+        .or_else(|| s(d, "Name"))
+        .or_else(|| s(d, "Address"))
+        .unwrap_or_else(|| path.to_string());
+    let rssi = d.get("RSSI").and_then(|v| i16::try_from(&**v).ok());
+    Some(BleCandidate {
+        id: path.to_string(),
+        name,
+        rssi,
+    })
+}
+
+/// Adaptor pertama (urut path) yang punya `Adapter1` dan semua antarmuka `need`. Murni.
+fn pick_adapter<'m>(m: &'m Managed, need: &[&str]) -> Option<(&'m str, &'m Props)> {
+    let mut v: Vec<_> = m
+        .iter()
+        .filter(|(_, i)| i.contains_key(ADAPTER) && need.iter().all(|n| i.contains_key(*n)))
+        .map(|(p, i)| (p.as_str(), &i[ADAPTER]))
+        .collect();
+    v.sort_by_key(|(p, _)| *p);
+    v.into_iter().next()
+}
+
+fn proxy<'a>(conn: &Connection, path: &'a str, iface: &'a str) -> io::Result<Proxy<'a>> {
+    Proxy::new(conn, BLUEZ, path, iface).map_err(zb)
+}
+
+fn managed(conn: &Connection) -> io::Result<Managed> {
+    Proxy::new(conn, BLUEZ, "/", "org.freedesktop.DBus.ObjectManager")
+        .and_then(|p| p.call("GetManagedObjects", &()))
+        .map_err(zb)
+}
+
+/// Adaptor siap pakai (ada + Powered) beserta path-nya.
+fn ready_adapter(conn: &Connection, need: &[&str]) -> io::Result<String> {
+    let m = managed(conn)?;
+    let (path, props) = pick_adapter(&m, need).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "ble: tidak ada adaptor Bluetooth (BlueZ) yang mendukung BLE",
+        )
+    })?;
+    if b(props, "Powered") != Some(true) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "ble: Bluetooth mati; nyalakan Bluetooth lalu coba lagi",
+        ));
+    }
+    Ok(path.to_string())
+}
+
+fn system_bus() -> io::Result<Connection> {
+    Connection::system().map_err(zb)
+}
+
+/// Pasang penguras: pesan keluar dari pipa -> `send` (radio). Berhenti saat pipa tertutup; lalu
+/// `on_exit`. Galat `send` menutup pipa.
+fn spawn_drain(
+    drv: PipeDriver,
+    mut send: impl FnMut(Vec<u8>) -> io::Result<()> + Send + 'static,
+    on_exit: impl FnOnce() + Send + 'static,
+) {
+    let (wake_tx, wake_rx) = channel::<()>();
+    let wake_tx = Mutex::new(wake_tx);
+    drv.set_outgoing_notify(Arc::new(move || {
+        let _ = lock(&wake_tx).send(());
+    }));
+    thread::spawn(move || {
+        loop {
+            while let Some(m) = drv.take_outgoing() {
+                if send(m).is_err() {
+                    drv.close();
+                }
+            }
+            if drv.is_closed() {
+                break;
+            }
+            if let Err(RecvTimeoutError::Disconnected) =
+                wake_rx.recv_timeout(Duration::from_millis(500))
+            {
+                break;
+            }
+        }
+        on_exit();
+    });
+}
+
+// ---------------------------------------------------------------- central
+
+/// Sisi central: `StartDiscovery` + polling kandidat; `connect` = `Device1.Connect` + GATT.
+pub(crate) struct Central {
+    conn: Connection,
+    scan: Mutex<Option<Arc<AtomicBool>>>,
+}
+
+impl Central {
+    pub(crate) fn new() -> io::Result<Central> {
+        Ok(Central {
+            conn: system_bus()?,
+            scan: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn browse(&self, on: bool, found: Sender<BleCandidate>) -> io::Result<()> {
+        if let Some(stop) = lock(&self.scan).take() {
+            stop.store(true, Ordering::SeqCst);
+        }
+        if !on {
+            return Ok(());
+        }
+        let adapter = ready_adapter(&self.conn, &[])?;
+        {
+            let p = proxy(&self.conn, &adapter, ADAPTER)?;
+            let mut filter: HashMap<&str, Value> = HashMap::new();
+            filter.insert("UUIDs", Value::new(vec![SERVICE_UUID.to_string()]));
+            filter.insert("Transport", Value::new("le"));
+            p.call::<_, _, ()>("SetDiscoveryFilter", &(filter,))
+                .map_err(zb)?;
+            match p.call::<_, _, ()>("StartDiscovery", &()) {
+                Ok(()) => {}
+                // Sudah berjalan (mis. aplikasi lain): lanjut mengamati.
+                Err(zbus::Error::MethodError(n, _, _))
+                    if n.as_str() == "org.bluez.Error.InProgress" => {}
+                Err(e) => return Err(zb(e)),
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        *lock(&self.scan) = Some(stop.clone());
+        let conn = self.conn.clone();
+        thread::spawn(move || {
+            let mut seen: HashSet<String> = HashSet::new();
+            'outer: while !stop.load(Ordering::SeqCst) {
+                if let Ok(m) = managed(&conn) {
+                    for (path, ifaces) in &m {
+                        if let Some(c) = candidate(path.as_str(), ifaces) {
+                            if seen.insert(c.id.clone()) && found.send(c).is_err() {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+                let t = Instant::now();
+                while t.elapsed() < POLL && !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            if let Ok(p) = proxy(&conn, &adapter, ADAPTER) {
+                let _ = p.call::<_, _, ()>("StopDiscovery", &());
+            }
+        });
+        Ok(())
+    }
+
+    pub(crate) fn connect(&self, id: &str) -> io::Result<Box<dyn MessagePipe>> {
+        let id = parse_id(id)?;
+        let conn = self.conn.clone();
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(do_connect(&conn, id));
+        });
+        match rx.recv_timeout(CONNECT_TIMEOUT) {
+            Ok(r) => r,
+            // Pipa yang terlambat jadi di-drop oleh pengirim hasil => penguras memutus tautan.
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "ble: connect melewati tenggat",
+            )),
+        }
+    }
+}
+
+fn do_connect(conn: &Connection, id: Id) -> io::Result<Box<dyn MessagePipe>> {
+    let m = managed(conn)?;
+    let dev = match id {
+        Id::Path(p) => p,
+        Id::Address(a) => m
+            .iter()
+            .find(|(_, i)| {
+                i.get(DEVICE)
+                    .and_then(|d| s(d, "Address"))
+                    .is_some_and(|x| x.eq_ignore_ascii_case(&a))
+            })
+            .map(|(p, _)| p.to_string())
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("ble: perangkat {a} belum ditemukan BlueZ"),
+                )
+            })?,
+    };
+    let dp = proxy(conn, &dev, DEVICE)?;
+    dp.call::<_, _, ()>("Connect", &()).map_err(zb)?;
+    let disconnect = |conn: &Connection, dev: &str| {
+        if let Ok(p) = proxy(conn, dev, DEVICE) {
+            let _ = p.call::<_, _, ()>("Disconnect", &());
+        }
+    };
+    let result = (|| {
+        // Tunggu resolusi layanan GATT.
+        let deadline = Instant::now() + CONNECT_TIMEOUT;
+        while !dp.get_property::<bool>("ServicesResolved").map_err(zb)? {
+            if Instant::now() > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "ble: layanan GATT tidak kunjung terselesaikan",
+                ));
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        // Cari karakteristik TX/RX di bawah path perangkat.
+        let m = managed(conn)?;
+        let prefix = format!("{dev}/");
+        let find = |uuid: &str| {
+            m.iter()
+                .filter(|(p, _)| p.as_str().starts_with(&prefix))
+                .find_map(|(p, i)| {
+                    let c = i.get(CHAR)?;
+                    s(c, "UUID")?
+                        .eq_ignore_ascii_case(uuid)
+                        .then(|| (p.to_string(), c.clone()))
+                })
+        };
+        let (tx_path, tx_props) = find(CHAR_TX_UUID).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "ble: karakteristik TX Tetituts tidak ditemukan",
+            )
+        })?;
+        let (rx_path, rx_props) = find(CHAR_RX_UUID).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "ble: karakteristik RX Tetituts tidak ditemukan",
+            )
+        })?;
+        let att = [&rx_props, &tx_props]
+            .iter()
+            .find_map(|p| p.get("MTU").and_then(|v| u16::try_from(&**v).ok()))
+            .map(usize::from);
+        let mtu = payload_mtu(att);
+        let (end, drv) = pipe(mtu, PIPE_DEPTH);
+        spawn_signals(conn, &dev, tx_path.clone(), drv.clone())?;
+        proxy(conn, &tx_path, CHAR)?
+            .call::<_, _, ()>("StartNotify", &())
+            .map_err(zb)?;
+        let (c2, d2) = (conn.clone(), dev.clone());
+        spawn_drain(
+            drv,
+            {
+                let conn = conn.clone();
+                move |msg| {
+                    let p = proxy(&conn, &rx_path, CHAR)?;
+                    let mut o: HashMap<&str, Value> = HashMap::new();
+                    o.insert("type", Value::new("command"));
+                    p.call::<_, _, ()>("WriteValue", &(msg.as_slice(), o))
+                        .map_err(zb)
+                }
+            },
+            move || {
+                if let Ok(p) = proxy(&c2, &d2, DEVICE) {
+                    let _ = p.call::<_, _, ()>("Disconnect", &());
+                }
+            },
+        );
+        Ok(Box::new(end) as Box<dyn MessagePipe>)
+    })();
+    if result.is_err() {
+        disconnect(conn, &dev);
+    }
+    result
+}
+
+/// mtu payload dari MTU ATT (`MTU - 3`); tanpa nilai atau terlalu kecil -> `FALLBACK_MTU`.
+fn payload_mtu(att: Option<usize>) -> usize {
+    match att {
+        Some(m) if m > 3 => m - 3,
+        _ => FALLBACK_MTU,
+    }
+}
+
+/// Benang sinyal: `PropertiesChanged` di bawah path perangkat. `Value` TX -> pipa; `Connected`
+/// false -> tutup. Berakhir (dan menutup pipa) saat perangkat putus.
+fn spawn_signals(conn: &Connection, dev: &str, tx_path: String, drv: PipeDriver) -> io::Result<()> {
+    let rule = MatchRule::builder()
+        .msg_type(MsgType::Signal)
+        .sender(BLUEZ)
+        .and_then(|b| b.interface("org.freedesktop.DBus.Properties"))
+        .and_then(|b| b.member("PropertiesChanged"))
+        .and_then(|b| b.path_namespace(dev.to_string()))
+        .map_err(zb)?
+        .build();
+    let it = MessageIterator::for_match_rule(rule, conn, None).map_err(zb)?;
+    let dev = dev.to_string();
+    thread::spawn(move || {
+        for msg in it {
+            let Ok(msg) = msg else { break };
+            let Some(path) = msg.header().path().map(|p| p.to_string()) else {
+                continue;
+            };
+            let Ok((iface, changed, _)) = msg.body().deserialize::<(String, Props, Vec<String>)>()
+            else {
+                continue;
+            };
+            if iface == CHAR && path == tx_path {
+                if let Some(v) = changed.get("Value").and_then(bytes) {
+                    if !drv.deliver(v) {
+                        break;
+                    }
+                }
+            } else if iface == DEVICE
+                && path == dev
+                && changed
+                    .get("Connected")
+                    .and_then(|v| bool::try_from(&**v).ok())
+                    == Some(false)
+            {
+                break;
+            }
+            if drv.is_closed() {
+                break;
+            }
+        }
+        drv.close();
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------- peripheral
+
+#[derive(Default)]
+struct PState {
+    incoming: Option<Sender<Box<dyn MessagePipe>>>,
+    pipe: Option<PipeDriver>,
+    /// Perangkat central yang terakhir menulis (untuk `Disconnect`).
+    device: Option<String>,
+}
+
+type Shared = Arc<Mutex<PState>>;
+
+struct Service;
+
+#[zbus::interface(name = "org.bluez.GattService1")]
+impl Service {
+    #[zbus(property, name = "UUID")]
+    fn uuid(&self) -> String {
+        SERVICE_UUID.to_string()
+    }
+    #[zbus(property)]
+    fn primary(&self) -> bool {
+        true
+    }
+}
+
+/// TX: notify ke central.
+struct TxChar {
+    st: Shared,
+    conn: Connection,
+}
+
+#[zbus::interface(name = "org.bluez.GattCharacteristic1")]
+impl TxChar {
+    #[zbus(property, name = "UUID")]
+    fn uuid(&self) -> String {
+        CHAR_TX_UUID.to_string()
+    }
+    #[zbus(property)]
+    fn service(&self) -> OwnedObjectPath {
+        ObjectPath::from_static_str_unchecked(SVC_PATH).into()
+    }
+    #[zbus(property)]
+    fn flags(&self) -> Vec<String> {
+        vec!["notify".to_string()]
+    }
+
+    fn start_notify(&self) -> fdo::Result<()> {
+        let (end, drv, incoming) = {
+            let mut st = lock(&self.st);
+            if st.pipe.as_ref().is_some_and(|d| !d.is_closed()) {
+                return Err(fdo::Error::Failed("sudah melayani satu central".into()));
+            }
+            let Some(incoming) = st.incoming.clone() else {
+                return Err(fdo::Error::Failed("iklan tidak aktif".into()));
+            };
+            let (end, drv) = pipe(FALLBACK_MTU, PIPE_DEPTH);
+            st.pipe = Some(drv.clone());
+            st.device = None;
+            (end, drv, incoming)
+        };
+        let (conn, st) = (self.conn.clone(), self.st.clone());
+        spawn_drain(
+            drv.clone(),
+            move |msg| {
+                let mut changed: HashMap<&str, Value> = HashMap::new();
+                changed.insert("Value", Value::new(msg));
+                conn.emit_signal(
+                    None::<&str>,
+                    TX_PATH,
+                    "org.freedesktop.DBus.Properties",
+                    "PropertiesChanged",
+                    &(CHAR, changed, Vec::<String>::new()),
+                )
+                .map_err(zb)
+            },
+            {
+                let conn = self.conn.clone();
+                move || {
+                    // Pipa aplikasi di-drop: putuskan central agar tautan radio ikut berhenti.
+                    if let Some(dev) = lock(&st).device.take() {
+                        if let Ok(p) = proxy(&conn, &dev, DEVICE) {
+                            let _ = p.call::<_, _, ()>("Disconnect", &());
+                        }
+                    }
+                }
+            },
+        );
+        if incoming.send(Box::new(end)).is_err() {
+            drv.close();
+        }
+        Ok(())
+    }
+
+    fn stop_notify(&self) {
+        if let Some(d) = lock(&self.st).pipe.take() {
+            d.close();
+        }
+    }
+}
+
+/// RX: central menulis (write-without-response).
+struct RxChar {
+    st: Shared,
+}
+
+#[zbus::interface(name = "org.bluez.GattCharacteristic1")]
+impl RxChar {
+    #[zbus(property, name = "UUID")]
+    fn uuid(&self) -> String {
+        CHAR_RX_UUID.to_string()
+    }
+    #[zbus(property)]
+    fn service(&self) -> OwnedObjectPath {
+        ObjectPath::from_static_str_unchecked(SVC_PATH).into()
+    }
+    #[zbus(property)]
+    fn flags(&self) -> Vec<String> {
+        vec!["write-without-response".to_string()]
+    }
+
+    fn write_value(&self, value: Vec<u8>, options: HashMap<String, OwnedValue>) -> fdo::Result<()> {
+        let drv = {
+            let mut st = lock(&self.st);
+            if let Some(d) = options
+                .get("device")
+                .and_then(|v| <&str>::try_from(&**v).ok())
+            {
+                st.device = Some(d.to_string());
+            }
+            st.pipe.clone()
+        };
+        let Some(drv) = drv.filter(|d| !d.is_closed()) else {
+            return Err(fdo::Error::Failed("belum subscribe ke TX".into()));
+        };
+        if let Some(att) = options.get("mtu").and_then(|v| u16::try_from(&**v).ok()) {
+            drv.set_mtu(payload_mtu(Some(usize::from(att))));
+        }
+        if !drv.deliver(value) {
+            // Aliran rusak bila pesan dibuang: tutup tautan.
+            drv.close();
+            return Err(fdo::Error::Failed(
+                "antrean masuk penuh atau pipa tertutup".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Iklan BlueZ (`LEAdvertisement1`).
+struct Advert;
+
+#[zbus::interface(name = "org.bluez.LEAdvertisement1")]
+impl Advert {
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> String {
+        "peripheral".to_string()
+    }
+    #[zbus(property, name = "ServiceUUIDs")]
+    fn service_uuids(&self) -> Vec<String> {
+        vec![SERVICE_UUID.to_string()]
+    }
+    #[zbus(property)]
+    fn local_name(&self) -> String {
+        LOCAL_NAME.to_string()
+    }
+    fn release(&self) {}
+}
+
+/// Aplikasi GATT yang sedang terdaftar.
+struct Active {
+    adapter: String,
+    st: Shared,
+}
+
+/// Sisi peripheral: mengekspor aplikasi GATT + iklan ke BlueZ.
+pub(crate) struct Peripheral {
+    conn: Connection,
+    active: Mutex<Option<Active>>,
+}
+
+impl Peripheral {
+    pub(crate) fn new() -> io::Result<Peripheral> {
+        Ok(Peripheral {
+            conn: system_bus()?,
+            active: Mutex::new(None),
+        })
+    }
+
+    pub(crate) fn advertise(
+        &self,
+        on: bool,
+        incoming: Sender<Box<dyn MessagePipe>>,
+    ) -> io::Result<()> {
+        let mut active = lock(&self.active);
+        if let Some(a) = active.take() {
+            self.teardown(&a);
+        }
+        if !on {
+            return Ok(());
+        }
+        let adapter = ready_adapter(&self.conn, &[GATT_MGR, ADV_MGR])?;
+        let st: Shared = Arc::new(Mutex::new(PState {
+            incoming: Some(incoming),
+            ..Default::default()
+        }));
+        let a = Active { adapter, st };
+        match self.register(&a) {
+            Ok(()) => {
+                *active = Some(a);
+                Ok(())
+            }
+            Err(e) => {
+                self.teardown(&a);
+                Err(e)
+            }
+        }
+    }
+
+    fn register(&self, a: &Active) -> io::Result<()> {
+        let os = self.conn.object_server();
+        os.at(APP, fdo::ObjectManager).map_err(zb)?;
+        os.at(SVC_PATH, Service).map_err(zb)?;
+        os.at(
+            TX_PATH,
+            TxChar {
+                st: a.st.clone(),
+                conn: self.conn.clone(),
+            },
+        )
+        .map_err(zb)?;
+        os.at(RX_PATH, RxChar { st: a.st.clone() }).map_err(zb)?;
+        os.at(ADV_PATH, Advert).map_err(zb)?;
+        let opts: HashMap<&str, Value> = HashMap::new();
+        let app = ObjectPath::from_static_str_unchecked(APP);
+        proxy(&self.conn, &a.adapter, GATT_MGR)?
+            .call::<_, _, ()>("RegisterApplication", &(app, &opts))
+            .map_err(zb)?;
+        let adv = ObjectPath::from_static_str_unchecked(ADV_PATH);
+        proxy(&self.conn, &a.adapter, ADV_MGR)?
+            .call::<_, _, ()>("RegisterAdvertisement", &(adv, &opts))
+            .map_err(zb)?;
+        Ok(())
+    }
+
+    /// Lepas semuanya; galat diabaikan (dipakai juga untuk rollback).
+    fn teardown(&self, a: &Active) {
+        if let Some(d) = lock(&a.st).pipe.take() {
+            d.close();
+        }
+        lock(&a.st).incoming = None;
+        if let Ok(p) = proxy(&self.conn, &a.adapter, ADV_MGR) {
+            let _ = p.call::<_, _, ()>(
+                "UnregisterAdvertisement",
+                &(ObjectPath::from_static_str_unchecked(ADV_PATH),),
+            );
+        }
+        if let Ok(p) = proxy(&self.conn, &a.adapter, GATT_MGR) {
+            let _ = p.call::<_, _, ()>(
+                "UnregisterApplication",
+                &(ObjectPath::from_static_str_unchecked(APP),),
+            );
+        }
+        let os = self.conn.object_server();
+        let _ = os.remove::<Advert, _>(ADV_PATH);
+        let _ = os.remove::<RxChar, _>(RX_PATH);
+        let _ = os.remove::<TxChar, _>(TX_PATH);
+        let _ = os.remove::<Service, _>(SVC_PATH);
+        let _ = os.remove::<fdo::ObjectManager, _>(APP);
+    }
+}
+
+impl Drop for Peripheral {
+    fn drop(&mut self) {
+        if let Some(a) = lock(&self.active).take() {
+            self.teardown(&a);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ov<'a, T: Into<Value<'a>>>(v: T) -> OwnedValue {
+        OwnedValue::try_from(v.into()).unwrap()
+    }
+
+    #[test]
+    fn parse_id_accepts_path_and_address_only() {
+        assert_eq!(
+            parse_id("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF").unwrap(),
+            Id::Path("/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF".into())
+        );
+        assert_eq!(
+            parse_id("aa:bb:cc:dd:ee:0f").unwrap(),
+            Id::Address("AA:BB:CC:DD:EE:0F".into())
+        );
+        for bad in [
+            "",
+            "x",
+            "/etc/passwd",
+            "/org/bluez/",
+            "AA:BB:CC:DD:EE",
+            "GG:BB:CC:DD:EE:FF",
+            "/org/bluez/a b",
+        ] {
+            assert_eq!(
+                parse_id(bad).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_maps_status_to_clear_errors() {
+        use io::ErrorKind::*;
+        assert_eq!(
+            classify("org.bluez.Error.NotReady", "").kind(),
+            NotConnected
+        );
+        assert!(classify("org.bluez.Error.NotReady", "")
+            .to_string()
+            .contains("Bluetooth mati"));
+        assert_eq!(
+            classify("org.freedesktop.DBus.Error.AccessDenied", "").kind(),
+            PermissionDenied
+        );
+        assert_eq!(
+            classify("org.freedesktop.DBus.Error.ServiceUnknown", "").kind(),
+            Unsupported
+        );
+        assert_eq!(
+            classify("org.bluez.Error.Failed", "x").kind(),
+            ConnectionRefused
+        );
+        assert_eq!(classify("org.x.Unknown", "d").kind(), Other);
+    }
+
+    #[test]
+    fn payload_mtu_subtracts_att_header() {
+        assert_eq!(payload_mtu(Some(247)), 244);
+        assert_eq!(payload_mtu(Some(23)), 20);
+        assert_eq!(payload_mtu(Some(3)), FALLBACK_MTU);
+        assert_eq!(payload_mtu(None), FALLBACK_MTU);
+    }
+
+    fn device(uuids: &[&str], alias: Option<&str>, rssi: Option<i16>) -> HashMap<String, Props> {
+        let mut d = Props::new();
+        d.insert(
+            "UUIDs".into(),
+            ov(uuids.iter().map(|u| u.to_string()).collect::<Vec<_>>()),
+        );
+        d.insert("Address".into(), ov("AA:BB:CC:DD:EE:FF"));
+        if let Some(a) = alias {
+            d.insert("Alias".into(), ov(a));
+        }
+        if let Some(r) = rssi {
+            d.insert("RSSI".into(), ov(r));
+        }
+        HashMap::from([(DEVICE.to_string(), d)])
+    }
+
+    #[test]
+    fn candidate_requires_service_uuid_and_names_it() {
+        let p = "/org/bluez/hci0/dev_AA";
+        let c = candidate(
+            p,
+            &device(&[&SERVICE_UUID.to_uppercase()], Some("Laptop"), Some(-60)),
+        )
+        .unwrap();
+        assert_eq!(
+            c,
+            BleCandidate {
+                id: p.into(),
+                name: "Laptop".into(),
+                rssi: Some(-60)
+            }
+        );
+        let c = candidate(p, &device(&[SERVICE_UUID], None, None)).unwrap();
+        assert_eq!((c.name.as_str(), c.rssi), ("AA:BB:CC:DD:EE:FF", None));
+        assert!(candidate(
+            p,
+            &device(&["0000180f-0000-1000-8000-00805f9b34fb"], Some("x"), None)
+        )
+        .is_none());
+        assert!(candidate(p, &HashMap::new()).is_none());
+    }
+
+    #[test]
+    fn pick_adapter_needs_interfaces_and_is_deterministic() {
+        let mk = |ifs: &[&str]| -> HashMap<String, Props> {
+            let mut m: HashMap<String, Props> =
+                ifs.iter().map(|i| (i.to_string(), Props::new())).collect();
+            m.insert(
+                ADAPTER.into(),
+                Props::from([("Powered".to_string(), ov(true))]),
+            );
+            m
+        };
+        let mut m = Managed::new();
+        m.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci1").unwrap(),
+            mk(&[GATT_MGR, ADV_MGR]),
+        );
+        m.insert(
+            OwnedObjectPath::try_from("/org/bluez/hci0").unwrap(),
+            mk(&[GATT_MGR]),
+        );
+        assert_eq!(pick_adapter(&m, &[]).unwrap().0, "/org/bluez/hci0");
+        assert_eq!(
+            pick_adapter(&m, &[GATT_MGR, ADV_MGR]).unwrap().0,
+            "/org/bluez/hci1"
+        );
+        assert!(pick_adapter(&m, &["org.bluez.Nope"]).is_none());
+        assert_eq!(b(pick_adapter(&m, &[]).unwrap().1, "Powered"), Some(true));
+    }
+}

@@ -52,7 +52,7 @@ use crate::engine::api::{PeerRecord, Persisted, Settings, Store};
 use crate::identity::{Identity, SERVER_NAME};
 use crate::layout_doc::LayoutDoc;
 use crate::link::{ControlBinding, NbConnection, NbIo, EXPORTER_CONTROL_BIND};
-use crate::ports::DuplexIo;
+use crate::ports::{BleTransport, DuplexIo};
 use crate::proto::{DeviceId, LeasePurpose, Message, OfferId, ALPN_CONTROL};
 use crate::transport::{Channel, Connection, Credentials};
 use rustls::pki_types::ServerName;
@@ -1061,6 +1061,8 @@ pub struct PeerOpts {
     /// Pasang kait berbagi produksi (`engine::sharing::Sharing`) bila `hooks` kosong.
     pub sharing: bool,
     pub limits: Option<Limits>,
+    /// Transport BLE (`Adapters.ble`); `None` = tanpa BLE (perilaku lama).
+    pub ble: Option<Box<dyn BleTransport>>,
 }
 
 impl PeerOpts {
@@ -1088,7 +1090,14 @@ impl PeerOpts {
             power: None,
             sharing: false,
             limits: None,
+            ble: None,
         }
+    }
+
+    /// Pasang transport BLE (`FakeBle::transport`) sebagai `Adapters.ble` (WS-74).
+    pub fn ble(mut self, transport: Box<dyn BleTransport>) -> Self {
+        self.ble = Some(transport);
+        self
     }
 
     /// Pasang kait berbagi produksi `Sharing::new(id, &cfg, &settings)` (WS-31).
@@ -1298,7 +1307,7 @@ impl TestPeer {
             session: Box::new(session),
             permissions: Box::new(permissions),
             power: opts.power.unwrap_or_else(|| Box::new(NoPower)),
-            ble: None,
+            ble: opts.ble,
         };
         let (mem, store) = MemoryStore::pair(opts.persisted);
         let clock = opts.manual_clock.then(|| Arc::new(ManualClock::new()));
@@ -1584,6 +1593,48 @@ impl Drop for TestPeer {
     }
 }
 
+/// Alur pairing penuh lewat BLE (`Endpoint::Ble(ble_id)`): kode SAS sama, kedua sisi
+/// menerima, kedua hasil `ok`. `host_controller`/`guest_controller` = `make_controller`
+/// di dialog masing-masing sisi.
+pub fn pair_ble(
+    host: &TestPeer,
+    guest: &TestPeer,
+    ble_id: &str,
+    host_perms: Perms,
+    guest_perms: Perms,
+    host_controller: bool,
+    guest_controller: bool,
+) -> PairingAttempt {
+    let at = start_pairing_endpoint(host, guest, Endpoint::Ble(ble_id.to_string()));
+    assert_eq!(
+        at.host_code, at.guest_code,
+        "kode SAS kedua sisi harus sama"
+    );
+    confirm(host, at.host_attempt, true, host_perms, host_controller);
+    confirm(guest, at.guest_attempt, true, guest_perms, guest_controller);
+    for (p, a) in [(host, at.host_attempt), (guest, at.guest_attempt)] {
+        let (ok, why) = pairing_result(p, a);
+        assert!(ok, "{}: pairing BLE harus sukses (why={why:?})", p.name);
+    }
+    at
+}
+
+/// `BrowseBle(true)` di `peer`, lalu tunggu kandidat BLE bernama `name` dan kembalikan
+/// `ble_id`-nya (untuk `Endpoint::Ble` / `PairOpts::via_ble`).
+pub fn ble_candidate_id(peer: &TestPeer, name: &str) -> String {
+    peer.call_ok(EngineCommand::BrowseBle(true));
+    let st = peer.expect_state(&format!("kandidat BLE {name}"), |s| {
+        s.candidates
+            .iter()
+            .any(|c| c.source == crate::engine::api::CandidateSource::Ble && c.name == name)
+    });
+    st.candidates
+        .iter()
+        .find(|c| c.source == crate::engine::api::CandidateSource::Ble && c.name == name)
+        .and_then(|c| c.ble_id.clone())
+        .expect("kandidat BLE membawa ble_id")
+}
+
 /// Kedua sisi saling online (sesi kendali terbuka).
 pub fn wait_session(a: &TestPeer, b: &TestPeer) {
     a.wait_online(b);
@@ -1611,10 +1662,21 @@ pub fn start_pairing(
     guest: &TestPeer,
     endpoint: Option<String>,
 ) -> PairingAttempt {
+    start_pairing_endpoint(
+        host,
+        guest,
+        Endpoint::Ip(endpoint.unwrap_or_else(|| host.addr())),
+    )
+}
+
+/// Seperti [`start_pairing`] dengan `Endpoint` apa pun (mis. `Endpoint::Ble(id)`).
+pub fn start_pairing_endpoint(
+    host: &TestPeer,
+    guest: &TestPeer,
+    endpoint: Endpoint,
+) -> PairingAttempt {
     host.call_ok(EngineCommand::OpenPairing);
-    let guest_attempt = match guest.call_ok(EngineCommand::PairWith {
-        endpoint: Endpoint::Ip(endpoint.unwrap_or_else(|| host.addr())),
-    }) {
+    let guest_attempt = match guest.call_ok(EngineCommand::PairWith { endpoint }) {
         Reply::Attempt { attempt } => attempt,
         other => panic!("PairWith membalas {other:?}"),
     };

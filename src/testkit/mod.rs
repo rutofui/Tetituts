@@ -9,6 +9,7 @@
 //! - [`MemoryClipboard`] / [`ClipHandle`]: `ClipboardBackend` dalam memori.
 //! - [`FixedMonitors`], [`ManualSession`], [`GrantedPermissions`], [`NoPower`].
 //! - [`duplex_pair`] / [`MemDuplex`]: pasangan `DuplexIo` (MTU, laju, jitter, putus).
+//! - [`pipe_pair`] / [`MemPipe`] / [`FakeBle`]: pipa pesan GATT tiruan dan radio BLE dalam memori (WS-74).
 //! - [`ManualClock`]: jam manual (dipakai duplex dan `net::TestClock`).
 //!
 //! Bagian `net` (`testkit::net`): `TestClock`, pasangan Connection/NbConnection, `MemoryStore`,
@@ -18,6 +19,7 @@
 //! refuse, hold_new}`, `clone_identity`.
 #![allow(dead_code)]
 
+pub mod ble;
 pub mod clipboard;
 pub mod clock;
 pub mod duplex;
@@ -36,6 +38,7 @@ pub mod ws14;
 pub mod ws15;
 pub mod ws16;
 
+pub use ble::{pipe_pair, FakeBle, MemPipe, PipeHandle, PipeOpts};
 pub use clipboard::{ClipHandle, MemoryClipboard};
 pub use clock::ManualClock;
 pub use duplex::{

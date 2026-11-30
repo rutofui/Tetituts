@@ -1,0 +1,737 @@
+//! Tes inti Bluetooth (WS-74, L-16 d): dua engine NYATA saling terhubung lewat SATU tautan BLE
+//! tiruan (`testkit::ble::FakeBle`: MTU 20..=244, laju terbatas, jitter, putus acak ber-seed),
+//! tanpa soket IP untuk pairing/sesi/kanal data. TLS, pairing SAS, protokol kendali, lease, dan
+//! transfer memakai kode yang SAMA dengan jalur IP; hanya pipa di bawahnya yang berbeda.
+//!
+//! Sinkronisasi lewat `wait_*`/`poll_until`; waktu nyata, tetapi deterministik (seed tetap,
+//! laju dan jitter tetap). Total < 90 detik. Pengukuran latensi (d) dicetak ke stderr dan
+//! dicatat di rincian WS-74-D-engine-ble.md.
+#![cfg(feature = "net")]
+
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tetituts::engine::api::{
+    codes, AppState, CandidateSource, Endpoint, EngineCommand as Cmd, EngineEvent, FocusMode,
+    FocusTarget, LayoutDoc, Reply, TransferDirection, TransferState, TransferView,
+};
+use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
+use tetituts::lease::{Control, Input};
+use tetituts::ports::{Captured, ClipContent};
+use tetituts::proto::{DeviceId, OfferId, Perms, RouteKind};
+use tetituts::testkit::net::*;
+use tetituts::testkit::{FakeBle, PipeOpts, SinkHandle};
+
+const QUIET: Duration = Duration::from_millis(500);
+const MIB: usize = 1024 * 1024;
+/// Batas waktu fungsional untuk operasi yang melewati tautan lambat.
+const SLOW_WAIT: Duration = Duration::from_secs(30);
+
+fn all_perms() -> Perms {
+    Perms {
+        control: true,
+        broadcast: true,
+        clip_read: true,
+        clip_write: true,
+        files_send: true,
+        files_receive: true,
+    }
+}
+
+fn never(window: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    !poll_until(window, &mut cond)
+}
+
+/// Tautan "layak": MTU 185, 2 MB/s, jitter 2 ms. Seed tetap = jalannya deterministik.
+fn good_link() -> PipeOpts {
+    PipeOpts {
+        mtu: 185,
+        rate_bytes_per_sec: Some(2_000_000),
+        jitter: Some(Duration::from_millis(2)),
+        seed: 74,
+        ..PipeOpts::default()
+    }
+}
+
+// ------------------------------------------------------------------ rig dua engine
+
+/// Pengendali + tujuan, saling BERPASANGAN lewat BLE dan sudah online. Tanpa `TcpRelay`.
+struct Duo {
+    fake: FakeBle,
+    ctrl: TestPeer,
+    tgt: TestPeer,
+    scratch: TempDir,
+}
+
+fn peer(name: &str, fake: &FakeBle) -> TestPeer {
+    TestPeer::start(
+        PeerOpts::new(name)
+            .sharing()
+            .ble(fake.transport(name))
+            .tuning(|t| {
+                // Tautan lambat + MTU kecil: jabat tangan TLS butuh lebih dari 2 detik.
+                t.ble_handshake_timeout = Duration::from_secs(20);
+            }),
+    )
+}
+
+fn apply_layout(ctrl: &TestPeer, id: DeviceId) {
+    let dev = |x: i32, device: DeviceRef| LayoutDevice {
+        device,
+        x,
+        y: 0,
+        monitors: vec![LayoutMonitor {
+            id: "m0".into(),
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }],
+    };
+    ctrl.call_ok(Cmd::ApplyLayout(LayoutDoc {
+        devices: vec![
+            dev(0, DeviceRef::SelfDevice),
+            dev(1920, DeviceRef::Peer(id)),
+        ],
+        ..LayoutDoc::empty()
+    }));
+}
+
+impl Duo {
+    /// Pengendali = pemrakarsa pairing (guest, mendial), tujuan = host (peripheral).
+    fn new(link: PipeOpts) -> Duo {
+        let fake = FakeBle::new();
+        fake.set_pipe_opts(link);
+        let tgt = peer("tujuan", &fake);
+        let ctrl = peer("pengendali", &fake);
+        let id = ble_candidate_id(&ctrl, "tujuan");
+        pair_ble(&tgt, &ctrl, &id, all_perms(), all_perms(), false, true);
+        wait_session(&ctrl, &tgt);
+        apply_layout(&ctrl, tgt.id);
+        Duo {
+            fake,
+            ctrl,
+            tgt,
+            scratch: TempDir::new("ble-berkas"),
+        }
+    }
+
+    fn focus_tgt(&self) {
+        self.ctrl
+            .call_ok(Cmd::Focus(FocusTarget::Peer(self.tgt.id)));
+        self.ctrl.expect_state("fokus ke tujuan", |s| {
+            s.focus.mode == FocusMode::Remote && s.focus.peer == Some(self.tgt.id)
+        });
+    }
+}
+
+fn key(n: u16) -> Input {
+    Input::Down(Control::Key(n))
+}
+
+fn key_up(n: u16) -> Input {
+    Input::Up(Control::Key(n))
+}
+
+fn type_on(ctrl: &TestPeer, input: Input) {
+    ctrl.source.emit(Captured::Input {
+        input,
+        at: Instant::now(),
+    });
+}
+
+/// Input yang diterima sink, tanpa `MoveTo` penempatan kursor awal router.
+fn got(sink: &SinkHandle) -> Vec<Input> {
+    sink.inputs()
+        .into_iter()
+        .filter(|i| !matches!(i, Input::MoveTo { .. }))
+        .collect()
+}
+
+fn wait_got(sink: &SinkHandle, timeout: Duration, want: Input) -> bool {
+    poll_until(timeout, || got(sink).contains(&want))
+}
+
+fn is_local(s: &AppState) -> bool {
+    s.focus.mode == FocusMode::Local
+}
+
+/// Tidak ada tanda lease berakhir (`Notice lease_berakhir`) di antrean event `p`.
+fn lease_ended_notices(p: &TestPeer) -> usize {
+    p.take_events()
+        .iter()
+        .filter(|e| matches!(e, EngineEvent::Notice { code, .. } if *code == "lease_berakhir"))
+        .count()
+}
+
+// ------------------------------------------------------------------ berkas
+
+fn write_file(dir: &Path, name: &str, len: usize, seed: u8) -> PathBuf {
+    let path = dir.join(name);
+    let mut f = fs::File::create(&path).expect("buat berkas sumber");
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(seed);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        for b in chunk[..n].iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        f.write_all(&chunk[..n]).expect("tulis berkas sumber");
+        left -= n;
+    }
+    path
+}
+
+fn sha(path: &Path) -> [u8; 32] {
+    let mut f = fs::File::open(path).unwrap_or_else(|e| panic!("buka {}: {e}", path.display()));
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).expect("baca");
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    h.finalize().into()
+}
+
+fn assert_same_file(src: &Path, dst: &Path) {
+    assert_eq!(
+        fs::metadata(src).unwrap().len(),
+        fs::metadata(dst).unwrap().len(),
+        "ukuran berbeda: {}",
+        dst.display()
+    );
+    assert_eq!(sha(src), sha(dst), "isi berbeda: {}", dst.display());
+}
+
+fn recv_dir(p: &TestPeer) -> PathBuf {
+    p.dir.path().join("terima")
+}
+
+fn update_settings(p: &TestPeer, f: impl FnOnce(&mut tetituts::engine::api::Settings)) {
+    let mut s = p.state().settings;
+    f(&mut s);
+    p.call_ok(Cmd::UpdateSettings(s));
+}
+
+fn is_done(t: &TransferView) -> bool {
+    matches!(t.state, TransferState::Done { .. })
+}
+
+fn send(from: &TestPeer, to: DeviceId, path: &Path) -> OfferId {
+    match from.call_ok(Cmd::SendFiles {
+        peer: to,
+        paths: vec![path.to_path_buf()],
+    }) {
+        Reply::Offer { offer } => offer,
+        other => panic!("SendFiles membalas {other:?}"),
+    }
+}
+
+fn wait_transfer(
+    p: &TestPeer,
+    offer: OfferId,
+    what: &str,
+    pred: impl Fn(&TransferView) -> bool,
+) -> TransferView {
+    let end = Instant::now() + SLOW_WAIT;
+    loop {
+        let v = p.sharing_view();
+        if let Some(t) = v.transfer(offer).filter(|t| pred(t)) {
+            return t.clone();
+        }
+        assert!(
+            Instant::now() < end,
+            "{}: {what} tidak tercapai; transfer={:?}",
+            p.name,
+            v.transfer(offer)
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Kirim berkas `len` byte dari pengendali ke tujuan lewat BLE; terima otomatis; hash cocok.
+fn send_and_verify(d: &Duo, name: &str, len: usize, seed: u8) {
+    let src = write_file(d.scratch.path(), name, len, seed);
+    let offer = send(&d.ctrl, d.tgt.id, &src);
+    let at_tgt = d.tgt.expect_sharing("tawaran tiba di tujuan", |v| {
+        v.transfers
+            .iter()
+            .any(|t| t.direction == TransferDirection::Receive)
+    });
+    let incoming = at_tgt
+        .transfers
+        .iter()
+        .find(|t| t.direction == TransferDirection::Receive)
+        .expect("tawaran masuk")
+        .offer;
+    wait_transfer(&d.tgt, incoming, "Done di tujuan", is_done);
+    wait_transfer(&d.ctrl, offer, "Done di pengendali", is_done);
+    assert_same_file(&src, &recv_dir(&d.tgt).join(name));
+}
+
+// ================================================================== a. TLS + pairing SAS di kanal 0
+
+#[test]
+fn a_pairing_sas_and_tls_run_on_channel_zero_without_any_ip_address() {
+    let fake = FakeBle::new();
+    fake.set_pipe_opts(PipeOpts {
+        mtu: 20, // GATT minimum: 11 byte muatan per pesan
+        rate_bytes_per_sec: Some(1_000_000),
+        jitter: Some(Duration::from_millis(1)),
+        seed: 7,
+        ..PipeOpts::default()
+    });
+    let tgt = peer("tujuan", &fake);
+    let ctrl = peer("pengendali", &fake);
+
+    // Penemuan: kandidat bersumber ble, tanpa alamat IP, dengan ble_id.
+    let id = ble_candidate_id(&ctrl, "tujuan");
+    let cand = ctrl
+        .state()
+        .candidates
+        .into_iter()
+        .find(|c| c.source == CandidateSource::Ble)
+        .expect("kandidat BLE");
+    assert!(cand.addresses.is_empty(), "kandidat BLE tanpa alamat IP");
+    assert_eq!(cand.ble_id.as_deref(), Some(id.as_str()));
+    assert!(!cand.paired_hint);
+
+    let at = pair_ble(&tgt, &ctrl, &id, all_perms(), all_perms(), false, true);
+    assert_eq!(at.host_code, at.guest_code);
+
+    // Trust tersimpan di kedua sisi; alamat pengendali ke tujuan = ble://<id> (bukan IP).
+    let tp = tgt.store.peers();
+    assert_eq!((tp.len(), tp[0].id, tp[0].pending), (1, ctrl.id, false));
+    let cp = ctrl.store.peers();
+    assert_eq!((cp.len(), cp[0].id), (1, tgt.id));
+    assert_eq!(
+        cp[0].addresses,
+        [format!("last:ble://{id}")],
+        "alamat tersimpan"
+    );
+
+    // Sesi kendali (TLS kedua, ALPN control) di kanal 0 yang sama; rute = ble, kelas lambat.
+    wait_session(&ctrl, &tgt);
+    let view = ctrl.peer_view(tgt.id).expect("peer ada");
+    let route = view.route.expect("rute aktif");
+    assert_eq!(route.kind, RouteKind::Ble);
+    assert_eq!(route.class, tetituts::proto::RouteClass::Slow);
+    let inbound = tgt
+        .peer_view(ctrl.id)
+        .expect("peer ada")
+        .route
+        .expect("rute masuk");
+    assert_eq!(
+        (inbound.kind, inbound.class),
+        (RouteKind::Ble, tetituts::proto::RouteClass::Slow)
+    );
+    // Sesi masuk tidak menyimpan alamat apa pun (tidak ada IP palsu di RouteBook).
+    assert!(
+        tgt.store.peers().iter().all(|p| p.addresses.is_empty()),
+        "sisi peripheral tidak punya alamat tersimpan: {:?}",
+        tgt.store.peers()
+    );
+}
+
+// ================================================================== b. lease dan input urut
+
+#[test]
+fn b_lease_and_input_arrive_in_order_over_ble() {
+    // MTU minimum GATT (20): tiap pesan membawa 11 byte muatan.
+    let d = Duo::new(PipeOpts {
+        mtu: 20,
+        ..good_link()
+    });
+    d.focus_tgt();
+    let keys: Vec<u16> = (4..44).collect();
+    for &k in &keys {
+        type_on(&d.ctrl, key(k));
+        type_on(&d.ctrl, key_up(k));
+    }
+    let want: Vec<Input> = keys.iter().flat_map(|&k| [key(k), key_up(k)]).collect();
+    assert!(
+        poll_until(SLOW_WAIT, || got(&d.tgt.sink).len() >= want.len()),
+        "input tidak lengkap: {:?}",
+        got(&d.tgt.sink).len()
+    );
+    assert_eq!(got(&d.tgt.sink), want, "input harus tiba urut");
+    d.tgt.expect_state("dikendalikan", |s| {
+        s.controlled_by.is_some_and(|c| c.peer == d.ctrl.id)
+    });
+}
+
+// ================================================================== c. berkas lewat kanal data logis
+
+#[test]
+fn c_files_up_to_the_slow_limit_flow_over_logical_data_channel_with_matching_hash() {
+    let d = Duo::new(PipeOpts {
+        mtu: 244,
+        rate_bytes_per_sec: Some(4_000_000),
+        jitter: Some(Duration::from_millis(1)),
+        seed: 31,
+        ..PipeOpts::default()
+    });
+    update_settings(&d.tgt, |s| s.auto_accept_files = true);
+    // Kecil, lalu 1 MiB; keduanya lewat kanal data (bukan kanal 0).
+    send_and_verify(&d, "kecil.bin", 100_000, 1);
+    send_and_verify(&d, "satu-mib.bin", MIB, 2);
+    // Tepat di batas kelas lambat (5 MiB, `max_file_bytes_slow`, batas inklusif): diterima utuh.
+    send_and_verify(&d, "tepat-batas.bin", 5 * MIB, 5);
+    // Arah sebaliknya (tujuan -> pengendali): pengendali tetap yang membuka kanal data logis.
+    update_settings(&d.ctrl, |s| s.auto_accept_files = true);
+    let back = write_file(d.scratch.path(), "balik.bin", 300_000, 4);
+    let offer = send(&d.tgt, d.ctrl.id, &back);
+    let at_ctrl = d.ctrl.expect_sharing("tawaran balik tiba", |v| {
+        v.transfers
+            .iter()
+            .any(|t| t.direction == TransferDirection::Receive)
+    });
+    let incoming = at_ctrl
+        .transfers
+        .iter()
+        .find(|t| t.direction == TransferDirection::Receive)
+        .expect("tawaran masuk")
+        .offer;
+    wait_transfer(&d.ctrl, incoming, "Done di pengendali", is_done);
+    wait_transfer(&d.tgt, offer, "Done di tujuan", is_done);
+    assert_same_file(&back, &recv_dir(&d.ctrl).join("balik.bin"));
+    // Berkas di atas batas kelas lambat (5 MiB, WS-31): ditolak dengan catatan "pindah ke IP".
+    let big = write_file(d.scratch.path(), "besar.bin", 5 * MIB + 1, 3);
+    d.ctrl.take_events();
+    let _ = d.ctrl.call(Cmd::SendFiles {
+        peer: d.tgt.id,
+        paths: vec![big],
+    });
+    let (code, message) = d.ctrl.expect_event("catatan ukuran", |e| match e {
+        EngineEvent::Notice { code, message } => Some((*code, message.clone())),
+        _ => None,
+    });
+    assert_eq!(code, "file_too_large", "{message}");
+    assert!(message.contains("rute lambat"), "{message}");
+    assert!(
+        message.contains("rute IP"),
+        "tawaran pindah ke IP: {message}"
+    );
+    // Tidak ada tawaran/transfer baru yang terbit untuk berkas besar itu.
+    assert!(
+        never(QUIET, || d
+            .tgt
+            .sharing_view()
+            .transfers
+            .iter()
+            .any(|t| t.total > 5 * MIB as u64)),
+        "tawaran berkas besar tidak boleh sampai ke tujuan"
+    );
+}
+
+// ================================================================== d/e/f. input, lease, keepalive saat transfer
+
+/// Persentil sederhana (nearest-rank) dari sampel yang sudah terurut.
+fn pct(sorted: &[Duration], p: usize) -> Duration {
+    sorted[((sorted.len() * p).div_ceil(100))
+        .saturating_sub(1)
+        .min(sorted.len() - 1)]
+}
+
+/// Transfer yang sedang berjalan (belum final) di sisi pengirim.
+fn transfer_running(p: &TestPeer, offer: OfferId) -> bool {
+    // Belum tampil di tampilan = baru terbit = masih berjalan.
+    p.sharing_view()
+        .transfer(offer)
+        .is_none_or(|t| !is_done(t) && !matches!(t.state, TransferState::Failed { .. }))
+}
+
+/// Batas atas p95 waktu pengantaran input saat transfer berjalan. Alasan: lease kelas lambat
+/// berumur 1500 ms (heartbeat 400 ms); input yang tertunda > setengah masa lease berisiko
+/// kedaluwarsa. Batas ini = `LEASE_SLOW_DEFAULT.0 / 2` (750 ms, sama dengan GF-BLE.9 p95 RTT).
+const INPUT_P95_BOUND: Duration = Duration::from_millis(750);
+
+#[test]
+fn d_e_f_input_latency_lease_and_keepalive_hold_while_a_file_and_one_mib_of_text_stream() {
+    // 1 MB/s, MTU 185, jitter 3 ms: transfer 2 MiB + teks 1 MiB memakan > 3 detik.
+    let d = Duo::new(PipeOpts {
+        mtu: 185,
+        rate_bytes_per_sec: Some(1_000_000),
+        jitter: Some(Duration::from_millis(3)),
+        seed: 99,
+        ..PipeOpts::default()
+    });
+    update_settings(&d.tgt, |s| s.auto_accept_files = true);
+    d.focus_tgt();
+    d.ctrl.take_events();
+    d.tgt.take_events();
+
+    // ClipData 1 MiB (teks) dari pengendali; salinan baru dikirim saat tujuan difokuskan / berubah.
+    let text = "ble-".repeat(MIB / 4);
+    assert_eq!(text.len(), MIB);
+    d.ctrl.clipboard.external_set_text(&text);
+
+    let src = write_file(d.scratch.path(), "arus.bin", 2 * MIB, 9);
+    let offer = send(&d.ctrl, d.tgt.id, &src);
+
+    // Selama transfer berjalan: ketik tiap ~40 ms dan ukur waktu sampai tiba di sink tujuan.
+    let mut samples: Vec<Duration> = Vec::new();
+    let mut n: u16 = 10;
+    let started = Instant::now();
+    let mut overlap = 0;
+    while transfer_running(&d.ctrl, offer) && started.elapsed() < SLOW_WAIT {
+        let t0 = Instant::now();
+        type_on(&d.ctrl, key(n));
+        assert!(
+            wait_got(&d.tgt.sink, Duration::from_secs(5), key(n)),
+            "input {n} tidak tiba saat transfer; sampel={samples:?}"
+        );
+        samples.push(t0.elapsed());
+        type_on(&d.ctrl, key_up(n));
+        assert!(wait_got(&d.tgt.sink, Duration::from_secs(5), key_up(n)));
+        if d.ctrl
+            .sharing_view()
+            .transfer(offer)
+            .is_some_and(|t| t.done > 0)
+        {
+            overlap += 1;
+        }
+        n += 1;
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    let transfer_took = started.elapsed();
+    // Transfer selesai dengan hash cocok.
+    let incoming = d
+        .tgt
+        .sharing_view()
+        .transfers
+        .iter()
+        .find(|t| t.direction == TransferDirection::Receive)
+        .map(|t| t.offer)
+        .expect("tawaran masuk");
+    wait_transfer(&d.tgt, incoming, "Done di tujuan", is_done);
+    wait_transfer(&d.ctrl, offer, "Done di pengendali", is_done);
+    assert_same_file(&src, &recv_dir(&d.tgt).join("arus.bin"));
+    // ClipData 1 MiB utuh di tujuan.
+    assert!(
+        poll_until(SLOW_WAIT, || d.tgt.clipboard.content()
+            == ClipContent::Text(text.clone())),
+        "teks 1 MiB tidak utuh di tujuan"
+    );
+
+    assert!(
+        samples.len() >= 8 && overlap >= 4,
+        "terlalu sedikit sampel yang tumpang tindih dengan transfer: {} sampel, {overlap} tumpang tindih, transfer {transfer_took:?}",
+        samples.len()
+    );
+    samples.sort();
+    let (p50, p95, max) = (
+        pct(&samples, 50),
+        pct(&samples, 95),
+        *samples.last().unwrap(),
+    );
+    eprintln!(
+        "[ble-d] input saat transfer 2 MiB + teks 1 MiB @1 MB/s MTU 185: n={} p50={p50:?} p95={p95:?} max={max:?} (transfer {transfer_took:?}; batas p95 {INPUT_P95_BOUND:?})",
+        samples.len()
+    );
+    assert!(
+        p95 <= INPUT_P95_BOUND,
+        "p95 {p95:?} melebihi {INPUT_P95_BOUND:?}"
+    );
+
+    // e: tidak ada lease berakhir selama transfer + ClipData; fokus tetap Remote; tujuan tetap dikendalikan.
+    assert_eq!(
+        lease_ended_notices(&d.ctrl),
+        0,
+        "lease berakhir di pengendali"
+    );
+    assert_eq!(lease_ended_notices(&d.tgt), 0, "lease berakhir di tujuan");
+    let ctrl_state = d.ctrl.state();
+    assert!(
+        !is_local(&ctrl_state),
+        "fokus kembali lokal selama transfer"
+    );
+    assert!(
+        d.tgt.state().controlled_by.is_some(),
+        "tujuan berhenti dikendalikan"
+    );
+    // f: keepalive tidak kelaparan: sesi tidak pernah putus (tidak ada peer offline di pengendali).
+    assert!(ctrl_state
+        .peers
+        .iter()
+        .any(|p| p.id == d.tgt.id && p.online));
+    type_on(&d.ctrl, key(200));
+    assert!(
+        wait_got(&d.tgt.sink, SLOW_WAIT, key(200)),
+        "input masih mengalir setelah transfer"
+    );
+}
+
+// ================================================================== g. pelepasan tuts saat putus
+
+#[test]
+fn g_cutting_the_link_releases_held_keys_and_returns_the_source_to_local() {
+    let d = Duo::new(good_link());
+    d.focus_tgt();
+    type_on(&d.ctrl, key(4));
+    assert!(
+        wait_got(&d.tgt.sink, SLOW_WAIT, key(4)),
+        "tuts tidak sampai"
+    );
+    let cut_at = Instant::now();
+    d.fake.cut_all();
+    // Rute lambat: tenggat terukur + 400 ms <= 2 detik (GF-BLE.9).
+    assert!(
+        wait_got(&d.tgt.sink, Duration::from_secs(2), key_up(4)),
+        "tuts tertahan tidak dilepas tujuan: {:?}",
+        got(&d.tgt.sink)
+    );
+    let released = cut_at.elapsed();
+    d.ctrl
+        .wait_state(is_local, Duration::from_secs(2))
+        .expect("pengendali tidak kembali lokal");
+    let local = cut_at.elapsed();
+    eprintln!("[ble-g] putus -> tuts dilepas {released:?}, sumber lokal {local:?}");
+    assert!(released <= Duration::from_secs(2));
+    assert!(local <= Duration::from_secs(2));
+    d.tgt
+        .expect_state("tidak dikendalikan", |s| s.controlled_by.is_none());
+    // Sesi pulih sendiri (pengendali mendial ulang lewat ble://<id>).
+    wait_session(&d.ctrl, &d.tgt);
+}
+
+#[test]
+fn g2_silent_stall_releases_held_keys_within_slow_class_bound() {
+    // Putus DIAM (keluar jangkauan sebelum supervision timeout): tanpa galat transport, jadi
+    // yang bekerja adalah lease/keepalive kelas lambat, bukan deteksi putus pipa.
+    let d = Duo::new(good_link());
+    d.focus_tgt();
+    type_on(&d.ctrl, key(4));
+    assert!(
+        wait_got(&d.tgt.sink, SLOW_WAIT, key(4)),
+        "tuts tidak sampai"
+    );
+    let stall_at = Instant::now();
+    d.fake.stall_all();
+    assert!(
+        wait_got(&d.tgt.sink, Duration::from_secs(2), key_up(4)),
+        "tuts tertahan tidak dilepas tujuan saat pipa diam: {:?}",
+        got(&d.tgt.sink)
+    );
+    let released = stall_at.elapsed();
+    eprintln!("[ble-g2] pipa diam -> tuts dilepas {released:?}");
+    assert!(released <= Duration::from_secs(2));
+}
+
+// ================================================================== putus acak ber-seed
+
+#[test]
+fn i_random_seeded_cuts_release_keys_and_the_session_redials_each_time() {
+    let d = Duo::new(good_link());
+    // Pipa BERIKUTNYA putus sendiri setelah 80..=160 pesan (dipilih dari seed); paksa sambung ulang.
+    d.fake.set_pipe_opts(PipeOpts {
+        drop_after: Some((80, 160)),
+        seed: 5,
+        ..good_link()
+    });
+    d.fake.cut_all();
+    let mut drops = 0;
+    let mut n: u16 = 20;
+    while drops < 3 {
+        wait_session(&d.ctrl, &d.tgt);
+        // Sesi baru butuh waktu untuk terbuka penuh: ulangi pilihan fokus sampai lease diberikan.
+        let focus_end = Instant::now() + SLOW_WAIT;
+        while is_local(&d.ctrl.state()) {
+            assert!(
+                Instant::now() < focus_end,
+                "fokus ke tujuan tidak berhasil setelah sambung ulang"
+            );
+            let _ = d.ctrl.call(Cmd::Focus(FocusTarget::Peer(d.tgt.id)));
+            let _ = d.ctrl.wait_state(
+                |s| s.focus.mode == FocusMode::Remote,
+                Duration::from_secs(1),
+            );
+        }
+        // Bangkitkan lalu lintas sampai tautan putus: tuts tertahan harus dilepas tujuan dalam 2 detik.
+        let held = n;
+        type_on(&d.ctrl, key(held));
+        n += 1;
+        let end = Instant::now() + Duration::from_secs(40);
+        while Instant::now() < end && !is_local(&d.ctrl.state()) {
+            type_on(&d.ctrl, key(n));
+            type_on(&d.ctrl, key_up(n));
+            n += 1;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            is_local(&d.ctrl.state()),
+            "tautan tidak putus dalam 40 detik"
+        );
+        assert!(
+            wait_got(&d.tgt.sink, Duration::from_secs(2), key_up(held)),
+            "tuts {held} tidak dilepas setelah putus acak"
+        );
+        // Pengguna melepas tuts fisik di pengendali (router menolak fokus selama ada tuts tertahan).
+        type_on(&d.ctrl, key_up(held));
+        drops += 1;
+    }
+    wait_session(&d.ctrl, &d.tgt);
+}
+
+// ================================================================== h. pengendali sebagai peripheral
+
+#[test]
+fn h_controller_advertising_as_peripheral_target_dials_in() {
+    let fake = FakeBle::new();
+    fake.set_pipe_opts(good_link());
+    let ctrl = peer("pengendali", &fake);
+    let tgt = peer("tujuan", &fake);
+    // Pengendali mengiklankan; TUJUAN yang menyambung dan memrakarsai pairing.
+    let ctrl_id = ble_candidate_id(&tgt, "pengendali");
+    // Pengendali menjelajah supaya dapat membalas-dial tujuan setelah pairing.
+    let _ = ble_candidate_id(&ctrl, "tujuan");
+    pair_ble(
+        &ctrl,
+        &tgt,
+        &ctrl_id,
+        Perms::default(),
+        all_perms(),
+        true,
+        false,
+    );
+    wait_session(&ctrl, &tgt);
+    apply_layout(&ctrl, tgt.id);
+    ctrl.call_ok(Cmd::Focus(FocusTarget::Peer(tgt.id)));
+    ctrl.expect_state("fokus ke tujuan", |s| {
+        s.focus.mode == FocusMode::Remote && s.focus.peer == Some(tgt.id)
+    });
+    type_on(&ctrl, key(5));
+    assert!(wait_got(&tgt.sink, SLOW_WAIT, key(5)));
+    // Tujuan menyimpan alamat BLE pengendali (ia yang menyambung); pengendali melacak yang ditemukan.
+    assert_eq!(
+        tgt.store.peers()[0].addresses,
+        [format!("last:ble://{ctrl_id}")]
+    );
+}
+
+// ================================================================== tanpa BLE
+
+#[test]
+fn without_ble_adapter_browse_and_pair_with_ble_stay_unavailable() {
+    let p = TestPeer::new("tanpa-ble");
+    let err = p
+        .call(Cmd::BrowseBle(true))
+        .expect_err("harus belum_tersedia");
+    assert_eq!(err.code, codes::NOT_AVAILABLE);
+    let err = p
+        .call(Cmd::PairWith {
+            endpoint: Endpoint::Ble("x".into()),
+        })
+        .expect_err("harus belum_tersedia");
+    assert_eq!(err.code, codes::NOT_AVAILABLE);
+    assert!(p.state().candidates.is_empty());
+}

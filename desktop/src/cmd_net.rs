@@ -16,7 +16,34 @@ use tetituts::engine::api::{EngineCommand, EngineError};
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn lan_browse(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::BrowseLan(on))
+    browse_lan(&rt, on, discovery_env_disabled())
+}
+
+fn browse_lan(rt: &Rt, on: bool, disabled: bool) -> Result<(), EngineError> {
+    if disabled {
+        return Ok(());
+    }
+    done(rt, EngineCommand::BrowseLan(on))
+}
+
+#[cfg(feature = "dev-hooks")]
+fn discovery_env_disabled() -> bool {
+    discovery_disabled(std::env::var_os("TETITUTS_NO_DISCOVERY").as_deref())
+}
+
+#[cfg(not(feature = "dev-hooks"))]
+fn discovery_env_disabled() -> bool {
+    false
+}
+
+/// Hanya build `dev-hooks`: nilai `TETITUTS_NO_DISCOVERY` yang mematikan penemuan LAN (uji tanpa
+/// pengawasan, menghindari dialog Jaringan Lokal macOS). Aturan sama dengan `dev_hooks::parse_bool`:
+/// persis `1` = mati; selain itu (kosong, `0`, `true`, tak diset) = penemuan tetap jalan.
+/// `lan_browse` lalu membalas `Ok(())` tanpa mengirim `BrowseLan`. Literal nama env sengaja hanya
+/// ada di balik cfg ini agar tidak masuk biner distribusi (penanda dev-hooks WS-77).
+#[cfg(feature = "dev-hooks")]
+fn discovery_disabled(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|s| s == "1")
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -73,5 +100,27 @@ mod tests {
         }
         assert!(h.sent().is_empty());
         diagnose(h.rt(), "a".repeat(255)).unwrap();
+    }
+
+    #[cfg(feature = "dev-hooks")]
+    #[test]
+    fn discovery_disabled_only_for_exactly_one() {
+        use std::ffi::OsStr;
+        assert!(discovery_disabled(Some(OsStr::new("1"))));
+        for v in ["", "0", "true", "yes", " 1"] {
+            assert!(!discovery_disabled(Some(OsStr::new(v))), "{v:?}");
+        }
+        assert!(!discovery_disabled(None));
+    }
+
+    #[cfg(feature = "dev-hooks")]
+    #[test]
+    fn browse_lan_skips_engine_when_disabled_and_forwards_otherwise() {
+        let h = Harness::new();
+        browse_lan(&h.rt(), true, true).unwrap();
+        browse_lan(&h.rt(), false, true).unwrap();
+        assert!(h.sent().is_empty());
+        browse_lan(&h.rt(), true, false).unwrap();
+        assert_eq!(h.sent(), vec![EngineCommand::BrowseLan(true)]);
     }
 }
