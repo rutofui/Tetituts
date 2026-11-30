@@ -19,6 +19,8 @@ dan pemetaan yang tidak muat di komentar kode.
 
 - `perubahan-g0b.md`: semua perubahan dan keputusan kontrak di G-0b, plus status
   temuan yang diteruskan dari review WS-00 dan WS-03. Baca ini dulu.
+  Bagian "Batas G2→G3" mencatat bidang IPC aditif untuk G3 dan makna
+  `PeerView.addresses`.
 - `kecocokan-port.md`: tiap metode K-3 dipetakan ke macOS, Windows, X11, dan
   Wayland; celah diputuskan (U-n) atau diterima (T-n).
 - `ketidakpastian.md`: hal yang tidak bisa ditutup di atas kertas (KT-n), bukti

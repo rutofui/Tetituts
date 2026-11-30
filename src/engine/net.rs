@@ -402,7 +402,7 @@ type BoxErr = Box<dyn std::error::Error + Send + Sync>;
 pub(crate) const ERR_BUSY: &str = "sibuk";
 /// Kode galat WS-53: alamat Manual ke-9 untuk peer yang sudah punya 8. `mod.rs`
 /// memetakannya ke `EngineError { code: "alamat_manual_penuh" }`.
-pub(crate) const ERR_MANUAL_FULL: &str = "alamat_manual_penuh";
+pub(crate) const ERR_MANUAL_FULL: &str = super::api::codes::MANUAL_FULL;
 
 /// Pemeriksa jabat tangan masuk: poll soket pendengar tiap ini.
 /// ponytail: poll 20 ms (bukan mio/Waker); naikkan ke mio bila bangun-bangun idle terukur boros.
@@ -1418,6 +1418,7 @@ impl Net {
             || TailscaleView {
                 state: TailscaleState::Unknown,
                 addresses: Vec::new(),
+                detail: None,
             },
             TailscaleStatus::view,
         )

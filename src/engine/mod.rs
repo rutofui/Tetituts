@@ -131,8 +131,8 @@ pub(crate) mod err {
     pub const OFFLINE: &str = "peer_offline";
     /// Pendengar gagal diikat.
     pub const LISTEN: &str = "listen_gagal";
-    /// Alamat Manual ke-9 untuk satu peer ditolak (WS-53; kode baru K-4).
-    pub const MANUAL_FULL: &str = "alamat_manual_penuh";
+    /// Alamat Manual ke-9 untuk satu peer ditolak (WS-53; kode K-4).
+    pub const MANUAL_FULL: &str = super::api::codes::MANUAL_FULL;
 }
 
 fn engine_err(code: &str, message: impl Into<String>) -> EngineError {
@@ -984,6 +984,8 @@ pub(crate) fn focus_state(view: &FocusView, bc: Option<&BroadcastInfo>) -> Focus
                     .collect(),
             ),
             broadcast_mode: bc.map(|b| b.mode.into()),
+            // Pengisi evicted: WS-30 lanjutan/WS-40 (G3).
+            evicted: Vec::new(),
         },
     }
 }

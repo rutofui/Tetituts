@@ -191,6 +191,8 @@ fn transfers() -> Vec<TransferView> {
             done: 52_428_800,
             total: 157_286_400,
             state: TransferState::Running,
+            origin: None,
+            relay: false,
         },
         TransferView {
             offer: OFFER_B,
@@ -202,6 +204,8 @@ fn transfers() -> Vec<TransferView> {
             state: TransferState::Conflict {
                 entries: vec!["foto/a.jpg".into()],
             },
+            origin: None,
+            relay: false,
         },
     ]
 }
@@ -217,6 +221,7 @@ fn app_state() -> AppState {
         tailscale: TailscaleView {
             state: TailscaleState::Running,
             addresses: vec!["100.101.102.103".into()],
+            detail: None,
         },
     };
     let mut st = AppState::new(me, os_permissions(), settings());
@@ -306,6 +311,7 @@ fn app_state() -> AppState {
             },
         ]),
         broadcast_mode: Some(BroadcastModeView::Both),
+        evicted: vec![],
     };
     st.controlled_by = Some(ControlledBy {
         peer: MAC,
@@ -315,6 +321,8 @@ fn app_state() -> AppState {
     st.clipboard = ClipboardView {
         paused: false,
         status: ClipboardStatus::Applied,
+        origin: None,
+        recipient: None,
     };
     st.layout = LayoutView {
         doc: layout_doc(),
@@ -343,6 +351,29 @@ fn app_state() -> AppState {
             status: "menunggu-gerbang".into(),
         },
     ];
+    st
+}
+
+/// Varian `app_state` dengan bidang aditif batas G2→G3 terisi (mengunci bentuknya).
+fn app_state_g3() -> AppState {
+    let mut st = app_state();
+    st.me.tailscale = TailscaleView {
+        state: TailscaleState::Stopped,
+        addresses: vec![],
+        detail: Some("NeedsLogin".into()),
+    };
+    let mac = PeerName {
+        device: MAC,
+        name: "Mac Mini".into(),
+    };
+    st.transfers[1].origin = Some(mac.clone());
+    st.transfers[1].relay = true;
+    st.clipboard.origin = Some(mac);
+    st.clipboard.recipient = Some(PeerName {
+        device: WIN,
+        name: "PC Kantor".into(),
+    });
+    st.focus.evicted = vec![MAC];
     st
 }
 
@@ -464,6 +495,50 @@ fn snapshot_app_state() {
 }
 
 #[test]
+fn snapshot_app_state_g3() {
+    let st = app_state_g3();
+    check_snapshot("app_state_g3.json", &render(&st));
+    let v = to_json(&st);
+    let peer_name = |n: &Value, id: DeviceId| {
+        assert_eq!(n["device"], hexid::encode(&id), "{n}");
+        assert!(n["name"].is_string());
+    };
+    assert_eq!(v["me"]["tailscale"]["detail"], "NeedsLogin");
+    peer_name(&v["transfers"][1]["origin"], MAC);
+    assert_eq!(v["transfers"][1]["relay"], true);
+    peer_name(&v["clipboard"]["origin"], MAC);
+    peer_name(&v["clipboard"]["recipient"], WIN);
+    assert!(is_lower_hex(v["focus"]["evicted"][0].as_str().unwrap(), 64));
+    let back: AppState = serde_json::from_value(v).unwrap();
+    assert_eq!(back, st);
+}
+
+/// Bidang aditif G2→G3 bernilai bawaan tidak muncul di JSON, dan JSON lama
+/// (tanpa bidang itu) terurai ke bawaan.
+#[test]
+fn g3_fields_absent_by_default() {
+    let v = to_json(&app_state());
+    assert!(v["me"]["tailscale"].get("detail").is_none());
+    assert!(v["transfers"][0].get("origin").is_none());
+    assert!(v["transfers"][0].get("relay").is_none());
+    assert!(v["clipboard"].get("origin").is_none());
+    assert!(v["clipboard"].get("recipient").is_none());
+    assert!(v["focus"].get("evicted").is_none());
+    let text = std::fs::read_to_string(dir().join("app_state.json")).unwrap();
+    let st: AppState = serde_json::from_str(&text).unwrap();
+    assert!(st.me.tailscale.detail.is_none());
+    assert!(st.transfers.iter().all(|t| t.origin.is_none() && !t.relay));
+    assert!(st.clipboard.origin.is_none() && st.clipboard.recipient.is_none());
+    assert!(st.focus.evicted.is_empty());
+    assert_eq!(
+        serde_json::from_str::<EngineError>(r#"{"code":"alamat_manual_penuh","message":"x"}"#)
+            .unwrap()
+            .code,
+        codes::MANUAL_FULL
+    );
+}
+
+#[test]
 fn snapshot_every_event_variant() {
     let evs = events();
     for (name, ev) in &evs {
@@ -559,6 +634,7 @@ fn committed_snapshots_parse() {
 fn all_documents() -> Vec<(String, Value)> {
     let mut out = vec![
         ("app_state".to_string(), to_json(&app_state())),
+        ("app_state_g3".to_string(), to_json(&app_state_g3())),
         ("settings".to_string(), to_json(&settings())),
         (
             "reply_offer".to_string(),

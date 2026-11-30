@@ -146,6 +146,15 @@ membuat tes dua pengendali gagal (log D: `no_dialer`, `data_conn_arrived`, `reje
    D-07 (multi-peer, `Acceptor`) belum dipakai oleh jalur ini (WS-10).
 10. Kekokohan waktu: ambang 250 ms/300 ms pada tes lambat dipilih jauh di bawah 500 ms namun longgar untuk
     mesin sibuk; tes menegaskan juga bahwa jabat tangan benar-benar lambat (>= 450 ms) agar ambang bermakna.
+11. **`data_dialer(peer)` dapat BERBALIK saat resolusi Duplicate (batas G2→G3, review WS-30 C-5; MENGIKAT WS-31).**
+    Pada dial bersilang D-06, sesi yang kalah sudah terekspos ke kait (setelah `Hello`) sebelum koneksi lawan
+    diterima, sehingga selama jendela singkat KEDUA sisi bisa sama-sama melihat `data_dialer(peer).is_some()`.
+    Keadaan akhir dijamin engine: satu koneksi, pembuka data = id terkecil (tes
+    `two_controllers_dialing_each_other_end_up_with_one_connection`). Karena itu kanal data WAJIB diikat ke
+    generasi sesi kendali yang membukanya (`cx.binding(peer).generation()` saat perintah/pesan diterima, lihat
+    butir 5), dan hasil/koneksi dari sesi yang sudah berakhir ditolak (`reject_stale`). Jangan mengandalkan
+    `data_dialer` sekali baca sebagai penentu arah yang stabil: baca ulang predikat arah per sesi, dan bila
+    generasi berganti di tengah jalan, jatuhkan dial/bind lama dan ulangi dari keadaan sesi baru.
 
 ## Kewajiban pemanggil (M-2): tawaran milik peer itu, arah, sekali pakai
 

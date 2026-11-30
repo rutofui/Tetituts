@@ -288,6 +288,8 @@ pub mod codes {
     pub const INVALID_ARGUMENT: &str = "argumen_tidak_valid";
     pub const TIMEOUT: &str = "waktu_habis";
     pub const STORAGE: &str = "gagal_simpan";
+    /// Alamat Manual ke-9 untuk satu peer ditolak (batas G2→G3, ERATA WS-53).
+    pub const MANUAL_FULL: &str = "alamat_manual_penuh";
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -632,6 +634,10 @@ pub enum TailscaleState {
 pub struct TailscaleView {
     pub state: TailscaleState,
     pub addresses: Vec<String>,
+    /// Keterangan keadaan dari `tailscale status` (mis. "NeedsLogin"); aditif batas
+    /// G2→G3, dihilangkan dari JSON bila `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -736,6 +742,15 @@ pub struct FocusState {
     pub members: Option<Vec<BroadcastMember>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub broadcast_mode: Option<BroadcastModeView>,
+    /// Anggota yang dikeluarkan dari Broadcast ini (gagal/kedaluwarsa) sementara
+    /// yang lain lanjut; hanya pada `broadcast`. Aditif batas G2→G3, dihilangkan
+    /// dari JSON bila kosong.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        with = "hexid::id32_vec"
+    )]
+    pub evicted: Vec<DeviceId>,
 }
 
 impl FocusState {
@@ -745,6 +760,7 @@ impl FocusState {
             peer: None,
             members: None,
             broadcast_mode: None,
+            evicted: Vec::new(),
         }
     }
     pub fn remote(peer: DeviceId) -> Self {
@@ -753,6 +769,7 @@ impl FocusState {
             peer: Some(peer),
             members: None,
             broadcast_mode: None,
+            evicted: Vec::new(),
         }
     }
 }
@@ -763,6 +780,15 @@ pub struct ControlledBy {
     #[serde(with = "hexid::id32")]
     pub peer: DeviceId,
     pub broadcast: bool,
+}
+
+/// Perangkat bernama untuk asal/penerima (`{ device, name }`; `device` hex).
+/// UI membandingkan dengan peer lewat `device`, bukan nama.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerName {
+    #[serde(with = "hexid::id32")]
+    pub device: DeviceId,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -777,6 +803,14 @@ pub struct TransferView {
     pub done: u64,
     pub total: u64,
     pub state: TransferState,
+    /// Perangkat asal berkas bila berbeda dari/selain `peer` (peer koneksi).
+    /// Aditif batas G2→G3, dihilangkan dari JSON bila `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PeerName>,
+    /// Transfer ini direlai hub (tanpa staging). Aditif batas G2→G3, dihilangkan
+    /// dari JSON bila `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,10 +824,16 @@ pub enum ClipboardStatus {
     Failed,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardView {
     pub paused: bool,
     pub status: ClipboardStatus,
+    /// Asal isi clipboard terakhir (alur B → C). Aditif batas G2→G3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PeerName>,
+    /// Penerima isi clipboard terakhir (alur B → C). Aditif batas G2→G3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipient: Option<PeerName>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -853,6 +893,8 @@ impl AppState {
             clipboard: ClipboardView {
                 paused: settings.clipboard_paused,
                 status: ClipboardStatus::Idle,
+                origin: None,
+                recipient: None,
             },
             os_permissions,
             layout: LayoutView {

@@ -556,7 +556,7 @@ mod tests {
     fn dev_fixtures_is_registered_with_dev_hooks() {
         let value = call("dev_fixtures", json!({})).unwrap();
         assert_eq!(value["state"]["me"]["port"], 24832);
-        assert_eq!(value["events"].as_object().unwrap().len(), 14);
+        assert_eq!(value["events"].as_object().unwrap().len(), 15);
     }
 
     #[test]

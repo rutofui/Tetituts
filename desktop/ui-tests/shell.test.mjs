@@ -123,13 +123,28 @@ test("state.start ulang: snapshot start() lama dibuang", async () => {
   state.reset();
 });
 
-test("harness membaca semua 15 berkas fixtures/ipc", () => {
+test("harness membaca semua 16 berkas fixtures/ipc", () => {
   const files = fs.readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json"));
-  assert.equal(files.length, 15);
+  assert.equal(files.length, 16);
   const raw = readRawFixtures();
   assert.ok(raw.state);
-  assert.equal(Object.keys(raw.events).length, 14);
+  assert.equal(Object.keys(raw.events).length, 15);
   for (const f of files) if (f !== "app_state.json") assert.ok(f.slice(0, -5) in raw.events);
+});
+
+test("fixture app_state_g3 memuat bidang aditif G2->G3 dalam bentuk yang dibaca panel", () => {
+  const { state: old, events } = readRawFixtures();
+  const g3 = events.app_state_g3;
+  const hex64 = (s) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);
+  const isPeerName = (n) => !!n && hex64(n.device) && typeof n.name === "string";
+  assert.ok(g3.me.tailscale.detail === "NeedsLogin");
+  assert.ok(g3.transfers.some((t) => isPeerName(t.origin) && t.relay === true));
+  assert.ok(isPeerName(g3.clipboard.origin) && isPeerName(g3.clipboard.recipient));
+  assert.ok(Array.isArray(g3.focus.evicted) && g3.focus.evicted.every(hex64));
+  // Fixture lama: bidang aditif tidak ada (bawaan).
+  assert.ok(!("detail" in old.me.tailscale) && !("evicted" in old.focus));
+  assert.ok(old.transfers.every((t) => !("origin" in t) && !("relay" in t)));
+  assert.ok(!("origin" in old.clipboard) && !("recipient" in old.clipboard));
 });
 
 test("hanya lib/ipc.js menyentuh __TAURI__; tidak ada import keluar desktop/ui/", () => {

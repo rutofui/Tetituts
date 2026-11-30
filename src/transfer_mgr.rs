@@ -1534,6 +1534,9 @@ impl TransferMgr {
                 done: x.done,
                 total: x.total,
                 state: x.state(),
+                // Pengisi origin/relay: WS-31 (G3).
+                origin: None,
+                relay: false,
             })
             .collect()
     }

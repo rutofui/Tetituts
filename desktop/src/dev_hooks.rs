@@ -229,6 +229,10 @@ const FIXTURES: &[(&str, &str)] = &[
         include_str!("../../fixtures/ipc/app_state.json"),
     ),
     (
+        "app_state_g3",
+        include_str!("../../fixtures/ipc/app_state_g3.json"),
+    ),
+    (
         "arg_resolve_action",
         include_str!("../../fixtures/ipc/arg_resolve_action.json"),
     ),

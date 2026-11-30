@@ -337,3 +337,53 @@ dicatat saat penyalinan diputuskan sesuai perilaku pembaca nyata
 | n-1 | `IDLE_MAX_ROUNDS` = 5 (idle terukur 0 putaran); `pola-mux.md` selaras. |
 | n-2 | `start_bind` menstempel job dengan `binding.generation()` yang dipakai; melanjutkan tawaran `Suspended` di sesi baru memperbarui generasi entri (`kait.md` butir 5). |
 | n-3 | Perilaku `set_io_timeout` pada koneksi kendali dan koneksi gagal didokumentasikan (lihat B-2a). |
+
+## Batas G2→G3 (perubahan aditif K-4/K-5, 2026-11-30)
+
+Dasar: KEPUTUSAN-KONTRAK konduktor 2026-11-30 atas USULAN-KONTRAK WS-52 (a)(b)(c)
+dan WS-16 (`TailscaleView.detail`), KLARIFIKASI `PeerName`, dan ERATA KEWAJIBAN
+WS-53. Semua bidang baru ber-`#[serde(default)]` dan **dihilangkan dari JSON saat
+bernilai bawaan** (`skip_serializing_if`), sehingga semua fixture IPC lama
+byte-identik dan JSON lama terurai ke bawaan. Engine G2 belum mengisinya (selalu
+bawaan); UI tidak boleh menebak nilainya.
+
+| Bidang (`src/engine/api.rs`) | Tipe / JSON | Bawaan (tidak dikirim) | Pengisi (G3) |
+|---|---|---|---|
+| `PeerName` (struct baru) | `{ "device": <DeviceId hex 64>, "name": <string> }` | - | - |
+| `TransferView.origin` | `Option<PeerName>` | `None` | WS-31 |
+| `TransferView.relay` | `bool` | `false` | WS-31 |
+| `ClipboardView.origin` | `Option<PeerName>` | `None` | WS-31 |
+| `ClipboardView.recipient` | `Option<PeerName>` | `None` | WS-31 |
+| `FocusState.evicted` | `Vec<DeviceId>`, larik hex 64 (`hexid::id32_vec`); hanya saat `mode = broadcast` | kosong | WS-30 lanjutan / WS-40 |
+| `TailscaleView.detail` | `Option<String>` (mis. `"NeedsLogin"`) | `None` | WS-30 lanjutan / WS-40 |
+| `codes::MANUAL_FULL` | kode `EngineError` `"alamat_manual_penuh"` | - | engine (sudah dipakai WS-30) |
+
+Catatan:
+- `ClipboardView` tidak lagi `Copy` (memuat `String`); bentuk JSON tidak berubah.
+- `PeerName` dibandingkan lewat `device`, bukan `name`. `TransferView.peer` tetap
+  peer koneksi; `origin` = perangkat asal berkas (mis. B pada alur B → hub → C).
+- `evicted` = anggota yang dikeluarkan dari Broadcast yang sedang berjalan
+  (gagal/kedaluwarsa) sementara anggota lain lanjut; dikosongkan saat Broadcast baru.
+- K-5: fixture baru `fixtures/ipc/app_state_g3.json` (varian `app_state` dengan semua
+  bidang di atas terisi) dikunci oleh `snapshot_app_state_g3`; tes
+  `g3_fields_absent_by_default` membuktikan bawaan tidak diserialisasi dan
+  `app_state.json` lama terurai ke bawaan. Fixture ini juga disematkan di
+  `desktop/src/dev_hooks.rs` (`FIXTURES`) dan terbaca harness UI sebagai event
+  `app_state_g3`.
+
+### Makna `PeerView.addresses` (ERATA WS-53 butir 2)
+
+`PeerView.addresses` = `PeerRecord.addresses` = `RouteBook::persisted_addresses`
+(WS-16, `src/routes.rs`), urutan coba, bentuk kanonis `RouteTarget`:
+
+- `host:port` kanonis: `1.2.3.4:24832`, `[::1]:24832`, `[fe80::1%4]:24832`,
+  `nama.host:24832` (port wajib; huruf kecil). Entri tanpa awalan = alamat yang
+  dimasukkan pengguna (sumber Manual), paling banyak 8 per peer
+  (`MAX_MANUAL_TARGETS`); alamat ke-9 ditolak dengan `alamat_manual_penuh`, bukan
+  mengusir yang lama.
+- `ble://<id>`: rute Bluetooth (id kandidat BLE buram, sama dengan
+  `CandidateView.ble_id`).
+- `last:<kanonis>`: paling banyak SATU alamat ingatan, yaitu rute terakhir yang
+  berhasil bila bukan Manual (hasil penemuan LAN/Tailscale/BLE). Bukan niat
+  pengguna; tidak dihitung dalam batas 8 Manual dan UI tidak menampilkannya
+  sebagai alamat Manual (hitung `addresses` tanpa awalan `last:`).
