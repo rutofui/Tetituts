@@ -498,6 +498,12 @@ mod tests {
         assert_eq!(to_physical(&left, -960, 540), Some((-1920, 1080)));
         assert_eq!(to_logical(&left, -1920, 1080), Some((-960, 540)));
         assert_eq!(to_physical(&phys, 2880, 540), Some((3840, 1080)));
+        // review-WS-70-ulang-3 C-1: hanya skala B berubah (resolusi sama) -> cache tak boleh basi
+        let dpi144 = [phys[0].clone(), mon("B", 1920, 0, 3840, 2160, 144, false)];
+        assert_ne!(
+            to_physical(&phys, 2900, 100),
+            to_physical(&dpi144, 2900, 100)
+        );
     }
 
     fn mon(id: &str, x: i32, y: i32, w: u32, h: u32, dpi: u32, primary: bool) -> PhysicalMonitor {

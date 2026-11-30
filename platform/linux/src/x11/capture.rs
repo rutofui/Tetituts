@@ -1120,7 +1120,8 @@ mod xcap {
     /// tidak dicapture ulang, paritas TAG macOS/Windows; GF-X11.2). Input fisik (slave lain)
     /// tak pernah terpengaruh.
     /// ponytail: jendela waktu, bukan asal per event (XI2 raw tak membawanya): injeksi XTEST klien
-    /// lain (xdotool, onboard) yang jatuh dalam jendela yang sama ikut terbuang.
+    /// lain (xdotool, onboard) yang jatuh dalam jendela yang sama ikut terbuang; sebaliknya, bila
+    /// utas ini tertinggal > ekor 200 ms (beban/swap), injeksi terakhir sendiri bisa tercapture ulang.
     fn raw_of(ev: &Event, codes: &BTreeMap<u8, u16>, xtest: &[u16]) -> Option<Raw> {
         let source = match ev {
             Event::XinputRawKeyPress(e) | Event::XinputRawKeyRelease(e) => e.sourceid,
@@ -2925,6 +2926,37 @@ mod tests {
             );
             assert!(i.contains(&Input::Up(Ctl::Key(A))), "{got:?}");
             assert!(i.contains(&Input::Motion { dx: 7, dy: 0 }), "{got:?}");
+        }
+
+        /// review-WS-71-ulang-1 R-1: penanda injeksi sendiri berbatas ekor walau `Sink` masih
+        /// menahan tuts: XTEST klien lain > ekor kemudian tercapture, Up sendiri tetap dibuang.
+        #[test]
+        #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
+        fn xvfb_capture_foreign_xtest_while_sink_holds_key_is_captured() {
+            use tetituts::ports::InputSink;
+            let rig = Rig::new(4096);
+            let mut sink = crate::x11::inject::Sink::arm().expect("arm");
+            sink.dispatch(Input::Down(Ctl::Key(A))).unwrap();
+            // melewati delay autorepeat server (660 ms) dan ekor 200 ms
+            std::thread::sleep(Duration::from_millis(1500));
+            assert!(
+                !crate::x11::inject::own_injection_active(),
+                "penanda tak berujung selama A tertahan"
+            );
+            rig.move_rel(7, 0);
+            let mut got = rig.collect(|c| matches!(c, Captured::Pointer { .. }));
+            sink.dispatch(Input::Up(Ctl::Key(A))).unwrap();
+            got.extend(drain_for(&rig, Duration::from_millis(500)));
+            let i = Rig::inputs(&got);
+            assert!(
+                i.contains(&Input::Motion { dx: 7, dy: 0 }),
+                "XTEST klien lain saat Sink menahan tuts tertelan: {got:?}"
+            );
+            assert!(
+                !i.iter()
+                    .any(|x| matches!(x, Input::Down(Ctl::Key(A)) | Input::Up(Ctl::Key(A)))),
+                "LOOPBACK: tuts tahan sendiri dicapture ulang: {got:?}"
+            );
         }
 
         /// Menahan Xvfb (SIGSTOP) dan SELALU melanjutkannya (juga saat tes panik).

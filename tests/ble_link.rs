@@ -433,6 +433,29 @@ fn c_files_up_to_the_slow_limit_flow_over_logical_data_channel_with_matching_has
     );
 }
 
+/// review-WS-74-ulang-1 N-1: dua pipa BLE diam (lawan tak terautentikasi) memegang semua slot
+/// jabat tangan BLE tujuan; kanal data sesi tepercaya yang sudah berjalan tetap terbuka, jauh
+/// sebelum tenggat jabat tangan pipa diam (20 s) membebaskan slot.
+#[test]
+fn c2_silent_ble_pipes_do_not_block_data_channels_of_a_trusted_session() {
+    let d = Duo::new(good_link());
+    update_settings(&d.tgt, |s| s.auto_accept_files = true);
+    let id = ble_candidate_id(&d.ctrl, "tujuan");
+    let attacker = d.fake.transport("penyerang");
+    let silent: Vec<_> = (0..2)
+        .map(|_| attacker.connect(&id).expect("pipa BLE diam"))
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    send_and_verify(&d, "saat-slot-penuh.bin", 50_000, 7);
+    assert!(
+        start.elapsed() < Duration::from_secs(15),
+        "kanal data menunggu slot jabat tangan BLE: {:?}",
+        start.elapsed()
+    );
+    drop(silent);
+}
+
 // ================================================================== d/e/f. input, lease, keepalive saat transfer
 
 /// Persentil sederhana (nearest-rank) dari sampel yang sudah terurut.

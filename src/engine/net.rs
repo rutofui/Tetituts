@@ -1149,10 +1149,8 @@ fn serve_ble(pipe: Box<dyn MessagePipe>, ble: &Arc<BleShared>, cx: &Arc<ListenCx
                 map.retain(|_, l| !l.is_closed());
                 map.insert(id, link.clone());
             }
-            let (link, cx2, slots) = (link.clone(), cx.clone(), ble.slots.clone());
-            let _ = spawn_named("tetituts-ble-accept", move || {
-                ble_accept_loop(link, cx2, slots)
-            });
+            let (link, cx2) = (link.clone(), cx.clone());
+            let _ = spawn_named("tetituts-ble-accept", move || ble_accept_loop(link, cx2));
             cx.ev.net(NetEvent::Incoming {
                 conn,
                 peer,
@@ -1177,8 +1175,10 @@ fn serve_ble(pipe: Box<dyn MessagePipe>, ble: &Arc<BleShared>, cx: &Arc<ListenCx
 }
 
 /// Kanal data masuk (dibuka klien TLS kendali) -> jabat tangan TLS data -> `DataConn`,
-/// dalam tenggat BLE yang sama dan kuota jabat tangan BLE (`BleShared.slots`).
-fn ble_accept_loop(link: BleLink, cx: Arc<ListenCx>, slots: Slots) {
+/// dalam tenggat BLE yang sama. TANPA slot `BleShared.slots` (review-WS-74-ulang-1 N-1): link ini
+/// sudah tepercaya dan jumlah kanalnya dibatasi protokol (`DATA_CHANNELS` per link), jadi lawan
+/// tak terautentikasi yang memegang slot jabat tangan tidak bisa menggagalkannya.
+fn ble_accept_loop(link: BleLink, cx: Arc<ListenCx>) {
     let signal = Arc::new((Mutex::new(false), Condvar::new()));
     let waker = signal.clone();
     link.set_accept_waker(Arc::new(move || {
@@ -1189,12 +1189,8 @@ fn ble_accept_loop(link: BleLink, cx: Arc<ListenCx>, slots: Slots) {
     while !cx.stop.load(Ordering::Relaxed) && !link.is_closed() {
         match link.accept_data() {
             Ok(Some(io)) => {
-                let Some(slot) = slots.try_acquire() else {
-                    continue; // io dijatuhkan = kanal ditutup
-                };
                 let cx = cx.clone();
                 let _ = spawn_named("tetituts-ble-data", move || {
-                    let _slot = slot;
                     let accepted = accept_any(io, &cx.identity, &cx.trust, &cx.gate, timeout);
                     if cx.stop.load(Ordering::Relaxed) {
                         return;
@@ -3631,6 +3627,46 @@ mod tests {
         let mut only = vec![(t("b"), RouteSource::Ble), (t("a"), RouteSource::Ble)];
         ble_last(&mut only);
         assert_eq!(only[0].0, t("b"));
+    }
+
+    /// review-WS-74-ulang-1 N-2: pemanggil `ble_last` di `dial_control`. Rute `last_ok` BLE yang
+    /// HIDUP (tujuan mengiklankan) tetap dicoba sesudah alamat IP.
+    #[test]
+    fn dial_control_tries_ip_before_a_remembered_ble_route() {
+        let fake = crate::testkit::FakeBle::new();
+        let mut a = Side::new(loopback());
+        let mut b = Side::new(loopback());
+        a.net.attach_ble(fake.transport("a")); // kandidat "fake-ble-0"
+        b.net.attach_ble(fake.transport("b"));
+        a.trusts(&b);
+        b.trusts(&a);
+        let addr = a.listen(); // juga mengiklankan BLE
+        thread::sleep(Duration::from_millis(200));
+        let ble = RouteTarget::Ble("fake-ble-0".into());
+        b.net.try_add_manual(a.device(), ble.clone()).unwrap();
+        b.net.add_manual(a.device(), RouteTarget::Ip(addr));
+        assert_eq!(
+            b.net.routes.attempt_order(a.device())[0].0,
+            ble,
+            "prasyarat: last_ok BLE di depan"
+        );
+        b.net.dial_control(a.device());
+        let mut conn = loop {
+            match next_net(&a.rx, WAIT) {
+                Some(NetEvent::Incoming { conn, .. }) => break conn,
+                Some(_) => {}
+                None => panic!("harus Incoming"),
+            }
+        };
+        first_ping(&mut conn);
+        let target = loop {
+            match next_net(&b.rx, WAIT) {
+                Some(NetEvent::Dialed { target, .. }) => break target,
+                Some(_) => {}
+                None => panic!("harus Dialed"),
+            }
+        };
+        assert_eq!(target, RouteTarget::Ip(addr), "BLE didial lebih dulu");
     }
 
     #[test]

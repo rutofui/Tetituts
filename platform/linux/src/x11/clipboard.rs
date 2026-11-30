@@ -26,7 +26,7 @@
 //!   itu `None`. `sensitive` = target `x-kde-passwordManagerHint`; `ours` = target penanda
 //!   [`ORIGIN_TARGET`] ada (apa pun profilnya, seperti macOS).
 //! - `clear_if_token(t)` hanya melepas seleksi bila `token == t` DAN kita pemiliknya sekarang.
-//! - Jalur lama yang SENGAJA tidak ada: STRING/COMPOUND_TEXT/UTF-8 alternatif, MULTIPLE, TIMESTAMP,
+//! - Jalur lama yang SENGAJA tidak ada: STRING/COMPOUND_TEXT/UTF-8 alternatif, MULTIPLE,
 //!   gambar; `application/x-kde-cutselection` (salin dianggap "copy" oleh Dolphin bila tak ada).
 
 use std::path::{Path, PathBuf};
@@ -615,6 +615,10 @@ mod sys {
                 .filter(|_| req.target != a.marker || marker)
             {
                 if data.len() > self.chunk {
+                    // ponytail: tanpa tenggat. Bila peminta sudah hancur sebelum permintaan
+                    // StructureNotify ini diproses server, DestroyNotify tak pernah datang dan
+                    // entri `incr` (beserta `Arc` isinya) tertahan selama `System` hidup. Jarang;
+                    // tambah tenggat di `incr_step`/request berikutnya bila terlihat nyata.
                     let _ = c.change_window_attributes(
                         req.requestor,
                         &xproto::ChangeWindowAttributesAux::new()

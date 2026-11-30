@@ -302,15 +302,18 @@ pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> Engin
 }
 
 /// Adaptor OS (K-8). `ble` selalu `None`; `start` mengisinya lewat [`ble_transport`].
+/// `settings` = settings tersimpan; di Linux meneruskan [`want_wayland`] (K-26).
 #[allow(unused_variables)]
-pub fn os_adapters(profile: &Profile) -> io::Result<Adapters> {
+pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result<Adapters> {
     let profile_name = profile.name.clone().unwrap_or_default();
     #[cfg(target_os = "macos")]
     let adapters = platform_macos::adapters(&platform_macos::AdapterOpts::new(profile_name));
     #[cfg(target_os = "windows")]
     let adapters = platform_windows::adapters(&platform_windows::AdapterOpts::new(profile_name));
     #[cfg(target_os = "linux")]
-    let adapters = platform_linux::adapters(&platform_linux::AdapterOpts::new(profile_name));
+    let adapters = platform_linux::adapters(
+        &platform_linux::AdapterOpts::new(profile_name).with_wayland(want_wayland(settings)),
+    );
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let adapters: io::Result<Adapters> = Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -319,6 +322,14 @@ pub fn os_adapters(profile: &Profile) -> io::Result<Adapters> {
     let mut adapters = adapters?;
     adapters.ble = None;
     Ok(adapters)
+}
+
+/// Backend Wayland eksperimental Linux (K-26): hanya bila `experimental.wayland` true di
+/// `settings.json` tersimpan; absen = mati. Fitur Cargo `wayland` digerbangi platform_linux sendiri.
+/// Berlaku setelah aplikasi dimulai ulang.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn want_wayland(settings: Option<&Settings>) -> bool {
+    settings.is_some_and(|s| s.experimental.wayland)
 }
 
 /// Kode Notice BLE gagal dibuat (khusus desktop, di luar `api::codes`).
@@ -368,7 +379,8 @@ pub fn start<R: tauri::Runtime>(
     #[allow(unused_mut)]
     let mut cfg = engine_config(profile, &host_name(), &dirs);
     #[allow(unused_mut)]
-    let mut adapters = os_adapters(profile).map_err(|e| format!("adaptor OS: {e}"))?;
+    let mut adapters =
+        os_adapters(profile, saved_settings.as_ref()).map_err(|e| format!("adaptor OS: {e}"))?;
     let ble_notice = match ble_transport(saved_settings.as_ref(), || {
         #[cfg(feature = "ble")]
         return platform_ble::transport();
@@ -630,8 +642,16 @@ mod tests {
     #[test]
     fn os_adapters_have_no_ble_and_do_not_fail() {
         // Tidak memanggil engine; hanya merakit adaptor OS (komponen nol bila izin hilang).
-        let adapters = os_adapters(&Profile::default()).expect("adaptor OS");
+        let adapters = os_adapters(&Profile::default(), None).expect("adaptor OS");
         assert!(adapters.ble.is_none());
+    }
+
+    #[test]
+    fn wayland_follows_the_saved_flag() {
+        let mut s = Settings::default();
+        assert!(!want_wayland(None) && !want_wayland(Some(&s)));
+        s.experimental.wayland = true;
+        assert!(want_wayland(Some(&s)));
     }
 
     fn settings(ble: bool) -> Settings {

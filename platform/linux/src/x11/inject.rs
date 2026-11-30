@@ -47,7 +47,11 @@ use x11rb::rust_connection::RustConnection;
 /// ponytail: berbasis jendela waktu, bukan penanda per event (XI2 raw tak membawa asal XTEST).
 /// Injeksi XTEST klien lain (xdotool, onboard) dalam jendela yang sama ikut terbuang, dan satu
 /// penanda global mengandaikan satu `Sink` hidup (yang kedua menimpa tenggat yang pertama);
-/// ganti ke penghitung per `Sink` bila perlu.
+/// ganti ke penghitung per `Sink` bila perlu. Arah sebaliknya juga mungkin: penanda dinilai saat
+/// capture MEMPROSES event, jadi bila utas capture tertinggal > ekor (beban berat/swap), injeksi
+/// terakhir sendiri bisa tercapture ulang (uji di Xorg nyata dengan beban: GF-X11.2).
+/// Penanda SENGAJA tidak ditahan selama tuts tertahan (review-WS-71-ulang-1 R-1): raw XI2 tidak
+/// membawa autorepeat server, dan tiap Down/Up sendiri sudah ditandai sebelum dikirim.
 static OWN_INJECTION_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Perpanjangan sesudah injeksi terakhir (pengiriman event X ke klien capture tidak serentak).
 const OWN_INJECTION_TAIL: Duration = Duration::from_millis(200);
@@ -61,13 +65,9 @@ fn now_ms() -> u64 {
     u64::try_from(base().elapsed().as_millis()).unwrap_or(u64::MAX - 1)
 }
 
-/// Tenggat penanda: tak berujung selama ada tuts/tombol yang masih kita tahan, selain itu `now + ekor`.
-pub(crate) fn injection_deadline(holding: bool, now: u64) -> u64 {
-    if holding {
-        u64::MAX
-    } else {
-        now.saturating_add(OWN_INJECTION_TAIL.as_millis() as u64)
-    }
+/// Tenggat penanda: `now + ekor`.
+pub(crate) fn injection_deadline(now: u64) -> u64 {
+    now.saturating_add(OWN_INJECTION_TAIL.as_millis() as u64)
 }
 
 pub(crate) fn injection_active(deadline: u64, now: u64) -> bool {
@@ -251,9 +251,9 @@ impl Sink {
         })
     }
 
-    /// Perbarui penanda; `holding` bila masih ada tuts/tombol/roda tertahan.
-    fn mark(&self, holding: bool) {
-        OWN_INJECTION_UNTIL.store(injection_deadline(holding, now_ms()), Ordering::SeqCst);
+    /// Perbarui penanda (lihat `OWN_INJECTION_UNTIL`).
+    fn mark(&self) {
+        OWN_INJECTION_UNTIL.store(injection_deadline(now_ms()), Ordering::SeqCst);
     }
 
     /// Kode X untuk kontrol, atau `None` bila tak terpetakan.
@@ -373,9 +373,9 @@ impl InputSink for Sink {
     fn dispatch(&mut self, input: Input) -> io::Result<()> {
         // Aktif SEBELUM event keluar (capture bisa menerimanya sebelum kita kembali), lalu
         // dihitung ulang dari keadaan akhir.
-        self.mark(true);
+        self.mark();
         let result = self.dispatch_inner(input);
-        self.mark(self.cleanup_pending());
+        self.mark();
         result
     }
 
@@ -390,11 +390,11 @@ impl InputSink for Sink {
     /// Melepas semua tuts/tombol tertahan (yang gagal tetap tercatat; galat pertama dikembalikan
     /// setelah semua dicoba), lalu pelepasan roda tertunda, dan membuang sisa akumulator scroll.
     fn finish_cleanup(&mut self) -> io::Result<()> {
-        self.mark(true);
+        self.mark();
         let held_result = self.release_held();
         let scroll_result = self.release_scroll();
         self.scroll.reset();
-        self.mark(self.cleanup_pending());
+        self.mark();
         held_result.and(scroll_result)
     }
 }
@@ -402,11 +402,10 @@ impl InputSink for Sink {
 impl Drop for Sink {
     fn drop(&mut self) {
         // Upaya terbaik: jangan tinggalkan tuts/tombol tertahan di server X.
-        self.mark(true);
+        self.mark();
         let _ = self.release_held();
         let _ = self.release_scroll();
-        // Sink sudah tiada: jangan tahan penanda tanpa batas walau pelepasan gagal.
-        self.mark(false);
+        self.mark();
     }
 }
 
@@ -427,18 +426,15 @@ mod tests {
     }
 
     #[test]
-    fn injection_marker_window_and_holding() {
-        // Tanpa tahanan: aktif tepat sampai now + ekor; sebelum injeksi apa pun (0) tidak aktif.
-        let d = injection_deadline(false, 1000);
+    fn injection_marker_window() {
+        // Aktif tepat sampai now + ekor; sebelum injeksi apa pun (0) tidak aktif.
+        let d = injection_deadline(1000);
         assert_eq!(d, 1200);
         assert!(injection_active(d, 1000) && injection_active(d, 1199));
         assert!(!injection_active(d, 1200) && !injection_active(d, 5000));
         assert!(!injection_active(0, 0));
-        // Selama ada tuts tertahan: tak pernah kedaluwarsa.
-        let h = injection_deadline(true, 1000);
-        assert!(injection_active(h, 10_000_000));
         // Tidak meluap.
-        assert_eq!(injection_deadline(false, u64::MAX), u64::MAX);
+        assert_eq!(injection_deadline(u64::MAX), u64::MAX);
     }
 
     #[test]
