@@ -3,6 +3,40 @@
 //! `MemoryStore` (impl `engine::api::Store`).
 //! Diisi WS-00/S4.
 //!
+//! # Rig engine (WS-30 F2a)
+//!
+//! Harness tes integrasi engine nyata di loopback. Dipakai `tests/engine_pairing.rs`
+//! dan (berikutnya) `tests/engine_control.rs`, `tests/engine_broadcast.rs`.
+//!
+//! * [`TestPeer`] = satu engine nyata (`engine::start_with`) dengan adaptor palsu
+//!   testkit, identitas sementara, `MemoryStore`, direktori tmp, port acak di
+//!   127.0.0.1. Pegangan adaptor publik: `sink` (input yang DITERIMA tujuan),
+//!   `source` (suntik input di pengendali), `clipboard`, `monitors`, `session`,
+//!   `permissions`, `store`, `clock` (`Some` bila `PeerOpts::manual_clock`).
+//! * Event: `wait_event(pred, timeout)` mengonsumsi event pertama (urutan masuk)
+//!   yang cocok dan membiarkan sisanya; `wait_state(pred, timeout)` menunggu
+//!   `AppState` terbaru yang cocok (State tidak masuk antrean event).
+//!   `expect_event`/`expect_state` = versi panik dengan tenggat `WAIT` (10 s).
+//!   Jam manual: tiap 100 ms diam di loop tunggu, jam maju 100 ms (melepas
+//!   penahan snapshot 10 Hz dan backoff dial); waktu lain maju hanya lewat
+//!   `TestPeer::advance`.
+//! * Pairing: `start_pairing` (sampai prompt kedua sisi), `confirm`,
+//!   `pair`/`pair_with` (alur penuh), `wait_session` (kedua sisi saling online).
+//!   Konvensi: `host` = pemilik jendela (tujuan), `guest` = pemrakarsa
+//!   (`PairWith`); `make_controller` berlaku untuk guest.
+//! * [`Fleet`]: 1 pengendali + N tujuan, tiap tujuan dipasangkan lewat
+//!   [`TcpRelay`] sehingga tautan satu tujuan dapat dibekukan/diputus.
+//! * [`TcpRelay`]: penerus TCP byte-buta (TLS tetap ujung ke ujung) di depan satu
+//!   peer. `freeze(Dir)` menahan byte satu arah TANPA menutup koneksi ("berhenti
+//!   membalas": `Dir::ToClient` beku = tujuan tak membalas; `Dir::ToTarget` beku
+//!   = pengendali tak mengirim). `cut()` memutus semua koneksi. Penghitung
+//!   `bytes`/`accepted`/`open_connections` untuk sinkronisasi tanpa sleep.
+//! * [`MitmProxy`]: penengah aktif pairing (ALPN pair/1): SAS jujur di tiap sisi
+//!   dengan identitas sendiri, sehingga kode SAS kedua sisi BERBEDA.
+//! * [`RawInitiator`]: pemrakarsa pairing mentah (kirim `Commit` sah lalu diam;
+//!   jatuhkan = percobaan gagal tanpa dialog), untuk menghabiskan kuota jendela.
+//! * Engine tidak punya kait pembeku tautan; penerus TCP adalah alternatifnya.
+//!
 //! Catatan konfigurasi TLS: `transport::Channel::protocol` bersifat privat,
 //! sehingga `tcp_connection_pair` tetap memakai ALPN `transport` lama sampai WS-10,
 //! sedangkan pasangan dalam memori (`nb_connection_pair`) memakai
@@ -19,7 +53,7 @@ use crate::identity::{Identity, SERVER_NAME};
 use crate::layout_doc::LayoutDoc;
 use crate::link::{ControlBinding, NbConnection, NbIo, EXPORTER_CONTROL_BIND};
 use crate::ports::DuplexIo;
-use crate::proto::{DeviceId, ALPN_CONTROL};
+use crate::proto::{DeviceId, LeasePurpose, Message, OfferId, ALPN_CONTROL};
 use crate::transport::{Channel, Connection, Credentials};
 use rustls::pki_types::ServerName;
 use rustls::server::WebPkiClientVerifier;
@@ -412,6 +446,1084 @@ impl StoreHandle {
 
     pub fn clear_failure(&self) {
         lock(&self.shared).failure = StoreFailure::None;
+    }
+}
+
+// ===================================================================== rig engine (WS-30 F2a): dokumentasi di awal berkas.
+
+use crate::engine::api::{
+    AppState, Endpoint, EngineCommand, EngineConfig, EngineError, EngineEvent, EngineHandle,
+    FocusView, HookCtx, PeerView, Reply, SharingHooks,
+};
+use crate::engine::{start_with, BackoffCfg, BindMode, EngineEnv, NetTuning};
+use crate::pair_sas::{
+    decode_pair, encode_pair, Abort, OsNonces, PairMsg, SasInitiator, SasResponder, SasSession,
+    EXPORTER_PAIR,
+};
+use crate::pairing::fingerprint;
+use crate::ports::{Adapters, PowerHint};
+use crate::proto::Perms;
+use crate::testkit::{
+    ClipHandle, FixedMonitors, GrantedPermissions, ManualSession, MemoryClipboard, MonitorsHandle,
+    NoPower, PermissionsHandle, RecordingSink, ScriptedSource, SessionHandle, SinkHandle,
+    SourceHandle,
+};
+use crate::transport::{accept_any, connect_pairing, Accepted, PairAcceptGate};
+use crate::trust::TrustStore;
+use std::collections::VecDeque;
+use std::net::{Shutdown, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+/// Tenggat bawaan `expect_*` (longgar; tes tidak boleh bergantung pada kecepatan).
+pub const WAIT: Duration = Duration::from_secs(10);
+/// Diam selama ini di loop tunggu = jam manual dimajukan sebesar ini.
+const IDLE_NUDGE: Duration = Duration::from_millis(100);
+
+static RIG_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Direktori tmp unik per peer; dihapus saat dijatuhkan.
+pub struct TempDir(PathBuf);
+
+impl TempDir {
+    pub fn new(tag: &str) -> Self {
+        let tag: String = tag
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = std::env::temp_dir().join(format!(
+            "tetituts-rig-{}-{}-{tag}",
+            std::process::id(),
+            RIG_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).expect("direktori tmp rig");
+        TempDir(dir)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+// ------------------------------------------------------------------ penerus TCP
+
+/// Arah di penerus: `ToTarget` = klien (pendial) -> peer di belakang penerus;
+/// `ToClient` = sebaliknya.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    ToTarget = 0,
+    ToClient = 1,
+}
+
+struct RelayShared {
+    stop: AtomicBool,
+    frozen: [AtomicBool; 2],
+    moved: [AtomicU64; 2],
+    accepted: AtomicU64,
+    pumps: AtomicUsize,
+    epoch: AtomicU64,
+}
+
+/// Penerus TCP loopback di depan satu alamat; lihat komentar modul rig.
+pub struct TcpRelay {
+    addr: SocketAddr,
+    shared: Arc<RelayShared>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl TcpRelay {
+    pub fn start(target: SocketAddr) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let shared = Arc::new(RelayShared {
+            stop: AtomicBool::new(false),
+            frozen: [AtomicBool::new(false), AtomicBool::new(false)],
+            moved: [AtomicU64::new(0), AtomicU64::new(0)],
+            accepted: AtomicU64::new(0),
+            pumps: AtomicUsize::new(0),
+            epoch: AtomicU64::new(0),
+        });
+        let s = shared.clone();
+        let accept_thread = thread::spawn(move || {
+            while !s.stop.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let Ok(up) = TcpStream::connect(target) else {
+                            continue;
+                        };
+                        let _ = client.set_nonblocking(false);
+                        s.accepted.fetch_add(1, Ordering::SeqCst);
+                        let epoch = s.epoch.load(Ordering::SeqCst);
+                        for (dir, from, to) in
+                            [(Dir::ToTarget, &client, &up), (Dir::ToClient, &up, &client)]
+                        {
+                            let (Ok(from), Ok(to)) = (from.try_clone(), to.try_clone()) else {
+                                continue;
+                            };
+                            s.pumps.fetch_add(1, Ordering::SeqCst);
+                            let s2 = s.clone();
+                            thread::spawn(move || {
+                                pump(&s2, from, to, dir, epoch);
+                                s2.pumps.fetch_sub(1, Ordering::SeqCst);
+                            });
+                        }
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(TcpRelay {
+            addr,
+            shared,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// Penerus di depan engine `peer`.
+    pub fn in_front_of(peer: &TestPeer) -> Self {
+        Self::start(peer.socket_addr()).expect("penerus TCP")
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// `"127.0.0.1:<port>"` untuk `Endpoint::Ip`.
+    pub fn endpoint(&self) -> String {
+        self.addr.to_string()
+    }
+
+    /// Tahan byte arah `dir` (koneksi tetap terbuka).
+    pub fn freeze(&self, dir: Dir) {
+        self.shared.frozen[dir as usize].store(true, Ordering::SeqCst);
+    }
+
+    pub fn thaw(&self, dir: Dir) {
+        self.shared.frozen[dir as usize].store(false, Ordering::SeqCst);
+    }
+
+    pub fn freeze_all(&self) {
+        self.freeze(Dir::ToTarget);
+        self.freeze(Dir::ToClient);
+    }
+
+    pub fn thaw_all(&self) {
+        self.thaw(Dir::ToTarget);
+        self.thaw(Dir::ToClient);
+    }
+
+    /// Putuskan semua koneksi yang sedang berjalan (koneksi baru tetap diterima).
+    pub fn cut(&self) {
+        self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Jumlah byte yang sudah diteruskan ke arah `dir`.
+    pub fn bytes(&self, dir: Dir) -> u64 {
+        self.shared.moved[dir as usize].load(Ordering::SeqCst)
+    }
+
+    /// Tunggu sampai `bytes(dir) > n` (sinkronisasi tanpa sleep tetap).
+    pub fn wait_bytes_above(&self, dir: Dir, n: u64, timeout: Duration) -> bool {
+        poll_until(timeout, || self.bytes(dir) > n)
+    }
+
+    /// Koneksi masuk yang pernah diterima.
+    pub fn accepted(&self) -> u64 {
+        self.shared.accepted.load(Ordering::SeqCst)
+    }
+
+    /// Koneksi yang masih terbuka (paling tidak satu arah masih hidup).
+    pub fn open_connections(&self) -> usize {
+        self.shared.pumps.load(Ordering::SeqCst).div_ceil(2)
+    }
+}
+
+impl Drop for TcpRelay {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn pump(shared: &RelayShared, mut src: TcpStream, mut dst: TcpStream, dir: Dir, epoch: u64) {
+    let i = dir as usize;
+    let _ = src.set_read_timeout(Some(Duration::from_millis(20)));
+    let mut buf = [0u8; 16 * 1024];
+    let alive =
+        || !shared.stop.load(Ordering::SeqCst) && shared.epoch.load(Ordering::SeqCst) == epoch;
+    let mut hard = false;
+    while alive() {
+        match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                while shared.frozen[i].load(Ordering::SeqCst) && alive() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                if !alive() || dst.write_all(&buf[..n]).is_err() {
+                    hard = true;
+                    break;
+                }
+                shared.moved[i].fetch_add(n as u64, Ordering::SeqCst);
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) => {}
+            Err(_) => {
+                hard = true;
+                break;
+            }
+        }
+    }
+    if hard || !alive() {
+        let _ = src.shutdown(Shutdown::Both);
+        let _ = dst.shutdown(Shutdown::Both);
+    } else {
+        let _ = dst.shutdown(Shutdown::Write);
+    }
+}
+
+/// Ulangi `f` sampai benar atau tenggat lewat. Pemantauan kondisi, BUKAN sleep tetap.
+pub fn poll_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if f() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// ------------------------------------------------------------------ penengah MITM
+
+/// Penengah aktif untuk jalur pairing (`pair/1`): menjawab pemrakarsa sebagai
+/// penjawab SAS dengan identitasnya sendiri dan mendial tujuan sebagai pemrakarsa
+/// SAS (protokol jujur di tiap sisi; komitmen mengikat eksporter TLS dan sidik
+/// jari, jadi frame tidak bisa sekadar diteruskan). Hasilnya kedua sisi menampilkan
+/// kode SAS yang BERBEDA, dan sidik jari lawan di dialog adalah milik penengah.
+/// Setelah itu koneksi dibiarkan terbuka sampai penengah dijatuhkan.
+pub struct MitmProxy {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl MitmProxy {
+    pub fn start(target: SocketAddr) -> io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let addr = listener.local_addr()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let identity = Arc::new(Identity::generate().map_err(other)?);
+        let s = stop.clone();
+        let accept_thread = thread::spawn(move || {
+            while !s.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((client, _)) => {
+                        let _ = client.set_nonblocking(false);
+                        let (s, id) = (s.clone(), identity.clone());
+                        thread::spawn(move || {
+                            let _ = mitm_session(client, target, &id, &s);
+                        });
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+        Ok(MitmProxy {
+            addr,
+            stop,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    pub fn endpoint(&self) -> String {
+        self.addr.to_string()
+    }
+}
+
+impl Drop for MitmProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+fn read_msg(conn: &mut Connection) -> io::Result<PairMsg> {
+    decode_pair(&conn.read_frame()?)
+}
+
+fn send_msgs(conn: &mut Connection, msgs: &[PairMsg]) -> io::Result<()> {
+    for m in msgs {
+        conn.write_frame(&encode_pair(m)?)?;
+    }
+    Ok(())
+}
+
+fn mitm_session(
+    client: TcpStream,
+    target: SocketAddr,
+    id: &Identity,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    let gate = PairAcceptGate::default();
+    gate.open();
+    let Accepted::Pairing {
+        conn: mut from_client,
+        peer_cert,
+    } = accept_any(client, id, &TrustStore::new(), &gate, TCP_TIMEOUT).map_err(other)?
+    else {
+        return Err(other("MITM: bukan koneksi pairing"));
+    };
+    let (mut to_target, target_cert) =
+        connect_pairing(TcpStream::connect(target)?, id, TCP_TIMEOUT).map_err(other)?;
+    from_client.set_io_timeout(TCP_TIMEOUT)?;
+    to_target.set_io_timeout(TCP_TIMEOUT)?;
+    let (fp_m, fp_c, fp_t) = (
+        id.fingerprint(),
+        fingerprint(&peer_cert),
+        fingerprint(&target_cert),
+    );
+    let now = Instant::now();
+    let mut toward_client = SasResponder::new(
+        from_client.exporter(EXPORTER_PAIR, b"")?,
+        fp_m,
+        fp_c,
+        "penengah".into(),
+        &mut OsNonces,
+    )?;
+    let (mut toward_target, commit) = SasInitiator::new(
+        to_target.exporter(EXPORTER_PAIR, b"")?,
+        fp_m,
+        fp_t,
+        "penengah".into(),
+        &mut OsNonces,
+    )?;
+    // C -> M: Commit; M -> C: Nonce; M -> T: Commit; T -> M: Nonce; M -> T: Reveal; C -> M: Reveal.
+    let reply = toward_client
+        .step(read_msg(&mut from_client)?, now)
+        .map_err(abort)?;
+    send_msgs(&mut from_client, &reply)?;
+    send_msgs(&mut to_target, &[commit])?;
+    let reply = toward_target
+        .step(read_msg(&mut to_target)?, now)
+        .map_err(abort)?;
+    send_msgs(&mut to_target, &reply)?;
+    toward_client
+        .step(read_msg(&mut from_client)?, now)
+        .map_err(abort)?;
+    while !stop.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    Ok(())
+}
+
+fn abort(a: Abort) -> io::Error {
+    other(format!("MITM: sesi SAS berhenti: {a:?}"))
+}
+
+/// Pemrakarsa pairing mentah: identitas baru, `Commit` sah, lalu diam sampai
+/// dijatuhkan (menggagalkan satu percobaan tanpa dialog atau penolakan pengguna).
+pub struct RawInitiator {
+    _conn: Connection,
+}
+
+impl RawInitiator {
+    pub fn commit(target: SocketAddr) -> io::Result<Self> {
+        let id = Identity::generate().map_err(other)?;
+        let (mut conn, cert) =
+            connect_pairing(TcpStream::connect(target)?, &id, TCP_TIMEOUT).map_err(other)?;
+        let (_sas, commit) = SasInitiator::new(
+            conn.exporter(EXPORTER_PAIR, b"")?,
+            id.fingerprint(),
+            fingerprint(&cert),
+            "mentah".into(),
+            &mut OsNonces,
+        )?;
+        send_msgs(&mut conn, &[commit])?;
+        Ok(RawInitiator { _conn: conn })
+    }
+}
+
+// ------------------------------------------------------------------ kait dan power uji
+
+/// Catatan `DialerProbe`: peer yang terlihat kait (`HookCtx::peers`) dan yang
+/// `data_dialer(peer).is_some()`, sekarang (`*_now`) dan pernah (`*_ever`).
+#[derive(Clone, Debug, Default)]
+pub struct DialerLog {
+    pub exposed_now: Vec<DeviceId>,
+    pub dialer_now: Vec<DeviceId>,
+    pub exposed_ever: Vec<DeviceId>,
+    pub dialer_ever: Vec<DeviceId>,
+}
+
+/// Kait yang mencatat `HookCtx::data_dialer` tiap `tick` (<= 250 ms selagi ada sesi).
+pub struct DialerProbe {
+    log: Arc<Mutex<DialerLog>>,
+}
+
+impl DialerProbe {
+    pub fn new() -> (Self, Arc<Mutex<DialerLog>>) {
+        let log = Arc::new(Mutex::new(DialerLog::default()));
+        (Self { log: log.clone() }, log)
+    }
+}
+
+impl SharingHooks for DialerProbe {
+    fn on_message(&mut self, _: &mut HookCtx<'_>, _: DeviceId, _: &Message) {}
+    fn on_command(&mut self, _: &mut HookCtx<'_>, _: &EngineCommand) {}
+    fn on_focus_changed(&mut self, _: &mut HookCtx<'_>, _: FocusView, _: FocusView) {}
+    fn on_target_lease_changed(
+        &mut self,
+        _: &mut HookCtx<'_>,
+        _: Option<(DeviceId, LeasePurpose)>,
+    ) {
+    }
+    fn on_peer_gone(&mut self, _: &mut HookCtx<'_>, _: DeviceId) {}
+    fn on_data_connection(&mut self, _: &mut HookCtx<'_>, _: DeviceId, _: OfferId, _: Connection) {}
+    fn on_job(&mut self, _: &mut HookCtx<'_>, _: Box<dyn std::any::Any + Send>) {}
+    fn tick(&mut self, cx: &mut HookCtx<'_>, _: Instant) {
+        let exposed = cx.peers();
+        let dialer: Vec<DeviceId> = exposed
+            .iter()
+            .copied()
+            .filter(|p| cx.data_dialer(*p).is_some())
+            .collect();
+        let mut log = lock(&self.log);
+        for p in &exposed {
+            if !log.exposed_ever.contains(p) {
+                log.exposed_ever.push(*p);
+            }
+        }
+        for p in &dialer {
+            if !log.dialer_ever.contains(p) {
+                log.dialer_ever.push(*p);
+            }
+        }
+        log.exposed_now = exposed;
+        log.dialer_now = dialer;
+    }
+}
+
+/// `PowerHint` yang menghitung penjaga aktif (`active`, turun saat guard di-drop)
+/// dan total `hold_active` (`holds`).
+#[derive(Clone, Default)]
+pub struct CountingPower {
+    pub active: Arc<AtomicUsize>,
+    pub holds: Arc<AtomicUsize>,
+}
+
+struct CountingGuard(Arc<AtomicUsize>);
+
+impl Drop for CountingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl PowerHint for CountingPower {
+    fn hold_active(&self, _reason: &str) -> Box<dyn Send> {
+        self.holds.fetch_add(1, Ordering::SeqCst);
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Box::new(CountingGuard(self.active.clone()))
+    }
+}
+
+// ------------------------------------------------------------------ peer uji
+
+/// Opsi `TestPeer::start`. Bawaan: bind loopback, tanpa iklan mDNS, jabat tangan
+/// 5 s, backoff 100-800 ms, batas laju longgar, jam nyata, bukan pengendali.
+pub struct PeerOpts {
+    pub name: String,
+    pub controller: bool,
+    pub manual_clock: bool,
+    pub port: u16,
+    pub identity: Option<Identity>,
+    pub persisted: Persisted,
+    pub tuning: NetTuning,
+    pub takeover_pause: Option<Duration>,
+    pub hooks: Option<Box<dyn SharingHooks>>,
+    pub power: Option<Box<dyn PowerHint>>,
+}
+
+impl PeerOpts {
+    pub fn new(name: &str) -> Self {
+        PeerOpts {
+            name: name.to_string(),
+            controller: false,
+            manual_clock: false,
+            port: 0,
+            identity: None,
+            persisted: Persisted::default(),
+            tuning: NetTuning {
+                bind: BindMode::Loopback,
+                advertise: false,
+                handshake_timeout: Duration::from_secs(5),
+                rate_burst: 100_000,
+                backoff: BackoffCfg {
+                    min: Duration::from_millis(100),
+                    max: Duration::from_millis(800),
+                },
+                ..NetTuning::default()
+            },
+            takeover_pause: None,
+            hooks: None,
+            power: None,
+        }
+    }
+
+    /// Ganti kait berbagi (mis. [`DialerProbe`]).
+    pub fn hooks(mut self, hooks: impl SharingHooks + 'static) -> Self {
+        self.hooks = Some(Box::new(hooks));
+        self
+    }
+
+    /// Ganti `PowerHint` (mis. [`CountingPower`]).
+    pub fn power(mut self, power: impl PowerHint + 'static) -> Self {
+        self.power = Some(Box::new(power));
+        self
+    }
+
+    pub fn controller(mut self) -> Self {
+        self.controller = true;
+        self
+    }
+
+    /// Engine memakai `ManualClock` (akses lewat `TestPeer::clock`/`advance`).
+    pub fn manual_clock(mut self) -> Self {
+        self.manual_clock = true;
+        self
+    }
+
+    pub fn port(mut self, port: u16) -> Self {
+        self.port = port;
+        self
+    }
+
+    pub fn identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    pub fn persisted(mut self, persisted: Persisted) -> Self {
+        self.persisted = persisted;
+        self
+    }
+
+    pub fn tuning(mut self, f: impl FnOnce(&mut NetTuning)) -> Self {
+        f(&mut self.tuning);
+        self
+    }
+
+    pub fn takeover_pause(mut self, d: Duration) -> Self {
+        self.takeover_pause = Some(d);
+        self
+    }
+}
+
+struct Inbox {
+    rx: Receiver<EngineEvent>,
+    backlog: VecDeque<EngineEvent>,
+    state: Option<AppState>,
+    closed: bool,
+}
+
+/// Satu engine nyata + pegangan adaptor palsu; lihat komentar modul rig.
+pub struct TestPeer {
+    pub name: String,
+    pub id: DeviceId,
+    pub port: u16,
+    pub handle: EngineHandle,
+    pub sink: SinkHandle,
+    pub source: SourceHandle,
+    pub clipboard: ClipHandle,
+    pub monitors: MonitorsHandle,
+    pub session: SessionHandle,
+    pub permissions: PermissionsHandle,
+    pub store: StoreHandle,
+    pub clock: Option<Arc<ManualClock>>,
+    pub dir: TempDir,
+    inbox: Mutex<Inbox>,
+}
+
+impl TestPeer {
+    pub fn new(name: &str) -> Self {
+        Self::start(PeerOpts::new(name))
+    }
+
+    pub fn start(opts: PeerOpts) -> Self {
+        let identity = opts
+            .identity
+            .unwrap_or_else(|| Identity::generate().expect("identitas sementara"));
+        let id = identity.fingerprint();
+        let dir = TempDir::new(&opts.name);
+        let (receive, cache) = (dir.path().join("terima"), dir.path().join("cache"));
+        std::fs::create_dir_all(&receive).expect("folder terima");
+        std::fs::create_dir_all(&cache).expect("folder cache");
+        let profile = format!("rig-{}", RIG_SEQ.fetch_add(1, Ordering::Relaxed));
+        let mut cfg = EngineConfig::new(opts.name.clone(), opts.port, profile, receive, cache);
+        cfg.controller = opts.controller;
+
+        let sink = RecordingSink::new();
+        let source = ScriptedSource::observing();
+        let monitors = FixedMonitors::single();
+        let clipboard = MemoryClipboard::new();
+        let session = ManualSession::new();
+        let permissions = GrantedPermissions::new();
+        let (sink_h, source_h, mon_h, clip_h, sess_h, perm_h) = (
+            sink.handle(),
+            source.handle(),
+            monitors.handle(),
+            clipboard.handle(),
+            session.handle(),
+            permissions.handle(),
+        );
+        let adapters = Adapters {
+            sink: Box::new(sink),
+            source: Box::new(source),
+            monitors: Box::new(monitors),
+            clipboard: Box::new(clipboard),
+            session: Box::new(session),
+            permissions: Box::new(permissions),
+            power: opts.power.unwrap_or_else(|| Box::new(NoPower)),
+            ble: None,
+        };
+        let (mem, store) = MemoryStore::pair(opts.persisted);
+        let clock = opts.manual_clock.then(|| Arc::new(ManualClock::new()));
+        let mut env = EngineEnv {
+            net: opts.tuning,
+            ..EngineEnv::default()
+        };
+        if let Some(c) = &clock {
+            env.clock = c.clone();
+        }
+        if let Some(d) = opts.takeover_pause {
+            env.takeover_pause = d;
+        }
+        env.hooks = opts.hooks;
+        let (handle, rx) =
+            start_with(cfg, identity, adapters, Box::new(mem), env).expect("engine start");
+        let mut inbox = Inbox {
+            rx,
+            backlog: VecDeque::new(),
+            state: None,
+            closed: false,
+        };
+        let deadline = Instant::now() + WAIT;
+        while inbox.state.is_none() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match inbox.rx.recv_timeout(left) {
+                Ok(EngineEvent::State(s)) => inbox.state = Some(s),
+                Ok(other) => inbox.backlog.push_back(other),
+                Err(e) => panic!("{}: State pertama tidak datang: {e:?}", opts.name),
+            }
+        }
+        let port = inbox.state.as_ref().map_or(0, |s| s.me.port);
+        TestPeer {
+            name: opts.name,
+            id,
+            port,
+            handle,
+            sink: sink_h,
+            source: source_h,
+            clipboard: clip_h,
+            monitors: mon_h,
+            session: sess_h,
+            permissions: perm_h,
+            store,
+            clock,
+            dir,
+            inbox: Mutex::new(inbox),
+        }
+    }
+
+    /// `"127.0.0.1:<port>"`.
+    pub fn addr(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+
+    pub fn socket_addr(&self) -> SocketAddr {
+        SocketAddr::from(([127, 0, 0, 1], self.port))
+    }
+
+    pub fn call(&self, cmd: EngineCommand) -> Result<Reply, EngineError> {
+        self.handle.call(cmd)
+    }
+
+    /// `call` yang harus berhasil.
+    pub fn call_ok(&self, cmd: EngineCommand) -> Reply {
+        let desc = format!("{cmd:?}");
+        self.handle
+            .call(cmd)
+            .unwrap_or_else(|e| panic!("{}: {desc} gagal: {e}", self.name))
+    }
+
+    /// Majukan jam manual (panik bila peer memakai jam nyata).
+    pub fn advance(&self, by: Duration) {
+        self.clock
+            .as_ref()
+            .unwrap_or_else(|| panic!("{}: bukan peer jam manual", self.name))
+            .advance(by);
+    }
+
+    /// Menerima satu event (atau diam sebentar); `false` bila tidak ada.
+    fn pump_once(inbox: &mut Inbox, wait: Duration) -> bool {
+        match inbox.rx.recv_timeout(wait) {
+            Ok(EngineEvent::State(s)) => {
+                inbox.state = Some(s);
+                true
+            }
+            Ok(ev) => {
+                inbox.backlog.push_back(ev);
+                true
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => {
+                inbox.closed = true;
+                false
+            }
+        }
+    }
+
+    /// Diam di loop tunggu: lepas penahan snapshot/backoff pada jam manual.
+    fn idle(&self) {
+        if let Some(c) = &self.clock {
+            c.advance(IDLE_NUDGE);
+        }
+    }
+
+    /// Event pertama (urutan masuk) yang dipetakan `pred` ke `Some`; event itu
+    /// dikonsumsi, yang lain tetap antre. `None` bila tenggat lewat atau engine berhenti.
+    /// `State` tidak ada di antrean: pakai `wait_state`.
+    pub fn wait_event<T>(
+        &self,
+        mut pred: impl FnMut(&EngineEvent) -> Option<T>,
+        timeout: Duration,
+    ) -> Option<T> {
+        let deadline = Instant::now() + timeout;
+        let mut inbox = lock(&self.inbox);
+        loop {
+            let hit = inbox
+                .backlog
+                .iter()
+                .enumerate()
+                .find_map(|(i, e)| pred(e).map(|t| (i, t)));
+            if let Some((i, t)) = hit {
+                inbox.backlog.remove(i);
+                return Some(t);
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if inbox.closed || left.is_zero() {
+                return None;
+            }
+            if !Self::pump_once(&mut inbox, left.min(IDLE_NUDGE)) && !inbox.closed {
+                self.idle();
+            }
+        }
+    }
+
+    pub fn expect_event<T>(&self, what: &str, pred: impl FnMut(&EngineEvent) -> Option<T>) -> T {
+        self.wait_event(pred, WAIT)
+            .unwrap_or_else(|| panic!("{}: event tidak datang dalam {WAIT:?}: {what}", self.name))
+    }
+
+    /// `AppState` terbaru yang memenuhi `pred` (yang sudah diterima dicek lebih dulu).
+    pub fn wait_state(
+        &self,
+        mut pred: impl FnMut(&AppState) -> bool,
+        timeout: Duration,
+    ) -> Option<AppState> {
+        let deadline = Instant::now() + timeout;
+        let mut inbox = lock(&self.inbox);
+        loop {
+            if let Some(s) = inbox.state.as_ref().filter(|s| pred(s)) {
+                return Some(s.clone());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if inbox.closed || left.is_zero() {
+                return None;
+            }
+            if !Self::pump_once(&mut inbox, left.min(IDLE_NUDGE)) && !inbox.closed {
+                self.idle();
+            }
+        }
+    }
+
+    pub fn expect_state(&self, what: &str, pred: impl FnMut(&AppState) -> bool) -> AppState {
+        self.wait_state(pred, WAIT).unwrap_or_else(|| {
+            panic!(
+                "{}: state tidak memenuhi syarat dalam {WAIT:?}: {what}; terakhir: {:#?}",
+                self.name,
+                self.state()
+            )
+        })
+    }
+
+    /// `AppState` terbaru yang sudah diterima (tanpa menunggu).
+    pub fn state(&self) -> AppState {
+        let mut inbox = lock(&self.inbox);
+        while Self::pump_once(&mut inbox, Duration::ZERO) {}
+        inbox.state.clone().expect("State pertama selalu ada")
+    }
+
+    /// Event non-State yang sudah menunggu (tanpa menunggu); dikonsumsi.
+    pub fn take_events(&self) -> Vec<EngineEvent> {
+        let mut inbox = lock(&self.inbox);
+        while Self::pump_once(&mut inbox, Duration::ZERO) {}
+        inbox.backlog.drain(..).collect()
+    }
+
+    pub fn peer_view(&self, id: DeviceId) -> Option<PeerView> {
+        self.state().peers.into_iter().find(|p| p.id == id)
+    }
+
+    /// Tunggu `other` tampil di `peers` dengan `online == true`.
+    pub fn wait_online(&self, other: &TestPeer) -> AppState {
+        self.expect_state(&format!("{} online", other.name), |s| {
+            s.peers.iter().any(|p| p.id == other.id && p.online)
+        })
+    }
+
+    /// Hentikan engine dan tunggu kanal event tertutup (port dilepas).
+    pub fn shutdown(&self) {
+        let _ = self.handle.call_timeout(EngineCommand::Shutdown, WAIT);
+        let deadline = Instant::now() + WAIT;
+        let mut inbox = lock(&self.inbox);
+        while !inbox.closed && Instant::now() < deadline {
+            Self::pump_once(&mut inbox, Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for TestPeer {
+    fn drop(&mut self) {
+        let _ = self
+            .handle
+            .call_timeout(EngineCommand::Shutdown, Duration::from_secs(2));
+    }
+}
+
+/// Kedua sisi saling online (sesi kendali terbuka).
+pub fn wait_session(a: &TestPeer, b: &TestPeer) {
+    a.wait_online(b);
+    b.wait_online(a);
+}
+
+// ------------------------------------------------------------------ pairing
+
+/// Hasil `start_pairing`: kedua sisi sudah menampilkan prompt.
+#[derive(Clone, Debug)]
+pub struct PairingAttempt {
+    pub host_attempt: u64,
+    pub guest_attempt: u64,
+    pub host_code: String,
+    pub guest_code: String,
+    /// Sidik jari lawan seperti yang ditampilkan dialog masing-masing sisi.
+    pub host_sees_fingerprint: String,
+    pub guest_sees_fingerprint: String,
+}
+
+/// `host.OpenPairing`, `guest.PairWith(endpoint)` (bawaan alamat host), lalu tunggu
+/// `PairingPrompt` di kedua sisi.
+pub fn start_pairing(
+    host: &TestPeer,
+    guest: &TestPeer,
+    endpoint: Option<String>,
+) -> PairingAttempt {
+    host.call_ok(EngineCommand::OpenPairing);
+    let guest_attempt = match guest.call_ok(EngineCommand::PairWith {
+        endpoint: Endpoint::Ip(endpoint.unwrap_or_else(|| host.addr())),
+    }) {
+        Reply::Attempt { attempt } => attempt,
+        other => panic!("PairWith membalas {other:?}"),
+    };
+    let (host_attempt, host_code, host_fp) = host.expect_event("PairingPrompt host", |e| match e {
+        EngineEvent::PairingPrompt {
+            attempt,
+            code,
+            fingerprint,
+            ..
+        } => Some((*attempt, code.clone(), fingerprint.clone())),
+        _ => None,
+    });
+    let (guest_code, guest_fp) = guest.expect_event("PairingPrompt guest", |e| match e {
+        EngineEvent::PairingPrompt {
+            attempt,
+            code,
+            fingerprint,
+            ..
+        } if *attempt == guest_attempt => Some((code.clone(), fingerprint.clone())),
+        _ => None,
+    });
+    PairingAttempt {
+        host_attempt,
+        guest_attempt,
+        host_code,
+        guest_code,
+        host_sees_fingerprint: host_fp,
+        guest_sees_fingerprint: guest_fp,
+    }
+}
+
+pub fn confirm(peer: &TestPeer, attempt: u64, accept: bool, perms: Perms, make_controller: bool) {
+    peer.call_ok(EngineCommand::ConfirmPairing {
+        attempt,
+        accept,
+        perms,
+        make_controller,
+    });
+}
+
+/// `(ok, why)` dari `PairingResult` percobaan `attempt` di `peer`.
+pub fn pairing_result(peer: &TestPeer, attempt: u64) -> (bool, Option<String>) {
+    peer.expect_event("PairingResult", |e| match e {
+        EngineEvent::PairingResult {
+            attempt: a,
+            ok,
+            why,
+            ..
+        } if *a == attempt => Some((*ok, why.clone())),
+        _ => None,
+    })
+}
+
+/// Opsi `pair_with`.
+#[derive(Clone, Debug, Default)]
+pub struct PairOpts {
+    /// Alamat yang dipakai guest (bawaan: alamat host); mis. `TcpRelay::endpoint`.
+    pub via: Option<String>,
+    /// Izin yang host berikan kepada guest.
+    pub host_perms: Perms,
+    /// Izin yang guest berikan kepada host.
+    pub guest_perms: Perms,
+    pub make_controller: bool,
+}
+
+/// Alur penuh: prompt, kode sama, kedua sisi menerima, kedua hasil `ok`.
+pub fn pair_with(host: &TestPeer, guest: &TestPeer, opts: PairOpts) -> PairingAttempt {
+    let at = start_pairing(host, guest, opts.via);
+    assert_eq!(
+        at.host_code, at.guest_code,
+        "kode SAS kedua sisi harus sama"
+    );
+    confirm(host, at.host_attempt, true, opts.host_perms, false);
+    confirm(
+        guest,
+        at.guest_attempt,
+        true,
+        opts.guest_perms,
+        opts.make_controller,
+    );
+    for (p, a) in [(host, at.host_attempt), (guest, at.guest_attempt)] {
+        let (ok, why) = pairing_result(p, a);
+        assert!(ok, "{}: pairing harus sukses (why={why:?})", p.name);
+    }
+    at
+}
+
+/// `pair_with` ringkas: `host_perms` = izin host untuk guest; guest memberi izin kosong.
+pub fn pair(
+    host: &TestPeer,
+    guest: &TestPeer,
+    host_perms: Perms,
+    make_controller: bool,
+) -> PairingAttempt {
+    pair_with(
+        host,
+        guest,
+        PairOpts {
+            host_perms,
+            make_controller,
+            ..PairOpts::default()
+        },
+    )
+}
+
+// ------------------------------------------------------------------ satu pengendali, N tujuan
+
+/// 1 pengendali + N tujuan; tiap tujuan dipasangkan lewat `TcpRelay` (pengendali
+/// mendial penerus) dan sesinya sudah terbuka saat `new` kembali.
+pub struct Fleet {
+    pub controller: TestPeer,
+    pub targets: Vec<TestPeer>,
+    pub relays: Vec<TcpRelay>,
+}
+
+impl Fleet {
+    /// `grants` = izin tiap tujuan untuk pengendali.
+    pub fn new(n: usize, grants: Perms) -> Fleet {
+        Self::with_target_opts(n, grants, |o| o)
+    }
+
+    /// Seperti `new`, dengan `tweak` atas `PeerOpts` tiap tujuan (mis. `takeover_pause`).
+    pub fn with_target_opts(
+        n: usize,
+        grants: Perms,
+        tweak: impl Fn(PeerOpts) -> PeerOpts,
+    ) -> Fleet {
+        let controller = TestPeer::start(PeerOpts::new("pengendali"));
+        let mut targets = Vec::new();
+        let mut relays = Vec::new();
+        for i in 0..n {
+            let t = TestPeer::start(tweak(PeerOpts::new(&format!("tujuan-{i}"))));
+            let r = TcpRelay::in_front_of(&t);
+            pair_with(
+                &t,
+                &controller,
+                PairOpts {
+                    via: Some(r.endpoint()),
+                    host_perms: grants,
+                    make_controller: true,
+                    ..PairOpts::default()
+                },
+            );
+            wait_session(&controller, &t);
+            targets.push(t);
+            relays.push(r);
+        }
+        Fleet {
+            controller,
+            targets,
+            relays,
+        }
+    }
+
+    pub fn id(&self, i: usize) -> DeviceId {
+        self.targets[i].id
+    }
+
+    /// Tahan satu arah tautan tujuan `i` (koneksi tetap terbuka).
+    pub fn freeze(&self, i: usize, dir: Dir) {
+        self.relays[i].freeze(dir);
+    }
+
+    pub fn thaw(&self, i: usize, dir: Dir) {
+        self.relays[i].thaw(dir);
+    }
+
+    /// Putus tautan tujuan `i`.
+    pub fn cut(&self, i: usize) {
+        self.relays[i].cut();
     }
 }
 
