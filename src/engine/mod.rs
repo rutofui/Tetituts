@@ -289,6 +289,38 @@ pub fn start_with(
     store: Box<dyn Store>,
     env: EngineEnv,
 ) -> io::Result<(EngineHandle, Receiver<EngineEvent>)> {
+    let (engine, ev, out_rx) = build(cfg, identity, adapters, store, env)?;
+
+    // Pump panggilan: `EngineHandle::call` -> `Ev::Call`. Semua pegangan dijatuhkan -> `CallsClosed`.
+    let (handle, call_rx) = EngineHandle::channel();
+    {
+        let ev = ev.clone();
+        std::thread::Builder::new()
+            .name("tetituts-calls".into())
+            .spawn(move || {
+                while let Ok(call) = call_rx.recv() {
+                    // Aktor berhenti: `call` dijatuhkan -> pemanggil menerima `engine_berhenti`.
+                    if !ev.send(Ev::Call(call)) {
+                        return;
+                    }
+                }
+                ev.send(Ev::CallsClosed);
+            })?;
+    }
+    std::thread::Builder::new()
+        .name("tetituts-engine".into())
+        .spawn(move || engine.run())?;
+    Ok((handle, out_rx))
+}
+
+/// Bangun aktor beserta adaptornya tanpa menjalankan utas aktor (tes memanggil metodenya langsung).
+fn build(
+    cfg: EngineConfig,
+    identity: Identity,
+    adapters: Adapters,
+    store: Box<dyn Store>,
+    env: EngineEnv,
+) -> io::Result<(Engine, EvTx, Receiver<EngineEvent>)> {
     let persisted = store.load()?;
     let (out_tx, out_rx) = mpsc::channel::<EngineEvent>();
 
@@ -486,27 +518,7 @@ pub fn start_with(
         hooks,
         rx: ev_rx,
     };
-
-    // Pump panggilan: `EngineHandle::call` -> `Ev::Call`. Semua pegangan dijatuhkan -> `CallsClosed`.
-    let (handle, call_rx) = EngineHandle::channel();
-    {
-        let ev = ev.clone();
-        std::thread::Builder::new()
-            .name("tetituts-calls".into())
-            .spawn(move || {
-                while let Ok(call) = call_rx.recv() {
-                    // Aktor berhenti: `call` dijatuhkan -> pemanggil menerima `engine_berhenti`.
-                    if !ev.send(Ev::Call(call)) {
-                        return;
-                    }
-                }
-                ev.send(Ev::CallsClosed);
-            })?;
-    }
-    std::thread::Builder::new()
-        .name("tetituts-engine".into())
-        .spawn(move || engine.run())?;
-    Ok((handle, out_rx))
+    Ok((engine, ev, out_rx))
 }
 
 fn new_entry(id: DeviceId, backoff: BackoffCfg) -> PeerEntry {
@@ -2146,6 +2158,8 @@ impl Engine {
             tp.addresses = o.addresses.clone();
             tp.added_at = o.added_at;
         }
+        // R-5: `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
+        let routes_before = self.core.net.checkpoint_routes();
         if let (true, Some(target)) = (p.initiator, &p.dialed) {
             let have = self.core.net.persisted_addresses(id);
             let manual = have
@@ -2173,6 +2187,9 @@ impl Engine {
                     self.core.trust.remove(&id);
                 }
             }
+            // Alamat Manual yang baru ditambahkan jangan yatim (old=None) dan jangan ikut
+            // tersimpan diam-diam pada persist berikutnya (old=Some).
+            self.core.net.rollback_routes(routes_before);
             self.notice(notice::STORE_FAILED, "pairing tidak dapat disimpan");
             return Err(storage_err(&e));
         }
@@ -2733,7 +2750,8 @@ impl Engine {
                     .peers
                     .get(&peer)
                     .and_then(|e| e.last_hello.as_ref())
-                    .is_some_and(|h| h.controller);
+                    .is_some_and(|h| h.controller)
+                    && self.core.trust.get(&peer).is_some_and(|t| t.perms.control);
                 if from_hub {
                     self.core.roster = peers
                         .into_iter()
@@ -3558,6 +3576,72 @@ mod tests {
         have.pop();
         have.pop();
         assert!(!manual_full(&have, &target), "7 alamat: masih muat");
+    }
+
+    /// R-5 (C-6): simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
+    /// baru (old=None) maupun peer yang sudah dipercaya (old=Some).
+    #[test]
+    fn failed_pairing_save_restores_manual_addresses() {
+        let store = MemoryStore::default();
+        let sh = store.handle();
+        let cfg = EngineConfig::new(
+            "Uji",
+            0,
+            "default",
+            std::path::PathBuf::from("/tmp/terima"),
+            std::path::PathBuf::new(),
+        );
+        let env = EngineEnv {
+            net: NetTuning {
+                bind: BindMode::Loopback,
+                advertise: false,
+                ..NetTuning::default()
+            },
+            ..EngineEnv::default()
+        };
+        let (mut eng, _ev, _out) = build(
+            cfg,
+            Identity::generate().unwrap(),
+            fake_adapters(),
+            Box::new(store),
+            env,
+        )
+        .unwrap();
+        let paired = |peer: &Identity, dialed: &str| PairedPeer {
+            attempt: 0,
+            paired: crate::pairing::Paired {
+                peer_cert: peer.certificate().clone(),
+                fingerprint: peer.fingerprint(),
+                name: "lawan".into(),
+                pending: false,
+            },
+            perms: Perms::default(),
+            make_controller: false,
+            initiator: true,
+            dialed: Some(dialed.parse().unwrap()),
+        };
+        let now = Instant::now();
+        let (b, c) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let (bid, cid) = (b.fingerprint(), c.fingerprint());
+        eng.store_paired(paired(&b, "10.0.0.1:24832"), now).unwrap();
+        let saved = eng.core.net.persisted_addresses(bid);
+        assert_eq!(saved, vec!["10.0.0.1:24832".to_string()]);
+
+        sh.fail_all_saves();
+        // old=Some: pairing ulang lewat alamat baru gagal disimpan.
+        assert!(eng.store_paired(paired(&b, "10.0.0.2:24832"), now).is_err());
+        assert_eq!(eng.core.net.persisted_addresses(bid), saved);
+        assert_eq!(eng.core.trust.get(&bid).unwrap().addresses, saved);
+        // old=None: peer baru gagal disimpan, tak ada alamat yatim.
+        assert!(eng.store_paired(paired(&c, "10.0.0.3:24832"), now).is_err());
+        assert!(eng.core.net.persisted_addresses(cid).is_empty());
+        assert!(eng.core.trust.get(&cid).is_none());
+
+        // Persist berikutnya yang sukses tidak membawa alamat yang gagal.
+        sh.clear_failure();
+        eng.persist_peers().unwrap();
+        let rec = sh.peers().into_iter().find(|r| r.id == bid).unwrap();
+        assert_eq!(rec.addresses, saved);
     }
 
     #[test]

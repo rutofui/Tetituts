@@ -20,9 +20,15 @@ export function supportLabel(status) {
 }
 
 /** Label terburuk di antara sel yang cocok dengan semua kunci `match` ({os, role, feature, route});
- *  tanpa sel cocok = belum terverifikasi. */
+ *  tanpa sel cocok = belum terverifikasi. Tanpa `match.feature`, sel `drag_native` (fitur
+ *  eksperimental berlabel sendiri, belum dikerjakan di OS mana pun) tidak ikut menentukan label
+ *  rute/OS. */
 export function supportFor(support, match) {
-  const cells = (support ?? []).filter((c) => Object.entries(match).every(([k, v]) => v == null || c[k] === v));
+  const cells = (support ?? []).filter(
+    (c) =>
+      Object.entries(match).every(([k, v]) => v == null || c[k] === v) &&
+      (match.feature != null || c.feature !== "drag_native"),
+  );
   if (cells.length === 0) return LABEL_UNVERIFIED;
   let worst = null;
   for (const c of cells) {

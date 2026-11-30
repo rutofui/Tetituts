@@ -43,11 +43,11 @@ Jalankan SELURUH blok untuk tiap arah di tabel "Arah". Tiap langkah diulang 10 p
 
 ## Arah
 
-Asal/tujuan = OS pengendali/OS tujuan. ID Tabel B = `X-DRAG-<asal>-<tujuan>` dengan asal/tujuan dalam {macos, windows, linux}. Di matriks tiap arah punya Status kode dan Status gerbang (matriks, "Format kolom status"); awal: Status kode `belum dikerjakan` untuk SEMUA arah (belum ada kode drag native di arah mana pun; macOS hanya kerangka `platform/macos/src/drag.rs:17` "belum diimplementasikan"), Status gerbang `menunggu-gerbang`.
+Asal/tujuan = OS pengendali/OS tujuan. ID Tabel B = `X-DRAG-<asal>-<tujuan>` dengan asal/tujuan dalam {macos, windows, linux}. Di matriks tiap arah punya Status kode dan Status gerbang (matriks, "Format kolom status"); awal: Status kode `belum dikerjakan` untuk SEMUA arah (belum ada kode drag native di arah mana pun; macOS hanya kerangka `platform/macos/src/drag.rs:47` "belum diimplementasikan"), Status gerbang `menunggu-gerbang`.
 
 | Arah (ID) | Pengelola berkas sumber -> tujuan | Bergantung pada | Status kode awal |
 |---|---|---|---|
-| `X-DRAG-macos-macos` | Finder -> Finder | WS-75 (keputusan lanjut), WS-76 | `belum dikerjakan` (kerangka `drag.rs:17`) |
+| `X-DRAG-macos-macos` | Finder -> Finder | WS-75 (keputusan lanjut), WS-76 | `belum dikerjakan` (kerangka `drag.rs:47`) |
 | `X-DRAG-macos-windows` | Finder -> Explorer | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |
 | `X-DRAG-windows-macos` | Explorer -> Finder | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |
 | `X-DRAG-macos-linux` | Finder -> pengelola berkas X11 | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |

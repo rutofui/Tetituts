@@ -4,11 +4,11 @@ Satu mouse dan keyboard pada satu PC mengendalikan banyak PC (Windows, Linux, ma
 
 ## Status (jujur)
 
-Proyek ini sedang dibangun dan diuji lokal di satu Mac. **Belum ada dukungan OS, peran, fitur, atau rute yang diklaim.** Semua sel kemampuan berstatus `menunggu-gerbang` atau `belum dikerjakan` sampai gerbang fisik lintas perangkat lulus.
+Proyek ini dibangun dan diuji lokal di satu Mac. **Belum ada dukungan OS, peran, fitur, atau rute yang diklaim.** Tidak ada gerbang fisik lintas perangkat yang lulus: semua sel kemampuan berstatus gerbang `menunggu-gerbang`. Status kode per sel (bukan dukungan): macOS `aplikasi-terkompilasi` (bundel ad-hoc dibangun; hanya `macos/both/file_transfer/lan` `terverifikasi-lokal`), Windows, Linux X11, Linux Wayland, dan rute Bluetooth `adaptor-terkompilasi` (cek silang lulus; aplikasi untuk target itu belum pernah dibangun, tidak ada kode Windows/Linux/BLE yang pernah dijalankan di perangkat nyata), drag native `belum dikerjakan` di semua OS. Windows, Linux, dan Bluetooth belum dapat dipakai.
 
-- Matriks kemampuan per OS × peran × fitur × rute: [docs/matriks-kemampuan.md](docs/matriks-kemampuan.md) (disalin dari `desktop/support-matrix.json`).
+- Matriks kemampuan per OS × peran × fitur × rute: [docs/matriks-kemampuan.md](docs/matriks-kemampuan.md) (dibangkitkan dari `desktop/support-matrix.json`: bidang `code_status` dan `gate_status`).
 - Runbook gerbang fisik (GF-xx): [docs/gerbang/README.md](docs/gerbang/README.md).
-- Runtime desktop (WS-40) dan UI (WS-50..53) sedang dikerjakan; uji-diri macOS (`input`, `capture`, `clipboard`) juga sedang dikerjakan. Panduan di bawah mencakup bagian yang sudah ada di repo.
+- Bukti uji lokal per butir L: [docs/uji-lokal.md](docs/uji-lokal.md); butir yang butuh izin macOS atau manusia berstatus `terblokir-manusia`. Ringkasan status akhir: [BUILDING_PLAN.md](BUILDING_PLAN.md) bagian 10 dan `docs/laporan-akhir.md`.
 
 ## Struktur repo
 
@@ -68,7 +68,7 @@ Izin privasi (Accessibility, Input Monitoring, Jaringan Lokal, Bluetooth) meleka
 
 ## Uji-diri
 
-Mode uji-diri `--self-test <mode> --report <berkas>` hanya ada pada build `dev-hooks` (K-9; setelah WS-40, biner desktop tanpa `dev-hooks` menolaknya; saat ini biner desktop belum mengenal `--self-test` sama sekali). Biner `tetituts-selftest` (`platform/macos/src/bin/selftest.rs`) mengenal `--self-test input|capture|clipboard`, serta subperintah `status` dan `request` untuk memeriksa dan meminta izin. Mode `ui` hanya direncanakan di biner desktop. Saat ini isi mode `input`, `capture`, dan `clipboard` masih kerangka (melaporkan `fail` "belum diimplementasikan").
+Mode uji-diri `--self-test <mode> --report <berkas>` hanya ada pada build `dev-hooks` (K-9; biner desktop tanpa `dev-hooks` menolaknya dengan kode 2). Biner `tetituts-selftest` (`platform/macos/src/bin/selftest.rs`) mengenal `--self-test input|capture|clipboard`, serta subperintah `status` dan `request` untuk memeriksa dan meminta izin. Mode `ui` ada di biner desktop `dev-hooks` (lulus 26/0/0 pada bundel ad-hoc). Mode `input`, `capture`, dan `clipboard` sudah ada tetapi belum dijalankan dengan izin nyata: `terblokir-manusia (H-1a, H-1b)` (L-04, L-05, L-09 di `docs/uji-lokal.md`).
 
 Setelah bundel `tetituts-selftest` terpasang (lihat H-1b di README packaging):
 

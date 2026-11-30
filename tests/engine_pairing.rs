@@ -759,6 +759,28 @@ fn target_roster_hub_entry_follows_set_perms_on_the_hub() {
     );
 }
 
+/// R-1: `Roster` hanya diterima dari peer yang kita beri izin `control`; klaim
+/// `Hello.controller` saja tidak cukup. Setelah izin hub dicabut di tujuan, perubahan
+/// izin hub tidak lagi mengubah roster tujuan.
+#[test]
+fn target_ignores_roster_from_peer_without_control_permission() {
+    let (hub, targets, _relays) = hub_with_two_targets();
+    let (hub_id, id1) = (hub.id, targets[1].id);
+    assert!(roster_hub_first(&targets[0], hub_id, id1, true));
+    targets[0].call_ok(Cmd::SetPerms {
+        peer: hub_id,
+        perms: Perms::default(),
+    });
+    hub.call_ok(Cmd::SetPerms {
+        peer: targets[0].id,
+        perms: Perms::default(),
+    });
+    assert!(
+        !roster_hub_first(&targets[0], hub_id, id1, false),
+        "roster dari peer tanpa izin control harus diabaikan"
+    );
+}
+
 /// R1-1: regresi `apply_settings` yang dulu hanya menyetel `peers_dirty` bila `controller`
 /// berubah, sehingga nama hub dan label folder terima hub di roster tujuan tetap basi
 /// setelah `UpdateSettings`.

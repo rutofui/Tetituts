@@ -1432,6 +1432,34 @@ mod tests {
         c.seed_mods(0); // modifier Local dibersihkan, yang Captured (ditelan) tidak disentuh
     }
 
+    /// K-10: `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
+    #[test]
+    fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
+        let (tx, rx) = sync_channel(1);
+        let t = Instant::now();
+        let mut p = Pump::new(tx, t);
+        let inp = |input| Captured::Input { input, at: t };
+        p.essential(inp(Input::Down(Control::Key(KEY_A))), t); // mengisi antrean
+        p.scroll(1, 2, t);
+        p.pointer(3, 4, t);
+        p.essential(inp(Input::Up(Control::Key(KEY_A))), t);
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            got.extend(rx.try_iter());
+            p.flush(t);
+        }
+        got.extend(rx.try_iter());
+        assert_eq!(
+            got,
+            vec![
+                inp(Input::Down(Control::Key(KEY_A))),
+                inp(Input::Scroll { dx: 1, dy: 2 }),
+                Captured::Pointer { x: 3, y: 4, at: t },
+                inp(Input::Up(Control::Key(KEY_A))),
+            ]
+        );
+    }
+
     #[test]
     fn consumer_gone_is_detected() {
         let (mut c, rx, _, t) = core(1);

@@ -857,13 +857,17 @@ mod d07 {
         }
     }
 
-    /// Sertifikat + kunci privat identitas lewat API publik (`credentials_for`).
+    /// Kunci privat identitas dari `credential_record()` (API publik):
+    /// `[versi:1][len sertifikat:u16 BE][sertifikat][kunci PKCS#8]`.
+    pub(super) fn identity_key(id: &Identity) -> PrivateKeyDer<'static> {
+        let record = id.credential_record();
+        let cert_len = u16::from_be_bytes([record[1], record[2]]) as usize;
+        PrivatePkcs8KeyDer::from(record[3 + cert_len..].to_vec()).into()
+    }
+
+    /// Sertifikat + kunci privat identitas lewat API publik.
     fn identity_parts(id: &Identity) -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
-        let other = Identity::generate().unwrap();
-        let c = id
-            .credentials_for(other.certificate().clone(), &other.fingerprint())
-            .unwrap();
-        (c.certificate, c.key)
+        (id.certificate().clone(), identity_key(id))
     }
 
     fn client_cfg(
@@ -892,10 +896,8 @@ mod d07 {
         alpn: &[u8],
         resumption_off: bool,
     ) -> Arc<ClientConfig> {
-        let c = id
-            .credentials_for(server.certificate().clone(), &server.fingerprint())
-            .unwrap();
-        client_cfg(vec![c.certificate], c.key, &c.peer, alpn, resumption_off)
+        let (cert, key) = identity_parts(id);
+        client_cfg(vec![cert], key, server.certificate(), alpn, resumption_off)
     }
 
     // ------------------------------------------------------------ penggerak
@@ -1373,16 +1375,13 @@ mod d07 {
         let w = world();
         w.window.store(true, Ordering::SeqCst);
         let set = server_set(&w.server, w.store.clone(), w.window.clone(), true);
-        let c = w
-            .stranger
-            .credentials_for(w.server.certificate().clone(), &w.server.fingerprint())
-            .unwrap();
+        let (c_cert, c_key) = identity_parts(&w.stranger);
         let mut cfg = ClientConfig::builder_with_protocol_versions(&[&rustls::version::TLS13])
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServer {
                 provider: provider(),
             }))
-            .with_client_auth_cert(vec![c.certificate], c.key)
+            .with_client_auth_cert(vec![c_cert], c_key)
             .unwrap();
         cfg.alpn_protocols = vec![ALPN_PAIR.to_vec()];
         cfg.resumption = Resumption::disabled();
@@ -2980,10 +2979,11 @@ mod kait {
         let mut d_extra: Extra = (HashMap::new(), Vec::new());
         let third = third.then(|| {
             let b = Identity::generate().unwrap();
-            let b_creds = Arc::new(
-                b.credentials_for(server.certificate.clone(), &d_dev)
-                    .unwrap(),
-            );
+            let b_creds = Arc::new(Credentials {
+                certificate: b.certificate().clone(),
+                key: super::d07::identity_key(&b),
+                peer: server.certificate.clone(),
+            });
             let d_for_b = Arc::new(Credentials {
                 certificate: server.certificate.clone(),
                 key: server.key.clone_key(),

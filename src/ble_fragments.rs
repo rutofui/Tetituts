@@ -49,10 +49,11 @@ impl Iterator for Fragmenter<'_> {
             return Some(frame);
         }
         let start = self.next_sequence as usize * self.payload_limit;
-        let chunk = self
-            .message
-            .get(start..)?
-            .get(..self.payload_limit.min(self.message.len() - start))?;
+        // Sisa 0 (panjang kelipatan pas `payload_limit`): selesai, tanpa fragmen kosong.
+        if start >= self.message.len() {
+            return None;
+        }
+        let chunk = &self.message[start..self.message.len().min(start + self.payload_limit)];
         let mut frame = Vec::with_capacity(HEADER_LEN + chunk.len());
         frame.extend_from_slice(&self.next_sequence.to_be_bytes());
         frame.extend_from_slice(&(self.message.len() as u32).to_be_bytes());
@@ -152,6 +153,30 @@ mod tests {
             }
             assert_eq!(decoded.as_deref(), Some(message));
         }
+    }
+
+    #[test]
+    fn exact_multiple_of_payload_limit_has_no_trailing_empty_fragment() {
+        for len in [4usize, 8, 12] {
+            let message = vec![7u8; len];
+            let frames = fragment(&message, 4).unwrap().collect::<Vec<_>>();
+            assert_eq!(frames.len(), len / 4, "len {len}");
+            assert!(frames.iter().all(|f| f.len() == HEADER_LEN + 4));
+            let mut decoder = Reassembler::new(4).unwrap();
+            let mut decoded = Vec::new();
+            for frame in &frames {
+                decoded.extend(decoder.push(frame).unwrap());
+            }
+            assert_eq!(decoded, [message]);
+        }
+        // Pesan kosong tetap tepat satu fragmen (hanya header).
+        let empty = fragment(b"", 4).unwrap().collect::<Vec<_>>();
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].len(), HEADER_LEN);
+        assert_eq!(
+            Reassembler::new(4).unwrap().push(&empty[0]).unwrap(),
+            Some(vec![])
+        );
     }
 
     #[test]

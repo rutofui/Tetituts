@@ -426,6 +426,7 @@ mod tests {
         use std::{
             io::Write,
             net::{TcpListener, TcpStream},
+            sync::Arc,
             thread,
             time::Duration,
         };
@@ -461,9 +462,13 @@ mod tests {
                     .unwrap()
             };
             let control = accept();
+            let owner = Arc::new(());
+            let binding = control.control_binding(Arc::downgrade(&owner), 1).unwrap();
             for attempt in 0..2 {
                 let mut data = accept();
-                data.bind_data(&control, [attempt; 16]).unwrap();
+                let offer = data.read_data_offer().unwrap();
+                assert_eq!(offer, [attempt; 16]);
+                data.bind_data_with(&binding, offer).unwrap();
                 let mut checks = 0;
                 let result = receive(data, &mut receiver, || {
                     checks += 1;
@@ -494,12 +499,15 @@ mod tests {
                 .unwrap()
         };
         let control = connect(Channel::Control);
+        let owner = Arc::new(());
+        let binding = control.control_binding(Arc::downgrade(&owner), 1).unwrap();
         let mut source = tempfile::tempfile().unwrap();
         source.write_all(&bytes).unwrap();
         let mut handles = [Some(source)];
         for attempt in 0..2 {
             let mut data = connect(Channel::Data);
-            data.bind_data(&control, [attempt; 16]).unwrap();
+            data.send_data_offer([attempt; 16]).unwrap();
+            data.bind_data_with(&binding, [attempt; 16]).unwrap();
             let offset = if attempt == 0 {
                 0
             } else {
@@ -529,6 +537,7 @@ mod tests {
     // ---- Pembantu jaringan: koneksi data TLS loopback terikat ----
 
     use crate::identity::SERVER_NAME;
+    use crate::link::ControlBinding;
     use crate::testkit::net::credential_pair;
     use crate::transport::Credentials;
     use std::net::{TcpListener, TcpStream};
@@ -553,8 +562,11 @@ mod tests {
         client: Credentials,
         server: Credentials,
         listener: TcpListener,
-        ctl_client: Connection,
-        ctl_server: Connection,
+        /// Koneksi kendali tetap terbuka; token umur sesi dipegang `_owners`.
+        _ctl: (Connection, Connection),
+        _owners: (Arc<()>, Arc<()>),
+        bind_client: ControlBinding,
+        bind_server: ControlBinding,
     }
 
     fn connect(creds: &Credentials, listener: &TcpListener, channel: Channel) -> Connection {
@@ -579,12 +591,21 @@ mod tests {
                 let client = connect(&pair.client, &listener, Channel::Control);
                 (client, acceptor.join().unwrap())
             });
+            let owners = (Arc::new(()), Arc::new(()));
+            let bind_client = ctl_client
+                .control_binding(Arc::downgrade(&owners.0), 1)
+                .unwrap();
+            let bind_server = ctl_server
+                .control_binding(Arc::downgrade(&owners.1), 1)
+                .unwrap();
             Self {
                 client: pair.client,
                 server: pair.server,
                 listener,
-                ctl_client,
-                ctl_server,
+                _ctl: (ctl_client, ctl_server),
+                _owners: owners,
+                bind_client,
+                bind_server,
             }
         }
 
@@ -596,12 +617,17 @@ mod tests {
                         .server
                         .accept(self.listener.accept().unwrap().0, T)
                         .unwrap();
-                    data.bind_data(&self.ctl_server, [offer; 16]).unwrap();
+                    let opener = data.read_data_offer().unwrap();
+                    assert_eq!(opener, [offer; 16]);
+                    data.bind_data_with(&self.bind_server, opener).unwrap();
                     data.set_io_timeout(T).unwrap();
                     data
                 });
                 let mut client = connect(&self.client, &self.listener, Channel::Data);
-                client.bind_data(&self.ctl_client, [offer; 16]).unwrap();
+                client.send_data_offer([offer; 16]).unwrap();
+                client
+                    .bind_data_with(&self.bind_client, [offer; 16])
+                    .unwrap();
                 client.set_io_timeout(T).unwrap();
                 (client, acceptor.join().unwrap())
             })

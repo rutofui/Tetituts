@@ -1319,7 +1319,7 @@ pub(crate) struct Net {
     lan: LanCandidates,
     tailscale: Option<TailscaleStatus>,
     port: Option<u16>,
-    advert: Option<LanAdvertisement<'static>>,
+    advert: Option<LanAdvertisement>,
     /// Bendera henti thread poll LAN; `Some` = sedang `BrowseLan`.
     browse: Option<Arc<AtomicBool>>,
     threads: Vec<JoinHandle<()>>,
@@ -1680,6 +1680,16 @@ impl Net {
     /// Muat `PeerRecord.addresses` (`RouteBook::restore`).
     pub fn restore_addresses(&mut self, peer: DeviceId, addresses: &[String]) {
         self.routes.restore(peer, addresses);
+    }
+
+    /// Salinan buku rute untuk dipulihkan bila penyimpanan gagal ([`Net::rollback_routes`]).
+    pub fn checkpoint_routes(&self) -> RouteBook {
+        self.routes.clone()
+    }
+
+    /// Pulihkan buku rute dari [`Net::checkpoint_routes`].
+    pub fn rollback_routes(&mut self, saved: RouteBook) {
+        self.routes = saved;
     }
 
     /// Untuk `PeerRecord.addresses` (`RouteBook::persisted_addresses`).

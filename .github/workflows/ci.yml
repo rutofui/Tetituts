@@ -10,7 +10,7 @@
 #
 # Jalur ini membuktikan status `aplikasi-terkompilasi` untuk Windows dan Linux tanpa perangkat.
 # Tanpa rahasia. Tanpa bundler/signing (itu skrip desktop/packaging, dijalankan lokal). Fitur `ble`
-# (eksperimental) sengaja tidak dibangun di sini. Build desktop biasa TANPA `dev-hooks`.
+# (eksperimental) hanya dibangun di job `ble` (macOS: tes ble_gate + clippy). Build desktop biasa TANPA `dev-hooks`.
 # Aksi pihak ketiga dipin ke SHA komit (versi di komentar). Toolchain Rust dipin ke 1.99.1 = versi lokal
 # yang dipakai proyek (rustc/cargo 1.99.1; tidak ada rust-toolchain.toml) agar `cargo fmt --check` stabil.
 # Saat menaikkan versi: perbarui SHA dan komentar bersama-sama.
@@ -159,6 +159,29 @@ jobs:
             platform/macos
       - name: Build desktop --features dev-hooks
         run: cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks
+
+  # K-36 (papan:406, review-WS-74 F-7): tes gerbang bendera BLE hanya bermakna dengan fitur `ble` (mutan G1 selamat
+  # tanpa fitur). Fitur `ble` eksperimental, tidak masuk matriks `test`; hanya tes `ble_gate` dan clippy di sini.
+  ble:
+    name: desktop --features ble (macos)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-30
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            .
+            desktop
+            platform/macos
+      - name: Tes gerbang bendera BLE (--features ble)
+        run: cargo test --locked --manifest-path desktop/Cargo.toml --features ble --bins ble_gate -- --test-threads=1
+      - name: clippy desktop --features ble
+        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets --features ble -- -D warnings
 
   # Tes UI JS (node:test, tanpa dependensi npm) dan format Rust.
   ui-and-fmt:

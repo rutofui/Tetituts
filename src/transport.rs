@@ -199,7 +199,7 @@ impl Connection {
     /// Koneksi siap pakai setelah jabat tangan; pemanggil sudah memeriksa
     /// sertifikat peer dan ALPN. Control dan Pair memakai tenggat per frame
     /// sejak sekarang; Data tetap pada anggaran penyiapan absolut `io` sampai
-    /// `bind_data` (lama) sukses atau `set_io_timeout`.
+    /// `bind_data_with` sukses atau `set_io_timeout`.
     fn from_parts(tls: rustls::Connection, mut io: Io, channel: Channel) -> Self {
         io.per_frame = channel != Channel::Data;
         Self {
@@ -312,53 +312,6 @@ impl Connection {
         self.require_ready()?;
         let result = self.write_raw(payload);
         self.finish_io(result)
-    }
-
-    /// Both endpoints call this for a one-use offer accepted over the given
-    /// control connection. The caller checks permissions, revocation and
-    /// offer lifetime before calling and throughout delivery.
-    pub fn bind_data(&mut self, control: &Self, offer_id: [u8; 16]) -> Result<()> {
-        if self.channel != Channel::Data || self.bound_control.is_some() || self.failed {
-            return Err(invalid_data("expected an unbound data connection").into());
-        }
-        let result = self.exchange_binding(control, offer_id);
-        if result.is_err() {
-            self.close_failed();
-        }
-        result?;
-        self.bound_control = control.control_lifetime.as_ref().map(Arc::downgrade);
-        // Perilaku lama: setelah pengikatan lama sukses, tenggat per frame.
-        self.io.per_frame = true;
-        Ok(())
-    }
-
-    fn exchange_binding(&mut self, control: &Self, offer_id: [u8; 16]) -> Result<()> {
-        if control.control_lifetime.is_none()
-            || self.tls.peer_certificates() != control.tls.peer_certificates()
-        {
-            return Err(invalid_data("expected the same authenticated peer on control").into());
-        }
-        let data_context = self.tls.export_keying_material(
-            [0; 32],
-            b"EXPORTER-Tetituts-Data-v1",
-            Some(&offer_id),
-        )?;
-        let proof_pair = control.tls.export_keying_material(
-            [0; 64],
-            b"EXPORTER-Tetituts-Control-v1",
-            Some(&data_context),
-        )?;
-        let (client_proof, server_proof) = proof_pair.split_at(32);
-        let (own, expected) = match self.tls {
-            rustls::Connection::Client(_) => (client_proof, server_proof),
-            rustls::Connection::Server(_) => (server_proof, client_proof),
-        };
-        self.write_raw(own)?;
-        let peer = self.read_raw()?;
-        if !bool::from(peer.as_slice().ct_eq(expected)) {
-            return Err(invalid_data("data binding did not match the control session").into());
-        }
-        Ok(())
     }
 
     /// TLS exporter of this connection (RFC 5705 / 8446 section 7.5), 32 bytes.
@@ -867,7 +820,10 @@ mod tests {
                 data.read_frame().unwrap_err().kind(),
                 io::ErrorKind::PermissionDenied
             );
-            data.bind_data(&control, OFFER).unwrap();
+            let (_owner, binding) = session(&control, 1);
+            let offer = data.read_data_offer().unwrap();
+            assert_eq!(offer, OFFER);
+            data.bind_data_with(&binding, offer).unwrap();
             assert_eq!(data.read_frame().unwrap(), b"request");
             data.write_frame(b"reply").unwrap();
         });
@@ -879,56 +835,17 @@ mod tests {
             data.write_frame(b"unbound").unwrap_err().kind(),
             io::ErrorKind::PermissionDenied
         );
-        data.bind_data(&control, OFFER).unwrap();
+        let (owner, binding) = session(&control, 1);
+        data.send_data_offer(OFFER).unwrap();
+        data.bind_data_with(&binding, OFFER).unwrap();
         data.write_frame(b"request").unwrap();
         assert_eq!(data.read_frame().unwrap(), b"reply");
-        drop(control);
+        drop(owner);
         assert_eq!(
             data.write_frame(b"late").unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
         handle.join().unwrap();
-    }
-
-    #[test]
-    fn data_binding_must_match_offer_and_exact_control_connection() {
-        for use_different_control in [false, true] {
-            let client_cert = certificate();
-            let server_cert = certificate();
-            let client = credentials(&client_cert, &server_cert);
-            let server = credentials(&server_cert, &client_cert);
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let handle = thread::spawn(move || {
-                let accept = || {
-                    server
-                        .accept(listener.accept().unwrap().0, TIMEOUT)
-                        .unwrap()
-                };
-                let control = accept();
-                let _other = accept();
-                let mut data = accept();
-                assert!(data.bind_data(&control, OFFER).is_err());
-                assert_eq!(
-                    data.read_frame().unwrap_err().kind(),
-                    io::ErrorKind::BrokenPipe
-                );
-            });
-            let control = connect(&client, address, Channel::Control);
-            let other = connect(&client, address, Channel::Control);
-            let mut data = connect(&client, address, Channel::Data);
-            let (control, offer) = if use_different_control {
-                (&other, OFFER)
-            } else {
-                (&control, [9; 16])
-            };
-            assert!(data.bind_data(control, offer).is_err());
-            assert_eq!(
-                data.write_frame(b"replay").unwrap_err().kind(),
-                io::ErrorKind::BrokenPipe
-            );
-            handle.join().unwrap();
-        }
     }
 
     struct Rig {

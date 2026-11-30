@@ -1,10 +1,8 @@
 //! Long-lived device identity. The owner stores its serialized record in an OS credential store.
 
-use crate::pairing::{fingerprint, Pairing, MAX_CERTIFICATE_BYTES};
-use crate::transport::Credentials;
+use crate::pairing::{fingerprint, MAX_CERTIFICATE_BYTES};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use std::io;
-use std::time::Instant;
 use zeroize::Zeroizing;
 
 pub const SERVER_NAME: &str = "tetituts.local";
@@ -80,46 +78,6 @@ impl Identity {
             .map_err(|_| invalid_identity())?;
         Ok(identity)
     }
-
-    /// Confirm the peer certificate against a fingerprint obtained independently.
-    /// The transport must subsequently prove possession of both private keys.
-    ///
-    /// Catatan (WS-10): ini jalur LAMA satu-peer (`Credentials`, verifier akar
-    /// tunggal, ALPN `control/2`/`data/1`). Jalur multi-peer memakai
-    /// `transport::{accept_any, connect_trusted, connect_pairing}` dengan
-    /// `trust::TrustStore`; pairing (`pair/1`) tidak memakai `Credentials`.
-    /// Dipertahankan kompatibel-sumber sampai dihapus WS-80.
-    pub fn credentials_for(
-        &self,
-        certificate: CertificateDer<'static>,
-        independently_verified: &[u8; 32],
-    ) -> io::Result<Credentials> {
-        if certificate == self.certificate {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "cannot pair with this device",
-            ));
-        }
-        let now = Instant::now();
-        let mut pairing = Pairing::default();
-        pairing.open(now);
-        let peer = pairing
-            .offer(certificate, now)
-            .and_then(|prompt| pairing.approve(&prompt, independently_verified, now))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "certificate fingerprint does not match",
-                )
-            })?;
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(peer.clone()).map_err(|_| invalid_identity())?;
-        Ok(Credentials {
-            certificate: self.certificate.clone(),
-            key: self.key.clone_key().into(),
-            peer,
-        })
-    }
 }
 
 fn invalid_identity() -> io::Error {
@@ -141,21 +99,5 @@ mod tests {
         assert_eq!(identity.fingerprint(), loaded.fingerprint());
         assert!(Identity::from_credential_record(&record[..3]).is_err());
         assert!(Identity::from_credential_record(&record[..record.len() - 1]).is_err());
-    }
-
-    #[test]
-    fn only_independently_confirmed_peer_certificate_is_used() {
-        let local = Identity::generate().unwrap();
-        let peer = Identity::generate().unwrap();
-        assert!(local
-            .credentials_for(peer.certificate().clone(), &[0; 32])
-            .is_err());
-        assert!(local
-            .credentials_for(local.certificate().clone(), &local.fingerprint())
-            .is_err());
-        let accepted = local
-            .credentials_for(peer.certificate().clone(), &peer.fingerprint())
-            .unwrap();
-        assert_eq!(accepted.peer, *peer.certificate());
     }
 }

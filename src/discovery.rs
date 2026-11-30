@@ -1,13 +1,13 @@
 //! LAN discovery and manual connection candidates. Transport must authenticate the selected peer.
 
-use crate::routes::{is_tailscale_addr, valid_host, RouteTarget};
+use crate::routes::{is_tailscale_addr, RouteTarget};
 use mdns_sd::{
     DaemonStatus, IfKind, IfPredicate, Receiver, ScopedIp, ServiceDaemon, ServiceEvent,
     ServiceInfo, TryRecvError, UnregisterStatus,
 };
 use std::collections::BTreeMap;
 use std::io;
-use std::net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, SocketAddrV6, ToSocketAddrs};
 use std::time::Duration;
 
 pub const SERVICE_TYPE: &str = "_tetituts._tcp.local.";
@@ -308,48 +308,13 @@ fn excluded_interface_ip(ip: &IpAddr) -> bool {
     !advertisable_ip(*ip)
 }
 
-/// A service registration. Dropping it withdraws the service. `start` ties it to a bound
-/// listener; `start_wildcard` has no borrowed listener.
-pub struct LanAdvertisement<'listener> {
-    _listener: Option<&'listener TcpListener>,
+/// A service registration (`start_wildcard`). Dropping it withdraws the service.
+pub struct LanAdvertisement {
     daemon: Option<ServiceDaemon>,
     fullname: String,
 }
 
-impl<'listener> LanAdvertisement<'listener> {
-    /// Requires a listener bound to a specific LAN address and a DNS-SD hostname
-    /// such as `computer.local.`.
-    pub fn start(
-        listener: &'listener TcpListener,
-        instance: &str,
-        hostname: &str,
-    ) -> io::Result<Self> {
-        let address = listener.local_addr()?;
-        let service = service_info(address, instance, hostname)?;
-        let ip = address.ip().to_canonical();
-        let scope = match address {
-            SocketAddr::V6(address) => address.scope_id(),
-            SocketAddr::V4(_) => 0,
-        };
-        let other_interfaces = IfKind::Predicate(IfPredicate::new(move |interface| {
-            interface.ip() != ip || (ip.is_ipv6() && scope != 0 && interface.index != Some(scope))
-        }));
-        let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
-        let fullname = service.get_fullname().to_string();
-        if let Err(error) = daemon
-            .disable_interface(other_interfaces)
-            .and_then(|()| daemon.register(service))
-        {
-            let _ = shutdown(&daemon);
-            return Err(io::Error::other(error));
-        }
-        Ok(Self {
-            _listener: Some(listener),
-            daemon: Some(daemon),
-            fullname,
-        })
-    }
-
+impl LanAdvertisement {
     pub fn stop(mut self) -> io::Result<()> {
         self.close()
     }
@@ -370,7 +335,7 @@ impl<'listener> LanAdvertisement<'listener> {
     }
 }
 
-impl LanAdvertisement<'static> {
+impl LanAdvertisement {
     /// Advertises `name` on every interface address except loopback and Tailscale ranges
     /// (addresses follow the host automatically). The caller owns the listener on `port`.
     ///
@@ -383,11 +348,7 @@ impl LanAdvertisement<'static> {
     /// responder, renames the instance to `<name> (2)` (then `(3)`, ...) and the host to
     /// `-2`, `-3`. So equal `name`s do not clash silently, but the visible name may gain a
     /// ` (2)` suffix. Distinct `id8` keeps host names distinct, so only the instance renames.
-    pub fn start_wildcard(
-        port: u16,
-        name: &str,
-        id8: &str,
-    ) -> io::Result<LanAdvertisement<'static>> {
+    pub fn start_wildcard(port: u16, name: &str, id8: &str) -> io::Result<LanAdvertisement> {
         let service = wildcard_service_info(port, name, id8)?;
         let daemon = ServiceDaemon::new().map_err(io::Error::other)?;
         let fullname = service.get_fullname().to_string();
@@ -402,14 +363,13 @@ impl LanAdvertisement<'static> {
             return Err(io::Error::other(error));
         }
         Ok(LanAdvertisement {
-            _listener: None,
             daemon: Some(daemon),
             fullname,
         })
     }
 }
 
-impl Drop for LanAdvertisement<'_> {
+impl Drop for LanAdvertisement {
     fn drop(&mut self) {
         let _ = self.close();
     }
@@ -442,34 +402,6 @@ fn wildcard_service_info(port: u16, name: &str, id8: &str) -> io::Result<Service
     Ok(info.enable_addr_auto())
 }
 
-fn service_info(address: SocketAddr, instance: &str, hostname: &str) -> io::Result<ServiceInfo> {
-    check_instance_name(instance)?;
-    let hostname = hostname.to_ascii_lowercase();
-    if !hostname.ends_with(".local.") || !valid_host(&hostname) {
-        return Err(invalid("DNS-SD hostname must end with .local."));
-    }
-    let ip = address.ip().to_canonical();
-    if !usable_lan_address(ip) {
-        return Err(invalid("select a concrete unicast LAN listener address"));
-    }
-    if let (SocketAddr::V6(address), IpAddr::V6(ip)) = (address, ip) {
-        if ip.is_unicast_link_local() && address.scope_id() == 0 {
-            return Err(invalid(
-                "link-local IPv6 listener requires an interface index",
-            ));
-        }
-    }
-    ServiceInfo::new(
-        SERVICE_TYPE,
-        instance,
-        &hostname,
-        ip,
-        nonzero_port(address.port())?,
-        None,
-    )
-    .map_err(io::Error::other)
-}
-
 fn shutdown(daemon: &ServiceDaemon) -> io::Result<()> {
     let events = daemon.shutdown().map_err(io::Error::other)?;
     match events.recv_timeout(STOP_TIMEOUT) {
@@ -482,6 +414,7 @@ fn shutdown(daemon: &ServiceDaemon) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::valid_host;
 
     #[test]
     fn parses_manual_literals_dns_and_default_ports() {
@@ -601,9 +534,17 @@ mod tests {
 
     #[test]
     fn maps_resolved_updates_and_withdrawals_without_multicast() {
-        let original = service_info("192.0.2.8:24832".parse().unwrap(), "Desk.PC", "desk.local.")
-            .unwrap()
-            .as_resolved_service();
+        // Fixture lokal: layanan beralamat tetap tanpa TXT (peer tanpa id8).
+        let original = ServiceInfo::new(
+            SERVICE_TYPE,
+            "Desk.PC",
+            "desk.local.",
+            "192.0.2.8".parse::<IpAddr>().unwrap(),
+            24832,
+            None,
+        )
+        .unwrap()
+        .as_resolved_service();
         let fullname = original.fullname.to_ascii_lowercase();
         assert!(original.txt_properties.iter().next().is_none());
         let resolved = |service| discovery_change(ServiceEvent::ServiceResolved(Box::new(service)));
@@ -657,36 +598,6 @@ mod tests {
             discovery_change(event),
             Some(DiscoveryChange::Removed(fullname))
         );
-    }
-
-    #[test]
-    fn advertisements_follow_the_bound_address_and_port() {
-        let exact = service_info("192.0.2.8:1234".parse().unwrap(), "Desk", "desk.local.").unwrap();
-        assert_eq!(exact.get_port(), 1234);
-        assert!(!exact.is_addr_auto());
-        assert_eq!(
-            exact.as_resolved_service().addresses,
-            [ScopedIp::from("192.0.2.8".parse::<IpAddr>().unwrap())]
-                .into_iter()
-                .collect(),
-        );
-
-        for input in [
-            "0.0.0.0:1234",
-            "[::]:1234",
-            "127.0.0.1:1234",
-            "224.0.0.1:1234",
-            "255.255.255.255:1234",
-            "[::ffff:127.0.0.1]:1234",
-            "[::ffff:0.0.0.0]:1234",
-            "[fe80::1]:1234",
-        ] {
-            assert!(
-                service_info(input.parse().unwrap(), "Desk", "desk.local.").is_err(),
-                "{input}"
-            );
-        }
-        assert!(service_info("192.0.2.8:1234".parse().unwrap(), "Desk", "desk.example.").is_err());
     }
 
     fn upsert_for(service: ServiceInfo) -> DiscoveredPeer {

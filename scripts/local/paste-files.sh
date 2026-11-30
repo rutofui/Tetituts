@@ -57,7 +57,7 @@ printf '%s' "$MARK" | pbcopy
 # --- b = bundel (pasteboard SISTEM: tanpa TETITUTS_CLIPBOARD), a = headless dengan seed ---
 PB=$(python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
 rm -f "$PROF/dev-hooks-active.json"
-TETITUTS_DEV_HOME=$DEV_HOME /bin/bash "$ROOT/desktop/packaging/run-profile.sh" b "$PB" TETITUTS_SINK=record "TETITUTS_RECORD_PATH=$WORK/b.rec" >&2
+TETITUTS_DEV_HOME=$DEV_HOME /bin/bash "$ROOT/desktop/packaging/run-profile.sh" b "$PB" TETITUTS_NO_DISCOVERY=1 TETITUTS_SINK=record "TETITUTS_RECORD_PATH=$WORK/b.rec" >&2
 wait_grep "$PROF/dev-hooks-active.json" '"pid"' 30 || die 1 "penanda profil b tak muncul"
 BPID=$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["pid"])' "$PROF/dev-hooks-active.json")
 check_marker "$PROF" "$BPID" TETITUTS_SINK || die 1 "penanda b tidak valid"
