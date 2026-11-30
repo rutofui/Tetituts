@@ -1,0 +1,544 @@
+// Tes panel layout (WS-51): segmen digambar hanya dari backend, untuk setiap fixtures/layout/*.json.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { UI_DIR, Element, createDocument, readRawFixtures, setupFake, mountPanel, lib } from "./harness.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const FX = path.resolve(here, "../../fixtures/layout");
+const clone = (v) => JSON.parse(JSON.stringify(v));
+const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
+const DEBOUNCE = 140; // > tunda 100 ms panel
+const fixtures = fs.readdirSync(FX).filter((f) => f.endsWith(".json")).sort()
+  .map((f) => JSON.parse(fs.readFileSync(path.join(FX, f), "utf8")));
+
+/** Peta detected fixture {id: monitors} -> bentuk IPC [{device, monitors}]. */
+const toDetected = (fx) => Object.entries(fx.detected).map(([id, monitors]) => ({ device: id === fx.self_id ? "self" : id, monitors }));
+/** AppState dengan peers dari fixture (online dari fx.online). */
+function toState(fx, overrides = {}) {
+  const raw = readRawFixtures().state;
+  const ids = new Set([...Object.keys(fx.detected), ...fx.doc.devices.map((d) => d.device), ...fx.doc.unplaced]);
+  ids.delete(fx.self_id); ids.delete("self");
+  const tpl = raw.peers[0];
+  const st = clone(raw);
+  delete st.layout; // jangan biarkan layout bawaan fixture state mengisi gambar
+  st.peers = [...ids].map((id) => ({ ...clone(tpl), id, name: `PC-${id.slice(0, 4)}`, online: fx.online.includes(id) }));
+  return Object.assign(st, overrides);
+}
+
+/** Pasang panel dengan backend palsu; layout_preview menjawab lewat event bila `answer` diberikan. */
+async function boot({ reply, state = null, answer = null, apply = null, handlers: extra = {} }) {
+  const env = await setupFake();
+  const { ipc } = env;
+  const previews = [], applies = [];
+  const handlers = {
+    ...env.fake.handlers,
+    layout_get: () => clone(reply),
+    layout_apply: (a) => { applies.push(clone(a)); return clone(apply ?? { doc: a.doc, routes: [], conflicts: [] }); },
+    layout_preview: (a) => {
+      previews.push(clone(a));
+      if (answer) queueMicrotask(() => ipc.emit(ipc.EVENTS.layout_preview, { type: "layout_preview", req: a.req, ...answer(a) }));
+    },
+    identify_monitors: () => ({ count: 3 }),
+    ...extra,
+  };
+  ipc.useFake({ state: env.raw.state, handlers });
+  const doc = createDocument(["layout"]);
+  const root = doc.querySelector('[data-panel="layout"]');
+  const notes = [];
+  const ctx = { ipc, state: env.state, on_file_drop() { return () => {}; }, notify: (t) => notes.push(t) };
+  const mod = await import(pathToFileURL(path.join(UI_DIR, "panels", "layout.js")).href);
+  const panel = mod.mount(root, ctx);
+  await tick();
+  if (state) panel.update(state);
+  return { ipc, root, doc, panel, previews, applies, notes, ctx };
+}
+
+const cards = (root) => root.querySelectorAll("[data-device]");
+const card = (root, dev, mon) => cards(root).find((c) => c.getAttribute("data-device") === dev && c.getAttribute("data-monitor") === mon);
+const drawn = (root) => root.querySelectorAll("[data-route]").map((e) => ({
+  from: [e.getAttribute("data-from-device"), e.getAttribute("data-from-monitor")],
+  to: [e.getAttribute("data-to-device"), e.getAttribute("data-to-monitor")],
+  side: e.getAttribute("data-side"),
+  start: Number(e.getAttribute("data-start")),
+  end: Number(e.getAttribute("data-end")),
+}));
+const conflictsShown = (root) => root.querySelectorAll("[data-conflict]");
+const key = (el, k, extra = {}) => el.dispatch("keydown", { key: k, preventDefault() {}, ...extra });
+const statusText = (root) => root.querySelector("[data-status]").textContent;
+const button = (root, action) => root.querySelector(`[data-action="${action}"]`);
+
+for (const fx of fixtures) {
+  test(`segmen digambar = expect.routes dari backend: ${fx.name}`, async () => {
+    const { geometry } = { geometry: await lib("geometry") };
+    const reply = { doc: fx.doc, detected: toDetected(fx), routes: [], conflicts: [] };
+    const m = await boot({ reply, state: toState(fx), answer: () => ({ routes: fx.expect.routes, conflicts: fx.expect.conflicts }) });
+    assert.deepEqual(drawn(m.root), [], "tanpa jawaban backend tidak ada segmen");
+    // Ubah draf bolak-balik (netto nol) agar panel memanggil layout_preview.
+    const rects = geometry.globalRects(fx.doc);
+    const first = cards(m.root)[0];
+    const dev = first.getAttribute("data-device");
+    const dirs = [["ArrowUp", "ArrowDown", 0, -10], ["ArrowDown", "ArrowUp", 0, 10], ["ArrowLeft", "ArrowRight", -10, 0], ["ArrowRight", "ArrowLeft", 10, 0]];
+    const [go, back] = dirs.find(([, , dx, dy]) => {
+      const next = geometry.moveDevice(rects, dev, dx, dy);
+      return !geometry.collisions(next) || geometry.collisions(rects);
+    });
+    key(first, go);
+    key(cards(m.root).find((c) => c.getAttribute("data-device") === dev), back);
+    await tick(DEBOUNCE);
+    assert.equal(m.previews.length, 1, "satu pratinjau setelah ditunda");
+    assert.ok(m.previews[0].req >= 1);
+    assert.deepEqual(m.previews[0].doc, fx.doc);
+    await tick();
+    assert.deepEqual(drawn(m.root), fx.expect.routes);
+    assert.deepEqual(conflictsShown(m.root).map((e) => e.getAttribute("data-conflict")), fx.expect.conflicts.map((c) => c.type));
+    for (const e of conflictsShown(m.root)) assert.ok(!e.textContent.startsWith("Konflik tata letak"), `teks khusus untuk ${e.getAttribute("data-conflict")}`);
+    for (const d of fx.doc.devices) for (const mon of d.monitors) assert.ok(card(m.root, d.device, mon.id), `kartu ${d.device}:${mon.id}`);
+    m.panel.unmount();
+  });
+}
+
+test("jawaban req lama dibuang; hanya req terbaru digambar", async () => {
+  const fx = fixtures.find((f) => f.name === "dua-perangkat-kiri-kanan") ?? fixtures[1];
+  const m = await boot({ reply: { doc: fx.doc, detected: toDetected(fx), routes: [], conflicts: [] }, state: toState(fx) });
+  const dev = cards(m.root)[0].getAttribute("data-device");
+  key(cards(m.root)[0], "ArrowUp");
+  await tick(DEBOUNCE);
+  key(card(m.root, dev, cards(m.root)[0].getAttribute("data-monitor")), "ArrowUp");
+  await tick(DEBOUNCE);
+  const r1 = m.previews[0].req;
+  assert.deepEqual(m.previews.map((p) => p.req), [r1, r1 + 1]);
+  const ev = (req, routes) => m.ipc.emit(m.ipc.EVENTS.layout_preview, { type: "layout_preview", req, routes, conflicts: [] });
+  ev(r1, fx.expect.routes);
+  assert.deepEqual(drawn(m.root), [], "req lama sudah usang");
+  ev(r1 + 1, fx.expect.routes.slice(0, 1));
+  assert.equal(drawn(m.root).length, 1);
+  ev(r1, fx.expect.routes);
+  assert.equal(drawn(m.root).length, 1, "jawaban lama yang datang telat tetap dibuang");
+  m.panel.unmount();
+});
+
+test("peer jadi offline antara pratinjau dan Terapkan: gambar = jawaban layout_apply", async () => {
+  const fx = fixtures.find((f) => f.name === "dua-perangkat-kiri-kanan") ?? fixtures[1];
+  const st = toState(fx);
+  const peerId = st.peers[0].id;
+  const applyAnswer = { doc: fx.doc, routes: [], conflicts: [{ type: "monitor_unplaced", monitor: [peerId, "b"] }] };
+  const m = await boot({ reply: { doc: fx.doc, detected: toDetected(fx), routes: [], conflicts: [] }, state: st, apply: applyAnswer, answer: () => ({ routes: fx.expect.routes, conflicts: [] }) });
+  key(cards(m.root)[0], "ArrowUp");
+  await tick(DEBOUNCE);
+  await tick();
+  assert.deepEqual(drawn(m.root), fx.expect.routes, "pratinjau lama menggambar rute");
+  const off = clone(st);
+  off.peers[0].online = false;
+  m.ipc.emit(m.ipc.EVENTS.state, off); // event state; panel menerima lewat update dari app.js
+  m.panel.update(off);
+  assert.ok(m.root.querySelectorAll("[data-badge]").some((b) => b.getAttribute("data-badge") === "offline"));
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(m.applies.length, 1);
+  assert.deepEqual(drawn(m.root), [], "rute pratinjau lama tidak dipakai");
+  assert.deepEqual(conflictsShown(m.root).map((e) => e.getAttribute("data-conflict")), ["monitor_unplaced"]);
+  assert.match(statusText(m.root), /diterapkan/);
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 1, "Terapkan tidak memicu pratinjau baru");
+  m.panel.unmount();
+});
+
+const twoDevs = () => ({
+  doc: { version: 2, devices: [
+    { device: "self", x: 0, y: 0, monitors: [{ id: "a", x: 0, y: 0, w: 100, h: 100 }] },
+    { device: "b".repeat(64), x: 100, y: 0, monitors: [{ id: "b", x: 0, y: 0, w: 100, h: 100 }] },
+  ], unplaced: [], unplaced_monitors: [] },
+  detected: [], routes: [{ from: ["self", "a"], to: ["b".repeat(64), "b"], side: "right", start: 0, end: 100 }], conflicts: [],
+});
+
+test("benturan lewat panah ditolak: kembali ke draf valid, tanpa pratinjau", async () => {
+  const m = await boot({ reply: twoDevs() });
+  assert.equal(drawn(m.root).length, 1, "rute dari layout_get digambar");
+  key(card(m.root, "self", "a"), "ArrowRight");
+  assert.equal(card(m.root, "self", "a").getAttribute("data-x"), "0");
+  assert.equal(m.root.querySelector("[data-status]").hasAttribute("data-error"), true);
+  assert.match(statusText(m.root), /Benturan/);
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 0);
+  button(m.root, "apply"); // tombol berlabel
+  assert.equal(button(m.root, "apply").textContent, "Terapkan");
+  m.panel.unmount();
+});
+
+test("Batal mengembalikan susunan aktif dan rute aktif", async () => {
+  const m = await boot({ reply: twoDevs() });
+  key(card(m.root, "self", "a"), "ArrowUp", { shiftKey: true });
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-100");
+  assert.deepEqual(drawn(m.root), [], "draf berubah: segmen menunggu backend");
+  button(m.root, "cancel").click();
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "0");
+  assert.equal(drawn(m.root).length, 1);
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 0, "pratinjau tertunda dibuang");
+  m.panel.unmount();
+});
+
+test("Identifikasi memanggil identify_monitors dan menampilkan jumlah", async () => {
+  const m = await boot({ reply: twoDevs() });
+  button(m.root, "identify").click();
+  await tick();
+  assert.ok(m.ipc.calls().some((c) => c.cmd === "identify_monitors"));
+  assert.match(statusText(m.root), /3 monitor/);
+  m.panel.unmount();
+});
+
+test("galat perintah ditampilkan, tidak dilempar", async () => {
+  const m = await boot({ reply: twoDevs() });
+  const err = { code: "x", message: "Gagal menerapkan." };
+  m.ipc.useFake({ handlers: { layout_apply: () => { throw err; } } });
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(statusText(m.root), "Gagal menerapkan.");
+  assert.deepEqual(m.notes, ["Gagal menerapkan."]);
+  m.panel.unmount();
+});
+
+test("konflik tak dikenal tetap ditampilkan generik; aksesibilitas dasar", async () => {
+  const r = twoDevs();
+  r.conflicts = [{ type: "tipe_baru" }];
+  const m = await boot({ reply: r });
+  assert.equal(conflictsShown(m.root)[0].textContent, "Konflik tata letak: tipe_baru.");
+  assert.equal(m.root.querySelector("[data-status]").getAttribute("aria-live"), "polite");
+  for (const c of cards(m.root)) { assert.equal(c.getAttribute("tabindex"), "0"); assert.ok(c.getAttribute("aria-label")); }
+  m.panel.unmount();
+});
+
+test("label Pengendali dan Offline pada kartu", async () => {
+  const r = twoDevs();
+  const st = clone(readRawFixtures().state);
+  st.me.controller = true; st.controlled_by = null; delete st.layout;
+  st.peers = [{ ...clone(st.peers[0]), id: "b".repeat(64), name: "PC B", online: false }];
+  const m = await boot({ reply: r, state: st });
+  const badges = (dev) => card(m.root, dev, dev === "self" ? "a" : "b").querySelectorAll("[data-badge]").map((b) => b.textContent);
+  assert.deepEqual(badges("self"), ["Pengendali"]);
+  assert.deepEqual(badges("b".repeat(64)), ["Offline"]);
+  m.panel.unmount();
+});
+
+test("baki Belum ditempatkan berisi unplaced dari app_state.json; Tempatkan memindahkan ke devices", async () => {
+  const m = await mountPanel("layout");
+  await tick();
+  m.panel.update(m.raw.state);
+  const L = m.raw.state.layout.doc;
+  assert.deepEqual(m.root.querySelectorAll("[data-unplaced-device]").map((e) => e.getAttribute("data-unplaced-device")), L.unplaced);
+  assert.deepEqual(m.root.querySelectorAll("[data-unplaced-monitor]").map((e) => e.getAttribute("data-unplaced-monitor")), L.unplaced_monitors.map((u) => `${u.device}:${u.id}`));
+  const before = cards(m.root).length;
+  m.root.querySelector("[data-unplaced-monitor]").querySelector("button").click();
+  assert.equal(cards(m.root).length, before + 1);
+  assert.equal(m.root.querySelectorAll("[data-unplaced-monitor]").length, 0);
+  await tick(DEBOUNCE);
+  assert.equal(m.ipc.calls().filter((c) => c.cmd === "layout_preview").length, 1);
+  // perangkat tanpa monitor terdeteksi: tetap di baki, ada pesan galat
+  m.root.querySelector("[data-unplaced-device]").querySelector("button").click();
+  assert.equal(m.root.querySelectorAll("[data-unplaced-device]").length, L.unplaced.length);
+  assert.match(statusText(m.root), /belum terdeteksi/);
+  m.panel.unmount();
+});
+
+test("Tempatkan perangkat: diletakkan di kanan semua monitor, bebas benturan", async () => {
+  const P = "c".repeat(64);
+  const r = twoDevs();
+  r.doc.unplaced = [P];
+  r.detected = [{ device: P, monitors: [{ id: "p1", x: -1920, y: 5, w: 1920, h: 1080, scale_milli: 1000, primary: true }] }];
+  const m = await boot({ reply: r });
+  m.root.querySelector("[data-unplaced-device]").querySelector("button").click();
+  const p1 = card(m.root, P, "p1");
+  assert.equal(p1.getAttribute("data-x"), "200");
+  assert.equal(p1.getAttribute("data-y"), "0");
+  assert.equal(m.root.querySelectorAll("[data-unplaced-device]").length, 0);
+  m.panel.unmount();
+});
+
+// --- Perbaikan 1 (review WS-51): balapan pratinjau, susunan aktif, sibuk, fokus ---
+const B = "b".repeat(64);
+const up = (m) => key(card(m.root, "self", "a"), "ArrowUp");
+const emitPreview = (m, req, routes) => m.ipc.emit(m.ipc.EVENTS.layout_preview, { type: "layout_preview", req, routes, conflicts: [] });
+/** Promise yang diselesaikan dari luar (layout_apply yang menunggu). */
+const deferred = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
+
+test("debounce 100 ms: belum ada pratinjau pada 50 ms, satu setelah 140 ms; dua panah berdekatan = satu pratinjau", async () => {
+  const m = await boot({ reply: twoDevs() });
+  up(m);
+  await tick(50);
+  assert.equal(m.previews.length, 0, "pratinjau ditunda");
+  await tick(90);
+  assert.equal(m.previews.length, 1);
+  up(m);
+  await tick(60);
+  up(m);
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 2, "panah kedua dalam 100 ms menggabungkan pratinjau");
+  assert.equal(m.previews[1].doc.devices[0].y, -30);
+  m.panel.unmount();
+});
+
+test("jawaban req terbaru tiba saat timer draf berikutnya tertunda: dibuang", async () => {
+  const m = await boot({ reply: twoDevs() });
+  up(m);
+  await tick(DEBOUNCE);
+  up(m); // timer baru tertunda; draf sudah berbeda dari yang dipratinjau
+  emitPreview(m, m.previews.at(-1).req, twoDevs().routes);
+  assert.deepEqual(drawn(m.root), [], "rute untuk draf lama tidak digambar");
+  m.panel.unmount();
+});
+
+test("jawaban pratinjau tiba saat drag berlangsung: dibuang", async () => {
+  const m = await boot({ reply: twoDevs() });
+  up(m);
+  await tick(DEBOUNCE);
+  const map = m.root.querySelector("[data-map]");
+  Object.assign(map, { setPointerCapture() {}, hasPointerCapture() { return false; } });
+  card(m.root, "self", "a").dispatch("pointerdown", { pointerId: 1, clientX: 0, clientY: 0, button: 0, preventDefault() {} });
+  emitPreview(m, m.previews.at(-1).req, twoDevs().routes);
+  assert.deepEqual(drawn(m.root), []);
+  m.panel.unmount();
+});
+
+test("pratinjau beredar lalu susunan dimuat ulang dari state: jawaban lama tidak menimpa rute hasil load", async () => {
+  const m = await boot({ reply: twoDevs() });
+  up(m);
+  key(card(m.root, "self", "a"), "ArrowDown"); // netto nol: draf bersih, pratinjau tetap dikirim
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 1);
+  const st = clone(readRawFixtures().state);
+  st.layout = twoDevs(); // layout baru (rute sama, konflik baru) -> load
+  st.layout.conflicts = [{ type: "tipe_baru" }];
+  m.panel.update(st);
+  assert.equal(drawn(m.root).length, 1);
+  emitPreview(m, m.previews[0].req, []);
+  assert.equal(drawn(m.root).length, 1, "jawaban pratinjau lama dibuang setelah load");
+  m.panel.unmount();
+});
+
+test("pratinjau beredar lalu Terapkan: jawaban lama tidak menimpa rute hasil layout_apply", async () => {
+  const m = await boot({ reply: twoDevs(), apply: { ...twoDevs(), conflicts: [] } });
+  up(m);
+  await tick(DEBOUNCE);
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(drawn(m.root).length, 1, "rute hasil apply");
+  emitPreview(m, m.previews[0].req, []);
+  assert.equal(drawn(m.root).length, 1, "jawaban pratinjau lama dibuang");
+  m.panel.unmount();
+});
+
+test("jawaban pratinjau tiba selama layout_apply menunggu: dibuang", async () => {
+  const done = deferred();
+  const m = await boot({ reply: twoDevs(), handlers: { layout_apply: (a) => done.p.then(() => ({ doc: a.doc, routes: [], conflicts: [] })) } });
+  up(m);
+  await tick(DEBOUNCE);
+  button(m.root, "apply").click();
+  emitPreview(m, m.previews[0].req, twoDevs().routes);
+  assert.deepEqual(drawn(m.root), [], "rute pratinjau tidak digambar saat sibuk");
+  done.resolve();
+  await tick();
+  m.panel.unmount();
+});
+
+test("dokumen yang sudah bentrok: Terapkan tidak memanggil layout_apply", async () => {
+  const r = twoDevs();
+  r.doc.devices[1].x = 50;
+  const m = await boot({ reply: r });
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(m.applies.length, 0);
+  assert.match(statusText(m.root), /benturan/);
+  m.panel.unmount();
+});
+
+test("layout state berubah saat draf kotor: draf dipertahankan, Batal kembali ke susunan aktif BARU", async () => {
+  const m = await boot({ reply: twoDevs() });
+  up(m);
+  const st = clone(readRawFixtures().state);
+  st.layout = { ...twoDevs(), routes: [], conflicts: [{ type: "monitor_unplaced", monitor: [B, "b"] }] };
+  st.layout.doc.devices[1].x = 150;
+  st.peers = [{ ...st.peers[0], id: B, online: false }];
+  m.panel.update(st);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10", "draf pengguna tidak ditimpa");
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "100");
+  button(m.root, "cancel").click();
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "0");
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "150", "doc aktif baru");
+  assert.deepEqual(drawn(m.root), [], "rute usang ke peer offline tidak digambar");
+  assert.deepEqual(conflictsShown(m.root).map((e) => e.getAttribute("data-conflict")), ["monitor_unplaced"]);
+  m.panel.unmount();
+});
+
+test("layout_get tiba saat draf kotor: detected tetap tersimpan untuk Tempatkan", async () => {
+  const P = "c".repeat(64);
+  const r = twoDevs();
+  r.doc.unplaced = [P];
+  r.detected = [{ device: P, monitors: [{ id: "p1", x: 0, y: 0, w: 10, h: 10 }] }];
+  const got = deferred();
+  const m = await boot({ reply: r, handlers: { layout_get: () => got.p } });
+  const st = clone(readRawFixtures().state);
+  st.layout = { ...clone(r), detected: undefined };
+  m.panel.update(st); // susunan dari state, tanpa detected
+  up(m);
+  got.resolve(clone(r));
+  await tick();
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10");
+  m.root.querySelector("[data-unplaced-device]").querySelector("button").click();
+  assert.ok(card(m.root, P, "p1"), "detected dari layout_get dipakai");
+  m.panel.unmount();
+});
+
+test("Tempatkan ditolak dan tombolnya nonaktif selama Terapkan berjalan", async () => {
+  const P = "c".repeat(64);
+  const r = twoDevs();
+  r.doc.unplaced = [P];
+  r.detected = [{ device: P, monitors: [{ id: "p", x: 0, y: 0, w: 10, h: 10 }] }];
+  const done = deferred();
+  const m = await boot({ reply: r, handlers: { layout_apply: (a) => done.p.then(() => ({ doc: a.doc, routes: [], conflicts: [] })) } });
+  button(m.root, "apply").click();
+  const place = m.root.querySelector("[data-unplaced-device]").querySelector("button");
+  assert.ok(place.hasAttribute("disabled"), "Tempatkan nonaktif saat sibuk");
+  place.click();
+  assert.equal(card(m.root, P, "p"), undefined, "tidak ditempatkan saat sibuk");
+  done.resolve();
+  await tick();
+  assert.equal(card(m.root, P, "p"), undefined);
+  const after = m.root.querySelector("[data-unplaced-device]").querySelector("button");
+  assert.ok(!after.hasAttribute("disabled"), "aktif lagi setelah Terapkan");
+  after.click();
+  assert.ok(card(m.root, P, "p"));
+  m.panel.unmount();
+});
+
+test("fokus kartu bertahan setelah event layout_preview dan update(state)", async () => {
+  const proto = Element.prototype;
+  const had = Object.hasOwn(proto, "focus");
+  proto.focus = function () { this.ownerDocument.activeElement = this; };
+  try {
+    const m = await boot({ reply: twoDevs() });
+    up(m);
+    assert.equal(m.doc.activeElement, card(m.root, "self", "a"), "panah memfokuskan kartu");
+    await tick(DEBOUNCE);
+    emitPreview(m, m.previews.at(-1).req, twoDevs().routes);
+    assert.equal(drawn(m.root).length, 1);
+    assert.equal(m.doc.activeElement, card(m.root, "self", "a"), "fokus setelah layout_preview");
+    const st = clone(readRawFixtures().state);
+    delete st.layout;
+    m.panel.update(st);
+    assert.equal(m.doc.activeElement, card(m.root, "self", "a"), "fokus setelah update(state)");
+    key(m.doc.activeElement, "ArrowUp"); // panah kedua mengenai kartu yang terfokus
+    assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-20");
+    m.panel.unmount();
+  } finally {
+    if (!had) delete proto.focus;
+  }
+});
+
+// Shim fokus untuk DOM tiruan: focus() menyetel document.activeElement.
+async function withFocus(fn) {
+  const proto = Element.prototype;
+  const had = Object.hasOwn(proto, "focus");
+  proto.focus = function () { this.ownerDocument.activeElement = this; };
+  try { await fn(); } finally { if (!had) delete proto.focus; }
+}
+const P = "c".repeat(64);
+const withUnplaced = () => {
+  const r = twoDevs();
+  r.doc.unplaced = [P];
+  r.doc.unplaced_monitors = [{ device: B, id: "b2" }];
+  r.detected = [{ device: P, monitors: [{ id: "p", x: 0, y: 0, w: 10, h: 10 }] }, { device: B, monitors: [{ id: "b2", x: 100, y: 0, w: 10, h: 10 }] }];
+  return r;
+};
+const placeBtn = (root, sel) => root.querySelector(sel)?.querySelector("button");
+const stateNoLayout = () => { const st = clone(readRawFixtures().state); delete st.layout; return st; };
+
+test("fokus tombol Tempatkan bertahan setelah event layout_preview", () => withFocus(async () => {
+  const m = await boot({ reply: withUnplaced() });
+  up(m);
+  await tick(DEBOUNCE);
+  placeBtn(m.root, "[data-unplaced-device]").focus();
+  emitPreview(m, m.previews.at(-1).req, twoDevs().routes);
+  assert.equal(drawn(m.root).length, 1);
+  assert.equal(m.doc.activeElement, placeBtn(m.root, "[data-unplaced-device]"), "fokus di tombol baris yang sama");
+  m.panel.unmount();
+}));
+
+test("fokus tombol Tempatkan bertahan setelah update(state); baris hilang -> tombol baki pertama, lalu Terapkan", () => withFocus(async () => {
+  const m = await boot({ reply: withUnplaced() });
+  placeBtn(m.root, "[data-unplaced-monitor]").focus();
+  m.panel.update(stateNoLayout());
+  assert.equal(m.doc.activeElement, placeBtn(m.root, "[data-unplaced-monitor]"), "fokus di tombol baris yang sama");
+  const st = stateNoLayout();
+  st.layout = withUnplaced();
+  st.layout.doc.unplaced_monitors = []; // baris monitor yang terfokus hilang
+  m.panel.update(st);
+  assert.equal(m.doc.activeElement, placeBtn(m.root, "[data-unplaced-device]"), "jatuh ke tombol baki pertama");
+  const st2 = clone(st);
+  st2.layout.doc.unplaced = []; // baki kosong
+  m.panel.update(st2);
+  assert.equal(m.doc.activeElement, button(m.root, "apply"), "jatuh ke Terapkan");
+  m.panel.unmount();
+}));
+
+test("Tempatkan lewat keyboard: fokus pindah ke kartu yang baru ditempatkan", () => withFocus(async () => {
+  const m = await boot({ reply: withUnplaced() });
+  const b = placeBtn(m.root, "[data-unplaced-device]");
+  b.focus();
+  b.click();
+  assert.ok(card(m.root, P, "p"), "ditempatkan");
+  assert.equal(m.doc.activeElement, card(m.root, P, "p"), "fokus di kartu baru");
+  key(m.doc.activeElement, "ArrowDown");
+  assert.equal(card(m.root, P, "p").getAttribute("data-y"), "10", "panah menggeser kartu baru");
+  m.panel.unmount();
+}));
+
+const startDragOn = (m, dev, mon) => {
+  const map = m.root.querySelector("[data-map]");
+  Object.assign(map, { setPointerCapture() {}, hasPointerCapture() { return false; }, releasePointerCapture() {} });
+  card(m.root, dev, mon).dispatch("pointerdown", { pointerId: 1, clientX: 0, clientY: 0, button: 0, preventDefault() {} });
+  return map;
+};
+
+test("layout state baru tiba selama drag: drag tidak ditimpa; Batal ke susunan baru", async () => {
+  const m = await boot({ reply: twoDevs() });
+  const map = startDragOn(m, "self", "a");
+  // Sebelum pointermove pertama: draf masih bersih dan tanpa timer; hanya gerbang drag yang menahan load.
+  const st = stateNoLayout();
+  st.layout = twoDevs();
+  st.layout.doc.devices[1].x = 150;
+  m.panel.update(st);
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "100", "draf tidak diganti selama drag");
+  map.dispatch("pointermove", { pointerId: 1, clientX: -200, clientY: 0 });
+  const x = card(m.root, "self", "a").getAttribute("data-x");
+  assert.notEqual(x, "0", "kartu mengikuti drag");
+  m.panel.update({ ...st, layout: { ...st.layout, conflicts: [{ type: "tipe_baru" }] } });
+  assert.equal(card(m.root, "self", "a").getAttribute("data-x"), x, "posisi drag tidak ditimpa");
+  map.dispatch("pointerup", { pointerId: 1 });
+  assert.equal(card(m.root, "self", "a").getAttribute("data-x"), x, "draf = posisi drag");
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "100");
+  button(m.root, "cancel").click();
+  assert.equal(card(m.root, "self", "a").getAttribute("data-x"), "0");
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "150", "susunan aktif baru");
+  m.panel.unmount();
+});
+
+test("klik Tempatkan selama drag ditolak", async () => {
+  const m = await boot({ reply: withUnplaced() });
+  const map = startDragOn(m, "self", "a");
+  placeBtn(m.root, "[data-unplaced-device]").click();
+  assert.equal(card(m.root, P, "p"), undefined, "tidak ditempatkan selama drag");
+  map.dispatch("pointerup", { pointerId: 1 });
+  assert.equal(card(m.root, P, "p"), undefined);
+  assert.ok(m.root.querySelector("[data-unplaced-device]"), "baris baki tetap ada");
+  m.panel.unmount();
+});
+
+test("tanpa akses ke global Tauri dan tanpa fungsi kontak di berkas panel", () => {
+  const src = fs.readFileSync(path.join(UI_DIR, "panels", "layout.js"), "utf8");
+  assert.ok(!src.includes("__TAURI__"));
+  assert.ok(!/contacts/i.test(src));
+  assert.ok(!/from\s+["'][^"']*ipc\.js["']/.test(src), "ipc hanya lewat ctx");
+});
