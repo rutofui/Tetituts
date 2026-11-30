@@ -7,7 +7,9 @@
 //!
 //! `status()`: `post_events` = `CGPreflightPostEventAccess`, `listen_events` = `CGPreflightListenEventAccess`,
 //! `accessibility` = `AXIsProcessTrusted` (Granted/Denied; preflight macOS tidak membedakan NotDetermined);
-//! `local_network`, `bluetooth` = `Unknown`.
+//! `local_network` = `Unknown`; `bluetooth` = `+[CBManager authorization]` (properti kelas macOS 10.15+,
+//! TIDAK memicu dialog): 0 -> `NotDetermined`, 1 (restricted)/2 -> `Denied`, 3 -> `Granted`, lainnya
+//! atau kelas tak ada -> `Unknown` (K-31).
 //! `pasteboard` = `NSPasteboard.generalPasteboard.accessBehavior` (membacanya TIDAK memicu dialog;
 //! rincian/WS-21-A-privasi-pasteboard.md): `Default`/`Ask` -> `NotDetermined` (belum pernah/selalu
 //! bertanya; pengguna harus memilih "Izinkan" di Pengaturan), `AlwaysAllow` -> `Granted`,
@@ -44,6 +46,31 @@ extern "C" {
     fn CGPreflightListenEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
+}
+
+// Hanya menautkan CoreBluetooth agar `CBManager` ada; tak ada simbol C yang dipakai.
+#[link(name = "CoreBluetooth", kind = "framework")]
+extern "C" {}
+
+/// `CBManagerAuthorization` -> `PermState` (murni).
+fn bluetooth_state(raw: isize) -> PermState {
+    match raw {
+        0 => PermState::NotDetermined,
+        1 | 2 => PermState::Denied,
+        3 => PermState::Granted,
+        _ => PermState::Unknown,
+    }
+}
+
+/// Membaca `+[CBManager authorization]` tanpa membuat manajer (tanpa dialog).
+fn bluetooth_authorization() -> PermState {
+    use objc2::runtime::AnyClass;
+    let Some(cls) = AnyClass::get(c"CBManager") else {
+        return PermState::Unknown;
+    };
+    // SAFETY: properti kelas tanpa argumen yang mengembalikan NSInteger (`CBManagerAuthorization`).
+    let raw: isize = unsafe { objc2::msg_send![cls, authorization] };
+    bluetooth_state(raw)
 }
 
 #[repr(C)]
@@ -216,7 +243,7 @@ impl OsPermissions for Os {
             listen_events: state(listen),
             accessibility: state(ax),
             local_network: PermState::Unknown,
-            bluetooth: PermState::Unknown,
+            bluetooth: bluetooth_authorization(),
             // Thread engine tak punya autorelease pool (lihat clipboard.rs).
             pasteboard: autoreleasepool(|_| {
                 pasteboard_state(access_behavior(&NSPasteboard::generalPasteboard()))
@@ -242,7 +269,24 @@ mod tests {
             assert!(matches!(st, PermState::Granted | PermState::Denied));
         }
         assert_eq!(s.local_network, PermState::Unknown);
-        assert_eq!(s.bluetooth, PermState::Unknown);
+        // Nilai bergantung pada TCC mesin; yang dijamin: CBManager ada (macOS ≥ 10.15, minimum
+        // bundel 11.0) sehingga nilainya terbaca, bukan Unknown/NotApplicable, tanpa dialog (C-3).
+        assert!(
+            !matches!(s.bluetooth, PermState::Unknown | PermState::NotApplicable),
+            "{:?}",
+            s.bluetooth
+        );
+        assert_eq!(s.bluetooth, bluetooth_authorization());
+    }
+
+    #[test]
+    fn bluetooth_state_mapping() {
+        assert_eq!(bluetooth_state(0), PermState::NotDetermined);
+        assert_eq!(bluetooth_state(1), PermState::Denied);
+        assert_eq!(bluetooth_state(2), PermState::Denied);
+        assert_eq!(bluetooth_state(3), PermState::Granted);
+        assert_eq!(bluetooth_state(4), PermState::Unknown);
+        assert_eq!(bluetooth_state(-1), PermState::Unknown);
     }
 
     #[test]

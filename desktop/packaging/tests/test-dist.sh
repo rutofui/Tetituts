@@ -133,4 +133,19 @@ if grep -q '^FAIL: broken: cannot read strings' <<<"$out" && ! grep -q '^PASS' <
   pass "control: failing strings -> FAIL, fake binary never executed"
 else fail "control: failing strings not fail-closed (ran: $(cat "$ranlog" 2>/dev/null); out: $out)"; fi
 
+# --- control: strings that exits 0 with NO output must fail closed too (nit-b: mutants G/H) ---
+# Exit status alone is not enough: the /index.html sentinel is what catches an empty listing.
+mkdir -p "$work/emptystrings"
+printf '#!/bin/bash\nexit 0\n' >"$work/emptystrings/strings"; chmod +x "$work/emptystrings/strings"
+rm -f "$ranlog"
+out=$(PATH="$work/emptystrings:$PATH"; check_binary "$fake" broken0 input ui)
+if grep -q '^FAIL: broken0: cannot read strings' <<<"$out" && ! grep -q '^PASS' <<<"$out" && [[ ! -e "$ranlog" ]]; then
+  pass "control: empty strings output (exit 0) -> FAIL in check_binary, fake binary never executed"
+else fail "control: empty strings output not fail-closed in check_binary (ran: $(cat "$ranlog" 2>/dev/null); out: $out)"; fi
+# Same for check_bundle: fresh $work so build-macos-app.sh does not refuse to overwrite; the message must be the strings one.
+out=$(es="$work/emptystrings"; work="$work/ctl-bundle"; mkdir -p "$work"; PATH="$es:$PATH"; check_bundle "$fake")
+if grep -q '^FAIL: bundle: cannot read strings of' <<<"$out" && ! grep -q '^PASS: bundle: bundled executable' <<<"$out"; then
+  pass "control: empty strings output (exit 0) -> FAIL in check_bundle"
+else fail "control: empty strings output not fail-closed in check_bundle (out: $out)"; fi
+
 [[ $fails -eq 0 ]] && echo "ALL PASS" || { echo "$fails FAILED"; exit 1; }

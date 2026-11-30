@@ -192,53 +192,56 @@ Nama area kode di bawah ini menjadi batas kerja. Sol mengunci nama file dan tipe
 
 ## 10. Status pelaksanaan dan bukti lokal
 
-Pengujian memakai Mac Apple Silicon sesuai arahan pengguna. Loopback menggunakan soket TCP dan TLS sungguhan di satu host, dengan pencatatan efek input pada fixture. Bukti Windows dan Linux berasal dari pemeriksaan lintas target atau harness terisolasi. Pengujian fisik lintas OS, multicast LAN, tailnet dua perangkat, dan BLE menunggu lingkungan yang sesuai.
+Ringkasan akhir G-0..G-6. Ini bukan klaim dukungan: tidak ada gerbang fisik (GF-xx) yang lulus, jadi tidak ada OS, peran, fitur, atau rute yang diklaim didukung. Status per sel ada di [docs/matriks-kemampuan.md](docs/matriks-kemampuan.md) (dua bidang: Status kode dan Status gerbang; sumbernya `desktop/support-matrix.json`). Hasil dan sisa pekerjaan per workstream: [docs/laporan-akhir.md](docs/laporan-akhir.md). Bukti uji lokal satu Mac per butir L: [docs/uji-lokal.md](docs/uji-lokal.md). Runbook gerbang fisik: [docs/gerbang/README.md](docs/gerbang/README.md).
 
-| Tiket | Status | Hasil yang tersedia | Bukti yang masih diperlukan |
+Pengujian memakai Mac Apple Silicon sesuai arahan pengguna. Loopback menggunakan soket TCP dan TLS sungguhan di satu host, dengan adaptor palsu untuk efek input bila izin OS tidak tersedia. Bukti Windows dan Linux berasal dari cek silang (`cargo check`) dan harness terisolasi (Docker + Xvfb); aplikasi desktop untuk Windows dan Linux belum pernah dibangun. Pengujian fisik lintas OS, multicast LAN, tailnet dua perangkat, dan BLE nyata menunggu lingkungan yang sesuai.
+
+| Gelombang | Isi | Titik tetap | Status |
 |---|---|---|---|
-| F01 | Lulus untuk fondasi awal | Paket Cargo, antarmuka komponen inti, dan perintah uji yang dapat diulang | Protokol pesan dan proses desktop ditetapkan saat mengintegrasikan I01 |
-| F02 | Parsial | Mac arm64 terinventarisasi. Tailscale lokal berjalan. Windows dapat diperiksa silang melalui target Rust | Windows/Linux fisik, tailnet uji dua jaringan, pasangan BLE, serta identitas signing |
-| P01 | Lulus untuk unit | Izin sesi, urutan event, heartbeat, penghentian dan cleanup. Uji regresi mencakup kegagalan kirim press/release | Integrasikan penjadwalan tenggat dan cleanup ke adaptor OS pada I01 |
-| P02 | Lulus untuk unit | Geometri deterministik, layar offline, tepi parsial, dan monitor mirror | Sambungkan representasi layar OS dan filter per adaptor pada U01 |
-| P03 | Parsial | Adaptor Quartz penerima terhubung ke runtime. Uji terisolasi memeriksa izin dan rilis hanya untuk tombol yang dikirim sesi. Prototipe capture masih listen-only | Verifikasi input pada aplikasi tujuan dengan izin aktif. Buktikan capture eksklusif dan pemulihan setelah izin berubah |
-| P04 | Parsial | Adaptor penerima Win32 terhubung pada target Windows. Pemeriksaan metadata lintas target dan uji terbatas untuk HID, scroll dan rilis lulus | Jalankan build penuh pada Windows, buktikan mixed DPI, capture, pengiriman input, dan UIPI |
-| P05a, P05b | Parsial | Adaptor penerima XTEST/XKB terhubung pada target Linux. Prototipe inventaris portal lulus tujuh skenario mock. Adaptor X11 menolak XWayland | Buktikan capture dan injeksi pada X11 serta kedua peran Wayland. Uji apakah server X11 yang tersendat mengganggu tenggat penghentian |
-| P08 | Parsial | Editor fixture interaktif tersedia. Uji Node mencakup geometri, batas snap, dan pembatalan pointer capture | Uji interaksi langsung di browser dan integrasi inti pada U01 |
-| N01 | Parsial | Mutual TLS 1.3, protokol kendali bertipe, heartbeat, penghentian yang membuang antrean, dan pengikatan kanal data ke sesi serta tawaran. Uji dua endpoint loopback lulus | Listener banyak peer serta pengujian gangguan jaringan dan input fisik |
-| N02, U02 | Parsial | Panel desktop menyediakan identitas melalui penyimpanan kredensial OS, pertukaran sertifikat publik, verifikasi SHA-256 penuh, persetujuan per sesi, dan penghentian kendali | Uji penyimpanan dan pairing di ketiga OS. Tambahkan profil peer yang dapat disimpan dan dicabut |
-| N03, N04 | Parsial | Aplikasi menyediakan pilihan mDNS lokal aktif sesuai pilihan pengguna dan koneksi IP/hostname. Runbook tailnet memakai alamat numerik atau MagicDNS | Uji multicast aktual dan dua perangkat Tailscale pada jalur langsung serta relay. Penemuan tetap menghasilkan alamat calon |
-| T01, T02 | Parsial | Staging terisolasi, SHA-256, publikasi atomik tanpa overwrite pada Mac/Linux, dan kanal transfer terikat teruji di loopback. Resume berlaku pada transaksi dalam proses yang sama | Penawaran dan persetujuan file di UI, receiver Windows, resume setelah restart, disk penuh, serta transfer fisik |
-| C01 | Parsial | Status clipboard teks melindungi salinan baru dan pilihan tujuan dari tawaran lama. Uji regresi menutup kehilangan tawaran baru dan pencabutan izin | Integrasikan clipboard OS dan transport dua arah |
-| B01 | Parsial | Antrean fanout memilih tujuan berdasarkan grant, membatasi kapasitas, dan melepaskan target lambat tanpa mengirim input tertunda | Integrasikan banyak sesi desktop, pemetaan posisi per target, dan uji grup pada perangkat fisik |
-| D03 | Parsial | Codec fragmen BLE membatasi panjang dan urutan, mengirim fragmen secara bertahap, dan teruji di memori | Adaptor GATT, autentikasi aplikasi, dan uji Bluetooth fisik tanpa jalur IP |
-| I01 | Parsial, menunggu verifikasi fisik | Aplikasi terhubung ke runtime dan adaptor penerima. Pengendali memakai area uji yang harus tetap fokus. Uji TLS, replay, timeout, dan pelepasan pada fixture lulus | Pengiriman input nyata pada dua PC beda OS dan pengujian izin serta kegagalan jaringan |
-| U01 | Parsial | Editor mendapat monitor nyata melalui IPC, menyimpan posisi kelompok lokal, dan menyediakan nomor monitor melalui overlay sementara. Perintah **Identifikasi** berhasil pada satu monitor Mac | Uji overlay pada beberapa monitor nyata, perangkat tujuan, dan perubahan monitor otomatis |
-| R01 | Parsial | Bundle macOS ad-hoc lokal dapat dibuat tanpa menimpa hasil sebelumnya serta lolos pemeriksaan signature | Signing distribusi, notarization, installer Windows/Linux, dan pengujian instalasi serta upgrade |
+| G-0, G-0b | Kerangka paket inti, tipe dan kontrak antar-modul, prosedur perubahan kontrak | tag `kontrak-beku` | Selesai; rincian di `docs/laporan-akhir.md` |
+| G-1, G-2 | Modul inti (lease, sesi kendali, transfer, tata letak, penemuan, transport, engine), adaptor macOS, kerangka aplikasi desktop, bundel macOS | dokumen kontrak `docs/kontrak/` | Selesai menurut tes otomatis; rincian di `docs/laporan-akhir.md` |
+| G-3 | Berbagi clipboard dan berkas, UI panel, engine terpasang ke desktop | tag `gelombang-3-lulus` | Selesai menurut tes otomatis; rincian di `docs/laporan-akhir.md` |
+| G-4 | Verifikasi lokal satu Mac (WS-60) | tag `gelombang-4-lulus` | Parsial: lihat butir L di bawah. DS-L belum tercapai |
+| G-5 | Kode Windows, Linux X11/Wayland, BLE, spike drag native, distribusi dan CI | tag `gelombang-5-lulus` | Kode ditulis dan cek silang lulus; tidak ada yang dijalankan di OS targetnya. Spike drag: BERHENTI (WS-75), WS-76 tidak dijalankan. Bundler Tauri dan CI tertulis, belum pernah dijalankan |
+| G-6 | Rekonsiliasi matriks, dokumen gerbang dan kontrak, laporan akhir (WS-80) | `docs/laporan-akhir.md` | Matriks direkonsiliasi (lihat matriks); laporan akhir di `docs/laporan-akhir.md` |
 
-P06, P07, dan D02 memerlukan bukti perangkat. T03, D01, U03, I02, I03, R02 dan R03 mengikuti dependensi pada bagian 9. Gerbang rilis tetap terbuka.
+Butir L (sumber: `docs/uji-lokal.md`; status hanya `lulus`, `gagal`, `terblokir-manusia (H-n)`, `ditunda (Q-n)`, `belum dikerjakan`):
+
+| Butir | Status | Catatan |
+|---|---|---|
+| L-01, L-02, L-07, L-10, L-13, L-14 | `lulus` | Diukur WS-60 pada commit 5f8d14d, lalu diulang WS-80 pada pohon WS-80 (V2; regresi penuh, `freeze.sh`, `latency.sh` termasuk `--under-load`, `big-transfer.sh`, `tailscale-local.sh`, `pair-restart.sh`; lihat `docs/laporan-akhir.md`). H-3b hanya untuk butir manual |
+| L-03 | `terblokir-manusia (H-3)` | Bagian otomatis (22 tes `engine_pairing`, `pair-restart.sh` sekali di WS-80 V2) lulus; bagian UI menunggu manusia |
+| L-04 | `terblokir-manusia (H-1a, H-1b)` | Identitas "Tetituts Local Dev" belum ada |
+| L-05, L-06 | `terblokir-manusia (H-1a, H-1b, H-3)` | Capture dan rantai keyboard butuh izin dan manusia |
+| L-08, L-11, L-15 | `terblokir-manusia (H-3, H-1b)` | Butuh bundel berjalan dan manusia |
+| L-09 | `terblokir-manusia (H-1b)` | Pasteboard umum menunggu izin |
+| L-12 | `terblokir-manusia (H-1b)` | Dua instans mDNS nyata menunggu izin Jaringan Lokal |
+| L-16 | lihat `docs/laporan-akhir.md` | Bukti cek silang di laporan WS-70, WS-71, WS-72, WS-74 |
+| L-17 | lihat `docs/laporan-akhir.md` | Matriks direkonsiliasi dengan bukti; UI melabeli fitur macOS "belum terverifikasi", Windows/Linux/BLE "belum pernah dibangun untuk OS ini", drag native "belum tersedia" |
+| L-18 | `terblokir-manusia (H-1a, H-1b, H-4)` | Keputusan bawaan spike drag: BERHENTI (`docs/spike-drag-macos.md`) |
+
+Butir yang `terblokir-manusia` dan jalur macOS-nya berubah sejak G-4 juga membutuhkan H-3b setelah langkah H terkait dikerjakan. Q-9 dijawab (a), diperlakukan (b) karena WS-75 berhenti; Q-10 dijawab (b): minimal satu arah drag native lintas OS wajib lulus GF-DRAG sebelum rilis ke orang lain; karena WS-75 BERHENTI, drag native `belum dikerjakan` di semua OS dan rilis ke orang lain tertahan. Zona drop hanyalah pengganti sementara.
 
 ### Uji lokal yang dapat diulang
 
 ```sh
-rtk cargo test --all-targets --locked
-rtk proxy cargo clippy --all-targets --locked -- -D warnings
-rtk proxy node --test prototypes/layout-editor/*.test.js
-rtk proxy cargo test --locked --manifest-path desktop/Cargo.toml
-rtk proxy sh prototypes/linux/test_probe.sh
-rtk proxy swift build --package-path prototypes/macos
-rtk proxy swift run --package-path prototypes/macos MacProbe status
-rtk proxy cargo check --locked --manifest-path prototypes/windows/Cargo.toml --target x86_64-pc-windows-gnu
-rtk proxy cargo test --locked --manifest-path prototypes/windows/Cargo.toml
+cargo test --all-targets --locked -- --test-threads=1
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
+node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
+sh prototypes/linux/test_probe.sh
+swift build --package-path prototypes/macos
+swift run --package-path prototypes/macos MacProbe status
+cargo check --locked --manifest-path prototypes/windows/Cargo.toml --target x86_64-pc-windows-gnu
+cargo test --locked --manifest-path prototypes/windows/Cargo.toml
 ```
 
-Editor simulasi dapat dibuka dari `prototypes/layout-editor/index.html`. Prosedur uji native dan batasannya ada di README masing-masing prototipe.
+Daftar lengkap ("Perintah verifikasi menyeluruh") ada di plan eksekusi; di README akar ada perintah untuk paket platform. Editor tata letak kini panel ES module di `desktop/ui/panels/layout.js` (halaman masuk `desktop/ui/index.html`), diuji oleh `desktop/ui-tests/layout.test.mjs` dan `geometry.test.mjs`. Prosedur uji native dan batasannya ada di README masing-masing prototipe.
 
 Jalankan aplikasi desktop lokal dari folder proyek.
 
 ```sh
-rtk proxy cargo run --locked --manifest-path desktop/Cargo.toml
+cargo run --locked --manifest-path desktop/Cargo.toml
 ```
 
 Pada build lokal, **Muat ulang monitor** membaca ulang monitor yang tersedia. Seret kelompok monitor dan klik **Terapkan** untuk menyimpan posisinya pada peta Tetituts. Posisi layar di pengaturan sistem operasi diatur melalui pengaturan OS.
-
-Pada panel **Koneksi perangkat**, kedua PC membuat atau membaca identitas lokal dan menukar sertifikat publik. Verifikasi SHA-256 penuh melalui jalur tepercaya sebelum memilih **Terima kendali** di penerima dan **Hubungkan** di pengendali. Penerima memilih alamat IP dan port yang didengarkan. Pengendali dapat memakai IP atau hostname dengan port bawaan `24832`. Kendali uji aktif saat area input pada pengendali fokus. Escape, kehilangan fokus, atau **Hentikan** mengakhiri sesi. [Prosedur Tailscale](desktop/TAILSCALE.md) · [Pembuatan bundle lokal](desktop/packaging/README.md)

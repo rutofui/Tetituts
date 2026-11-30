@@ -130,7 +130,7 @@ pub fn set_io_timeout(&mut self, timeout: Duration) -> io::Result<()>; // putara
   terikat koneksi hanya memegang `Weak`; begitu token umur hilang, I/O gagal
   `BrokenPipe` dan pengikatan baru dengan binding itu gagal, juga setelah peer
   yang sama tersambung ulang (binding sesi baru berhasil).
-- `bind_data` lama tetap ada dengan perilaku sama sampai WS-80.
+- `bind_data` lama (tanpa `ControlBinding` dan tawaran) dihapus di WS-80 (G-6); satu-satunya pengikat kanal data adalah `bind_data_with` (nama tidak diganti). `Credentials::{connect,accept}` tetap ada sebagai infrastruktur tes, bukan jalur produksi.
 - `set_io_timeout` (ditambahkan putaran 1 review WS-04, aditif): mengganti
   tenggat I/O per frame untuk operasi berikutnya (tenggat dihitung ulang di awal
   tiap baca/tulis frame); nol ditolak `InvalidInput`. Sejak putaran 2 (B-2) koneksi
@@ -330,7 +330,7 @@ dicatat saat penyalinan diputuskan sesuai perilaku pembaca nyata
 | Butir | Keputusan |
 |---|---|
 | B-1 arah kanal data | Opsi (a), tanpa API baru: dok K-4 `HookCtx::data_dialer` dipertegas, `Some` **jika dan hanya jika** perangkat ini klien TLS koneksi kendali hidup untuk `peer` (D-13; dua pengendali: sisi klien koneksi yang dipertahankan D-06); rute tak tersedia ditandai `DataDialer::open` yang gagal, bukan `None`. Predikat arah = `cx.data_dialer(peer).is_some()` ("sisi ini pembuka untuk `peer`"), bukan `is_controller()`. `kait.md` dikoreksi; kait acuan memakai helper `opens_data`; tes `kait::dua_pengendali_server_tls_menerima_koneksi_data` (C→D dan D→C, D pengendali tetap server TLS kendali; gagal dengan kode lama: `no_dialer` + `reject_direction`) dan `kait::koneksi_data_masuk_di_klien_tls_kendali_ditolak_reject_direction`. **Kewajiban WS-30:** `HookHost::data_dialer` mematuhi semantik ini. |
-| B-2a anggaran 2 detik | SATU tenggat penyiapan 2 detik dari `accept`/`connect` sampai `bind_data_with` selesai (lihat "K-3 tautan"). Transport G-0 masih me-restart tenggat per frame (terburuk ≈ 4 × 2 detik per sisi): celah sementara, **kewajiban WS-10** beserta tesnya. Klaim "bind dihitung di dalam 2 s" dihapus. `set_io_timeout` kini menolak koneksi data belum terikat (`InvalidInput`) dan koneksi gagal (`BrokenPipe`); diuji di `transport::tests::set_io_timeout_rejects_zero_and_replaces_the_deadline_per_frame`. |
+| B-2a anggaran 2 detik | SATU tenggat penyiapan 2 detik dari `accept`/`connect` sampai `bind_data_with` selesai (lihat "K-3 tautan"). Transport G-0 sempat me-restart tenggat per frame (terburuk ≈ 4 × 2 detik per sisi); celah itu SUDAH ditutup WS-10 (satu tenggat absolut, tes `transport::tests::{acceptor,dialer}_setup_budget_*`; lihat "K-3 tautan"). Klaim "bind dihitung di dalam 2 s" dihapus. `set_io_timeout` kini menolak koneksi data belum terikat (`InvalidInput`) dan koneksi gagal (`BrokenPipe`); diuji di `transport::tests::set_io_timeout_rejects_zero_and_replaces_the_deadline_per_frame`. |
 | B-2b batas pekerja bind | Pemilik: kait WS-31, bukan slot engine. ≤ 8 bind serentak; penuh → koneksi ditutup, log `bind_full`, tawaran tetap sah. Kalimat "dihitung dalam batas pekerja jabat tangan masuk D-06" dihapus. Kait acuan menerapkan `MAX_BINDS = 8`; **tes `bind_full` kewajiban WS-31**. |
 | m-1 keadilan parkir | Kait acuan: `MAX_PARKED_PER_PEER = 4` + `MAX_PARKED_TOTAL = 16`; `on_peer_gone(peer)` hanya membuang milik peer itu; jawaban menolak men-drop koneksi terparkir `(offer, peer)` (`park_declined_dropped`). **Tes khusus dua perilaku terakhir kewajiban WS-31.** |
 | m-2 kewajiban tak teruji | Tes `kait::dial_early_tenggat_io_penerima_diganti_setelah_terikat` (gagal `WouldBlock` tanpa `set_io_timeout` di sisi penerima-koneksi) dan `kait::parkir_kedaluwarsa_ttl_menutup_koneksi_tanpa_berkas` (TTL 5 s → `park_expired`, tidak ada berkas terbit). |
@@ -387,3 +387,24 @@ Catatan:
   berhasil bila bukan Manual (hasil penemuan LAN/Tailscale/BLE). Bukan niat
   pengguna; tidak dihitung dalam batas 8 Manual dan UI tidak menampilkannya
   sebagai alamat Manual (hitung `addresses` tanpa awalan `last:`).
+
+### ERATA K-2: pelanggaran `origin`/`explicit` ditolak, koneksi tidak ditutup (WS-80 Perbaikan 1, C-9)
+
+Plan (aturan otorisasi K-2) menulis: peer yang bukan pengendali tidak boleh mengirim
+`origin` selain dirinya atau `ClipOffer { explicit: true }`; "pelanggaran menutup
+koneksi". Perilaku yang dikirim (dan yang mengikat sampai kontrak `HookCtx` diubah):
+
+- `ClipOffer` dari peer yang bukan `Role::Controller` (termasuk `origin` asing atau
+  `explicit: true`) **ditolak per pesan**: `ClipResult { applied: false }`, staging berkas
+  tawaran itu dibatalkan, clipboard tidak disentuh (`src/clip_sync.rs` `handle_offer`;
+  tes `ordinary_peer_cannot_forge_origin_or_explicit`). `origin` tetap tidak pernah
+  dipakai untuk keputusan kepercayaan.
+- `TransferOffer` dengan `origin.id != peer` dari non-pengendali menghasilkan
+  `Effect::CloseConnection { why: "transfer_origin_spoofed" }`, yang oleh
+  `src/engine/sharing/xfer.rs` diterjemahkan menjadi `EngineEvent::Notice`
+  (`transfer_protocol_violation`); koneksi **tidak** ditutup.
+- Alasan: `HookCtx` (`src/engine/api.rs`, kontrak beku) tidak punya operasi penutup
+  koneksi, dan WS-80 tidak menambah fitur. Menutup koneksi membutuhkan KONTRAK baru
+  (mis. `HookCtx::close(peer, why)`) yang diputuskan konduktor di luar G-6.
+- Dampak: peer tepercaya yang nakal tidak diputus, tetapi tidak bisa menulis clipboard
+  atau memulai transfer atas nama pihak lain. Tercatat di `docs/laporan-akhir.md` bagian 7.

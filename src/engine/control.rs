@@ -525,8 +525,9 @@ pub(crate) enum LatencyEvent {
 }
 
 /// Berkas log `(lease, n/seq, cap waktu ns)` (K-9 `TETITUTS_LATENCY_LOG`).
-/// Ditulis dari thread pengendali dan tujuan (kunci internal; penulisan
-/// ber-buffer, tidak memblokir jalur panas lebih dari satu `write` ke buffer).
+/// Ditulis dari thread pengendali dan tujuan (kunci internal). Tiap baris di-flush
+/// seketika (K-17): proses bisa berhenti kapan saja (idle, SIGTERM) tanpa menahan
+/// baris di buffer; harganya satu `write` per catatan, dan log ini hanya ada di dev-hooks.
 /// Cap waktu = jam monotonik sistem yang sama lintas proses ([`host_monotonic_ns`]).
 pub(crate) struct LatencyLog {
     inner: Mutex<LogInner>,
@@ -534,11 +535,7 @@ pub(crate) struct LatencyLog {
 
 struct LogInner {
     out: BufWriter<File>,
-    flushed: Instant,
 }
-
-/// Selang flush maksimum untuk catatan jalur panas (`InputIn`, `Dispatched`).
-const LOG_FLUSH: Duration = Duration::from_millis(100);
 
 impl LatencyEvent {
     fn name(self) -> &'static str {
@@ -563,7 +560,6 @@ impl LatencyLog {
         Ok(LatencyLog {
             inner: Mutex::new(LogInner {
                 out: BufWriter::new(file),
-                flushed: Instant::now(),
             }),
         })
     }
@@ -582,11 +578,7 @@ impl LatencyLog {
             }
             None => writeln!(g.out, "{ns} - {name} {n}"),
         };
-        let hot = matches!(event, LatencyEvent::InputIn | LatencyEvent::Dispatched);
-        if !hot || g.flushed.elapsed() >= LOG_FLUSH {
-            let _ = g.out.flush();
-            g.flushed = Instant::now();
-        }
+        let _ = g.out.flush();
     }
 
     /// Cap waktu ns untuk satu catatan: [`host_monotonic_ns`].
@@ -634,6 +626,33 @@ pub fn host_monotonic_ns() -> u64 {
 const CAPTURE_QUEUE: usize = 1024;
 /// Selang pengecekan bendera henti jembatan capture.
 const BRIDGE_POLL: Duration = Duration::from_millis(100);
+
+/// Jembatan `Captured` -> `CtlIn::Captured` sampai `stop`, `Stopped`, atau kanal putus.
+fn bridge(rx: &Receiver<Captured>, stop: &AtomicBool, me: &Sender<CtlIn>) {
+    loop {
+        match rx.recv_timeout(BRIDGE_POLL) {
+            Ok(c) => {
+                let last = matches!(c, Captured::Stopped(_));
+                if stop.load(Ordering::Acquire) || me.send(CtlIn::Captured(c)).is_err() || last {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                // Sumber mati tanpa `Stopped` (utas capture panik) dan bukan karena kita:
+                // perlakukan sebagai Fatal agar router kembali Local dan sumber dimulai ulang.
+                if !stop.load(Ordering::Acquire) {
+                    let _ = me.send(CtlIn::Captured(Captured::Stopped(StopReason::Fatal)));
+                }
+                return;
+            }
+        }
+    }
+}
 
 /// Pembaca "tuts tertahan" saat sumber belum/tidak hidup: tidak pernah menahan.
 struct NoHeld;
@@ -979,25 +998,8 @@ impl Ctl {
                 let started = lock(&source).start(tx);
                 match started {
                     Ok(cap) => {
-                        if me.send(CtlIn::SourceReady(Ok(cap))).is_err() {
-                            return;
-                        }
-                        loop {
-                            match rx.recv_timeout(BRIDGE_POLL) {
-                                Ok(c) => {
-                                    if stop.load(Ordering::Acquire)
-                                        || me.send(CtlIn::Captured(c)).is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                Err(RecvTimeoutError::Timeout) => {
-                                    if stop.load(Ordering::Acquire) {
-                                        return;
-                                    }
-                                }
-                                Err(RecvTimeoutError::Disconnected) => return,
-                            }
+                        if me.send(CtlIn::SourceReady(Ok(cap))).is_ok() {
+                            bridge(&rx, &stop, &me);
                         }
                     }
                     Err(e) => {
@@ -1049,10 +1051,11 @@ impl Ctl {
                 lat(&self.latency, None, LatencyEvent::InputIn, self.inputs);
             }
             Captured::Stopped(why) => {
+                // Bendera jembatan dulu: `cap.stop()` menjatuhkan pengirim.
+                self.stop_bridge();
                 if let Some(cap) = self.capture.take() {
                     cap.stop();
                 }
-                self.stop_bridge();
                 self.ev.ctl(CtlEvent::Source(SourceState::Stopped(why)));
             }
             _ => {}
@@ -2904,12 +2907,17 @@ mod tests {
         let log = LatencyLog::open(&path).unwrap();
         log.record(Some([0xab; 16]), LatencyEvent::Granted, 7);
         log.record(None, LatencyEvent::FocusLocal, 0);
+        // Catatan jalur panas juga terbaca seketika (K-17): tanpa flush selang/idle.
+        log.record(None, LatencyEvent::InputIn, 1);
+        log.record(Some([0xcd; 16]), LatencyEvent::Dispatched, 2);
         let text = std::fs::read_to_string(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         let lines: Vec<&str> = text.lines().collect();
-        assert_eq!(lines.len(), 2);
+        assert_eq!(lines.len(), 4);
         assert!(lines[0].ends_with(&format!("{} granted 7", "ab".repeat(16))));
         assert!(lines[1].ends_with(" - focus_local 0"));
+        assert!(lines[2].ends_with(" - input_in 1"));
+        assert!(lines[3].ends_with(&format!("{} dispatched 2", "cd".repeat(16))));
         assert!(LatencyLog::now_ns() > 0);
     }
 
@@ -2952,5 +2960,137 @@ mod tests {
         ctl.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(2));
         assert!(!ctl.handle().controller(CtlCmd::ReturnLocal));
+    }
+
+    /// Sumber uji: menyimpan pengirim agar tes dapat menjatuhkannya (utas capture mati).
+    type TxSlot = Arc<Mutex<Option<mpsc::SyncSender<Captured>>>>;
+    struct DyingSource(TxSlot);
+    struct NopControl;
+    impl crate::ports::InputSource for DyingSource {
+        fn caps(&self) -> SourceCaps {
+            SourceCaps {
+                pointer_observe: true,
+                barriers: false,
+            }
+        }
+        fn start(
+            &mut self,
+            events: mpsc::SyncSender<Captured>,
+        ) -> io::Result<Box<dyn CaptureControl>> {
+            *self.0.lock().unwrap() = Some(events);
+            Ok(Box::new(NopControl))
+        }
+    }
+    impl CaptureControl for NopControl {
+        fn set_mode(&self, _: CaptureMode) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_barriers(&self, _: u32, _: &[crate::ports::Barrier]) -> io::Result<()> {
+            Ok(())
+        }
+        fn release(&self, _: Option<u64>, _: Option<(i32, i32)>) -> io::Result<()> {
+            Ok(())
+        }
+        fn warp(&self, _: i32, _: i32) -> io::Result<()> {
+            Ok(())
+        }
+        fn any_held(&self) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn set_chord(&self, _: &Chord) -> io::Result<()> {
+            Ok(())
+        }
+        fn set_watchdog(&self, _: Option<Duration>) -> io::Result<()> {
+            Ok(())
+        }
+        fn stop(self: Box<Self>) {}
+    }
+
+    fn spawn_dying() -> (Control, mpsc::Receiver<Ev>, TxSlot) {
+        let (ev, rx) = EvTx::channel();
+        let slot: TxSlot = Arc::default();
+        let (sink, _h) = RecordingSink::pair();
+        let ctl = Control::spawn(ControlInit {
+            self_id: HOST,
+            sink: Box::new(sink),
+            source: Box::new(DyingSource(slot.clone())),
+            local_monitors: vec![info("a0", 0, 0, 1920, 1080, true)],
+            chord: Chord::default(),
+            watchdog: None,
+            latency: None,
+            start_source: true,
+            ev,
+        })
+        .unwrap();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ev::Ctl(CtlEvent::Source(SourceState::Started(_)))) => break,
+                Ok(_) => {}
+                Err(e) => panic!("sumber tidak mulai: {e:?}"),
+            }
+        }
+        (ctl, rx, slot)
+    }
+
+    /// R-2: kanal capture putus tanpa `Stopped` dan tanpa permintaan stop (utas capture
+    /// panik) diperlakukan sebagai `Stopped(Fatal)`.
+    #[test]
+    fn capture_channel_dropped_without_stop_is_fatal() {
+        let (mut ctl, rx, slot) = spawn_dying();
+        drop(slot.lock().unwrap().take());
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ev::Ctl(CtlEvent::Source(SourceState::Stopped(why)))) => {
+                    assert_eq!(why, StopReason::Fatal);
+                    break;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("Stopped(Fatal) tidak datang: {e:?}"),
+            }
+        }
+        ctl.shutdown();
+    }
+
+    /// C-7: kanal putus setelah stop yang diminta tidak mengirim apa pun; tanpa stop = Fatal.
+    /// (Lewat aktor, `capture == None` menyembunyikan kiriman palsu; di sini langsung.)
+    #[test]
+    fn bridge_disconnect_is_fatal_only_without_stop() {
+        for (stopped, want_fatal) in [(true, false), (false, true)] {
+            let (tx, rx) = mpsc::sync_channel::<Captured>(1);
+            let (me, got) = mpsc::channel();
+            drop(tx);
+            bridge(&rx, &AtomicBool::new(stopped), &me);
+            let fatal = matches!(
+                got.try_recv(),
+                Ok(CtlIn::Captured(Captured::Stopped(StopReason::Fatal)))
+            );
+            assert_eq!(fatal, want_fatal, "stop={stopped}");
+            assert!(got.try_recv().is_err());
+        }
+    }
+
+    /// R-2: stop yang diminta (matikan pengendali) tidak memicu jalur fatal.
+    #[test]
+    fn requested_source_stop_is_not_fatal() {
+        let (mut ctl, rx, slot) = spawn_dying();
+        assert!(ctl.handle().controller(CtlCmd::SetController(false)));
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(Ev::Ctl(CtlEvent::Source(SourceState::Off))) => break,
+                Ok(Ev::Ctl(CtlEvent::Source(SourceState::Stopped(_)))) => {
+                    panic!("stop yang diminta dilaporkan sebagai Stopped")
+                }
+                Ok(_) => {}
+                Err(e) => panic!("Off tidak datang: {e:?}"),
+            }
+        }
+        drop(slot.lock().unwrap().take()); // sumber menjatuhkan pengirim setelah stop
+        let quiet = Instant::now() + Duration::from_millis(400);
+        while let Some(left) = quiet.checked_duration_since(Instant::now()) {
+            if let Ok(Ev::Ctl(CtlEvent::Source(SourceState::Stopped(_)))) = rx.recv_timeout(left) {
+                panic!("Stopped palsu setelah stop yang diminta");
+            }
+        }
+        ctl.shutdown();
     }
 }

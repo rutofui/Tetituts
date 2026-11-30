@@ -383,7 +383,9 @@ pub struct ClipCaps {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ClipMeta {
     pub token: u64,
-    /// `None` = clipboard kosong ATAU jenis tidak didukung (gambar, RTF saja):
+    /// `None` = clipboard kosong ATAU jenis tidak didukung (mis. gambar saja;
+    /// RTF tidak termasuk: adaptor macOS melaporkannya sebagai `Text` karena macOS
+    /// menyediakan teks polos):
     /// tidak diumumkan, tetapi token tetap berubah sehingga "salinan lokal baru"
     /// membatalkan penerapan (D-12). Bila teks dan berkas ada bersamaan (Finder),
     /// `Files` didahulukan atas `Text`. `Some(Text { bytes: 0 })` BUKAN "teks

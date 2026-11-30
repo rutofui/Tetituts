@@ -52,7 +52,7 @@ Butir gerbang (di lembar hasil) hanya salah satu dari:
 | `ditunda (Q-n)` | Pengguna memilih menunda. |
 | `belum dikerjakan` | Belum ada kode atau belum dijalankan. |
 
-Baris matriks punya dua kolom status (format lengkap di [../matriks-kemampuan.md](../matriks-kemampuan.md), "Format kolom status"): **Status kode** (`terverifikasi-lokal`, `aplikasi-terkompilasi`, `adaptor-terkompilasi`, `belum dikompilasi`, `belum dikerjakan`, atau `—` = belum direkonsiliasi; diisi WS-80) dan **Status gerbang** (`menunggu-gerbang` atau `lulus-gerbang <ID> <YYYY-MM-DD>`; diisi penguji gerbang). Tidak ada nilai lain (kecuali masa peralihan sampai WS-80, lihat matriks "Peralihan sampai WS-80").
+Baris matriks punya dua kolom status (format lengkap di [../matriks-kemampuan.md](../matriks-kemampuan.md), "Format kolom status"): **Status kode** (`terverifikasi-lokal`, `aplikasi-terkompilasi`, `adaptor-terkompilasi`, `belum dikompilasi`, `belum dikerjakan`; diisi WS-80 dengan bukti) dan **Status gerbang** (`menunggu-gerbang` atau `lulus-gerbang <ID> <YYYY-MM-DD>`; diisi penguji gerbang). Tidak ada nilai lain. `desktop/support-matrix.json` sudah memakai dua bidang `code_status` dan `gate_status` (rekonsiliasi WS-80; lihat matriks "Format kolom status").
 
 ## Aturan klaim
 
@@ -96,6 +96,6 @@ Baris "Kompatibilitas" plan terpenuhi hanya bila kesembilan baris `lulus` untuk 
 
 1. Jalankan runbook di perangkat nyata, isi **Lembar hasil** di berkas runbook: tanggal, commit, OS+versi tiap perangkat, rute, hasil per langkah, bukti/log.
 2. Beri status butir gerbang dari taksonomi di atas. Tanpa bukti, jangan isi `lulus`.
-3. Bila gerbang lulus, untuk tiap sel/baris yang ditutupnya (dan hanya bila semua gerbang penutupnya sudah lulus): kolom **Status gerbang** diganti `lulus-gerbang <ID> <YYYY-MM-DD>`, kolom **Status kode** tidak diubah, kolom **Bukti** ditambah jalur lembar hasil. Ubah `docs/matriks-kemampuan.md` **dan** `desktop/support-matrix.json` pada commit yang sama. Sampai WS-80 menerapkan dua bidang di JSON (kewajiban di papan), jangan menulis nilai `lulus-gerbang` ke bidang tunggal `status`; catat hasil di lembar hasil dan serahkan ke WS-80. UI membaca JSON untuk melabeli fitur yang belum terverifikasi.
+3. Bila gerbang lulus, untuk tiap sel/baris yang ditutupnya (dan hanya bila semua gerbang penutupnya sudah lulus): kolom **Status gerbang** diganti `lulus-gerbang <ID> <YYYY-MM-DD>`, kolom **Status kode** tidak diubah, kolom **Bukti** ditambah jalur lembar hasil. Ubah `docs/matriks-kemampuan.md` **dan** `desktop/support-matrix.json` pada commit yang sama. Tulis `lulus-gerbang <ID> <tanggal>` hanya ke bidang `gate_status`; `code_status` tidak diubah. UI membaca JSON untuk melabeli fitur yang belum terverifikasi.
 4. Bila gagal, catat apa yang gagal di lembar hasil; Status gerbang tetap `menunggu-gerbang` dengan Bukti "GF-xx gagal <tanggal>, lembar hasil".
 5. Isi tabel "Pasangan berarah" di atas dari lembar hasil runbook OS.

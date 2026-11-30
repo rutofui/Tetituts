@@ -142,8 +142,7 @@ membuat tes dua pengendali gagal (log D: `no_dialer`, `data_conn_arrived`, `reje
    dan ditulis bersamaan dari dua thread (tenggat baca yang lewat menutup koneksi). Itu memang alasan WS-12
    membangun mux non-blocking; jalur nyata (`Connection::into_nonblocking` -> `NbConnection` -> `Mux`) belum
    disambungkan ke kait di tes ini.
-9. `transport.rs` masih memakai ALPN lama (`tetituts/control/1`, `data/1`) dan satu `Credentials` per peer;
-   D-07 (multi-peer, `Acceptor`) belum dipakai oleh jalur ini (WS-10).
+9. (Keadaan G-0b; DIGANTIKAN WS-10.) Saat kait acuan ditulis, `transport.rs` masih memakai ALPN lama (`tetituts/control/1`, `data/1`) dan satu `Credentials` per peer; D-07 (multi-peer) belum dipakai jalur ini. Sejak WS-10 transport memakai `proto::ALPN_*` (`control/2`, `data/1`, `pair/1`) dan `accept_any`/`connect_trusted`; `Credentials::{connect,accept}` tersisa sebagai infrastruktur tes, dan API lama (`bind_data`, `run_authorized`, `run_controller`, `credentials_for`, `LanAdvertisement::start`) dihapus di WS-80 (G-6).
 10. Kekokohan waktu: ambang 250 ms/300 ms pada tes lambat dipilih jauh di bawah 500 ms namun longgar untuk
     mesin sibuk; tes menegaskan juga bahwa jabat tangan benar-benar lambat (>= 450 ms) agar ambang bermakna.
 11. **`data_dialer(peer)` dapat BERBALIK saat resolusi Duplicate (batas G2→G3, review WS-30 C-5; MENGIKAT WS-31).**

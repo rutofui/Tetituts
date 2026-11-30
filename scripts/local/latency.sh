@@ -4,7 +4,8 @@ usage() {
   cat <<'U'
 Pemakaian: latency.sh [--report [BERKAS]] [--events N] [--interval-us US | --burst] [--release] [--logs DIR]
                       [--under-load] [--soak]
-  --events N        jumlah event tekan/lepas (genap, bawaan 10000; tanpa motion)
+  --events N        jumlah event tekan/lepas (genap, bawaan 10000, atau 60000 dengan --under-load agar
+                    jendela event tumpang tindih dengan transfer 1 GiB; tanpa motion)
   --interval-us US  jeda antar event di sumber berskrip (arahan `wait-us`), bawaan 1000 (1 ms = 1000 event/s,
                     setara mouse/papan ketik berlaju tinggi; ketikan manusia tercepat jauh di bawahnya,
                     jadi 1 ms adalah beban yang lebih berat dan realistis-konservatif). Latensi per event.
@@ -26,7 +27,7 @@ U
 }
 set -eu
 . "$(dirname "$0")/lib.sh"
-REPORT=""; REL=""; N=10000; LOAD=0; SOAK=0; LOGS=""; IVL=1000; BURST=0
+REPORT=""; REL=""; N=""; LOAD=0; SOAK=0; LOGS=""; IVL=1000; BURST=0
 while [ $# -gt 0 ]; do
   case $1 in
     -h|--help) usage; exit 0 ;;
@@ -42,6 +43,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+# WS-80: 10000 event (10 s) habis sebelum transfer 1 GiB mulai mengalir (events_during_transfer=0).
+[ -n "$N" ] || { [ $LOAD = 1 ] && N=60000 || N=10000; }
 case $N in ''|*[!0-9]*) die 2 "--events bukan angka" ;; esac
 [ $((N % 2)) = 0 ] && [ "$N" -ge 2 ] || die 2 "--events harus genap >= 2"
 case $IVL in ''|*[!0-9]*) die 2 "--interval-us bukan angka" ;; esac

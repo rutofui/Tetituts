@@ -129,4 +129,12 @@ run_clean "APPLE_SIGNING_IDENTITY=$idv" APPLE_API_KEY=KID APPLE_API_ISSUER=ISS "
 [[ $rc -eq 1 && ! -s "$STUB_LOG" ]] && grep -q "lacks /index.html" "$work/err" \
   && pass "executable without /index.html refused: rc=1, no tool called" || fail "no sentinel rc=$rc: $(calls) $(cat "$work/err")"
 
+# --- bundle whose Contents/MacOS is empty: nothing to check, so refuse (nit-a, mutant F) ---
+noexe="$work/noexe/Tetituts.app"; mkdir -p "$noexe/Contents/MacOS"
+for dry in "" --dry-run; do
+  run_clean "APPLE_SIGNING_IDENTITY=$idv" APPLE_API_KEY=KID APPLE_API_ISSUER=ISS "APPLE_API_KEY_PATH=$key" -- $dry "$noexe"; rc=$?
+  [[ $rc -eq 1 && ! -s "$STUB_LOG" ]] && grep -q "no executable" "$work/err" \
+    && pass "empty Contents/MacOS refused ${dry:-(full run)}: rc=1, no tool called, 'no executable'" || fail "empty MacOS ${dry} rc=$rc: $(calls) $(cat "$work/err")"
+done
+
 [[ $fails -eq 0 ]] && echo "ALL PASS" || { echo "$fails FAILED"; exit 1; }

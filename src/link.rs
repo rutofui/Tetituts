@@ -2367,6 +2367,39 @@ mod tests {
         assert!(wait_until(T, || !ba.is_alive() && !bb.is_alive()));
     }
 
+    /// K-24: `Mux::spawn` benar-benar memasang `SO_SNDBUF` kelas rute (lambat 8 KiB),
+    /// dibaca balik dari soket klien. Nilai aktual berbeda antar OS (Linux menggandakan
+    /// lalu membulatkan ke atas; macOS membulatkan ke kelipatan/minimum sendiri), jadi
+    /// yang diasersikan: lambat jauh di bawah bawaan OS dan di bawah rute cepat, serta
+    /// dalam batas wajar di sekitar 8 KiB (<= 2x + 4 KiB selip pembulatan).
+    #[test]
+    fn spawn_installs_send_buffer_of_the_route_class_on_the_socket() {
+        let measure = |cfg: MuxConfig| {
+            let link = tcp_nb_pair(None).unwrap();
+            let before = sndbuf_of(&link.client_sock);
+            let _a = side(link.client, cfg);
+            (before, sndbuf_of(&link.client_sock))
+        };
+        let (default, slow) = measure(MuxConfig::for_route(RouteClass::Slow));
+        let (_, fast) = measure(MuxConfig::for_route(RouteClass::Fast));
+        assert!(
+            slow <= 2 * SLOW_SEND_BUFFER_BYTES + 4096,
+            "lambat {slow} (bawaan OS {default})"
+        );
+        assert!(
+            slow < default,
+            "lambat {slow} tidak lebih kecil dari bawaan {default}"
+        );
+        assert!(
+            slow < fast,
+            "lambat {slow} tidak lebih kecil dari cepat {fast}"
+        );
+        assert!(fast <= MAX_SEND_BUFFER_BYTES + 4096, "cepat {fast}");
+        // macOS membaca balik nilai persis (C-10); OS lain tetap memakai toleransi di atas.
+        #[cfg(target_os = "macos")]
+        assert_eq!(slow, SLOW_SEND_BUFFER_BYTES);
+    }
+
     #[test]
     fn tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir() {
         const RATE: u64 = 1024 * 1024; // relay membatasi klien -> server

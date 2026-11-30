@@ -1,5 +1,7 @@
 # Uji lokal (WS-60): status butir L-01..L-15 dan L-18
 
+> Catatan WS-80 (G-6): angka di berkas ini adalah pengukuran WS-60. Angka ulang sesudah G-5 dan WS-80 (inti 987 lulus, desktop 110/129, node 296, L otomatis ulang, hash build baru) serta status akhir tiap butir L-01..L-18 ada di `docs/laporan-akhir.md`.
+
 Dokumen ini mencatat apa yang dibuktikan, apa yang belum, dan apa yang menunggu manusia. Hanya butir berstatus `lulus` yang
 punya bukti dari perintah di kolom bukti. Tes yang melewati dirinya sendiri tidak dihitung lulus. **DS-L BELUM tercapai**
 (ada butir `terblokir-manusia`); dokumen ini adalah laporan lokal parsial, bukan klaim selesai.
@@ -282,6 +284,12 @@ Semua perintah dari root worktree. **Jangan menjalankan dua langkah GUI bersamaa
 - **H-1b** (izin): `sh scripts/local/berizin.sh --grant` memasang bundel bertanda tangan ke `~/Applications/Tetituts-dev` dan mencetak langkah:
   aktifkan Tetituts (`local.tetituts.desktop`) di Pengaturan Sistem > Privasi & Keamanan > Aksesibilitas, Pemantauan Input, Jaringan Lokal;
   izinkan akses pasteboard bila diminta; setujui dialog Keychain. Izin melekat pada id bundel + identitas, jadi bertahan untuk bundel berikutnya.
+- **`TETITUTS_NO_DISCOVERY=1` (K-36/K-43, env dev-hooks):** mematikan `lan_browse` dari UI (browse mDNS saat panel Sambung dipasang). Tanpa env itu,
+  peluncuran bundel memicu dialog Jaringan Lokal macOS (H-1b). `TETITUTS_NO_DISCOVERY` dibaca dari env proses aplikasi, dan `open` biasa tidak meneruskan env shell;
+  karena itu `run-pair.sh` (profil `a`/`b`) dan `paste-files.sh` (profil `b`) meluncurkan lewat `desktop/packaging/run-profile.sh`, yang memakai `open -n --env VAR=nilai ...`.
+  Bila meluncurkan bundel dev-hooks sendiri untuk uji tanpa pengawasan: `open -n --env TETITUTS_NO_DISCOVERY=1 <Tetituts.app> --args --profile <nama> --port <port>`
+  (atau jalankan `Tetituts.app/Contents/MacOS/tetituts-desktop` langsung dengan env itu). Hanya nilai persis `1` yang berlaku. Iklan mDNS saat listening belum
+  terbukti bebas dialog, jadi gerbang H-1b di `run-pair.sh` (butuh `TETITUTS_LAN_GRANTED=1`) tetap dipertahankan.
 - **Butir berizin otomatis (satu perintah):** `sh scripts/local/berizin.sh` (opsi `--skip-build`, `--report [berkas]`). Menjalankan `selftest.sh`
   untuk `input` (L-04), `capture` (L-05 otomatis), `clipboard` (L-09 umum), masing-masing `TETITUTS_REQUIRE_TCC=1`, lalu
   `TETITUTS_LAN_GRANTED=1 sh scripts/local/run-pair.sh --check --skip-build`. Ringkasan lulus/gagal per butir ditulis ke
@@ -311,8 +319,8 @@ Semua perintah dari root worktree. **Jangan menjalankan dua langkah GUI bersamaa
 | T-01 | - | WS-03 | **diperbaiki** | `run-profile.sh` menolak `.`, `..`, awalan `-`, `default`, > 32 karakter; `test-launch.sh` 73/73 (67/73 sebelum perbaikan) |
 | L14-HARNESS | - | WS-30 | **diperbaiki** | `wait-us` dan `clip-files` di `headless_peer`; izin pairing headless diperluas (clip + files_send/receive, hanya dev-hooks); WS-30 sebaiknya menyetujui |
 | mDNS browse saat panel dipasang | P3 (diusulkan P2 oleh sub-tugas bundel karena memblokir uji otomatis L-03/L-08/L-15) | WS-74 (`connect.js` di G-5; asal WS-53) | terbuka | `desktop/ui/panels/connect.js:500` memanggil `lan_browse(true)` saat mount walau panel tersembunyi; Settings tanpa sakelar discovery (K-7). Dialog Jaringan Lokal setiap peluncuran. Usul: browse hanya saat terlihat dan/atau env dev-hooks `TETITUTS_NO_DISCOVERY`. Memaksa langkah manusia H-1b. Alasan P3, bukan P2: fitur penemuan berfungsi (dialog adalah perilaku OS yang sah; K-33 sengaja browse saat panel dipasang), dan hanya uji otomatis tanpa pengawasan yang terhalang, bukan fitur L. Papan: `TIKET [WS-60] → WS-74` |
-| Laju 1 GiB loopback | P3 | WS-31 (pemilik terakhir `src/engine/sharing.rs`; sertakan WS-15 bila akar di `transfer_channel`) | terbuka | ~8,4 MB/s (debug = release) dan jeda ~35 s sebelum byte pertama; dugaan batas laju bukan CPU; tidak memblokir L-10. dikerjakan atas tiket oleh pemilik G-5 berkas itu bila ada dan bila perubahannya memenuhi syarat bendera G-5; bila pemilik tidak dijalankan lagi (mis. WS-76 tidak berjalan), jatuh ke WS-80 (G-6) |
-| Log latensi tak di-flush saat idle | P3 | WS-30 (pemilik terakhir `src/engine/control.rs`; perbaikan cukup di balik `dev-hooks`) | terbuka | ekor baris panas tertahan di BufWriter; siasat skrip: SIGSTOP/SIGCONT B sebelum analisis. dikerjakan atas tiket oleh pemilik G-5 berkas itu bila ada dan bila perubahannya memenuhi syarat bendera G-5; bila pemilik tidak dijalankan lagi (mis. WS-76 tidak berjalan), jatuh ke WS-80 (G-6) |
+| Laju 1 GiB loopback | P3 | WS-31 (pemilik terakhir `src/engine/sharing.rs`; sertakan WS-15 bila akar di `transfer_channel`) | keterbatasan (WS-80 K-16: tidak diperbaiki, lihat `docs/laporan-akhir.md`) | ~8,4 MB/s (debug = release) dan jeda ~35 s sebelum byte pertama; dugaan batas laju bukan CPU; tidak memblokir L-10. dikerjakan atas tiket oleh pemilik G-5 berkas itu bila ada dan bila perubahannya memenuhi syarat bendera G-5; bila pemilik tidak dijalankan lagi (mis. WS-76 tidak berjalan), jatuh ke WS-80 (G-6) |
+| Log latensi tak di-flush saat idle | P3 | WS-30 (pemilik terakhir `src/engine/control.rs`; perbaikan cukup di balik `dev-hooks`) | selesai (WS-80 K-17: `flush()` di `LatencyLog::record`, `src/engine/control.rs`, hanya `dev-hooks`) | ekor baris panas tertahan di BufWriter; siasat skrip: SIGSTOP/SIGCONT B sebelum analisis. dikerjakan atas tiket oleh pemilik G-5 berkas itu bila ada dan bila perubahannya memenuhi syarat bendera G-5; bila pemilik tidak dijalankan lagi (mis. WS-76 tidak berjalan), jatuh ke WS-80 (G-6) |
 | `dev-hooks-active.json` tak dihapus | P3 | WS-40 (`desktop/src/dev_hooks.rs`) + WS-30 (`examples/headless_peer.rs`) | terbuka | berkas penanda tersisa saat keluar |
 | N-1: dialog lokal basi 120 s bila lawan sudah Confirm lalu putus | P3 | WS-30 (`src/engine/net.rs`) | **diperbaiki** (Perbaikan 1) | antrean frame tertahan (maks 8) + pengamatan berlanjut; EOF/galat menutup dialog segera; tes regresi gagal tanpa perbaikan (`rincian/WS-60-n1n2.md`) |
 | N-2: `into_nonblocking` membuang byte parsial | P3 | WS-10 (`src/transport.rs`) | **diperbaiki** (Perbaikan 1) | menolak dengan `InvalidData` bila ada byte parsial; tes regresi gagal tanpa penjaga |
@@ -346,12 +354,12 @@ Semua skrip dengan `--report` menerima berkas opsional; tanpa berkas (atau bila 
 | `lib.sh` | Fungsi bersama (di-source): tmpdir + trap pembersih, kunci GUI, jam monotonik, pairing dua peer headless, penanda `dev-hooks-active.json`, `kv` laporan | tidak dijalankan langsung |
 | `_lat.py` | Pembantu analisis log latensi dan rekaman (korelasi, persentil, jendela transfer) | dipakai skrip lain |
 | `freeze.sh` | L-07: SIGSTOP pengendali lalu tujuan pada dua headless_peer, ukur pelepasan tuts dan kembali lokal | 0/1/2/3 |
-| `latency.sh` | L-14: 10000 event terpacu, p50/p95/p99, hilang/ganda; `--under-load` dengan 1 GiB, `--burst`, `--release` | 0/1/2/3 (`--soak` = 3) |
+| `latency.sh` | L-14: 10000 event terpacu, p50/p95/p99, hilang/ganda; `--under-load` dengan 1 GiB (bawaan 60000 event sejak WS-80 agar jendela event tumpang tindih dengan transfer), `--burst`, `--release` | 0/1/2/3 (`--soak` = 3) |
 | `big-transfer.sh` | L-10: menjalankan tes engine transfer dan `one_gib`, mencetak tabel sub-butir | 0/1/2 |
 | `tailscale-local.sh` | L-13: urai `tailscale status --json`, pairing lewat IP tailnet sendiri | 0/1/2/3 (3 = H-5) |
 | `pair-restart.sh` | L-03: kepercayaan dan koneksi bertahan setelah restart, plus kasus negatif identitas baru | 0/1/2 |
-| `run-pair.sh` | Pasangan bundel desktop `a`/`b` dengan dev-hooks (`--check`, `--start`, `--stop`, `--with-c`, `--fresh`). `--stop` hanya membunuh pid yang lstart-nya sama dengan saat dicatat dan command-nya persis biner bundel/`headless_peer`/`sleep 86400`, dan melepas kunci GUI hanya bila pemiliknya profil `a` yang tercatat | 0/1/2/3 (3 = H-1b, belum terbukti penuh) |
-| `test-run-pair-ours.sh` | Uji `ours()`/`track()` run-pair (Perbaikan 2, E-3): proses berargumen jalur repo tidak cocok, pid dipakai ulang tidak cocok | 0/1 |
+| `run-pair.sh` | Pasangan bundel desktop `a`/`b` dengan dev-hooks (`--check`, `--start`, `--stop`, `--with-c`, `--fresh`). `--stop` hanya membunuh pid yang lstart-nya sama dengan saat dicatat dan command-nya persis biner bundel/`headless_peer`/`sleep 86400`, dan melepas kunci GUI hanya bila pemiliknya profil `a` yang tercatat. `lstart` dicatat/dibandingkan dengan `LC_ALL=C TZ=UTC0` (tahan locale/zona waktu berbeda); pid tercatat yang hidup tetapi tak cocok memicu peringatan, `result=stop-sebagian` (kode 1), dan kunci GUI dibiarkan. Bila peluncuran gagal sebelum a/b tercatat, trap menghentikan profil lewat `pkill -f` berpola berjangkar `^DEV_HOME/Tetituts.app/Contents/MacOS/tetituts-desktop --profile <nama> `. Env `TETITUTS_NO_DISCOVERY=1` diteruskan ke a/b | 0/1/2/3 (3 = H-1b, belum terbukti penuh) |
+| `test-run-pair-ours.sh` | Uji `ours()`/`track()`/`stop_all`/`kill_launched` run-pair (E-3, K-19): proses berargumen jalur repo tidak cocok, pid dipakai ulang tidak cocok, locale/TZ berbeda tetap cocok, pid hidup tak cocok tidak dibunuh dan kunci dibiarkan, `kill_launched` berjangkar. `RUN_PAIR_SRC=<salinan>` menguji mutan | 0/1 |
 | `paste-files.sh` | L-11: urutan bukti copy/paste berkas dengan langkah H-3; `--check-prereqs` | 0/1/2/3 |
 | `berizin.sh` | Satu perintah butir berizin: cek identitas, bangun + pasang, `--grant`, selftest input/capture/clipboard + run-pair, laporan | 0/1/2/3 (3 = H-1a); hanya `--help`, `sh -n`, dan jalur (a) yang pernah dijalankan |
 

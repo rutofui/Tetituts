@@ -23,8 +23,7 @@ use tetituts::ports::{OsPermissions, PermKind};
 use tetituts::proto::Os;
 
 /// Matriks dukungan yang disematkan ke biner (K-7). Diteruskan ke
-/// `EngineConfig.support` oleh WS-40; belum dipakai di kerangka ini.
-#[allow(dead_code)]
+/// `EngineConfig.support` lewat [`support_matrix`] (`runtime.rs`).
 pub const SUPPORT_MATRIX_JSON: &str = include_str!("../support-matrix.json");
 
 /// Nilai `os` yang sah di `support-matrix.json` (KONTRAK WS-02, papan):
@@ -64,10 +63,66 @@ pub fn matrix_os(os: Os, wayland_session: bool) -> &'static str {
     }
 }
 
-/// Mengurai [`SUPPORT_MATRIX_JSON`] ke tipe K-4.
+/// Nilai `code_status` yang sah di `support-matrix.json` (keputusan M-6).
+#[allow(dead_code)]
+pub const CODE_STATUSES: [&str; 5] = [
+    "terverifikasi-lokal",
+    "aplikasi-terkompilasi",
+    "adaptor-terkompilasi",
+    "belum dikompilasi",
+    "belum dikerjakan",
+];
+
+/// Satu entri `support-matrix.json`: dua bidang status (keputusan M-6). `code_status` = tingkat
+/// kode (bukti WS-80); `gate_status` = `menunggu-gerbang` atau `lulus-gerbang <ID> <tanggal>`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct MatrixEntry {
+    pub os: String,
+    pub role: String,
+    pub feature: String,
+    pub route: String,
+    pub code_status: String,
+    pub gate_status: String,
+}
+
+impl MatrixEntry {
+    /// Nilai `SupportCell.status` (bentuk IPC K-4 tidak berubah; `status` tetap string tunggal):
+    /// `belum dikerjakan` bila tak ada kode; `lulus` hanya bila gerbang lulus;
+    /// `adaptor-terkompilasi`/`belum dikompilasi` diteruskan apa adanya (UI: "Belum pernah
+    /// dibangun untuk OS ini"); selain itu `menunggu-gerbang` (UI: "belum terverifikasi").
+    pub fn ipc_status(&self) -> &str {
+        match self.code_status.as_str() {
+            "belum dikerjakan" => "belum dikerjakan",
+            _ if self.gate_status.starts_with("lulus-gerbang ") => "lulus",
+            s @ ("adaptor-terkompilasi" | "belum dikompilasi") => s,
+            _ => "menunggu-gerbang",
+        }
+    }
+}
+
+/// Mengurai [`SUPPORT_MATRIX_JSON`] ke entri dua bidang.
+#[allow(dead_code)]
+pub fn support_entries() -> Result<Vec<MatrixEntry>, serde_json::Error> {
+    serde_json::from_str(SUPPORT_MATRIX_JSON)
+}
+
+/// Mengurai [`SUPPORT_MATRIX_JSON`] ke tipe K-4 (bentuk IPC lama: satu `status` turunan).
 #[allow(dead_code)]
 pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
-    serde_json::from_str(SUPPORT_MATRIX_JSON)
+    Ok(support_entries()?
+        .into_iter()
+        .map(|e| {
+            let status = e.ipc_status().to_owned();
+            SupportCell {
+                os: e.os,
+                role: e.role,
+                feature: e.feature,
+                route: e.route,
+                status,
+            }
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------- pembantu bersama
@@ -292,9 +347,11 @@ mod tests {
 
     #[test]
     fn support_matrix_deserializes_and_all_cells_wait_for_gate() {
+        let entries = support_entries().expect("support-matrix.json harus sah");
         let cells = support_matrix().expect("support-matrix.json harus sah");
+        assert_eq!(entries.len(), cells.len());
         assert!(!cells.is_empty());
-        for cell in &cells {
+        for (e, cell) in entries.iter().zip(&cells) {
             assert!(
                 MATRIX_OS.contains(&cell.os.as_str()),
                 "os tak dikenal: {cell:?}"
@@ -307,14 +364,37 @@ mod tests {
                 MATRIX_ROUTES.contains(&cell.route.as_str()),
                 "rute tak dikenal: {cell:?}"
             );
-            // Plan WS-79: drag native Windows/X11 (dan Wayland, tak direncanakan)
-            // `belum dikerjakan`; selain itu semua `menunggu-gerbang` (WS-02 sub-tugas 7).
-            let expected = if cell.feature == "drag_native" && cell.os != "macos" {
-                "belum dikerjakan"
-            } else {
-                "menunggu-gerbang"
+            assert!(
+                CODE_STATUSES.contains(&e.code_status.as_str()),
+                "code_status tak sah: {e:?}"
+            );
+            // Tidak ada gerbang yang lulus (semua bukti lokal): L-17 mewajibkan label
+            // "belum terverifikasi" untuk semua sel.
+            assert_eq!(e.gate_status, "menunggu-gerbang", "{e:?}");
+            // drag_native: WS-75 BERHENTI (Q-9 b), tak ada kode di OS mana pun. Adaptor yang
+            // aplikasinya belum pernah dibangun diteruskan apa adanya (C-2); selain itu
+            // `menunggu-gerbang`.
+            let drag = e.feature == "drag_native";
+            assert_eq!(e.code_status == "belum dikerjakan", drag, "{e:?}");
+            let expect = match e.code_status.as_str() {
+                "belum dikerjakan" => "belum dikerjakan",
+                s @ ("adaptor-terkompilasi" | "belum dikompilasi") => s,
+                _ => "menunggu-gerbang",
             };
-            assert_eq!(cell.status, expected, "{cell:?}");
+            assert_eq!(cell.status, expect, "{cell:?}");
+            if e.os == "windows" && !drag {
+                assert_eq!(cell.status, "adaptor-terkompilasi", "{cell:?}");
+            }
+            // Tidak ada sel di atas bukti: hanya macOS melampaui `adaptor-terkompilasi`.
+            if e.os != "macos" {
+                assert!(
+                    matches!(
+                        e.code_status.as_str(),
+                        "adaptor-terkompilasi" | "belum dikerjakan"
+                    ),
+                    "{e:?}"
+                );
+            }
         }
         let mut keys: Vec<_> = cells
             .iter()
@@ -337,6 +417,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn ipc_status_keeps_not_built_and_gate_wins() {
+        let e = |code: &str, gate: &str| MatrixEntry {
+            os: "windows".into(),
+            role: "controller".into(),
+            feature: "capture".into(),
+            route: "lan".into(),
+            code_status: code.into(),
+            gate_status: gate.into(),
+        };
+        let wait = "menunggu-gerbang";
+        assert_eq!(
+            e("adaptor-terkompilasi", wait).ipc_status(),
+            "adaptor-terkompilasi"
+        );
+        assert_eq!(
+            e("belum dikompilasi", wait).ipc_status(),
+            "belum dikompilasi"
+        );
+        assert_eq!(e("aplikasi-terkompilasi", wait).ipc_status(), wait);
+        assert_eq!(e("terverifikasi-lokal", wait).ipc_status(), wait);
+        assert_eq!(e("belum dikerjakan", wait).ipc_status(), "belum dikerjakan");
+        let lulus = "lulus-gerbang GF-WIN 2026-12-01";
+        assert_eq!(e("adaptor-terkompilasi", lulus).ipc_status(), "lulus");
     }
 
     #[test]

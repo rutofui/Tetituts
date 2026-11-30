@@ -85,8 +85,14 @@ pub struct CredentialPair {
 pub fn credential_pair() -> io::Result<CredentialPair> {
     let a = Identity::generate().map_err(other)?;
     let b = Identity::generate().map_err(other)?;
-    let client = a.credentials_for(b.certificate().clone(), &b.fingerprint())?;
-    let server = b.credentials_for(a.certificate().clone(), &a.fingerprint())?;
+    // Identitas fresh yang saling dipin: tes menyuntik kepercayaan langsung.
+    let creds = |own: &Identity, peer: &Identity| Credentials {
+        certificate: own.certificate().clone(),
+        key: own.private_key(),
+        peer: peer.certificate().clone(),
+    };
+    let client = creds(&a, &b);
+    let server = creds(&b, &a);
     Ok(CredentialPair {
         client,
         server,

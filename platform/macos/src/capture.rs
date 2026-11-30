@@ -1827,6 +1827,42 @@ mod input_tests {
         assert_eq!(kinds, ["down", "motion4,6", "chord", "up"]);
     }
 
+    /// K-10: `spill` (antrean penuh lalu event esensial) membangun ulang Scroll/Pointer
+    /// gabungan; komponen x/y dan dx/dy tidak boleh tertukar dan urutan terjaga.
+    #[test]
+    fn input_spill_rebuilds_scroll_and_pointer_in_order() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let mut pump = Pump::new(tx);
+        let t = Instant::now();
+        pump.out(Out::Input(Input::Down(Ctl::Key(0x04))), t); // mengisi antrean
+        pump.scroll(1, 2, t); // tertahan
+        pump.pointer(3, 4, t); // tertahan
+        pump.out(Out::Input(Input::Up(Ctl::Key(0x04))), t); // spill -> backlog
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            got.extend(rx.try_iter());
+            pump.flush();
+        }
+        got.extend(rx.try_iter());
+        assert!(!pump.pending());
+        let want = [
+            Captured::Input {
+                input: Input::Down(Ctl::Key(0x04)),
+                at: t,
+            },
+            Captured::Input {
+                input: Input::Scroll { dx: 1, dy: 2 },
+                at: t,
+            },
+            Captured::Pointer { x: 3, y: 4, at: t },
+            Captured::Input {
+                input: Input::Up(Ctl::Key(0x04)),
+                at: t,
+            },
+        ];
+        assert_eq!(got, want);
+    }
+
     #[test]
     fn input_pump_tracks_stall_and_clears_when_drained() {
         let (tx, rx) = mpsc::sync_channel(1);

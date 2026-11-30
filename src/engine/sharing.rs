@@ -11,7 +11,8 @@
 //!
 //! Selama engine belum meneruskan `Hello` (TIKET T3), peran peer memakai pembungkus
 //! lokal: `peer_is_controller = mine.control && !cx.is_controller()`; bila `Hello`
-//! tiba di `on_message`, isinya dipakai dan sesi clipboard disegarkan.
+//! tiba di `on_message`, klaimnya hanya boleh mempersempit (R-1) dan sesi clipboard
+//! disegarkan.
 
 mod clip;
 mod xfer;
@@ -73,10 +74,9 @@ impl Sharing {
 
     fn controller_of(cx: &HookCtx<'_>, peer: DeviceId, hello: Option<&(String, bool)>) -> bool {
         let mine = cx.perms(peer).map(|(m, _)| m).unwrap_or_default();
-        match hello {
-            Some((_, c)) if !cx.is_controller() => *c,
-            _ => mine.control && !cx.is_controller(),
-        }
+        // Klaim `Hello.controller` tak terautentikasi: hanya boleh MEMPERSEMPIT
+        // izin lokal (`mine.control`), tak pernah memberi pengendali.
+        mine.control && hello.is_none_or(|(_, c)| *c) && !cx.is_controller()
     }
 
     /// Rekonsiliasi `cx.peers()` + generasi sesi + izin/rute/lease ke clip dan xfer.
@@ -571,5 +571,99 @@ mod tests {
             &v.state,
             TransferState::Failed { why } if why == "revoked"
         )));
+    }
+
+    /// R-1: `Hello.controller` adalah klaim diri peer; tanpa izin `control` lokal
+    /// untuknya ia tak membuat peer dianggap pengendali.
+    #[test]
+    fn klaim_controller_tanpa_izin_control_tidak_membuat_pengendali() {
+        use crate::ports::ClipContent;
+        use crate::proto::{
+            Caps, ClipPayload, EntryKindWire, EntryWire, Origin, Os, Perms, Purpose,
+        };
+        let tmp = TempDir::new("share-r1");
+        let mut h = MockHost::new();
+        let (clip, handle) = crate::testkit::MemoryClipboard::pair();
+        h.clip = clip;
+        h.add_peer(P, 1, false); // control = false
+        let mut s = sharing(tmp.path());
+        let hello = |c: bool| Message::Hello {
+            version: crate::proto::PROTO_VERSION,
+            name: "M".into(),
+            os: Os::Linux,
+            caps: Caps::empty(),
+            controller: c,
+            monitors: Vec::new(),
+            perms: Perms::default(),
+            receive_label: String::new(),
+        };
+        let other = Origin {
+            id: [9; 32],
+            name: "Kantor".into(),
+        };
+        {
+            let mut cx = HookCtx::new(&mut h);
+            s.tick(&mut cx, Instant::now());
+            s.on_message(&mut cx, P, &hello(true));
+            s.on_message(
+                &mut cx,
+                P,
+                &Message::ClipOffer {
+                    version: 1,
+                    origin: other.clone(),
+                    explicit: true,
+                    payload: ClipPayload::Text("palsu".into()),
+                },
+            );
+            s.on_message(
+                &mut cx,
+                P,
+                &Message::TransferOffer {
+                    offer: [5; 16],
+                    origin: other,
+                    destination: [1; 32],
+                    purpose: Purpose::Drop,
+                    entries: vec![EntryWire {
+                        path: "a.txt".into(),
+                        kind: EntryKindWire::File,
+                        size: 1,
+                    }],
+                    hashes: vec![[0; 32]],
+                },
+            );
+        }
+        assert_eq!(handle.content(), ClipContent::Empty, "explicit ditolak");
+        assert!(h
+            .sent
+            .iter()
+            .any(|(p, m)| *p == P && matches!(m, Message::ClipResult { applied: false, .. })));
+        assert!(
+            h.emitted.iter().any(|e| matches!(e,
+                EngineEvent::Notice { message, .. } if message.contains("transfer_origin_spoofed"))),
+            "origin transfer tak bisa dipalsukan"
+        );
+    }
+
+    /// R-1: dengan izin `control` lokal, klaim benar tetap berfungsi, klaim salah
+    /// mempersempit.
+    #[test]
+    fn controller_of_klaim_hanya_mempersempit() {
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let cx = HookCtx::new(&mut h);
+        assert!(!Sharing::controller_of(
+            &cx,
+            P,
+            Some(&(String::new(), true))
+        ));
+        h.peers.get_mut(&P).unwrap().perms.control = true;
+        let cx = HookCtx::new(&mut h);
+        assert!(Sharing::controller_of(&cx, P, None));
+        assert!(Sharing::controller_of(&cx, P, Some(&(String::new(), true))));
+        assert!(!Sharing::controller_of(
+            &cx,
+            P,
+            Some(&(String::new(), false))
+        ));
     }
 }

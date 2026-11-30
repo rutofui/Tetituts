@@ -1947,6 +1947,33 @@ mod tests {
         assert!(p.stalled_for(t).is_none());
     }
 
+    /// K-10: `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
+    #[test]
+    fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
+        let (mut p, rx) = pump(1);
+        let t = Instant::now();
+        p.out(Out::Input(Input::Down(Ctl::Key(A))), t);
+        p.scroll(1, 2, t);
+        p.pointer(3, 4, t);
+        p.out(Out::Input(Input::Up(Ctl::Key(A))), t);
+        let mut got = Vec::new();
+        for _ in 0..10 {
+            got.extend(rx.try_iter());
+            p.flush(t);
+        }
+        got.extend(rx.try_iter());
+        let inp = |input| Captured::Input { input, at: t };
+        assert_eq!(
+            got,
+            vec![
+                inp(Input::Down(Ctl::Key(A))),
+                inp(Input::Scroll { dx: 1, dy: 2 }),
+                Captured::Pointer { x: 3, y: 4, at: t },
+                inp(Input::Up(Ctl::Key(A))),
+            ]
+        );
+    }
+
     #[test]
     fn pump_never_drops_essential_and_never_blocks() {
         let (mut p, rx) = pump(1);
@@ -2868,6 +2895,37 @@ mod tests {
                 rig.wait_free(true) && rig.wait_free(false),
                 "grab lepas saat konsumen hilang"
             );
+        }
+
+        /// K-44: kabel `timer_loop` -> `timer_done`. Koneksi putus (`lost`) saat antrean engine
+        /// penuh: utas pengawas sungguhan TIDAK boleh keluar sebelum `Stopped(Fatal)` terkuras.
+        #[test]
+        #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
+        fn xvfb_timer_thread_drains_stopped_fatal_after_lost_with_full_queue() {
+            let (tx, rx) = sync_channel(1);
+            let ctl = xcap::start(tx).expect("capture start (butuh server X)");
+            let t0 = Instant::now();
+            ctl.shared.lock().pump.pointer(1, 2, t0); // antrean (kapasitas 1) penuh
+            ctl.shared.lost();
+            // Beri waktu utas pengawas mengamati `stop`+`lost`; bila ia keluar dini, backlog
+            // tidak pernah dikuras oleh siapa pun.
+            std::thread::sleep(Duration::from_millis(200));
+            let mut got = Vec::new();
+            let end = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < end {
+                if let Ok(c) = rx.recv_timeout(Duration::from_millis(50)) {
+                    let fatal = c == Captured::Stopped(tetituts::ports::StopReason::Fatal);
+                    got.push(c);
+                    if fatal {
+                        break;
+                    }
+                }
+            }
+            assert!(
+                got.contains(&Captured::Stopped(tetituts::ports::StopReason::Fatal)),
+                "Stopped(Fatal) tidak terkuras: {got:?}"
+            );
+            drop(ctl);
         }
 
         /// Kumpulkan semua yang datang selama `dur` (tanpa panik bila kosong).
