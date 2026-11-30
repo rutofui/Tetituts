@@ -1,6 +1,6 @@
 # Laporan akhir Tetituts (WS-80, gelombang 6)
 
-Tanggal: 2026-12-01. Dasar: HEAD `e45235f` (`orchestrator: gelombang 5`) ditambah perubahan kerja WS-80 yang belum di-commit (44 berkas menurut `git status --short`, termasuk dokumen ini; konduktor yang meng-commit). Mesin: satu Mac Apple Silicon (macOS 27.3). Semua perintah berat dijalankan lewat `jalankan-aman.sh`; laporan ini ditulis dari log yang sudah ada dan tidak menjalankan perintah baru. Perbaikan 1 (review WS-80, bagian 10) menjalankan ulang tes yang terdampak; log di `RUN/rincian/WS-80-verifikasi/fix1/`. Berkas koordinasi (RUN): `/Users/ahmadluthfi/Documents/Tetituts/.orchestrator/20261129-0700-tetituts-plan-final`, disingkat `RUN`.
+Tanggal: 2026-12-01. Dasar: HEAD `e45235f` (`orchestrator: gelombang 5`) ditambah perubahan WS-80 (47 berkas; di-commit konduktor sebagai 51ded94 dan digabung di 74f0394). Mesin: satu Mac Apple Silicon (macOS 27.3). Semua perintah berat dijalankan lewat `jalankan-aman.sh`; laporan ini ditulis dari log yang sudah ada dan tidak menjalankan perintah baru. Perbaikan 1 (review WS-80, bagian 10) menjalankan ulang tes yang terdampak; log di `RUN/rincian/WS-80-verifikasi/fix1/`. Berkas koordinasi (RUN): `/Users/ahmadluthfi/Documents/Tetituts/.orchestrator/20261129-0700-tetituts-plan-final`, disingkat `RUN`.
 
 ## 1. Ringkasan dan pernyataan DS-L
 

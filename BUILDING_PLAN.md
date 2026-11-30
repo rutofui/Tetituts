@@ -209,7 +209,7 @@ Butir L (sumber: `docs/uji-lokal.md`; status hanya `lulus`, `gagal`, `terblokir-
 
 | Butir | Status | Catatan |
 |---|---|---|
-| L-01, L-02, L-07, L-10, L-13, L-14 | `lulus` | Diukur WS-60 pada commit 5f8d14d, lalu diulang WS-80 pada pohon WS-80 (V2; regresi penuh, `freeze.sh`, `latency.sh` termasuk `--under-load`, `big-transfer.sh`, `tailscale-local.sh`, `pair-restart.sh`; lihat `docs/laporan-akhir.md`). H-3b hanya untuk butir manual |
+| L-01, L-02, L-07, L-10, L-13, L-14 | `lulus` | Diukur WS-60 pada commit 5f8d14d, lalu diulang WS-80 pada pohon WS-80 (V2; regresi penuh, `freeze.sh`, `latency.sh` termasuk `--under-load`, `big-transfer.sh`, `tailscale-local.sh`, `pair-restart.sh`; lihat `docs/laporan-akhir.md`; V2 dijalankan sebelum Perbaikan 1, lihat bagian 10). H-3b hanya untuk butir manual |
 | L-03 | `terblokir-manusia (H-3)` | Bagian otomatis (22 tes `engine_pairing`, `pair-restart.sh` sekali di WS-80 V2) lulus; bagian UI menunggu manusia |
 | L-04 | `terblokir-manusia (H-1a, H-1b)` | Identitas "Tetituts Local Dev" belum ada |
 | L-05, L-06 | `terblokir-manusia (H-1a, H-1b, H-3)` | Capture dan rantai keyboard butuh izin dan manusia |
