@@ -1,0 +1,584 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { UI_DIR, createDocument, mountPanel, setupFake } from "./harness.mjs";
+
+const connect = await import(pathToFileURL(path.join(UI_DIR, "panels", "connect.js")).href);
+const { parseManual, manualLimitReached, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE, LABEL_UNVERIFIED, LABEL_NOT_BUILT, LABEL_NOT_DONE } = connect;
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+const sec = (m, name) => m.root.querySelector(`[data-section="${name}"]`);
+const txt = (el) => el?.textContent;
+const cmds = (m, cmd) => m.ipc.calls().filter((c) => c.cmd === cmd);
+
+/** Seperti mountPanel tetapi dengan handler invoke tambahan (useFake menyalin handlers). */
+async function mountWith(handlers, ctx = { os: "macos" }) {
+  const env = await setupFake();
+  env.ipc.useFake({ ...env.fake, handlers: { ...env.fake.handlers, ...handlers } });
+  const doc = createDocument(["connect"]);
+  const root = doc.querySelector('[data-panel="connect"]');
+  const panel = connect.mount(root, { ipc: env.ipc, state: env.state, on_file_drop() { return () => {}; }, notify() {}, ...ctx });
+  return { ...env, root, panel };
+}
+
+// ---- parseManual: vektor dari routes.rs (input_grammar_cases + tabel kode galat) ----
+const GRAMMAR = [
+  ["mac.tail1.ts.net.:24832", 24832, "mac.tail1.ts.net:24832"],
+  ["fe80::1", 24832, "[fe80::1]:24832"],
+  ["Mac.local", 24832, "mac.local:24832"],
+  ["-bad:80", 24832, null],
+  ["a_b.local:80", 24832, null],
+  ["ble:80", 24832, "ble:80"],
+  ["[fe80::1%4]:1234", 24832, "[fe80::1%4]:1234"],
+  ["[fe80::1%4]", 24832, "[fe80::1%4]:24832"],
+  ["[fe80::1%0]:1234", 24832, null],
+  ["[fe80::1%eth0]:1234", 24832, null],
+  [" 10.0.0.2 ", 24832, "10.0.0.2:24832"],
+  ["10.0.0.2:0", 24832, null],
+  ["10.0.0.2:99999", 24832, null],
+  ["10.0.0.2:8080", 24832, "10.0.0.2:8080"],
+  ["1.2.3", 24832, null],
+  ["host:abc", 24832, null],
+  ["host:+80", 24832, null],
+  ["[::1]", 24832, "[::1]:24832"],
+  ["[::1]:99", 24832, "[::1]:99"],
+  ["[::1", 24832, null],
+  ["[::1]x", 24832, null],
+  ["[host]:80", 24832, null],
+  ["::1", 24832, "[::1]:24832"],
+  ["host", 0, null],
+  ["host:80", 0, "host:80"],
+  ["10.0.0.2", 0, null],
+  ["", 24832, null],
+  ["   ", 24832, null],
+  ["a..b", 24832, null],
+  ["a-.b:80", 24832, null],
+  ["localhost", 24832, "localhost:24832"],
+  ["HOST.Example:9", 24832, "host.example:9"],
+  ["a".repeat(64) + ":80", 24832, null],
+  ["a".repeat(63) + ":80", 24832, `${"a".repeat(63)}:80`],
+  ["ble://x", 24832, null],
+];
+
+test("parseManual: tabel tata bahasa routes.rs", () => {
+  for (const [input, port, want] of GRAMMAR) {
+    const r = parseManual(input, port);
+    if (want === null) assert.equal(r.ok, false, `${input} harus ditolak`);
+    else {
+      assert.equal(r.ok, true, `${input}: ${r.message}`);
+      assert.equal(r.canonical, want, input);
+      // round-trip: bentuk kanonis diurai lagi hasilnya sama (FromStr)
+      assert.equal(parseManual(want, 24832).canonical, want, `round-trip ${want}`);
+    }
+  }
+});
+
+test("parseManual: kode galat per varian RouteParseError", () => {
+  const code = (i, p = 24832) => { const r = parseManual(i, p); assert.equal(r.ok, false, i); assert.equal(typeof r.message, "string"); assert.ok(r.message.length > 0); return r.code; };
+  assert.equal(code(""), "Empty");
+  assert.equal(code("host:0"), "BadPort");
+  assert.equal(code("host:65536"), "BadPort");
+  assert.equal(code("host:+80"), "BadPort");
+  assert.equal(code("host:"), "BadPort");
+  assert.equal(code("1.2.3.4:0"), "BadPort");
+  assert.equal(code("[::1]:0"), "BadPort");
+  assert.equal(code("1.2.3.4:99999"), "BadPort");
+  assert.equal(code("host", 0), "BadPort");
+  assert.equal(code("[::1]", 0), "BadPort");
+  assert.equal(code("::1", 0), "BadPort");
+  assert.equal(code("host", 65536), "BadPort");
+  assert.equal(code("::1:24832"), "BadHost");
+  assert.equal(code("999.1.1.1:80"), "BadHost");
+  assert.equal(code(":80"), "BadHost");
+  assert.equal(code("a b:80"), "BadHost");
+  assert.equal(code(".a:80"), "BadHost");
+  assert.equal(code("a..b:80"), "BadHost");
+  assert.equal(code("a-:80"), "BadHost");
+  assert.equal(code("-a:80"), "BadHost");
+  assert.equal(code("a_b.local:80"), "BadHost");
+  assert.equal(code("a..:80"), "BadHost");
+  assert.equal(code(".:80"), "BadHost");
+  assert.equal(code("a".repeat(64) + ":80"), "BadHost");
+  assert.equal(code("a.".repeat(130) + "a:80"), "BadHost"); // > 253 byte
+  assert.equal(code("fe80::1%4"), "BadHost"); // r1-6
+  assert.equal(code("fe80::1%4:80"), "BadHost");
+  assert.equal(code("[fe80::1%0]:80"), "BadAddress");
+  assert.equal(code("[fe80::1%x]:80"), "BadAddress");
+  assert.equal(code("[fe80::1%4294967296]:80"), "BadAddress");
+  assert.equal(code("[host]:80"), "BadAddress");
+  assert.equal(code("[::1"), "BadAddress");
+  assert.equal(code("[::1]x"), "BadAddress");
+  assert.equal(code("[1.2.3.4]:80"), "BadAddress");
+});
+
+test("parseManual: kanonis, host, port; IPv6, titik akhir, spasi", () => {
+  assert.deepEqual(parseManual("  Mac.Tail1.ts.net.  ", 24832), { ok: true, canonical: "mac.tail1.ts.net:24832", host: "mac.tail1.ts.net", port: 24832 });
+  assert.deepEqual(parseManual("[fe80::1%04]:1234", 1), { ok: true, canonical: "[fe80::1%4]:1234", host: "fe80::1%4", port: 1234 });
+  assert.equal(parseManual("2001:0DB8:0:0:0:0:0:1", 80).canonical, "[2001:db8::1]:80");
+  assert.equal(parseManual("[2001:db8:0:1:0:0:0:1]:9", 80).canonical, "[2001:db8:0:1::1]:9"); // run nol terpanjang
+  assert.equal(parseManual("[1:0:2:3:4:5:6:7]", 80).canonical, "[1:0:2:3:4:5:6:7]:80"); // satu nol tidak dipadatkan
+  assert.equal(parseManual("::", 80).canonical, "[::]:80");
+  assert.equal(parseManual("::ffff:1.2.3.4", 80).canonical, "[::ffff:1.2.3.4]:80");
+  assert.equal(parseManual("1:2:3:4:5:6:7:8", 80).canonical, "[1:2:3:4:5:6:7:8]:80");
+  assert.equal(parseManual("1:2:3:4:5:6:7:8:9", 80).ok, false);
+  assert.equal(parseManual("1::2::3", 80).ok, false);
+  assert.equal(parseManual("host:00080", 1).canonical, "host:80");
+  assert.equal(parseManual("host:65535", 1).canonical, "host:65535");
+  assert.equal(parseManual("01.2.3.4", 80).ok, false); // nol di depan ditolak (Rust)
+  assert.equal(parseManual("a.b.", 80).canonical, "a.b:80");
+  assert.equal(parseManual("a.b..", 80).ok, false);
+  assert.equal(parseManual("1.2.3.4.", 80).ok, false);
+  assert.equal(parseManual("　host ", 80).canonical, "host:80"); // spasi Unicode dipangkas
+});
+
+// ---- manualLimitReached ----
+test("manualLimitReached: abaikan last:, izinkan alamat yang sudah ada", () => {
+  const eight = Array.from({ length: 8 }, (_, i) => `10.0.0.${i + 1}:24832`);
+  const peer = { addresses: [...eight, "last:192.168.1.5:24832"] };
+  assert.equal(manualLimitReached(peer, "10.0.0.99:24832"), true);
+  assert.equal(manualLimitReached(peer, "10.0.0.3:24832"), false);
+  assert.equal(manualLimitReached({ addresses: [...eight.slice(0, 7), "last:1.1.1.1:1"] }, "10.0.0.99:24832"), false);
+  assert.equal(manualLimitReached(null, "x:1"), false);
+  assert.equal(manualLimitReached({ addresses: [] }, "x:1"), false);
+});
+
+// ---- formulir manual ----
+test("manual: alamat tidak sah -> pesan galat, tanpa invoke", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "a_b.local";
+  for (const a of ["check", "pair"]) {
+    man.querySelector(`[data-action="${a}"]`).click();
+    await tick();
+    assert.match(txt(m.root.querySelector('[data-role="error"]')), /nama host tidak sah/);
+  }
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+  man.querySelector('[data-field="port"]').value = "0";
+  man.querySelector('[data-action="pair"]').click();
+  assert.match(txt(m.root.querySelector('[data-role="error"]')), /port harus angka/);
+  man.querySelector('[data-field="port"]').value = "abc";
+  man.querySelector('[data-action="check"]').click();
+  assert.match(txt(m.root.querySelector('[data-role="error"]')), /port harus angka/);
+  assert.equal(cmds(m, "diagnose").length + cmds(m, "pair_with").length, 0);
+});
+
+test("manual: port bawaan 24832; Periksa koneksi mengirim STRING; Pasangkan mengirim {type:ip,value}", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const man = sec(m, "manual");
+  assert.equal(man.querySelector('[data-field="port"]').value, "24832");
+  man.querySelector('[data-field="host"]').value = " Mac.Local ";
+  man.querySelector('[data-action="check"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "mac.local:24832" } }]);
+  assert.equal(typeof cmds(m, "diagnose")[0].args.endpoint, "string");
+  man.querySelector('[data-field="host"]').value = "fe80::1";
+  man.querySelector('[data-field="port"]').value = "";
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "[fe80::1]:24832" } } }]);
+  assert.match(txt(m.root.querySelector('[data-role="status"]')), /percobaan 5/);
+  // port di kolom alamat menang atas kolom port
+  man.querySelector('[data-field="host"]').value = "10.0.0.2:8080";
+  man.querySelector('[data-field="port"]').value = "9999";
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with")[1].args.endpoint.value, "10.0.0.2:8080");
+});
+
+test("manual: alamat Manual ke-9 ditolak tanpa invoke; galat engine alamat_manual_penuh dipetakan", async () => {
+  const eight = Array.from({ length: 8 }, (_, i) => `10.0.0.${i + 1}:24832`);
+  let full = false;
+  const m = await mountWith({ pair_with: () => { if (full) throw { code: "alamat_manual_penuh", message: "mentah" }; return { attempt: 1 }; } });
+  const state = structuredClone((await m.ipc.invoke("app_state")));
+  state.peers[0].addresses = [...eight, "last:192.168.1.5:24832"];
+  m.panel.update(state);
+  const man = sec(m, "manual");
+  const sel = man.querySelector('[data-field="peer"]');
+  assert.equal(sel.value, "");
+  assert.equal(sel.children[0].textContent, "Perangkat baru");
+  assert.equal(sel.children.length, 1 + state.peers.length);
+  sel.value = state.peers[0].id;
+  const host = man.querySelector('[data-field="host"]');
+  const err = () => txt(m.root.querySelector('[data-role="error"]'));
+
+  host.value = "10.0.0.99";
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(err(), LIMIT_MESSAGE);
+  assert.equal(cmds(m, "pair_with").length, 0, "engine tidak boleh dipanggil");
+
+  host.value = "10.0.0.3"; // sudah ada: bukan alamat baru
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 1);
+  assert.ok(!err());
+
+  // pilihan bertahan lewat update; perangkat baru tidak dibatasi
+  m.panel.update(state);
+  assert.equal(sel.value, state.peers[0].id);
+  sel.value = "";
+  host.value = "10.0.0.99";
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 2);
+
+  // galat engine dipetakan ke pesan yang sama, tidak melempar
+  full = true;
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(err(), LIMIT_MESSAGE);
+});
+
+// ---- galat invoke ----
+test("galat invoke: peta code, tidak melempar", async () => {
+  const m = await mountWith({ diagnose: () => { throw { code: "belum_tersedia", message: "x" }; }, pair_with: () => { throw { code: "lain", message: "pesan engine" }; } });
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+  man.querySelector('[data-action="check"]').click();
+  await tick();
+  assert.match(txt(m.root.querySelector('[data-role="error"]')), /belum tersedia/);
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(txt(m.root.querySelector('[data-role="error"]')), "pesan engine");
+  assert.equal(m.root.querySelector('[data-role="error"]').hidden, false);
+});
+
+// ---- diagnosis bertahap ----
+// [kelas, langkah, ringkasan, saran]; saran dari NETDIAG_ADVICE (dijaga sama dengan Rust oleh tes di bawah)
+const A = (prefix, tail) => NETDIAG_ADVICE.find((x) => x.startsWith(prefix) && (tail === undefined || x.endsWith(tail === "ts" ? "port aplikasi." : "coba IP langsung.")));
+const DIAG = [
+  ["InvalidEndpoint", "resolve", "Gagal mengurai alamat (alamat kosong)", A("Alamat tidak sah")],
+  ["NameNotResolved", "resolve", "Gagal mengurai alamat (nama tidak ditemukan)", A("Nama tidak dapat diurai")],
+  ["NoAddresses", "resolve", "Gagal mengurai alamat (tanpa alamat)", A("Nama diurai tetapi")],
+  ["Timeout", "tcp", "Gagal tersambung: 192.168.1.20:24832: timed out", A("Koneksi habis waktu", "lan")],
+  ["Timeout/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: timed out", A("Koneksi habis waktu", "ts")],
+  ["Refused", "tcp", "Gagal tersambung: 192.168.1.20:24832: connection refused", A("Tujuan menolak koneksi", "lan")],
+  ["Refused/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: connection refused", A("Tujuan menolak koneksi", "ts")],
+  ["Unreachable", "tcp", "Gagal tersambung: 192.168.1.20:24832: no route to host", A("Tidak ada rute", "lan")],
+  ["Unreachable/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: no route to host", A("Tidak ada rute", "ts")],
+  ["Reset", "tls", "Jabat tangan gagal (connection reset)", A("Koneksi diputus", "lan")],
+  ["Reset/ts", "tls", "Jabat tangan gagal (connection reset)", A("Koneksi diputus", "ts")],
+  ["PermissionDenied", "tcp", "Gagal tersambung: 192.168.1.20:24832: permission denied", A("Koneksi diblokir")],
+  ["HandshakeFailed", "tls", "Jabat tangan gagal (alert)", A("Jabat tangan aman gagal")],
+  ["UntrustedPeer", "trust", "Identitas tidak dikenal", A("Identitas perangkat tujuan")],
+  ["Other", "tcp", "Gagal tersambung: 192.168.1.20:24832: aneh", A("Galat tak dikenal", "lan")],
+  ["Other/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: aneh", A("Galat tak dikenal", "ts")],
+];
+
+test("NETDIAG_ADVICE sama persis dengan literal saran di advice_for (src/netdiag.rs)", () => {
+  const src = fs.readFileSync(new URL("../../src/netdiag.rs", import.meta.url), "utf8");
+  const start = src.indexOf("fn advice_for");
+  assert.ok(start >= 0, "advice_for tidak ditemukan");
+  const end = src.indexOf("\n}\n", start);
+  const body = src.slice(start, end);
+  const lit = (text) => [...text.matchAll(/"((?:[^"\\]|\\[\s\S])*)"/g)].map((m) => m[1].replace(/\\\r?\n\s*/g, ""));
+  const cst = (name) => lit(body.slice(body.indexOf(`const ${name}: &str`)))[0];
+  const TS = cst("TS");
+  const LAN = cst("LAN");
+  const rest = body.slice(body.indexOf("match code"));
+  const want = new Set();
+  for (const l of lit(rest)) {
+    assert.ok(!l.includes("\\"), `escape tak terduga: ${l}`);
+    if (l.includes("{tail}")) { want.add(l.replace("{tail}", LAN)); want.add(l.replace("{tail}", TS)); }
+    else want.add(l);
+  }
+  assert.equal(want.size, 16);
+  assert.deepEqual([...new Set(NETDIAG_ADVICE)].sort(), [...want].sort());
+  assert.equal(NETDIAG_ADVICE.length, 16);
+});
+
+test("diagnosis: setiap kelas DiagCode (LAN dan Tailscale) -> pesan dan saran benar", async () => {
+  const m = await mountWith({ diagnose: () => ({}) }); // diagnose berhasil dimulai; hasil lewat event
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "192.168.1.20";
+  man.querySelector('[data-action="check"]').click();
+  await tick();
+  const ep = "192.168.1.20:24832";
+  assert.equal(m.root.querySelector('[data-role="diagnosis"]').hidden, false);
+  // kelas unik: 11 kode
+  assert.equal(new Set(DIAG.map((d) => d[0].split("/")[0])).size, 11);
+  for (const [cls, step, summary, advice] of DIAG) {
+    m.ipc.emit(m.ipc.EVENTS.diagnosis, {
+      type: "diagnosis", endpoint: ep,
+      steps: [{ name: step, status: "failed", detail: `${summary}. ${advice}`, elapsed_ms: 7 }],
+    });
+    const row = m.root.querySelector(`[data-step="${step}"]`);
+    assert.ok(row, cls);
+    assert.equal(row.getAttribute("data-status"), "failed");
+    assert.equal(txt(row.querySelector('[data-role="message"]')), summary, cls);
+    assert.equal(txt(row.querySelector('[data-role="advice"]')), advice, `${cls}: saran`);
+  }
+});
+
+test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain diabaikan", async () => {
+  const m = await mountWith({ diagnose: () => ({}) }); // diagnose berhasil dimulai; hasil lewat event
+  // sebelum ada permintaan: diabaikan
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis);
+  assert.equal(m.root.querySelector('[data-role="diagnosis"]').hidden, true);
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "192.168.1.20";
+  man.querySelector('[data-action="check"]').click();
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "10.9.9.9:1", steps: [{ name: "tcp", status: "ok", detail: "asing", elapsed_ms: 1 }] });
+  assert.equal(m.root.querySelector('[data-step="tcp"]'), null);
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis); // fixture: tcp ok, tls failed, trust skipped
+  assert.equal(m.root.querySelector('[data-step="tcp"]').getAttribute("data-status"), "ok");
+  assert.equal(txt(m.root.querySelector('[data-step="tcp"]').querySelector('[data-role="detail"]')).trim(), "tersambung");
+  const tls = m.root.querySelector('[data-step="tls"]');
+  assert.equal(txt(tls.querySelector('[data-role="message"]')), "sertifikat tidak dikenal");
+  assert.equal(tls.querySelector('[data-role="advice"]'), null); // tanpa ". " -> tanpa saran
+  assert.equal(m.root.querySelector('[data-step="trust"]').getAttribute("data-status"), "skipped");
+  // nama langkah tak dikenal tetap tampil
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [{ name: "baru", status: "ok", detail: "", elapsed_ms: 0 }] });
+  assert.equal(txt(m.root.querySelector('[data-step="baru"]').querySelector('[data-role="label"]')), "baru");
+  assert.equal(m.root.querySelector('[data-step="tcp"]'), null); // diganti hasil terbaru
+});
+
+test("splitDetail: tanpa saran dikenal -> pisah pada '. ' PERTAMA", () => {
+  assert.deepEqual(splitDetail("a. b. c"), { message: "a", advice: "b. c" });
+  assert.deepEqual(splitDetail("tanpa saran"), { message: "tanpa saran", advice: "" });
+});
+
+test("splitDetail: galat OS Windows memuat '. ' di ringkasan; saran dipotong sebagai akhiran", () => {
+  const refusedLan = A("Tujuan menolak koneksi", "lan");
+  const msg = "Gagal tersambung: 192.168.1.20:24832: gagal (No connection could be made because the target machine actively refused it. (os error 10061))";
+  assert.deepEqual(splitDetail(`${msg}. ${refusedLan}`), { message: msg, advice: refusedLan });
+  // ringkasan resolve dengan contoh "mis. [::1]:24832" sebelum saran
+  const resolveMsg = "Gagal mengurai alamat (nama host tidak sah (IPv6 harus dalam kurung siku, mis. [::1]:24832))";
+  const adv = A("Alamat tidak sah");
+  assert.deepEqual(splitDetail(`${resolveMsg}. ${adv}`), { message: resolveMsg, advice: adv });
+  // saran yang sendiri memuat ". " tetap utuh
+  assert.deepEqual(splitDetail(`x. ${adv}`), { message: "x", advice: adv });
+  // setiap saran, dengan ringkasan memuat ". "
+  for (const a of NETDIAG_ADVICE) assert.deepEqual(splitDetail(`a. (b). ${a}`), { message: "a. (b)", advice: a });
+});
+
+// ---- label status ----
+test("label status rute mengikuti fixture dan support buatan", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  m.panel.update(m.raw.state);
+  const lbl = (n) => txt(sec(m, n).querySelector('[data-role="support"]'));
+  assert.equal(lbl("lan"), LABEL_UNVERIFIED); // macos/lan menunggu-gerbang
+  assert.equal(lbl("manual"), LABEL_UNVERIFIED);
+  assert.equal(lbl("tailscale"), LABEL_UNVERIFIED); // tanpa sel
+  const s = structuredClone(m.raw.state);
+  const cell = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
+  s.support = [cell("lan", "adaptor-terkompilasi"), cell("tailscale", "belum dikerjakan"), cell("ble", "lulus")];
+  m.panel.update(s);
+  assert.equal(lbl("lan"), LABEL_NOT_BUILT);
+  assert.equal(lbl("manual"), LABEL_NOT_BUILT);
+  assert.equal(lbl("tailscale"), LABEL_NOT_DONE);
+  assert.equal(sec(m, "ble").querySelector('[data-role="support"]').hidden, true); // lulus: tanpa label
+  s.support.push({ ...cell("lan", "belum dikerjakan"), feature: "inject" });
+  m.panel.update(s);
+  assert.equal(lbl("lan"), LABEL_NOT_DONE); // terburuk
+  // OS lain tidak ikut
+  const w = await mountPanel("connect", { ctx: { os: "windows" } });
+  w.panel.update(s);
+  assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), LABEL_UNVERIFIED);
+});
+
+// ---- BLE ----
+test("BLE: section tersembunyi kecuali experimental.ble", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const s = structuredClone(m.raw.state);
+  s.settings.experimental.ble = false;
+  m.panel.update(s);
+  assert.equal(sec(m, "ble").hidden, true);
+  s.settings.experimental.ble = true;
+  m.panel.update(s);
+  assert.equal(sec(m, "ble").hidden, false);
+  m.panel.update({ ...s, settings: undefined });
+  assert.equal(sec(m, "ble").hidden, true);
+});
+
+// ---- LAN ----
+test("LAN: lan_browse on/off; Pasangkan memakai alamat pertama; unmount melepas listener", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  assert.deepEqual(cmds(m, "lan_browse"), [{ cmd: "lan_browse", args: { on: true } }]);
+  m.panel.update(m.raw.state);
+  const row = sec(m, "lan").querySelector('[data-candidate="Laptop Linux"]');
+  assert.ok(row);
+  assert.equal(sec(m, "lan").querySelector('[data-candidate="Ponsel"]'), null); // BLE bukan LAN
+  assert.equal(row.querySelector('[data-action="try"]'), null);
+  row.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "192.168.1.31:24832" } } }]);
+  // kandidat tanpa alamat: galat, tanpa invoke
+  const s = structuredClone(m.raw.state);
+  s.candidates = [{ name: "Kosong", addresses: [], source: "lan", paired_hint: false, ble_id: null }];
+  m.panel.update(s);
+  sec(m, "lan").querySelector('[data-candidate="Kosong"]').querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 1);
+  assert.match(txt(m.root.querySelector('[data-role="error"]')), /belum punya alamat/);
+  // unmount
+  m.panel.unmount();
+  assert.deepEqual(cmds(m, "lan_browse").at(-1), { cmd: "lan_browse", args: { on: false } });
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis);
+  m.panel.update(m.raw.state);
+  assert.equal(m.root.children.length, 0);
+  m.panel.unmount(); // aman dua kali
+  assert.equal(cmds(m, "lan_browse").length, 2);
+});
+
+test("LAN: lan_browse gagal tampil di section, tidak melempar", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } }); // fixture tanpa handler lan_browse
+  await tick();
+  assert.match(txt(sec(m, "lan").querySelector('[data-role="lan-error"]')), /belum tersedia/);
+});
+
+// ---- Tailscale ----
+test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const ts = sec(m, "tailscale");
+  const st = () => txt(ts.querySelector('[data-role="ts-status"]'));
+  const s = structuredClone(m.raw.state);
+  m.panel.update(s); // fixture: running, satu IP
+  assert.equal(st(), "Tailscale aktif");
+  assert.match(txt(ts.querySelector('[data-role="ts-ips"]')), /100\.101\.102\.103/);
+  assert.equal(ts.querySelector('[data-role="ts-name"]').hidden, true);
+  assert.match(txt(ts.querySelector('[data-role="ts-explain"]')), /hanya menyediakan jalur jaringan.*pairing Tetituts tetap diperlukan/i);
+  s.me.tailscale = { state: "running", addresses: ["100.64.0.1", "fd7a:115c:a1e0::1", "mac.tail1.ts.net"] };
+  m.panel.update(s);
+  assert.match(txt(ts.querySelector('[data-role="ts-ips"]')), /100\.64\.0\.1, fd7a:115c:a1e0::1/);
+  assert.equal(txt(ts.querySelector('[data-role="ts-name"]')), "Nama MagicDNS: mac.tail1.ts.net");
+  s.me.tailscale = { state: "stopped", addresses: [] };
+  m.panel.update(s);
+  assert.equal(st(), "Tailscale mati atau belum masuk");
+  assert.equal(ts.querySelector('[data-role="ts-detail"]').hidden, true);
+  s.me.tailscale = { state: "stopped", addresses: [], detail: "Belum login ke tailnet" };
+  m.panel.update(s);
+  assert.equal(txt(ts.querySelector('[data-role="ts-detail"]')), "Belum login ke tailnet");
+  s.me.tailscale = { state: "absent", addresses: [] };
+  m.panel.update(s);
+  assert.equal(st(), "Tailscale belum terpasang");
+  assert.match(txt(ts.querySelector('[data-role="ts-advice"]')), /Pasang Tailscale/);
+  s.me.tailscale = { state: "unknown", addresses: [] };
+  m.panel.update(s);
+  assert.equal(st(), "Status Tailscale belum diketahui");
+  assert.equal(ts.querySelector('[data-role="ts-advice"]').hidden, true);
+  m.panel.update({ ...s, me: undefined });
+  assert.equal(st(), "Status Tailscale belum diketahui");
+});
+
+test("Tailscale: Periksa Tailscale, Coba (diagnose) dan Pasangkan (pair_with) sampai selesai", async () => {
+  const m = await mountWith({ diagnose: () => ({}) }); // diagnose berhasil dimulai; hasil lewat event
+  const ts = sec(m, "tailscale");
+  const s = structuredClone(m.raw.state);
+  s.candidates = [
+    ...s.candidates,
+    { name: "Mac Mini", addresses: ["100.64.0.9:24832", "100.64.0.10:24832"], source: "tailscale", paired_hint: true, ble_id: null },
+    { name: "Server", addresses: ["server.tail1.ts.net"], source: "tailscale", paired_hint: false, ble_id: null },
+  ];
+  m.panel.update(s);
+  ts.querySelector('[data-action="ts-probe"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "tailscale_probe").length, 1);
+  assert.equal(sec(m, "lan").querySelector('[data-candidate="Mac Mini"]'), null);
+  const row = ts.querySelector('[data-candidate="Mac Mini"]');
+  row.querySelector('[data-action="try"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "100.64.0.9:24832" } }]);
+  // hasil diagnosis lewat event
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "100.64.0.9:24832", steps: [{ name: "tcp", status: "ok", detail: "tersambung", elapsed_ms: 4 }] });
+  assert.equal(m.root.querySelector('[data-step="tcp"]').getAttribute("data-status"), "ok");
+  row.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "100.64.0.9:24832" } } }]);
+  // nama MagicDNS tanpa port -> port bawaan me.port
+  ts.querySelector('[data-candidate="Server"]').querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with")[1].args.endpoint.value, "server.tail1.ts.net:24832");
+});
+
+// ---- update ----
+test("update me-render tanpa menghapus isi input", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const man = sec(m, "manual");
+  const host = man.querySelector('[data-field="host"]');
+  const port = man.querySelector('[data-field="port"]');
+  host.value = "ketikan.saya";
+  port.value = "1234";
+  m.panel.update(m.raw.state);
+  m.panel.update(m.raw.state);
+  assert.equal(sec(m, "manual").querySelector('[data-field="host"]'), host); // elemen sama
+  assert.equal(host.value, "ketikan.saya");
+  assert.equal(port.value, "1234");
+});
+
+test("ctx.os kosong: label belum terverifikasi, tidak melempar", async () => {
+  const m = await mountPanel("connect", { ctx: { os: undefined } });
+  m.panel.update(m.raw.state);
+  assert.ok(txt(sec(m, "lan").querySelector('[data-role="support"]')));
+});
+
+// ---- W-4: celah mutan ----
+test("manual: port kustom di kolom Port sampai ke diagnose dan pair_with", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+  man.querySelector('[data-field="port"]').value = "30000";
+  man.querySelector('[data-action="check"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "10.0.0.2:30000" } }]);
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "10.0.0.2:30000" } } }]);
+});
+
+test("parseManual: batas host tepat 253 byte diterima, 254 ditolak (routes::valid_host)", () => {
+  const l63 = "a".repeat(63);
+  const h253 = `${l63}.${l63}.${l63}.${"b".repeat(61)}`; // 63*3 + 61 + 3 titik = 253
+  const h254 = `${l63}.${l63}.${l63}.${"b".repeat(62)}`;
+  assert.equal(h253.length, 253);
+  assert.equal(h254.length, 254);
+  assert.equal(parseManual(h253, 80).canonical, `${h253}:80`);
+  assert.equal(parseManual(`${h253}.`, 80).canonical, `${h253}:80`); // titik akhir dibuang dulu
+  assert.equal(parseManual(h254, 80).code, "BadHost");
+  assert.equal(parseManual(`${h254}.`, 80).code, "BadHost");
+});
+
+test("parseManual: pangkas = char::is_whitespace Rust (U+0085 dipangkas, U+FEFF tidak)", () => {
+  assert.equal(parseManual("\u0085host\u0085", 80).canonical, "host:80"); // JS trim() tidak memangkas U+0085
+  assert.equal(parseManual("﻿host", 80).code, "BadHost"); // JS trim() memangkas U+FEFF, Rust tidak
+  assert.equal(parseManual("host﻿", 80).code, "BadHost");
+  assert.equal(parseManual("﻿10.0.0.2", 80).code, "BadHost");
+  assert.equal(parseManual("﻿", 80).code, "BadHost"); // bukan kosong: U+FEFF tidak dipangkas
+});
+
+test("parseManual: seri run nol IPv6 memadatkan run PERTAMA (Display Rust)", () => {
+  assert.equal(parseManual("1:0:0:2:0:0:3:4", 24832).canonical, "[1::2:0:0:3:4]:24832");
+  assert.equal(parseManual("[1:0:0:2:0:0:3:4]:9", 1).canonical, "[1::2:0:0:3:4]:9");
+});
+
+// ---- W-5: diagnose gagal tidak meninggalkan "Memeriksa ..." ----
+test("diagnose gagal: blok diagnosis tersembunyi, galat tampil, event susulan diabaikan", async () => {
+  const m = await mountWith({ diagnose: () => { throw { code: "belum_tersedia", message: "x" }; } });
+  const man = sec(m, "manual");
+  const diag = m.root.querySelector('[data-role="diagnosis"]');
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+  man.querySelector('[data-action="check"]').click();
+  await tick();
+  assert.equal(diag.hidden, true);
+  assert.ok(!txt(diag).includes("Memeriksa"));
+  assert.match(txt(m.root.querySelector('[data-role="error"]')), /belum tersedia/);
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "10.0.0.2:24832", steps: [{ name: "tcp", status: "ok", detail: "", elapsed_ms: 1 }] });
+  assert.equal(diag.hidden, true);
+  assert.equal(m.root.querySelector('[data-step="tcp"]'), null);
+});
+
+// ---- batas alamat manual dari engine ----
+test("pair_with menolak alamat_manual_penuh -> LIMIT_MESSAGE yang jelas", async () => {
+  const m = await mountWith({ pair_with: () => { throw { code: "alamat_manual_penuh", message: "mentah" }; } });
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  const e = m.root.querySelector('[data-role="error"]');
+  assert.equal(txt(e), LIMIT_MESSAGE);
+  assert.equal(e.hidden, false);
+  assert.match(LIMIT_MESSAGE, /8 alamat manual.*tidak disimpan.*hapus/i);
+});
