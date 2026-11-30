@@ -1,0 +1,1278 @@
+//! Tes integrasi berbagi (WS-31): tiga engine nyata di loopback, A = hub/pengendali,
+//! B dan C = tujuan yang HANYA dipasangkan dengan A (lewat `TcpRelay` di depan B dan C).
+//! Kait berbagi produksi dipasang lewat `PeerOpts::sharing()`.
+//!
+//! Aturan mutu: sinkronisasi lewat `wait_*`/`poll_until` (tenggat 10 s); satu-satunya
+//! jendela waktu tetap adalah "tidak boleh terjadi" (`never`) dan satu jeda balapan
+//! yang diberi nama (`RACE_WINDOW`). Tiap peer punya folder sementara sendiri yang
+//! dihapus saat dijatuhkan; tes tidak bergantung urutan. Setelah skenario gagal/batal
+//! tidak boleh tersisa entri `.tetituts-*` (`assert_clean`).
+//!
+//! Tampilan berbagi dibaca lewat `TestPeer::sharing_view`/`wait_sharing`, yang menerima
+//! `State` parsial kait (sekarang) maupun `State` engine penuh (setelah TIKET T2).
+//!
+//! Batas simulasi: loopback selalu rute cepat, jadi "di atas batas kelas lambat" diuji
+//! dengan menurunkan `Limits::max_file_bytes_fast` (kode batas yang sama).
+#![cfg(feature = "net")]
+
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tetituts::broadcast::Mode;
+use tetituts::engine::api::{
+    ClipboardStatus, EngineCommand as Cmd, EngineEvent, EntryAction, EntryOutcomeView, EntryResult,
+    FocusMode, FocusTarget, LayoutDoc, Reply, Settings, TransferDirection, TransferState,
+    TransferView,
+};
+use tetituts::identity::Identity;
+use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
+use tetituts::lease::{Control, Input};
+use tetituts::ports::{Captured, ClipContent};
+use tetituts::proto::{DeviceId, Limits, OfferId, Perms};
+use tetituts::testkit::net::*;
+
+/// Jendela pendek untuk menegaskan sesuatu TIDAK terjadi.
+const QUIET: Duration = Duration::from_millis(900);
+/// Jeda balapan bernama: memberi waktu pekerja membuat/mengikat koneksi data setelah
+/// koneksi itu terlihat di penerus (tidak ada sinyal engine untuk itu).
+const RACE_WINDOW: Duration = Duration::from_millis(400);
+const MIB: usize = 1024 * 1024;
+
+fn all_perms() -> Perms {
+    Perms {
+        control: true,
+        broadcast: true,
+        clip_read: true,
+        clip_write: true,
+        files_send: true,
+        files_receive: true,
+    }
+}
+
+fn never(window: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    !poll_until(window, &mut cond)
+}
+
+// ------------------------------------------------------------------ rig tiga engine
+
+struct Rig {
+    a: TestPeer,
+    b: TestPeer,
+    c: TestPeer,
+    rb: TcpRelay,
+    _rc: TcpRelay,
+    scratch: TempDir,
+    hub_identity: Vec<u8>,
+}
+
+fn apply_layout(ctrl: &TestPeer, ids: &[DeviceId]) {
+    let dev = |x: i32, device: DeviceRef| LayoutDevice {
+        device,
+        x,
+        y: 0,
+        monitors: vec![LayoutMonitor {
+            id: "m0".into(),
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        }],
+    };
+    let mut devices = vec![dev(0, DeviceRef::SelfDevice)];
+    for (i, id) in ids.iter().enumerate() {
+        devices.push(dev(1920 * (i as i32 + 1), DeviceRef::Peer(*id)));
+    }
+    ctrl.call_ok(Cmd::ApplyLayout(LayoutDoc {
+        devices,
+        ..LayoutDoc::empty()
+    }));
+}
+
+impl Rig {
+    fn new() -> Rig {
+        Self::with(|_, o| o)
+    }
+
+    /// `tweak(nama, opts)` mengubah `PeerOpts` tiap peer ("hub", "tujuan-b", "tujuan-c").
+    fn with(tweak: impl Fn(&str, PeerOpts) -> PeerOpts) -> Rig {
+        let hub_id = Identity::generate().expect("identitas hub");
+        let hub_identity = hub_id.credential_record().to_vec();
+        let a = TestPeer::start(tweak(
+            "hub",
+            PeerOpts::new("hub").sharing().identity(hub_id),
+        ));
+        let b = TestPeer::start(tweak("tujuan-b", PeerOpts::new("tujuan-b").sharing()));
+        let c = TestPeer::start(tweak("tujuan-c", PeerOpts::new("tujuan-c").sharing()));
+        let (rb, rc) = (TcpRelay::in_front_of(&b), TcpRelay::in_front_of(&c));
+        for (t, r) in [(&b, &rb), (&c, &rc)] {
+            pair_with(
+                t,
+                &a,
+                PairOpts {
+                    via: Some(r.endpoint()),
+                    host_perms: all_perms(),
+                    guest_perms: all_perms(),
+                    make_controller: true,
+                },
+            );
+            wait_session(&a, t);
+        }
+        apply_layout(&a, &[b.id, c.id]);
+        for (x, y) in [(&b, &c), (&c, &b)] {
+            x.expect_state("roster memuat tujuan lain", |s| {
+                s.roster.iter().any(|r| r.id == y.id)
+            });
+        }
+        Rig {
+            a,
+            b,
+            c,
+            rb,
+            _rc: rc,
+            scratch: TempDir::new("berkas"),
+            hub_identity,
+        }
+    }
+
+    fn auto_accept_all(&self) {
+        for p in [&self.a, &self.b, &self.c] {
+            update_settings(p, |s| s.auto_accept_files = true);
+        }
+    }
+
+    /// Hub berhenti lalu hidup lagi dengan identitas, kepercayaan, dan pengaturan sama.
+    fn restart_hub(&mut self) {
+        let persisted = self.a.store.persisted();
+        self.a.shutdown();
+        let id = Identity::from_credential_record(&self.hub_identity).expect("identitas hub");
+        let fresh = TestPeer::start(
+            PeerOpts::new("hub")
+                .sharing()
+                .controller()
+                .identity(id)
+                .persisted(persisted),
+        );
+        drop(std::mem::replace(&mut self.a, fresh));
+        wait_session(&self.a, &self.b);
+        wait_session(&self.a, &self.c);
+    }
+
+    fn focus(&self, target: &TestPeer) {
+        self.a.call_ok(Cmd::Focus(FocusTarget::Peer(target.id)));
+        self.a.expect_state("fokus berpindah", |s| {
+            s.focus.mode == FocusMode::Remote && s.focus.peer == Some(target.id)
+        });
+    }
+
+    fn broadcast_b_and_c(&self) {
+        self.a.call_ok(Cmd::BroadcastStart {
+            members: vec![(self.b.id, 0), (self.c.id, 0)],
+            mode: Mode::Both,
+        });
+        self.a.expect_state("Broadcast B+C aktif", |s| {
+            s.focus.mode == FocusMode::Broadcast
+                && s.focus.members.as_ref().is_some_and(|m| m.len() == 2)
+        });
+    }
+}
+
+fn update_settings(p: &TestPeer, f: impl FnOnce(&mut Settings)) {
+    let mut s = p.state().settings;
+    f(&mut s);
+    p.call_ok(Cmd::UpdateSettings(s));
+}
+
+// ------------------------------------------------------------------ berkas dan folder
+
+fn recv_dir(p: &TestPeer) -> PathBuf {
+    p.dir.path().join("terima")
+}
+
+fn write_file(dir: &Path, name: &str, len: usize, seed: u8) -> PathBuf {
+    let path = dir.join(name);
+    let mut f = fs::File::create(&path).expect("buat berkas sumber");
+    write_pseudo(&mut f, len, seed);
+    path
+}
+
+fn write_pseudo(f: &mut fs::File, len: usize, seed: u8) {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15 ^ u64::from(seed);
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(chunk.len());
+        for b in chunk[..n].iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        f.write_all(&chunk[..n]).expect("tulis berkas sumber");
+        left -= n;
+    }
+}
+
+fn sha(path: &Path) -> [u8; 32] {
+    let mut f = fs::File::open(path).unwrap_or_else(|e| panic!("buka {}: {e}", path.display()));
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).expect("baca");
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    h.finalize().into()
+}
+
+fn assert_same_file(src: &Path, dst: &Path) {
+    assert_eq!(
+        fs::metadata(src).unwrap().len(),
+        fs::metadata(dst).unwrap().len(),
+        "ukuran berbeda: {}",
+        dst.display()
+    );
+    assert_eq!(sha(src), sha(dst), "isi berbeda: {}", dst.display());
+}
+
+/// Nama entri di `dir` (urut).
+fn names(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                // buku catatan staging per instans (K-2) bukan berkas pengguna
+                .filter(|n| !n.starts_with(".tetituts-staging-"))
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Entri `.tetituts-*` di mana pun di bawah `root`.
+fn leftovers(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.filter_map(Result::ok) {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            // `.tetituts-staging-<id>` = buku catatan staging per instans (K-2), bukan sisa.
+            if name.starts_with(".tetituts-") && !name.starts_with(".tetituts-staging-") {
+                out.push(p.clone());
+            }
+            if p.is_dir() {
+                stack.push(p);
+            }
+        }
+    }
+    out
+}
+
+fn assert_clean(p: &TestPeer) {
+    assert!(
+        poll_until(WAIT, || leftovers(p.dir.path()).is_empty()),
+        "{}: sisa `.tetituts-*`: {:?}",
+        p.name,
+        leftovers(p.dir.path())
+    );
+}
+
+// ------------------------------------------------------------------ transfer
+
+fn is_final(s: &TransferState) -> bool {
+    matches!(
+        s,
+        TransferState::Done { .. } | TransferState::Failed { .. } | TransferState::Cancelled
+    )
+}
+
+fn is_done(s: &TransferState) -> bool {
+    matches!(s, TransferState::Done { .. })
+}
+
+fn send(from: &TestPeer, to: DeviceId, paths: &[PathBuf]) -> OfferId {
+    match from.call_ok(Cmd::SendFiles {
+        peer: to,
+        paths: paths.to_vec(),
+    }) {
+        Reply::Offer { offer } => offer,
+        other => panic!("SendFiles membalas {other:?}"),
+    }
+}
+
+fn answer(p: &TestPeer, offer: OfferId, accept: bool) {
+    p.call_ok(Cmd::AnswerTransfer { offer, accept });
+}
+
+/// Tunggu transfer `offer` di `p` memenuhi `pred`; kembalikan tampilannya.
+fn wait_transfer(
+    p: &TestPeer,
+    offer: OfferId,
+    what: &str,
+    pred: impl Fn(&TransferView) -> bool,
+) -> TransferView {
+    p.expect_sharing(what, |v| v.transfer(offer).is_some_and(&pred))
+        .transfer(offer)
+        .cloned()
+        .expect("transfer ada")
+}
+
+fn wait_done(p: &TestPeer, offer: OfferId) -> TransferView {
+    wait_transfer(p, offer, "transfer selesai (Done)", |t| is_done(&t.state))
+}
+
+/// Tawaran masuk (arah Receive) yang belum dikenal; menunggu `want` terpenuhi.
+fn wait_incoming(
+    p: &TestPeer,
+    known: &[OfferId],
+    what: &str,
+    want: impl Fn(&TransferView) -> bool,
+) -> TransferView {
+    let v = p.expect_sharing(what, |v| {
+        v.transfers.iter().any(|t| {
+            t.direction == TransferDirection::Receive && !known.contains(&t.offer) && want(t)
+        })
+    });
+    v.transfers
+        .into_iter()
+        .find(|t| t.direction == TransferDirection::Receive && !known.contains(&t.offer) && want(t))
+        .expect("tawaran masuk")
+}
+
+fn offered(t: &TransferView) -> bool {
+    t.state == TransferState::Offered
+}
+
+fn running_with_progress(t: &TransferView) -> bool {
+    t.done > 0 && matches!(t.state, TransferState::Accepted | TransferState::Running)
+}
+
+fn progress_at_least(t: &TransferView, pct: u64) -> bool {
+    t.total > 0 && t.done * 100 >= t.total * pct && !is_final(&t.state)
+}
+
+fn done_entries(t: &TransferView) -> Vec<EntryResult> {
+    match &t.state {
+        TransferState::Done { entries } => entries.clone(),
+        other => panic!("bukan Done: {other:?}"),
+    }
+}
+
+// ------------------------------------------------------------------ clipboard
+
+fn text(s: &str) -> ClipContent {
+    ClipContent::Text(s.to_string())
+}
+
+/// Tunggu pemantau clipboard `p` melakukan satu `peek` SESUDAH salinan (ia melihat token baru).
+fn settle(p: &TestPeer) {
+    let n = p.clipboard.peek_count();
+    assert!(
+        poll_until(WAIT, || p.clipboard.peek_count() > n),
+        "{}: pemantau clipboard tidak berjalan",
+        p.name
+    );
+}
+
+fn wait_clip(p: &TestPeer, want: ClipContent) {
+    assert!(
+        poll_until(WAIT, || p.clipboard.content() == want),
+        "{}: clipboard {:?}, diharapkan {want:?}; tulisan: {:?}",
+        p.name,
+        p.clipboard.content(),
+        p.clipboard.writes()
+    );
+}
+
+fn wrote_files(p: &TestPeer) -> bool {
+    p.clipboard
+        .writes()
+        .iter()
+        .any(|w| matches!(w, ClipContent::Files(_)))
+}
+
+// ================================================================== clipboard teks
+
+#[test]
+fn clipboard_text_hub_to_target_when_focus_moves() {
+    let r = Rig::new();
+    r.a.clipboard.external_set_text("halo dari A");
+    settle(&r.a);
+    r.focus(&r.b);
+    wait_clip(&r.b, text("halo dari A"));
+    r.b.expect_sharing("B menandai terapan", |v| {
+        v.clipboard.status == ClipboardStatus::Applied
+    });
+    assert!(r.c.clipboard.writes().is_empty(), "C bukan tujuan fokus");
+}
+
+#[test]
+fn clipboard_text_target_to_hub() {
+    let r = Rig::new();
+    r.b.clipboard.external_set_text("halo dari B");
+    settle(&r.b);
+    wait_clip(&r.a, text("halo dari B"));
+    assert!(r.c.clipboard.writes().is_empty());
+}
+
+#[test]
+fn clipboard_text_target_to_target_through_hub_shows_origin_and_recipient() {
+    let r = Rig::new();
+    r.focus(&r.c);
+    r.b.clipboard.external_set_text("dari B untuk C");
+    settle(&r.b);
+    wait_clip(&r.c, text("dari B untuk C"));
+    let cv =
+        r.c.expect_sharing("C tahu asalnya", |v| {
+            v.clipboard
+                .origin
+                .as_ref()
+                .is_some_and(|o| o.device == r.b.id)
+        })
+        .clipboard;
+    assert_eq!(cv.status, ClipboardStatus::Applied);
+    let av =
+        r.a.expect_sharing("hub tahu penerimanya", |v| {
+            v.clipboard
+                .recipient
+                .as_ref()
+                .is_some_and(|p| p.device == r.c.id)
+        })
+        .clipboard;
+    assert_eq!(av.origin.map(|o| o.device), Some(r.b.id));
+    assert!(
+        r.b.clipboard.writes().is_empty(),
+        "sumber tidak ditulis ulang"
+    );
+}
+
+#[test]
+fn explicit_clipboard_send_during_broadcast_reaches_only_the_chosen_peer() {
+    let r = Rig::new();
+    r.broadcast_b_and_c();
+    r.a.clipboard.external_set_text("khusus C");
+    settle(&r.a);
+    r.a.call_ok(Cmd::ClipboardSend { peer: r.c.id });
+    wait_clip(&r.c, text("khusus C"));
+    assert!(
+        never(QUIET, || !r.b.clipboard.writes().is_empty()),
+        "B tidak boleh menerima apa pun: {:?}",
+        r.b.clipboard.writes()
+    );
+    // Keanggotaan Broadcast tidak berubah oleh kirim eksplisit.
+    assert_eq!(r.a.state().focus.members.as_ref().map(Vec::len), Some(2));
+}
+
+#[test]
+fn announcement_from_target_during_broadcast_is_not_offered_automatically() {
+    let r = Rig::new();
+    r.broadcast_b_and_c();
+    r.b.clipboard.external_set_text("pengumuman B");
+    settle(&r.b);
+    assert!(
+        never(QUIET, || {
+            !r.c.clipboard.writes().is_empty() || !r.a.clipboard.writes().is_empty()
+        }),
+        "tawaran otomatis selama Broadcast: C={:?} A={:?}",
+        r.c.clipboard.writes(),
+        r.a.clipboard.writes()
+    );
+    // Kontrol positif: pengumuman itu tercatat di hub; hanya perintah eksplisit yang mengirim.
+    r.a.call_ok(Cmd::ClipboardSend { peer: r.c.id });
+    wait_clip(&r.c, text("pengumuman B"));
+}
+
+#[test]
+fn hub_restart_then_next_clipboard_is_delivered() {
+    let mut r = Rig::new();
+    r.a.clipboard.external_set_text("sebelum restart");
+    settle(&r.a);
+    r.focus(&r.b);
+    wait_clip(&r.b, text("sebelum restart"));
+
+    r.restart_hub();
+    r.a.clipboard.external_set_text("setelah restart");
+    settle(&r.a);
+    r.focus(&r.b);
+    wait_clip(&r.b, text("setelah restart"));
+}
+
+// ================================================================== berkas
+
+#[test]
+fn file_hub_to_target_is_byte_exact() {
+    let r = Rig::new();
+    update_settings(&r.a, |s| s.auto_accept_files = false);
+    let src = write_file(r.scratch.path(), "a.bin", 300_000, 1);
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.b, &[], "tawaran tiba di B", offered);
+    answer(&r.b, inc.offer, true);
+    wait_done(&r.b, inc.offer);
+    let sent = wait_done(&r.a, offer);
+    assert_eq!(sent.direction, TransferDirection::Send);
+    assert_eq!(sent.peer, r.b.id);
+    assert_same_file(&src, &recv_dir(&r.b).join("a.bin"));
+    assert_clean(&r.a);
+    assert_clean(&r.b);
+}
+
+#[test]
+fn file_target_to_hub_is_byte_exact_and_direct() {
+    let r = Rig::new();
+    let src = write_file(r.scratch.path(), "dari-b.bin", 300_000, 2);
+    let offer = send(&r.b, r.a.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.a, &[], "tawaran tiba di hub", offered);
+    assert!(!inc.relay, "kiriman ke hub sendiri bukan relay");
+    answer(&r.a, inc.offer, true);
+    wait_done(&r.a, inc.offer);
+    wait_done(&r.b, offer);
+    assert_same_file(&src, &recv_dir(&r.a).join("dari-b.bin"));
+    assert_clean(&r.a);
+    assert_clean(&r.b);
+}
+
+#[test]
+#[ignore = "menunggu TIKET mod.rs T4 (papan): require_live menolak SendFiles ke peer yang hanya ada di roster"]
+fn file_target_to_target_is_relayed_by_the_hub() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = write_file(r.scratch.path(), "relay.bin", 400_000, 3);
+    let offer = send(&r.b, r.c.id, std::slice::from_ref(&src));
+    let at_c = wait_incoming(&r.c, &[], "tawaran relay tiba di C", |_| true);
+    assert_eq!(
+        at_c.origin.as_ref().map(|o| o.device),
+        Some(r.b.id),
+        "C melihat asal = B"
+    );
+    assert_eq!(at_c.peer, r.a.id, "peer koneksi C adalah hub");
+    wait_done(&r.c, at_c.offer);
+    wait_done(&r.b, offer);
+    let relayed = r.a.expect_sharing("hub menandai relay", |v| {
+        v.transfers.iter().any(|t| t.relay && is_done(&t.state))
+    });
+    let rel = relayed.transfers.iter().find(|t| t.relay).unwrap();
+    assert_eq!(rel.origin.as_ref().map(|o| o.device), Some(r.b.id));
+    assert_same_file(&src, &recv_dir(&r.c).join("relay.bin"));
+    assert_eq!(
+        names(&recv_dir(&r.a)),
+        Vec::<String>::new(),
+        "hub tidak menyimpan berkas relay"
+    );
+    for p in [&r.a, &r.b, &r.c] {
+        assert_clean(p);
+    }
+}
+
+#[test]
+fn two_simultaneous_offers_to_one_peer_with_data_connections_arriving_reversed() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let f1 = write_file(r.scratch.path(), "satu.bin", 200_000, 4);
+    let f2 = write_file(r.scratch.path(), "dua.bin", 200_000, 5);
+    r.rb.hold_new(true);
+    let o1 = send(&r.a, r.b.id, std::slice::from_ref(&f1));
+    let o2 = send(&r.a, r.b.id, std::slice::from_ref(&f2));
+    assert!(
+        poll_until(Duration::from_secs(3), || r.rb.held() == 2),
+        "dua koneksi data tidak terlihat bersamaan di penerus (held={})",
+        r.rb.held()
+    );
+    // Yang tiba belakangan dilepas lebih dulu; tunggu ia mulai bergerak sebelum yang pertama.
+    r.rb.release_nth(1);
+    r.b.expect_sharing("satu transfer sudah berjalan", |v| {
+        v.transfers.iter().any(|t| {
+            matches!(
+                t.state,
+                TransferState::Running | TransferState::Verified | TransferState::Done { .. }
+            )
+        })
+    });
+    r.rb.release_nth(0);
+    r.rb.release_held();
+    wait_done(&r.a, o1);
+    wait_done(&r.a, o2);
+    assert_same_file(&f1, &recv_dir(&r.b).join("satu.bin"));
+    assert_same_file(&f2, &recv_dir(&r.b).join("dua.bin"));
+    assert_clean(&r.b);
+}
+
+#[test]
+fn data_connection_arriving_before_transfer_answer_is_parked_then_used() {
+    // B mengirim ke hub: hub (penerima, pendial) menjawab lalu men-dial; jawaban ke B
+    // ditahan di penerus sehingga koneksi data tiba di B SEBELUM jawaban diproses.
+    let r = Rig::new();
+    let src = write_file(r.scratch.path(), "balapan.bin", 300_000, 6);
+    let offer = send(&r.b, r.a.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.a, &[], "tawaran tiba di hub", offered);
+    r.rb.freeze_existing(Dir::ToTarget);
+    let before = r.rb.accepted();
+    answer(&r.a, inc.offer, true);
+    assert!(
+        poll_until(WAIT, || r.rb.accepted() > before),
+        "hub tidak men-dial kanal data setelah menjawab"
+    );
+    std::thread::sleep(RACE_WINDOW);
+    assert!(
+        !is_done(&r.b.sharing_view().transfer(offer).unwrap().state),
+        "tidak boleh selesai sebelum jawaban tiba"
+    );
+    assert!(!recv_dir(&r.a).join("balapan.bin").exists());
+    r.rb.thaw_existing(Dir::ToTarget);
+    wait_done(&r.b, offer);
+    wait_done(&r.a, inc.offer);
+    assert_same_file(&src, &recv_dir(&r.a).join("balapan.bin"));
+    assert_clean(&r.a);
+    assert_clean(&r.b);
+}
+
+#[test]
+fn control_session_switch_mid_transfer_resumes_at_positive_offset() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let size = 10 * MIB;
+    let src = write_file(r.scratch.path(), "besar.bin", size, 7);
+    r.rb.throttle(Some(2 * MIB as u64));
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    wait_incoming(&r.b, &[], "B menerima >= 40%", |t| progress_at_least(t, 40));
+    r.rb.cut();
+    wait_done(&r.a, offer);
+    assert_same_file(&src, &recv_dir(&r.b).join("besar.bin"));
+    assert_eq!(names(&recv_dir(&r.b)), vec!["besar.bin".to_string()]);
+
+    // Sesi lama gagal melanjutkan: tampilan memuat Suspended dengan progres positif.
+    let suspended = |h: Vec<TransferView>| {
+        h.iter()
+            .any(|t| t.state == TransferState::Suspended && t.done > 0)
+    };
+    assert!(
+        suspended(r.b.all_transfer_history()) || suspended(r.a.all_transfer_history()),
+        "tidak pernah Suspended dengan progres > 0: B={:?}",
+        r.b.all_transfer_history()
+    );
+    // Sesi baru melanjutkan, bukan mengulang: byte yang lewat jauh di bawah 40% + 100%.
+    let moved = r.rb.bytes(Dir::ToTarget);
+    assert!(
+        moved < (size as u64) * 125 / 100,
+        "kemungkinan mengulang dari awal: {moved} byte lewat untuk {size}"
+    );
+    assert_clean(&r.b);
+}
+
+#[test]
+#[ignore = "menunggu TIKET mod.rs T5 (papan): kait tidak diberi tahu SetPerms/Forget untuk peer yang sedang terputus"]
+fn permission_revoked_while_suspended_cleans_staging() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = write_file(r.scratch.path(), "dicabut.bin", 10 * MIB, 8);
+    r.rb.throttle(Some(2 * MIB as u64));
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
+    r.rb.refuse(true);
+    r.rb.cut();
+    wait_transfer(&r.b, inc.offer, "tertangguh", |t| {
+        t.state == TransferState::Suspended
+    });
+    assert!(
+        !leftovers(r.b.dir.path()).is_empty(),
+        "staging tertangguh seharusnya dipertahankan"
+    );
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: Perms {
+            files_receive: false,
+            ..all_perms()
+        },
+    });
+    wait_transfer(&r.b, inc.offer, "batal/gagal setelah izin dicabut", |t| {
+        is_final(&t.state) && !is_done(&t.state)
+    });
+    assert_clean(&r.b);
+
+    r.rb.refuse(false);
+    r.rb.throttle(None);
+    r.a.wait_online(&r.b);
+    let at_a = wait_transfer(&r.a, offer, "pengirim berakhir tanpa Done", |t| {
+        is_final(&t.state)
+    });
+    assert!(!is_done(&at_a.state), "tidak boleh selesai: {at_a:?}");
+    assert!(
+        never(QUIET, || recv_dir(&r.b).join("dicabut.bin").exists()),
+        "berkas terbit padahal izin dicabut"
+    );
+    assert_clean(&r.b);
+}
+
+// ------------------------------------------------------------------ konflik
+
+/// Kirim a.txt + b.txt; di B sudah ada b.txt lama. Kembali saat B menampilkan Conflict.
+/// Mengembalikan `(rig, offer di A, offer di B, folder sumber)`.
+fn conflict_setup() -> (Rig, OfferId, OfferId, PathBuf, PathBuf) {
+    let r = Rig::new();
+    update_settings(&r.b, |s| s.auto_accept_files = true);
+    fs::write(recv_dir(&r.b).join("b.txt"), b"lama").unwrap();
+    let a_txt = write_file(r.scratch.path(), "a.txt", 5_000, 9);
+    let b_txt = write_file(r.scratch.path(), "b.txt", 6_000, 10);
+    let offer = send(&r.a, r.b.id, &[a_txt.clone(), b_txt.clone()]);
+    let at_b = wait_incoming(&r.b, &[], "konflik di B", |t| {
+        matches!(&t.state, TransferState::Conflict { .. })
+    });
+    match &at_b.state {
+        TransferState::Conflict { entries } => assert_eq!(entries, &["b.txt".to_string()]),
+        other => panic!("{other:?}"),
+    }
+    // Entri pertama sudah terbit sebelum konflik dilaporkan.
+    assert_same_file(&a_txt, &recv_dir(&r.b).join("a.txt"));
+    assert_eq!(fs::read(recv_dir(&r.b).join("b.txt")).unwrap(), b"lama");
+    (r, offer, at_b.offer, a_txt, b_txt)
+}
+
+fn resolve(p: &TestPeer, offer: OfferId, action: EntryAction) {
+    p.call_ok(Cmd::ResolveTransfer {
+        offer,
+        actions: vec![("b.txt".to_string(), action)],
+    });
+}
+
+#[test]
+fn conflict_after_first_entry_rename_completes_on_both_sides() {
+    let (r, offer, at_b, a_txt, b_txt) = conflict_setup();
+    resolve(&r.b, at_b, EntryAction::Rename("b-baru.txt".into()));
+    let vb = wait_done(&r.b, at_b);
+    let va = wait_done(&r.a, offer);
+    let (eb, ea) = (done_entries(&vb), done_entries(&va));
+    assert_eq!(eb, ea, "hasil harus sama di kedua UI");
+    assert_eq!(ea.len(), 2);
+    assert!(ea
+        .iter()
+        .any(|e| e.entry == "a.txt" && matches!(e.outcome, EntryOutcomeView::Published { .. })));
+    assert!(ea.iter().any(|e| e.entry == "b.txt"
+        && matches!(&e.outcome, EntryOutcomeView::Published { renamed: Some(n) } if n == "b-baru.txt")));
+    assert_eq!(fs::read(recv_dir(&r.b).join("b.txt")).unwrap(), b"lama");
+    assert_same_file(&b_txt, &recv_dir(&r.b).join("b-baru.txt"));
+    assert_same_file(&a_txt, &recv_dir(&r.b).join("a.txt"));
+    assert_clean(&r.b);
+}
+
+#[test]
+fn conflict_after_first_entry_skip_completes_on_both_sides() {
+    let (r, offer, at_b, a_txt, _) = conflict_setup();
+    resolve(&r.b, at_b, EntryAction::Skip);
+    let vb = wait_done(&r.b, at_b);
+    let va = wait_done(&r.a, offer);
+    let (eb, ea) = (done_entries(&vb), done_entries(&va));
+    assert_eq!(eb, ea);
+    assert!(ea
+        .iter()
+        .any(|e| e.entry == "b.txt" && e.outcome == EntryOutcomeView::Skipped));
+    assert_eq!(fs::read(recv_dir(&r.b).join("b.txt")).unwrap(), b"lama");
+    assert_eq!(names(&recv_dir(&r.b)), ["a.txt", "b.txt"]);
+    assert_same_file(&a_txt, &recv_dir(&r.b).join("a.txt"));
+    assert_clean(&r.b);
+}
+
+#[test]
+fn conflict_after_first_entry_cancel_ends_both_sides_without_touching_the_old_file() {
+    let (r, offer, at_b, _, _) = conflict_setup();
+    r.b.call_ok(Cmd::CancelTransfer { offer: at_b });
+    wait_transfer(&r.b, at_b, "B batal", |t| {
+        is_final(&t.state) && !is_done(&t.state)
+    });
+    let va = wait_transfer(&r.a, offer, "A berakhir tanpa Done", |t| is_final(&t.state));
+    assert!(!is_done(&va.state), "{va:?}");
+    assert_eq!(fs::read(recv_dir(&r.b).join("b.txt")).unwrap(), b"lama");
+    assert!(!names(&recv_dir(&r.b)).iter().any(|n| n.starts_with("b-")));
+    assert_clean(&r.b);
+    assert_clean(&r.a);
+}
+
+#[test]
+fn cut_right_after_last_publication_leaves_one_copy_and_same_result_in_both_uis() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = write_file(r.scratch.path(), "terbit.bin", 800_000, 11);
+    r.rb.throttle(Some(400_000));
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    wait_transfer(&r.a, offer, "pengirim berjalan", running_with_progress);
+    // Penutup (ACK/Done) dari B tidak lagi sampai ke A pada koneksi yang sudah ada.
+    r.rb.freeze_existing(Dir::ToClient);
+    assert!(
+        poll_until(WAIT, || recv_dir(&r.b).join("terbit.bin").exists()),
+        "B tidak menerbitkan berkas"
+    );
+    r.rb.cut();
+    r.rb.thaw_existing(Dir::ToClient);
+    r.rb.throttle(None);
+    let va = wait_done(&r.a, offer);
+    let at_b = wait_incoming(&r.b, &[], "B selesai", |t| is_done(&t.state));
+    assert_eq!(
+        done_entries(&va),
+        done_entries(&at_b),
+        "hasil beda antar UI"
+    );
+    assert_eq!(names(&recv_dir(&r.b)), vec!["terbit.bin".to_string()]);
+    assert_same_file(&src, &recv_dir(&r.b).join("terbit.bin"));
+    assert_clean(&r.a);
+    assert_clean(&r.b);
+}
+
+// ------------------------------------------------------------------ tidak saling menunda
+
+#[test]
+fn slow_data_handshake_of_one_peer_delays_neither_another_peers_transfer_nor_revocation() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let for_b = write_file(r.scratch.path(), "ke-b.bin", 100_000, 12);
+    let for_c = write_file(r.scratch.path(), "ke-c.bin", 100_000, 13);
+    r.rb.hold_new(true);
+    let ob = send(&r.a, r.b.id, std::slice::from_ref(&for_b));
+    assert!(
+        poll_until(WAIT, || r.rb.held() == 1),
+        "koneksi data ke B tidak terlihat tertahan"
+    );
+
+    // Selagi jabat tangan B tertahan: transfer ke C selesai.
+    let oc = send(&r.a, r.c.id, std::slice::from_ref(&for_c));
+    wait_done(&r.a, oc);
+    assert_eq!(r.rb.held(), 1, "koneksi B masih tertahan saat C selesai");
+    assert_same_file(&for_c, &recv_dir(&r.c).join("ke-c.bin"));
+
+    // Pencabutan izin dibalas segera dan berlaku selagi dial B tertahan.
+    let t0 = Instant::now();
+    r.a.call_ok(Cmd::SetPerms {
+        peer: r.b.id,
+        perms: Perms {
+            files_send: false,
+            ..all_perms()
+        },
+    });
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "SetPerms lambat: {:?}",
+        t0.elapsed()
+    );
+    wait_transfer(&r.a, ob, "transfer ke B berakhir tanpa Done", |t| {
+        is_final(&t.state) && !is_done(&t.state)
+    });
+    assert_eq!(r.rb.held(), 1, "dial B masih tertahan saat izin berlaku");
+
+    r.rb.release_held();
+    assert!(
+        never(QUIET, || recv_dir(&r.b).join("ke-b.bin").exists()),
+        "berkas terbit ke B padahal izin dicabut"
+    );
+    assert_clean(&r.b);
+}
+
+// ------------------------------------------------------------------ batas ukuran dan input
+
+#[test]
+fn file_above_the_route_limit_is_refused_with_a_notice_and_small_ones_still_flow() {
+    let r = Rig::with(|_, o| {
+        o.limits(Limits {
+            max_file_bytes_fast: 1024,
+            ..Limits::default()
+        })
+    });
+    r.auto_accept_all();
+    let big = write_file(r.scratch.path(), "terlalu-besar.bin", 4096, 14);
+    let small = write_file(r.scratch.path(), "kecil.bin", 512, 15);
+    r.a.take_events();
+    let res = r.a.call(Cmd::SendFiles {
+        peer: r.b.id,
+        paths: vec![big],
+    });
+    let (code, message) = r.a.expect_event("Notice penolakan ukuran", |e| match e {
+        EngineEvent::Notice { code, message } => Some((*code, message.clone())),
+        _ => None,
+    });
+    assert_eq!(code, "file_too_large", "{message}");
+    // Loopback = rute cepat: pesan kelas rute lambat ("rute IP", transfer_mgr.rs) tidak berlaku.
+    assert!(
+        message.contains("melebihi batas ukuran berkas"),
+        "{message}"
+    );
+    if let Ok(Reply::Offer { offer }) = res {
+        // Bila tawaran sempat terbit, ia harus berakhir tanpa Done.
+        let t = wait_transfer(&r.a, offer, "ditolak", |t| is_final(&t.state));
+        assert!(!is_done(&t.state));
+    }
+    assert!(
+        never(QUIET, || r
+            .b
+            .sharing_view()
+            .transfers
+            .iter()
+            .any(|t| is_done(&t.state))),
+        "berkas besar sampai"
+    );
+    assert!(!recv_dir(&r.b).join("terlalu-besar.bin").exists());
+
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&small));
+    wait_done(&r.a, offer);
+    assert_same_file(&small, &recv_dir(&r.b).join("kecil.bin"));
+}
+
+#[test]
+fn input_keeps_being_applied_while_a_large_transfer_runs() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    r.focus(&r.b);
+    let src = write_file(r.scratch.path(), "lama.bin", 8 * MIB, 16);
+    r.rb.throttle(Some(2 * MIB as u64));
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    wait_transfer(&r.a, offer, "transfer berjalan", running_with_progress);
+    let key = Input::Down(Control::Key(7));
+    r.a.source.emit(Captured::Input {
+        input: key,
+        at: Instant::now(),
+    });
+    assert!(
+        poll_until(WAIT, || r.b.sink.inputs().contains(&key)),
+        "input tidak diterapkan selama transfer; sink B: {:?}",
+        r.b.sink.inputs()
+    );
+    assert!(
+        !is_final(&r.a.sharing_view().transfer(offer).unwrap().state),
+        "transfer sudah selesai sebelum input diterapkan (tes tak bermakna)"
+    );
+    r.a.source.emit(Captured::Input {
+        input: Input::Up(Control::Key(7)),
+        at: Instant::now(),
+    });
+    r.rb.throttle(None);
+    wait_done(&r.a, offer);
+    assert_same_file(&src, &recv_dir(&r.b).join("lama.bin"));
+}
+
+// ------------------------------------------------------------------ clipboard-file
+
+fn clipboard_file_rig(len: usize, seed: u8) -> (Rig, PathBuf) {
+    let r = Rig::new();
+    let src = write_file(r.scratch.path(), "klip.bin", len, seed);
+    r.a.clipboard.external_set_files(vec![src.clone()]);
+    settle(&r.a);
+    (r, src)
+}
+
+#[test]
+fn clipboard_file_copied_on_hub_reaches_target_cache_and_becomes_ready_to_paste() {
+    let (r, src) = clipboard_file_rig(120_000, 17);
+    r.focus(&r.b);
+    assert!(
+        poll_until(WAIT, || wrote_files(&r.b)),
+        "B tidak menulis berkas ke clipboard"
+    );
+    let ClipContent::Files(paths) = r.b.clipboard.content() else {
+        panic!("clipboard B bukan berkas: {:?}", r.b.clipboard.content());
+    };
+    assert_eq!(paths.len(), 1);
+    assert!(
+        paths[0].starts_with(r.b.dir.path().join("cache").canonicalize().unwrap()),
+        // Cache::open mengkanonikalkan jalur (macOS: /var -> /private/var).
+        "URL harus menunjuk cache B, bukan sumber: {:?}",
+        paths[0]
+    );
+    assert_ne!(paths[0], src);
+    assert_same_file(&src, &paths[0]);
+    r.b.expect_sharing("Siap ditempel", |v| {
+        v.clipboard.status == ClipboardStatus::Applied
+    });
+}
+
+/// Mulai unduhan clipboard-file lambat ke B dan tunggu sampai berjalan.
+fn start_slow_clipboard_download() -> (Rig, PathBuf) {
+    // Salinan lokal B dibuat DULU dan diumumkan ke hub; salinan berkas di hub datang
+    // kemudian sehingga `latest` hub = berkas hub (D-12). Bila urutannya terbalik,
+    // `latest` = teks B dan hub tidak menawarkan apa pun ke B (bukan galat kait).
+    let r = Rig::new();
+    r.b.clipboard.external_set_text("lokal lama di B");
+    settle(&r.b);
+    let src = write_file(r.scratch.path(), "klip.bin", 4 * MIB, 18);
+    r.a.clipboard.external_set_files(vec![src.clone()]);
+    settle(&r.a);
+    r.rb.throttle(Some(MIB as u64));
+    r.focus(&r.b);
+    r.b.expect_sharing("B mengunduh", |v| {
+        v.transfers.iter().any(running_with_progress)
+    });
+    // "Menyiapkan file. Clipboard lokal masih aktif": clipboard B belum diganti.
+    assert_eq!(r.b.clipboard.content(), text("lokal lama di B"));
+    assert_eq!(
+        r.b.sharing_view().clipboard.status,
+        ClipboardStatus::Receiving
+    );
+    (r, src)
+}
+
+#[test]
+fn new_local_copy_during_clipboard_file_download_cancels_publication() {
+    let (r, _src) = start_slow_clipboard_download();
+    r.b.clipboard.external_set_text("salinan lokal baru");
+    r.b.expect_sharing("unduhan berakhir", |v| {
+        !v.transfers.is_empty() && v.transfers.iter().all(|t| is_final(&t.state))
+    });
+    assert!(
+        never(QUIET, || wrote_files(&r.b)),
+        "berkas terbit padahal ada salinan lokal baru"
+    );
+    assert_eq!(r.b.clipboard.content(), text("salinan lokal baru"));
+    assert_ne!(
+        r.b.sharing_view().clipboard.status,
+        ClipboardStatus::Applied
+    );
+    assert_clean(&r.b);
+}
+
+#[test]
+fn focus_move_during_clipboard_file_download_cancels_it() {
+    let (r, src) = start_slow_clipboard_download();
+    r.focus(&r.c);
+    r.b.expect_sharing("unduhan B berakhir", |v| {
+        !v.transfers.is_empty() && v.transfers.iter().all(|t| is_final(&t.state))
+    });
+    assert!(
+        never(QUIET, || wrote_files(&r.b)),
+        "B menerbitkan berkas setelah fokus pindah"
+    );
+    assert_eq!(r.b.clipboard.content(), text("lokal lama di B"));
+    assert_clean(&r.b);
+    // Kontrol positif: C (fokus baru) menerima dan menyiapkan berkasnya.
+    assert!(
+        poll_until(WAIT, || wrote_files(&r.c)),
+        "C tidak menerima berkas"
+    );
+    let ClipContent::Files(paths) = r.c.clipboard.content() else {
+        panic!("clipboard C: {:?}", r.c.clipboard.content());
+    };
+    assert_same_file(&src, &paths[0]);
+}
+
+// ------------------------------------------------------------------ nama NFD
+
+#[test]
+fn nfd_file_name_is_received_as_nfc() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let nfd = "Cafe\u{301}.txt";
+    let nfc = "Caf\u{e9}.txt";
+    let src = write_file(r.scratch.path(), nfd, 2_000, 19);
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    wait_done(&r.a, offer);
+    assert_eq!(names(&recv_dir(&r.b)), vec![nfc.to_string()]);
+    assert_same_file(&src, &recv_dir(&r.b).join(nfc));
+}
+
+// ------------------------------------------------------------------ 1 GiB (hanya konduktor)
+
+/// Jalankan eksplisit: `cargo test --test engine_sharing -- --ignored one_gib`.
+#[test]
+#[ignore = "1 GiB: hanya dijalankan konduktor"]
+fn one_gib_transfer_hash_matches_source() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = r.scratch.path().join("satu-gib.bin");
+    {
+        let mut f = fs::File::create(&src).expect("buat berkas 1 GiB");
+        write_pseudo(&mut f, 1024 * MIB, 20);
+    }
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    let long = Duration::from_secs(900);
+    r.a.wait_sharing(
+        |v| v.transfer(offer).is_some_and(|t| is_done(&t.state)),
+        long,
+    )
+    .expect("1 GiB selesai di pengirim");
+    let dst = recv_dir(&r.b).join("satu-gib.bin");
+    assert_eq!(fs::metadata(&dst).unwrap().len(), 1024 * MIB as u64);
+    assert_eq!(sha(&src), sha(&dst), "hash sumber != tujuan");
+    assert_clean(&r.b);
+}
+
+// ------------------------------------------------------------------ perbaikan 1 (review WS-31)
+
+/// B-1: relay yang konfliknya dijawab > 30 s tidak boleh dibunuh pengawas `DATA_WAIT`.
+#[test]
+#[ignore = "menunggu TIKET T4 (mod.rs SendFiles ke peer roster); lama >30 s"]
+fn relay_with_conflict_answered_after_32s_still_completes() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    fs::write(recv_dir(&r.c).join("relay.bin"), b"lama").unwrap();
+    let src = write_file(r.scratch.path(), "relay.bin", 50_000, 3);
+    let offer = send(&r.b, r.c.id, std::slice::from_ref(&src));
+    let at_c = wait_incoming(&r.c, &[], "konflik di C", |t| {
+        matches!(&t.state, TransferState::Conflict { .. })
+    });
+    std::thread::sleep(Duration::from_secs(32));
+    r.c.call_ok(Cmd::ResolveTransfer {
+        offer: at_c.offer,
+        actions: vec![(
+            "relay.bin".to_string(),
+            EntryAction::Rename("relay-baru.bin".into()),
+        )],
+    });
+    wait_done(&r.c, at_c.offer);
+    wait_done(&r.b, offer);
+    r.a.expect_sharing("relay di hub selesai, tidak gagal", |v| {
+        !v.transfers.is_empty() && v.transfers.iter().all(|t| t.relay && is_done(&t.state))
+    });
+    assert_eq!(fs::read(recv_dir(&r.c).join("relay.bin")).unwrap(), b"lama");
+    assert_same_file(&src, &recv_dir(&r.c).join("relay-baru.bin"));
+    for p in [&r.a, &r.b, &r.c] {
+        assert_clean(p);
+    }
+}
+
+/// B-3: Forget pada pengirim yang MASIH tersambung membatalkan transfer (bukan Suspended)
+/// dan membersihkan staging hub. (Pelepasan isi clipboard asal peer tidak diuji: tidak ada
+/// pengamat di testkit untuk "isi dilepas".)
+#[test]
+#[ignore = "menunggu TIKET T5 (engine meneruskan Forget/SetPerms ke kait)"]
+fn forget_of_a_connected_sender_cancels_transfer_and_cleans_hub_staging() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = write_file(r.scratch.path(), "lupa.bin", 10 * MIB, 21);
+    r.rb.throttle(Some(2 * MIB as u64));
+    send(&r.b, r.a.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.a, &[], "hub menerima >= 30%", |t| {
+        progress_at_least(t, 30)
+    });
+    assert!(!leftovers(r.a.dir.path()).is_empty(), "staging ada");
+    r.a.call_ok(Cmd::Forget { peer: r.b.id });
+    let t = wait_transfer(&r.a, inc.offer, "hub: berakhir (bukan Suspended)", |t| {
+        is_final(&t.state)
+    });
+    assert!(!is_done(&t.state), "{t:?}");
+    assert_clean(&r.a);
+}
+
+/// S-2 (1): izin terima dicabut di penerima SAAT tersambung: berakhir tanpa Done, staging bersih.
+#[test]
+fn files_receive_revoked_at_receiver_while_connected_ends_without_done_and_cleans_staging() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = write_file(r.scratch.path(), "dicabut.bin", 10 * MIB, 9);
+    r.rb.throttle(Some(2 * MIB as u64));
+    let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
+    assert!(!leftovers(r.b.dir.path()).is_empty(), "staging ada");
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: Perms {
+            files_receive: false,
+            ..all_perms()
+        },
+    });
+    let at_b = wait_transfer(&r.b, inc.offer, "B berakhir tanpa Done", |t| {
+        is_final(&t.state)
+    });
+    assert!(!is_done(&at_b.state), "{at_b:?}");
+    assert_clean(&r.b);
+    r.rb.throttle(None);
+    let at_a = wait_transfer(&r.a, offer, "pengirim berakhir", |t| is_final(&t.state));
+    assert!(!is_done(&at_a.state), "tidak boleh selesai: {at_a:?}");
+    assert!(
+        never(QUIET, || recv_dir(&r.b).join("dicabut.bin").exists()),
+        "berkas terbit padahal izin dicabut"
+    );
+    assert_clean(&r.b);
+}
+
+fn perms_with(f: impl FnOnce(&mut Perms)) -> Perms {
+    let mut p = all_perms();
+    f(&mut p);
+    p
+}
+
+/// S-2 (2a): tujuan tanpa `clip_write` untuk hub tidak menerima teks saat fokus pindah.
+#[test]
+fn target_without_clip_write_for_hub_never_receives_text_on_focus_move() {
+    let r = Rig::new();
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: perms_with(|p| p.clip_write = false),
+    });
+    r.a.clipboard.external_set_text("terlarang untuk B");
+    settle(&r.a);
+    r.focus(&r.b);
+    assert!(
+        never(QUIET, || !r.b.clipboard.writes().is_empty()),
+        "B menerima teks tanpa izin: {:?}",
+        r.b.clipboard.writes()
+    );
+    // Kontrol positif: izin dipulihkan, fokus pergi lalu kembali, teks tiba.
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: all_perms(),
+    });
+    r.focus(&r.c);
+    r.focus(&r.b);
+    wait_clip(&r.b, text("terlarang untuk B"));
+}
+
+/// Teks pengumuman B tidak boleh sampai ke hub selama `deny` aktif; setelah `allow` ia sampai.
+fn announcement_blocked_until_restored(
+    deny: impl FnOnce(&Rig),
+    allow: impl FnOnce(&Rig),
+    label: &str,
+) {
+    let r = Rig::new();
+    deny(&r);
+    r.b.clipboard.external_set_text("pengumuman B");
+    settle(&r.b);
+    assert!(
+        never(QUIET, || !r.a.clipboard.writes().is_empty()),
+        "{label}: hub menerapkan teks tanpa izin: {:?}",
+        r.a.clipboard.writes()
+    );
+    // Kontrol positif: izin dipulihkan, salinan baru dari B sampai ke hub.
+    allow(&r);
+    r.b.clipboard.external_set_text("pengumuman B kedua");
+    settle(&r.b);
+    wait_clip(&r.a, text("pengumuman B kedua"));
+}
+
+/// S-2 (2b): B tanpa `clip_read` untuk hub (sisi sumber) tidak melayani/mengumumkan.
+#[test]
+fn target_without_clip_read_for_hub_is_not_fetched_by_hub() {
+    announcement_blocked_until_restored(
+        |r| {
+            r.b.call_ok(Cmd::SetPerms {
+                peer: r.a.id,
+                perms: perms_with(|p| p.clip_read = false),
+            });
+        },
+        |r| {
+            r.b.call_ok(Cmd::SetPerms {
+                peer: r.a.id,
+                perms: all_perms(),
+            });
+        },
+        "B clip_read=false",
+    );
+}
+
+/// S-2 (2b): hub tanpa `clip_write` untuk B (sisi penerima) tidak menerapkan pengumuman B.
+#[test]
+fn hub_without_clip_write_for_target_does_not_apply_its_announcement() {
+    announcement_blocked_until_restored(
+        |r| {
+            r.a.call_ok(Cmd::SetPerms {
+                peer: r.b.id,
+                perms: perms_with(|p| p.clip_write = false),
+            });
+        },
+        |r| {
+            r.a.call_ok(Cmd::SetPerms {
+                peer: r.b.id,
+                perms: all_perms(),
+            });
+        },
+        "hub clip_write=false",
+    );
+}
