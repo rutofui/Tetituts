@@ -290,8 +290,14 @@ mod tests {
     fn adapters_always_ok_without_ble() {
         let a = adapters(&AdapterOpts::new("uji")).expect("adapters harus Ok");
         assert!(a.ble.is_none());
-        // Komponen kerangka tidak panik saat dipakai.
-        assert_eq!(a.clipboard.caps(), tetituts::ports::ClipCaps::default());
+        // Clipboard nyata (WS-21): teks dan berkas. `caps()` statis, tidak menyentuh pasteboard.
+        assert_eq!(
+            a.clipboard.caps(),
+            tetituts::ports::ClipCaps {
+                text: true,
+                files: true
+            }
+        );
         let _ = a.permissions.status();
     }
 }
