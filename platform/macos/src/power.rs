@@ -1,11 +1,23 @@
-//! Penjaga aktivitas macOS (`PowerHint`, IOPMAssertion). KERANGKA WS-01; isi dari WS-20.
+//! Penjaga aktivitas macOS (`PowerHint`) lewat `NSProcessInfo.beginActivity`.
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
-//! Pengisi: WS-21. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
-//! Kerangka: `hold_active` mengembalikan token kosong (tidak menahan apa pun).
+//! KEPUTUSAN (D-17, kecocokan-port "keputusan WS-21"): opsi aktivitas =
+//! `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`.
+//! - Mencegah App Nap dan penundaan/penggabungan timer (aplikasi latar yang sedang dikendalikan
+//!   tetap responsif).
+//! - TIDAK menahan tidur sistem: koneksi bisa terbuka lama dan tidur memang mengakhiri lease, jadi
+//!   `NSActivityIdleSystemSleepDisabled` tidak dipakai dan tidak ada `IOPMAssertion`.
+//!
+//! `hold_active` mengembalikan token yang saat di-drop memanggil `endActivity` (boleh dari thread
+//! mana pun; `NSProcessInfo` aman-utas). Alasan aktivitas: `"tetituts:<profil>: <alasan>"`
+//! (profil kosong -> `default`).
 
 use crate::AdapterOpts;
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSActivityOptions, NSObjectProtocol, NSProcessInfo, NSString};
 use std::io;
 use tetituts::ports::PowerHint;
 
@@ -26,9 +38,41 @@ impl Guard {
     }
 }
 
+/// Alasan aktivitas yang terlihat di `Activity Monitor`/`pmset -g assertions`.
+fn activity_reason(profile: &str, reason: &str) -> String {
+    let profile = if profile.is_empty() {
+        "default"
+    } else {
+        profile
+    };
+    format!("tetituts:{profile}: {reason}")
+}
+
+fn options() -> NSActivityOptions {
+    NSActivityOptions::UserInitiatedAllowingIdleSystemSleep | NSActivityOptions::LatencyCritical
+}
+
+/// Token aktivitas; `Drop` mengakhirinya.
+struct Activity(Retained<ProtocolObject<dyn NSObjectProtocol>>);
+
+// SAFETY: NSProcessInfo aman-utas (header: "ProcessInfo is thread-safe in macOS 10.7 and later");
+// token adalah objek buram yang hanya diteruskan ke `endActivity:` dan di-release, keduanya boleh
+// dari thread mana pun.
+unsafe impl Send for Activity {}
+
+impl Drop for Activity {
+    fn drop(&mut self) {
+        // SAFETY: token berasal dari `beginActivityWithOptions:reason:` pada proses yang sama
+        // dan belum diakhiri (hanya Drop yang mengakhirinya).
+        unsafe { NSProcessInfo::processInfo().endActivity(&self.0) };
+    }
+}
+
 impl PowerHint for Guard {
-    fn hold_active(&self, _reason: &str) -> Box<dyn Send> {
-        Box::new(())
+    fn hold_active(&self, reason: &str) -> Box<dyn Send> {
+        let text = NSString::from_str(&activity_reason(&self.profile, reason));
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(options(), &text);
+        Box::new(Activity(token))
     }
 }
 
@@ -37,9 +81,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skeleton_hold_active_is_inert() {
+    fn reason_includes_profile_and_defaults_when_empty() {
+        assert_eq!(activity_reason("uji", "kontrol"), "tetituts:uji: kontrol");
+        assert_eq!(activity_reason("", "x"), "tetituts:default: x");
+        assert_eq!(activity_reason("p", ""), "tetituts:p: ");
+    }
+
+    #[test]
+    fn options_allow_idle_sleep_and_are_latency_critical() {
+        let o = options();
+        assert!(o.contains(NSActivityOptions::LatencyCritical));
+        assert!(!o.contains(NSActivityOptions::IdleSystemSleepDisabled));
+        assert!(!o.contains(NSActivityOptions::IdleDisplaySleepDisabled));
+    }
+
+    #[test]
+    fn profile_is_kept() {
         let g = Guard::new(&AdapterOpts::new("p")).unwrap();
         assert_eq!(g.profile(), "p");
-        let _held = g.hold_active("uji");
+    }
+
+    #[test]
+    fn nested_guards_and_drop_in_any_order() {
+        let g = Guard::new(&AdapterOpts::new("")).unwrap();
+        let a = g.hold_active("a");
+        let b = g.hold_active("");
+        let c = g.hold_active("c");
+        drop(b);
+        drop(a);
+        drop(c);
+    }
+
+    #[test]
+    fn guard_can_be_dropped_on_another_thread() {
+        let g = Guard::new(&AdapterOpts::new("t")).unwrap();
+        let held = g.hold_active("lintas thread");
+        std::thread::spawn(move || drop(held)).join().unwrap();
     }
 }
