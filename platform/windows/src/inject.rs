@@ -1,8 +1,12 @@
 //! Injeksi input Windows (`SendInput`) sebagai `InputSink` (K-3). Disalin dari `WinInput`
-//! (`desktop/src/windows_input.rs`) dan disesuaikan dengan K-1/K-3/D-10: `MoveTo` sementara tidak
-//! didukung (`Ok(())` + hitung), scroll 1/120 takik langsung, kontrol/tuts yang tidak ada di peta
-//! `Ok(())` + hitung (F-5; JANGAN `Err`), `set_monitors` menyimpan daftar, `TAG` mengenali event
-//! hasil injeksi sendiri (dipakai capture). Pemanggil mempersenjatai adaptor ini setelah otorisasi
+//! (`desktop/src/windows_input.rs`) dan disesuaikan dengan K-1/K-3/D-10: `MoveTo` absolut pada
+//! desktop virtual (`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK`; koordinat dihitung murni oleh
+//! `scroll::absolute_on_virtual_desktop` dari `set_monitors` + `monitors::physical()`; id/indeks tak
+//! dikenal = `Ok(())` + hitung), scroll 1/120 takik langsung, kontrol/tuts yang tidak ada di peta
+//! `Ok(())` + hitung (F-5; JANGAN `Err`), pengulangan tuts oleh `repeat::Driver` (D-10), galat
+//! `SendInput`/UIPI dilaporkan sebagai `Err` dispatch (T-5), `TAG` mengenali event hasil injeksi
+//! sendiri (dipakai capture). Modul ini hanya dikompilasi di Windows; terjemahan murninya diuji di
+//! `keymap`/`scroll`/`repeat`. Pemanggil mempersenjatai adaptor ini setelah otorisasi
 //! lokal, memvalidasi tiap input terhadap lease, dan mengulang pelepasan yang gagal sebelum lease baru.
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `inject::Sink::arm() -> io::Result<Sink>`
@@ -10,7 +14,9 @@
 //! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 use crate::keymap;
-use crate::scroll::{wheel_events, Axis};
+use crate::monitor_layout::PhysicalMonitor;
+use crate::repeat::{self, Driver, RepeatTiming};
+use crate::scroll::{absolute_on_virtual_desktop, wheel_events, Axis};
 use std::collections::BTreeSet;
 use std::io;
 use std::mem::size_of;
@@ -25,9 +31,10 @@ use windows_sys::Win32::System::StationsAndDesktops::{
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT,
 };
 
 /// Penanda `dwExtraInfo` pada event hasil injeksi sendiri; capture mengenalinya lewat nilai ini.
@@ -72,7 +79,11 @@ fn desktop_unavailable() -> io::Error {
 pub struct Sink {
     held: BTreeSet<Control>,
     monitors: Vec<MonitorInfo>,
+    /// Cache `monitors::physical()`; disegarkan di `set_monitors` dan sekali saat id tak ketemu.
+    physical: Vec<PhysicalMonitor>,
     unsupported: u64,
+    repeat_timing: RepeatTiming,
+    driver: Option<Driver>,
 }
 
 impl Sink {
@@ -81,14 +92,43 @@ impl Sink {
         if !can_post() {
             return Err(desktop_unavailable());
         }
-        Ok(Sink {
-            held: BTreeSet::new(),
-            monitors: Vec::new(),
-            unsupported: 0,
-        })
+        Ok(Sink::unarmed())
     }
 
-    /// Daftar monitor terakhir dari `set_monitors` (dipakai `MoveTo` oleh WS-70).
+    fn unarmed() -> Sink {
+        Sink {
+            held: BTreeSet::new(),
+            monitors: Vec::new(),
+            physical: Vec::new(),
+            unsupported: 0,
+            repeat_timing: repeat::system_timing().unwrap_or_default(),
+            driver: None,
+        }
+    }
+
+    /// Utas pengulang dibuat malas saat tuts non-modifier pertama ditekan.
+    fn driver(&mut self) -> Option<&Driver> {
+        if self.driver.is_none() {
+            self.driver = Driver::spawn(self.repeat_timing, |usage| {
+                let event = control_event(Control::Key(usage), false)
+                    .ok_or_else(|| io::Error::other("ulangan tuts tak terpetakan"))?;
+                post(&[event])
+            })
+            .ok();
+        }
+        self.driver.as_ref()
+    }
+
+    /// Koordinat absolut untuk `MoveTo`; segarkan cache fisik sekali bila id tak ketemu.
+    fn resolve_absolute(&mut self, id: &str, x: u16, y: u16) -> Option<(i32, i32)> {
+        if let Some(at) = absolute_on_virtual_desktop(&self.physical, id, x, y) {
+            return Some(at);
+        }
+        self.physical = crate::monitors::physical().unwrap_or_default();
+        absolute_on_virtual_desktop(&self.physical, id, x, y)
+    }
+
+    /// Daftar monitor terakhir dari `set_monitors` (indeks `MoveTo.monitor` merujuk daftar ini).
     pub fn monitors(&self) -> &[MonitorInfo] {
         &self.monitors
     }
@@ -97,7 +137,7 @@ impl Sink {
 impl InputSink for Sink {
     fn caps(&self) -> SinkCaps {
         SinkCaps {
-            pointer_absolute: false,
+            pointer_absolute: true,
             keyboard: true,
             buttons: true,
             scroll: true,
@@ -106,9 +146,14 @@ impl InputSink for Sink {
 
     fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
         self.monitors = monitors.to_vec();
+        self.physical = crate::monitors::physical().unwrap_or_default();
     }
 
     fn dispatch(&mut self, input: Input) -> io::Result<()> {
+        // Galat posting ulangan (mis. UIPI) dilaporkan sekali; ulangan sudah berhenti.
+        if let Some(e) = self.driver.as_ref().and_then(Driver::take_failure) {
+            return Err(e);
+        }
         if matches!(input, Input::Up(control) if !self.held.contains(&control)) {
             return Ok(());
         }
@@ -120,8 +165,19 @@ impl InputSink for Sink {
                 };
                 self.post_checked(&[event])?;
                 self.held.insert(control);
+                if let Control::Key(usage) = control {
+                    if !keymap::is_modifier(usage) {
+                        if let Some(d) = self.driver() {
+                            d.press(usage);
+                        }
+                    }
+                }
             }
             Input::Up(control) => {
+                // Hentikan ulangan SEBELUM `Up` diposting (tidak ada keyDown sesudah `Up`).
+                if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
+                    d.release(usage);
+                }
                 // `held` memuat hanya kontrol terpetakan, jadi `control_event` selalu `Some`.
                 if let Some(event) = control_event(control, true) {
                     self.post_checked(&[event])?;
@@ -135,8 +191,22 @@ impl InputSink for Sink {
                     self.post_checked(&events)?;
                 }
             }
-            // Sementara tidak didukung (WS-70 mengisi); bukan galat (F-5).
-            Input::MoveTo { .. } => self.unsupported += 1,
+            // `monitor` = indeks ke daftar `set_monitors`; indeks/id tak dikenal bukan galat (F-5).
+            Input::MoveTo { monitor, x, y } => {
+                let id = self
+                    .monitors
+                    .get(usize::from(monitor))
+                    .map(|m| m.id.clone());
+                match id.and_then(|id| self.resolve_absolute(&id, x, y)) {
+                    Some((ax, ay)) => self.post_checked(&[mouse(
+                        ax,
+                        ay,
+                        0,
+                        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    )])?,
+                    None => self.unsupported += 1,
+                }
+            }
         }
         Ok(())
     }
@@ -152,6 +222,10 @@ impl InputSink for Sink {
     /// Lepas semua kontrol yang masih tertahan. Gagal di tengah: sisanya tetap tertahan dan
     /// `cleanup_pending()` tetap `true` (pemanggil mengulang sebelum lease baru).
     fn finish_cleanup(&mut self) -> io::Result<()> {
+        if let Some(d) = &self.driver {
+            d.cancel_all();
+            let _ = d.take_failure(); // pelepasan di bawah melaporkan galat OS yang sama
+        }
         let pending: Vec<Control> = self.held.iter().copied().collect();
         for control in pending {
             if let Some(event) = control_event(control, true) {
@@ -266,11 +340,7 @@ mod tests {
     use super::*;
 
     fn sink() -> Sink {
-        Sink {
-            held: BTreeSet::new(),
-            monitors: Vec::new(),
-            unsupported: 0,
-        }
+        Sink::unarmed()
     }
 
     #[test]

@@ -177,7 +177,44 @@ mod private {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+mod private {
+    use std::{
+        fs,
+        io::{self, ErrorKind},
+        path::Path,
+    };
+
+    /// Membuat (bila belum ada) direktori privat. Yang sudah ada harus direktori
+    /// sungguhan, bukan symlink/junction (reparse point name-surrogate; placeholder
+    /// awan/dedup diterima).
+    /// Batas (WS-70): ACL tidak diperketat. Bukan karena fitur windows-sys kurang:
+    /// `Win32_Security` (sudah dideklarasikan) memuat InitializeAcl,
+    /// AddAccessAllowedAceEx, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
+    /// SetSecurityDescriptorControl, CreateWellKnownSid, sehingga DACL privat
+    /// (OWNER RIGHTS + SYSTEM, dilindungi) lewat `CreateDirectoryW` +
+    /// `SECURITY_ATTRIBUTES` layak ditulis. Belum dikerjakan: tak ada Windows nyata
+    /// untuk mengujinya (DACL salah bisa mengunci pemilik), dan folder terima
+    /// Windows tidak melewati `ensure_private_dir` (cabang lintas-OS di
+    /// `prepare_receive_dir`). Privasi bergantung pada ACL warisan induknya.
+    pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
+        match fs::create_dir(path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "private directory must be a real directory, not a symlink or junction",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod private {
     use std::{io, path::Path};
 
@@ -372,7 +409,10 @@ impl Cache {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::Receiver;
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(windows)]
+pub use win::Receiver;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub use unsupported::Receiver;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -921,7 +961,783 @@ mod unix {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Logika Windows yang murni (tanpa FFI): dites di host (WS-70).
+#[cfg(any(windows, test))]
+mod winpure {
+    use std::path::{Path, PathBuf};
+
+    const ERROR_FILE_EXISTS: i32 = 80;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+
+    /// Jeda (ms) antar percobaan ulang pindah satu entri: total 1550 ms, 5 percobaan ulang.
+    pub const MOVE_RETRY_DELAYS_MS: [u64; 5] = [50, 100, 200, 400, 800];
+
+    /// Anggaran total jeda coba ulang per panggilan `publish`, untuk SEMUA entri bersama (U-4):
+    /// banyak entri yang terkunci tidak menahan utas `xfer-publish` N × 1,55 s.
+    pub const MOVE_RETRY_BUDGET_MS: u64 = 2000;
+
+    /// Jeda sebelum percobaan ulang ke-`attempt` (0-based), dipotong ke sisa `budget` lalu
+    /// dikurangkan darinya; `None` = berhenti (jadwal atau anggaran habis).
+    pub fn take_retry_delay(attempt: usize, budget: &mut u64) -> Option<u64> {
+        let ms = (*MOVE_RETRY_DELAYS_MS.get(attempt)?).min(*budget);
+        if ms == 0 {
+            return None;
+        }
+        *budget -= ms;
+        Some(ms)
+    }
+
+    /// Galat pindah yang lazim sesaat (pemindai AV/pengindeks memegang berkas):
+    /// dicoba ulang, dan bila menetap data TETAP di staging (tidak dihapus).
+    pub fn is_transient_code(code: i32) -> bool {
+        matches!(code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    }
+
+    /// Kode galat Win32 "nama tujuan sudah ada" untuk `MoveFileExW` tanpa menimpa.
+    pub fn is_exists_code(code: i32) -> bool {
+        matches!(code, ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
+    }
+
+    /// Galat pindah yang membiarkan entri tetap di staging (`Conflict`, dapat dicoba lagi);
+    /// kode lain berarti entri dihapus (`Failed`).
+    pub fn keeps_staged_code(code: i32) -> bool {
+        is_exists_code(code) || is_transient_code(code)
+    }
+
+    pub fn staging_name(random: [u8; 16]) -> String {
+        format!(".tetituts-{:032x}", u128::from_be_bytes(random))
+    }
+
+    /// Jalur manifest ('/') menjadi jalur relatif per komponen di bawah `base`.
+    pub fn join_manifest(base: &Path, path: &str) -> PathBuf {
+        let mut out = base.to_path_buf();
+        out.extend(path.split('/'));
+        out
+    }
+
+    /// Jalur UTF-16 siap `MoveFileExW`: jalur panjang (>= 240 unit) diberi awalan
+    /// `\\?\` (UNC: `\\?\UNC\`) agar tidak terkena batas MAX_PATH. Jalur yang sudah
+    /// berawalan `\\?\` atau `\\.\` dan jalur pendek tidak diubah. Hasil berakhir NUL.
+    pub fn wide_path(path: &[u16]) -> Vec<u16> {
+        let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+        let bs = u16::from(b'\\');
+        let mut out = if path.len() < 240
+            || path.starts_with(&units(r"\\?\"))
+            || path.starts_with(&units(r"\\.\"))
+        {
+            path.to_vec()
+        } else if path.starts_with(&[bs, bs]) {
+            let mut v = units(r"\\?\UNC\");
+            v.extend_from_slice(&path[2..]);
+            v
+        } else {
+            let mut v = units(r"\\?\");
+            v.extend_from_slice(path);
+            v
+        };
+        out.push(0);
+        out
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::winpure::{
+        is_transient_code, join_manifest, keeps_staged_code, staging_name, take_retry_delay,
+        wide_path, MOVE_RETRY_BUDGET_MS,
+    };
+    use super::{PublishAction, PublishOutcome, ReceivePosition, MAX_CHUNK_BYTES};
+    use crate::transfer_manifest::{
+        validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
+    };
+    use sha2::{Digest, Sha256};
+    use std::{
+        collections::{BTreeMap, BTreeSet, HashMap},
+        fs::{self, File, OpenOptions},
+        io::{self, ErrorKind, Write},
+        os::windows::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+        path::{Component, Path, PathBuf},
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
+    };
+
+    // Batas yang tersisa (WS-70), belum terbukti di Windows nyata (GF-WIN.9):
+    // - Windows tidak punya `openat`: operasi bernama lewat jalur penuh. TOCTOU
+    //   dikurangi dengan menahan handle direktori tujuan dan staging TANPA
+    //   `FILE_SHARE_DELETE`, sehingga keduanya (dan induknya) tak bisa diganti nama
+    //   atau dihapus selama transaksi. Komponen jalur dicek reparse point SETELAH
+    //   handle ditahan. Isi staging (subdirektori) tidak dikunci: proses lokal
+    //   berhak sama dipercaya (asumsi modul ini), seperti di Unix.
+    // - Saat `publish` (pindah seluruh staging) handle staging dilepas sebentar.
+    // - ACL tujuan tidak diperiksa/diperketat (lihat `private::ensure_private_dir`:
+    //   fitur `Win32_Security` yang sudah ada cukup; belum dikerjakan, bukan terhalang).
+    // - Yang ditolak hanya symlink/junction (`file_type().is_symlink()`: reparse
+    //   point name-surrogate); placeholder OneDrive/dedup diterima.
+
+    fn input(message: &'static str) -> io::Error {
+        io::Error::new(ErrorKind::InvalidInput, message)
+    }
+
+    /// Galat yang membiarkan entri tetap di staging (dapat dicoba lagi), bukan dihapus.
+    fn keeps_staged(error: &io::Error) -> bool {
+        error.kind() == ErrorKind::AlreadyExists
+            || error.raw_os_error().is_some_and(keeps_staged_code)
+    }
+
+    /// `move_no_replace` dengan percobaan ulang bertahap untuk galat sesaat, memakai anggaran
+    /// jeda bersama `budget` (ms) milik pemanggil.
+    fn move_with_retry(from: &Path, to: &Path, budget: &mut u64) -> io::Result<()> {
+        let mut attempt = 0;
+        loop {
+            match move_no_replace(from, to) {
+                Err(error) if error.raw_os_error().is_some_and(is_transient_code) => {
+                    match take_retry_delay(attempt, budget) {
+                        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                        None => return Err(error),
+                    }
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    /// Pindah tanpa menimpa (tanpa `MOVEFILE_REPLACE_EXISTING`, tanpa
+    /// `MOVEFILE_COPY_ALLOWED`: tidak pernah salin-lalu-hapus lintas volume).
+    fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+        // Pra-cek: pindah direktori ke nama yang ada tidak selalu memberi kode "ada".
+        match fs::symlink_metadata(to) {
+            Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        let wide = |p: &Path| wide_path(&p.as_os_str().encode_wide().collect::<Vec<u16>>());
+        let (from, to) = (wide(from), wide(to));
+        // SAFETY: kedua buffer berakhir NUL dan hidup selama panggilan.
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Buka direktori untuk ditahan: tidak mengikuti reparse point, tanpa berbagi
+    /// hapus/ganti nama; atributnya diperiksa lewat handle (bukan lewat nama).
+    fn pin_directory(path: &Path) -> io::Result<File> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        let metadata = file.metadata()?;
+        if metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "destination must be a real directory, not a symlink or junction",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Tolak bila jalur atau komponen mana pun (kecuali awalan drive/akar) reparse point.
+    fn reject_reparse_components(path: &Path) -> io::Result<()> {
+        let mut current = PathBuf::new();
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => current.push(component),
+                Component::Normal(_) => {
+                    current.push(component);
+                    if fs::symlink_metadata(&current)?.file_type().is_symlink() {
+                        return Err(io::Error::new(
+                            ErrorKind::PermissionDenied,
+                            "destination path contains a symlink or junction",
+                        ));
+                    }
+                }
+                _ => return Err(input("invalid destination path component")),
+            }
+        }
+        Ok(())
+    }
+
+    /// Hapus satu entri tanpa mengikuti reparse point (link dihapus, targetnya tidak).
+    fn remove_entry(path: &Path) -> io::Result<()> {
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match (
+            metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0,
+            metadata.file_type().is_symlink(),
+        ) {
+            (true, true) => fs::remove_dir(path),
+            (true, false) => fs::remove_dir_all(path),
+            (false, _) => fs::remove_file(path),
+        }
+    }
+
+    struct Stage {
+        destination: PathBuf,
+        // Penahan (tidak dibaca): menjaga tujuan/staging dari rename/hapus.
+        _destination_pin: File,
+        dir: PathBuf,
+        pin: Option<File>,
+        name: String,
+        published: bool,
+        cleaned: bool,
+    }
+
+    impl Stage {
+        fn create(destination: &Path) -> io::Result<Self> {
+            if !destination.is_absolute() {
+                return Err(input("destination must be an absolute path"));
+            }
+            let destination_pin = pin_directory(destination)?;
+            // Setelah penahanan: komponen induk tak bisa lagi diganti.
+            reject_reparse_components(destination)?;
+
+            let mut random = [0; 16];
+            getrandom::fill(&mut random)
+                .map_err(|_| io::Error::other("could not generate a staging name"))?;
+            let name = staging_name(random);
+            let dir = destination.join(&name);
+            fs::create_dir(&dir)?;
+            let pin = match pin_directory(&dir) {
+                Ok(pin) => pin,
+                Err(error) => {
+                    let _ = fs::remove_dir(&dir);
+                    return Err(error);
+                }
+            };
+            Ok(Self {
+                destination: destination.to_path_buf(),
+                _destination_pin: destination_pin,
+                dir,
+                pin: Some(pin),
+                name,
+                published: false,
+                cleaned: false,
+            })
+        }
+
+        fn clean(&mut self) -> io::Result<()> {
+            if self.cleaned {
+                return Ok(());
+            }
+            self.pin = None;
+            remove_entry(&self.dir)?;
+            self.cleaned = true;
+            Ok(())
+        }
+
+        fn check_name(&self) -> io::Result<()> {
+            if self.pin.is_none() {
+                return Err(io::Error::other("staging directory is no longer pinned"));
+            }
+            Ok(())
+        }
+
+        fn publish(&mut self, name: &str) -> io::Result<()> {
+            self.check_name()?;
+            if name.eq_ignore_ascii_case(&self.name) {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            // Memindahkan direktori yang handlenya ditahan gagal: lepas dulu.
+            self.pin = None;
+            let result = move_no_replace(&self.dir, &self.destination.join(name));
+            match result {
+                Ok(()) => {
+                    self.published = true;
+                    Ok(())
+                }
+                Err(error) => {
+                    // Nama terpakai: transfer tetap tersedia untuk nama lain.
+                    self.pin = pin_directory(&self.dir).ok();
+                    Err(error)
+                }
+            }
+        }
+    }
+
+    impl Drop for Stage {
+        fn drop(&mut self) {
+            if !self.published {
+                let _ = self.clean();
+            }
+        }
+    }
+
+    /// Buka berkas staging tanpa mengikuti reparse point; handle diperiksa.
+    fn open_file(path: &Path, create_new: bool) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        if create_new {
+            options.create_new(true);
+        }
+        let file = options.open(path)?;
+        if file.metadata()?.file_type().is_symlink() {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "staged file is a symlink",
+            ));
+        }
+        Ok(file)
+    }
+
+    /// Entri tingkat atas manifest: (indeks, nama) urut indeks (sama dengan Unix).
+    fn top_level_entries(entries: &[ManifestEntry]) -> Vec<(u32, String)> {
+        let mut by_name: HashMap<&str, u32> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            let (first, rest) = match entry.path.split_once('/') {
+                Some((first, _)) => (first, false),
+                None => (entry.path.as_str(), true),
+            };
+            let slot = by_name.entry(first).or_insert(index as u32);
+            if rest {
+                *slot = index as u32;
+            }
+        }
+        let mut tops: Vec<(u32, String)> = by_name
+            .into_iter()
+            .map(|(name, index)| (index, name.to_owned()))
+            .collect();
+        tops.sort();
+        tops
+    }
+
+    struct ActiveFile {
+        file: File,
+        offset: u64,
+        digest: Sha256,
+    }
+
+    /// One receiving transaction, with at most one active file at a time.
+    pub struct Receiver {
+        manifest: ValidatedManifest,
+        hashes: Vec<[u8; 32]>,
+        file_index: usize,
+        hash_index: usize,
+        stage: Stage,
+        active: Option<ActiveFile>,
+        failed: bool,
+        tops: Vec<(u32, String)>,
+        done: BTreeMap<u32, PublishOutcome>,
+        entries_started: bool,
+    }
+
+    impl Receiver {
+        /// Expected SHA-256 digests follow the order of file entries in the manifest.
+        /// Includes a digest for each empty file.
+        pub fn begin(
+            destination: &Path,
+            manifest: ValidatedManifest,
+            hashes: Vec<[u8; 32]>,
+            byte_limit: u64,
+        ) -> io::Result<Self> {
+            if manifest.total_file_bytes() > byte_limit {
+                return Err(input("manifest exceeds the receive byte limit"));
+            }
+            let file_count = manifest
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::File)
+                .count();
+            if file_count != hashes.len() {
+                return Err(input("expected one digest per file"));
+            }
+
+            let mut directories = BTreeSet::new();
+            for entry in manifest.entries() {
+                if entry.kind == EntryKind::Directory {
+                    directories.insert(entry.path.as_str());
+                }
+                directories.extend(
+                    entry
+                        .path
+                        .match_indices('/')
+                        .map(|(index, _)| &entry.path[..index]),
+                );
+                if directories.len() > MAX_ENTRIES - file_count {
+                    return Err(input("manifest exceeds the filesystem object limit"));
+                }
+            }
+            let stage = Stage::create(destination)?;
+            // Parents sort before children. `create_dir` fails when the name exists,
+            // so case-insensitive aliases on the volume collide.
+            for path in directories {
+                fs::create_dir(join_manifest(&stage.dir, path))?;
+            }
+            for entry in manifest
+                .entries()
+                .iter()
+                .filter(|entry| entry.kind == EntryKind::File)
+            {
+                open_file(&join_manifest(&stage.dir, &entry.path), true)?;
+            }
+            let tops = top_level_entries(manifest.entries());
+            let mut receiver = Self {
+                tops,
+                done: BTreeMap::new(),
+                entries_started: false,
+                stage,
+                manifest,
+                hashes,
+                file_index: 0,
+                hash_index: 0,
+                active: None,
+                failed: false,
+            };
+            receiver.advance()?;
+            Ok(receiver)
+        }
+
+        fn advance(&mut self) -> io::Result<()> {
+            while let Some(entry) = self.manifest.entries().get(self.file_index) {
+                if entry.kind == EntryKind::File {
+                    let file = open_file(&join_manifest(&self.stage.dir, &entry.path), false)?;
+                    let digest = Sha256::new();
+                    if entry.size != 0 {
+                        self.active = Some(ActiveFile {
+                            file,
+                            offset: 0,
+                            digest,
+                        });
+                        return Ok(());
+                    }
+                    check_digest(digest, &self.hashes[self.hash_index])?;
+                    file.sync_all()?;
+                    self.hash_index += 1;
+                }
+                self.file_index += 1;
+            }
+            Ok(())
+        }
+
+        /// The accepted prefix in the current in-memory transaction.
+        pub fn position(&self) -> Option<ReceivePosition> {
+            self.active.as_ref().map(|file| ReceivePosition {
+                file_index: self.file_index,
+                offset: file.offset,
+            })
+        }
+
+        pub fn is_complete(&self) -> bool {
+            !self.failed && !self.stage.published && self.active.is_none()
+        }
+
+        /// Accept exactly the next range of bytes. Invalid ranges are retryable.
+        /// Disk and integrity failures invalidate the transaction.
+        pub fn write_chunk(&mut self, position: ReceivePosition, bytes: &[u8]) -> io::Result<()> {
+            if bytes.is_empty()
+                || bytes.len() > MAX_CHUNK_BYTES
+                || self.position() != Some(position)
+            {
+                return Err(input("unexpected transfer position or chunk length"));
+            }
+            let size = self.manifest.entries()[position.file_index].size;
+            if bytes.len() as u64 > size - position.offset {
+                return Err(input("chunk exceeds the declared file size"));
+            }
+            let result = self.write_validated(bytes, size);
+            if result.is_err() {
+                self.failed = true;
+                self.active = None;
+                let _ = self.stage.clean();
+            }
+            result
+        }
+
+        fn write_validated(&mut self, bytes: &[u8], size: u64) -> io::Result<()> {
+            let active = self
+                .active
+                .as_mut()
+                .expect("range validation requires an active file");
+            active.file.write_all(bytes)?;
+            active.digest.update(bytes);
+            active.offset += bytes.len() as u64;
+            if active.offset == size {
+                let active = self.active.take().expect("completed file is active");
+                check_digest(active.digest, &self.hashes[self.hash_index])?;
+                active.file.sync_all()?;
+                self.file_index += 1;
+                self.hash_index += 1;
+                self.advance()?;
+            }
+            Ok(())
+        }
+
+        /// Atomically publish the complete transfer without replacing any existing entry.
+        /// An occupied name leaves the verified transfer available for another name.
+        pub fn publish(&mut self, name: &str) -> io::Result<()> {
+            if self.failed || self.stage.published || self.active.is_some() || self.entries_started
+            {
+                return Err(input("transfer is not ready to publish"));
+            }
+            if name.contains('/') {
+                return Err(input("publication requires a single folder name"));
+            }
+            validate(vec![ManifestEntry {
+                path: name.to_owned(),
+                kind: EntryKind::Directory,
+                size: 0,
+            }])
+            .map_err(|_| input("invalid publication folder name"))?;
+            self.stage.publish(name)
+        }
+
+        /// Entri tingkat atas manifest: (indeks, nama), urut manifest.
+        pub fn top_level(&self) -> Vec<(u32, String)> {
+            self.tops.clone()
+        }
+
+        /// Indeks entri tingkat atas yang masih di staging (belum berstatus akhir).
+        pub fn pending(&self) -> Vec<u32> {
+            self.tops
+                .iter()
+                .map(|&(index, _)| index)
+                .filter(|index| !self.done.contains_key(index))
+                .collect()
+        }
+
+        /// Semua hasil akhir (terbit, dilewati, gagal) sejauh ini, urut indeks.
+        pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
+            self.done
+                .iter()
+                .map(|(&index, outcome)| (index, outcome.clone()))
+                .collect()
+        }
+
+        /// Kontrak sama dengan Unix: terbitkan per entri tingkat atas dengan pindah
+        /// tanpa-menimpa; `Conflict` (nama terpakai atau awalan cadangan
+        /// `.tetituts-`) tetap di staging; galat lain = `Failed` (pohon entri dihapus).
+        /// Tambahan Windows: entri yang menjadi reparse point di staging tidak
+        /// diterbitkan (dihapus sebagai link, `Failed`).
+        pub fn publish_entries(
+            &mut self,
+            actions: &[(u32, PublishAction)],
+            mut authorize: impl FnMut() -> io::Result<()>,
+        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
+            if self.failed || self.stage.published || self.active.is_some() {
+                return Err(input("transfer is not ready to publish"));
+            }
+            let mut chosen: HashMap<u32, &PublishAction> = HashMap::new();
+            for (index, action) in actions {
+                if self
+                    .tops
+                    .binary_search_by_key(index, |&(top, _)| top)
+                    .is_err()
+                {
+                    return Err(input("unknown top-level entry index"));
+                }
+                if let PublishAction::Rename(name) = action {
+                    super::validate_publish_name(name)?;
+                }
+                chosen.insert(*index, action);
+            }
+            if self.done.len() == self.tops.len() {
+                return Ok(Vec::new());
+            }
+            self.entries_started = true;
+            self.stage.check_name()?;
+
+            let mut results = Vec::new();
+            let mut retry_budget = MOVE_RETRY_BUDGET_MS;
+            for (index, name) in &self.tops {
+                if self.done.contains_key(index) {
+                    continue;
+                }
+                let action = chosen.get(index).copied().unwrap_or(&PublishAction::Keep);
+                let source = self.stage.dir.join(name);
+                let outcome = match action {
+                    PublishAction::Skip => {
+                        authorize()?;
+                        match remove_entry(&source) {
+                            Ok(()) => PublishOutcome::Skipped,
+                            Err(_) => PublishOutcome::Failed,
+                        }
+                    }
+                    PublishAction::Keep | PublishAction::Rename(_) => {
+                        let (target, renamed) = match action {
+                            PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
+                            _ => (name.as_str(), None),
+                        };
+                        if renamed.is_none() && target.starts_with(".tetituts-") {
+                            PublishOutcome::Conflict
+                        } else {
+                            authorize()?;
+                            let linked = fs::symlink_metadata(&source)
+                                .map(|metadata| metadata.file_type().is_symlink())
+                                .unwrap_or(true);
+                            if linked {
+                                let _ = remove_entry(&source);
+                                PublishOutcome::Failed
+                            } else {
+                                let to = self.stage.destination.join(target);
+                                match move_with_retry(&source, &to, &mut retry_budget) {
+                                    Ok(()) => PublishOutcome::Published { renamed },
+                                    // Ada atau galat sesaat yang menetap: tetap di staging.
+                                    // `Conflict` di sini juga bisa berarti berkas sibuk/izin
+                                    // (ERROR_ACCESS_DENIED/SHARING_VIOLATION), bukan hanya
+                                    // bentrok nama (GF-WIN.9; KEWAJIBAN ke WS-80).
+                                    Err(error) if keeps_staged(&error) => PublishOutcome::Conflict,
+                                    Err(_) => {
+                                        let _ = remove_entry(&source);
+                                        PublishOutcome::Failed
+                                    }
+                                }
+                            }
+                        }
+                    }
+                };
+                if outcome != PublishOutcome::Conflict {
+                    self.done.insert(*index, outcome.clone());
+                }
+                results.push((*index, outcome));
+            }
+            if self.done.len() == self.tops.len() {
+                let _ = self.stage.clean();
+            }
+            Ok(results)
+        }
+
+        /// Remove staged files and report a cleanup error to the caller.
+        pub fn cancel(mut self) -> io::Result<()> {
+            self.active = None;
+            if self.stage.published {
+                return Ok(());
+            }
+            self.stage.clean()
+        }
+    }
+
+    fn check_digest(digest: Sha256, expected: &[u8; 32]) -> io::Result<()> {
+        if digest.finalize().as_slice() != expected {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "file SHA-256 mismatch",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod winpure_tests {
+    use super::winpure::*;
+    use std::path::Path;
+
+    fn u(s: &str) -> Vec<u16> {
+        s.encode_utf16().collect()
+    }
+
+    #[test]
+    fn transient_move_codes_are_retried_and_never_mean_delete() {
+        // ACCESS_DENIED / SHARING_VIOLATION: sesaat (dicoba ulang, lalu tetap di staging).
+        assert!(is_transient_code(5) && is_transient_code(32));
+        // Kode "ada" ditangani sebagai Conflict, bukan galat sesaat; sisanya fatal.
+        assert!(!is_transient_code(80) && !is_transient_code(183));
+        assert!(!is_transient_code(2) && !is_transient_code(3) && !is_transient_code(112));
+        // Keputusan publish: ada/sesaat → tetap di staging; galat lain → hapus.
+        for code in [5, 32, 80, 183] {
+            assert!(keeps_staged_code(code), "{code}");
+        }
+        for code in [2, 3, 112, 1] {
+            assert!(!keeps_staged_code(code), "{code}");
+        }
+    }
+
+    #[test]
+    fn move_retry_is_bounded_to_about_two_seconds() {
+        assert_eq!(MOVE_RETRY_DELAYS_MS.len(), 5);
+        let total: u64 = MOVE_RETRY_DELAYS_MS.iter().sum();
+        assert!((1000..=2000).contains(&total), "{total}");
+        assert!(MOVE_RETRY_DELAYS_MS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn retry_budget_is_shared_by_all_entries_of_one_publish() {
+        let mut budget = MOVE_RETRY_BUDGET_MS;
+        // entri pertama yang terkunci: jadwal penuh (1550 ms)
+        let first: Vec<u64> = (0..)
+            .map_while(|a| take_retry_delay(a, &mut budget))
+            .collect();
+        assert_eq!(first, MOVE_RETRY_DELAYS_MS);
+        // entri kedua: hanya sisa anggaran (450 ms), jeda terakhir dipotong
+        let second: Vec<u64> = (0..)
+            .map_while(|a| take_retry_delay(a, &mut budget))
+            .collect();
+        assert_eq!(second, [50, 100, 200, 100]);
+        // entri berikutnya: tanpa jeda sama sekali; total tidak pernah melewati anggaran
+        assert_eq!(take_retry_delay(0, &mut budget), None);
+        assert_eq!(budget, 0);
+    }
+
+    #[test]
+    fn exists_codes() {
+        assert!(is_exists_code(80) && is_exists_code(183));
+        assert!(!is_exists_code(5) && !is_exists_code(2));
+    }
+
+    #[test]
+    fn staging_name_is_reserved_prefix_with_32_hex() {
+        let name = staging_name([0xab; 16]);
+        assert_eq!(name, format!(".tetituts-{}", "ab".repeat(16)));
+        assert!(super::validate_publish_name(&name).is_err());
+    }
+
+    #[test]
+    fn manifest_path_joins_per_component() {
+        let joined = join_manifest(Path::new("base"), "a/b/c.txt");
+        assert_eq!(joined, Path::new("base").join("a").join("b").join("c.txt"));
+    }
+
+    #[test]
+    fn wide_path_short_is_only_nul_terminated() {
+        let mut want = u(r"C:\short");
+        want.push(0);
+        assert_eq!(wide_path(&u(r"C:\short")), want);
+    }
+
+    #[test]
+    fn wide_path_long_gets_verbatim_prefix() {
+        let long = format!(r"C:\{}", "a".repeat(300));
+        assert_eq!(
+            wide_path(&u(&long)),
+            [u(r"\\?\"), u(&long), vec![0]].concat()
+        );
+        let unc = format!(r"\\srv\share\{}", "a".repeat(300));
+        let want = [u(r"\\?\UNC\"), u(&unc[2..]), vec![0]].concat();
+        assert_eq!(wide_path(&u(&unc)), want);
+        let verbatim = format!(r"\\?\C:\{}", "a".repeat(300));
+        assert_eq!(wide_path(&u(&verbatim)), [u(&verbatim), vec![0]].concat());
+    }
+
+    #[test]
+    fn windows_names_rejected_by_publication_name_rule() {
+        for bad in [
+            "CON", "nul", "Com1", "LPT9.txt", "aux.", "name ", "name.", "a:b", "a\\b", "a<b",
+            "a>b", "a\"b", "a|b", "a?b", "a*b", "CONIN$",
+        ] {
+            assert!(super::validate_publish_name(bad).is_err(), "{bad}");
+        }
+        assert!(super::validate_publish_name("Report 2026.txt").is_ok());
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unsupported {
     use super::{PublishAction, PublishOutcome, ReceivePosition};
     use crate::transfer_manifest::ValidatedManifest;

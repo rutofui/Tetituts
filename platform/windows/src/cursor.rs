@@ -1,42 +1,184 @@
-//! Kursor: bekukan, sembunyikan, warp, dan posisi (koordinat logis).
-//! KERANGKA WS-01: semua metode trait K-3 diimplementasikan; yang belum bisa → `Unsupported`.
+//! Kursor Windows: bekukan, sembunyikan, warp, dan posisi (koordinat logis).
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `cursor::CursorGuard::freeze() -> io::Result<CursorGuard>`; `CursorGuard::hide(&mut self) -> io::Result<()>`;
 //! `CursorGuard::warp(&self, x: f64, y: f64) -> io::Result<()>`; `impl Drop` (pulihkan kursor);
 //! `cursor::position() -> io::Result<(f64, f64)>`.
-//! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak. Tambahan aditif (dipakai
+//! `capture`): `position_physical`, `warp_physical`, `warp_logical`.
+//!
+//! Perilaku (belum dijalankan di Windows nyata; lihat GF-WIN.2):
+//! - `freeze`: Windows tidak punya "pisahkan kursor dari mouse" seperti macOS; kursor dibekukan
+//!   oleh hook `capture` (event gerak ditelan, kursor dijangkarkan di pusat monitor). `freeze`
+//!   hanya mencatat posisi awal dan menyediakan penjaga pemulihan.
+//! - `hide`: menimpa kursor sistem standar dengan kursor kosong (`SetSystemCursor`); `Drop`
+//!   memulihkannya (`SPI_SETCURSORS`, memuat ulang dari pengaturan pengguna). Idempoten.
+//! - Semua panggilan koordinat memakai DPI awareness Per-Monitor-V2 untuk utas pemanggil
+//!   (`SetThreadDpiAwarenessContext`, dikembalikan sesudahnya) sehingga koordinat = piksel fisik.
 
+use crate::monitor_layout;
 use std::io;
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateCursor, DestroyCursor, GetCursorPos, SetCursorPos, SetSystemCursor,
+    SystemParametersInfoW, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL,
+    OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT,
+    SPI_SETCURSORS,
+};
 
-fn unsupported(what: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        format!("{what}: belum diimplementasikan (kerangka WS-01)"),
-    )
+/// Kursor sistem yang diganti kosong oleh `hide`.
+const HIDDEN: [u32; 13] = [
+    OCR_NORMAL,
+    OCR_IBEAM,
+    OCR_WAIT,
+    OCR_CROSS,
+    OCR_UP,
+    OCR_SIZENWSE,
+    OCR_SIZENESW,
+    OCR_SIZEWE,
+    OCR_SIZENS,
+    OCR_SIZEALL,
+    OCR_NO,
+    OCR_HAND,
+    OCR_APPSTARTING,
+];
+
+/// Jalankan `f` dengan utas ini Per-Monitor-V2, lalu kembalikan kesadaran DPI sebelumnya.
+fn per_monitor_v2<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: panggilan Win32 tanpa penunjuk; nilai kembalian = konteks lama (null bila gagal).
+    let prev = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let r = f();
+    if !prev.is_null() {
+        unsafe { SetThreadDpiAwarenessContext(prev) };
+    }
+    r
+}
+
+/// Posisi kursor dalam piksel fisik desktop virtual.
+pub(crate) fn position_physical() -> io::Result<(i32, i32)> {
+    per_monitor_v2(|| {
+        let mut p = POINT { x: 0, y: 0 };
+        // SAFETY: `p` valid selama panggilan.
+        if unsafe { GetCursorPos(&mut p) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((p.x, p.y))
+    })
+}
+
+/// Lompat ke piksel fisik desktop virtual.
+pub(crate) fn warp_physical(x: i32, y: i32) -> io::Result<()> {
+    per_monitor_v2(|| {
+        // SAFETY: tanpa penunjuk.
+        if unsafe { SetCursorPos(x, y) } == 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    })
+}
+
+/// Lompat ke titik di ruang logis `MonitorInfo` (di luar semua monitor: `InvalidInput`).
+pub(crate) fn warp_logical(x: i32, y: i32) -> io::Result<()> {
+    let physical = crate::monitors::physical()?;
+    let (px, py) = monitor_layout::to_physical(&physical, x, y).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("warp: titik ({x}, {y}) di luar semua monitor"),
+        )
+    })?;
+    warp_physical(px, py)
 }
 
 pub struct CursorGuard {
-    _private: (),
+    hidden: bool,
+    origin: (i32, i32),
 }
 
 impl CursorGuard {
+    /// Mencatat posisi awal; pembekuan sebenarnya dilakukan hook capture (lihat dokumentasi modul).
     pub fn freeze() -> io::Result<CursorGuard> {
-        Err(unsupported("cursor"))
+        Ok(CursorGuard {
+            hidden: false,
+            origin: position_physical()?,
+        })
     }
 
+    /// Posisi fisik saat `freeze`.
+    pub fn origin(&self) -> (i32, i32) {
+        self.origin
+    }
+
+    /// Menyembunyikan kursor sistem (idempoten). Kegagalan sebagian tetap dipulihkan `Drop`.
     pub fn hide(&mut self) -> io::Result<()> {
-        Err(unsupported("cursor"))
+        if self.hidden {
+            return Ok(());
+        }
+        // Kursor 32x32 transparan: AND = 1 (pertahankan latar), XOR = 0.
+        let and = [0xff_u8; 128];
+        let xor = [0_u8; 128];
+        self.hidden = true; // `Drop` memulihkan walau hanya sebagian kursor yang berhasil diganti
+        let mut first_err = None;
+        for id in HIDDEN {
+            // SAFETY: buffer 128 byte = 32x32 piksel 1 bit; `SetSystemCursor` mengambil alih
+            // kursor bila berhasil, bila gagal kita yang membebaskannya.
+            let cursor = unsafe {
+                CreateCursor(
+                    null_mut(),
+                    0,
+                    0,
+                    32,
+                    32,
+                    and.as_ptr().cast(),
+                    xor.as_ptr().cast(),
+                )
+            };
+            if cursor.is_null() {
+                first_err.get_or_insert_with(io::Error::last_os_error);
+                continue;
+            }
+            if unsafe { SetSystemCursor(cursor, id) } == 0 {
+                first_err.get_or_insert_with(io::Error::last_os_error);
+                unsafe { DestroyCursor(cursor) };
+            }
+        }
+        first_err.map_or(Ok(()), Err)
     }
 
-    pub fn warp(&self, _x: f64, _y: f64) -> io::Result<()> {
-        Err(unsupported("cursor"))
+    /// Lompat ke titik logis (`f64` dibulatkan).
+    pub fn warp(&self, x: f64, y: f64) -> io::Result<()> {
+        warp_logical(x.round() as i32, y.round() as i32)
     }
 }
 
 impl Drop for CursorGuard {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if self.hidden {
+            restore_system_cursors();
+        }
+    }
 }
 
+/// Satu-satunya jalur pemulihan kursor sistem (`SPI_SETCURSORS`: muat ulang dari pengaturan
+/// pengguna). Idempoten dan aman dipanggil kapan saja. Dipanggil dari `Drop` penjaga,
+/// `capture::Source::start` (pulih dari sesi sebelumnya yang mati saat `Suppress`: `SetSystemCursor`
+/// berlaku global dan tidak ikut hilang bersama proses) dan `capture::Control::shutdown`.
+/// Tidak dikerjakan: penangan Ctrl/console/`WM_ENDSESSION` (butuh `Win32_System_Console` yang tidak
+/// dideklarasikan; utas capture tanpa jendela) dan berkas penanda; sisa kasus (proses dibunuh)
+/// dipulihkan pada `start` berikutnya.
+pub(crate) fn restore_system_cursors() {
+    // SAFETY: tanpa penunjuk; kegagalan diabaikan (tak ada yang bisa dilakukan).
+    unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) };
+}
+
+/// Posisi kursor di ruang logis `MonitorInfo`.
 pub fn position() -> io::Result<(f64, f64)> {
-    Err(unsupported("cursor"))
+    let (px, py) = position_physical()?;
+    let physical = crate::monitors::physical()?;
+    monitor_layout::to_logical(&physical, px, py)
+        .map(|(x, y)| (f64::from(x), f64::from(y)))
+        .ok_or_else(|| io::Error::other("posisi kursor di luar semua monitor"))
 }
