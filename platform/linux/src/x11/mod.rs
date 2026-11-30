@@ -1,31 +1,30 @@
 //! Adaptor X11 (XTEST/XInput/XKB/RandR/XFixes lewat x11rb `RustConnection`, Rust murni).
 //!
-//! Submodul MURNI (`keymap`, `scroll`, `repeat`) dan `capture` (logika chord/watchdog yang dapat
-//! dites; belum memakai API X11) tidak digerbangi `cfg` agar dites di host mana pun. Adaptor ber-API
-//! X11 (`inject`, `monitors`, `permissions`, `clipboard`, `cursor`, `drag`) hanya dikompilasi di Linux.
-//! Pengisi WS-71 yang menambahkan pemakaian x11rb ke `capture.rs` WAJIB membungkusnya dengan
-//! `#[cfg(target_os = "linux")]` di dalam berkas itu.
+//! Submodul MURNI (`keymap`, `scroll`, `repeat`, `held`) serta `capture`, `clipboard`, `monitors`
+//! (bagian murninya) tidak digerbangi `cfg` agar dites di host mana pun; pemakaian x11rb di dalam
+//! `capture.rs`, `clipboard.rs`, `monitors.rs` WAJIB `#[cfg(target_os = "linux")]` di berkas itu.
+//! Adaptor ber-API X11 lain (`inject`, `permissions`, `cursor`, `drag`) hanya dikompilasi di Linux.
 //!
 //! KONSTRUKTOR BEKU (K-8, WS-01): `x11::available() -> bool`,
 //! `x11::adapters(opts: &AdapterOpts) -> io::Result<Adapters>`  (hanya Linux).
 //! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 pub mod capture;
+// `clipboard` dan `monitors` punya bagian murni (daftar URI, penyusunan monitor) yang dites di host;
+// pemakaian x11rb di dalamnya WAJIB `#[cfg(target_os = "linux")]` di berkas itu (WS-71).
+pub mod clipboard;
 pub mod held;
 pub mod keymap;
+pub mod monitors;
 pub mod repeat;
 pub mod scroll;
 
-#[cfg(target_os = "linux")]
-pub mod clipboard;
 #[cfg(target_os = "linux")]
 pub mod cursor;
 #[cfg(target_os = "linux")]
 pub mod drag;
 #[cfg(target_os = "linux")]
 pub mod inject;
-#[cfg(target_os = "linux")]
-pub mod monitors;
 #[cfg(target_os = "linux")]
 pub mod permissions;
 
