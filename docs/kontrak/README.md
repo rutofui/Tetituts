@@ -10,7 +10,7 @@ dan pemetaan yang tidak muat di komentar kode.
 | K-1 tipe input dan frame lease | `src/lease.rs`, `src/control_session.rs` | Tidak berubah di G-0b. |
 | K-2 pesan protokol | `src/proto.rs`, `src/pair_sas.rs` | `Message::validate`, `transfer_done_bounded`. |
 | K-3 port adaptor dan tautan | `src/ports.rs`, `src/link.rs`, `src/transport.rs` | Pemetaan per OS di `kecocokan-port.md`. |
-| K-4 API engine dan kait | `src/engine/api.rs`, `src/engine/mod.rs` | Bukti kait di `kait.md`. |
+| K-4 API engine dan kait | `src/engine/api.rs`, `src/engine/mod.rs` | |
 | K-5 IPC | `src/engine/api.rs`, `fixtures/ipc/**`, `tests/ipc_snapshot.rs` | Snapshot fixture. |
 | K-6 tata letak v2 | `src/layout_doc.rs`, `fixtures/layout/**` | `layout_doc::hexid` ikut beku. |
 | K-LAPORAN | `desktop/packaging/selftest.sh` (pembaca) | `laporan-uji-diri.md`. |
@@ -25,20 +25,17 @@ dan pemetaan yang tidak muat di komentar kode.
   Wayland; celah diputuskan (U-n) atau diterima (T-n).
 - `ketidakpastian.md`: hal yang tidak bisa ditutup di atas kertas (KT-n), bukti
   bahwa K-3 memuat tiap hasilnya, dan WS yang menutupnya.
-- `kait.md`: bukti `SharingHooks`/`HookCtx` (sub-tugas 3) dan catatan untuk
-  WS-30/WS-31.
-- `pola-mux.md`: purwarupa loop mux (satu `mio::Poll` + satu `Waker`) dan catatan
-  untuk WS-12.
 - `rustls-d07.md`: bukti API rustls 0.23.46 untuk D-07/D-08 (A-5).
 - `laporan-uji-diri.md`: format laporan uji-diri (K-LAPORAN) dari WS-03.
 
 ## Bukti yang dapat dijalankan
 
-`tests/contract_slice.rs` (modul `tes_mux`, `d07`, `kait`) dan tes
-`transport::tests` untuk pengikatan kanal data:
+Tes `link::tests` (mux), `tests/lease_slow_link.rs` (lease di tautan lambat), dan
+`transport::tests` (pengikatan kanal data):
 
 ```sh
-cargo test --locked --test contract_slice -- --test-threads=1
+cargo test --locked --lib link:: -- --test-threads=1
+cargo test --locked --test lease_slow_link
 cargo test --locked --lib transport:: -- --test-threads=1
 ```
 

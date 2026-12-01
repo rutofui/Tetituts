@@ -24,8 +24,10 @@ net = [
     "dep:mio",
     "dep:socket2",
 ]
+# Perangkat uji (`tetituts::testkit`): hanya untuk tes, contoh, dan build uji.
+testkit = []
 # Kait uji (K-9). Bawaan mati; build distribusi tidak pernah menyalakannya.
-dev-hooks = []
+dev-hooks = ["testkit"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -58,3 +60,4 @@ windows-sys = { version = "0.61", features = [
 
 [dev-dependencies]
 tempfile = "3"
+tetituts = { path = ".", features = ["testkit"] }

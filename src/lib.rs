@@ -17,6 +17,7 @@ pub mod ports;
 pub mod proto;
 pub mod router;
 pub mod routes;
+#[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod transfer_manifest;
 pub mod transfer_storage;

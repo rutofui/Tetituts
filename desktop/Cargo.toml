@@ -22,6 +22,13 @@ zeroize = "1"
 
 [dev-dependencies]
 tauri = { version = "2.13", features = ["test", "tray-icon"] }
+tetituts = { path = "..", features = ["testkit"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
 
 [features]
 # Kait uji (K-9), bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.

@@ -175,9 +175,11 @@ impl EngineClock for SystemClock {
 }
 
 /// Epoch jam dinding tiruan untuk `ManualClock` (jam manual tidak punya jam dinding).
+#[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub const MANUAL_CLOCK_EPOCH_MS: u64 = 1_800_000_000_000;
 
+#[cfg(any(test, feature = "testkit"))]
 impl EngineClock for crate::testkit::ManualClock {
     fn now(&self) -> Instant {
         crate::testkit::ManualClock::now(self)

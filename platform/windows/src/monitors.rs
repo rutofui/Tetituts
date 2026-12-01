@@ -1,4 +1,4 @@
-//! Monitor dan DPI per monitor (EnumDisplayMonitors, pola prototypes/windows). `monitors()` =
+//! Monitor dan DPI per monitor (EnumDisplayMonitors). `monitors()` =
 //! `monitor_layout::arrange(&physical())` (ruang logis, D-11); `physical()` = piksel fisik dengan id
 //! stabil, dipakai `inject`, `capture`, `cursor`; `watch` = polling 2 detik.
 //!
@@ -46,7 +46,7 @@ struct DpiScope(DPI_AWARENESS_CONTEXT);
 
 impl DpiScope {
     /// Thread ini sementara Per-Monitor-V2 agar rect/DPI yang dibaca adalah piksel fisik sebenarnya
-    /// (pola prototypes/windows/src/windows.rs). `None` bila OS menolak (Windows < 10 1703).
+    ///. `None` bila OS menolak (Windows < 10 1703).
     fn per_monitor_v2() -> Option<DpiScope> {
         // Panggilan tanpa prasyarat; mengembalikan konteks lama atau NULL bila gagal.
         let previous =

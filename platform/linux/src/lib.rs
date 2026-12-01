@@ -5,7 +5,7 @@
 //! (`x11::keymap`, `x11::scroll`, `x11::repeat`, `detect_backend`, logika chord) dikompilasi dan
 //! dites di host mana pun; adaptor ber-API X11 digerbangi `cfg(target_os = "linux")`.
 //!
-//! Pemilih backend (pola `prototypes/linux/probe.sh:4-16`) ada di [`detect_backend`]; [`adapters`]
+//! Pemilih backend ada di [`detect_backend`]; [`adapters`]
 //! merakit [`Adapters`] sesuai backend. Sesi Wayland TANPA fitur `wayland` memakai komponen nol:
 //! TIDAK jatuh ke X11 lewat XWayland (penolakan `desktop/src/x11_input.rs:31-64` dipertahankan).
 //!

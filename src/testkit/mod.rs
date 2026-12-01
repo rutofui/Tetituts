@@ -30,12 +30,19 @@ pub mod source;
 #[cfg(feature = "net")]
 pub mod net;
 
+#[cfg(test)]
 pub mod ws10;
+#[cfg(test)]
 pub mod ws11;
+#[cfg(test)]
 pub mod ws12;
+#[cfg(test)]
 pub mod ws13;
+#[cfg(test)]
 pub mod ws14;
+#[cfg(test)]
 pub mod ws15;
+#[cfg(test)]
 pub mod ws16;
 
 pub use ble::{pipe_pair, FakeBle, MemPipe, PipeHandle, PipeOpts};

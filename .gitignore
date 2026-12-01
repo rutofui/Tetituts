@@ -1,8 +1,6 @@
 /target/
 /desktop/target/
 /desktop/gen/schemas/
-/prototypes/macos/.build/
-/prototypes/windows/target/
 .DS_Store
 /.composer/
 /.orchestrator/

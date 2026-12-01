@@ -229,14 +229,9 @@ cargo test --all-targets --locked -- --test-threads=1
 cargo clippy --all-targets --locked -- -D warnings
 cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
-sh prototypes/linux/test_probe.sh
-swift build --package-path prototypes/macos
-swift run --package-path prototypes/macos MacProbe status
-cargo check --locked --manifest-path prototypes/windows/Cargo.toml --target x86_64-pc-windows-gnu
-cargo test --locked --manifest-path prototypes/windows/Cargo.toml
 ```
 
-Daftar lengkap ("Perintah verifikasi menyeluruh") ada di plan eksekusi; di README akar ada perintah untuk paket platform. Editor tata letak kini panel ES module di `desktop/ui/panels/layout.js` (halaman masuk `desktop/ui/index.html`), diuji oleh `desktop/ui-tests/layout.test.mjs` dan `geometry.test.mjs`. Prosedur uji native dan batasannya ada di README masing-masing prototipe.
+Daftar lengkap ("Perintah verifikasi menyeluruh") ada di plan eksekusi; di README akar ada perintah untuk paket platform. Editor tata letak kini panel ES module di `desktop/ui/panels/layout.js` (halaman masuk `desktop/ui/index.html`), diuji oleh `desktop/ui-tests/layout.test.mjs` dan `geometry.test.mjs`.
 
 Jalankan aplikasi desktop lokal dari folder proyek.
 
