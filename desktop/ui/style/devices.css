@@ -43,7 +43,7 @@
   border: 1px solid var(--rim);
   border-radius: 12px;
   background: var(--surface);
-  box-shadow: 0 2px 6px rgba(16, 26, 43, .05);
+  box-shadow: 0 2px 6px rgba(41, 38, 35, .06);
 }
 .dev-info { overflow-wrap: anywhere; }
 .dev-meta, .dev-actions {
@@ -56,10 +56,10 @@
   color: var(--muted);
 }
 .dev-meta { font-size: .85em; margin-top: 2px; }
-/* Blue is a live link. Orange is where the mouse and keyboard are. Both always come with words. */
+/* Brand Guide 3.2: Muted Blue is a live link; Deep/Soft Clay marks input control; offline uses a hollow dot. */
 .dev-meta [data-online="true"] { color: var(--link); font-weight: 600; }
 .dev-meta :is([data-field="focus"], [data-field="controlling"]) { color: var(--accent); font-weight: 600; }
-.dev-meta :is([data-online="true"], [data-field="focus"], [data-field="controlling"])::before {
+.dev-meta :is([data-online="true"], [data-online="false"], [data-field="focus"], [data-field="controlling"])::before {
   content: "";
   display: inline-block;
   width: 7px;
@@ -69,8 +69,12 @@
   background: var(--bay);
   vertical-align: 1px;
 }
+.dev-meta [data-online="false"]::before {
+  background: transparent;
+  border: 1.5px solid var(--muted);
+}
 .dev-meta :is([data-field="focus"], [data-field="controlling"])::before { background: var(--fill); }
-.dev-meta [data-field="address"], .dev-code { font-family: ui-monospace, monospace; }
+.dev-meta [data-field="address"], .dev-code { font-family: var(--mono); }
 .dev-details { grid-column: 1 / -1; }
 .dev-details > summary, .dev-dialog summary { width: fit-content; cursor: pointer; font-size: .88em; color: var(--accent); }
 .dev-details > p, .dev-dialog p { margin-block: 6px; }
@@ -102,7 +106,7 @@
 .dev-section[data-section="pairing-window"] > div { flex: 1 1 240px; }
 .dev-section[data-section="pairing-window"] p { margin: 2px 0 0; font-size: .88em; }
 
-.dev-backdrop { position: fixed; inset: 0; background: rgba(11, 20, 34, .42); z-index: 9; }
+.dev-backdrop { position: fixed; inset: 0; background: rgba(37, 35, 33, .46); z-index: 9; }
 .dev-dialog {
   box-sizing: border-box;
   position: fixed;

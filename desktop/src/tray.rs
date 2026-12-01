@@ -12,7 +12,7 @@
 //!   ini kembali. Terdaftar hanya selama `controlled_by` ada.
 //! - Jendela pemasangan 60 detik ditutup engine sendiri (`PairingView.open_until`); tray tidak
 //!   memasang timer `ClosePairing`.
-//! - Ikon tray mengikuti brand guide 3.0 (`docs/brand`): di bawah 24 px detail kaca ikon aplikasi
+//! - Ikon tray mengikuti brand guide 3.2 (`docs/brand`): di bawah 24 px detail kaca ikon aplikasi
 //!   hilang, jadi tray memakai tanda datar. Empat keadaan (`TrayGlyph`) dibedakan oleh BENTUK di
 //!   samping tanda, bukan warna. macOS memakai gambar template satu warna yang diwarnai ulang oleh
 //!   menu bar; Windows dan Linux memakai ubin kecil berwarna (tray di sana tidak punya template).

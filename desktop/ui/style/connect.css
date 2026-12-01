@@ -65,7 +65,7 @@
   border: 1px solid var(--rim);
   border-radius: 11px;
   background: var(--surface);
-  box-shadow: 0 2px 6px rgba(16, 26, 43, .05);
+  box-shadow: 0 2px 6px rgba(41, 38, 35, .06);
 }
 [data-panel="connect"] [data-role="name"] { font-weight: 600; }
 [data-panel="connect"] [data-role="addr"], [data-panel="connect"] [data-role="paired"],
@@ -76,7 +76,7 @@
 [data-panel="connect"] [data-step] { padding: 4px 0; overflow-wrap: anywhere; }
 [data-panel="connect"] [data-role="result"] { margin-inline-start: 6px; font-weight: 600; }
 [data-panel="connect"] [data-role="paired"] { font-weight: 600; }
-[data-panel="connect"] [data-field="host"], [data-panel="connect"] [data-field="port"], [data-panel="connect"] [data-role="addr"] { font-variant-numeric: tabular-nums; }
+[data-panel="connect"] [data-field="host"], [data-panel="connect"] [data-field="port"], [data-panel="connect"] [data-role="addr"] { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 [data-panel="connect"] [data-role="advice"] { color: var(--muted); font-size: .88em; }
 
 @media (max-width: 820px) {

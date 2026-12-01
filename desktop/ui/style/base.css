@@ -1,78 +1,80 @@
-/* Tetituts brand guide 3.0 (docs/brand): layered glass over golden-hour light.
-   Sunrise orange marks where input is and the one action to take next. Bay blue marks a live link. */
+/* Tetituts brand guide 3.2 (docs/brand): layered glass over Clay & Linen.
+   Soft Clay fills the one primary action; Deep Clay outlines where input is; Muted Blue marks a live link. */
 :root {
   color-scheme: light dark;
-  font: 13.5px/1.42 system-ui, -apple-system, "Segoe UI", sans-serif;
+  --display: "Segoe UI Variable Display", "SF Pro Display", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --text: "Segoe UI Variable Text", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
+  font: 13.5px/1.42 var(--text);
   font-variant-numeric: tabular-nums;
-  --ink: #101a2b;
-  --muted: #56607a;
-  --line: rgba(16, 26, 43, .12);
-  --surface: rgba(255, 255, 255, .8);      /* thick glass: the reading pane, dialogs */
-  --glass: rgba(255, 255, 255, .62);       /* regular glass: sidebar, cards */
-  --card: rgba(255, 255, 255, .7);
-  --dialog: rgba(255, 255, 255, .94);       /* dialogs sit over a dimmed window, so they need more tint */
-  --soft: rgba(16, 26, 43, .05);
-  --rim: rgba(255, 255, 255, .9);
+  --ink: #292623;
+  --muted: #635e59;
+  --line: rgba(41, 38, 35, .12);
+  --surface: rgba(255, 255, 255, .80);      /* thick glass: the reading pane, dialogs */
+  --glass: rgba(255, 255, 255, .62);        /* regular glass: sidebar, cards */
+  --card: rgba(255, 255, 255, .68);
+  --dialog: rgba(255, 255, 255, .92);       /* dialogs sit over a dimmed window, so they need more tint */
+  --soft: rgba(41, 38, 35, .055);
+  --nav-active: rgba(41, 38, 35, .09);
+  --rim: rgba(255, 255, 255, .90);
   --field: rgba(255, 255, 255, .82);
-  --field-line: rgba(16, 26, 43, .16);
-  --fill: #f7692f;                         /* Sunrise */
-  --fill-hi: #ff8748;
-  --on-accent: #101a2b;
-  --accent: #c2410c;                       /* Gate: orange that is readable as text */
-  --accent-soft: rgba(247, 105, 47, .14);
-  --halo: rgba(247, 105, 47, .28);
-  --link: #1d4fb0;
-  --bay: #2f6be0;
-  --danger: #b42318;
-  --control: linear-gradient(180deg, #fff, rgba(255, 255, 255, .7));
-  --control-line: rgba(16, 26, 43, .1);
-  --shadow-1: 0 1px 2px rgba(16, 26, 43, .1), 0 4px 10px rgba(16, 26, 43, .07);
-  --shadow-2: 0 1px 2px rgba(16, 26, 43, .06), 0 12px 30px rgba(16, 26, 43, .11);
-  --shadow-3: 0 2px 4px rgba(16, 26, 43, .08), 0 28px 70px rgba(16, 26, 43, .2);
+  --field-line: rgba(41, 38, 35, .16);
+  --fill: #c79c87;                          /* Soft Clay */
+  --fill-hi: #d4b3a2;
+  --on-accent: #292623;                     /* Ink */
+  --accent: #805540;                        /* Deep Clay: readable as text & focus outline */
+  --accent-soft: rgba(199, 156, 135, .20);
+  --halo: rgba(128, 85, 64, .28);
+  --link: #456579;                          /* Muted Blue: live link */
+  --bay: #456579;
+  --danger: #943f3a;
+  --control: linear-gradient(180deg, rgba(255, 255, 255, .95), rgba(255, 255, 255, .62));
+  --control-line: rgba(41, 38, 35, .10);
+  --shadow-1: 0 1px 2px rgba(41, 38, 35, .10), 0 4px 10px rgba(41, 38, 35, .07);
+  --shadow-2: 0 1px 2px rgba(41, 38, 35, .06), 0 14px 34px rgba(41, 38, 35, .11);
+  --shadow-3: 0 2px 4px rgba(41, 38, 35, .08), 0 28px 70px rgba(41, 38, 35, .20);
   --rim-in: inset 0 1px 0 #fff;
   --wallpaper:
-    radial-gradient(60% 70% at 0% 0%, rgba(255, 206, 120, .55), rgba(255, 206, 120, 0) 70%),
-    radial-gradient(55% 60% at 100% 0%, rgba(247, 105, 47, .32), rgba(247, 105, 47, 0) 70%),
-    radial-gradient(75% 75% at 70% 110%, rgba(47, 107, 224, .38), rgba(47, 107, 224, 0) 70%),
-    radial-gradient(50% 60% at 0% 100%, rgba(132, 96, 210, .22), rgba(132, 96, 210, 0) 70%),
-    #f3f4f8;
-  --backdrop: #f3f4f8;                     /* solid stand-in when transparency is reduced */
+    radial-gradient(68% 68% at 5% 5%, rgba(213, 195, 181, .72), rgba(213, 195, 181, 0) 70%),
+    radial-gradient(57% 57% at 92% 16%, rgba(199, 156, 135, .56), rgba(199, 156, 135, 0) 70%),
+    radial-gradient(68% 68% at 55% 102%, rgba(213, 195, 181, .72), rgba(213, 195, 181, 0) 70%),
+    #f3efe9;
+  --backdrop: #f3efe9;                      /* Linen: solid stand-in when transparency is reduced */
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --ink: #f2f4f8;
-    --muted: #aab4c8;
+    --ink: #f3efe9;
+    --muted: #c5bdb5;
     --line: rgba(255, 255, 255, .14);
-    --surface: rgba(26, 36, 58, .78);
-    --glass: rgba(26, 36, 58, .58);
-    --card: rgba(255, 255, 255, .07);
-    --dialog: rgba(24, 34, 56, .94);
+    --surface: rgba(57, 53, 48, .78);
+    --glass: rgba(57, 53, 48, .58);
+    --card: rgba(255, 255, 255, .06);
+    --dialog: rgba(45, 42, 38, .94);
     --soft: rgba(255, 255, 255, .06);
+    --nav-active: rgba(255, 255, 255, .12);
     --rim: rgba(255, 255, 255, .16);
     --field: rgba(255, 255, 255, .08);
-    --field-line: rgba(255, 255, 255, .2);
-    --fill: #ff9a62;
-    --fill-hi: #ffab78;
-    --on-accent: #1a1008;
-    --accent: #ff9a62;
-    --accent-soft: rgba(255, 154, 98, .16);
-    --halo: rgba(255, 154, 98, .32);
-    --link: #8fb4ff;
-    --bay: #8fb4ff;
-    --danger: #ff8a7a;
-    --control: linear-gradient(180deg, rgba(255, 255, 255, .2), rgba(255, 255, 255, .08));
-    --control-line: rgba(255, 255, 255, .2);
-    --shadow-1: 0 1px 2px rgba(0, 0, 0, .3), 0 4px 10px rgba(0, 0, 0, .22);
-    --shadow-2: 0 1px 2px rgba(0, 0, 0, .3), 0 14px 34px rgba(0, 0, 0, .3);
-    --shadow-3: 0 2px 4px rgba(0, 0, 0, .3), 0 28px 70px rgba(0, 0, 0, .45);
-    --rim-in: inset 0 1px 0 rgba(255, 255, 255, .2);
+    --field-line: rgba(255, 255, 255, .20);
+    --fill: #e2bda7;                        /* Pale Clay */
+    --fill-hi: #ebd0bf;
+    --on-accent: #292623;
+    --accent: #e2bda7;
+    --accent-soft: rgba(226, 189, 167, .16);
+    --halo: rgba(226, 189, 167, .32);
+    --link: #a8c2d0;                        /* Pale Muted Blue */
+    --bay: #a8c2d0;
+    --danger: #e9a6a1;
+    --control: linear-gradient(180deg, rgba(255, 255, 255, .20), rgba(255, 255, 255, .08));
+    --control-line: rgba(255, 255, 255, .20);
+    --shadow-1: 0 1px 2px rgba(0, 0, 0, .30), 0 4px 10px rgba(0, 0, 0, .22);
+    --shadow-2: 0 1px 2px rgba(0, 0, 0, .30), 0 16px 38px rgba(0, 0, 0, .32);
+    --shadow-3: 0 2px 4px rgba(0, 0, 0, .30), 0 28px 70px rgba(0, 0, 0, .45);
+    --rim-in: inset 0 1px 0 rgba(255, 255, 255, .22);
     --wallpaper:
-      radial-gradient(60% 65% at 100% 0%, rgba(247, 105, 47, .42), rgba(247, 105, 47, 0) 70%),
-      radial-gradient(70% 75% at 5% 100%, rgba(38, 84, 200, .5), rgba(38, 84, 200, 0) 70%),
-      radial-gradient(45% 50% at 45% 30%, rgba(140, 70, 150, .22), rgba(140, 70, 150, 0) 70%),
-      radial-gradient(40% 45% at 15% 0%, rgba(255, 190, 90, .12), rgba(255, 190, 90, 0) 70%),
-      #0b1422;
-    --backdrop: #0b1422;
+      radial-gradient(66% 66% at 88% 12%, rgba(139, 111, 93, .46), rgba(139, 111, 93, 0) 70%),
+      radial-gradient(70% 70% at 8% 94%, rgba(87, 80, 73, .54), rgba(87, 80, 73, 0) 70%),
+      #252321;
+    --backdrop: #252321;
   }
 }
 * { box-sizing: border-box; }
@@ -113,6 +115,7 @@ body {
   align-items: center;
   gap: 8px;
   margin: 0 6px 14px;
+  font-family: var(--display);
   font-size: 1.12rem;
   font-weight: 700;
   letter-spacing: -.035em;
@@ -165,9 +168,9 @@ body {
 }
 .shell-nav button:hover { background: var(--soft); border: 0; }
 .shell-nav button[aria-current="page"] {
-  color: var(--on-accent);
-  background: linear-gradient(180deg, var(--fill-hi), var(--fill));
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55), 0 3px 8px var(--halo);
+  color: var(--ink);
+  background: var(--nav-active);
+  box-shadow: none;
   font-weight: 650;
 }
 .shell-nav button[aria-current="page"]::before { opacity: 1; }
@@ -222,9 +225,10 @@ body {
 .shell-notice [data-action="notice-dismiss"]:hover { color: var(--ink); background: var(--soft); }
 
 /* ---- type ---- */
-h2 { margin: 0 0 10px; font-size: 1.38rem; line-height: 1.18; font-weight: 700; letter-spacing: -.03em; }
-h3 { margin: 0 0 6px; font-size: .96rem; line-height: 1.3; font-weight: 650; letter-spacing: -.01em; }
+h2 { margin: 0 0 10px; font-family: var(--display); font-size: 1.38rem; line-height: 1.18; font-weight: 700; letter-spacing: -.03em; }
+h3 { margin: 0 0 6px; font-family: var(--display); font-size: .96rem; line-height: 1.3; font-weight: 650; letter-spacing: -.01em; }
 p { margin: 4px 0; }
+code { font-family: var(--mono); }
 fieldset { min-width: 0; }
 summary { color: var(--accent); }
 a { color: var(--link); }
@@ -251,7 +255,7 @@ button:enabled:hover { filter: brightness(1.04); border-color: var(--field-line)
 button:enabled:active { filter: brightness(.96); }
 button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; box-shadow: none; }
 button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--fill); color: var(--accent); box-shadow: none; }
-/* One Sunrise action per view, labelled in Ink. */
+/* One Soft Clay action per view, labelled in Ink. */
 .connect-actions [data-action="pair"],
 .layout-toolbar [data-action="apply"],
 [data-panel="broadcast"] [data-action="start"]:not([aria-disabled="true"]),
@@ -260,9 +264,9 @@ button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(
 [data-panel="devices"] [data-action="focus-local"],
 [data-panel="devices"]:not(:has([data-action="focus-local"])) [data-action="pairing-open"]:enabled {
   color: var(--on-accent);
-  background: linear-gradient(180deg, var(--fill-hi), var(--fill));
+  background: var(--fill);
   border-color: rgba(255, 255, 255, .45);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6), 0 1px 2px rgba(150, 50, 10, .3), 0 6px 14px var(--halo);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .65), 0 1px 2px rgba(96, 70, 56, .28), 0 6px 14px rgba(104, 80, 65, .26);
 }
 [data-panel="broadcast"] [data-action="stop"]:not([aria-disabled="true"]) {
   border-color: color-mix(in srgb, var(--danger) 55%, transparent);
@@ -272,16 +276,16 @@ button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(
 select, input:not([type="checkbox"]):not([type="radio"]) {
   padding: 5px 9px;
   border: 1px solid var(--field-line);
-  border-radius: 9px;
+  border-radius: 10px;
   background: var(--field);
-  box-shadow: inset 0 1px 2px rgba(16, 26, 43, .07);
+  box-shadow: inset 0 1px 2px rgba(41, 38, 35, .07);
   line-height: 1.35;
 }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 :is(select, input:not([type="checkbox"]):not([type="radio"])):focus-visible {
   outline: none;
-  border-color: var(--fill);
-  box-shadow: 0 0 0 3.5px var(--halo), inset 0 1px 2px rgba(16, 26, 43, .07);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3.5px var(--halo), inset 0 1px 2px rgba(41, 38, 35, .07);
 }
 ::placeholder { color: var(--muted); opacity: .8; }
 progress { accent-color: var(--fill); }
@@ -290,10 +294,10 @@ progress { accent-color: var(--fill); }
 @media (prefers-reduced-transparency: reduce) {
   body { background: var(--backdrop); }
   .shell-sidebar, .shell-main, .shell-notice { -webkit-backdrop-filter: none; backdrop-filter: none; }
-  :root { --surface: #fff; --glass: #fff; --card: #fff; --dialog: #fff; }
+  :root { --surface: #fff; --glass: #f3efe9; --card: #fff; --dialog: #fff; }
 }
 @media (prefers-reduced-transparency: reduce) and (prefers-color-scheme: dark) {
-  :root { --surface: #16213a; --glass: #16213a; --card: #1d2a46; --dialog: #16213a; }
+  :root { --surface: #393530; --glass: #2e2b27; --card: #393530; --dialog: #2e2b27; }
 }
 @media (prefers-contrast: more) {
   :root { --rim: color-mix(in srgb, var(--ink) 30%, transparent); --line: color-mix(in srgb, var(--ink) 30%, transparent); }

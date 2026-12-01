@@ -6,16 +6,16 @@
   <title>Indikator Tetituts</title>
   <style>
     html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; }
-    /* Brand guide: the control indicator is dark glass. Orange dot = input is on another PC; blue dot = this PC is linked and being controlled. */
-    body { display: flex; align-items: center; gap: 10px; padding: 0 13px; box-sizing: border-box; background: linear-gradient(160deg, #1a243a, #0b1422); color: #f2f4f8; font: 600 12.5px/1.3 system-ui, -apple-system, "Segoe UI", sans-serif; border: 1px solid rgba(255, 255, 255, .2); border-radius: 14px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .16); user-select: none; }
-    body::before { content: ""; flex: none; width: 9px; height: 9px; border-radius: 50%; background: #8fb4ff; box-shadow: 0 0 0 3px rgba(143, 180, 255, .25); }
-    body[data-kind="controlling"]::before { background: #f7692f; box-shadow: 0 0 0 3px rgba(247, 105, 47, .32); }
+    /* Brand guide 3.2: dark Charcoal glass pill. Soft Clay dot = controlling another PC; Pale Clay dot = being controlled. */
+    body { display: flex; align-items: center; gap: 10px; padding: 0 13px; box-sizing: border-box; background: linear-gradient(160deg, rgba(57, 53, 48, .96), rgba(37, 35, 33, .98)); color: #f3efe9; font: 600 12.5px/1.3 "Segoe UI Variable Text", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif; border: 1px solid rgba(255, 255, 255, .18); border-radius: 14px; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .18); user-select: none; }
+    body::before { content: ""; flex: none; width: 9px; height: 9px; border-radius: 50%; background: #e2bda7; box-shadow: 0 0 0 3px rgba(226, 189, 167, .24); }
+    body[data-kind="controlling"]::before { background: #c79c87; box-shadow: 0 0 0 3px rgba(128, 85, 64, .35); }
     body[data-kind="none"]::before, body:not([data-kind])::before { display: none; }
     .control { flex: 1; min-width: 0; display: grid; gap: 1px; }
     #text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #hint { color: #aab4c8; font-size: 11px; font-weight: 450; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    button { flex: none; font: inherit; font-size: 12px; color: #1a1008; background: linear-gradient(180deg, #ffab78, #ff9a62); border: 1px solid rgba(255, 255, 255, .45); border-radius: 999px; padding: 4px 12px; cursor: pointer; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .6); }
-    button:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+    #hint { color: #c5bdb5; font-size: 11px; font-weight: 450; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    button { flex: none; font: inherit; font-size: 12px; color: #292623; background: linear-gradient(180deg, #e7cbb9, #e2bda7); border: 1px solid rgba(255, 255, 255, .42); border-radius: 999px; padding: 4px 12px; cursor: pointer; box-shadow: inset 0 1px 0 rgba(255, 255, 255, .55); }
+    button:focus-visible { outline: 2px solid #f3efe9; outline-offset: 2px; }
     [hidden] { display: none; }
   </style>
 </head>

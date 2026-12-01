@@ -30,7 +30,7 @@
   border-bottom: 1px solid var(--line);
 }
 [data-panel="transfer"] .zone:first-child { border-top: 1px solid var(--line); }
-[data-panel="transfer"] .zone-on { background: var(--accent-soft); border-radius: 10px; border-color: transparent; box-shadow: inset 0 0 0 1px var(--fill); }
+[data-panel="transfer"] .zone-on { background: var(--accent-soft); border-radius: 10px; border-color: transparent; box-shadow: inset 0 0 0 1.5px var(--accent); }
 [data-panel="transfer"] .zone-off { opacity: .62; }
 [data-panel="transfer"] .zone div { display: grid; overflow-wrap: anywhere; }
 [data-panel="transfer"] .zone span { color: var(--muted); font-size: .86em; }
