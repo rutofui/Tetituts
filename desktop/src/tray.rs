@@ -12,9 +12,14 @@
 //!   ini kembali. Terdaftar hanya selama `controlled_by` ada.
 //! - Jendela pemasangan 60 detik ditutup engine sendiri (`PairingView.open_until`); tray tidak
 //!   memasang timer `ClosePairing`.
+//! - Ikon tray mengikuti brand guide 3.0 (`docs/brand`): di bawah 24 px detail kaca ikon aplikasi
+//!   hilang, jadi tray memakai tanda datar. Empat keadaan (`TrayGlyph`) dibedakan oleh BENTUK di
+//!   samping tanda, bukan warna. macOS memakai gambar template satu warna yang diwarnai ulang oleh
+//!   menu bar; Windows dan Linux memakai ubin kecil berwarna (tray di sana tidak punya template).
 
 use crate::app_rt::Rt;
 use std::sync::Mutex;
+use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindowBuilder};
@@ -40,11 +45,61 @@ const INDICATOR_TOP: f64 = 40.0;
 
 // ---------------------------------------------------------------- logika murni
 
+/// Keadaan yang digambar ikon tray. Urutan prioritas ada di [`glyph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrayGlyph {
+    /// Tidak ada perangkat terhubung: tanda diredupkan.
+    Idle,
+    /// Setidaknya satu tautan hidup.
+    Connected,
+    /// Mouse dan keyboard sedang berada di perangkat lain: tambahan titik.
+    Controlling,
+    /// Berbagi dijeda: tambahan dua batang.
+    Paused,
+}
+
+/// Jeda menang atas segalanya (pengguna memintanya secara eksplisit), lalu "input sedang di
+/// perangkat lain", lalu "ada tautan hidup".
+pub fn glyph(state: &AppState) -> TrayGlyph {
+    if state.clipboard.paused {
+        TrayGlyph::Paused
+    } else if state.focus.mode != FocusMode::Local {
+        TrayGlyph::Controlling
+    } else if state.controlled_by.is_some() || state.peers.iter().any(|p| p.online) {
+        TrayGlyph::Connected
+    } else {
+        TrayGlyph::Idle
+    }
+}
+
+/// Gambar ikon tray untuk satu keadaan; aset dibuat dari `docs/brand/logo` (lihat `docs/brand/src`).
+pub fn tray_image(glyph: TrayGlyph) -> Image<'static> {
+    #[cfg(target_os = "macos")]
+    {
+        match glyph {
+            TrayGlyph::Idle => tauri::include_image!("icons/tray/template-idle.png"),
+            TrayGlyph::Connected => tauri::include_image!("icons/tray/template-connected.png"),
+            TrayGlyph::Controlling => tauri::include_image!("icons/tray/template-controlling.png"),
+            TrayGlyph::Paused => tauri::include_image!("icons/tray/template-paused.png"),
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        match glyph {
+            TrayGlyph::Idle => tauri::include_image!("icons/tray/color-idle.png"),
+            TrayGlyph::Connected => tauri::include_image!("icons/tray/color-connected.png"),
+            TrayGlyph::Controlling => tauri::include_image!("icons/tray/color-controlling.png"),
+            TrayGlyph::Paused => tauri::include_image!("icons/tray/color-paused.png"),
+        }
+    }
+}
+
 /// Tampilan tray/overlay yang diturunkan dari `AppState`; dibandingkan agar state beruntun
 /// (hingga 10 Hz) yang tak mengubah apa pun tidak menyentuh menu atau jendela.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayView {
     pub status: String,
+    pub glyph: TrayGlyph,
     pub can_return_local: bool,
     pub can_take_over: bool,
     pub pairing_open: bool,
@@ -92,6 +147,7 @@ pub fn view(state: &AppState) -> TrayView {
     let pairing_open = state.pairing.open_until.is_some();
     TrayView {
         status: status_text(state),
+        glyph: glyph(state),
         can_return_local: state.focus.mode != FocusMode::Local,
         can_take_over: state.controlled_by.is_some(),
         pairing_open,
@@ -187,15 +243,14 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             &quit,
         ],
     )?;
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+    // `icon_templated` = `icon` di Windows/Linux; di macOS gambar dipakai sebagai template.
+    TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Tetituts")
+        .icon_templated(tray_image(TrayGlyph::Idle))
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
-    }
-    builder.build(app)?;
+        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
+        .build(app)?;
     app.manage(TrayCtl {
         status,
         local,
@@ -253,6 +308,9 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(format!("Tetituts: {}", v.status)));
+        if let Err(e) = tray.set_icon_templated(Some(tray_image(v.glyph))) {
+            eprintln!("Tetituts: ikon tray gagal diperbarui: {e}");
+        }
     }
     if let Err(e) = set_overlay(app, v.overlay) {
         eprintln!("Tetituts: overlay indikator gagal: {e}");
@@ -592,6 +650,55 @@ mod tests {
         s.pairing.open_until = None;
         s.me.listening = false;
         assert!(!view(&s).pairing_enabled);
+    }
+
+    #[test]
+    fn glyph_follows_state_by_priority() {
+        let mut s = fixture();
+        assert_eq!(glyph(&s), TrayGlyph::Connected); // PC Kantor online
+        assert_eq!(view(&s).glyph, TrayGlyph::Connected);
+        for p in &mut s.peers {
+            p.online = false;
+        }
+        assert_eq!(glyph(&s), TrayGlyph::Idle);
+        // Dikendalikan = ada tautan hidup walau daftar peer belum menandainya online.
+        s.controlled_by = Some(ControlledBy {
+            peer: peer_id(&s, "Mac Mini"),
+            broadcast: false,
+        });
+        assert_eq!(glyph(&s), TrayGlyph::Connected);
+        s.controlled_by = None;
+        s.focus.mode = FocusMode::Remote;
+        assert_eq!(glyph(&s), TrayGlyph::Controlling);
+        s.focus.mode = FocusMode::Broadcast;
+        assert_eq!(glyph(&s), TrayGlyph::Controlling);
+        s.clipboard.paused = true;
+        assert_eq!(glyph(&s), TrayGlyph::Paused, "jeda menang atas kendali");
+    }
+
+    #[test]
+    fn every_glyph_has_a_square_icon() {
+        for g in [
+            TrayGlyph::Idle,
+            TrayGlyph::Connected,
+            TrayGlyph::Controlling,
+            TrayGlyph::Paused,
+        ] {
+            let img = tray_image(g);
+            assert!(img.width() >= 32 && img.width() == img.height(), "{g:?}");
+            assert_eq!(img.rgba().len(), (img.width() * img.height() * 4) as usize);
+            // Bukan gambar kosong (ikon Idle macOS sengaja diredupkan, jadi tidak menuntut alfa penuh).
+            assert!(img.rgba().chunks(4).any(|p| p[3] > 100), "{g:?}");
+        }
+        // Keadaan dibedakan oleh bentuk, jadi gambarnya harus berbeda.
+        assert_ne!(
+            tray_image(TrayGlyph::Connected).rgba(),
+            tray_image(TrayGlyph::Controlling).rgba()
+        );
+        assert_ne!(
+            tray_image(TrayGlyph::Connected).rgba(),
+            tray_image(TrayGlyph::Paused).rgba()
+        );
     }
 
     #[test]

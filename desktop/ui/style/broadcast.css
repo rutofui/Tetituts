@@ -30,12 +30,6 @@
   margin-bottom: 1rem;
 }
 .broadcast-actions { flex-wrap: wrap; }
-[data-panel="broadcast"] button:not([aria-disabled="true"]) {
-  background: var(--accent);
-  border-color: var(--accent);
-  color: var(--on-accent);
-}
-
 @media (max-width: 660px) {
   [data-panel="broadcast"] li { flex-direction: column; align-items: start; }
   [data-panel="broadcast"] li select { margin: 0; }

@@ -24,7 +24,11 @@
   align-items: center;
   gap: 5px 10px;
   margin-top: 8px;
-  padding: 8px 0;
+  padding: 9px 14px;
+  border: 1px solid var(--rim);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: 0 3px 9px rgba(16, 26, 43, .07);
 }
 [data-panel="connect"] [data-role="name"] { font-weight: 600; }
 [data-panel="connect"] [data-role="addr"], [data-panel="connect"] [data-role="paired"],
@@ -34,4 +38,6 @@
 [data-panel="connect"] summary { cursor: pointer; width: fit-content; }
 [data-panel="connect"] [data-step] { padding: 6px 0; overflow-wrap: anywhere; }
 [data-panel="connect"] [data-role="result"] { margin-inline-start: 6px; font-weight: 600; }
+[data-panel="connect"] [data-role="paired"] { font-weight: 600; }
+[data-panel="connect"] [data-field="host"], [data-panel="connect"] [data-field="port"], [data-panel="connect"] [data-role="addr"] { font-variant-numeric: tabular-nums; }
 [data-panel="connect"] [data-role="advice"] { color: var(--muted); }
