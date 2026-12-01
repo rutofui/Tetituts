@@ -424,8 +424,8 @@ mod unix {
     use rustix::{
         fd::OwnedFd,
         fs::{
-            fstat, mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode, OFlags,
-            RenameFlags, Stat, CWD,
+            fstat, mkdirat, openat, renameat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode,
+            OFlags, RenameFlags, Stat, CWD,
         },
         io::Errno,
         process::geteuid,
@@ -940,6 +940,32 @@ mod unix {
                             ) {
                                 Ok(()) => PublishOutcome::Published { renamed },
                                 Err(Errno::EXIST | Errno::NOTEMPTY) => PublishOutcome::Conflict,
+                                // Volume tanpa rename eksklusif (NFS, sshfs, share jaringan):
+                                // jangan buang data yang sudah terverifikasi; periksa nama lalu
+                                // pindahkan biasa.
+                                Err(e)
+                                    if e == Errno::INVAL
+                                        || e == Errno::NOTSUP
+                                        || e == Errno::OPNOTSUPP =>
+                                {
+                                    match statat(
+                                        &self.stage.destination,
+                                        target,
+                                        AtFlags::SYMLINK_NOFOLLOW,
+                                    ) {
+                                        Ok(_) => PublishOutcome::Conflict,
+                                        Err(Errno::NOENT) => match renameat(
+                                            &self.stage.directory,
+                                            name.as_str(),
+                                            &self.stage.destination,
+                                            target,
+                                        ) {
+                                            Ok(()) => PublishOutcome::Published { renamed },
+                                            Err(_) => PublishOutcome::Conflict,
+                                        },
+                                        Err(_) => PublishOutcome::Conflict,
+                                    }
+                                }
                                 Err(_) => {
                                     let _ = remove_entry(&self.stage.directory, name);
                                     PublishOutcome::Failed

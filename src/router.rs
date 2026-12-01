@@ -987,6 +987,9 @@ impl Router {
                 );
             }
             Captured::Stopped(_) => {
+                // Lepas yang terjadi saat sumber mati tidak pernah terlihat; probe `any_held`
+                // tetap menjaga tombol yang benar-benar masih ditahan.
+                self.visible_held.clear();
                 self.go_local(
                     Leave {
                         lease_alive: true,

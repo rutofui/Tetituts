@@ -406,11 +406,7 @@ fn build(
     })?;
 
     let gate = PairAcceptGate::default();
-    let advert_name = if cfg.profile.is_empty() || cfg.profile == "default" {
-        settings.name.clone()
-    } else {
-        format!("{} ({})", settings.name, cfg.profile)
-    };
+    let advert_name = advert_name(&settings.name, &cfg.profile);
     let backoff_cfg = env.net.backoff;
     let mut net = Net::new(NetInit {
         identity: identity.clone(),
@@ -936,6 +932,17 @@ impl HookHost for HostView<'_> {
 // ------------------------------------------------------------------ fungsi murni
 
 /// Potong ke paling banyak `max` byte pada batas karakter.
+/// Nama iklan mDNS: nama perangkat, ditambah profil bila bukan bawaan, dipotong ke batas
+/// 63 byte nama instans DNS-SD (lebih panjang = iklan ditolak tanpa suara).
+fn advert_name(name: &str, profile: &str) -> String {
+    let full = if profile.is_empty() || profile == "default" {
+        name.to_owned()
+    } else {
+        format!("{name} ({profile})")
+    };
+    clamp_bytes(&full, 63)
+}
+
 pub(crate) fn clamp_bytes(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
@@ -2027,6 +2034,8 @@ impl Engine {
         self.core.settings = new.clone();
         if new.name != old.name {
             self.core.pairing.set_name(new.name.clone());
+            let advert = advert_name(&new.name, &self.core.cfg.profile);
+            self.core.net.set_advert_name(advert);
         }
         let mut result = Ok(());
         if new.listening != old.listening || new.port != old.port {
@@ -2293,6 +2302,9 @@ impl Engine {
                     notice::LISTEN_FAILED,
                     format!("pendengar gagal ({error:?}): {detail}"),
                 );
+                // Pendengar sudah berhenti: status harus jujur dan pengaktifan ulang harus
+                // mengikat ulang, bukan menganggap port lama masih hidup.
+                let _ = self.core.net.set_listening(false, 0);
                 self.dirty();
             }
             NetEvent::Incoming { conn, peer, remote } => self.on_incoming(conn, peer, remote),
@@ -2314,7 +2326,12 @@ impl Engine {
                 self.core.net.apply_lan_change(change, &ids);
                 self.dirty();
             }
-            NetEvent::LanStopped(_) => self.dirty(),
+            NetEvent::LanStopped(_) => {
+                // Langganan mDNS berakhir: bersihkan agar `BrowseLan(true)` berikutnya
+                // memulai ulang alih-alih dianggap masih berjalan.
+                let _ = self.core.net.browse_lan(false);
+                self.dirty();
+            }
             NetEvent::Tailscale(status) => {
                 self.core.ts_misses = if status.state == api::TailscaleState::Running {
                     0

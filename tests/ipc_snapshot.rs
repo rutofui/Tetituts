@@ -34,9 +34,11 @@ fn check_snapshot(name: &str, text: &str) {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!("snapshot {name} belum ada; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1")
-    });
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| {
+            panic!("snapshot {name} belum ada; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1")
+        })
+        .replace("\r\n", "\n");
     assert_eq!(
         want, text,
         "snapshot {name} berubah; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1 bila disengaja"

@@ -537,13 +537,15 @@ fn classify_receive(e: &io::Error) -> DataFailure {
     if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("SHA-256") {
         return DataFailure::VerifyFailed;
     }
-    if e.kind() == io::ErrorKind::StorageFull {
-        return DataFailure::Fatal("no_space".into());
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            DataFailure::Fatal("no_space".into())
+        }
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::FileTooLarge
+        | io::ErrorKind::ReadOnlyFilesystem => DataFailure::Fatal("io".into()),
+        _ => DataFailure::Disconnected,
     }
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        return DataFailure::Fatal("io".into());
-    }
-    DataFailure::Disconnected
 }
 
 // ------------------------------------------------------------------ keadaan
@@ -2120,6 +2122,15 @@ impl XferPart {
                 };
                 let outcome = match res {
                     Ok((manifest, hashes, source)) => {
+                        let skipped = source.skipped().len();
+                        if skipped > 0 {
+                            cx.emit(EngineEvent::Notice {
+                                code: "files_skipped",
+                                message: format!(
+                                    "{skipped} tautan simbolis atau berkas khusus tidak ikut dikirim."
+                                ),
+                            });
+                        }
                         run.manifest = Some(Arc::new(manifest.clone()));
                         run.source = Some(Arc::new(source));
                         ManifestOutcome::Ready { manifest, hashes }
@@ -2330,7 +2341,18 @@ impl XferPart {
                     }
                     Err(e) => {
                         self.ev("received_err");
-                        self.fail(cx, offer, attempt, classify_receive(&e));
+                        let mut failure = classify_receive(&e);
+                        // Penerima yang sudah dibatalkan (galat disk) tidak bisa dilanjutkan:
+                        // mengirim ulang hanya akan berputar sampai anggaran coba-ulang habis.
+                        let invalidated = self
+                            .run
+                            .get(&offer)
+                            .and_then(|r| r.receiver.as_ref())
+                            .is_some_and(|r| r.position().is_none() && !r.is_complete());
+                        if invalidated && matches!(failure, DataFailure::Disconnected) {
+                            failure = DataFailure::Fatal("io".into());
+                        }
+                        self.fail(cx, offer, attempt, failure);
                     }
                 }
             }

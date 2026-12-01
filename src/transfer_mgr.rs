@@ -1190,7 +1190,13 @@ impl TransferMgr {
         if x.flags.attempt != attempt || !matches!(x.phase, Phase::Accepted | Phase::Running) {
             return out;
         }
-        x.done = done.min(x.total);
+        let done = done.min(x.total);
+        if done > x.done {
+            // Anggaran coba-ulang berlaku per macet, bukan seumur transfer: kemajuan baru
+            // melewati titik tertinggi sebelumnya memulihkannya.
+            x.retries = 0;
+        }
+        x.done = done;
         let force = x.phase == Phase::Accepted;
         x.phase = Phase::Running;
         self.emit(now, offer, force, &mut out);

@@ -153,9 +153,8 @@ impl TailscaleStatus {
     }
 
     /// Tampilan untuk `AppState.me.tailscale`: alamat node lokal (hanya bila `Running`), yaitu IP
-    /// diri lalu nama MagicDNS diri bila sah (format sama dengan `candidates()`).
-    /// `TailscaleView.detail` (aditif G2→G3) belum diisi, sehingga NeedsLogin/NeedsMachineAuth/
-    /// Stopped tampil sama sebagai `Stopped`; pengisi WS-30 lanjutan/WS-40.
+    /// diri lalu nama MagicDNS diri bila sah (format sama dengan `candidates()`), beserta
+    /// detail pemeriksaan (mis. `NeedsLogin`) agar UI dapat menampilkan sebabnya.
     pub fn view(&self) -> TailscaleView {
         let addresses = match (&self.state, &self.self_node) {
             (TailscaleState::Running, Some(n)) => n.addresses(),
@@ -164,7 +163,7 @@ impl TailscaleStatus {
         TailscaleView {
             state: self.state,
             addresses,
-            detail: None,
+            detail: self.detail.clone(),
         }
     }
 
@@ -467,7 +466,14 @@ fn read_limited<R: Read + Send + 'static>(
 /// memblokir pemanggil), dan stdout yang belum terbaca dalam [`READER_GRACE`] dianggap kosong
 /// (hasil `Unknown`). Kelompok proses tidak dibuat/dibunuh karena tidak ada dependensi `libc`.
 pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
-    let mut child = match Command::new(cli)
+    let mut cmd = Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW: aplikasi GUI tidak boleh memunculkan jendela konsol tiap probe.
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = match cmd
         .args(["status", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

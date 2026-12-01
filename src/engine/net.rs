@@ -1497,13 +1497,11 @@ impl Net {
             ble_timeout: self.init_tuning.ble_handshake_timeout,
         });
         if let Some(ble) = &self.ble {
-            // Iklan BLE berpasangan dengan pendengar TCP; gagal = `BleStopped`, TCP tetap jalan.
+            // Iklan BLE berpasangan dengan pendengar TCP; gagal (adaptor tanpa peran periferal)
+            // tidak menyentuh pencarian BLE yang sedang berjalan, TCP tetap jalan.
             let (tx, rx) = mpsc::channel::<Box<dyn MessagePipe>>();
-            let ev = self.ev.clone();
             ble.host.post(move |t| {
-                if let Err(e) = t.advertise(true, tx) {
-                    ev.net(NetEvent::BleStopped(e.kind()));
-                }
+                let _ = t.advertise(true, tx);
             });
             let (ble, cx) = (ble.clone(), cx.clone());
             self.threads
@@ -1543,6 +1541,19 @@ impl Net {
     }
 
     /// `Drop` iklan menunggu daemon mDNS; kerjakan di thread lain agar aktor tak terblokir.
+    /// Mengganti nama iklan LAN; iklan yang sedang aktif dipasang ulang dengan nama baru.
+    pub fn set_advert_name(&mut self, name: String) {
+        if name == self.advert_name {
+            return;
+        }
+        self.advert_name = name;
+        if let (Some(_), Some(port)) = (&self.advert, self.port) {
+            self.drop_advert();
+            self.advert =
+                LanAdvertisement::start_wildcard(port, &self.advert_name, &self.own_id8).ok();
+        }
+    }
+
     fn drop_advert(&mut self) {
         if let Some(advert) = self.advert.take() {
             let _ = spawn_named("tetituts-advert-stop", move || drop(advert));

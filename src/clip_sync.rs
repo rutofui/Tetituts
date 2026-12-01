@@ -758,9 +758,10 @@ impl ClipSync {
         if self.announced.map(|a| a.version) != Some(version) {
             return;
         }
-        if self.add_waiter(version, Waiter::Peer(peer)) {
-            out.push(Output::ReadLocal { version });
-        }
+        // Selalu baca ulang: bila baca sebelumnya gagal tanpa laporan, penanti lama
+        // tidak boleh membuat permintaan berikutnya diam selamanya.
+        self.add_waiter(version, Waiter::Peer(peer));
+        out.push(Output::ReadLocal { version });
     }
 
     fn handle_data(
