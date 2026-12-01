@@ -70,6 +70,7 @@ export function mount(root, ctx) {
   };
 
   const peer = (id) => st?.peers?.find((p) => p.id === id);
+  const deviceRef = (id) => id === st?.me?.id ? "self" : id;
   const nameOf = (id) => (id === "self" ? st?.me?.name ?? short(id) : peer(id)?.name ?? short(id));
   const isController = (id) => (id === "self" ? !!st?.me?.controller : st?.controlled_by?.peer === id);
   const isOffline = (id) => id !== "self" && peer(id)?.online === false;
@@ -104,9 +105,13 @@ export function mount(root, ctx) {
       else trayKey = Object.keys(trayBtns).find((k) => trayBtns[k] === a) ?? null;
     }
     const rects = rectsNow();
+    const placed = new Set(draft.devices.map(({ device }) => deviceRef(device)));
+    const detected = active.detected.filter(({ monitors }) => monitors.length).map(({ device }) => device);
+    const unplacedDevices = [...new Set([...draft.unplaced, ...detected].map(deviceRef))]
+      .filter((id) => !placed.has(id));
     hint.hidden = !rects.length;
     emptyMap.hidden = !loaded || rects.length > 0;
-    unplaced.hidden = !draft.unplaced.length && !draft.unplaced_monitors.length;
+    unplaced.hidden = !unplacedDevices.length && !draft.unplaced_monitors.length;
     details.hidden = !draft.devices.length && !shown.routes.length;
     routesHeading.hidden = !shown.routes.length;
     view = drag ? drag.view : computeView(rects);
@@ -158,7 +163,7 @@ export function mount(root, ctx) {
 
     trayBtns = {};
     tray.replaceChildren(
-      ...draft.unplaced.map((id) => trayRow(`d:${id}`, { "data-unplaced-device": id }, `Perangkat ${nameOf(id)}`, () => place(id))),
+      ...unplacedDevices.map((id) => trayRow(`d:${id}`, { "data-unplaced-device": id }, `Perangkat ${nameOf(id)}`, () => place(id))),
       ...draft.unplaced_monitors.map((m) =>
         trayRow(`m:${m.device}:${m.id}`, { "data-unplaced-monitor": `${m.device}:${m.id}` }, `Monitor ${monName([m.device, m.id])}`, () => place(m.device, m.id))),
     );
@@ -307,7 +312,7 @@ export function mount(root, ctx) {
   // --- menempatkan perangkat/monitor dari baki ---
   function place(device, monitorId) {
     if (busy || drag) return;
-    const mons = (active.detected.find((d) => d.device === device)?.monitors ?? [])
+    const mons = (active.detected.find((d) => deviceRef(d.device) === deviceRef(device))?.monitors ?? [])
       .filter((m) => monitorId === undefined || m.id === monitorId)
       .map(({ id, x, y, w, h: mh }) => ({ id, x, y, w, h: mh }));
     if (!mons.length) return say("Monitor perangkat itu belum terdeteksi.", true);
@@ -324,7 +329,7 @@ export function mount(root, ctx) {
       });
     }
     if (collisions(globalRects(next))) return say("Geser monitor lain lebih dulu agar ada ruang.", true);
-    if (monitorId === undefined) next.unplaced = next.unplaced.filter((d) => d !== device);
+    if (monitorId === undefined) next.unplaced = next.unplaced.filter((d) => deviceRef(d) !== device);
     next.unplaced_monitors = next.unplaced_monitors.filter((m) => m.device !== device || (monitorId !== undefined && m.id !== monitorId));
     say(`${monitorId === undefined ? "Perangkat" : "Monitor"} ditempatkan. Pilih Terapkan untuk menyimpan.`);
     setDraft(next, `${device}:${mons[0].id}`); // fokus ke kartu baru: langsung bisa digeser dengan panah

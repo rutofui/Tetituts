@@ -510,7 +510,9 @@ impl Decoder {
                     dy: clamp_i32(raw.dy),
                 }));
                 if !suppress {
-                    out(Out::Pointer(raw.x.round() as i32, raw.y.round() as i32));
+                    // Router memakai batas layar [awal, akhir); floor menjaga titik
+                    // pecahan di piksel logis terakhir, termasuk pada layar berorigin negatif.
+                    out(Out::Pointer(raw.x.floor() as i32, raw.y.floor() as i32));
                 }
             }
             22 => {
@@ -1487,7 +1489,7 @@ mod input_tests {
             run_decode(mv, &c, false, &mut Decoder::default()),
             vec![
                 Out::Input(Input::Motion { dx: 3, dy: -2 }),
-                Out::Pointer(10, 21)
+                Out::Pointer(10, 20)
             ]
         );
         assert_eq!(
@@ -1516,6 +1518,25 @@ mod input_tests {
                 dy: i32::MIN
             })]
         );
+    }
+
+    #[test]
+    fn input_fractional_pointer_stays_in_half_open_display_bounds() {
+        let chord = Chord::default();
+        // Sudut kanan bawah pada layar dengan origin (0, 0) dan layar di kiri/atasnya.
+        for ((x, y), (want_x, want_y)) in [
+            ((1919.75, 1079.5), (1919, 1079)),
+            ((-0.25, -0.25), (-1, -1)),
+        ] {
+            let mv = Raw {
+                kind: 5,
+                x,
+                y,
+                ..Raw::default()
+            };
+            let got = run_decode(mv, &chord, false, &mut Decoder::default());
+            assert_eq!(got.last(), Some(&Out::Pointer(want_x, want_y)));
+        }
     }
 
     #[test]

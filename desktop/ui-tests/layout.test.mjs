@@ -257,6 +257,26 @@ test("Tempatkan perangkat: diletakkan di kanan semua monitor, bebas benturan", a
   m.panel.unmount();
 });
 
+test("tata letak kosong dapat menempatkan kedua perangkat yang terdeteksi dan menyimpannya", async () => {
+  const r = twoDevs();
+  const expected = clone(r.doc);
+  r.detected = r.doc.devices.map(({ device, monitors }) => ({ device, monitors }));
+  r.doc.devices = [];
+  r.routes = [];
+  const m = await boot({ reply: r });
+  const trayIds = () => m.root.querySelectorAll("[data-unplaced-device]").map((row) => row.getAttribute("data-unplaced-device"));
+  assert.deepEqual(trayIds(), expected.devices.map(({ device }) => device));
+  for (const { device } of expected.devices) {
+    m.root.querySelector(`[data-unplaced-device="${device}"]`).querySelector("button").click();
+    assert.ok(!trayIds().includes(device));
+  }
+  button(m.root, "apply").click();
+  await tick();
+  assert.deepEqual(m.applies, [{ doc: expected }]);
+  assert.deepEqual(trayIds(), []);
+  m.panel.unmount();
+});
+
 // --- Perbaikan 1 (review WS-51): balapan pratinjau, susunan aktif, sibuk, fokus ---
 const B = "b".repeat(64);
 const up = (m) => key(card(m.root, "self", "a"), "ArrowUp");
@@ -501,6 +521,7 @@ test("fokus tombol Tempatkan bertahan setelah update(state); baris hilang -> tom
   m.panel.update(st);
   assert.equal(m.doc.activeElement, placeBtn(m.root, "[data-unplaced-device]"), "jatuh ke tombol baki pertama");
   const st2 = clone(st);
+  st2.layout.detected = st2.layout.detected.filter(({ device }) => device !== P);
   st2.layout.doc.unplaced = []; // baki kosong
   m.panel.update(st2);
   assert.equal(m.doc.activeElement, button(m.root, "apply"), "jatuh ke Terapkan");
