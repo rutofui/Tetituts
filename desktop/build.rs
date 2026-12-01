@@ -32,7 +32,7 @@ fn with_frontend_dist(existing: Option<&str>, dist: &str) -> String {
         config.is_object() && build_ok,
         "TAURI_CONFIG harus objek JSON dan `build` (bila ada) objek: {config}"
     );
-    config["build"]["frontendDist"] = dist.into();
+    config["build"]["frontendDist"] = serde_json::json!([dist]);
     config.to_string()
 }
 

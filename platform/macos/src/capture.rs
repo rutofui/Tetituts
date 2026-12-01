@@ -510,7 +510,7 @@ impl Decoder {
                     dy: clamp_i32(raw.dy),
                 }));
                 if !suppress {
-                    out(Out::Pointer(raw.x.round() as i32, raw.y.round() as i32));
+                    out(Out::Pointer(raw.x.floor() as i32, raw.y.floor() as i32));
                 }
             }
             22 => {
@@ -1487,8 +1487,17 @@ mod input_tests {
             run_decode(mv, &c, false, &mut Decoder::default()),
             vec![
                 Out::Input(Input::Motion { dx: 3, dy: -2 }),
-                Out::Pointer(10, 21)
+                Out::Pointer(10, 20)
             ]
+        );
+        let edge = Raw {
+            x: -0.25,
+            y: 799.75,
+            ..mv
+        };
+        assert_eq!(
+            run_decode(edge, &c, false, &mut Decoder::default()).last(),
+            Some(&Out::Pointer(-1, 799))
         );
         assert_eq!(
             run_decode(mv, &c, true, &mut Decoder::default()),

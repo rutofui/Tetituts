@@ -1286,7 +1286,22 @@ impl Router {
         sides.sort_by_key(|(mag, _)| std::cmp::Reverse(*mag));
         let peer_hex = hexid::encode(&r.peer);
         for (_, side) in sides {
-            let pos = along(side, clamped);
+            let pos = if contains(&rect, r.cursor) {
+                // Uji segmen rute pada titik lintas gerak, sebelum kursor dijepit.
+                let (start, end, boundary) = match side {
+                    Side::Left => (r.cursor.0, new.0, rect.x),
+                    Side::Right => (r.cursor.0, new.0, rect.x + rect.width),
+                    Side::Top => (r.cursor.1, new.1, rect.y),
+                    Side::Bottom => (r.cursor.1, new.1, rect.y + rect.height),
+                };
+                let distance = i128::from(start.abs_diff(end));
+                let progress = i128::from(start.abs_diff(boundary));
+                let from = i128::from(along(side, r.cursor));
+                let delta = i128::from(along(side, new)) - from;
+                (from + (delta * progress).div_euclid(distance)) as i64
+            } else {
+                along(side, clamped)
+            };
             let found = self.edges.iter().find(|e| {
                 let seg = e.edge.segment();
                 e.src_dev == peer_hex
@@ -2676,6 +2691,39 @@ mod tests {
         assert_eq!(rig.r.capture_mode(), CaptureMode::Observe);
         // Tepi menekan lagi segera: butuh menjauh dulu (histeresis).
         assert!(requests(&rig.input(Input::Motion { dx: 5, dy: 0 })).is_empty());
+    }
+
+    #[test]
+    fn diagonal_return_uses_intersection_with_remote_edge() {
+        // Tepi kanan B dipotong di y=590 (di luar rute) atau y=600 (di dalam rute).
+        for (y, dy, expected) in [(570, 40, None), (620, -40, Some((0, 3)))] {
+            let mut rig = Rig::with(
+                SourceCaps {
+                    pointer_observe: true,
+                    barriers: false,
+                },
+                RouterIn::LayoutApplied {
+                    geometry: Geometry::new(vec![
+                        mon(A, "a0", 0, 597, 1280, 800),
+                        mon(B, "b0", -2048, 447, 2048, 1152),
+                    ])
+                    .unwrap(),
+                    local_monitors: vec![info("a0", 0, 0, 1280, 800, true)],
+                    peer_monitors: BTreeMap::from([(B, vec![info("b0", 0, 0, 2048, 1152, true)])]),
+                },
+            );
+            let req = requests(&rig.send(RouterIn::Focus(FocusTarget::Peer(B))))[0].1;
+            rig.lease(B, req, LeaseEvent::Granted);
+            rig.input(Input::Motion {
+                dx: 974,
+                dy: y - 1023,
+            });
+            let out = rig.input(Input::Motion { dx: 100, dy });
+            assert_eq!(
+                releases(&out),
+                expected.map(|at| (None, Some(at))).as_slice()
+            );
+        }
     }
 
     // ------------------------------------------------------- chord / force
