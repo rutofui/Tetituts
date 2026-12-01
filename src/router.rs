@@ -178,7 +178,7 @@ pub enum RouterOut {
         activation: Option<u64>,
         at: Option<(i32, i32)>,
     },
-    /// Cadangan untuk WS-30/WS-76; router saat ini membawa posisi di `Release.at`.
+    /// Parkir kursor asal di tepi ketika capture sudah mengambil alih.
     WarpLocal {
         x: i32,
         y: i32,
@@ -338,6 +338,8 @@ enum Phase {
         to: DeviceId,
         cursor: Pt,
         req: u64,
+        /// Rute pointer yang harus tetap ditempati selama menunggu lease.
+        edge: Option<DirectedEdge>,
         /// `Granted` sudah tiba tetapi ditunda karena ada yang tertahan.
         granted: bool,
     },
@@ -909,6 +911,9 @@ impl Router {
         self.peer_monitors = peer_monitors;
         self.rebuild_edges();
         self.apply_barriers(true, out);
+        if let Some(at) = self.last_pos {
+            self.cancel_departed_edge(at, out);
+        }
         let remote = match &self.state {
             State::Remote(r) => Some((r.peer, r.cursor)),
             _ => None,
@@ -1018,6 +1023,9 @@ impl Router {
         let acc = std::mem::take(&mut self.motion_acc);
         let pick = |a: i64, b: i64| if a.abs() >= b.abs() { a } else { b };
         let delta = (pick(moved.0, acc.0), pick(moved.1, acc.1));
+        if self.cancel_departed_edge((x, y), out) {
+            return;
+        }
         if !matches!(self.state, State::Local) || self.method != Method::Observe {
             return;
         }
@@ -1025,6 +1033,39 @@ impl Router {
             self.armed = true;
         }
         self.try_cross_observe(delta, now, held, out);
+    }
+
+    /// Gerakan lokal tetap milik komputer asal jika kursor meninggalkan rute
+    /// sebelum tujuan siap menerima input.
+    fn cancel_departed_edge(&mut self, at: (i32, i32), out: &mut Vec<RouterOut>) -> bool {
+        let State::Switching(Switching {
+            phase:
+                Phase::Granting {
+                    to,
+                    req,
+                    edge: Some(edge),
+                    ..
+                },
+            ..
+        }) = &self.state
+        else {
+            return false;
+        };
+        let (x, y) = at;
+        let still_at_edge = self.local_monitor_at(x, y).is_some_and(|lm| {
+            let g = (i64::from(x) + lm.tx, i64::from(y) + lm.ty);
+            let seg = edge.segment();
+            at_boundary(edge.side(), edge.boundary(), g)
+                && (seg.start..seg.end).contains(&along(edge.side(), g))
+                && self.edges.iter().any(|e| &e.edge == edge && e.src_rect == lm.rect)
+        });
+        if still_at_edge {
+            return false;
+        }
+        out.push(RouterOut::EndLease { peer: *to, req: *req });
+        self.restore_local(true, Some(at), out);
+        self.armed = !self.at_any_edge();
+        true
     }
 
     /// Kursor (posisi terakhir) berada di tepi rute mana pun, tanpa memandang
@@ -1085,8 +1126,9 @@ impl Router {
         if self.blocked_visible(held) {
             return;
         }
+        let edge = e.edge.clone();
         self.home = Some((x, y));
-        self.state = self.launch_focus(to, cursor, now, out);
+        self.state = self.launch_focus(to, cursor, Some(edge), now, out);
     }
 
     fn on_input(
@@ -1386,6 +1428,7 @@ impl Router {
         &mut self,
         to: DeviceId,
         cursor: Pt,
+        edge: Option<DirectedEdge>,
         now: Instant,
         out: &mut Vec<RouterOut>,
     ) -> State {
@@ -1403,6 +1446,7 @@ impl Router {
                 to,
                 cursor,
                 req,
+                edge,
                 granted: false,
             },
             deadline: add(now, params.grant_timeout),
@@ -1471,6 +1515,7 @@ impl Router {
         to: DeviceId,
         cursor: Pt,
         req: u64,
+        park_at: Option<(i32, i32)>,
         out: &mut Vec<RouterOut>,
     ) -> State {
         let surfaces = self.peer_surfaces(to);
@@ -1481,6 +1526,9 @@ impl Router {
         if self.capture == CaptureMode::Observe {
             out.push(RouterOut::SetCapture(CaptureMode::Suppress));
             self.capture = CaptureMode::Suppress;
+            if let Some((x, y)) = park_at {
+                out.push(RouterOut::WarpLocal { x, y });
+            }
         }
         self.set_focus(FocusView::Peer(to), out);
         self.visible_held.clear();
@@ -1549,7 +1597,7 @@ impl Router {
                     });
                 }
                 match action {
-                    Action::Focus { to, cursor } => self.launch_focus(to, cursor, now, out),
+                    Action::Focus { to, cursor } => self.launch_focus(to, cursor, None, now, out),
                     Action::Broadcast { members, mode } => {
                         self.launch_broadcast(members, mode, now, out)
                     }
@@ -1577,11 +1625,12 @@ impl Router {
                 to,
                 cursor,
                 req,
+                edge,
                 granted,
             } => {
                 if granted {
                     if !self.blocked_visible(held) {
-                        return self.enter_remote(to, cursor, req, out);
+                        return self.enter_remote(to, cursor, req, edge.and(self.home), out);
                     }
                     if now >= deadline {
                         // Lease sudah ada di tujuan: akhiri, jangan `Suppress`.
@@ -1597,6 +1646,7 @@ impl Router {
                         to,
                         cursor,
                         req,
+                        edge,
                         granted,
                     },
                     deadline,
@@ -1624,6 +1674,7 @@ impl Router {
                         to,
                         cursor,
                         req: r,
+                        edge,
                         granted,
                     } if to == peer && r == req => {
                         self.state = match event {
@@ -1637,6 +1688,7 @@ impl Router {
                                             to,
                                             cursor,
                                             req,
+                                            edge,
                                             granted: true,
                                         },
                                         deadline,
@@ -1647,12 +1699,13 @@ impl Router {
                                             to,
                                             cursor,
                                             req,
+                                            edge,
                                             granted,
                                         },
                                         deadline,
                                     })
                                 } else {
-                                    self.enter_remote(to, cursor, req, out)
+                                    self.enter_remote(to, cursor, req, edge.and(self.home), out)
                                 }
                             }
                             LeaseEvent::Denied(_) | LeaseEvent::Ended(_) | LeaseEvent::Expired => {
@@ -1982,7 +2035,7 @@ impl Router {
                 deadline: add(now, params.grant_timeout),
             });
         } else {
-            self.state = self.launch_focus(to, cursor, now, out);
+            self.state = self.launch_focus(to, cursor, None, now, out);
         }
     }
 
@@ -2688,8 +2741,15 @@ mod tests {
         assert_eq!(rig.r.next_deadline(), Some(rig.now + GRANT));
 
         let out = rig.lease(B, req[0].1, LeaseEvent::Granted);
-        assert_eq!(captures(&out), [CaptureMode::Suppress]);
-        assert_eq!(focus_changes(&out), [FocusView::Peer(B)]);
+        assert!(matches!(
+            out.as_slice(),
+            [
+                RouterOut::SetCapture(CaptureMode::Suppress),
+                RouterOut::WarpLocal { x: 2019, y: 550 },
+                RouterOut::FocusChanged(FocusView::Peer(B)),
+                RouterOut::Send { .. },
+            ]
+        ));
         // Titik masuk: x=0 di B, baris 500 dinormalisasi.
         assert_eq!(
             sends(&out),
@@ -2705,6 +2765,76 @@ mod tests {
         assert_eq!(rig.r.capture_mode(), CaptureMode::Suppress);
         assert_eq!(rig.r.focus(), FocusView::Peer(B));
         assert_eq!(rig.r.next_deadline(), None);
+    }
+
+    #[test]
+    fn left_edge_parks_and_resumes_the_source_cursor_too() {
+        let geometry = Geometry::new(vec![
+            mon(B, "b0", 0, 0, 1920, 1080),
+            mon(A, "a0", 1920, 0, 1920, 1080),
+        ])
+        .unwrap();
+        let mut rig = Rig::with(
+            SourceCaps {
+                pointer_observe: true,
+                barriers: false,
+            },
+            RouterIn::LayoutApplied {
+                geometry,
+                local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+                peer_monitors: BTreeMap::from([(B, vec![info("b0", 0, 0, 1920, 1080, true)])]),
+            },
+        );
+        for _ in 0..2 {
+            assert!(rig.pointer(101, 550).is_empty());
+            assert!(rig.input(Input::Down(KEY_A)).is_empty());
+            assert!(rig.input(Input::Up(KEY_A)).is_empty());
+            assert_eq!(rig.r.focus(), FocusView::Local);
+            let req = requests(&rig.pointer(100, 550))[0].1;
+            let out = rig.lease(B, req, LeaseEvent::Granted);
+            assert!(matches!(
+                out.as_slice(),
+                [
+                    RouterOut::SetCapture(CaptureMode::Suppress),
+                    RouterOut::WarpLocal { x: 100, y: 550 },
+                    RouterOut::FocusChanged(FocusView::Peer(B)),
+                    RouterOut::Send { .. },
+                ]
+            ));
+            let out = rig.input(Input::Motion { dx: 3, dy: 0 });
+            assert_eq!(ends(&out), [(B, req)]);
+            assert_eq!(releases(&out), [(None, Some((100, 550)))]);
+            assert_eq!(rig.r.focus(), FocusView::Local);
+        }
+    }
+
+    #[test]
+    fn leaving_the_edge_while_the_handoff_is_pending_keeps_input_local() {
+        for grant_waits_for_release in [false, true] {
+            let mut rig = Rig::observe();
+            let req = requests(&rig.push_right(500))[0].1;
+            if grant_waits_for_release {
+                rig.held.set_held(true);
+                assert!(rig.lease(B, req, LeaseEvent::Granted).is_empty());
+            }
+
+            let out = rig.pointer(1900, 550);
+            assert!(matches!(
+                out.as_slice(),
+                [RouterOut::EndLease { peer: B, req: ended }] if *ended == req
+            ));
+            assert_eq!(rig.r.focus(), FocusView::Local);
+            assert_eq!(rig.r.capture_mode(), CaptureMode::Observe);
+            rig.held.set_held(false);
+            let retry = requests(&rig.push_right(500))[0].1;
+            assert_ne!(retry, req);
+            let late = rig.lease(B, req, LeaseEvent::Granted);
+            assert_eq!(ends(&late), [(B, req)]);
+            assert!(captures(&late).is_empty());
+            assert!(sends(&late).is_empty());
+            let out = rig.lease(B, retry, LeaseEvent::Granted);
+            assert_eq!(focus_changes(&out), [FocusView::Peer(B)]);
+        }
     }
 
     #[test]

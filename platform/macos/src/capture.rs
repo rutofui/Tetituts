@@ -10,9 +10,10 @@
 //!   `flagsChanged` saja. TANPA tap keyboard penuh (D-20), jadi tuts biasa tidak terlihat
 //!   dan chord tidak dideteksi di sini (U-3(k)); event lokal selalu sampai ke aplikasi.
 //! - `Suppress`: tap AKTIF (`kCGEventTapOptionDefault`) yang mengembalikan NULL untuk semua
-//!   event non-`TAG` (event lokal dijatuhkan), ditambah tap keyboard penuh dan kursor
-//!   didisosiasi/disembunyikan lewat `crate::cursor::CursorGuard`. Delta mentah dari field
-//!   `kCGMouseEventDeltaX/Y`. Event bertanda `keymap::TAG` selalu dilewatkan.
+//!   event non-`TAG` (event lokal dijatuhkan), ditambah tap keyboard penuh. `CursorGuard`
+//!   memisahkan kursor dari gerak mouse fisik agar kursor tetap diam dan terlihat.
+//!   Delta mentah dari field `kCGMouseEventDeltaX/Y`. Event bertanda `keymap::TAG`
+//!   selalu dilewatkan.
 //!
 //! Keselamatan (D-20, gagal-terbuka):
 //! - `kCGEventTapDisabledByTimeout/ByUserInput` dalam `Suppress` -> turun ke `Observe` lalu
@@ -24,8 +25,8 @@
 //!   macet > 250 ms (`ForceLocal(Overflow)`) menurunkan ke `Observe` tanpa menunggu router.
 //! - Izin hilang (pemantauan input, atau Aksesibilitas dalam `Suppress`) ->
 //!   `Stopped(PermissionLost)`. Semua jalur keluar (stop, `Drop`, galat, izin hilang,
-//!   konsumen hilang, panic) memasang ulang input lokal: tap aktif dilepas, kursor
-//!   diasosiasikan dan ditampilkan kembali (penjaga `Drop`).
+//!   konsumen hilang, panic) memasang ulang input lokal: tap aktif dilepas dan kursor
+//!   kembali mengikuti mouse fisik (penjaga `Drop`).
 //! - `start` tidak pernah memunculkan dialog izin: tanpa izin -> `Err(PermissionDenied)`.
 //! - Antrean (U-3(n)): callback hanya `try_send`, tidak pernah memblokir. Saat penuh,
 //!   `Motion`/`Scroll`/`Pointer` digabung dan `Down`/`Up`/`Chord`/`ForceLocal`/`Stopped`
@@ -921,8 +922,8 @@ impl Engine {
         *lock(&self.shared.mode) = self.machine.mode();
     }
 
-    /// Input lokal kembali: kursor diasosiasikan dan ditampilkan DULU (H6), lalu tap
-    /// aktif dilepas. Tidak memasang tap pengganti.
+    /// Input lokal kembali: kursor diasosiasikan DULU (H6), lalu tap aktif dilepas.
+    /// Tidak memasang tap pengganti.
     fn restore_local(&mut self) {
         self.cursor.take();
         self.tap.take();
@@ -972,8 +973,7 @@ impl Engine {
             can_listen(),
         )?;
         let tap = Tap::install(self.cb, true)?;
-        let mut cursor = CursorGuard::freeze()?; // galat: `tap` baru dilepas, Observe utuh
-        let _ = cursor.hide(); // kosmetik (H4): kegagalan menyembunyikan tidak fatal
+        let cursor = CursorGuard::freeze()?; // galat: `tap` baru dilepas, Observe utuh
         self.swap(tap, true);
         self.tail = false;
         self.cursor = Some(cursor);
@@ -1334,6 +1334,13 @@ impl CaptureControl for Control {
                 "CGWarpMouseCursorPosition gagal ({err})"
             )))
         }
+    }
+
+    fn park_cursor(&self, x: i32, y: i32) -> io::Result<()> {
+        if self.mode() == CaptureMode::Suppress {
+            self.warp(x, y)?;
+        }
+        Ok(())
     }
 
     fn any_held(&self) -> io::Result<bool> {

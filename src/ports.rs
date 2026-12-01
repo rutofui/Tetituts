@@ -323,6 +323,11 @@ pub trait CaptureControl: Send {
     /// Engine memanggilnya HANYA bila `caps().pointer_observe`; backend
     /// `barriers` → `Err(Unsupported)`.
     fn warp(&self, x: i32, y: i32) -> io::Result<()>;
+    /// Tahan kursor yang terlihat pada tepi asal saat capture aktif, bila
+    /// backend dapat memisahkan posisi kursor dari gerakan mouse.
+    fn park_cursor(&self, _x: i32, _y: i32) -> io::Result<()> {
+        Ok(())
+    }
     /// Tuts/tombol fisik masih tertahan, dibaca dari OS (bukan dari event yang
     /// terlihat). Pengecualian Wayland: OS tak punya keadaan fisik global, jadi
     /// dipakai keadaan terlacak dari event sejak aktivasi; saat tak aktif `Ok(false)`.

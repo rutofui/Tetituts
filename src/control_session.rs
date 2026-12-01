@@ -776,6 +776,12 @@ impl ControllerLease {
         out
     }
 
+    /// Batalkan permintaan yang belum dikirim karena menunggu respons lama.
+    #[cfg(any(feature = "net", test))]
+    pub(crate) fn cancel_queued(&mut self) {
+        self.queued = None;
+    }
+
     /// Frame input ber-seq untuk jalur tanpa mux/tes (lihat peringatan satu sumber seq).
     /// `None` bila tak ada lease aktif atau seq habis.
     pub fn input_frame(&mut self, event: Input) -> Option<Frame> {
@@ -1551,6 +1557,25 @@ mod lease_engine_tests {
         assert_eq!(c.next_deadline(), Some(t0 + ms(700) + ms(500)));
         let out = c.on_frame(Frame::Grant { id: [4; 16] }, t0 + ms(710));
         assert_eq!(out.events, [LeaseEvent::Granted { id: [4; 16] }]);
+    }
+
+    #[test]
+    fn canceling_a_queued_request_prevents_a_new_lease_after_a_late_grant() {
+        let t0 = Instant::now();
+        let mut c = controller();
+        c.request(t0, FOCUS);
+        c.end(t0 + ms(10));
+        assert_eq!(c.request(t0 + ms(20), FOCUS).events, [LeaseEvent::Held]);
+        c.cancel_queued();
+
+        let id = [8; 16];
+        let out = c.on_frame(Frame::Grant { id }, t0 + ms(30));
+        assert_eq!(
+            out.frames().copied().collect::<Vec<_>>(),
+            [Frame::End { id }]
+        );
+        assert_eq!(out.msgs().count(), 0);
+        assert!(!c.is_pending());
     }
 
     #[test]

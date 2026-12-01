@@ -704,10 +704,15 @@ impl PeerCtl {
 fn is_cancel(input: &RouterIn) -> bool {
     matches!(
         input,
-        RouterIn::Captured(Captured::Chord(_) | Captured::ForceLocal(_) | Captured::Stopped(_))
-            | RouterIn::Focus(FocusTarget::Local)
+        RouterIn::Captured(
+            Captured::Chord(_)
+                | Captured::ForceLocal(_)
+                | Captured::Stopped(_)
+                | Captured::Pointer { .. }
+        ) | RouterIn::Focus(FocusTarget::Local)
             | RouterIn::BroadcastStop
             | RouterIn::PeerOffline { .. }
+            | RouterIn::LayoutApplied { .. }
     )
 }
 
@@ -1154,7 +1159,7 @@ impl Ctl {
                 RouterOut::WarpLocal { x, y } => {
                     if self.source_caps.pointer_observe {
                         if let Some(c) = &self.capture {
-                            let _ = c.warp(x, y);
+                            let _ = c.park_cursor(x, y);
                         }
                     }
                 }
@@ -1335,6 +1340,11 @@ impl Ctl {
         let Some(p) = self.peers.get_mut(&peer) else {
             return;
         };
+        if p.want.is_some_and(|(pending, _)| pending == req) {
+            p.want = None;
+            p.lease.cancel_queued();
+            return;
+        }
         if p.cur.map(|(r, _)| r) != Some(req) {
             return;
         }

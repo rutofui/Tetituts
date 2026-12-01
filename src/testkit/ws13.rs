@@ -794,7 +794,7 @@ impl RouterRig {
                 let _ = s.control.release(*activation, *at);
             }
             RouterOut::WarpLocal { x, y } => {
-                let _ = s.control.warp(*x, *y);
+                let _ = s.control.park_cursor(*x, *y);
             }
             _ => {}
         }
