@@ -42,7 +42,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub use crate::layout_doc::hexid;
-pub use crate::layout_doc::{Conflict, DeviceRef, LayoutDoc, MonitorRef, RouteView, SideName};
+pub use crate::layout_doc::{
+    Conflict, DeviceRef, LayoutDoc, LayoutSyncMeta, MonitorRef, RouteView, SideName,
+};
 pub use crate::ports::Chord;
 pub use crate::proto::{
     FocusTarget, FocusView, LeaseTiming, Limits, RouteClass, RouteKind, LEASE_FAST_DEFAULT,

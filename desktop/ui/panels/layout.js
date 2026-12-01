@@ -36,9 +36,11 @@ export function mount(root, ctx) {
   let loaded = false;
 
   const status = h("p", { role: "status", "aria-live": "polite", "data-status": true, text: "Memuat tata letak…" });
+  const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, hidden: true });
   const btn = (action, text) => h("button", { type: "button", "data-action": action, text });
   const bApply = btn("apply", "Terapkan");
   const bCancel = btn("cancel", "Batal");
+  const bAuto = btn("auto-arrange", "Susun otomatis");
   const bIdentify = btn("identify", "Tampilkan nomor monitor");
   const monitors = h("div", { class: "layout-monitors" });
   const overlay = h("div", { class: "layout-routes", "aria-hidden": "true" });
@@ -51,11 +53,11 @@ export function mount(root, ctx) {
   const unplaced = h("section", {}, h("h3", { text: "Belum ditempatkan" }), tray);
   const routesHeading = h("h3", { text: "Tepi yang bisa dilewati kursor" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Rincian tata letak" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Seret layar atau gunakan tombol panah untuk menyusunnya. Rapatkan tepinya agar kursor bisa berpindah." });
+  const hint = h("p", { class: "layout-hint", text: "Susun layar sesuai posisi fisiknya — tata letak otomatis tersinkron ke perangkat terhubung dan menyesuaikan saat monitor berubah. Pilih Terapkan untuk menyinkronkan perubahan manual." });
   root.replaceChildren(
     h("h2", { text: "Tata letak monitor" }),
-    hint, map,
-    h("div", { class: "layout-toolbar" }, bIdentify, bCancel, bApply),
+    hint, syncBadge, map,
+    h("div", { class: "layout-toolbar" }, bIdentify, bAuto, bCancel, bApply),
     status, conflictList, unplaced, details,
   );
 
@@ -173,6 +175,22 @@ export function mount(root, ctx) {
     );
     // Baris yang terfokus hilang: jatuh ke tombol baki pertama, atau Terapkan bila baki kosong.
     if (trayKey !== null) (trayBtns[trayKey] ?? Object.values(trayBtns)[0] ?? bApply).focus?.();
+    const syncMeta = dirty() ? null : active.doc?.sync;
+    if (syncMeta && typeof syncMeta === "object") {
+      const rev = syncMeta.revision ? ` (rev ${syncMeta.revision})` : "";
+      syncBadge.textContent = syncMeta.auto
+        ? `Tersusun & tersinkron otomatis ke perangkat terhubung${rev}`
+        : `Tersinkron ke perangkat terhubung${rev}`;
+      syncBadge.hidden = false;
+    } else if (loaded && dirty()) {
+      syncBadge.textContent = "Draf lokal — pilih Terapkan untuk menyinkronkan.";
+      syncBadge.hidden = false;
+    } else {
+      syncBadge.textContent = "";
+      syncBadge.hidden = true;
+    }
+    const canAutoArrange = !busy && (active.detected ?? []).some((d) => Array.isArray(d.monitors) && d.monitors.length > 0);
+    bAuto.setAttribute("aria-disabled", canAutoArrange ? "false" : "true");
     // aria-disabled, bukan disabled: tombol terfokus yang di-disable menjatuhkan fokus ke body. Klik saat
     // busy ditolak oleh guard di handler.
     for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", busy ? "true" : "false");
@@ -339,7 +357,48 @@ export function mount(root, ctx) {
     setDraft(next, `${device}:${mons[0].id}`); // fokus ke kartu baru: langsung bisa digeser dengan panah
   }
 
+  function autoArrange() {
+    if (busy || drag) return;
+    const usable = (active.detected ?? []).filter((d) => Array.isArray(d.monitors) && d.monitors.length > 0);
+    if (!usable.length) return say("Belum ada monitor terdeteksi untuk disusun.", true);
+    const ordered = [...usable].sort((a, b) => {
+      if (a.device === "self") return -1;
+      if (b.device === "self") return 1;
+      return String(a.device).localeCompare(String(b.device));
+    });
+    const next = emptyDoc();
+    let cursorX = 0;
+    let prevMidY = null;
+    for (const d of ordered) {
+      const mons = d.monitors
+        .filter((m) => m && m.w > 0 && m.h > 0)
+        .map(({ id, x, y, w, h: mh }) => ({ id, x, y, w, h: mh }));
+      if (!mons.length) continue;
+      const minX = Math.min(...mons.map((m) => m.x));
+      const maxX = Math.max(...mons.map((m) => m.x + m.w));
+      const minY = Math.min(...mons.map((m) => m.y));
+      const maxY = Math.max(...mons.map((m) => m.y + m.h));
+      const spanH = maxY - minY;
+      const dx = cursorX - minX;
+      const dy = prevMidY === null ? -minY : Math.round(prevMidY - spanH / 2) - minY;
+      next.devices.push({ device: d.device, x: dx, y: dy, monitors: mons });
+      cursorX += maxX - minX;
+      prevMidY = dy + minY + spanH / 2;
+    }
+    if (!next.devices.length) return say("Belum ada monitor terdeteksi untuk disusun.", true);
+    draft = next;
+    clearTimeout(timer);
+    timer = null;
+    shown = { routes: [], conflicts: [] };
+    const r = ++req;
+    const first = next.devices[0];
+    render(`${first.device}:${first.monitors[0].id}`);
+    say("Susunan otomatis dibuat. Klik Terapkan untuk menyinkronkan ke semua perangkat.");
+    ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
+  }
+
   // --- tombol ---
+  bAuto.addEventListener("click", autoArrange);
   bApply.addEventListener("click", async () => {
     if (busy) return;
     if (drag || collisions(rectsNow())) return say("Selesaikan gerakan tanpa benturan sebelum menerapkan.", true);

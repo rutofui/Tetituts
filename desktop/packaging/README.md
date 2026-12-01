@@ -213,14 +213,24 @@ memakai sesi GUI: jalankan satu per satu.
 Bagian ini untuk artefak yang diedarkan, berbeda dari bundel pengembangan di atas.
 Tidak ada yang diterbitkan oleh skrip di sini.
 
-## Status bundler
+## Installer Windows x64
 
-`cargo-tauri` **tidak terpasang** di mesin ini, jadi `cargo tauri build`
-(bundler macOS, NSIS, deb, AppImage dari `desktop/tauri.conf.json`) **belum
-pernah dijalankan**; konfigurasi bundler hanya tervalidasi oleh `cargo build`
-(skema dibaca `tauri-build`). Bundel macOS lokal tetap dibuat lewat
-`build-macos-app.sh`. Bundel itu ad-hoc atau bertanda tangan identitas dev:
-bukan artefak rilis dan tidak dihitung untuk GF-DIST.
+Pada PC Windows x64, siapkan Rust dengan toolchain MSVC x64, Visual Studio Build Tools dengan **Desktop development with C++** dan Windows SDK, serta Node.js dengan npm. [Prasyarat Tauri untuk Windows](https://v2.tauri.app/start/prerequisites/#windows)
+
+Jalankan perintah berikut di PowerShell dari akar repo.
+
+```powershell
+Set-Location desktop
+npm.cmd exec --yes --package=@tauri-apps/cli@2.13.0 --package=@tauri-apps/cli-win32-x64-msvc@2.13.0 -- tauri build --bundles nsis -- --locked
+```
+
+Ambil `Tetituts_<versi>_x64-setup.exe` dari `desktop/target/release/bundle/nsis/`. Versi paket Windows dan pilihan installer ada di `desktop/tauri.windows.conf.json`. Installer memasang aplikasi untuk pengguna saat ini dan mengunduh WebView2 bila diperlukan. [Opsi installer Windows Tauri](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options)
+
+Di GitHub, buka **Actions → Installer Windows → Run workflow**. Setelah uji pemasangan dan pencopotan berhasil, unduh artefak **Tetituts-Windows-x64**, lalu ekstrak ZIP untuk mendapatkan installer.
+
+## Bundel macOS
+
+Bundel macOS lokal dibuat lewat `build-macos-app.sh` dengan tanda tangan ad-hoc atau identitas pengembangan. Pengujian rilis Developer ID mengikuti GF-DIST.
 
 Bila kelak `cargo tauri build` dipakai: tauri-cli membaca variabel `APPLE_*`
 yang sama dan sudah menandatangani + menotarisasi `.app` sendiri. Jangan

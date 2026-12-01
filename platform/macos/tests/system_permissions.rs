@@ -6,7 +6,6 @@ mod system_permissions {
     use objc2::runtime::NSObjectProtocol;
     use objc2_app_kit::{NSPasteboard, NSPasteboardAccessBehavior as B};
     use platform_macos::permissions::{settings_url, Os};
-    use std::io::ErrorKind;
     use tetituts::ports::{OsPermissions, PermKind, PermState};
 
     #[test]
@@ -62,22 +61,20 @@ mod system_permissions {
             PermKind::Accessibility,
             PermKind::ListenEvents,
             PermKind::Pasteboard,
+            PermKind::LocalNetwork,
+            PermKind::Bluetooth,
         ] {
             let u = settings_url(k).unwrap_or_else(|| panic!("{k:?} tanpa url"));
-            assert!(u.starts_with("x-apple.systempreferences:"), "{u}");
+            assert!(
+                u.starts_with("x-apple.systempreferences:com.apple.preference.security?Privacy_"),
+                "{u}"
+            );
         }
-        assert_eq!(settings_url(PermKind::LocalNetwork), None);
-        assert_eq!(settings_url(PermKind::Bluetooth), None);
     }
 
-    #[test]
-    fn system_permissions_request_unsupported_kinds() {
-        // Jalur ini langsung Err(Unsupported) tanpa dialog/panel (lihat permissions.rs `request`).
-        let os = Os::new().unwrap();
-        for k in [PermKind::LocalNetwork, PermKind::Bluetooth] {
-            assert_eq!(os.request(k).unwrap_err().kind(), ErrorKind::Unsupported);
-        }
-    }
+    // Seluruh 6 jenis izin kini memetakan ke panel Pengaturan Sistem; `os.request()` tidak
+    // dipanggil dari tes integrasi agar tidak membuka jendela Pengaturan (jalur `request_with`
+    // diuji deterministik melalui closure di unit test `permissions.rs`).
 
     // Tidak ada tes "semua izin Granted" di sini: biner `cargo test` diatribusikan TCC ke aplikasi
     // terminal, bukan ke bundel local.tetituts.desktop. Pemeriksaan izin yang sah = uji-diri bundel

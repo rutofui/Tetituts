@@ -1123,7 +1123,8 @@ impl Ctl {
                 RouterOut::RequestLease { peer, req, purpose } => {
                     self.request_lease(peer, req, purpose, now, q)
                 }
-                RouterOut::Send { peer, input } => self.send_input(peer, input, now, q),
+                RouterOut::Send { peer, input } => self.send_input(peer, input, false, now, q),
+                RouterOut::SendEntry { peer, input } => self.send_input(peer, input, true, now, q),
                 RouterOut::EndLease { peer, req } => {
                     if self.granted_wait == Some((peer, req)) {
                         self.granted_wait = None;
@@ -1146,6 +1147,9 @@ impl Ctl {
                     }
                 }
                 RouterOut::Release { activation, at } => {
+                    if activation.is_none() {
+                        lat(&self.latency, None, LatencyEvent::CaptureMode, 0);
+                    }
                     if let Some(c) = &self.capture {
                         // Galat `release`/`warp` tidak fatal (K30-39, H6).
                         let _ = c.release(activation, at);
@@ -1391,6 +1395,7 @@ impl Ctl {
         &mut self,
         peer: DeviceId,
         input: Input,
+        entry: bool,
         now: Instant,
         q: &mut VecDeque<RouterIn>,
     ) {
@@ -1401,7 +1406,12 @@ impl Ctl {
         let Some(id) = p.lease.active_id() else {
             return;
         };
-        match p.mux.send_input(id, input) {
+        let result = if entry {
+            p.mux.send_entry_input(id, input)
+        } else {
+            p.mux.send_input(id, input)
+        };
+        match result {
             Err(SendError::Overflow | SendError::Backpressure) => self.overflow(peer, now, q),
             Ok(()) | Err(SendError::Closed) => {}
         }

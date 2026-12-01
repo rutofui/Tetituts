@@ -9,6 +9,8 @@
     "allow-set-controller",
     "allow-os-permissions-status",
     "allow-os-permissions-request",
+    "allow-app-reveal-location",
+    "allow-app-relaunch",
     "allow-pairing-open",
     "allow-pairing-close",
     "allow-pair-with",

@@ -337,7 +337,11 @@ enum High {
     /// Frame sudah berkawat (`[len][tag][isi]`).
     Wire(Vec<u8>),
     /// Input yang `seq`-nya diberikan saat diserialisasi.
-    Input { lease: SessionId, input: Input },
+    Input {
+        lease: SessionId,
+        input: Input,
+        coalesce: bool,
+    },
 }
 
 enum Normal {
@@ -391,7 +395,7 @@ impl Shared {
         Ok(())
     }
 
-    fn push_input(&self, lease: SessionId, input: Input) -> Result<(), SendError> {
+    fn push_input(&self, lease: SessionId, input: Input, coalesce: bool) -> Result<(), SendError> {
         let mut q = lock(&self.q);
         if q.closing || q.closed {
             return Err(SendError::Closed);
@@ -399,9 +403,10 @@ impl Shared {
         if let Some(High::Input {
             lease: tail_lease,
             input: tail,
+            coalesce: true,
         }) = q.high.back_mut()
         {
-            if *tail_lease == lease {
+            if coalesce && *tail_lease == lease {
                 match (&mut *tail, input) {
                     (Input::MoveTo { .. }, Input::MoveTo { .. }) => {
                         *tail = input;
@@ -419,7 +424,11 @@ impl Shared {
         if q.high.len() >= self.cfg.high_queue {
             return Err(SendError::Overflow);
         }
-        q.high.push_back(High::Input { lease, input });
+        q.high.push_back(High::Input {
+            lease,
+            input,
+            coalesce,
+        });
         drop(q);
         self.wake();
         Ok(())
@@ -598,7 +607,12 @@ impl MuxHandle {
 
     /// Mux memberi `seq` (monoton naik, setelah penggabungan) lalu mengirim `Frame::Input`.
     pub fn send_input(&self, lease: SessionId, input: Input) -> Result<(), SendError> {
-        self.shared().push_input(lease, input)
+        self.shared().push_input(lease, input, true)
+    }
+
+    /// Pertahankan posisi masuk ke layar tujuan saat gerakan berikutnya masih mengantre.
+    pub(crate) fn send_entry_input(&self, lease: SessionId, input: Input) -> Result<(), SendError> {
+        self.shared().push_input(lease, input, false)
     }
 
     /// Kelas dari `Message::priority()`.
@@ -1047,7 +1061,7 @@ impl Engine {
         while buf.len() < BATCH_BYTES {
             match q.high.pop_front() {
                 Some(High::Wire(w)) => buf.extend_from_slice(&w),
-                Some(High::Input { lease, input }) => {
+                Some(High::Input { lease, input, .. }) => {
                     self.next_seq += 1;
                     let f = Frame::Input {
                         id: lease,
@@ -1409,6 +1423,26 @@ mod tests {
         );
         let seqs: Vec<u64> = got.iter().map(|(s, _)| *s).collect();
         assert!(seqs.windows(2).all(|w| w[0] < w[1]), "seq naik: {seqs:?}");
+    }
+
+    #[test]
+    fn posisi_masuk_tidak_digabung_dengan_gerakan_setelahnya() {
+        let (h, _rx, mut raw, _d) = stalled_setup(MuxConfig::default());
+        let lease = lease_id();
+        let position = |x| Input::MoveTo {
+            monitor: 0,
+            x,
+            y: 512,
+        };
+        h.send_input(lease, position(400)).unwrap();
+        h.send_entry_input(lease, position(u16::MAX)).unwrap();
+        h.send_input(lease, position(65000)).unwrap();
+        h.send_input(lease, position(64000)).unwrap();
+        raw.pump_until_quiet(Duration::from_millis(150), T);
+        let frames = inputs(&raw);
+        let events: Vec<_> = frames.iter().map(|(_, input)| *input).collect();
+        assert_eq!(events, [position(400), position(u16::MAX), position(64000)]);
+        assert!(frames.windows(2).all(|pair| pair[0].0 < pair[1].0));
     }
 
     #[test]

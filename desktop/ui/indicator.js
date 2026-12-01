@@ -14,11 +14,12 @@ export function chordLabel(chord, mac = false) {
 }
 
 const nameOf = (state, id) => state.peers?.find((p) => p.id === id)?.name ?? "perangkat lain";
+const EDGE_SIDE = { left: "kiri", right: "kanan", top: "atas", bottom: "bawah" };
 
 /**
  * Isi overlay dari AppState: { kind: "controlled" | "controlling" | "none", text, hint, canTakeOver }.
  * controlled = perangkat ini dikendalikan (Ambil alih tersedia); controlling = pengendali yang
- * fokusnya di peer (hanya nama tujuan; kembali lewat tray atau chord).
+ * fokusnya di peer (arah kembali di tata letak pengendali, atau pintasan).
  */
 export function describe(state, mac = false) {
   const by = state?.controlled_by;
@@ -33,7 +34,15 @@ export function describe(state, mac = false) {
   }
   const focus = state?.focus;
   if (focus?.mode === "remote") {
-    return { kind: "controlling", text: `Mengendalikan ${nameOf(state, focus.peer)}`, hint: "", canTakeOver: false };
+    const sides = new Set((state.layout?.routes ?? [])
+      .filter(({ from, to }) => from[0] === focus.peer && to[0] === "self")
+      .map(({ side }) => EDGE_SIDE[side])
+      .filter(Boolean));
+    const chord = chordLabel(state.settings?.chord, mac);
+    const hint = sides.size
+      ? `Kembali lewat tepi ${[...sides].join(" atau ")} layar tujuan`
+      : chord ? `Kembali ke komputer ini dengan ${chord}` : "";
+    return { kind: "controlling", text: `Mengendalikan ${nameOf(state, focus.peer)}`, hint, canTakeOver: false };
   }
   if (focus?.mode === "broadcast") {
     const n = focus.members?.length ?? 0;

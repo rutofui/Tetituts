@@ -12,6 +12,7 @@ pub mod clip_sync;
 pub mod clipboard;
 pub mod layout;
 pub mod layout_doc;
+pub mod layout_sync;
 pub mod lease;
 pub mod ports;
 pub mod proto;

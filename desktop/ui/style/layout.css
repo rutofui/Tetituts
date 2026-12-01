@@ -53,6 +53,9 @@
 .layout-route { position: absolute; border-radius: 3px; background: var(--fill); }
 .layout-toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .layout-toolbar [data-action="identify"] { margin-inline-end: auto; }
+.layout-toolbar [aria-disabled="true"] { opacity: .55; }
+.layout-sync-status { margin: 0 0 10px; font-size: .88rem; color: var(--accent); font-weight: 550; }
+.layout-sync-status[hidden] { display: none; }
 [data-panel="layout"] [data-status]:empty, [data-panel="layout"] ul:empty { margin: 0; }
 [data-panel="layout"] [data-status][data-error], [data-panel="layout"] [data-conflicts] { color: var(--danger); }
 .layout-details { margin-top: 20px; border-top: 1px solid var(--line); padding-top: 12px; }

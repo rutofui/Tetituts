@@ -109,6 +109,23 @@
 .onb-state[data-state="granted"]::before { content: "✓ "; color: var(--muted); }
 .onb-state[data-state="denied"] { font-weight: 600; color: var(--ink); }
 [data-panel="onboarding"] [data-role="message"]:empty { display: none; }
+.onb-macos-guide {
+  margin: 12px 0 18px;
+  padding: 16px 18px;
+  border-radius: 16px;
+  border: 1px solid var(--line);
+  background: var(--soft);
+  display: grid;
+  gap: 12px;
+}
+.onb-macos-guide[hidden] { display: none; }
+.onb-macos-guide h3, .onb-macos-guide p { margin: 0; }
+.onb-step { display: grid; gap: 6px; padding-top: 10px; border-top: 1px solid var(--line); }
+.onb-step p { color: var(--muted); font-size: .9em; }
+.onb-macos-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.onb-macos-help { padding-top: 8px; border-top: 1px solid var(--line); font-size: .9em; }
+.onb-macos-help summary { cursor: pointer; font-weight: 550; }
+.onb-macos-help p { margin-top: 6px; color: var(--muted); }
 
 @media (max-width: 760px) {
   .onb-row { grid-template-columns: minmax(0, 1fr) auto; }

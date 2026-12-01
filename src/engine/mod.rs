@@ -47,7 +47,8 @@ pub mod sharing;
 
 use crate::broadcast::Mode;
 use crate::identity::Identity;
-use crate::layout_doc::{route_views, LayoutDoc};
+use crate::layout_doc::{route_views, LayoutDoc, LayoutSyncMeta};
+use crate::layout_sync;
 use crate::link::{Mux, MuxConfig, MuxHandle};
 use crate::ports::{
     Adapters, ClipCaps, ClipboardBackend, MonitorProvider, OsPermissions, PermState, PermStatus,
@@ -689,6 +690,8 @@ pub(crate) struct LiveSession {
     pub pump: Option<JoinHandle<()>>,
     /// `Hello.caps` yang KITA kirim di sesi ini (K30-43: sambung ulang bila berubah).
     pub sent_caps: Caps,
+    /// Peringkat `LayoutSync` terakhir yang dikirim pada sesi ini (hindari loop/duplikat).
+    pub layout_sent: Option<layout_sync::LayoutRank>,
 }
 
 /// Satu peer tepercaya (state hidup; data tetap ada di `TrustStore`).
@@ -975,6 +978,9 @@ pub(crate) fn compute_caps(
     }
     if sharing {
         caps |= Caps::FILE_RECEIVE | Caps::FILE_SEND;
+    }
+    if sink_usable(sink) || source.pointer_observe || source.barriers {
+        caps |= Caps::LAYOUT_SYNC;
     }
     caps
 }
@@ -1525,6 +1531,98 @@ impl Engine {
         });
     }
 
+    fn is_layout_sync_peer(&self, peer: DeviceId) -> bool {
+        let Some(e) = self.core.peers.get(&peer) else {
+            return false;
+        };
+        let exposed = e.live.as_ref().is_some_and(|l| l.exposed);
+        let Some(h) = e.last_hello.as_ref() else {
+            return false;
+        };
+        let has_cap = h.caps.contains(Caps::LAYOUT_SYNC);
+        let ctrl_perm =
+            self.core.trust.get(&peer).is_some_and(|tp| tp.perms.control) || h.perms.control;
+        exposed && has_cap && ctrl_perm
+    }
+
+    fn send_layout_sync_to(&mut self, peer: DeviceId) {
+        if !self.is_layout_sync_peer(peer) {
+            return;
+        }
+        let rank = layout_sync::layout_rank(&self.core.layout, self.core.id);
+        if rank.tier == 0 {
+            return;
+        }
+        let already_sent = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .is_some_and(|l| l.layout_sent == Some(rank));
+        if already_sent {
+            return;
+        }
+        let msg = layout_sync::to_wire(&self.core.layout, self.core.id);
+        let sent_ok = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .is_some_and(|l| l.mux.send_msg(msg).is_ok());
+        if sent_ok {
+            if let Some(live) = self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut()) {
+                live.layout_sent = Some(rank);
+            }
+        }
+    }
+
+    fn broadcast_layout_sync(&mut self, exclude: Option<DeviceId>) {
+        let peers: Vec<DeviceId> = self.core.peers.keys().copied().collect();
+        for id in peers {
+            if exclude == Some(id) {
+                continue;
+            }
+            self.send_layout_sync_to(id);
+        }
+    }
+
+    fn reconcile_layout(&mut self, broadcast: bool) -> bool {
+        let (online, detected) = self.layout_inputs();
+        if online.is_empty() && self.core.layout.devices.is_empty() {
+            return false;
+        }
+        let Some(mut next) =
+            layout_sync::smart_reconcile(&self.core.layout, self.core.id, &online, &detected)
+        else {
+            return false;
+        };
+        let now_ms = self.core.clock.unix_ms();
+        let had_manual_devices = !self.core.layout.devices.is_empty()
+            && !self.core.layout.sync.as_ref().is_some_and(|s| s.auto);
+        let next_rev = self
+            .core
+            .layout
+            .sync
+            .as_ref()
+            .map_or(1, |s| s.revision.saturating_add(1).max(1));
+        next.sync = Some(LayoutSyncMeta {
+            revision: next_rev,
+            updated_at_ms: now_ms,
+            origin: self.core.id,
+            auto: !had_manual_devices,
+        });
+        if self.core.store.save_layout(&next).is_err() {
+            self.notice(notice::STORE_FAILED, "tata letak tidak dapat disimpan");
+        }
+        self.core.layout = next;
+        self.push_layout();
+        self.dirty();
+        if broadcast {
+            self.broadcast_layout_sync(None);
+        }
+        true
+    }
+
     fn push_peer_params(&mut self, peer: DeviceId) {
         let Some(e) = self.core.peers.get(&peer) else {
             return;
@@ -1758,6 +1856,9 @@ impl Engine {
         }
         // T5: kait membaca ulang izin (peer tersambung maupun terputus).
         self.forward_to_hooks(&Cmd::SetPerms { peer, perms });
+        if !old.control && perms.control && !self.reconcile_layout(true) {
+            self.send_layout_sync_to(peer);
+        }
         // Roster tujuan memuat `files_receive` hub dari izin ini.
         self.core.peers_dirty = true;
         self.dirty();
@@ -1815,13 +1916,22 @@ impl Engine {
         Ok(Reply::Done)
     }
 
-    fn cmd_apply_layout(&mut self, doc: LayoutDoc) -> Result<Reply, EngineError> {
+    fn cmd_apply_layout(&mut self, mut doc: LayoutDoc) -> Result<Reply, EngineError> {
+        let prev_rev = self.core.layout.sync.as_ref().map_or(0, |s| s.revision);
+        let doc_rev = doc.sync.as_ref().map_or(0, |s| s.revision);
+        doc.sync = Some(LayoutSyncMeta {
+            revision: prev_rev.max(doc_rev).saturating_add(1),
+            updated_at_ms: self.core.clock.unix_ms(),
+            origin: self.core.id,
+            auto: false,
+        });
         self.core
             .store
             .save_layout(&doc)
             .map_err(|e| storage_err(&e))?;
         self.core.layout = doc;
         self.push_layout();
+        self.broadcast_layout_sync(None);
         self.dirty();
         let v = self.layout_view(&self.core.layout);
         Ok(Reply::Layout {
@@ -2552,6 +2662,7 @@ impl Engine {
             exposed: false,
             pump: Some(pump),
             sent_caps,
+            layout_sent: None,
         });
         self.update_power_guard();
         self.dirty();
@@ -2736,7 +2847,10 @@ impl Engine {
             self.call_hooks(|h, cx| h.on_message(cx, peer, &msg));
         }
         self.core.peers_dirty = true;
-        self.push_layout();
+        if !self.reconcile_layout(true) {
+            self.push_layout();
+            self.send_layout_sync_to(peer);
+        }
         self.update_power_guard();
         self.dirty();
     }
@@ -2753,7 +2867,13 @@ impl Engine {
                     h.monitors = monitors;
                 }
                 self.push_peer_params(peer);
-                self.push_layout();
+                if self.is_layout_sync_peer(peer) {
+                    // Rekan mendukung LAYOUT_SYNC dan segera mengirim LayoutSync hasil pemulihan
+                    // sendiri; hindari balapan revisi ganda, cukup perbarui router lokal dulu.
+                    self.push_layout();
+                } else if !self.reconcile_layout(true) {
+                    self.push_layout();
+                }
                 self.core.peers_dirty = true;
                 self.dirty();
             }
@@ -2767,6 +2887,9 @@ impl Engine {
                     h.perms = perms;
                 }
                 self.push_peer_params(peer);
+                if perms.control && !self.reconcile_layout(true) {
+                    self.send_layout_sync_to(peer);
+                }
                 self.core.peers_dirty = true;
                 self.dirty();
             }
@@ -2794,6 +2917,51 @@ impl Engine {
             Message::Identify { secs, labels } => {
                 if self.core.trust.get(&peer).is_some_and(|t| t.perms.control) {
                     self.notice(notice::IDENTIFY, identify_text(secs, &labels));
+                }
+            }
+            msg @ Message::LayoutSync { .. } => {
+                if !self.is_layout_sync_peer(peer) {
+                    return;
+                }
+                let Some(incoming) = layout_sync::from_wire(&msg, self.core.id) else {
+                    return;
+                };
+                let local_rank = layout_sync::layout_rank(&self.core.layout, self.core.id);
+                let in_rank = layout_sync::layout_rank(&incoming, self.core.id);
+                if in_rank > local_rank {
+                    let (online, detected) = self.layout_inputs();
+                    let merged = layout_sync::smart_merge_incoming(
+                        &self.core.layout,
+                        &incoming,
+                        self.core.id,
+                        &online,
+                        &detected,
+                    );
+                    let new_rank = layout_sync::layout_rank(&merged, self.core.id);
+                    if self.core.store.save_layout(&merged).is_err() {
+                        self.notice(notice::STORE_FAILED, "tata letak tidak dapat disimpan");
+                    }
+                    self.core.layout = merged;
+                    if new_rank == in_rank {
+                        if let Some(live) =
+                            self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut())
+                        {
+                            live.layout_sent = Some(new_rank);
+                        }
+                    }
+                    self.push_layout();
+                    self.broadcast_layout_sync(if new_rank == in_rank {
+                        Some(peer)
+                    } else {
+                        None
+                    });
+                    self.dirty();
+                } else if in_rank < local_rank {
+                    self.send_layout_sync_to(peer);
+                } else if let Some(live) =
+                    self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut())
+                {
+                    live.layout_sent = Some(local_rank);
                 }
             }
             other => {
@@ -2915,10 +3083,15 @@ impl Engine {
                     self.dirty();
                 }
                 SourceState::StartFailed(kind) => {
-                    self.notice(
-                        notice::SOURCE_STOPPED,
-                        format!("capture input gagal dimulai ({kind:?})"),
-                    );
+                    if kind == io::ErrorKind::PermissionDenied {
+                        self.core.source_perm_lost = true;
+                    }
+                    let msg = if kind == io::ErrorKind::PermissionDenied {
+                        "izin Pemantauan Input belum aktif; aktifkan di Izin sistem".to_string()
+                    } else {
+                        format!("capture input gagal dimulai ({kind:?})")
+                    };
+                    self.notice(notice::SOURCE_STOPPED, msg);
                     self.dirty();
                 }
                 SourceState::Off => self.dirty(),
@@ -3032,13 +3205,15 @@ impl Engine {
                 }
                 self.core.local_monitors = list.clone();
                 self.tgt_cmd(TgtCmd::MonitorsChanged(list.clone()));
-                self.push_layout();
                 for e in self.core.peers.values() {
                     if let Some(live) = e.live.as_ref().filter(|l| l.exposed) {
                         let _ = live.mux.send_msg(Message::MonitorsChanged {
                             monitors: list.clone(),
                         });
                     }
+                }
+                if !self.reconcile_layout(true) {
+                    self.push_layout();
                 }
             }
         }
@@ -3438,6 +3613,7 @@ mod tests {
             Caps::CLIP_TEXT,
             Caps::FILE_RECEIVE,
             Caps::FILE_SEND,
+            Caps::LAYOUT_SYNC,
         ] {
             assert!(caps.contains(f), "{f:?}");
         }

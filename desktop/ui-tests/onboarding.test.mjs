@@ -184,3 +184,57 @@ test("onboarding.js tanpa string global Tauri", () => {
   const src = fs.readFileSync(path.join(UI_DIR, "panels", "onboarding.js"), "utf8");
   assert.ok(!src.includes("__TAURI__"));
 });
+
+test("macOS: panduan 2 langkah, Finder/relaunch, tombol pengaturan jaringan/bt/clip, dan recheck otomatis saat fokus", async () => {
+  const listeners = {};
+  const origAdd = globalThis.addEventListener;
+  const origRem = globalThis.removeEventListener;
+  globalThis.addEventListener = (t, fn) => { listeners[t] = fn; };
+  globalThis.removeEventListener = (t, fn) => { if (listeners[t] === fn) delete listeners[t]; };
+  try {
+    const raw = structuredClone(readRawFixtures());
+    raw.state.os_permissions.local_network = "denied";
+    raw.state.os_permissions.pasteboard = "not_determined";
+    const all = Object.fromEntries(Object.keys(raw.state.os_permissions).map((k) => [k, "granted"]));
+    const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+    m.ipc.useFake({
+      state: raw.state,
+      handlers: {
+        os_permissions_status: () => all,
+        os_permissions_request: () => undefined,
+        app_reveal_location: () => "/Applications/Tetituts.app",
+        app_relaunch: () => undefined,
+      },
+    });
+    m.panel.update(raw.state);
+    const tick = () => new Promise((r) => setImmediate(r));
+
+    const guide = m.root.querySelector("[data-macos-guide]");
+    assert.ok(guide && !guide.hasAttribute("hidden"), "panduan macOS tampil");
+    assert.ok(m.root.querySelector('[data-role="macos-help"]'), "bantuan pemecahan masalah tersedia");
+    assert.equal(btn(m, "local_network").textContent, "Buka Pengaturan");
+    assert.equal(btn(m, "pasteboard").textContent, "Buka Pengaturan");
+    assert.equal(m.root.querySelectorAll("li").length, 6);
+
+    m.root.querySelector('[data-action="reveal-app"]').click();
+    await tick();
+    assert.match(message(m), /\/Applications\/Tetituts\.app/);
+
+    m.root.querySelector('[data-action="relaunch-app"]').click();
+    await tick();
+
+    assert.equal(typeof listeners.focus, "function");
+    listeners.focus();
+    await tick();
+    const calls = m.ipc.calls();
+    assert.deepEqual(calls.map((c) => c.cmd), ["app_reveal_location", "app_relaunch", "os_permissions_status"]);
+    assert.equal(summary(m), "6 izin diberikan.");
+    m.panel.unmount();
+    assert.equal(listeners.focus, undefined, "listener focus dibersihkan saat unmount");
+  } finally {
+    if (origAdd === undefined) delete globalThis.addEventListener;
+    else globalThis.addEventListener = origAdd;
+    if (origRem === undefined) delete globalThis.removeEventListener;
+    else globalThis.removeEventListener = origRem;
+  }
+});

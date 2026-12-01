@@ -1,10 +1,18 @@
 # Tetituts
 
-Tetituts dirancang agar satu mouse dan keyboard pada satu PC mengendalikan banyak PC (Windows, Linux, macOS) lewat LAN/Wi-Fi, IP atau hostname manual, Tailscale, dan Bluetooth, dengan clipboard teks dan file lintas PC. Saat ini baru jalur macOS yang dibangun dan diuji lokal di satu Mac; lihat Status di bawah sebelum memakainya. Rencana lengkap: [BUILDING_PLAN.md](BUILDING_PLAN.md).
+Tetituts dirancang untuk berbagi mouse, keyboard, clipboard, dan berkas antar-PC. Aplikasi desktop tersedia sebagai installer Windows x64 dan bundel pengembangan macOS. [Rencana pengembangan](BUILDING_PLAN.md)
+
+## Instal di Windows
+
+1. Jalankan `Tetituts_0.1.3_x64-setup.exe` pada Windows 10 atau 11 x64. Installer memasang Tetituts untuk akun Windows Anda. Bila Microsoft Edge WebView2 Runtime belum tersedia, installer memerlukan internet untuk mengunduhnya.
+2. Buka **Start → Tetituts**. Menu **Perangkat** menampilkan komputer lokal. Untuk menutup aplikasi sepenuhnya, pilih **Keluar** pada ikon Tetituts di area notifikasi.
+3. Untuk mencopot aplikasi, buka **Pengaturan → Aplikasi**, pilih **Tetituts**, lalu pilih **Copot pemasangan**.
+
+Installer ini belum ditandatangani dengan sertifikat penerbit. Untuk menghasilkan berkas setup dari kode sumber atau GitHub Actions, lihat [panduan membangun installer Windows](desktop/packaging/README.md#installer-windows-x64).
 
 ## Status (jujur)
 
-Proyek ini dibangun dan diuji lokal di satu Mac. **Belum ada dukungan OS, peran, fitur, atau rute yang diklaim.** Tidak ada gerbang fisik lintas perangkat yang lulus: semua sel kemampuan berstatus gerbang `menunggu-gerbang`. Status kode per sel (bukan dukungan): macOS `aplikasi-terkompilasi` (bundel ad-hoc dibangun; hanya `macos/both/file_transfer/lan` `terverifikasi-lokal`), Windows, Linux X11, Linux Wayland, dan rute Bluetooth `adaptor-terkompilasi` (cek silang lulus; aplikasi untuk target itu belum pernah dibangun, tidak ada kode Windows/Linux/BLE yang pernah dijalankan di perangkat nyata), drag native `belum dikerjakan` di semua OS. Windows, Linux, dan Bluetooth belum dapat dipakai.
+Build desktop Windows x64 dan macOS sudah tersedia. Uji antarperangkat untuk kendali, clipboard, dan transfer berkas masih menunggu gerbang fisik. Transfer berkas LAN di macOS sudah diuji lokal dengan dua profil. Linux X11, Linux Wayland, dan Bluetooth baru mencapai tahap kompilasi adaptor. Drag native masih dalam rencana.
 
 - Matriks kemampuan per OS × peran × fitur × rute: [docs/matriks-kemampuan.md](docs/matriks-kemampuan.md) (dibangkitkan dari `desktop/support-matrix.json`: bidang `code_status` dan `gate_status`).
 - Runbook gerbang fisik (GF-xx): [docs/gerbang/README.md](docs/gerbang/README.md).

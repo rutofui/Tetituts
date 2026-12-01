@@ -1,3 +1,5 @@
+import { localOs } from "./connect.js";
+
 const PERMS = [
   ["control", "Terima kendali mouse dan keyboard"],
   ["broadcast", "Terima siaran mouse dan keyboard"],
@@ -17,6 +19,7 @@ const CAPS = {
   broadcast_target: "Menerima siaran",
   drag_source: "Seret dari sini",
   drag_target: "Seret ke sini",
+  layout_sync: "Sinkron tata letak",
 };
 const SOURCES = { lan: "LAN", tailscale: "Tailscale", ble: "Bluetooth" };
 const CLOSED = {
@@ -71,6 +74,8 @@ export function mount(root, ctx) {
   };
 
   const status = el("p", { class: "dev-status", role: "status", "aria-live": "polite" });
+  const permBanner = el("div", { class: "dev-hint dev-perm-banner", "data-role": "macos-perm-banner" });
+  permBanner.hidden = true;
   const hint = el("div", { class: "dev-hint dev-controller" });
   const hintText = el("span", { "data-hint": "controller" });
   hint.append(hintText, btn("settings", "Buka pengaturan", () => ctx.show("settings")));
@@ -79,7 +84,7 @@ export function mount(root, ctx) {
   const candEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
   const winEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
   const dlgSlot = el("div", { "data-slot": "dialog" });
-  root.replaceChildren(el("h2", {}, "Perangkat"), status, hint, back, peersEl, candEl, winEl, dlgSlot);
+  root.replaceChildren(el("h2", {}, "Perangkat"), status, permBanner, hint, back, peersEl, candEl, winEl, dlgSlot);
 
   const say = (t) => { if (!dead) status.textContent = t; };
   async function run(cmd, args, okText) {
@@ -384,6 +389,20 @@ export function mount(root, ctx) {
   }
   function render() {
     const fk = focusKey();
+    const isMac = (ctx.os ?? localOs()) === "macos";
+    const osPerm = state?.os_permissions;
+    const needMacPerm = isMac && osPerm && ["accessibility", "listen_events", "post_events"].some(
+      (k) => osPerm[k] === "denied" || osPerm[k] === "not_determined",
+    );
+    permBanner.hidden = !needMacPerm;
+    if (needMacPerm) {
+      permBanner.replaceChildren(
+        el("span", {}, "Sebagian izin macOS belum aktif agar kontrol mouse/keyboard dan sinkronisasi berjalan lancar."),
+        btn("open-onboarding", "Buka panduan izin", () => ctx.show("onboarding")),
+      );
+    } else {
+      permBanner.replaceChildren();
+    }
     hint.hidden = state?.me?.controller !== false;
     hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
     const f = state?.focus;

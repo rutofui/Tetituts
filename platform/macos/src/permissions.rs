@@ -18,8 +18,9 @@
 //! muncul sekali per BUNDEL sepanjang masa (bukan per proses), jadi setelah ditolak atau setelah
 //! aplikasi dibuka ulang setiap klik tetap membuka panel. Pada permintaan pertama sepanjang masa dialog
 //! dan panel bisa muncul bersamaan (dialog sistem sendiri juga menawarkan "Open System Settings").
-//! `Pasteboard` tidak punya API pemicu dialog tanpa membaca isi: langsung membuka panelnya.
-//! `LocalNetwork`/`Bluetooth` -> `Unsupported`.
+//! `Pasteboard`, `LocalNetwork`, dan `Bluetooth` tidak punya API pemicu dialog tanpa I/O atau baca
+//! isi: ketiganya langsung membuka panel Pengaturan Sistem terkait (`Privacy_Pasteboard`,
+//! `Privacy_LocalNetwork`, `Privacy_Bluetooth`).
 
 use crate::clipboard::access_behavior;
 use objc2::rc::autoreleasepool;
@@ -96,10 +97,11 @@ extern "C" {
     fn CFRelease(cf: CFTypeRef);
 }
 
-/// Anchor panel Pengaturan Sistem untuk izin ini; murni. Nama anchor diverifikasi terhadap
-/// `SecurityPrivacyExtension.appex` di macOS 27 (Privacy_Accessibility, Privacy_ListenEvent,
-/// Privacy_Pasteboard ada). Posting event ditampilkan di panel Accessibility.
-/// Fungsi ini tidak menyediakan tautan untuk `LocalNetwork` dan `Bluetooth`.
+/// Anchor panel Pengaturan Sistem untuk seluruh varian `PermKind`; murni. Nama anchor untuk input &
+/// papan klip diverifikasi terhadap `SecurityPrivacyExtension.appex` di macOS 27
+/// (`Privacy_Accessibility`, `Privacy_ListenEvent`, `Privacy_Pasteboard`), dan tautan
+/// `Privacy_LocalNetwork` / `Privacy_Bluetooth` membuka panel Jaringan Lokal / Bluetooth langsung.
+/// Posting event ditampilkan di panel Accessibility.
 pub fn settings_url(kind: PermKind) -> Option<&'static str> {
     match kind {
         PermKind::PostEvents | PermKind::Accessibility => {
@@ -111,7 +113,12 @@ pub fn settings_url(kind: PermKind) -> Option<&'static str> {
         PermKind::Pasteboard => {
             Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Pasteboard")
         }
-        PermKind::LocalNetwork | PermKind::Bluetooth => None,
+        PermKind::LocalNetwork => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork")
+        }
+        PermKind::Bluetooth => {
+            Some("x-apple.systempreferences:com.apple.preference.security?Privacy_Bluetooth")
+        }
     }
 }
 
@@ -161,11 +168,7 @@ fn request_with(
                 open(which)
             }
         }
-        PermKind::Pasteboard => open(which),
-        PermKind::LocalNetwork | PermKind::Bluetooth => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("permissions: {which:?} tidak bisa diminta dari sini"),
-        )),
+        PermKind::Pasteboard | PermKind::LocalNetwork | PermKind::Bluetooth => open(which),
     }
 }
 
@@ -306,11 +309,11 @@ mod tests {
             (PermKind::PostEvents, "Privacy_Accessibility"),
             (PermKind::ListenEvents, "Privacy_ListenEvent"),
             (PermKind::Pasteboard, "Privacy_Pasteboard"),
+            (PermKind::LocalNetwork, "Privacy_LocalNetwork"),
+            (PermKind::Bluetooth, "Privacy_Bluetooth"),
         ] {
             assert_eq!(settings_url(k), Some(format!("{p}{a}").as_str()));
         }
-        assert_eq!(settings_url(PermKind::LocalNetwork), None);
-        assert_eq!(settings_url(PermKind::Bluetooth), None);
     }
 
     /// Jalankan `request_with` dengan prompt palsu; kembalikan (jumlah prompt, jumlah panel dibuka).
@@ -349,14 +352,15 @@ mod tests {
             assert!(r.is_ok());
             assert_eq!((p, o), (1, 0), "{k:?}");
         }
-        // Pasteboard: tak ada API dialog, langsung panel.
-        let (r, p, o) = run_request(PermKind::Pasteboard, false);
-        assert!(r.is_ok());
-        assert_eq!((p, o), (0, 1));
-        for k in [PermKind::LocalNetwork, PermKind::Bluetooth] {
+        // Pasteboard, Jaringan Lokal, dan Bluetooth: langsung buka panel Pengaturan Sistem.
+        for k in [
+            PermKind::Pasteboard,
+            PermKind::LocalNetwork,
+            PermKind::Bluetooth,
+        ] {
             let (r, p, o) = run_request(k, false);
-            assert_eq!(r.unwrap_err().kind(), io::ErrorKind::Unsupported);
-            assert_eq!((p, o), (0, 0));
+            assert!(r.is_ok(), "{k:?}");
+            assert_eq!((p, o), (0, 1), "{k:?}");
         }
     }
 
@@ -375,14 +379,16 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_kinds_are_rejected_without_prompting() {
-        // CATATAN: request() untuk izin lain TIDAK dipanggil di tes (dialog atau membuka Pengaturan).
-        let os = Os::new().unwrap();
-        for k in [PermKind::LocalNetwork, PermKind::Bluetooth] {
-            assert_eq!(
-                os.request(k).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
+    fn settings_only_kinds_open_settings_without_prompting() {
+        // CATATAN: request() nyata TIDAK dipanggil di tes (dialog atau membuka Pengaturan Sistem).
+        for k in [
+            PermKind::Pasteboard,
+            PermKind::LocalNetwork,
+            PermKind::Bluetooth,
+        ] {
+            let (r, p, o) = run_request(k, false);
+            assert!(r.is_ok(), "{k:?}");
+            assert_eq!((p, o), (0, 1), "{k:?}");
         }
     }
 }

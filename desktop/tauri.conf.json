@@ -46,11 +46,6 @@
       "minimumSystemVersion": "11.0",
       "infoPlist": "packaging/Info.plist"
     },
-    "windows": {
-      "nsis": {
-        "installMode": "currentUser"
-      }
-    },
     "linux": {
       "deb": {
         "depends": [

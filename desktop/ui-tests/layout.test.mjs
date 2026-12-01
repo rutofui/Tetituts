@@ -597,3 +597,41 @@ test("tanpa akses ke global Tauri dan tanpa fungsi kontak di berkas panel", () =
   assert.ok(!/contacts/i.test(src));
   assert.ok(!/from\s+["'][^"']*ipc\.js["']/.test(src), "ipc hanya lewat ctx");
 });
+
+test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & mengirim ke layout_apply", async () => {
+  const reply = {
+    doc: {
+      version: 2,
+      devices: [
+        { device: "self", x: 0, y: 0, monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] },
+      ],
+      unplaced: ["peer-b"],
+      unplaced_monitors: [],
+      sync: { revision: 3, updated_at_ms: 1700000000000, origin: "self", auto: true },
+    },
+    detected: [
+      { device: "self", monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] },
+      { device: "peer-b", monitors: [{ id: "m1", x: 0, y: 0, w: 1280, h: 720 }] },
+    ],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
+  const syncEl = m.root.querySelector("[data-sync-status]");
+  assert.equal(syncEl.hasAttribute("hidden"), false);
+  assert.match(syncEl.textContent, /otomatis.*rev 3/);
+
+  button(m.root, "auto-arrange").click();
+  await tick();
+  assert.equal(m.previews.length, 1, "Susun otomatis memicu pratinjau langsung");
+  assert.equal(m.previews[0].doc.devices.length, 2);
+  assert.equal(m.previews[0].doc.devices[0].x, 0);
+  assert.equal(m.previews[0].doc.devices[1].x, 1920);
+  assert.equal(m.previews[0].doc.devices[1].y, 180);
+
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(m.applies.length, 1);
+  assert.equal(m.applies[0].doc.devices.length, 2);
+  m.panel.unmount();
+});

@@ -21,9 +21,16 @@ test("controlled: nama pengendali, tombol Ambil alih, pintasan dari chord", () =
   assert.match(describe({ ...base, controlled_by: { peer: MAC, broadcast: false } }, true).hint, /Option/);
 });
 
-test("controlling: hanya nama tujuan, tanpa tombol", () => {
-  const v = describe({ ...base, focus: { mode: "remote", peer: PC } });
+test("controlling: arah kembali di layar tujuan atau pintasan jika tidak ada tepi langsung", () => {
+  const v = describe({ ...base, focus: { mode: "remote", peer: PC }, layout: { routes: [] } });
   assert.deepEqual([v.kind, v.text, v.canTakeOver], ["controlling", "Mengendalikan PC Kantor", false]);
+  assert.match(v.hint, /Ctrl\+Alt\+Shift\+Esc/);
+  const routes = [
+    { from: ["self", "a"], to: [PC, "b"], side: "left" },
+    { from: [PC, "b"], to: ["self", "a"], side: "right" },
+  ];
+  assert.equal(describe({ ...base, focus: { mode: "remote", peer: PC }, layout: { routes } }).hint,
+    "Kembali lewat tepi kanan layar tujuan");
   assert.equal(describe({ ...base, focus: { mode: "broadcast", members: [{}, {}] } }).text, "Mengendalikan 2 perangkat");
 });
 

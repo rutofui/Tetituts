@@ -235,6 +235,10 @@ impl CaptureControl for Control {
         }
         s.current_activation = None;
         s.releases.push((activation, at));
+        if activation.is_none() && s.caps.pointer_observe {
+            s.modes.push(CaptureMode::Observe);
+            s.flush();
+        }
         Ok(())
     }
 
@@ -432,7 +436,7 @@ mod tests {
         assert!(!ctl.any_held().unwrap());
         h.set_any_held(true);
         assert!(ctl.any_held().unwrap());
-        assert_eq!(h.modes(), [CaptureMode::Suppress]);
+        assert_eq!(h.modes(), [CaptureMode::Suppress, CaptureMode::Observe]);
         assert_eq!(h.warps(), [(5, 6)]);
         assert_eq!(h.releases(), [(None, Some((1, 2)))]);
         assert_eq!(h.ignored_barrier_calls(), 1);

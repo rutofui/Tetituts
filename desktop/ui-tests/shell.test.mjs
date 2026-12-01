@@ -372,3 +372,18 @@ test("K-09: satu event state = tepat satu update per panel (tanpa push ganda); s
   shell.stop();
   env.state.reset();
 });
+
+test("notice capture_berhenti menampilkan tombol Buka menuju panel Izin sistem", async () => {
+  const { env, doc, shell } = await boot();
+  env.ipc.emit("tetituts://notice", {
+    type: "notice",
+    code: "capture_berhenti",
+    message: "izin Pemantauan Input belum aktif",
+  });
+  const btn = doc.querySelector("[data-notice]").querySelector('[data-action="notice-open"]');
+  assert.ok(btn !== null, "tombol Buka tersedia");
+  btn.click();
+  assert.equal(doc.querySelector('[data-panel="onboarding"]').hasAttribute("hidden"), false, "pindah ke panel onboarding");
+  shell.stop();
+  env.state.reset();
+});

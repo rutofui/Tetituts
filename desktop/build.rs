@@ -32,7 +32,9 @@ fn with_frontend_dist(existing: Option<&str>, dist: &str) -> String {
         config.is_object() && build_ok,
         "TAURI_CONFIG harus objek JSON dan `build` (bila ada) objek: {config}"
     );
-    config["build"]["frontendDist"] = dist.into();
+    // Bentuk daftar memilih aset lokal secara eksplisit. String C:\… dibaca Tauri
+    // sebagai URL berskema "c", sehingga halaman aplikasi hilang dari installer.
+    config["build"]["frontendDist"] = serde_json::json!([dist]);
     config.to_string()
 }
 

@@ -258,6 +258,17 @@ pub struct UnplacedMonitor {
     pub id: String,
 }
 
+/// Metadata sinkronisasi tata letak (aditif pada `LayoutDoc` v2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutSyncMeta {
+    pub revision: u64,
+    pub updated_at_ms: u64,
+    #[serde(with = "hexid::id32")]
+    pub origin: DeviceId,
+    #[serde(default)]
+    pub auto: bool,
+}
+
 /// `layout.json` v2 (K-6). Persegi global monitor = offset perangkat + persegi
 /// relatif.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -268,6 +279,8 @@ pub struct LayoutDoc {
     pub unplaced: Vec<DeviceId>,
     #[serde(default)]
     pub unplaced_monitors: Vec<UnplacedMonitor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync: Option<LayoutSyncMeta>,
 }
 
 impl LayoutDoc {

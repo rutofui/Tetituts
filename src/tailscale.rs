@@ -467,7 +467,14 @@ fn read_limited<R: Read + Send + 'static>(
 /// memblokir pemanggil), dan stdout yang belum terbaca dalam [`READER_GRACE`] dianggap kosong
 /// (hasil `Unknown`). Kelompok proses tidak dibuat/dibunuh karena tidak ada dependensi `libc`.
 pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
-    let mut child = match Command::new(cli)
+    let mut command = Command::new(cli);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match command
         .args(["status", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

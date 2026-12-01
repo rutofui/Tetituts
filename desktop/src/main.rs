@@ -2,6 +2,8 @@
 //! tray. `runtime.rs` merakit engine, `store.rs` menyimpan konfigurasi dan identitas,
 //! `cmd_*.rs` adalah perintah IPC (`tauri::State<'_, Rt>`), `tray.rs` menu bar/tray.
 
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use tauri::Manager;
 
 mod app_rt;
@@ -37,6 +39,8 @@ macro_rules! app_handler {
             cmd_state::set_controller,
             cmd_state::os_permissions_status,
             cmd_state::os_permissions_request,
+            cmd_state::app_reveal_location,
+            cmd_state::app_relaunch,
             cmd_pairing::pairing_open,
             cmd_pairing::pairing_close,
             cmd_pairing::pair_with,
@@ -309,6 +313,22 @@ mod tests {
     use serde_json::{json, Value};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
 
+    #[cfg(not(feature = "dev-hooks"))]
+    #[test]
+    fn packaged_ui_contains_main_assets_and_excludes_selftest() {
+        let context = context();
+        let assets = context.assets();
+        for path in ["index.html", "app.js", "style/base.css"] {
+            assert!(
+                assets
+                    .get(&path.into())
+                    .is_some_and(|data| !data.is_empty()),
+                "aset UI kosong atau hilang: {path}"
+            );
+        }
+        assert!(assets.iter().all(|(key, _)| !key.starts_with("/selftest.")));
+    }
+
     /// Runtime tanpa engine: semua `Rt::call` menghasilkan `belum_tersedia`.
     fn idle_rt() -> app_rt::Rt {
         app_rt::Rt {
@@ -344,7 +364,7 @@ mod tests {
                 cmd: cmd.into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().unwrap(),
+                url: webview.url().unwrap(),
                 body: tauri::ipc::InvokeBody::Json(args),
                 headers: Default::default(),
                 invoke_key: tauri::test::INVOKE_KEY.to_string(),
@@ -515,6 +535,8 @@ mod tests {
                 "os_permissions_request",
                 json!({ "which": "accessibility" }),
             ),
+            ("app_reveal_location", json!({})),
+            ("app_relaunch", json!({})),
             ("pairing_open", json!({})),
             ("pairing_close", json!({})),
             ("pair_with", json!({ "endpoint": ip })),
@@ -548,7 +570,10 @@ mod tests {
             ("broadcast_stop", json!({})),
             ("clipboard_send", json!({ "peer": peer })),
             ("clipboard_pause", json!({ "on": true })),
-            ("files_send", json!({ "peer": peer, "paths": ["/tmp/a"] })),
+            (
+                "files_send",
+                json!({ "peer": peer, "paths": [std::env::temp_dir().join("a")] }),
+            ),
             (
                 "transfer_answer",
                 json!({ "offer": "22".repeat(16), "accept": true }),
@@ -565,17 +590,20 @@ mod tests {
             ("settings_get", json!({})),
             (
                 "settings_set",
-                json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::secure_defaults("Uji", 24832, "/tmp/r".into())).unwrap() }),
+                json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::secure_defaults("Uji", 24832, std::env::temp_dir().join("r"))).unwrap() }),
             ),
             ("pick_receive_dir", json!({})),
         ];
-        assert_eq!(cases.len(), 34);
+        assert_eq!(cases.len(), 36);
         for (cmd, args) in cases {
             if cmd.starts_with("os_permissions_") {
                 continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine
             }
-            if cmd == "pick_receive_dir" {
-                continue; // memanggil dialog native (plugin tidak dipasang di runtime tiruan)
+            if matches!(
+                cmd,
+                "pick_receive_dir" | "app_reveal_location" | "app_relaunch"
+            ) {
+                continue; // memanggil dialog/aksi OS atau AppHandle di luar runtime tiruan
             }
             assert_eq!(call(cmd, args).unwrap_err(), not_available(), "{cmd}");
         }

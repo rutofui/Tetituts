@@ -148,7 +148,7 @@
     "role": "controller",
     "feature": "capture",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -156,7 +156,7 @@
     "role": "controller",
     "feature": "capture",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -172,7 +172,7 @@
     "role": "target",
     "feature": "inject",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -180,7 +180,7 @@
     "role": "target",
     "feature": "inject",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -196,7 +196,7 @@
     "role": "both",
     "feature": "clipboard_text",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -204,7 +204,7 @@
     "role": "both",
     "feature": "clipboard_text",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -220,7 +220,7 @@
     "role": "both",
     "feature": "clipboard_files",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -228,7 +228,7 @@
     "role": "both",
     "feature": "clipboard_files",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -244,7 +244,7 @@
     "role": "both",
     "feature": "file_transfer",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -252,7 +252,7 @@
     "role": "both",
     "feature": "file_transfer",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -268,7 +268,7 @@
     "role": "controller",
     "feature": "broadcast",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -276,7 +276,7 @@
     "role": "controller",
     "feature": "broadcast",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -700,7 +700,7 @@
     "role": "both",
     "feature": "drop_zone",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {
@@ -708,7 +708,7 @@
     "role": "both",
     "feature": "drop_zone",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
+    "code_status": "aplikasi-terkompilasi",
     "gate_status": "menunggu-gerbang"
   },
   {

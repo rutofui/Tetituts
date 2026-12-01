@@ -510,7 +510,9 @@ impl Decoder {
                     dy: clamp_i32(raw.dy),
                 }));
                 if !suppress {
-                    out(Out::Pointer(raw.x.round() as i32, raw.y.round() as i32));
+                    // Koordinat monitor memakai batas kanan/bawah eksklusif. Titik
+                    // pecahan sebelum batas tetap termasuk sel di sebelah dalam.
+                    out(Out::Pointer(raw.x.floor() as i32, raw.y.floor() as i32));
                 }
             }
             22 => {
@@ -1487,7 +1489,7 @@ mod input_tests {
             run_decode(mv, &c, false, &mut Decoder::default()),
             vec![
                 Out::Input(Input::Motion { dx: 3, dy: -2 }),
-                Out::Pointer(10, 21)
+                Out::Pointer(10, 20)
             ]
         );
         assert_eq!(
@@ -1516,6 +1518,26 @@ mod input_tests {
                 dy: i32::MIN
             })]
         );
+    }
+
+    #[test]
+    fn input_pointer_stays_inside_the_monitor_at_fractional_edges() {
+        let chord = Chord::default();
+        let mut decoder = Decoder::default();
+        for (x, y, cell) in [(1439.75, 899.75, (1439, 899)), (-0.25, -0.25, (-1, -1))] {
+            let motion = Raw {
+                kind: 5,
+                dx: 1,
+                dy: 1,
+                x,
+                y,
+                ..Raw::default()
+            };
+            assert_eq!(
+                run_decode(motion, &chord, false, &mut decoder).last(),
+                Some(&Out::Pointer(cell.0, cell.1))
+            );
+        }
     }
 
     #[test]

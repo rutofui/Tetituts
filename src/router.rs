@@ -163,6 +163,11 @@ pub enum RouterOut {
         peer: DeviceId,
         input: Input,
     },
+    /// Posisi awal lease Focus dikirim meski gerakan berikutnya sudah antre.
+    SendEntry {
+        peer: DeviceId,
+        input: Input,
+    },
     EndLease {
         peer: DeviceId,
         req: u64,
@@ -172,8 +177,8 @@ pub enum RouterOut {
         rev: u32,
         barriers: Vec<Barrier>,
     },
-    /// = `CaptureControl::release(activation, at)`. Pada sumber `pointer_observe`
-    /// selalu didahului `SetCapture(Observe)`.
+    /// = `CaptureControl::release(activation, at)`, yang memulihkan input lokal
+    /// dan menempatkan kursor bila koordinat tujuan tersedia.
     Release {
         activation: Option<u64>,
         at: Option<(i32, i32)>,
@@ -352,6 +357,7 @@ struct Remote {
     peer: DeviceId,
     req: u64,
     cursor: Pt,
+    entered_at: Instant,
     /// kontrol asli -> kontrol yang dikirim (setelah tukar Ctrl/Cmd), untuk
     /// Down yang benar-benar terkirim ke peer ini.
     sent: BTreeMap<Control, Control>,
@@ -946,6 +952,12 @@ impl Router {
         out: &mut Vec<RouterOut>,
     ) {
         match c {
+            // Gerak saat menunggu lease masih menggerakkan kursor lokal. Bila
+            // terlambat keluar dari antrean, jangan terapkan lagi di layar tujuan.
+            Captured::Input {
+                input: Input::Motion { .. },
+                at,
+            } if matches!(&self.state, State::Remote(remote) if at < remote.entered_at) => {}
             Captured::Input { input, .. } => self.on_input(input, now, held, out),
             Captured::Pointer { x, y, .. } => self.on_pointer(x, y, now, held, out),
             Captured::Activated {
@@ -1283,7 +1295,23 @@ impl Router {
         sides.sort_by_key(|(mag, _)| std::cmp::Reverse(*mag));
         let peer_hex = hexid::encode(&r.peer);
         for (_, side) in sides {
-            let pos = along(side, clamped);
+            let pos = if contains(&rect, r.cursor) {
+                let (start, end, boundary) = match side {
+                    Side::Left => (r.cursor.0, new.0, rect.x),
+                    Side::Right => (r.cursor.0, new.0, rect.x + rect.width),
+                    Side::Top => (r.cursor.1, new.1, rect.y),
+                    Side::Bottom => (r.cursor.1, new.1, rect.y + rect.height),
+                };
+                // Ambil koordinat saat gerak menyentuh tepi bersama. Ujung gerak
+                // diagonal sudah dapat berada di luar bagian tepi yang terhubung.
+                let distance = i128::from(start.abs_diff(end));
+                let progress = i128::from(start.abs_diff(boundary));
+                let from = i128::from(along(side, r.cursor));
+                let delta = i128::from(along(side, new)) - from;
+                (from + (delta * progress).div_euclid(distance)) as i64
+            } else {
+                along(side, clamped)
+            };
             let found = self.edges.iter().find(|e| {
                 let seg = e.edge.segment();
                 e.src_dev == peer_hex
@@ -1438,7 +1466,6 @@ impl Router {
                 }
                 Method::Observe => {
                     if was_suppress {
-                        out.push(RouterOut::SetCapture(CaptureMode::Observe));
                         out.push(RouterOut::Release {
                             activation: None,
                             at,
@@ -1471,6 +1498,7 @@ impl Router {
         to: DeviceId,
         cursor: Pt,
         req: u64,
+        now: Instant,
         out: &mut Vec<RouterOut>,
     ) -> State {
         let surfaces = self.peer_surfaces(to);
@@ -1488,7 +1516,7 @@ impl Router {
         if self.peers.get(&to).is_none_or(|p| p.pointer_absolute) {
             if let Some(s) = surfaces.iter().find(|s| contains(&s.rect, cursor)) {
                 let (x, y) = norm_in(&s.rect, cursor);
-                out.push(RouterOut::Send {
+                out.push(RouterOut::SendEntry {
                     peer: to,
                     input: Input::MoveTo {
                         monitor: s.index,
@@ -1502,6 +1530,7 @@ impl Router {
             peer: to,
             req,
             cursor,
+            entered_at: now,
             sent: BTreeMap::new(),
         })
     }
@@ -1581,7 +1610,7 @@ impl Router {
             } => {
                 if granted {
                     if !self.blocked_visible(held) {
-                        return self.enter_remote(to, cursor, req, out);
+                        return self.enter_remote(to, cursor, req, now, out);
                     }
                     if now >= deadline {
                         // Lease sudah ada di tujuan: akhiri, jangan `Suppress`.
@@ -1652,7 +1681,7 @@ impl Router {
                                         deadline,
                                     })
                                 } else {
-                                    self.enter_remote(to, cursor, req, out)
+                                    self.enter_remote(to, cursor, req, now, out)
                                 }
                             }
                             LeaseEvent::Denied(_) | LeaseEvent::Ended(_) | LeaseEvent::Expired => {
@@ -2604,7 +2633,9 @@ mod tests {
     fn sends(out: &[RouterOut]) -> Vec<(DeviceId, Input)> {
         out.iter()
             .filter_map(|o| match o {
-                RouterOut::Send { peer, input } => Some((*peer, *input)),
+                RouterOut::Send { peer, input } | RouterOut::SendEntry { peer, input } => {
+                    Some((*peer, *input))
+                }
                 _ => None,
             })
             .collect()
@@ -2690,6 +2721,7 @@ mod tests {
         let out = rig.lease(B, req[0].1, LeaseEvent::Granted);
         assert_eq!(captures(&out), [CaptureMode::Suppress]);
         assert_eq!(focus_changes(&out), [FocusView::Peer(B)]);
+        assert!(matches!(out.last(), Some(RouterOut::SendEntry { .. })));
         // Titik masuk: x=0 di B, baris 500 dinormalisasi.
         assert_eq!(
             sends(&out),
@@ -2705,6 +2737,32 @@ mod tests {
         assert_eq!(rig.r.capture_mode(), CaptureMode::Suppress);
         assert_eq!(rig.r.focus(), FocusView::Peer(B));
         assert_eq!(rig.r.next_deadline(), None);
+    }
+
+    #[test]
+    fn delayed_local_motion_does_not_move_the_new_remote_cursor() {
+        let mut rig = Rig::observe();
+        let req = requests(&rig.push_right(500))[0].1;
+        let observed_at = rig.now;
+        rig.advance(10);
+        rig.lease(B, req, LeaseEvent::Granted);
+
+        assert!(sends(&rig.send(RouterIn::Captured(Captured::Input {
+            input: Input::Motion { dx: 900, dy: 0 },
+            at: observed_at,
+        })))
+        .is_empty());
+        assert_eq!(
+            sends(&rig.input(Input::Motion { dx: 1, dy: 0 })),
+            [(
+                B,
+                Input::MoveTo {
+                    monitor: 0,
+                    x: normalize(1, 1920),
+                    y: normalize(500, 1080),
+                },
+            )],
+        );
     }
 
     #[test]
@@ -2840,10 +2898,10 @@ mod tests {
         rig.input(Input::Down(KEY_A));
         // B-kiri = batas ke A: gerak ke kiri dari x=0 melintas balik.
         let out = rig.input(Input::Motion { dx: -3, dy: 0 });
-        // Tuts terkirim dilepas dulu, lalu EndLease, lalu capture/release.
+        // Tuts terkirim dilepas dulu, lalu EndLease dan Release.
         assert_eq!(sends(&out), [(B, Input::Up(KEY_A))]);
         assert_eq!(ends(&out), [(B, req)]);
-        assert_eq!(captures(&out), [CaptureMode::Observe]);
+        assert!(captures(&out).is_empty());
         // Titik masuk di A: x paling kanan (1919) + offset OS 100, y = 500 + 50.
         assert_eq!(releases(&out), [(None, Some((100 + 1919, 50 + 500)))]);
         assert_eq!(focus_changes(&out), [FocusView::Local]);
@@ -2858,10 +2916,42 @@ mod tests {
                 _ => "other",
             })
             .collect();
-        assert_eq!(kinds, ["send", "end", "cap", "rel", "focus"]);
+        assert_eq!(kinds, ["send", "end", "rel", "focus"]);
         assert_eq!(rig.r.capture_mode(), CaptureMode::Observe);
         // Tepi menekan lagi segera: butuh menjauh dulu (histeresis).
         assert!(requests(&rig.input(Input::Motion { dx: 5, dy: 0 })).is_empty());
+    }
+
+    #[test]
+    fn manual_focus_returns_through_a_partial_edge_at_the_crossing_position() {
+        let a = mon(A, "a0", 0, 597, 1280, 800);
+        let b = mon(B, "b0", -2048, 447, 2048, 1152);
+        let mut rig = Rig::with(
+            SourceCaps {
+                pointer_observe: true,
+                barriers: false,
+            },
+            RouterIn::LayoutApplied {
+                geometry: Geometry::new(vec![a, b]).unwrap(),
+                local_monitors: vec![info("a0", 0, 0, 1280, 800, true)],
+                peer_monitors: BTreeMap::from([(B, vec![info("b0", 0, 0, 2048, 1152, true)])]),
+            },
+        );
+        let req = requests(&rig.send(RouterIn::Focus(FocusTarget::Peer(B))))[0].1;
+        rig.lease(B, req, LeaseEvent::Granted);
+        rig.input(Input::Motion { dx: 974, dy: -453 }); // (-50, 570)
+
+        // Ujung gerak ada di y=610, tetapi lintasan keluar pada y=590, di luar rute.
+        let out = rig.input(Input::Motion { dx: 100, dy: 40 });
+        assert!(ends(&out).is_empty());
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+        rig.input(Input::Motion { dx: -49, dy: 10 }); // (-50, 620)
+
+        // Lintasan menyentuh tepi bersama pada y=600, walau ujung gerak ada di y=580.
+        let out = rig.input(Input::Motion { dx: 100, dy: -40 });
+        assert_eq!(ends(&out), [(B, req)]);
+        assert_eq!(releases(&out), [(None, Some((0, 3)))]);
+        assert_eq!(focus_changes(&out), [FocusView::Local]);
     }
 
     #[test]
@@ -2923,7 +3013,7 @@ mod tests {
         assert_eq!(rc[0].0, C);
         // Granted tidak tiba: kembali lokal dengan Release, EndLease tidak perlu.
         let out = rig.advance(500);
-        assert_eq!(captures(&out), [CaptureMode::Observe]);
+        assert!(captures(&out).is_empty());
         assert_eq!(releases(&out).len(), 1);
         assert_eq!(rig.r.focus(), FocusView::Local);
         let late = rig.lease(C, rc[0].1, LeaseEvent::Granted);
@@ -3023,7 +3113,7 @@ mod tests {
         assert!(s.contains(&(B, Input::Up(LCTRL))));
         assert!(s.contains(&(B, Input::Up(Control::Button(1)))));
         assert_eq!(ends(&out), [(B, req)]);
-        assert_eq!(captures(&out), [CaptureMode::Observe]);
+        assert!(captures(&out).is_empty());
         assert_eq!(focus_changes(&out), [FocusView::Local]);
         // Posisi Release = titik berangkat (tepi kanan A, baris 500).
         assert_eq!(releases(&out), [(None, Some((100 + 1919, 50 + 500)))]);
@@ -3080,14 +3170,14 @@ mod tests {
             let out = rig.lease(B, req, event);
             assert!(sends(&out).is_empty());
             assert!(ends(&out).is_empty());
-            assert_eq!(captures(&out), [CaptureMode::Observe]);
+            assert_eq!(releases(&out).len(), 1);
             assert_eq!(focus_changes(&out), [FocusView::Local]);
         }
         let mut rig = Rig::observe();
         rig.enter_b(500);
         let out = rig.send(RouterIn::PeerOffline { peer: B });
         assert!(sends(&out).is_empty() && ends(&out).is_empty());
-        assert_eq!(captures(&out), [CaptureMode::Observe]);
+        assert_eq!(releases(&out).len(), 1);
         assert_eq!(rig.r.focus(), FocusView::Local);
         // Tujuan yang sudah offline tidak bisa dipilih.
         let out = rig.send(RouterIn::Focus(FocusTarget::Peer(B)));
@@ -3607,7 +3697,7 @@ mod tests {
         assert_eq!(queue_b.try_recv(), Ok(Input::Down(KEY_A)));
         // Anggota terakhir habis: kembali lokal.
         let out = rig.lease(B, reqs[0], LeaseEvent::Expired);
-        assert_eq!(captures(&out), [CaptureMode::Observe]);
+        assert_eq!(releases(&out).len(), 1);
         assert_eq!(rig.r.focus(), FocusView::Local);
         assert_eq!(queue_b.try_recv(), Err(TryRecvError::Disconnected));
     }
@@ -3757,7 +3847,7 @@ mod tests {
         let e = ends(&out);
         assert_eq!(e.len(), 2);
         assert!(e.contains(&(B, reqs[0])) && e.contains(&(C, reqs[1])));
-        assert_eq!(captures(&out), [CaptureMode::Observe]);
+        assert_eq!(releases(&out).len(), 1);
         assert_eq!(focus_changes(&out), [FocusView::Local]);
         // Up dari modifier sampai ke antrean (pekerja menguras), lalu tertutup.
         assert_eq!(queue_b.try_recv(), Ok(Input::Up(LCTRL)));

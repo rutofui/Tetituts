@@ -7,6 +7,8 @@
     "set_controller",
     "os_permissions_status",
     "os_permissions_request",
+    "app_reveal_location",
+    "app_relaunch",
     "pairing_open",
     "pairing_close",
     "pair_with",

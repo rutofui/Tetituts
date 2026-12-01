@@ -1,0 +1,487 @@
+//! Tes integrasi sinkronisasi tata letak otomatis & smart routing + pemulihan capture macOS.
+#![cfg(feature = "net")]
+
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tetituts::engine::api::{
+    EngineCommand as Cmd, EngineConfig, EngineEvent, LayoutDoc, LayoutSyncMeta, Reply,
+};
+use tetituts::engine::net::{BindMode, NetTuning};
+use tetituts::engine::{start_with, EngineEnv};
+use tetituts::identity::Identity;
+use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
+use tetituts::ports::{
+    Adapters, Barrier, CaptureControl, CaptureMode, Captured, Chord, InputSource, OsPermissions,
+    PermKind, PermState, PermStatus, SourceCaps,
+};
+use tetituts::proto::{DeviceId, Perms};
+use tetituts::testkit::misc::monitor;
+use tetituts::testkit::net::*;
+use tetituts::testkit::{ManualClock, ManualSession, MemoryClipboard, NoPower, RecordingSink};
+
+const WAIT: Duration = Duration::from_secs(6);
+const QUIET: Duration = Duration::from_millis(300);
+
+fn control() -> Perms {
+    Perms {
+        control: true,
+        ..Perms::default()
+    }
+}
+
+type CanonDev = (DeviceId, i32, i32, Vec<(String, i32, i32, u32, u32)>);
+
+struct CanonLayout {
+    devs: Vec<CanonDev>,
+    routes: usize,
+    conflicts: usize,
+    sync: Option<LayoutSyncMeta>,
+}
+
+fn canonical(peer: &TestPeer) -> CanonLayout {
+    let Reply::Layout {
+        doc,
+        routes,
+        conflicts,
+        ..
+    } = peer.call_ok(Cmd::GetLayout)
+    else {
+        panic!("expected Reply::Layout");
+    };
+    let mut devs: Vec<CanonDev> = doc
+        .devices
+        .into_iter()
+        .map(|d| {
+            let mons = d
+                .monitors
+                .into_iter()
+                .map(|m| (m.id, m.x, m.y, m.w, m.h))
+                .collect();
+            (d.device.resolve(peer.id), d.x, d.y, mons)
+        })
+        .collect();
+    devs.sort_by_key(|d| d.0);
+    CanonLayout {
+        devs,
+        routes: routes.len(),
+        conflicts: conflicts.len(),
+        sync: doc.sync,
+    }
+}
+
+fn never(window: Duration, mut cond: impl FnMut() -> bool) -> bool {
+    !poll_until(window, &mut cond)
+}
+
+#[test]
+fn initial_auto_placement_and_sync_between_two_devices() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+
+    assert!(
+        poll_until(WAIT, || {
+            let ca = canonical(&a);
+            let cb = canonical(&b);
+            ca.devs.len() == 2
+                && cb.devs.len() == 2
+                && ca.conflicts == 0
+                && cb.conflicts == 0
+                && ca.routes >= 1
+                && cb.routes >= 1
+                && ca.devs == cb.devs
+                && ca.sync.as_ref().is_some_and(|s| s.auto)
+                && cb.sync == ca.sync
+        }),
+        "A dan B harus otomatis menyusun & menyinkronkan tata letak"
+    );
+
+    let baseline = canonical(&a).devs;
+    assert!(never(QUIET, || canonical(&a).devs != baseline
+        || canonical(&b).devs != baseline));
+}
+
+#[test]
+fn manual_apply_layout_syncs_bidirectionally() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+
+    assert!(poll_until(WAIT, || {
+        let ca = canonical(&a);
+        let cb = canonical(&b);
+        ca.devs.len() == 2 && ca.devs == cb.devs
+    }));
+
+    // A menerapkan tata letak eksplisit: B di KIRI A.
+    let doc_left = LayoutDoc {
+        devices: vec![
+            LayoutDevice {
+                device: DeviceRef::SelfDevice,
+                x: 0,
+                y: 0,
+                monitors: vec![LayoutMonitor {
+                    id: "m0".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            },
+            LayoutDevice {
+                device: DeviceRef::Peer(b.id),
+                x: -1920,
+                y: 0,
+                monitors: vec![LayoutMonitor {
+                    id: "m0".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            },
+        ],
+        ..LayoutDoc::empty()
+    };
+    a.call_ok(Cmd::ApplyLayout(doc_left));
+
+    assert!(
+        poll_until(WAIT, || {
+            let ca = canonical(&a);
+            let cb = canonical(&b);
+            let b_entry = cb.devs.iter().find(|d| d.0 == b.id);
+            let a_entry = cb.devs.iter().find(|d| d.0 == a.id);
+            ca.devs == cb.devs
+                && cb.conflicts == 0
+                && cb.sync.as_ref().is_some_and(|s| !s.auto)
+                && b_entry.is_some_and(|d| d.1 == -1920 && d.2 == 0)
+                && a_entry.is_some_and(|d| d.1 == 0 && d.2 == 0)
+        }),
+        "ApplyLayout dari A harus tersinkron ke B"
+    );
+
+    // Sekarang B memindahkan A ke ATAS B dan menerapkan dari sisi B.
+    let rev_before = canonical(&b).sync.map_or(0, |s| s.revision);
+    let doc_above = LayoutDoc {
+        devices: vec![
+            LayoutDevice {
+                device: DeviceRef::SelfDevice,
+                x: 0,
+                y: 0,
+                monitors: vec![LayoutMonitor {
+                    id: "m0".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            },
+            LayoutDevice {
+                device: DeviceRef::Peer(a.id),
+                x: 0,
+                y: -1080,
+                monitors: vec![LayoutMonitor {
+                    id: "m0".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            },
+        ],
+        ..LayoutDoc::empty()
+    };
+    b.call_ok(Cmd::ApplyLayout(doc_above));
+
+    assert!(
+        poll_until(WAIT, || {
+            let ca = canonical(&a);
+            let cb = canonical(&b);
+            let a_entry = ca.devs.iter().find(|d| d.0 == a.id);
+            let b_entry = ca.devs.iter().find(|d| d.0 == b.id);
+            ca.devs == cb.devs
+                && ca.conflicts == 0
+                && ca.sync.as_ref().is_some_and(|s| !s.auto && s.revision > rev_before)
+                && a_entry.is_some_and(|d| d.1 == 0 && d.2 == -1080)
+                && b_entry.is_some_and(|d| d.1 == 0 && d.2 == 0)
+        }),
+        "ApplyLayout dari B harus tersinkron balik ke A"
+    );
+}
+
+#[test]
+fn star_topology_three_devices_converge_without_loop() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    let c = TestPeer::new("C");
+
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+    pair(&b, &c, control(), true);
+    wait_session(&b, &c);
+
+    assert!(
+        poll_until(Duration::from_secs(8), || {
+            let ca = canonical(&a);
+            let cb = canonical(&b);
+            let cc = canonical(&c);
+            ca.devs.len() == 3
+                && cb.devs.len() == 3
+                && cc.devs.len() == 3
+                && ca.conflicts == 0
+                && cb.conflicts == 0
+                && cc.conflicts == 0
+                && cb.routes >= 2
+                && ca.devs == cb.devs
+                && cb.devs == cc.devs
+        }),
+        "3 perangkat dalam topologi bintang A-B-C harus konvergen tanpa konflik"
+    );
+
+    let settled = canonical(&b).devs;
+    assert!(never(QUIET, || {
+        canonical(&a).devs != settled
+            || canonical(&b).devs != settled
+            || canonical(&c).devs != settled
+    }));
+}
+
+#[test]
+fn monitor_change_triggers_smart_reflow_and_sync() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+
+    assert!(poll_until(WAIT, || {
+        let ca = canonical(&a);
+        let cb = canonical(&b);
+        ca.devs.len() == 2 && ca.devs == cb.devs
+    }));
+
+    // Atur tata letak deterministik: A di (0, 0), B di (1920, 0) tepat di kanan A.
+    let initial = LayoutDoc {
+        devices: vec![
+            LayoutDevice {
+                device: DeviceRef::SelfDevice,
+                x: 0,
+                y: 0,
+                monitors: vec![LayoutMonitor {
+                    id: "m0".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            },
+            LayoutDevice {
+                device: DeviceRef::Peer(b.id),
+                x: 1920,
+                y: 0,
+                monitors: vec![LayoutMonitor {
+                    id: "m0".into(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            },
+        ],
+        ..LayoutDoc::empty()
+    };
+    a.call_ok(Cmd::ApplyLayout(initial));
+    assert!(poll_until(WAIT, || canonical(&b).devs == canonical(&a).devs));
+
+    // Monitor A melebar menjadi 2560x1440: B harus bergeser ke x=2560 tanpa bertumpuk, dan tersinkron ke B.
+    a.monitors.set(vec![monitor("m0", 0, 0, 2560, 1440, true)]);
+
+    assert!(
+        poll_until(WAIT, || {
+            let ca = canonical(&a);
+            let cb = canonical(&b);
+            let a_at_b = cb.devs.iter().find(|d| d.0 == a.id);
+            let b_at_b = cb.devs.iter().find(|d| d.0 == b.id);
+            ca.conflicts == 0
+                && cb.conflicts == 0
+                && ca.routes >= 1
+                && cb.routes >= 1
+                && ca.devs == cb.devs
+                && a_at_b.is_some_and(|d| d.3.first().is_some_and(|m| m.3 == 2560 && m.4 == 1440))
+                && b_at_b.is_some_and(|d| d.1 == 2560)
+        }),
+        "perubahan resolusi A harus menggeser B secara cerdas dan tersinkron ke B"
+    );
+}
+
+struct TogglePerms {
+    granted: Arc<AtomicBool>,
+}
+
+impl OsPermissions for TogglePerms {
+    fn status(&self) -> PermStatus {
+        if self.granted.load(Ordering::Acquire) {
+            PermStatus::uniform(PermState::Granted)
+        } else {
+            PermStatus {
+                post_events: PermState::Granted,
+                listen_events: PermState::Denied,
+                accessibility: PermState::Granted,
+                local_network: PermState::Granted,
+                bluetooth: PermState::Granted,
+                pasteboard: PermState::Granted,
+            }
+        }
+    }
+
+    fn request(&self, _which: PermKind) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct DummyCapCtrl;
+
+impl CaptureControl for DummyCapCtrl {
+    fn set_mode(&self, _mode: CaptureMode) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_barriers(&self, _rev: u32, _barriers: &[Barrier]) -> io::Result<()> {
+        Ok(())
+    }
+    fn release(&self, _activation: Option<u64>, _at: Option<(i32, i32)>) -> io::Result<()> {
+        Ok(())
+    }
+    fn warp(&self, _x: i32, _y: i32) -> io::Result<()> {
+        Ok(())
+    }
+    fn any_held(&self) -> io::Result<bool> {
+        Ok(false)
+    }
+    fn set_chord(&self, _chord: &Chord) -> io::Result<()> {
+        Ok(())
+    }
+    fn set_watchdog(&self, _max: Option<Duration>) -> io::Result<()> {
+        Ok(())
+    }
+    fn stop(self: Box<Self>) {}
+}
+
+struct RecoverableSource {
+    granted: Arc<AtomicBool>,
+    starts: Arc<AtomicU32>,
+    _tx_keep: Mutex<Option<SyncSender<Captured>>>,
+}
+
+impl InputSource for RecoverableSource {
+    fn caps(&self) -> SourceCaps {
+        SourceCaps {
+            pointer_observe: true,
+            barriers: false,
+        }
+    }
+
+    fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
+        self.starts.fetch_add(1, Ordering::AcqRel);
+        if !self.granted.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "input monitoring denied",
+            ));
+        }
+        *self._tx_keep.lock().unwrap() = Some(events);
+        Ok(Box::new(DummyCapCtrl))
+    }
+}
+
+fn next_matching(rx: &Receiver<EngineEvent>, mut pred: impl FnMut(&EngineEvent) -> bool) -> bool {
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(200)) {
+            if pred(&ev) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[test]
+fn capture_start_failed_permission_denied_auto_recovers_on_grant() {
+    let granted = Arc::new(AtomicBool::new(false));
+    let starts = Arc::new(AtomicU32::new(0));
+    let clock = Arc::new(ManualClock::new());
+
+    let adapters = Adapters {
+        sink: Box::new(RecordingSink::new()),
+        source: Box::new(RecoverableSource {
+            granted: granted.clone(),
+            starts: starts.clone(),
+            _tx_keep: Mutex::new(None),
+        }),
+        monitors: Box::new(tetituts::testkit::FixedMonitors::single()),
+        clipboard: Box::new(MemoryClipboard::new()),
+        session: Box::new(ManualSession::new()),
+        permissions: Box::new(TogglePerms {
+            granted: granted.clone(),
+        }),
+        power: Box::new(NoPower),
+        ble: None,
+    };
+
+    let mut cfg = EngineConfig::new(
+        "MacBook",
+        0,
+        "perm-recover",
+        std::env::temp_dir().join("tetituts-perm-test-r"),
+        std::env::temp_dir().join("tetituts-perm-test-c"),
+    );
+    cfg.controller = true;
+    let env = EngineEnv {
+        clock: clock.clone(),
+        net: NetTuning {
+            bind: BindMode::Loopback,
+            advertise: false,
+            tailscale_auto: None,
+            ..NetTuning::default()
+        },
+        ..EngineEnv::default()
+    };
+
+    let (handle, rx) = start_with(
+        cfg,
+        Identity::generate().expect("id"),
+        adapters,
+        Box::new(MemoryStore::default()),
+        env,
+    )
+    .expect("start_with");
+
+    assert!(
+        next_matching(&rx, |ev| matches!(
+            ev,
+            EngineEvent::Notice { code, message }
+                if *code == "capture_berhenti" && message.contains("Pemantauan Input")
+        )),
+        "kegagalan izin saat start harus memunculkan notice ramah pengguna"
+    );
+    assert!(starts.load(Ordering::Acquire) >= 1);
+    let before_grant = starts.load(Ordering::Acquire);
+
+    // Pengguna mengaktifkan izin di Pengaturan Sistem; polling OS otomatis memulai ulang capture.
+    granted.store(true, Ordering::Release);
+    clock.advance(Duration::from_secs(3));
+
+    assert!(
+        poll_until(WAIT, || {
+            clock.advance(Duration::from_millis(200));
+            starts.load(Ordering::Acquire) > before_grant
+        }),
+        "capture harus pulih dan dicoba ulang otomatis saat izin Pemantauan Input diberikan"
+    );
+
+    let _ = handle.call(Cmd::Shutdown);
+}

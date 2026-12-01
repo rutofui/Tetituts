@@ -222,7 +222,11 @@ fn held_mods_mask() -> u8 {
 
 // ------------------------------------------------------------ utas capture
 
-type Cmd = (CaptureMode, mpsc::Sender<io::Result<()>>);
+struct Cmd {
+    mode: CaptureMode,
+    at: Option<(i32, i32)>,
+    ack: mpsc::Sender<io::Result<()>>,
+}
 
 struct Engine {
     hooks: Option<Hooks>,
@@ -255,30 +259,34 @@ impl Engine {
         })
     }
 
-    fn enter_observe(&mut self) -> io::Result<()> {
-        ctx(|c| {
+    fn enter_observe(&mut self, at: Option<(i32, i32)>) -> io::Result<()> {
+        let cursor = ctx(|c| {
             c.core.enter_observe(Instant::now());
             c.core.take_restore();
-            c.cursor.take();
-        })
+            c.cursor.take()
+        })?;
+        // Kursor tetap tersembunyi sampai warp selesai, lalu selalu dipulihkan.
+        let result = at.map_or(Ok(()), |(x, y)| cursor::warp_logical(x, y));
+        drop(cursor);
+        result
     }
 
-    fn apply(&mut self, mode: CaptureMode) -> io::Result<()> {
+    fn apply(&mut self, mode: CaptureMode, at: Option<(i32, i32)>) -> io::Result<()> {
         match mode {
             CaptureMode::Suppress => self.enter_suppress(),
-            CaptureMode::Observe => self.enter_observe(),
+            CaptureMode::Observe => self.enter_observe(at),
         }
     }
 
     /// `WM_APP`: perintah `set_mode` dan pemulihan kursor sesudah penurunan otomatis.
     fn on_wake(&mut self) {
-        while let Ok((mode, ack)) = self.cmds.try_recv() {
-            let r = self.apply(mode);
+        while let Ok(Cmd { mode, at, ack }) = self.cmds.try_recv() {
+            let r = self.apply(mode, at);
             let ok = r.is_ok();
             let sent = ack.send(r).is_ok();
             if mode == CaptureMode::Suppress && ok && !sent {
                 // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: gagal-terbuka (D-20).
-                let _ = self.enter_observe();
+                let _ = self.enter_observe(None);
             }
         }
         let _ = ctx(|c| {
@@ -533,6 +541,50 @@ impl Control {
         }
         cursor::restore_system_cursors(); // jaring pengaman setelah utas capture selesai
     }
+
+    fn command(&self, mode: CaptureMode, at: Option<(i32, i32)>) -> io::Result<()> {
+        // Utas sudah berhenti: input lokal sudah dipulihkan. Bila perlu, warp langsung.
+        let gone = || match mode {
+            CaptureMode::Observe => at.map_or(Ok(()), |(x, y)| cursor::warp_logical(x, y)),
+            CaptureMode::Suppress => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "capture sudah berhenti",
+            )),
+        };
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.finished.load(Ordering::Acquire)
+            || lock(&self.cmds)
+                .send(Cmd {
+                    mode,
+                    at,
+                    ack: ack_tx,
+                })
+                .is_err()
+        {
+            return gone();
+        }
+        self.wake();
+        match ack_rx.recv_timeout(ACK_TIMEOUT) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Disconnected) => gone(),
+            Err(RecvTimeoutError::Timeout) => {
+                if mode == CaptureMode::Suppress {
+                    // Jawaban bisa tiba sesudah kita menyerah: antrekan Observe tanpa menunggu.
+                    let (ack, _) = mpsc::channel();
+                    let _ = lock(&self.cmds).send(Cmd {
+                        mode: CaptureMode::Observe,
+                        at: None,
+                        ack,
+                    });
+                    self.wake();
+                }
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "utas capture tidak menjawab set_mode",
+                ))
+            }
+        }
+    }
 }
 
 impl Drop for Control {
@@ -543,35 +595,7 @@ impl Drop for Control {
 
 impl CaptureControl for Control {
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
-        // Utas sudah berhenti: input lokal sudah dipulihkan, jadi `Observe` idempoten `Ok`.
-        let gone = || match mode {
-            CaptureMode::Observe => Ok(()),
-            CaptureMode::Suppress => Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "capture sudah berhenti",
-            )),
-        };
-        let (ack_tx, ack_rx) = mpsc::channel();
-        if lock(&self.cmds).send((mode, ack_tx)).is_err() || self.finished.load(Ordering::Acquire) {
-            return gone();
-        }
-        self.wake();
-        match ack_rx.recv_timeout(ACK_TIMEOUT) {
-            Ok(r) => r,
-            Err(RecvTimeoutError::Disconnected) => gone(),
-            Err(RecvTimeoutError::Timeout) => {
-                if mode == CaptureMode::Suppress {
-                    // Jawaban bisa tiba sesudah kita menyerah: antrekan Observe tanpa menunggu.
-                    let (t, _) = mpsc::channel();
-                    let _ = lock(&self.cmds).send((CaptureMode::Observe, t));
-                    self.wake();
-                }
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "utas capture tidak menjawab set_mode",
-                ))
-            }
-        }
+        self.command(mode, None)
     }
 
     fn set_barriers(&self, _rev: u32, _barriers: &[Barrier]) -> io::Result<()> {
@@ -582,13 +606,7 @@ impl CaptureControl for Control {
         if activation.is_some() {
             return Ok(()); // tanpa aktivasi di backend ini: pelepasan lama diabaikan
         }
-        // Lokal dulu (hook berhenti menelan, kursor dipulihkan), baru warp; galat warp tidak
-        // fatal (kursor mendarat di tepi keluar; kosmetik).
-        self.set_mode(CaptureMode::Observe)?;
-        if let Some((x, y)) = at {
-            let _ = self.warp(x, y);
-        }
-        Ok(())
+        self.command(CaptureMode::Observe, at)
     }
 
     fn warp(&self, x: i32, y: i32) -> io::Result<()> {

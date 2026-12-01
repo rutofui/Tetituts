@@ -50,6 +50,8 @@ pub const MAX_LABEL_BYTES: usize = 63;
 pub const MAX_MONITOR_ID_BYTES: usize = 64;
 pub const MAX_MONITORS: usize = 32;
 pub const MAX_ROSTER: usize = 64;
+pub const MAX_LAYOUT_DEVICES: usize = MAX_ROSTER;
+pub const MAX_LAYOUT_UNPLACED_MONITORS: usize = MAX_LAYOUT_DEVICES * MAX_MONITORS;
 pub const MAX_IDENTIFY_LABELS: usize = MAX_MONITORS;
 /// Teks clipboard (sama dengan `clipboard::MAX_TEXT_BYTES`).
 pub const MAX_CLIP_TEXT_BYTES: usize = 1024 * 1024;
@@ -81,6 +83,7 @@ bitflags::bitflags! {
         const BROADCAST_TARGET = 1 << 7;
         const DRAG_SOURCE      = 1 << 8;
         const DRAG_TARGET      = 1 << 9;
+        const LAYOUT_SYNC      = 1 << 10;
     }
 }
 
@@ -255,6 +258,35 @@ pub enum CancelReason {
     Error,
 }
 
+/// Bentuk kawat `layout_doc::LayoutMonitor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutMonitorWire {
+    #[serde(deserialize_with = "bounded::monitor_id")]
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Bentuk kawat `layout_doc::LayoutDevice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutDeviceWire {
+    pub device: DeviceId,
+    pub x: i32,
+    pub y: i32,
+    #[serde(deserialize_with = "bounded::monitors")]
+    pub monitors: Vec<LayoutMonitorWire>,
+}
+
+/// Bentuk kawat `layout_doc::UnplacedMonitor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnplacedMonitorWire {
+    pub device: DeviceId,
+    #[serde(deserialize_with = "bounded::monitor_id")]
+    pub id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryOutcome {
@@ -403,6 +435,19 @@ pub enum Message {
         offer: OfferId,
         dropped: bool,
     },
+    /// Sinkronisasi tata letak antarsesi kendali (`Caps::LAYOUT_SYNC`).
+    LayoutSync {
+        revision: u64,
+        updated_at_ms: u64,
+        origin: DeviceId,
+        auto: bool,
+        #[serde(deserialize_with = "bounded::layout_devices")]
+        devices: Vec<LayoutDeviceWire>,
+        #[serde(deserialize_with = "bounded::layout_devices")]
+        unplaced: Vec<DeviceId>,
+        #[serde(deserialize_with = "bounded::layout_unplaced_monitors")]
+        unplaced_monitors: Vec<UnplacedMonitorWire>,
+    },
 }
 
 impl Message {
@@ -429,6 +474,7 @@ impl Message {
                 | Message::TransferOffer { .. }
                 | Message::TransferDone { .. }
                 | Message::Roster { .. }
+                | Message::LayoutSync { .. }
         )
     }
 
@@ -509,6 +555,34 @@ impl Message {
                     {
                         check_str("TransferDone.entries.renamed", r, MAX_RENAMED_BYTES)?;
                     }
+                }
+                Ok(())
+            }
+            Message::LayoutSync {
+                devices,
+                unplaced,
+                unplaced_monitors,
+                ..
+            } => {
+                check_len("LayoutSync.devices", devices.len(), MAX_LAYOUT_DEVICES)?;
+                for d in devices {
+                    check_len(
+                        "LayoutSync.devices.monitors",
+                        d.monitors.len(),
+                        MAX_MONITORS,
+                    )?;
+                    for m in &d.monitors {
+                        check_str("LayoutMonitorWire.id", &m.id, MAX_MONITOR_ID_BYTES)?;
+                    }
+                }
+                check_len("LayoutSync.unplaced", unplaced.len(), MAX_LAYOUT_DEVICES)?;
+                check_len(
+                    "LayoutSync.unplaced_monitors",
+                    unplaced_monitors.len(),
+                    MAX_LAYOUT_UNPLACED_MONITORS,
+                )?;
+                for um in unplaced_monitors {
+                    check_str("UnplacedMonitorWire.id", &um.id, MAX_MONITOR_ID_BYTES)?;
                 }
                 Ok(())
             }
@@ -761,6 +835,8 @@ pub mod bounded {
     vec_fns! {
         monitors = MAX_MONITORS,
         roster = MAX_ROSTER,
+        layout_devices = MAX_LAYOUT_DEVICES,
+        layout_unplaced_monitors = MAX_LAYOUT_UNPLACED_MONITORS,
         identify_labels = MAX_IDENTIFY_LABELS,
         entries = MAX_TRANSFER_ENTRIES,
         hashes = MAX_TRANSFER_ENTRIES,
@@ -1366,6 +1442,29 @@ mod tests {
                 offer: [1; 16],
                 dropped: true,
             },
+            Message::LayoutSync {
+                revision: 2,
+                updated_at_ms: 1_700_000_000_000,
+                origin: [1; 32],
+                auto: false,
+                devices: vec![LayoutDeviceWire {
+                    device: [1; 32],
+                    x: 0,
+                    y: 0,
+                    monitors: vec![LayoutMonitorWire {
+                        id: "m0".into(),
+                        x: 0,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                    }],
+                }],
+                unplaced: vec![[2; 32]],
+                unplaced_monitors: vec![UnplacedMonitorWire {
+                    device: [2; 32],
+                    id: "ext".into(),
+                }],
+            },
         ]
     }
 
@@ -1382,7 +1481,7 @@ mod tests {
     fn samples_cover_all_variants() {
         // indeks varian postcard = byte pertama untuk varian < 128
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-        assert_eq!(idx, (0..24).collect::<Vec<u8>>());
+        assert_eq!(idx, (0..25).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1422,7 +1521,7 @@ mod tests {
 
     #[test]
     fn unknown_variant_rejected() {
-        assert!(decode(&[24]).is_err());
+        assert!(decode(&[25]).is_err());
         assert!(decode(&[127]).is_err());
         assert!(decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).is_err());
         assert!(decode(&[]).is_err());
@@ -1674,6 +1773,7 @@ mod tests {
             Normal, Normal, Normal, Normal, Normal, // Clip*
             Normal, Normal, Normal, Normal, Normal, Normal, // Transfer*
             Normal, Normal, // Drag*
+            Normal, // LayoutSync
         ];
         let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
         assert_eq!(got, expect);
@@ -1686,7 +1786,7 @@ mod tests {
             .filter(|m| m.allowed_in_part())
             .map(|m| encode(m)[0])
             .collect();
-        assert_eq!(ok, vec![3, 13, 14, 17, 21]);
+        assert_eq!(ok, vec![3, 13, 14, 17, 21, 24]);
     }
 
     // ------------------------------------------------------------ frame Msg / Part

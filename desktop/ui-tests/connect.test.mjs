@@ -388,7 +388,7 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
 
 // C-2: sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
 // (dikunci tes Rust `ipc_status_keeps_not_built_and_gate_wins`).
-test("matriks nyata: Windows = belum pernah dibangun, macOS = belum terverifikasi", async () => {
+test("matriks nyata: rute IP Windows dan macOS menunggu verifikasi perangkat", async () => {
   const json = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
   const ipc = (e) =>
     e.code_status === "belum dikerjakan" ? e.code_status
@@ -396,12 +396,13 @@ test("matriks nyata: Windows = belum pernah dibangun, macOS = belum terverifikas
     : ["adaptor-terkompilasi", "belum dikompilasi"].includes(e.code_status) ? e.code_status
     : "menunggu-gerbang";
   const support = json.map((e) => ({ os: e.os, role: e.role, feature: e.feature, route: e.route, status: ipc(e) }));
-  for (const [os, want] of [["windows", LABEL_NOT_BUILT], ["linux", LABEL_NOT_BUILT], ["macos", LABEL_UNVERIFIED]]) {
+  for (const [os, want] of [["windows", LABEL_UNVERIFIED], ["linux", LABEL_NOT_BUILT], ["macos", LABEL_UNVERIFIED]]) {
     const m = await mountPanel("connect", { ctx: { os } });
     const s = structuredClone(m.raw.state);
     s.support = support;
     m.panel.update(s);
     assert.equal(txt(sec(m, "lan").querySelector('[data-role="support"]')), want, os);
+    assert.equal(txt(sec(m, "tailscale").querySelector('[data-role="support"]')), want, os);
   }
   // Label settings.js (supportFor): drag_native belum dikerjakan tidak menular ke label rute/OS.
   assert.equal(connect.supportFor(support, { os: "macos", route: "ble" }), LABEL_NOT_BUILT);

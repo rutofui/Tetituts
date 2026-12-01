@@ -233,6 +233,75 @@ pub fn os_permissions_request(
         .map_err(|e| EngineError::new("izin_os_gagal", format!("permintaan izin OS gagal: {e}")))
 }
 
+/// Kembalikan bundel `.app` bila `exe` berjalan di dalamnya (macOS), atau path executable apa adanya.
+pub(crate) fn resolve_bundle_or_exe(exe: &Path) -> std::path::PathBuf {
+    for anc in exe.ancestors() {
+        if anc
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            return anc.to_path_buf();
+        }
+    }
+    exe.to_path_buf()
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn app_reveal_location() -> Result<String, EngineError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        EngineError::new("buka_lokasi_gagal", format!("gagal membaca lokasi aplikasi: {e}"))
+    })?;
+    let target = resolve_bundle_or_exe(&exe);
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .status()
+            .map_err(|e| {
+                EngineError::new("buka_lokasi_gagal", format!("gagal membuka Finder: {e}"))
+            })?;
+        if !status.success() {
+            return Err(EngineError::new(
+                "buka_lokasi_gagal",
+                format!("Finder gagal menampilkan {}", target.display()),
+            ));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let arg = format!("/select,{}", target.display());
+        std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn()
+            .map_err(|e| {
+                EngineError::new("buka_lokasi_gagal", format!("gagal membuka Explorer: {e}"))
+            })?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(&target);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| {
+                EngineError::new(
+                    "buka_lokasi_gagal",
+                    format!("gagal membuka pengelola berkas: {e}"),
+                )
+            })?;
+    }
+    Ok(target.display().to_string())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn app_relaunch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), EngineError> {
+    app.restart();
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
 /// Perangkat uji bersama semua `cmd_*.rs`: engine tiruan (thread yang menjawab `Call`
 /// dan merekam `EngineCommand`), `Rt` dengan `emit` perekam dan izin OS palsu,
 /// didaftarkan di aplikasi tiruan.
@@ -392,18 +461,13 @@ mod tests {
                 _ => "menunggu-gerbang",
             };
             assert_eq!(cell.status, expect, "{cell:?}");
-            if e.os == "windows" && !drag && cell.status != STATUS_NOT_IN_BUILD {
-                assert_eq!(cell.status, "adaptor-terkompilasi", "{cell:?}");
-            }
-            // Tidak ada sel di atas bukti: hanya macOS melampaui `adaptor-terkompilasi`.
-            if e.os != "macos" {
-                assert!(
-                    matches!(
-                        e.code_status.as_str(),
-                        "adaptor-terkompilasi" | "belum dikerjakan"
-                    ),
-                    "{e:?}"
-                );
+            if !drag && e.os != "macos" {
+                let status = if e.os == "windows" && e.route != "ble" {
+                    "aplikasi-terkompilasi"
+                } else {
+                    "adaptor-terkompilasi"
+                };
+                assert_eq!(e.code_status, status, "{e:?}");
             }
         }
         let mut keys: Vec<_> = cells
@@ -607,5 +671,21 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_bundle_or_exe_finds_macos_app_bundle() {
+        let app_exe = Path::new("/Applications/Tetituts.app/Contents/MacOS/tetituts");
+        assert_eq!(
+            resolve_bundle_or_exe(app_exe),
+            Path::new("/Applications/Tetituts.app")
+        );
+        let nested = Path::new("/Users/ahmad/Desktop/Tetituts.APP/Contents/MacOS/tetituts");
+        assert_eq!(
+            resolve_bundle_or_exe(nested),
+            Path::new("/Users/ahmad/Desktop/Tetituts.APP")
+        );
+        let plain = Path::new("/usr/local/bin/tetituts");
+        assert_eq!(resolve_bundle_or_exe(plain), plain);
     }
 }
