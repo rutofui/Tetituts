@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-15 (G-1). Didaftarkan WS-00 agar registri testkit tidak
+//! Pembantu tes milik WS-15. Didaftarkan WS-00 agar registri testkit tidak
 //! perlu berubah; isi ditulis WS-15. Murni (std, plus rustix di Unix); tanpa panic
 //! di jalur non-tes: semua galat dikembalikan sebagai `io::Result`.
 //!

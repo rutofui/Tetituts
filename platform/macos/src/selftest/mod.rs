@@ -1,6 +1,6 @@
-//! Pustaka uji-diri input dan clipboard (K-9, K-LAPORAN, fitur `dev-hooks`).
+//! Pustaka uji-diri input dan clipboard (K-LAPORAN, fitur `dev-hooks`).
 //!
-//! Dipakai biner `tetituts-selftest` dan biner desktop (WS-40) lewat `selftest::run`, di thread utama.
+//! Dipakai biner `tetituts-selftest` dan biner desktop lewat `selftest::run`, di thread utama.
 //! Format laporan: `{"version":1,"mode":"<mode>","actions":[{"name","status":"pass|fail|skip","detail"}]}`
 //! (docs/kontrak/laporan-uji-diri.md). Laporan ditulis atomik (`<berkas>.tmp` lalu rename).
 //! Dengan `TETITUTS_REQUIRE_TCC=1`, izin yang hilang dilaporkan `fail` (bukan `skip`).

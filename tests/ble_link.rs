@@ -1,4 +1,4 @@
-//! Tes inti Bluetooth (WS-74, L-16 d): dua engine NYATA saling terhubung lewat SATU tautan BLE
+//! Tes inti Bluetooth (L-16 d): dua engine NYATA saling terhubung lewat SATU tautan BLE
 //! tiruan (`testkit::ble::FakeBle`: MTU 20..=244, laju terbatas, jitter, putus acak ber-seed),
 //! tanpa soket IP untuk pairing/sesi/kanal data. TLS, pairing SAS, protokol kendali, lease, dan
 //! transfer memakai kode yang SAMA dengan jalur IP; hanya pipa di bawahnya yang berbeda.

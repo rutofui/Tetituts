@@ -1,6 +1,6 @@
 //! Kursor Windows: bekukan, sembunyikan, warp, dan posisi (koordinat logis).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `cursor::CursorGuard::freeze() -> io::Result<CursorGuard>`; `CursorGuard::hide(&mut self) -> io::Result<()>`;
+//! KONSTRUKTOR BEKU: `cursor::CursorGuard::freeze() -> io::Result<CursorGuard>`; `CursorGuard::hide(&mut self) -> io::Result<()>`;
 //! `CursorGuard::warp(&self, x: f64, y: f64) -> io::Result<()>`; `impl Drop` (pulihkan kursor);
 //! `cursor::position() -> io::Result<(f64, f64)>`.
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak. Tambahan aditif (dipakai

@@ -1,6 +1,6 @@
 //! Peristiwa sesi macOS: kunci layar dan tidur/bangun (`SessionWatch`).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `session::Watch::new() -> io::Result<Watch>` (impl `SessionWatch`).
+//! KONSTRUKTOR BEKU: `session::Watch::new() -> io::Result<Watch>` (impl `SessionWatch`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Sumber peristiwa:

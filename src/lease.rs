@@ -23,7 +23,7 @@ pub enum Control {
     Button(u16),
 }
 
-/// K-1: on the wire each variant's payload kind byte is `proto::InputKind` (0-6),
+/// on the wire each variant's payload kind byte is `proto::InputKind` (0-6),
 /// a different number space from the frame tag `proto::FrameTag` (1-7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Input {

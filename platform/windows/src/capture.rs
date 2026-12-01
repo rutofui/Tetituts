@@ -1,6 +1,6 @@
-//! Capture hook tingkat rendah (WH_KEYBOARD_LL/WH_MOUSE_LL) sebagai `InputSource` (K-3, U-3, D-20).
+//! Capture hook tingkat rendah (WH_KEYBOARD_LL/WH_MOUSE_LL) sebagai `InputSource`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `capture::Source::new() -> io::Result<Source>` (impl `InputSource`; `start` → `Box<capture::Control>`).
+//! KONSTRUKTOR BEKU: `capture::Source::new() -> io::Result<Source>` (impl `InputSource`; `start` → `Box<capture::Control>`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Berkas ini hanya lapisan FFI tipis. Semua keputusan (terjemahan event, mode `Observe`/`Suppress`,
@@ -277,7 +277,7 @@ impl Engine {
             let ok = r.is_ok();
             let sent = ack.send(r).is_ok();
             if mode == CaptureMode::Suppress && ok && !sent {
-                // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: gagal-terbuka (D-20).
+                // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: gagal-terbuka.
                 let _ = self.enter_observe();
             }
         }
@@ -319,7 +319,7 @@ impl Engine {
         true
     }
 
-    /// Hook dicopot sistem tanpa kabar (T-7): input terjadi tetapi callback tak terpanggil.
+    /// Hook dicopot sistem tanpa kabar: input terjadi tetapi callback tak terpanggil.
     ///
     /// BATAS YANG DIKETAHUI (GF-WIN.2/.4, belum diuji di Windows nyata): hook LL proses integritas
     /// Medium TIDAK menerima input saat jendela depan ber-elevasi (UIPI), dan input pena/sentuh
@@ -461,7 +461,7 @@ pub struct Source {
 }
 
 impl Source {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Tidak memasang hook (itu terjadi di `start`).
+    /// KONSTRUKTOR BEKU. Tidak memasang hook (itu terjadi di `start`).
     pub fn new() -> io::Result<Source> {
         Ok(Source { _private: () })
     }

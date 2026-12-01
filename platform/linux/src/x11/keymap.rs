@@ -1,4 +1,4 @@
-//! Peta MURNI: HID usage (K-1) -> nama tuts fisik XKB 4 byte (salinan `key_name` dari
+//! Peta MURNI: HID usage -> nama tuts fisik XKB 4 byte (salinan `key_name` dari
 //! `desktop/src/x11_input.rs`). Posisi fisik HID dibiarkan ditafsirkan tata letak tujuan.
 
 /// Nama tuts XKB (`AC01`, `RTRN`, ...; dilengkapi `\0`) untuk HID usage, atau `None`.
@@ -70,7 +70,7 @@ pub fn key_name(key: u16) -> Option<&'static [u8; 4]> {
     })
 }
 
-/// Tombol logis X11 untuk nomor tombol K-1 (K-1: 1 kiri, 2 kanan, 3 tengah; X11: 1 kiri, 2 tengah, 3 kanan, jadi 2 dan 3 ditukar).
+/// Tombol logis X11 untuk nomor tombol K-1 (1 kiri, 2 kanan, 3 tengah; X11: 1 kiri, 2 tengah, 3 kanan, jadi 2 dan 3 ditukar).
 pub fn logical_button(button: u16) -> Option<u8> {
     match button {
         1 => Some(1),
@@ -80,7 +80,7 @@ pub fn logical_button(button: u16) -> Option<u8> {
     }
 }
 
-/// Kebalikan [`key_name`]: nama tuts fisik XKB -> HID usage (K-1), atau `None` bila tak dipetakan.
+/// Kebalikan [`key_name`]: nama tuts fisik XKB -> HID usage, atau `None` bila tak dipetakan.
 pub fn usage_for_name(name: &[u8; 4]) -> Option<u16> {
     // Hanya tabel di atas yang punya nama; 0x04..=0xe7 mencakup semua usage terpetakan.
     (0x04u16..=0xe7).find(|&u| key_name(u) == Some(name))

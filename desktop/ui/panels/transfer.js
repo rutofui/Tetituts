@@ -163,7 +163,7 @@ export function mount(root, ctx) {
         why: !p.online ? "perangkat tidak terhubung" : !p.my_perms?.files_send ? "izin kirim berkas belum diberikan" : null,
       }));
     }
-    // Tujuan: roster dari hub. Hub sendiri hanya tampil bila roster memuatnya (TIKET WS-30).
+    // Tujuan: roster dari hub. Hub sendiri hanya tampil bila roster memuatnya.
     return (state.roster ?? []).map((r) => ({
       id: r.id, name: r.name, label: r.receive_label,
       why: !r.files_receive ? "perangkat ini tidak menerima berkas" : null,

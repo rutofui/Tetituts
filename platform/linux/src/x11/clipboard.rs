@@ -1,8 +1,7 @@
-//! Clipboard x11 (`ClipboardBackend`, seleksi CLIPBOARD). Diisi WS-71.
+//! Clipboard x11 (`ClipboardBackend`, seleksi CLIPBOARD).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>`
+//! KONSTRUKTOR BEKU: `x11::clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>`
 //! (impl `ClipboardBackend`)
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Rancangan (paritas perilaku dengan `platform/macos/src/clipboard.rs`):
 //! - Bagian MURNI (tanpa x11rb, dites di host): pengodean/penguraian `text/uri-list` (RFC 2483) dan
@@ -12,11 +11,11 @@
 //!   x-special/gnome-copied-files, penanda asal; INCR bila data > [`INCR_CHUNK`]) dan menerima
 //!   `XFixesSelectionNotify` yang menaikkan token. (2) koneksi PEMBACA (`Reader`) untuk
 //!   `ConvertSelection` (TARGETS dan isi, termasuk INCR). Isi yang kita tulis hilang bila
-//!   `System` di-drop (T-13, diterima; pengelola clipboard desktop bisa mengambil alih isi).
+//!   `System` di-drop (diterima; pengelola clipboard desktop bisa mengambil alih isi).
 //! - Token = penghitung monoton milik kita (mulai 1), naik pada tiap pergantian pemilik seleksi
 //!   yang dilaporkan XFixes dan pada tiap tulis/hapus oleh kita. Pemberitahuan XFixes atas tulisan
 //!   kita sendiri tidak menaikkan lagi (antrean `expect`).
-//! - Tulis bersyarat (KT-11, hasil X1): periksa `token == expect`, lalu
+//! - Tulis bersyarat (hasil X1): periksa `token == expect`, lalu
 //!   `SetSelectionOwner(time = stempel perubahan terakhir yang kita ketahui)`. Server mengabaikan
 //!   permintaan bila stempelnya lebih lama dari perubahan pemilik terakhir, jadi pihak lain yang
 //!   menyelip sebelum permintaan kita menjadikan kita bukan pemilik -> `Err(Changed)` (atomik di
@@ -796,7 +795,7 @@ mod sys {
             lock(&self.sh.st).token
         }
 
-        /// Ambil alih seleksi dengan `offer` bila `token == expect` (KT-11, lihat komentar kepala).
+        /// Ambil alih seleksi dengan `offer` bila `token == expect` (lihat komentar kepala).
         fn own(&self, offer: Offer, expect: u64) -> Result<u64, ClipWriteError> {
             let mut st = lock(&self.sh.st);
             if st.dead {
@@ -1166,7 +1165,7 @@ mod sys {
         #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
         fn xvfb_clipboard_server_arbitrates_stale_timestamp() {
             // Pihak lain menyelip SEBELUM utas kita memproses pemberitahuannya: token masih sama,
-            // tetapi stempel server menolak permintaan kita (KT-11 X1).
+            // tetapi stempel server menolak permintaan kita.
             let mut a = sys("a");
             let (conn, screen) = connect().unwrap();
             let win = input_only_window(&conn, screen).unwrap();
@@ -1311,7 +1310,7 @@ mod sys {
                 a.write_text("sementara", t).unwrap();
                 assert!(foreign_text(&r).is_some());
             }
-            // T-13: pemilik hilang -> isi hilang.
+            // pemilik hilang -> isi hilang.
             assert_eq!(r.convert(r.a.utf8).unwrap(), None);
         }
     }

@@ -1,4 +1,4 @@
-//! Tes clipboard macOS (WS-21). HANYA pasteboard bernama unik; pasteboard umum tidak disentuh.
+//! Tes clipboard macOS. HANYA pasteboard bernama unik; pasteboard umum tidak disentuh.
 #![cfg(target_os = "macos")]
 
 mod system_clipboard {
@@ -439,7 +439,7 @@ mod system_clipboard {
             assert_eq!(Snapshot::take(Some(&b.name)), before);
         }
 
-        /// C-1 (review-WS-21-ulang-1): `run_on` memeriksa isi tak terbaca SEBELUM Guard, lalu
+        /// `run_on` memeriksa isi tak terbaca SEBELUM Guard, lalu
         /// berhenti tanpa menyentuh pasteboard. Cabang pasteboard umum (`name.is_none()`) tidak
         /// dites karena akan menyentuh clipboard pengguna.
         #[test]

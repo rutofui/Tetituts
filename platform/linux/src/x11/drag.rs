@@ -1,8 +1,7 @@
 //! Seret-lepas berkas lintas perangkat (XDND). Kerangka WS-01: `Drag::new()` -> `Unsupported`
 //! (port drag ditambah di batas G-4/G-5).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::drag::Drag::new() -> io::Result<Drag>`
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `x11::drag::Drag::new() -> io::Result<Drag>`
 
 use std::io;
 

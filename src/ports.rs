@@ -1,4 +1,4 @@
-//! Port adaptor (K-3). Modul murni: tanpa fitur `net`, tidak memuat tipe
+//! Port adaptor. Modul murni: tanpa fitur `net`, tidak memuat tipe
 //! `mio`/`rustls`.
 //!
 //! Semua koordinat port (`Captured::Pointer`, `Activated`, `Barrier`, `warp`,
@@ -9,7 +9,6 @@
 //! (termasuk Secure Input); `Unsupported` = backend ini tidak bisa selamanya;
 //! `WouldBlock` = sementara tidak bisa, coba lagi (grab X sibuk, clipboard
 //! Windows sibuk); `InvalidInput` = argumen salah; selain itu `Other`.
-#![allow(dead_code)]
 
 use crate::lease::Input;
 use crate::proto::{ClipKind, MonitorInfo};
@@ -51,7 +50,7 @@ pub enum CaptureMode {
     Suppress,
 }
 
-/// Pintasan darurat "Kembali ke komputer ini" (Q-5, D-17, D-20). Dideteksi
+/// Pintasan darurat "Kembali ke komputer ini". Dideteksi
 /// di dalam capture platform sendiri, jadi tipe ini tinggal di modul murni
 /// (paket platform memakai inti tanpa `net`); `engine::api::Chord` adalah
 /// re-export-nya. Bentuk serde (`settings.json`, IPC) tidak berubah.
@@ -71,7 +70,7 @@ pub enum CaptureMode {
 /// [`Chord::key_usage`] dengan HID usage tuts yang ditekan (`Control::Key`,
 /// K-1), sehingga tidak ada tabel nama per adaptor.
 ///
-/// Aturan pencocokan (D-17; sama untuk keempat adaptor capture, lewat
+/// Aturan pencocokan (sama untuk keempat adaptor capture, lewat
 /// [`Chord::matches`]): chord cocok pada `Down` tuts `key` saat himpunan
 /// modifier yang sedang tertahan SAMA PERSIS dengan modifier chord
 /// (ctrl/alt/shift/meta, tanpa memandang sisi kiri/kanan). Himpunan lebih
@@ -79,7 +78,7 @@ pub enum CaptureMode {
 /// TIDAK cocok. Setelah cocok, `Down`, auto-repeat, dan `Up` tuts `key` itu
 /// ditelan (tidak diteruskan ke mana pun, tidak dikirim sebagai `Input`);
 /// modifier yang sudah terkirim ke tujuan dilepas lewat aturan pelepasan
-/// sesi (WS-13). Chord tak sah (`!is_valid()`) tidak pernah cocok.
+/// sesi. Chord tak sah (`!is_valid()`) tidak pernah cocok.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Chord {
@@ -327,7 +326,7 @@ pub trait CaptureControl: Send {
     /// terlihat). Pengecualian Wayland: OS tak punya keadaan fisik global, jadi
     /// dipakai keadaan terlacak dari event sejak aktivasi; saat tak aktif `Ok(false)`.
     fn any_held(&self) -> io::Result<bool>;
-    /// Atur chord darurat (D-17, D-20). Chord yang berlaku di-reset ke
+    /// Atur chord darurat. Chord yang berlaku di-reset ke
     /// `Chord::default()` pada tiap `start` dan bertahan sampai `set_chord`
     /// berikutnya, jadi mode tahan tidak pernah tanpa chord. Engine
     /// memanggilnya setelah tiap `start` berhasil dan saat `UpdateSettings`
@@ -372,7 +371,7 @@ pub enum ClipContent {
 }
 
 /// Kemampuan clipboard backend. Dipakai engine untuk bit `CLIP_TEXT`/`CLIP_FILES`
-/// di `Hello.caps`. Komponen nol (K-8): `ClipCaps::default()` (semua `false`).
+/// di `Hello.caps`. Komponen nol: `ClipCaps::default()` (semua `false`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClipCaps {
     pub text: bool,
@@ -387,7 +386,7 @@ pub struct ClipMeta {
     /// RTF tidak termasuk: adaptor macOS melaporkannya sebagai `Text` karena macOS
     /// menyediakan teks polos):
     /// tidak diumumkan, tetapi token tetap berubah sehingga "salinan lokal baru"
-    /// membatalkan penerapan (D-12). Bila teks dan berkas ada bersamaan (Finder),
+    /// membatalkan penerapan. Bila teks dan berkas ada bersamaan (Finder),
     /// `Files` didahulukan atas `Text`. `Some(Text { bytes: 0 })` BUKAN "teks
     /// kosong" melainkan "teks, ukuran tidak diketahui tanpa membaca isi"
     /// (selaras `proto::ClipKind`); teks kosong tidak dibedakan dan tidak diumumkan.

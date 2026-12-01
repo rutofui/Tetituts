@@ -31,7 +31,7 @@ opt-level = "s"
 strip = true
 
 [features]
-# Kait uji (K-9), bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.
+# Kait uji, bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.
 dev-hooks = ["tetituts/dev-hooks", "platform-macos/dev-hooks"]
 # Backend Wayland eksperimental Linux (bawaan mati).
 wayland = ["platform-linux/wayland"]

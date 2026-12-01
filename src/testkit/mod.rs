@@ -1,6 +1,6 @@
-//! Testkit (K-3, dibuat WS-00; diisi WS-00/S4). Bagian murni selalu dikompilasi
+//! Testkit (dibuat WS-00; diisi WS-00/S4). Bagian murni selalu dikompilasi
 //! (tanpa fitur `net`, tidak menyentuh mio/rustls); bagian `net` ada di
-//! `testkit::net`. Berkas `wsNN.rs` milik WS-10..WS-16 (G-1); pemiliknya boleh
+//! `testkit::net`. Berkas `wsNN.rs` milik WS-10..WS-16; pemiliknya boleh
 //! menggerbangi isinya sendiri dengan `#![cfg(feature = "net")]`.
 //!
 //! Isi bagian murni:
@@ -9,7 +9,7 @@
 //! - [`MemoryClipboard`] / [`ClipHandle`]: `ClipboardBackend` dalam memori.
 //! - [`FixedMonitors`], [`ManualSession`], [`GrantedPermissions`], [`NoPower`].
 //! - [`duplex_pair`] / [`MemDuplex`]: pasangan `DuplexIo` (MTU, laju, jitter, putus).
-//! - [`pipe_pair`] / [`MemPipe`] / [`FakeBle`]: pipa pesan GATT tiruan dan radio BLE dalam memori (WS-74).
+//! - [`pipe_pair`] / [`MemPipe`] / [`FakeBle`]: pipa pesan GATT tiruan dan radio BLE dalam memori.
 //! - [`ManualClock`]: jam manual (dipakai duplex dan `net::TestClock`).
 //!
 //! Bagian `net` (`testkit::net`): `TestClock`, pasangan Connection/NbConnection, `MemoryStore`,

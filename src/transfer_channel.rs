@@ -6,7 +6,7 @@
 //!
 //! Frames: CHUNK `[1][u32 index][u64 offset][data]`, END `[2]`, ACK `[3]`.
 //!
-//! # Resume (F-17)
+//! # Resume
 //! `resume` is `Receiver::position()` of the receiver as is. `None` means the
 //! receiver already verified every byte (including transfers that only hold
 //! directories or empty files): the sender goes straight to END and waits for
@@ -21,7 +21,7 @@
 //! sends it and drops the handle before opening the next one: at most one source
 //! handle at a time. Empty files and directories are never opened.
 //!
-//! # Relay (D-13)
+//! # Relay
 //! [`relay`] forwards validated frames from sender to receiver without touching
 //! disk. A failure on either leg closes both connections; relays cannot be resumed.
 
@@ -187,7 +187,7 @@ fn send_file(
 /// equals the manifest), sent from the right offset and dropped before the next
 /// open. Errors from `open` pass through unchanged (so callers can downcast
 /// a "source changed" error). `pace(n)` runs before each CHUNK of `n` bytes
-/// (token bucket, D-21; may sleep). `resume`: see the module head (F-17).
+/// (token bucket, D-21; may sleep). `resume`: see the module head.
 /// Success requires the receiver's terminal verification acknowledgement.
 pub fn send_with(
     mut connection: Connection,
@@ -335,7 +335,7 @@ fn relay_frames(
 /// fails with `InvalidData`. END is forwarded only after every byte was; then
 /// C's ACK is forwarded to B. Returns the number of payload bytes forwarded.
 /// Any error closes BOTH connections (shutdown handles) so the other side fails
-/// fast instead of hanging; a relay has no state to resume (D-13).
+/// fast instead of hanging; a relay has no state to resume.
 pub fn relay(
     incoming: Connection,
     outgoing: Connection,
@@ -860,7 +860,7 @@ mod tests {
         let (mut client, server) = link.data(1);
         // Penerima memverifikasi dan fsync tiap berkas; ACK akhir bisa lama.
         client.set_io_timeout(Duration::from_secs(120)).unwrap();
-        // Kunci RLIMIT bersama `testkit::ws15` (review-WS-15-ulang-1 N-3): satu kunci
+        // Kunci RLIMIT bersama `testkit::ws15`: satu kunci
         // untuk semua penurun batas berkas terbuka, supaya pemulihan tidak saling silang.
         let (sent, received) = crate::testkit::ws15::with_nofile_limit(64, || {
             thread::scope(|scope| {
@@ -1300,7 +1300,7 @@ mod tests {
         }
     }
 
-    // ---- E2E (WS-15/E2): build_manifest -> send_with -> receive -> publish_entries ----
+    // ---- E2E: build_manifest -> send_with -> receive -> publish_entries ----
 
     use crate::testkit::ws15::{make_tree, sample_tree, tree_digest, TreeItem};
     use crate::transfer_manifest::build_manifest;

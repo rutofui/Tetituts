@@ -1,6 +1,6 @@
 //! Core components for the Tetituts desktop application.
 //!
-//! Registri modul (D-02, beku setelah G-0b). Modul murni selalu dikompilasi;
+//! Registri modul (beku setelah G-0b). Modul murni selalu dikompilasi;
 //! modul yang butuh `ring`/`rustls`/`mdns-sd`/`mio`, atau yang memakai modul
 //! ber-`net`, digerbangi fitur `net` (bawaan aktif).
 

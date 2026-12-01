@@ -1,4 +1,4 @@
-//! Router input (WS-13, K-1/K-3/K-6, D-05/D-09/D-20): mesin status murni di
+//! Router input: mesin status murni di
 //! pengendali yang menentukan ke mana tiap event capture pergi.
 //!
 //! Modul MURNI: tanpa I/O, tanpa jam sendiri, tanpa fitur `net`. Engine
@@ -88,7 +88,7 @@ pub enum LeaseEvent {
     Granted,
     Denied(DenyReason),
     Ended(EndReason),
-    /// Tenggat lokal pengendali (D-05 butir 1).
+    /// Tenggat lokal pengendali.
     Expired,
 }
 
@@ -554,7 +554,7 @@ impl Router {
         self.capture
     }
 
-    /// Pengecualian drag (WS-76): bila aktif dan satu-satunya yang tertahan
+    /// Pengecualian drag: bila aktif dan satu-satunya yang tertahan
     /// adalah tombol mouse, perpindahan tidak ditunda. Bawaan mati.
     pub fn set_drag_exception(&mut self, on: bool) {
         self.drag_exception = on;

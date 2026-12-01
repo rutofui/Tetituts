@@ -1,6 +1,6 @@
-//! Perintah jaringan (K-5): lan_browse, ble_browse, tailscale_probe, diagnose.
+//! Perintah jaringan: lan_browse, ble_browse, tailscale_probe, diagnose.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:

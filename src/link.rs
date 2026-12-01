@@ -1,11 +1,11 @@
-//! Tautan non-blocking dan mux (K-3, fitur `net`).
+//! Tautan non-blocking dan mux (fitur `net`).
 //!
 //! Aturan `Mux` (mengikat WS-12): satu `mio::Poll` dan **satu** `mio::Waker`
-//! per mux (F-12). Antrean keluar `MuxHandle` dan `DuplexIo` non-soket
+//! per mux. Antrean keluar `MuxHandle` dan `DuplexIo` non-soket
 //! membangunkan loop lewat `Waker` yang sama. Mux adalah satu-satunya pemegang
 //! kuat token umur sesi; `ControlBinding` dan koneksi data hanya memegang `Weak`.
 //!
-//! # Kawat (K-2)
+//! # Kawat
 //! `[u32 panjang BE][tag][isi]`, panjang (tag + isi) 1..=64 KiB. Tag 1-5 = frame
 //! lease, 6 = `Msg` (satu `Message` <= 16 KiB), 7 = `Part` (potongan menurut
 //! [`MuxConfig::part_bytes`]). Pesan normal yang `allowed_in_part` dikirim lewat
@@ -21,7 +21,7 @@
 //! `rejected_msgs`). Keduanya hanya dikirim sekali per sesi/perubahan monitor, bukan
 //! saat pesan besar mengalir, jadi tidak ditolak.
 //!
-//! # Prioritas dan anggaran in-flight (D-04)
+//! # Prioritas dan anggaran in-flight
 //! Dua antrean keluar. TINGGI: frame lease, input, dan `Message` berprioritas
 //! tinggi. NORMAL: pesan lain dan `Part`. Urutan pilih tiap kali buffer keluar
 //! TLS kosong: (1) keluaran internal (Pong/Ping keepalive), (2) antrean tinggi
@@ -214,7 +214,7 @@ pub enum Inbound {
 
 // ------------------------------------------------------------------ konfigurasi
 
-/// Batas atas `SO_SNDBUF` soket kendali (D-04).
+/// Batas atas `SO_SNDBUF` soket kendali.
 pub const MAX_SEND_BUFFER_BYTES: usize = 64 * 1024;
 /// `SO_SNDBUF` kelas rute lambat (~0.4 s pada 20 KiB/s; K-WS12-6).
 const SLOW_SEND_BUFFER_BYTES: usize = 8 * 1024;
@@ -253,7 +253,7 @@ pub struct MuxConfig {
 }
 
 impl MuxConfig {
-    /// Bawaan menurut kelas rute (D-04): ukuran potongan 16 KiB (cepat) atau 2 KiB (lambat);
+    /// Bawaan menurut kelas rute: ukuran potongan 16 KiB (cepat) atau 2 KiB (lambat);
     /// `send_buffer_bytes` 64 KiB (cepat) atau 8 KiB (lambat, ~0.4 s pada 20 KiB/s; alasan
     /// dan harganya di kepala berkas).
     pub fn for_route(class: RouteClass) -> Self {
@@ -2102,7 +2102,7 @@ mod tests {
         Duration::from_secs_f64((buffer + frame) as f64 / rate as f64) + jitter + slack
     }
 
-    /// Anggaran BYTE deterministik (D-04): byte yang diterima penulisan antara kirim dan tiba
+    /// Anggaran BYTE deterministik: byte yang diterima penulisan antara kirim dan tiba
     /// frame tinggi <= penyangga pipa (`cap`, terisi lagi di belakang frame) + satu `Part`
     /// penuh yang sudah di buffer TLS di depannya (kepala 17 + dua record TLS 2 x 22) +
     /// konstanta <= 1 KiB (frame itu sendiri, keepalive arah balik) + `rate * sched_ms / 1000`
@@ -2224,7 +2224,7 @@ mod tests {
             worst <= bound,
             "jeda terburuk {worst:?} > anggaran {bound:?}"
         );
-        // masa lease kelas lambat 1500 ms (D-05): tak ada celah antar-tiba yang melampauinya
+        // masa lease kelas lambat 1500 ms: tak ada celah antar-tiba yang melampauinya
         assert!(
             gap < Duration::from_millis(1500),
             "celah {gap:?} >= masa lease"
@@ -2366,7 +2366,7 @@ mod tests {
         assert!(wait_until(T, || !ba.is_alive() && !bb.is_alive()));
     }
 
-    /// K-24: `Mux::spawn` benar-benar memasang `SO_SNDBUF` kelas rute (lambat 8 KiB),
+    /// `Mux::spawn` benar-benar memasang `SO_SNDBUF` kelas rute (lambat 8 KiB),
     /// dibaca balik dari soket klien. Nilai aktual berbeda antar OS (Linux menggandakan
     /// lalu membulatkan ke atas; macOS membulatkan ke kelipatan/minimum sendiri), jadi
     /// yang diasersikan: lambat jauh di bawah bawaan OS dan di bawah rute cepat, serta
@@ -2394,7 +2394,7 @@ mod tests {
             "lambat {slow} tidak lebih kecil dari cepat {fast}"
         );
         assert!(fast <= MAX_SEND_BUFFER_BYTES + 4096, "cepat {fast}");
-        // macOS membaca balik nilai persis (C-10); OS lain tetap memakai toleransi di atas.
+        // macOS membaca balik nilai persis; OS lain tetap memakai toleransi di atas.
         #[cfg(target_os = "macos")]
         assert_eq!(slow, SLOW_SEND_BUFFER_BYTES);
     }
@@ -2435,7 +2435,7 @@ mod tests {
         // itu sendiri. Dari situ dikurangi antrean kernel yang TERUKUR saat kirim
         // (FIONREAD penyangga terima relay; macOS menumbuhkannya sendiri 390-650 KiB);
         // sisanya = byte yang ditahan mux (dan buffer rustls) di depan frame tinggi.
-        // Anggaran mux (D-04) = SO_SNDBUF klien (byte yang mungkin tertahan di
+        // Anggaran mux = SO_SNDBUF klien (byte yang mungkin tertahan di
         // penyangga kirim kernel, tak terbaca tanpa SO_NWRITE) + satu frame Part penuh
         // (kepala + overhead dua record TLS) + 2 potongan relay (2 x 2048, satu di
         // tangan relay) + 8 KiB untuk ketidakserentakan pembacaan penghitung dan

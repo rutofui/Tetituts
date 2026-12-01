@@ -12,7 +12,7 @@ publish = false
 
 [features]
 default = ["net"]
-# Transport TLS, discovery, pairing, sesi, engine (D-02). Tanpa fitur ini inti
+# Transport TLS, discovery, pairing, sesi, engine. Tanpa fitur ini inti
 # tidak menarik ring/rustls/mio sehingga dapat dicek silang tanpa kompiler C.
 net = [
     "dep:mdns-sd",
@@ -26,7 +26,7 @@ net = [
 ]
 # Perangkat uji (`tetituts::testkit`): hanya untuk tes, contoh, dan build uji.
 testkit = []
-# Kait uji (K-9). Bawaan mati; build distribusi tidak pernah menyalakannya.
+# Kait uji. Bawaan mati; build distribusi tidak pernah menyalakannya.
 dev-hooks = ["testkit"]
 
 [dependencies]
@@ -50,12 +50,10 @@ socket2 = { version = "0.6", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-# Penerima transfer Windows (WS-70): staging, pindah tanpa-menimpa, penolakan reparse point.
+# Penerima transfer Windows: staging, pindah tanpa-menimpa, penolakan reparse point.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
-    "Win32_Security",
-    "Win32_System_IO",
 ] }
 
 [dev-dependencies]

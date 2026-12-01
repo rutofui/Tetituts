@@ -1,6 +1,6 @@
 //! Adaptor platform Linux (X11 dan Wayland) untuk port K-3 inti (WS-01 sub-tugas 1, 3, 4, 5, 7, 8).
 //!
-//! Tata letak (K-8): akar `src/` HANYA `lib.rs`, `session.rs`, `power.rs`. Adaptor X11 di `src/x11/`,
+//! Tata letak: akar `src/` HANYA `lib.rs`, `session.rs`, `power.rs`. Adaptor X11 di `src/x11/`,
 //! adaptor Wayland di `src/wayland/` (fitur Cargo `wayland`, bawaan mati). Modul murni
 //! (`x11::keymap`, `x11::scroll`, `x11::repeat`, `detect_backend`, logika chord) dikompilasi dan
 //! dites di host mana pun; adaptor ber-API X11 digerbangi `cfg(target_os = "linux")`.
@@ -9,9 +9,9 @@
 //! merakit [`Adapters`] sesuai backend. Sesi Wayland TANPA fitur `wayland` memakai komponen nol:
 //! TIDAK jatuh ke X11 lewat XWayland (penolakan `desktop/src/x11_input.rs:31-64` dipertahankan).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters>`,
+//! KONSTRUKTOR BEKU: `pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters>`,
 //! `pub fn detect_backend(var: impl Fn(&str) -> Option<String>) -> Backend`,
-//! `AdapterOpts::new(profile: impl Into<String>) -> AdapterOpts`. Aditif WS-71 (K-26): bidang
+//! `AdapterOpts::new(profile: impl Into<String>) -> AdapterOpts`. Aditif WS-71: bidang
 //! `AdapterOpts.wayland` + `AdapterOpts::with_wayland(bool)`.
 //! Pengisi: WS-71 (X11, session, power), WS-72 (Wayland). Mengubah tanda tangan ini butuh
 //! tiket/prosedur perubahan kontrak.
@@ -33,7 +33,7 @@ pub struct AdapterOpts {
     /// Nama profil (`--profile`); kosong = bawaan. Dipakai sebagai bagian penanda asal clipboard
     /// dan alasan penjaga aktivitas.
     pub profile: String,
-    /// `settings.experimental.wayland` (K-26, tiket WS-40 → WS-71): backend Wayland hanya dirakit bila
+    /// `settings.experimental.wayland` (tiket WS-40 → WS-71): backend Wayland hanya dirakit bila
     /// fitur Cargo `wayland` aktif DAN bidang ini `true`; selain itu sesi Wayland mendapat komponen
     /// nol (tidak jatuh ke XWayland). Bawaan `false`. Aditif (struktur `#[non_exhaustive]`).
     pub wayland: bool,

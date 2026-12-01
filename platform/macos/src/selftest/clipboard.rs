@@ -1,12 +1,12 @@
-//! Uji-diri clipboard (WS-21) TANPA mengubah `selftest/mod.rs` maupun biner `tetituts-selftest`
+//! Uji-diri clipboard TANPA mengubah `selftest/mod.rs` maupun biner `tetituts-selftest`
 //! (titik masuk di bawah dipanggil `selftest::run`). Berjalan di thread utama.
 //!
 //! `run_clipboard` memakai pasteboard UMUM lewat `clipboard::System::new`. Membaca isi pasteboard
-//! umum dapat memunculkan peringatan privasi macOS (KT-5), jadi hanya dijalankan dari bundel
-//! bertanda tangan (H-1a/H-1b). Isi pengguna disimpan penuh (semua item, semua tipe, data mentah)
+//! umum dapat memunculkan peringatan privasi macOS, jadi hanya dijalankan dari bundel
+//! bertanda tangan. Isi pengguna disimpan penuh (semua item, semua tipe, data mentah)
 //! dan DIPULIHKAN oleh penjaga `Guard` (`Drop`) walau aksi gagal atau panik.
 //!
-//! Isi pengguna tidak boleh hilang (R-26), jadi pada pasteboard umum uji-diri hanya lanjut bila
+//! Isi pengguna tidak boleh hilang, jadi pada pasteboard umum uji-diri hanya lanjut bila
 //! `accessBehavior == AlwaysAllow` (atau OS < 15.4 tanpa properti itu); `Default`/`Ask`/`AlwaysDeny`
 //! -> `missing_permission("clipboard-access")` tanpa membaca isi. Bila isi tetap tak terbaca utuh
 //! (ada tipe di pasteboard tetapi snapshot tanpa data, atau ada tipe item tanpa data), uji-diri

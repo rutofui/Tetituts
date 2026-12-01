@@ -1,4 +1,4 @@
-//! Deteksi Tailscale dan kandidat tailnet (WS-16 sub-tugas 4, D-14).
+//! Deteksi Tailscale dan kandidat tailnet.
 //!
 //! Tailscale dideteksi dengan menjalankan CLI `tailscale status --json` (batas waktu
 //! [`STATUS_TIMEOUT`] = 2 s); LocalAPI ditolak. Engine memanggilnya saat start, berkala
@@ -37,10 +37,10 @@ use serde::Deserialize;
 
 use crate::engine::api::{CandidateSource, CandidateView, TailscaleState, TailscaleView};
 
-/// Kontrak WS-16: fungsi murni ada di `routes`; tidak diduplikasi.
+/// Kontrak: fungsi murni ada di `routes`; tidak diduplikasi.
 pub use crate::routes::is_tailscale_addr;
 
-/// Batas waktu `tailscale status --json` (D-14).
+/// Batas waktu `tailscale status --json`.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Batas keluaran standar yang dibaca dari CLI.
 pub const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;

@@ -1,4 +1,4 @@
-//! Peta murni Wayland/libei (WS-72): HID usage (K-1 `Control::Key`) <-> kode evdev,
+//! Peta murni Wayland/libei: HID usage (K-1 `Control::Key`) <-> kode evdev,
 //! tombol K-1 (`Control::Button`: 1 kiri, 2 kanan, 3 tengah) <-> kode BTN_* evdev,
 //! scroll K-1 (1/120 takik, positif = kiri/atas) <-> libei (1/120 takik, positif = kanan/bawah).
 //! Tidak digerbangi `cfg` agar dites di host mana pun. API ini dipakai capture.rs dan inject.rs.
@@ -185,7 +185,7 @@ pub fn evdev_to_button(code: u32) -> Option<u16> {
 }
 
 /// Scroll K-1 (dx, dy) -> nilai `scroll_discrete` libei (dx, dy).
-/// K-1: positif horizontal = kiri, vertikal = atas. libei/evdev: positif = kanan/bawah
+/// positif horizontal = kiri, vertikal = atas. libei/evdev: positif = kanan/bawah
 /// (dokumen `ei_scroll` hanya menyebut 120 = satu takik; arah mengikuti konvensi libei).
 /// Kedua sumbu dibalik; `i32::MIN` jenuh ke `i32::MAX`.
 pub fn scroll_to_ei(dx: i32, dy: i32) -> (i32, i32) {

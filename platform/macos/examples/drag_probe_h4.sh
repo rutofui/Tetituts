@@ -68,7 +68,7 @@ exe=platform/macos/target/debug/examples/drag_probe
 
 echo "== H-4 drag native: keluaran di $out"
 
-# --- prasyarat identitas (H-1a)
+# --- prasyarat identitas
 if ! bash desktop/packaging/create-dev-identity.sh --name "$identity" --check >/dev/null 2>&1; then
   die "identitas \"$identity\" belum ada/tepercaya. Jalankan dulu (H-1a): desktop/packaging/create-dev-identity.sh"
 fi

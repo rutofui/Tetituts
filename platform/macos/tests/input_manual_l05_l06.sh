@@ -1,5 +1,5 @@
 #!/bin/sh
-# Pemeriksa prasyarat manual L-05 dan L-06 (WS-20 butir 9). HANYA MEMBACA:
+# Pemeriksa prasyarat manual L-05 dan L-06. HANYA MEMBACA:
 # tidak meluncurkan aplikasi, tidak memposting input, tidak memanggil
 # tccutil/osascript/open, dan tidak memicu dialog izin.
 # Keluar: 0 semua prasyarat ada, 1 pemakaian salah, 2 ada yang kurang.
@@ -46,7 +46,7 @@ done
 
 echo "Pemeriksaan prasyarat L-05 dan L-06 (hanya membaca)"
 
-# H-1a: identitas signing.
+# identitas signing.
 ids=""
 if command -v security >/dev/null 2>&1; then
   ids=$(security find-identity -v -p codesigning 2>/dev/null || true)
@@ -56,7 +56,7 @@ case "$ids" in
   *) say_kurang H-1a "identitas \"$IDENTITY\" tidak ada. Jalankan desktop/packaging/create-dev-identity.sh (sekali, di Terminal biasa)." ;;
 esac
 
-# H-1b: bundel terpasang dengan pengenal yang benar.
+# bundel terpasang dengan pengenal yang benar.
 bid=""
 plist="$app/Contents/Info.plist"
 if [ -x "$app/Contents/MacOS/tetituts-desktop" ] && [ -f "$plist" ] && command -v plutil >/dev/null 2>&1; then

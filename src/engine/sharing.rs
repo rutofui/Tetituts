@@ -1,17 +1,17 @@
 //! Subsistem berbagi (clipboard, transfer, clipboard-file, zona drop) lewat
-//! `engine::api::SharingHooks` (K-4).
+//! `engine::api::SharingHooks`.
 //!
-//! Susunan (WS-31):
+//! Susunan:
 //! - `sharing.rs` (berkas ini): [`Sharing`] = koordinator. Melacak sesi per peer
 //!   (generasi `cx.binding(peer).generation()`), meneruskan kait ke bagian clipboard
 //!   (`clip`) dan transfer (`xfer`), menjembatani clipboard-file (`ClipReq`), dan
 //!   menerbitkan tampilan parsial `AppState.transfers`/`clipboard`.
-//! - `sharing/clip.rs`: `ClipSync` (D-12) + pemantau clipboard + tulis clipboard OS.
-//! - `sharing/xfer.rs`: `TransferMgr` (D-13) + pekerja kanal data, parkir, relay.
+//! - `sharing/clip.rs`: `ClipSync` + pemantau clipboard + tulis clipboard OS.
+//! - `sharing/xfer.rs`: `TransferMgr` + pekerja kanal data, parkir, relay.
 //!
 //! Sebelum `Hello` tiba, peer dianggap pengendali jika izin `mine.control`
 //! aktif dan perangkat lokal bukan pengendali. Klaim dalam `Hello` hanya
-//! boleh mempersempit izin itu (R-1).
+//! boleh mempersempit izin itu.
 
 mod clip;
 mod xfer;
@@ -572,7 +572,7 @@ mod tests {
         )));
     }
 
-    /// R-1: `Hello.controller` adalah klaim diri peer; tanpa izin `control` lokal
+    /// `Hello.controller` adalah klaim diri peer; tanpa izin `control` lokal
     /// untuknya ia tak membuat peer dianggap pengendali.
     #[test]
     fn klaim_controller_tanpa_izin_control_tidak_membuat_pengendali() {
@@ -643,7 +643,7 @@ mod tests {
         );
     }
 
-    /// R-1: dengan izin `control` lokal, klaim benar tetap berfungsi, klaim salah
+    /// dengan izin `control` lokal, klaim benar tetap berfungsi, klaim salah
     /// mempersempit.
     #[test]
     fn controller_of_klaim_hanya_mempersempit() {

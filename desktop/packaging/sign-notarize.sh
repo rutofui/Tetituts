@@ -1,5 +1,5 @@
 #!/bin/bash
-# Signs Tetituts.app with a Developer ID, notarizes it, staples the ticket and verifies it (WS-77, GF-DIST.2).
+# Signs Tetituts.app with a Developer ID, notarizes it, staples the ticket and verifies it (GF-DIST.2).
 # Credentials come ONLY from the environment (same names as tauri-cli). Needs a real Apple Developer account: human step H-DIST.
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -euo pipefail

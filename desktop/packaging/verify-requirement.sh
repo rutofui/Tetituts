@@ -1,5 +1,5 @@
 #!/bin/bash
-# Checks two bundles share the same stable designated requirement (see WS-03 contract).
+# Checks two bundles share the same stable designated requirement.
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -euo pipefail
 

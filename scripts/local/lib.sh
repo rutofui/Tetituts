@@ -1,4 +1,4 @@
-# Fungsi bersama skrip uji lokal WS-60 (di-source, bukan dijalankan). POSIX sh.
+# Fungsi bersama skrip uji lokal (di-source, bukan dijalankan). POSIX sh.
 # Kode keluar semua skrip: 0 lulus, 1 gagal, 2 prasyarat/argumen, 3 terblokir-manusia.
 # Pemanggil WAJIB: set -eu; . "$(dirname "$0")/lib.sh"; lib_init
 
@@ -40,7 +40,7 @@ lib_cleanup() {
   exit $_rc
 }
 
-# Kunci GUI (D-22): mkdir + pid pemilik; gagal cepat (2) bila dipegang proses hidup lain.
+# Kunci GUI: mkdir + pid pemilik; gagal cepat (2) bila dipegang proses hidup lain.
 gui_lock() {
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     _o=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)

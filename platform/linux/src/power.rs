@@ -1,7 +1,6 @@
 //! Penjaga aktivitas Linux (`PowerHint`) lewat inhibitor logind (`Manager.Inhibit`, bus sistem).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>`  (impl `PowerHint`)
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>`  (impl `PowerHint`)
 //!
 //! KEPUTUSAN (paritas macOS D-17): `what` = `"idle"` saja, mode `"block"`: layar/sistem tidak masuk
 //! tidur karena diam saat sesi dikendalikan, tetapi tidur yang diminta pengguna TIDAK diblokir

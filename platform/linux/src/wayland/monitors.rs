@@ -1,6 +1,6 @@
 //! Daftar monitor wayland (WS-72 S-MON).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::monitors::Provider::new() -> io::Result<Provider>`  (impl `MonitorProvider`)
+//! KONSTRUKTOR BEKU: `wayland::monitors::Provider::new() -> io::Result<Provider>`  (impl `MonitorProvider`)
 //!
 //! Sumber (linux): `wl_output` (v4: event `name`, mis. "DP-1") + `zxdg_output_manager_v1` untuk posisi
 //! dan ukuran LOGIS. Utas `wl-monitors` memegang antrean event, menjaga snapshot terbaru, dan
@@ -15,7 +15,7 @@
 //!   menurut urutan id. Tepat satu `primary` bila daftar tidak kosong.
 //! - Urutan: naik menurut `id` (stabil antarpanggilan).
 //! - `id` = nama keluaran (wl_output v4 `name`, atau xdg_output `name`). Tanpa nama (compositor lama)
-//!   dipakai fallback "make-model@x,y" yang TIDAK stabil bila monitor dipindah (T-11); dicatat ke stderr.
+//!   dipakai fallback "make-model@x,y" yang TIDAK stabil bila monitor dipindah; dicatat ke stderr.
 //! - `scale_milli`: rasio piksel mode saat ini / ukuran logis bila keduanya ada (mencakup fractional
 //!   scale: wl_output.scale hanya bilangan bulat, mis. 2 untuk 1.5); selain itu `scale`x1000.
 //!   Batas: ukuran logis dibulatkan compositor, jadi rasio bisa meleset beberapa milli.

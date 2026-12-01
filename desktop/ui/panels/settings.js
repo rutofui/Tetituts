@@ -161,7 +161,7 @@ export function mount(root, ctx) {
       node.textContent = labels[k] ?? "";
       node.hidden = !labels[k];
     }
-    // C-4: sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
+    // sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
     // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
     const inert = {
       drag_native: true,
