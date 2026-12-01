@@ -257,6 +257,36 @@ test("Tempatkan perangkat: diletakkan di kanan semua monitor, bebas benturan", a
   m.panel.unmount();
 });
 
+test("tata letak kosong: perangkat terdeteksi bisa ditempatkan dan disimpan", async () => {
+  const mini = "c".repeat(64);
+  const monitor = { x: 0, y: 0, w: 100, h: 80, scale_milli: 1000, primary: true };
+  const reply = {
+    doc: { version: 2, devices: [], unplaced: [], unplaced_monitors: [] },
+    detected: [
+      { device: "self", monitors: [{ ...monitor, id: "macbook" }] },
+      { device: mini, monitors: [{ ...monitor, id: "mini" }] },
+      { device: "d".repeat(64), monitors: [] },
+    ],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply });
+  const rows = () => m.root.querySelectorAll("[data-unplaced-device]");
+  assert.deepEqual(rows().map((e) => e.getAttribute("data-unplaced-device")), ["self", mini]);
+
+  rows()[0].querySelector("button").click();
+  assert.deepEqual(rows().map((e) => e.getAttribute("data-unplaced-device")), [mini]);
+  rows()[0].querySelector("button").click();
+  assert.equal(rows().length, 0);
+  assert.equal(card(m.root, mini, "mini").getAttribute("data-x"), "100");
+
+  button(m.root, "apply").click();
+  await tick();
+  assert.deepEqual(m.applies[0].doc.devices.map((d) => d.device), ["self", mini]);
+  assert.equal(rows().length, 0);
+  m.panel.unmount();
+});
+
 // --- Perbaikan 1 (review WS-51): balapan pratinjau, susunan aktif, sibuk, fokus ---
 const B = "b".repeat(64);
 const up = (m) => key(card(m.root, "self", "a"), "ArrowUp");
@@ -501,7 +531,8 @@ test("fokus tombol Tempatkan bertahan setelah update(state); baris hilang -> tom
   m.panel.update(st);
   assert.equal(m.doc.activeElement, placeBtn(m.root, "[data-unplaced-device]"), "jatuh ke tombol baki pertama");
   const st2 = clone(st);
-  st2.layout.doc.unplaced = []; // baki kosong
+  st2.layout.doc.unplaced = [];
+  st2.layout.detected = []; // peer tidak lagi terdeteksi, baki kosong
   m.panel.update(st2);
   assert.equal(m.doc.activeElement, button(m.root, "apply"), "jatuh ke Terapkan");
   m.panel.unmount();
