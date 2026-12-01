@@ -80,21 +80,37 @@ fn utf16(units: &[u16]) -> String {
 /// Path antarmuka perangkat monitor fisik (`\\?\DISPLAY#<produk>#<instans>#{guid}`) untuk adaptor
 /// `device_name` (`\\.\DISPLAYn`); `None` bila OS tidak memberi monitor (mis. adaptor tanpa layar).
 fn interface_path(device_name: &[u16; 32]) -> Option<String> {
-    let mut dd = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    // device_name berakhir NUL (dari MONITORINFOEXW); dd diinisialisasi dengan cb benar.
-    let ok = unsafe {
-        EnumDisplayDevicesW(
-            device_name.as_ptr(),
-            0,
-            &mut dd,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-    };
-    let id = utf16(&dd.DeviceID);
-    (ok != 0 && !id.is_empty()).then_some(id)
+    const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+    let mut fallback: Option<String> = None;
+    for dev_num in 0..32u32 {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // device_name berakhir NUL (dari MONITORINFOEXW); dd diinisialisasi dengan cb benar.
+        let ok = unsafe {
+            EnumDisplayDevicesW(
+                device_name.as_ptr(),
+                dev_num,
+                &mut dd,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        let id = utf16(&dd.DeviceID);
+        if id.is_empty() {
+            continue;
+        }
+        if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
+            return Some(id);
+        }
+        if fallback.is_none() {
+            fallback = Some(id);
+        }
+    }
+    fallback
 }
 
 /// Monitor aktif dalam piksel fisik desktop virtual (Per-Monitor-V2). ID dan
@@ -106,7 +122,8 @@ fn interface_path(device_name: &[u16; 32]) -> Option<String> {
 /// dianggap monitor baru). Bila `EnumDisplayDevicesW` gagal dipakai `szDevice` (`\\.\DISPLAYn`),
 /// yang TIDAK stabil antar urutan colok.
 pub fn physical() -> io::Result<Vec<PhysicalMonitor>> {
-    let _scope = DpiScope::per_monitor_v2();
+    let scope = DpiScope::per_monitor_v2();
+    let per_monitor = scope.is_some();
     let mut handles = Vec::<HMONITOR>::new();
     // Enumerasi sinkron; callback hanya meminjam `handles` selama panggilan ini.
     let ok = unsafe {
@@ -130,7 +147,11 @@ pub fn physical() -> io::Result<Vec<PhysicalMonitor>> {
         }
         let rect = info.monitorInfo.rcMonitor;
         let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-        let hr = unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let hr = if per_monitor {
+            unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        } else {
+            -1
+        };
         let id = match interface_path(&info.szDevice) {
             Some(path) => monitor_layout::stable_device_id(&path),
             None => utf16(&info.szDevice),

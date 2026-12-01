@@ -174,7 +174,14 @@ fn send_file(
         frame[5..HEADER].copy_from_slice(&offset.to_be_bytes());
         authorize()?;
         pace(length)?;
-        file.read_exact(&mut frame[HEADER..HEADER + length])?;
+        file.read_exact(&mut frame[HEADER..HEADER + length])
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    invalid("source differs from offered file")
+                } else {
+                    e
+                }
+            })?;
         authorize()?;
         connection.write_frame(&frame[..HEADER + length])?;
         offset += length as u64;

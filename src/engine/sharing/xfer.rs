@@ -214,20 +214,52 @@ pub(crate) fn sweep_orphans(books: &Path, dir: &Path, me: DeviceId) -> usize {
     let Some(path) = ledger_path(books, dir, me) else {
         return 0;
     };
+    let sweep_path = path.with_extension("sweeping");
     let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        if std::fs::rename(&path, &sweep_path).is_ok() {
+            ledger_read(&sweep_path)
+        } else {
+            ledger_read(&path)
+        }
+    } else if std::fs::symlink_metadata(&sweep_path).is_ok_and(|m| m.is_file()) {
+        ledger_read(&sweep_path)
+    } else {
+        return 0;
+    };
+    // Juga gabungkan sisa berkas `.sweeping` sebelumnya jika ada.
     let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     let sub_ok = real_dir(&dir.join("Tetituts"));
     let mut n = 0;
-    for rel in ledger_read(&path) {
-        if rel.starts_with("Tetituts/") && !sub_ok {
+    let mut keep = Vec::new();
+    for rel in entries.drain(..) {
+        let p = if let Some(name) = rel.strip_prefix("Tetituts/") {
+            if !sub_ok {
+                continue;
+            }
+            dir.join("Tetituts").join(name)
+        } else {
+            dir.join(&rel)
+        };
+        if !real_dir(&p) {
             continue;
         }
-        let p = dir.join(&rel);
-        if real_dir(&p) && std::fs::remove_dir_all(&p).is_ok() {
+        if std::fs::remove_dir_all(&p).is_ok() {
             n += 1;
+        } else {
+            keep.push(rel);
         }
     }
-    let _ = std::fs::remove_file(&path);
+    if keep.is_empty() {
+        let _ = std::fs::remove_file(&sweep_path);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    } else {
+        let mut text = keep.join("\n");
+        text.push('\n');
+        let _ = ledger_write(&sweep_path, &text);
+    }
     n
 }
 
@@ -516,8 +548,6 @@ fn classify_send(e: &io::Error) -> DataFailure {
 }
 
 /// C-7: tolak lebih awal (`no_space`) bila ruang bebas folder penerimaan < ukuran tawaran.
-/// ponytail: hanya Unix (`statvfs`); Windows tanpa cek awal (ENOSPC saat menulis tetap gagal
-/// bersih), tambah `GetDiskFreeSpaceExW` bila perlu.
 fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
     #[cfg(unix)]
     if let Ok(s) = rustix::fs::statvfs(dir) {
@@ -528,7 +558,30 @@ fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
             ));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail = 0_u64;
+        // SAFETY: `wide` berakhiran NUL; `free_avail` menunjuk u64 yang dapat ditulis.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && free_avail < need {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "ruang disk tidak cukup",
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (dir, need);
     Ok(())
 }
@@ -537,13 +590,15 @@ fn classify_receive(e: &io::Error) -> DataFailure {
     if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("SHA-256") {
         return DataFailure::VerifyFailed;
     }
-    if e.kind() == io::ErrorKind::StorageFull {
-        return DataFailure::Fatal("no_space".into());
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            DataFailure::Fatal("no_space".into())
+        }
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::FileTooLarge
+        | io::ErrorKind::ReadOnlyFilesystem => DataFailure::Fatal("io".into()),
+        _ => DataFailure::Disconnected,
     }
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        return DataFailure::Fatal("io".into());
-    }
-    DataFailure::Disconnected
 }
 
 // ------------------------------------------------------------------ keadaan
@@ -732,6 +787,7 @@ struct Sess {
 pub(crate) struct XferPart {
     me: Origin,
     mgr: TransferMgr,
+    limits: Limits,
     auto_accept: bool,
     receive_dir: PathBuf,
     cache_dir: PathBuf,
@@ -795,6 +851,7 @@ impl XferPart {
                 name: settings.name.clone(),
             },
             mgr,
+            limits: cfg.limits.clone(),
             auto_accept: settings.auto_accept_files,
             receive_dir,
             // `Cache::open` mengosongkan direktorinya: pakai subfolder khusus.
@@ -1103,6 +1160,7 @@ impl XferPart {
             EngineCommand::UpdateSettings(s) => {
                 self.auto_accept = s.auto_accept_files;
                 self.mgr.set_auto_accept(s.auto_accept_files);
+                self.mgr.set_name(s.name.clone());
                 if !s.receive_dir.as_os_str().is_empty() && s.receive_dir != self.receive_dir {
                     self.receive_dir = s.receive_dir.clone();
                     // Sapu folder baru hanya bila tak ada penerimaan hidup (staging
@@ -1123,9 +1181,6 @@ impl XferPart {
                         );
                     }
                 }
-                // ponytail: `TransferMgr` tidak punya setter nama; `Origin.name` pada
-                // tawaran keluar tetap nama saat start sampai engine dimulai ulang
-                // (hanya tampilan, bukan otorisasi).
                 return;
             }
             _ => return,
@@ -1237,6 +1292,15 @@ impl XferPart {
     ) {
         if !self.is_controller(hub) || self.meta.contains_key(&offer) {
             self.ev("transfer_request_ignored");
+            if !self.meta.contains_key(&offer) {
+                let _ = cx.send(
+                    hub,
+                    Message::TransferCancel {
+                        offer,
+                        why: crate::proto::CancelReason::Error,
+                    },
+                );
+            }
             return;
         }
         let now = cx.now();
@@ -1259,6 +1323,16 @@ impl XferPart {
             .mgr
             .send_files(now, offer, hub, destination, paths, Purpose::Clipboard);
         self.run(cx, eff);
+        if !self.mgr.views().iter().any(|v| v.offer == offer) {
+            self.meta.remove(&offer);
+            let _ = cx.send(
+                hub,
+                Message::TransferCancel {
+                    offer,
+                    why: crate::proto::CancelReason::Error,
+                },
+            );
+        }
     }
 
     /// `ClipReq::CancelFiles`: batalkan tawaran `offer` ke/dari `peer`.
@@ -1344,8 +1418,8 @@ impl XferPart {
                 ..
             } => self.cleanup(cx, offer, peer, reason),
             Effect::CloseConnection { peer, why } => {
-                // HookCtx tidak punya penutup koneksi (TIKET papan): minimal beri tahu UI.
                 self.ev("close_connection_requested");
+                cx.close_peer(peer);
                 cx.emit(EngineEvent::Notice {
                     code: "transfer_protocol_violation",
                     message: format!(
@@ -2012,7 +2086,7 @@ impl XferPart {
         let gen = binding.generation();
         let io_timeout = crate::routes::params(
             cx.route_class(peer).unwrap_or(RouteClass::Fast),
-            &Limits::default(),
+            &self.limits,
         )
         .data_io_timeout;
         let cancel = self.cancel_flag(offer);
@@ -2120,6 +2194,15 @@ impl XferPart {
                 };
                 let outcome = match res {
                     Ok((manifest, hashes, source)) => {
+                        let skipped = source.skipped().len();
+                        if skipped > 0 {
+                            cx.emit(EngineEvent::Notice {
+                                code: "files_skipped",
+                                message: format!(
+                                    "{skipped} tautan simbolis atau berkas khusus tidak ikut dikirim."
+                                ),
+                            });
+                        }
                         run.manifest = Some(Arc::new(manifest.clone()));
                         run.source = Some(Arc::new(source));
                         ManifestOutcome::Ready { manifest, hashes }
@@ -2213,7 +2296,11 @@ impl XferPart {
                 // Selalu turunkan: sukses, gagal, maupun basi (B-2(b)).
                 self.binds = self.binds.saturating_sub(1);
                 let ok = self.meta.get(&offer).is_some_and(|m| m.involves(peer))
-                    && self.run.contains_key(&offer)
+                    && (self.run.contains_key(&offer)
+                        || self
+                            .meta
+                            .get(&offer)
+                            .is_some_and(|m| m.kind == Kind::Relay))
                     && Self::session_ok(cx, peer, gen);
                 let (true, Ok(conn)) = (ok, res) else {
                     self.ev("stale_bound");
@@ -2330,7 +2417,18 @@ impl XferPart {
                     }
                     Err(e) => {
                         self.ev("received_err");
-                        self.fail(cx, offer, attempt, classify_receive(&e));
+                        let mut failure = classify_receive(&e);
+                        // Penerima yang sudah dibatalkan (galat disk) tidak bisa dilanjutkan:
+                        // mengirim ulang hanya akan berputar sampai anggaran coba-ulang habis.
+                        let invalidated = self
+                            .run
+                            .get(&offer)
+                            .and_then(|r| r.receiver.as_ref())
+                            .is_some_and(|r| r.position().is_none() && !r.is_complete());
+                        if invalidated && matches!(failure, DataFailure::Disconnected) {
+                            failure = DataFailure::Fatal("io".into());
+                        }
+                        self.fail(cx, offer, attempt, failure);
                     }
                 }
             }
@@ -2380,10 +2478,20 @@ impl XferPart {
                 let dir = run.cache_dir.clone();
                 match res {
                     Ok(results) => {
-                        if self.meta[&offer].purpose == Purpose::Clipboard {
+                        let clip = self.meta[&offer].purpose == Purpose::Clipboard;
+                        if clip {
                             self.clip_result(cx, offer, peer, &tops, dir, &results);
                         }
-                        let eff = self.mgr.publish_finished(now, offer, results);
+                        let clip_failed = clip
+                            && (results.len() != tops.len()
+                                || results
+                                    .iter()
+                                    .any(|(_, o)| !matches!(o, PublishOutcome::Published { .. })));
+                        let eff = if clip_failed {
+                            self.mgr.publish_failed(now, offer, "io".into())
+                        } else {
+                            self.mgr.publish_finished(now, offer, results)
+                        };
                         self.run(cx, eff);
                     }
                     Err(_) => {

@@ -469,8 +469,9 @@ mod sys {
             Err(busy())
         }
 
-        /// Salinan byte format `f` (`None` bila tak ada/gagal).
+        /// Salinan byte format `f` (`None` bila tak ada/gagal/melebihi batas aman).
         fn data(&self, f: u32) -> Option<Vec<u8>> {
+            const MAX_CLIP_READ_BYTES: usize = 32 * 1024 * 1024;
             // SAFETY: clipboard terbuka (`self`). Handle milik clipboard; hanya dikunci/disalin/dibuka
             // kuncinya, tidak dibebaskan.
             unsafe {
@@ -479,6 +480,9 @@ mod sys {
                     return None;
                 }
                 let size = GlobalSize(h);
+                if size > MAX_CLIP_READ_BYTES {
+                    return None;
+                }
                 let p = GlobalLock(h) as *const u8;
                 if p.is_null() {
                     return None;
@@ -528,16 +532,15 @@ mod sys {
         }
     }
 
-    /// Rahasia: penanda DWORD dibaca hanya bila format ada; clipboard tak bisa dibuka = rahasia.
-    fn is_sensitive(a: &Avail) -> bool {
+    /// Rahasia: penanda DWORD dibaca hanya bila format ada; clipboard sibuk -> Err agar coba ulang, bukan palsu-rahasia.
+    fn is_sensitive(a: &Avail) -> io::Result<bool> {
         if !a.history && !a.cloud {
-            return a.exclude;
+            return Ok(a.exclude);
         }
-        let open = Open::new(false).ok();
-        logic::sensitive(a, |history| {
-            open.as_ref()
-                .and_then(|o| o.data(if history { fmt_history() } else { fmt_cloud() }))
-        })
+        let open = Open::new(false)?;
+        Ok(logic::sensitive(a, |history| {
+            open.data(if history { fmt_history() } else { fmt_cloud() })
+        }))
     }
 
     pub struct System {
@@ -562,6 +565,12 @@ mod sys {
             expect: u64,
             fill: impl FnOnce(&Open) -> io::Result<()>,
         ) -> Result<u64, ClipWriteError> {
+            let origin_fmt = fmt_origin();
+            if origin_fmt == 0 {
+                return Err(ClipWriteError::Io(io::Error::other(
+                    "clipboard: format penanda tidak dapat didaftarkan",
+                )));
+            }
             let o = Open::new(true).map_err(ClipWriteError::Io)?;
             if !logic::expect_ok(expect, seq()) {
                 return Err(ClipWriteError::Changed);
@@ -571,7 +580,7 @@ mod sys {
                 return Err(ClipWriteError::Io(io::Error::last_os_error()));
             }
             fill(&o).map_err(ClipWriteError::Io)?;
-            o.set(fmt_origin(), &logic::origin_payload(&self.profile))
+            o.set(origin_fmt, &logic::origin_payload(&self.profile))
                 .map_err(ClipWriteError::Io)?;
             Ok(seq())
         }
@@ -590,19 +599,26 @@ mod sys {
         }
 
         fn peek(&self) -> io::Result<ClipMeta> {
-            // Token dibaca SEBELUM format: bila isi berubah sesudahnya, token sudah basi.
-            let token = seq();
-            let a = avail();
-            let kind = logic::kind_of(&a).map(|k| match k {
-                Kind::Files => ClipKind::Files { count: 0, total: 0 },
-                Kind::Text => ClipKind::Text { bytes: 0 },
-            });
-            Ok(ClipMeta {
-                token,
-                kind,
-                sensitive: is_sensitive(&a),
-                ours: a.origin,
-            })
+            // Token dan status dibaca konsisten (coba ulang sekali bila berubah di tengah).
+            for _ in 0..2 {
+                let token = seq();
+                let a = avail();
+                let sensitive = is_sensitive(&a)?;
+                if seq() != token {
+                    continue;
+                }
+                let kind = logic::kind_of(&a).map(|k| match k {
+                    Kind::Files => ClipKind::Files { count: 0, total: 0 },
+                    Kind::Text => ClipKind::Text { bytes: 0 },
+                });
+                return Ok(ClipMeta {
+                    token,
+                    kind,
+                    sensitive,
+                    ours: a.origin,
+                });
+            }
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
         }
 
         fn read(&self) -> io::Result<ClipRead> {
@@ -651,12 +667,17 @@ mod sys {
             }
             let mut files = Vec::with_capacity(paths.len());
             for p in paths {
-                let w: Vec<u16> = p.as_os_str().encode_wide().collect();
+                let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
                 if !logic::valid_path(&w) {
                     return Err(invalid(format!(
                         "clipboard: path harus absolut dan tanpa NUL: {}",
                         p.display()
                     )));
+                }
+                for u in &mut w {
+                    if *u == b'/' as u16 {
+                        *u = b'\\' as u16;
+                    }
                 }
                 files.push(w);
             }

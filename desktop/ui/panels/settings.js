@@ -19,8 +19,10 @@ const utf8Len = (s) => new TextEncoder().encode(s).length;
 /** Validasi Settings (port boleh berupa string dari kontrol). -> { ok, errors: { <bidang>: pesan } } */
 export function validateSettings(s) {
   const errors = {};
-  const name = typeof s?.name === "string" ? s.name.trim() : "";
+  const rawName = typeof s?.name === "string" ? s.name : "";
+  const name = rawName.trim();
   if (!name) errors.name = "Nama perangkat tidak boleh kosong.";
+  else if (/[\x00-\x1f\x7f]/.test(rawName)) errors.name = "Nama tidak boleh mengandung karakter kontrol.";
   else if (utf8Len(name) > MAX_NAME_BYTES) errors.name = `Nama terlalu panjang (maksimal ${MAX_NAME_BYTES} byte).`;
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
@@ -109,12 +111,18 @@ export function mount(root, ctx) {
   for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
-  form.append(formErr, save);
+  const footer = el("div", { class: "settings-footer" });
+  footer.append(formErr, save);
+  form.append(footer);
   root.replaceChildren(el("h2", {}, "Pengaturan"), form);
 
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
   let draftDirLabel = "";
+  const syncDirty = () => {
+    if (touched.size > 0) save.setAttribute("data-dirty", "true");
+    else save.removeAttribute("data-dirty");
+  };
   const mine = (f) => !touched.has(f);
   /** Isi ulang kontrol yang belum disunting dari `latest`. */
   function fill() {
@@ -197,6 +205,7 @@ export function mount(root, ctx) {
       if (!alive) return;
       if (latest === base) latest = s;
       for (const f of sent) touched.delete(f);
+      syncDirty();
       fill();
       ctx.notify("Pengaturan disimpan");
     } catch (e) {
@@ -216,13 +225,17 @@ export function mount(root, ctx) {
     draftDirLabel = r.label ?? "";
     showDir();
     touched.add("receive_dir");
+    syncDirty();
   }
 
   for (const [f, c] of Object.entries(controls)) {
-    const mark = () => { touched.add(f); };
+    const mark = () => { touched.add(f); syncDirty(); };
     on(c, "input", mark);
     on(c, "change", mark);
   }
+  const onEnter = (e) => { if (e.key === "Enter") { e.preventDefault?.(); void doSave(); } };
+  on(controls.name, "keydown", onEnter);
+  on(controls.port, "keydown", onEnter);
   on(save, "click", () => { void doSave(); });
   on(pick, "click", () => { void doPick(); });
 
@@ -234,7 +247,7 @@ export function mount(root, ctx) {
       s = ctx.state?.get?.()?.settings;
       if (!s && alive) formErr.textContent = `Gagal memuat pengaturan: ${errText(e)}`;
     }
-    if (alive && s) { latest = s; fill(); }
+    if (alive && s && !latest) { latest = s; fill(); }
   })();
 
   return {

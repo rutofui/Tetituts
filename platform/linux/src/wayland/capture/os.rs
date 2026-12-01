@@ -326,13 +326,19 @@ fn handle_ei(
     let pressed = |s: ei::button::ButtonState| s == ei::button::ButtonState::Press;
     match ev {
         EiEvent::SeatAdded(s) => {
-            s.seat.bind_capabilities(&[
+            let caps: Vec<DeviceCapability> = [
                 DeviceCapability::Pointer,
                 DeviceCapability::Keyboard,
                 DeviceCapability::Scroll,
                 DeviceCapability::Button,
-            ]);
-            let _ = ctx.flush();
+            ]
+            .into_iter()
+            .filter(|c| s.seat.has_capability(*c))
+            .collect();
+            if !caps.is_empty() {
+                s.seat.bind_capabilities(&caps);
+                let _ = ctx.flush();
+            }
             None
         }
         EiEvent::PointerMotion(m) => {

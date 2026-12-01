@@ -60,7 +60,12 @@ pub enum PublishOutcome {
 pub fn validate_publish_name(name: &str) -> io::Result<()> {
     use crate::transfer_manifest::{validate, EntryKind, ManifestEntry};
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid publication name");
-    if name.contains('/') || matches!(name, "." | "..") || name.starts_with(".tetituts-") {
+    if name.contains('/')
+        || matches!(name, "." | "..")
+        || name
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
+    {
         return Err(invalid());
     }
     validate(vec![ManifestEntry {
@@ -275,10 +280,16 @@ impl Cache {
         let dir = dir.canonicalize()?;
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
+            let path = entry.path();
             if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
+                std::fs::remove_dir_all(path)?;
+            } else if let Err(e) = std::fs::remove_file(&path) {
+                // Di Windows, tautan direktori/junction melaporkan is_dir() == false tetapi harus dihapus dengan remove_dir.
+                #[cfg(windows)]
+                if std::fs::remove_dir(&path).is_ok() {
+                    continue;
+                }
+                return Err(e);
             }
         }
         Ok(Cache {
@@ -300,9 +311,9 @@ impl Cache {
             return Err(exceeded());
         }
         if self.usage().saturating_add(bytes) > self.quota {
-            self.evict(now, bytes)?;
+            let evict_err = self.evict(now, bytes).err();
             if self.usage().saturating_add(bytes) > self.quota {
-                return Err(exceeded());
+                return Err(evict_err.unwrap_or_else(exceeded));
             }
         }
         let path = self.dir.join(format!("{:032x}", u128::from_be_bytes(key)));
@@ -424,8 +435,8 @@ mod unix {
     use rustix::{
         fd::OwnedFd,
         fs::{
-            fstat, mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode, OFlags,
-            RenameFlags, Stat, CWD,
+            fstat, mkdirat, openat, renameat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode,
+            OFlags, RenameFlags, Stat, CWD,
         },
         io::Errno,
         process::geteuid,
@@ -449,6 +460,23 @@ mod unix {
         name: String,
         published: bool,
         cleaned: bool,
+    }
+
+    fn remove_with_retry(path: &Path) -> io::Result<()> {
+        let mut budget = MOVE_RETRY_BUDGET_MS;
+        let mut attempt = 0;
+        loop {
+            match remove_entry(path) {
+                Err(error) if error.raw_os_error().is_some_and(is_transient_code) => {
+                    match take_retry_delay(attempt, &mut budget) {
+                        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                        None => return Err(error),
+                    }
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
     }
 
     impl Stage {
@@ -927,7 +955,11 @@ mod unix {
                             PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
                             _ => (name.as_str(), None),
                         };
-                        if renamed.is_none() && target.starts_with(".tetituts-") {
+                        if renamed.is_none()
+                            && target
+                                .get(..10)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
+                        {
                             PublishOutcome::Conflict
                         } else {
                             authorize()?;
@@ -940,6 +972,32 @@ mod unix {
                             ) {
                                 Ok(()) => PublishOutcome::Published { renamed },
                                 Err(Errno::EXIST | Errno::NOTEMPTY) => PublishOutcome::Conflict,
+                                // Volume tanpa rename eksklusif (NFS, sshfs, share jaringan):
+                                // jangan buang data yang sudah terverifikasi; periksa nama lalu
+                                // pindahkan biasa.
+                                Err(e)
+                                    if e == Errno::INVAL
+                                        || e == Errno::NOTSUP
+                                        || e == Errno::OPNOTSUPP =>
+                                {
+                                    match statat(
+                                        &self.stage.destination,
+                                        target,
+                                        AtFlags::SYMLINK_NOFOLLOW,
+                                    ) {
+                                        Ok(_) => PublishOutcome::Conflict,
+                                        Err(Errno::NOENT) => match renameat(
+                                            &self.stage.directory,
+                                            name.as_str(),
+                                            &self.stage.destination,
+                                            target,
+                                        ) {
+                                            Ok(()) => PublishOutcome::Published { renamed },
+                                            Err(_) => PublishOutcome::Conflict,
+                                        },
+                                        Err(_) => PublishOutcome::Conflict,
+                                    }
+                                }
                                 Err(_) => {
                                     let _ = remove_entry(&self.stage.directory, name);
                                     PublishOutcome::Failed
@@ -1216,6 +1274,23 @@ mod win {
         cleaned: bool,
     }
 
+    fn remove_with_retry(path: &Path) -> io::Result<()> {
+        let mut budget = MOVE_RETRY_BUDGET_MS;
+        let mut attempt = 0;
+        loop {
+            match remove_entry(path) {
+                Err(error) if error.raw_os_error().is_some_and(is_transient_code) => {
+                    match take_retry_delay(attempt, &mut budget) {
+                        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                        None => return Err(error),
+                    }
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
     impl Stage {
         fn create(destination: &Path) -> io::Result<Self> {
             if !destination.is_absolute() {
@@ -1254,7 +1329,7 @@ mod win {
                 return Ok(());
             }
             self.pin = None;
-            remove_entry(&self.dir)?;
+            remove_with_retry(&self.dir)?;
             self.cleaned = true;
             Ok(())
         }
@@ -1273,7 +1348,8 @@ mod win {
             }
             // Memindahkan direktori yang handlenya ditahan gagal: lepas dulu.
             self.pin = None;
-            let result = move_no_replace(&self.dir, &self.destination.join(name));
+            let mut budget = MOVE_RETRY_BUDGET_MS;
+            let result = move_with_retry(&self.dir, &self.destination.join(name), &mut budget);
             match result {
                 Ok(()) => {
                     self.published = true;
@@ -1593,7 +1669,11 @@ mod win {
                             PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
                             _ => (name.as_str(), None),
                         };
-                        if renamed.is_none() && target.starts_with(".tetituts-") {
+                        if renamed.is_none()
+                            && target
+                                .get(..10)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
+                        {
                             PublishOutcome::Conflict
                         } else {
                             authorize()?;

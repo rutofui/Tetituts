@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{InputSink, SinkCaps};
 use tetituts::proto::MonitorInfo;
@@ -29,6 +30,9 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_IO, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
@@ -39,32 +43,39 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 
 /// Penanda `dwExtraInfo` pada event hasil injeksi sendiri; capture mengenalinya lewat nilai ini.
 pub const TAG: usize = 0x5465_7469;
-const DEFAULT_DESKTOP: [u16; 8] = [68, 101, 102, 97, 117, 108, 116, 0];
+const PHYSICAL_REFRESH: Duration = Duration::from_secs(1);
+const CAN_POST_CACHE: Duration = Duration::from_millis(50);
 
-/// Hanya memeriksa desktop. Windows tetap bisa menolak injeksi ke target tertentu (UIPI).
+/// Hanya memeriksa desktop (case-insensitive "Default"). Windows tetap bisa menolak injeksi ke target tertentu (UIPI).
 fn can_post() -> bool {
     unsafe {
         let desktop = GetThreadDesktop(GetCurrentThreadId());
         if desktop.is_null() {
             return false;
         }
-        let mut name = [0_u16; DEFAULT_DESKTOP.len()];
+        let mut name = [0_u16; 32];
         let mut is_input = 0_i32;
-        GetUserObjectInformationW(
+        if GetUserObjectInformationW(
             desktop,
             UOI_NAME,
             name.as_mut_ptr().cast(),
-            size_of::<[u16; DEFAULT_DESKTOP.len()]>() as u32,
+            size_of::<[u16; 32]>() as u32,
+            null_mut(),
+        ) == 0
+        {
+            return false;
+        }
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        if !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default") {
+            return false;
+        }
+        GetUserObjectInformationW(
+            desktop,
+            UOI_IO,
+            (&mut is_input as *mut i32).cast(),
+            size_of::<i32>() as u32,
             null_mut(),
         ) != 0
-            && name == DEFAULT_DESKTOP
-            && GetUserObjectInformationW(
-                desktop,
-                UOI_IO,
-                (&mut is_input as *mut i32).cast(),
-                size_of::<i32>() as u32,
-                null_mut(),
-            ) != 0
             && is_input != 0
     }
 }
@@ -79,8 +90,10 @@ fn desktop_unavailable() -> io::Error {
 pub struct Sink {
     held: BTreeSet<Control>,
     monitors: Vec<MonitorInfo>,
-    /// Cache `monitors::physical()`; disegarkan di `set_monitors` dan sekali saat id tak ketemu.
+    /// Cache `monitors::physical()`; disegarkan berkala dan saat id tak ketemu.
     physical: Vec<PhysicalMonitor>,
+    physical_at: Option<Instant>,
+    can_post_ok_at: Option<Instant>,
     unsupported: u64,
     repeat_timing: RepeatTiming,
     driver: Option<Driver>,
@@ -100,6 +113,8 @@ impl Sink {
             held: BTreeSet::new(),
             monitors: Vec::new(),
             physical: Vec::new(),
+            physical_at: None,
+            can_post_ok_at: None,
             unsupported: 0,
             repeat_timing: repeat::system_timing().unwrap_or_default(),
             driver: None,
@@ -110,6 +125,9 @@ impl Sink {
     fn driver(&mut self) -> Option<&Driver> {
         if self.driver.is_none() {
             self.driver = Driver::spawn(self.repeat_timing, |usage| {
+                if !can_post() {
+                    return Err(desktop_unavailable());
+                }
                 let event = control_event(Control::Key(usage), false)
                     .ok_or_else(|| io::Error::other("ulangan tuts tak terpetakan"))?;
                 post(&[event])
@@ -119,18 +137,33 @@ impl Sink {
         self.driver.as_ref()
     }
 
-    /// Koordinat absolut untuk `MoveTo`; segarkan cache fisik sekali bila id tak ketemu.
+    /// Koordinat absolut untuk `MoveTo`; segarkan cache fisik bila basi (> 1 detik) atau id tak ketemu.
     fn resolve_absolute(&mut self, id: &str, x: u16, y: u16) -> Option<(i32, i32)> {
-        if let Some(at) = absolute_on_virtual_desktop(&self.physical, id, x, y) {
-            return Some(at);
+        let now = Instant::now();
+        let stale = self
+            .physical_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= PHYSICAL_REFRESH);
+        if !stale {
+            if let Some(at) = absolute_on_virtual_desktop(&self.physical, id, x, y) {
+                return Some(at);
+            }
         }
-        self.physical = crate::monitors::physical().unwrap_or_default();
+        if let Ok(phys) = crate::monitors::physical() {
+            self.physical = phys;
+            self.physical_at = Some(now);
+        }
         absolute_on_virtual_desktop(&self.physical, id, x, y)
     }
 
     /// Daftar monitor terakhir dari `set_monitors` (indeks `MoveTo.monitor` merujuk daftar ini).
     pub fn monitors(&self) -> &[MonitorInfo] {
         &self.monitors
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let _ = self.finish_cleanup();
     }
 }
 
@@ -146,19 +179,36 @@ impl InputSink for Sink {
 
     fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
         self.monitors = monitors.to_vec();
-        self.physical = crate::monitors::physical().unwrap_or_default();
+        if let Ok(phys) = crate::monitors::physical() {
+            self.physical = phys;
+            self.physical_at = Some(Instant::now());
+        }
     }
 
     fn dispatch(&mut self, input: Input) -> io::Result<()> {
-        // Galat posting ulangan (mis. UIPI) dilaporkan sekali; ulangan sudah berhenti.
-        if let Some(e) = self.driver.as_ref().and_then(Driver::take_failure) {
-            return Err(e);
-        }
+        let driver_err = self.driver.as_ref().and_then(Driver::take_failure);
         if matches!(input, Input::Up(control) if !self.held.contains(&control)) {
-            return Ok(());
+            return driver_err.map_or(Ok(()), Err);
+        }
+        if let Input::Up(control) = input {
+            // Lepas tuts/tombol meski ulangan melaporkan galat agar tidak ada yang tersangkut.
+            if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
+                d.release(usage);
+            }
+            if let Some(event) = control_event(control, true) {
+                self.post_checked(&[event])?;
+            }
+            self.held.remove(&control);
+            return driver_err.map_or(Ok(()), Err);
+        }
+        if let Some(e) = driver_err {
+            return Err(e);
         }
         match input {
             Input::Down(control) => {
+                if self.held.contains(&control) {
+                    return Ok(());
+                }
                 let Some(event) = control_event(control, false) else {
                     self.unsupported += 1;
                     return Ok(());
@@ -173,17 +223,7 @@ impl InputSink for Sink {
                     }
                 }
             }
-            Input::Up(control) => {
-                // Hentikan ulangan SEBELUM `Up` diposting (tidak ada keyDown sesudah `Up`).
-                if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
-                    d.release(usage);
-                }
-                // `held` memuat hanya kontrol terpetakan, jadi `control_event` selalu `Some`.
-                if let Some(event) = control_event(control, true) {
-                    self.post_checked(&[event])?;
-                }
-                self.held.remove(&control);
-            }
+            Input::Up(_) => unreachable!(),
             Input::Motion { dx, dy } => self.post_checked(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE)])?,
             Input::Scroll { dx, dy } => {
                 let events = scroll_events(dx, dy);
@@ -219,30 +259,52 @@ impl InputSink for Sink {
         !self.held.is_empty()
     }
 
-    /// Lepas semua kontrol yang masih tertahan. Gagal di tengah: sisanya tetap tertahan dan
-    /// `cleanup_pending()` tetap `true` (pemanggil mengulang sebelum lease baru).
+    /// Lepas semua kontrol yang masih tertahan; coba lepas SEMUANYA meski ada yang gagal agar
+    /// tidak ada kontrol tersisa tertahan, lalu kembalikan galat pertama bila ada.
     fn finish_cleanup(&mut self) -> io::Result<()> {
         if let Some(d) = &self.driver {
             d.cancel_all();
-            let _ = d.take_failure(); // pelepasan di bawah melaporkan galat OS yang sama
+            let _ = d.take_failure();
         }
         let pending: Vec<Control> = self.held.iter().copied().collect();
+        let mut first_err = None;
         for control in pending {
             if let Some(event) = control_event(control, true) {
-                self.post_checked(&[event])?;
+                match self.post_checked(&[event]) {
+                    Ok(()) => {
+                        self.held.remove(&control);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            } else {
+                self.held.remove(&control);
             }
-            self.held.remove(&control);
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 }
 
 impl Sink {
-    fn post_checked(&self, events: &[INPUT]) -> io::Result<()> {
-        if !can_post() {
-            return Err(desktop_unavailable());
+    fn post_checked(&mut self, events: &[INPUT]) -> io::Result<()> {
+        let now = Instant::now();
+        let fresh = self
+            .can_post_ok_at
+            .is_some_and(|t| now.saturating_duration_since(t) < CAN_POST_CACHE);
+        if !fresh {
+            if !can_post() {
+                return Err(desktop_unavailable());
+            }
+            self.can_post_ok_at = Some(now);
         }
-        post(events)
+        let r = post(events);
+        if r.is_err() {
+            self.can_post_ok_at = None;
+        }
+        r
     }
 }
 
@@ -250,13 +312,17 @@ impl Sink {
 fn post(events: &[INPUT]) -> io::Result<()> {
     let expected = events.len() as u32;
     unsafe {
+        let prev_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         SetLastError(0);
         let inserted = SendInput(expected, events.as_ptr(), size_of::<INPUT>() as i32);
+        let code = GetLastError();
+        if !prev_dpi.is_null() {
+            SetThreadDpiAwarenessContext(prev_dpi);
+        }
         if inserted == expected {
             return Ok(());
         }
         // Kegagalan UIPI dapat meninggalkan kode nol.
-        let code = GetLastError();
         let kind = if code == 0 || code == ERROR_ACCESS_DENIED {
             io::ErrorKind::PermissionDenied
         } else {

@@ -933,10 +933,21 @@ impl Router {
             } else if !surfaces.iter().any(|s| contains(&s.rect, cursor)) {
                 let nearest = surfaces
                     .iter()
-                    .map(|s| clamp_into(&s.rect, cursor))
-                    .min_by_key(|c| dist2(*c, cursor));
-                if let (Some(c), State::Remote(r)) = (nearest, &mut self.state) {
+                    .map(|s| (clamp_into(&s.rect, cursor), s))
+                    .min_by_key(|(c, _)| dist2(*c, cursor));
+                if let (Some((c, s)), State::Remote(r)) = (nearest, &mut self.state) {
                     r.cursor = c;
+                    if self.peers.get(&r.peer).is_none_or(|p| p.pointer_absolute) {
+                        let (x, y) = norm_in(&s.rect, c);
+                        out.push(RouterOut::Send {
+                            peer: r.peer,
+                            input: Input::MoveTo {
+                                monitor: s.index,
+                                x,
+                                y,
+                            },
+                        });
+                    }
                 }
             }
         }
@@ -952,12 +963,10 @@ impl Router {
         out: &mut Vec<RouterOut>,
     ) {
         match c {
-            // Gerak saat menunggu lease masih menggerakkan kursor lokal. Bila
-            // terlambat keluar dari antrean, jangan terapkan lagi di layar tujuan.
-            Captured::Input {
-                input: Input::Motion { .. },
-                at,
-            } if matches!(&self.state, State::Remote(remote) if at < remote.entered_at) => {}
+            // Input saat menunggu lease bukan bagian dari sesi tujuan; bila terlambat keluar
+            // dari antrean, jangan terapkan lagi di layar tujuan (hindari gerak/tombol nyasar).
+            Captured::Input { at, .. }
+                if matches!(&self.state, State::Remote(remote) if at < remote.entered_at) => {}
             Captured::Input { input, .. } => self.on_input(input, now, held, out),
             Captured::Pointer { x, y, .. } => self.on_pointer(x, y, now, held, out),
             Captured::Activated {
@@ -999,6 +1008,9 @@ impl Router {
                 );
             }
             Captured::Stopped(_) => {
+                // Lepas yang terjadi saat sumber mati tidak pernah terlihat; probe `any_held`
+                // tetap menjaga tombol yang benar-benar masih ditahan.
+                self.visible_held.clear();
                 self.go_local(
                     Leave {
                         lease_alive: true,
@@ -1237,12 +1249,19 @@ impl Router {
         let target = if surfaces.iter().any(|s| contains(&s.rect, new)) {
             new
         } else {
+            // Utamakan monitor tempat kursor berasal agar lintasan diagonal tidak melompat ke layar sebelah.
+            if let Some(os) = surfaces.iter().find(|os| contains(&os.rect, r.cursor)) {
+                let c = clamp_into(&os.rect, new);
+                crossing = self.crossing_from(r, os, new, c);
+            }
             // Titik terdekat pada gabungan monitor tujuan.
             let (clamped, s) = surfaces
                 .iter()
                 .map(|s| (clamp_into(&s.rect, new), s))
                 .min_by_key(|(c, _)| dist2(*c, new))?;
-            crossing = self.crossing_from(r, s, new, clamped);
+            if crossing.is_none() {
+                crossing = self.crossing_from(r, s, new, clamped);
+            }
             clamped
         };
         if crossing.is_some() {
@@ -2410,13 +2429,34 @@ impl Router {
             }
             _ => {}
         }
-        for peer in b.group.dispatch(input) {
+        let detached = match input {
+            Input::Down(c) | Input::Up(c) => {
+                let swapped = swap_control(c);
+                let map = &self.peers;
+                b.group.dispatch_mapped(|peer| {
+                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd)
+                    {
+                        swapped
+                    } else {
+                        c
+                    };
+                    match input {
+                        Input::Down(_) => Input::Down(chosen),
+                        _ => Input::Up(chosen),
+                    }
+                })
+            }
+            other => b.group.dispatch(other),
+        };
+        let mut evicted = false;
+        for peer in detached {
             if let Some(m) = b.members.remove(&peer) {
+                evicted = true;
                 out.push(RouterOut::EndLease { peer, req: m.req });
             }
         }
         let members = joined(b);
-        if !members.is_empty() {
+        if b.suppressing && (!members.is_empty() || evicted) {
             self.set_focus(FocusView::Broadcast { members }, out);
         }
     }
@@ -2441,8 +2481,18 @@ impl Router {
 
     fn leave_bcast(&mut self, mut b: Bcast, how: Leave, out: &mut Vec<RouterOut>) {
         if how.lease_alive {
+            let map = &self.peers;
             for c in std::mem::take(&mut b.held) {
-                b.group.dispatch(Input::Up(c));
+                let swapped = swap_control(c);
+                b.group.dispatch_mapped(|peer| {
+                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd)
+                    {
+                        swapped
+                    } else {
+                        c
+                    };
+                    Input::Up(chosen)
+                });
             }
             b.group.finish();
             for (peer, m) in &b.members {
@@ -4066,5 +4116,85 @@ mod tests {
         assert!(total_requests > 100, "{total_requests}");
         assert!(total_sends > 100, "{total_sends}");
         assert!(total_joined > 0, "{total_joined}");
+    }
+
+    #[test]
+    fn stale_captured_input_before_entered_at_is_dropped() {
+        let mut rig = Rig::observe();
+        let before_enter = rig.now;
+        rig.now += Duration::from_millis(25);
+        rig.enter_b(500);
+        // Input yang diambil sebelum enter_b selesai harus dibuang agar tidak nyasar di tujuan.
+        let out_stale = rig.send(RouterIn::Captured(Captured::Input {
+            input: Input::Motion { dx: 40, dy: 0 },
+            at: before_enter,
+        }));
+        assert!(sends(&out_stale).is_empty(), "{out_stale:?}");
+        // Input sesudah masuk ke remote diteruskan normal (diterjemahkan menjadi MoveTo untuk B yang pointer_absolute).
+        let out_fresh = rig.input(Input::Motion { dx: 12, dy: 0 });
+        assert!(
+            sends(&out_fresh).contains(&(
+                B,
+                Input::MoveTo {
+                    monitor: 0,
+                    x: normalize(12, 1920),
+                    y: normalize(500, 1080),
+                }
+            )),
+            "{out_fresh:?}"
+        );
+    }
+
+    #[test]
+    fn on_layout_clamp_emits_moveto_for_pointer_absolute() {
+        let mut rig = Rig::observe();
+        rig.enter_b(950);
+        // Susutkan monitor B menjadi 1280x720 sehingga kursor y=950 keluar batas -> harus dijepit & MoveTo dikirim.
+        let geometry = Geometry::new(vec![
+            mon(A, "a0", 0, 0, 1920, 1080),
+            mon(B, "b0", 1920, 0, 1280, 720),
+        ])
+        .unwrap();
+        let mut peers = BTreeMap::new();
+        peers.insert(B, vec![info("b0", 0, 0, 1280, 720, true)]);
+        let out = rig.send(RouterIn::LayoutApplied {
+            geometry,
+            local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+            peer_monitors: peers,
+        });
+        assert!(
+            sends(&out).iter().any(|(p, i)| {
+                *p == B && matches!(i, Input::MoveTo { monitor: 0, y, .. } if *y == normalize(719, 720))
+            }),
+            "diharapkan MoveTo terjepit saat layout menyusut: {out:?}"
+        );
+    }
+
+    #[test]
+    fn remote_exit_checks_origin_monitor_surface_first() {
+        let mut rig = Rig::observe();
+        let geometry = Geometry::new(vec![
+            mon(A, "a0", 0, 0, 1920, 1080),
+            mon(B, "b0", 1920, 0, 1920, 1080),
+            mon(B, "b1", 1920, 1080, 1280, 720),
+        ])
+        .unwrap();
+        let mut peers = BTreeMap::new();
+        peers.insert(
+            B,
+            vec![
+                info("b0", 0, 0, 1920, 1080, true),
+                info("b1", 0, 1080, 1280, 720, false),
+            ],
+        );
+        rig.send(RouterIn::LayoutApplied {
+            geometry,
+            local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+            peer_monitors: peers,
+        });
+        rig.enter_b(500);
+        // Gerak ke kiri melewati tepi 1920 kembali dari B(b0) ke Local(A).
+        let out = rig.input(Input::Motion { dx: -50, dy: 0 });
+        assert_eq!(rig.r.focus(), FocusView::Local, "{out:?}");
     }
 }

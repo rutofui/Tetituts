@@ -52,12 +52,12 @@ use crate::layout_sync;
 use crate::link::{Mux, MuxConfig, MuxHandle};
 use crate::ports::{
     Adapters, ClipCaps, ClipboardBackend, MonitorProvider, OsPermissions, PermState, PermStatus,
-    PowerHint, SessionEvent, SinkCaps, SourceCaps, StopReason,
+    PowerHint, SessionEvent, SessionWatch, SinkCaps, SourceCaps, StopReason,
 };
 use crate::proto::{
     ByeReason, Caps, DenyReason, DeviceId, EndReason, FocusView, LeasePurpose, Message,
     MonitorInfo, OfferId, Os, RosterEntry, RouteClass, MAX_LABEL_BYTES, MAX_MONITORS,
-    MAX_NAME_BYTES, MAX_ROSTER,
+    MAX_MONITOR_ID_BYTES, MAX_NAME_BYTES, MAX_ROSTER,
 };
 use crate::routes::{RouteTarget, MAX_MANUAL_TARGETS, REMEMBERED_PREFIX};
 use crate::session::{
@@ -380,6 +380,7 @@ fn build(
 
     let mut local_monitors = monitors.monitors().unwrap_or_default();
     local_monitors.truncate(MAX_MONITORS);
+    clamp_monitor_ids(&mut local_monitors);
 
     #[cfg(feature = "dev-hooks")]
     let (watchdog, latency) = (
@@ -405,25 +406,23 @@ fn build(
     })?;
 
     let gate = PairAcceptGate::default();
-    let advert_name = if cfg.profile.is_empty() || cfg.profile == "default" {
-        settings.name.clone()
-    } else {
-        format!("{} ({})", settings.name, cfg.profile)
-    };
+    let advert_name = advert_name(&settings.name, &cfg.profile);
     let backoff_cfg = env.net.backoff;
+    let net_tuning = env.net;
     let mut net = Net::new(NetInit {
         identity: identity.clone(),
         trust: trust.clone(),
         gate: gate.clone(),
         advert_name,
         own_id8: crate::discovery::id8_of(&id),
-        tuning: env.net,
+        tuning: net_tuning.clone(),
         ev: ev.clone(),
     });
     if let Some(b) = ble {
         net.attach_ble(b);
     }
-    let pairing = PairingFlow::new(&identity, settings.name.clone(), gate.clone());
+    let mut pairing = PairingFlow::new(&identity, settings.name.clone(), gate.clone());
+    pairing.set_tuning(&net_tuning);
 
     // Entri peer hidup dari trust; alamat tersimpan ke RouteBook.
     let now = clock.now();
@@ -478,6 +477,7 @@ fn build(
         ctl,
         clipboard,
         monitors,
+        _session: session,
         permissions,
         power,
         power_guard: None,
@@ -712,6 +712,7 @@ pub(crate) struct PeerEntry {
 pub(crate) struct BroadcastInfo {
     pub members: Vec<(DeviceId, u16)>,
     pub mode: Mode,
+    pub evicted: Vec<DeviceId>,
 }
 
 /// Kedaluwarsa entri `pending` (D-08).
@@ -744,6 +745,7 @@ pub(crate) struct Core {
     pub ctl: Control,
     pub clipboard: Box<dyn ClipboardBackend>,
     pub monitors: Box<dyn MonitorProvider>,
+    pub _session: Box<dyn SessionWatch>,
     pub permissions: Box<dyn OsPermissions>,
     pub power: Box<dyn PowerHint>,
     /// Penjaga aktivitas OS (D-17): dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
@@ -932,9 +934,31 @@ impl HookHost for HostView<'_> {
     fn now(&self) -> Instant {
         self.core.clock.now()
     }
+    fn close_peer(&mut self, peer: DeviceId) {
+        if let Some(live) = self.exposed(&peer) {
+            live.mux.close();
+        }
+    }
 }
 
 // ------------------------------------------------------------------ fungsi murni
+
+fn clamp_monitor_ids(list: &mut [MonitorInfo]) {
+    for m in list {
+        m.id = clamp_bytes(&m.id, MAX_MONITOR_ID_BYTES);
+    }
+}
+
+/// Nama iklan mDNS: nama perangkat, ditambah profil bila bukan bawaan, dipotong ke batas
+/// 63 byte nama instans DNS-SD (lebih panjang = iklan ditolak tanpa suara).
+fn advert_name(name: &str, profile: &str) -> String {
+    let full = if profile.is_empty() || profile == "default" {
+        name.to_owned()
+    } else {
+        format!("{name} ({profile})")
+    };
+    clamp_bytes(&full, 63)
+}
 
 /// Potong ke paling banyak `max` byte pada batas karakter.
 pub(crate) fn clamp_bytes(s: &str, max: usize) -> String {
@@ -1016,8 +1040,7 @@ pub(crate) fn focus_state(view: &FocusView, bc: Option<&BroadcastInfo>) -> Focus
                     .collect(),
             ),
             broadcast_mode: bc.map(|b| b.mode.into()),
-            // Pengisi evicted: WS-30 lanjutan/WS-40 (G3).
-            evicted: Vec::new(),
+            evicted: bc.map(|b| b.evicted.clone()).unwrap_or_default(),
         },
     }
 }
@@ -1815,6 +1838,7 @@ impl Engine {
         self.core.net.forget(peer);
         self.core.peers.remove(&peer);
         self.core.outgoing.remove(&peer);
+        self.maybe_clear_target_roster();
         self.core.peers_dirty = true;
         self.push_layout();
         self.dirty();
@@ -1978,12 +2002,10 @@ impl Engine {
     }
 
     fn cmd_take_over(&mut self) -> Result<Reply, EngineError> {
-        if self.core.incoming.is_some() {
-            self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
-            self.tgt_cmd(TgtCmd::End {
-                why: EndReason::Takeover,
-            });
-        }
+        self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
+        self.tgt_cmd(TgtCmd::End {
+            why: EndReason::Takeover,
+        });
         Ok(Reply::Done)
     }
 
@@ -2002,6 +2024,7 @@ impl Engine {
         self.core.broadcast = Some(BroadcastInfo {
             members: members.clone(),
             mode,
+            evicted: Vec::new(),
         });
         self.ctl_cmd(CtlCmd::BroadcastStart { members, mode });
         self.dirty();
@@ -2135,6 +2158,8 @@ impl Engine {
         self.core.settings = new.clone();
         if new.name != old.name {
             self.core.pairing.set_name(new.name.clone());
+            let advert = advert_name(&new.name, &self.core.cfg.profile);
+            self.core.net.set_advert_name(advert);
         }
         let mut result = Ok(());
         if new.listening != old.listening || new.port != old.port {
@@ -2144,6 +2169,8 @@ impl Engine {
             self.ctl_cmd(CtlCmd::SetController(new.controller));
             if new.controller {
                 self.push_layout();
+            } else {
+                self.maybe_clear_target_roster();
             }
         }
         // Roster tujuan memuat nama hub dan label folder terima hub (`sync_rosters`); ia
@@ -2401,6 +2428,9 @@ impl Engine {
                     notice::LISTEN_FAILED,
                     format!("pendengar gagal ({error:?}): {detail}"),
                 );
+                // Pendengar sudah berhenti: status harus jujur dan pengaktifan ulang harus
+                // mengikat ulang, bukan menganggap port lama masih hidup.
+                let _ = self.core.net.set_listening(false, 0);
                 self.dirty();
             }
             NetEvent::Incoming { conn, peer, remote } => self.on_incoming(conn, peer, remote),
@@ -2422,7 +2452,12 @@ impl Engine {
                 self.core.net.apply_lan_change(change, &ids);
                 self.dirty();
             }
-            NetEvent::LanStopped(_) => self.dirty(),
+            NetEvent::LanStopped(_) => {
+                // Langganan mDNS berakhir: bersihkan agar `BrowseLan(true)` berikutnya
+                // memulai ulang alih-alih dianggap masih berjalan.
+                let _ = self.core.net.browse_lan(false);
+                self.dirty();
+            }
             NetEvent::Tailscale(status) => {
                 self.core.ts_misses = if status.state == api::TailscaleState::Running {
                     0
@@ -2747,6 +2782,7 @@ impl Engine {
             }
             e.roster_sent = None;
         }
+        self.maybe_clear_target_roster();
         self.core.peers_dirty = true;
         self.update_power_guard();
         self.push_layout();
@@ -2777,11 +2813,12 @@ impl Engine {
         }
     }
 
-    fn on_hello(&mut self, peer: DeviceId, gen: u64, info: HelloInfo) {
+    fn on_hello(&mut self, peer: DeviceId, gen: u64, mut info: HelloInfo) {
         if !self.core.trust.contains(&peer) {
             self.end_session(peer, Some(ByeReason::Revoked), CloseWhy::Local);
             return;
         }
+        clamp_monitor_ids(&mut info.monitors);
         let (mux, class) = {
             let Some(e) = self.core.peers.get_mut(&peer) else {
                 return;
@@ -2890,6 +2927,7 @@ impl Engine {
                 if perms.control && !self.reconcile_layout(true) {
                     self.send_layout_sync_to(peer);
                 }
+                self.maybe_clear_target_roster();
                 self.core.peers_dirty = true;
                 self.dirty();
             }
@@ -3006,8 +3044,26 @@ impl Engine {
         match ev {
             CtlEvent::Focus(view) => {
                 let old = std::mem::replace(&mut self.core.focus, view.clone());
-                if !matches!(view, FocusView::Broadcast { .. }) {
-                    self.core.broadcast = None;
+                match (&old, &view) {
+                    (
+                        FocusView::Broadcast { members: prev },
+                        FocusView::Broadcast { members: next },
+                    ) => {
+                        if let Some(bc) = self.core.broadcast.as_mut() {
+                            for p in prev {
+                                if !next.contains(p)
+                                    && bc.members.iter().any(|(m, _)| m == p)
+                                    && !bc.evicted.contains(p)
+                                {
+                                    bc.evicted.push(*p);
+                                }
+                            }
+                        }
+                    }
+                    (_, FocusView::Broadcast { .. }) => {}
+                    _ => {
+                        self.core.broadcast = None;
+                    }
                 }
                 if old != view {
                     self.call_hooks(|h, cx| h.on_focus_changed(cx, old, view));
@@ -3035,6 +3091,7 @@ impl Engine {
                     }
                     LeaseOutcome::Denied(why) => {
                         self.core.outgoing.remove(&peer);
+                        self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::FOCUS_UNAVAILABLE,
                             format!("perangkat tujuan menolak kendali: {}", deny_text(why)),
@@ -3044,6 +3101,7 @@ impl Engine {
                         if self.core.outgoing.get(&peer) == Some(&gen) {
                             self.core.outgoing.remove(&peer);
                         }
+                        self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::LEASE_ENDED,
                             "kendali berakhir: perangkat tujuan berhenti membalas",
@@ -3054,6 +3112,7 @@ impl Engine {
                             self.core.outgoing.remove(&peer);
                         }
                         if why != EndReason::Released {
+                            self.note_broadcast_evicted(peer);
                             self.notice(
                                 notice::LEASE_ENDED,
                                 format!("kendali berakhir: {}", end_text(why)),
@@ -3182,12 +3241,14 @@ impl Engine {
         match ev {
             OsEvent::Session(SessionEvent::Locked) => {
                 self.core.locked = true;
+                self.ctl_cmd(CtlCmd::ReturnLocal);
                 self.tgt_cmd(TgtCmd::End {
                     why: EndReason::Locked,
                 });
             }
             OsEvent::Session(SessionEvent::WillSleep) => {
                 self.core.locked = true;
+                self.ctl_cmd(CtlCmd::ReturnLocal);
                 self.tgt_cmd(TgtCmd::End {
                     why: EndReason::Sleep,
                 });
@@ -3200,6 +3261,7 @@ impl Engine {
                     return;
                 };
                 list.truncate(MAX_MONITORS);
+                clamp_monitor_ids(&mut list);
                 if list == self.core.local_monitors {
                     return;
                 }
@@ -3264,10 +3326,16 @@ impl Engine {
                 continue;
             }
             if let Some(e) = self.core.peers.get_mut(&id) {
-                e.dial.inflight = true;
                 e.dial.forced = false;
             }
-            self.core.net.dial_control(id);
+            if self.core.net.dial_control(id) {
+                if let Some(e) = self.core.peers.get_mut(&id) {
+                    e.dial.inflight = true;
+                }
+            } else if let Some(e) = self.core.peers.get_mut(&id) {
+                e.dial.inflight = false;
+                e.dial.backoff.on_failure(now);
+            }
         }
     }
 
@@ -3323,6 +3391,30 @@ impl Engine {
             self.end_session(id, None, CloseWhy::Local);
             if let Some(e) = self.core.peers.get_mut(&id) {
                 e.dial.backoff.reset();
+            }
+        }
+    }
+
+    /// Kosongkan roster tujuan bila tidak lagi menjadi controller maupun terhubung ke hub aktif.
+    fn maybe_clear_target_roster(&mut self) {
+        if self.core.settings.controller {
+            return;
+        }
+        let has_hub = self.core.peers.iter().any(|(id, e)| {
+            e.live.as_ref().is_some_and(|l| l.exposed)
+                && e.last_hello.as_ref().is_some_and(|h| h.controller)
+                && self.core.trust.get(id).is_some_and(|t| t.perms.control)
+        });
+        if !has_hub && !self.core.roster.is_empty() {
+            self.core.roster.clear();
+            self.dirty();
+        }
+    }
+
+    fn note_broadcast_evicted(&mut self, peer: DeviceId) {
+        if let Some(bc) = self.core.broadcast.as_mut() {
+            if bc.members.iter().any(|(m, _)| *m == peer) && !bc.evicted.contains(&peer) {
+                bc.evicted.push(peer);
             }
         }
     }
@@ -3708,6 +3800,7 @@ mod tests {
         let bc = BroadcastInfo {
             members: vec![([1; 32], 2), ([2; 32], 0)],
             mode: Mode::Both,
+            evicted: Vec::new(),
         };
         // Anggota yang sudah dikeluarkan router tidak tampil; monitor dari parameter.
         let s = focus_state(

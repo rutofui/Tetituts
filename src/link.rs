@@ -494,10 +494,10 @@ fn set_send_buffer(s: &mio::net::TcpStream, want: usize) -> io::Result<()> {
             ask /= 2;
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "SO_SNDBUF nyata melebihi 64 KiB",
-    ))
+    // Best-effort pada SO_SNDBUF: kernel/OS tertentu (mis. Windows atau net.core.wmem_max)
+    // dapat menjepit buffer lebih besar daripada MAX_SEND_BUFFER_BYTES tanpa galat fatal.
+    let _ = sock.send_buffer_size();
+    Ok(())
 }
 
 pub struct Mux;

@@ -14,6 +14,13 @@ export async function start(doc = globalThis.document) {
   const localName = doc.querySelector("[data-local-name]");
   const onboardingNav = doc.querySelector('[data-nav="onboarding"]');
 
+  let noticeTimer = null;
+  const clearNotice = () => {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+    if (noticeEl) noticeEl.textContent = "";
+  };
+
   const ctx = {
     ipc,
     state,
@@ -24,7 +31,11 @@ export async function start(doc = globalThis.document) {
     },
     notify(text, opts) {
       if (!noticeEl) return;
-      noticeEl.textContent = String(text);
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+      const msg = String(text ?? "");
+      noticeEl.textContent = msg;
+      if (!msg) return;
       const target = opts?.panel;
       if (typeof target === "string" && sections[target]) {
         const b = doc.createElement("button");
@@ -33,7 +44,20 @@ export async function start(doc = globalThis.document) {
         b.textContent = "Buka";
         b.addEventListener("click", () => ctx.show(target));
         noticeEl.append(b);
+      } else {
+        noticeTimer = setTimeout(() => {
+          noticeTimer = null;
+          noticeEl.textContent = "";
+        }, 6000);
+        noticeTimer?.unref?.();
       }
+      const x = doc.createElement("button");
+      x.setAttribute("type", "button");
+      x.setAttribute("data-action", "notice-dismiss");
+      x.setAttribute("aria-label", "Tutup pemberitahuan");
+      x.textContent = "×";
+      x.addEventListener("click", clearNotice);
+      noticeEl.append(x);
     },
   };
 
@@ -111,6 +135,7 @@ export async function start(doc = globalThis.document) {
     if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
   });
   const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
+    if (typeof ev === "object" && ev?.code === "identify") return;
     const msg = typeof ev === "string" ? ev : ev?.message;
     if (!msg) return;
     if (typeof ev === "object" && ev?.code === "capture_berhenti") ctx.notify(msg, { panel: "onboarding" });
@@ -125,6 +150,8 @@ export async function start(doc = globalThis.document) {
     show,
     mounted,
     stop() {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
       stopState();
       stopDrop();
       stopPairing();

@@ -365,3 +365,15 @@ test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Tidak disertakan 
     assert.equal(q(m, '[data-support="ble"]').textContent, "Tidak disertakan di build ini", os);
   }
 });
+
+test("validasi menolak karakter kontrol dan Enter mengirim settings_set", async () => {
+  const ok = { name: "a", port: 24832, chord: { ctrl: true, alt: false, shift: false, meta: false, key: "Escape" } };
+  assert.ok(validateSettings({ ...ok, name: "Bad\u0007Name" }).errors.name);
+  assert.ok(validateSettings({ ...ok, name: "A\nB" }).errors.name);
+  const m = await open();
+  edit(m, "name", "Nama Enter");
+  field(m, "name").dispatch("keydown", { key: "Enter", preventDefault() {} });
+  await tick();
+  assert.equal(setCalls(m).length, 1);
+  assert.equal(setCalls(m)[0].args.settings.name, "Nama Enter");
+});

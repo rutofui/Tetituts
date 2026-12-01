@@ -772,6 +772,7 @@ mod app {
         handle
             .call(EngineCommand::Shutdown)
             .map_err(|e| format!("shutdown gagal: {}", e.code))?;
+        let _ = std::fs::remove_file(dir.join("dev-hooks-active.json"));
         Ok(())
     }
 

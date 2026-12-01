@@ -635,3 +635,24 @@ test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & m
   assert.equal(m.applies[0].doc.devices.length, 2);
   m.panel.unmount();
 });
+
+test("autoArrange mempertahankan peer offline yang belum terdeteksi di baki unplaced", async () => {
+  const offlinePeer = "d".repeat(64);
+  const reply = {
+    doc: {
+      version: 2,
+      devices: [{ device: "self", x: 0, y: 0, monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] }],
+      unplaced: [offlinePeer],
+      unplaced_monitors: [],
+    },
+    detected: [{ device: "self", monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] }],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
+  button(m.root, "auto-arrange").click();
+  await tick();
+  assert.deepEqual(m.previews[0].doc.unplaced, [offlinePeer]);
+  assert.equal(m.root.querySelectorAll("[data-unplaced-device]").length, 1);
+  m.panel.unmount();
+});

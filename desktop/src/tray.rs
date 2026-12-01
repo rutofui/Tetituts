@@ -39,8 +39,8 @@ const ID_PAIR: &str = "pair";
 const ID_PAUSE: &str = "pause";
 const ID_QUIT: &str = "quit";
 
-const INDICATOR_W: f64 = 340.0;
-const INDICATOR_H: f64 = 48.0;
+const INDICATOR_W: f64 = 368.0;
+const INDICATOR_H: f64 = 54.0;
 const INDICATOR_TOP: f64 = 40.0;
 
 // ---------------------------------------------------------------- logika murni
@@ -201,6 +201,15 @@ pub fn top_center(mon_x: i32, mon_y: i32, mon_w: u32, scale: f64) -> (i32, i32) 
 
 // ---------------------------------------------------------------- tray
 
+/// Keadaan sinkronisasi shell yang terpisah dari ikon tray agar overlay, autostart,
+/// dan pintasan global tetap berjalan meski tray OS tidak tersedia.
+#[derive(Default)]
+pub struct AppSyncState {
+    overlay: Mutex<Option<bool>>,
+    autostart: Mutex<Option<bool>>,
+    shortcut: Mutex<Option<String>>,
+}
+
 struct TrayCtl<R: Runtime> {
     status: MenuItem<R>,
     local: MenuItem<R>,
@@ -208,8 +217,7 @@ struct TrayCtl<R: Runtime> {
     pair: MenuItem<R>,
     pause: CheckMenuItem<R>,
     last: Mutex<Option<TrayView>>,
-    autostart: Mutex<Option<bool>>,
-    shortcut: Mutex<Option<String>>,
+    last_glyph: Mutex<Option<TrayGlyph>>,
 }
 
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
@@ -251,6 +259,9 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
         .build(app)?;
+    if app.try_state::<AppSyncState>().is_none() {
+        app.manage(AppSyncState::default());
+    }
     app.manage(TrayCtl {
         status,
         local,
@@ -258,8 +269,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         pair,
         pause,
         last: Mutex::new(None),
-        autostart: Mutex::new(None),
-        shortcut: Mutex::new(None),
+        last_glyph: Mutex::new(None),
     });
     if let Some(state) = app.try_state::<Rt>().and_then(|rt| rt.state()) {
         on_state(app, &state);
@@ -267,11 +277,44 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+fn sync_overlay_and_prefs<R: Runtime>(
+    app: &AppHandle<R>,
+    sync: &AppSyncState,
+    state: &AppState,
+    v: &TrayView,
+) {
+    let show_changed = {
+        let mut last = sync.overlay.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == Some(v.overlay) {
+            false
+        } else {
+            *last = Some(v.overlay);
+            true
+        }
+    };
+    if show_changed {
+        let handle = app.clone();
+        let show = v.overlay;
+        if let Err(e) = app.run_on_main_thread(move || {
+            if let Err(e) = set_overlay(&handle, show) {
+                eprintln!("Tetituts: overlay indikator gagal: {e}");
+            }
+        }) {
+            eprintln!("Tetituts: overlay tidak dapat dijadwalkan: {e}");
+        }
+    }
+    apply_autostart(app, sync, state.settings.autostart);
+    apply_shortcut(app, sync, desired_shortcut(state));
+}
+
 pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
+    let v = view(state);
+    if let Some(sync) = app.try_state::<AppSyncState>() {
+        sync_overlay_and_prefs(app, &sync, state, &v);
+    }
     let Some(ctl) = app.try_state::<TrayCtl<R>>() else {
         return;
     };
-    let v = view(state);
     let changed = {
         let mut last = ctl.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_ref() == Some(&v) {
@@ -287,11 +330,9 @@ pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
             eprintln!("Tetituts: tray tidak dapat diperbarui: {e}");
         }
     }
-    apply_autostart(app, &ctl, state.settings.autostart);
-    apply_shortcut(app, &ctl, desired_shortcut(state));
 }
 
-/// Thread utama: teks/aktif/centang menu, tooltip, dan overlay.
+/// Thread utama: teks/aktif/centang menu, tooltip, dan ikon (hanya bila glyph berubah).
 fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
     if let Some(ctl) = app.try_state::<TrayCtl<R>>() {
         let log = |what: &str, r: tauri::Result<()>| {
@@ -308,12 +349,20 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(format!("Tetituts: {}", v.status)));
-        if let Err(e) = tray.set_icon_templated(Some(tray_image(v.glyph))) {
-            eprintln!("Tetituts: ikon tray gagal diperbarui: {e}");
+        let glyph_changed = app.try_state::<TrayCtl<R>>().is_none_or(|ctl| {
+            let mut lg = ctl.last_glyph.lock().unwrap_or_else(|e| e.into_inner());
+            if *lg == Some(v.glyph) {
+                false
+            } else {
+                *lg = Some(v.glyph);
+                true
+            }
+        });
+        if glyph_changed {
+            if let Err(e) = tray.set_icon_templated(Some(tray_image(v.glyph))) {
+                eprintln!("Tetituts: ikon tray gagal diperbarui: {e}");
+            }
         }
-    }
-    if let Err(e) = set_overlay(app, v.overlay) {
-        eprintln!("Tetituts: overlay indikator gagal: {e}");
     }
 }
 
@@ -321,51 +370,48 @@ fn set_overlay<R: Runtime>(app: &AppHandle<R>, show: bool) -> tauri::Result<()> 
     let window = match app.get_webview_window(INDICATOR_LABEL) {
         Some(w) => w,
         None if !show => return Ok(()),
-        None => {
-            let w = WebviewWindowBuilder::new(
-                app,
-                INDICATOR_LABEL,
-                WebviewUrl::App("indicator.html".into()),
-            )
-            .title("Indikator Tetituts")
-            .inner_size(INDICATOR_W, INDICATOR_H)
-            .decorations(false)
-            .resizable(false)
-            .maximizable(false)
-            .minimizable(false)
-            .closable(false)
-            .shadow(false)
-            .focused(false)
-            .focusable(false)
-            .always_on_top(true)
-            .visible_on_all_workspaces(true)
-            .skip_taskbar(true)
-            .visible(false)
-            .build()?;
-            // MockRuntime tidak mengimplementasikan primary_monitor (panik): lewati di tes.
-            if !cfg!(test) {
-                if let Ok(Some(m)) = app.primary_monitor() {
-                    let (x, y) = top_center(
-                        m.position().x,
-                        m.position().y,
-                        m.size().width,
-                        m.scale_factor(),
-                    );
-                    w.set_position(PhysicalPosition::new(x, y))?;
-                }
-            }
-            w
-        }
+        None => WebviewWindowBuilder::new(
+            app,
+            INDICATOR_LABEL,
+            WebviewUrl::App("indicator.html".into()),
+        )
+        .title("Indikator Tetituts")
+        .inner_size(INDICATOR_W, INDICATOR_H)
+        .decorations(false)
+        .resizable(false)
+        .maximizable(false)
+        .minimizable(false)
+        .closable(false)
+        .shadow(false)
+        .focused(false)
+        .focusable(false)
+        .always_on_top(true)
+        .visible_on_all_workspaces(true)
+        .skip_taskbar(true)
+        .visible(false)
+        .build()?,
     };
     if show {
+        // MockRuntime tidak mengimplementasikan primary_monitor (panik): lewati di tes.
+        if !cfg!(test) {
+            if let Ok(Some(m)) = app.primary_monitor() {
+                let (x, y) = top_center(
+                    m.position().x,
+                    m.position().y,
+                    m.size().width,
+                    m.scale_factor(),
+                );
+                window.set_position(PhysicalPosition::new(x, y))?;
+            }
+        }
         window.show()
     } else {
         window.hide()
     }
 }
 
-fn apply_autostart<R: Runtime>(app: &AppHandle<R>, ctl: &TrayCtl<R>, want: bool) {
-    let mut last = ctl.autostart.lock().unwrap_or_else(|e| e.into_inner());
+fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: bool) {
+    let mut last = sync.autostart.lock().unwrap_or_else(|e| e.into_inner());
     if *last == Some(want) {
         return;
     }
@@ -384,30 +430,41 @@ fn apply_autostart<R: Runtime>(app: &AppHandle<R>, ctl: &TrayCtl<R>, want: bool)
     }
 }
 
-fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, ctl: &TrayCtl<R>, want: Option<String>) {
-    let mut cur = ctl.shortcut.lock().unwrap_or_else(|e| e.into_inner());
-    if *cur == want {
+fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Option<String>) {
+    if app.try_state::<GlobalShortcut<R>>().is_none() {
         return;
     }
-    let Some(gs) = app.try_state::<GlobalShortcut<R>>() else {
-        return;
+    let (old, new_opt) = {
+        let mut cur = sync.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+        if *cur == want {
+            return;
+        }
+        let old = cur.take();
+        *cur = want.clone();
+        (old, want)
     };
-    if let Some(old) = cur.take() {
-        if let Err(e) = gs.unregister(old.as_str()) {
-            eprintln!("Tetituts: pintasan {old} gagal dilepas: {e}");
-        }
-    }
-    if let Some(new) = want {
-        let r = gs.on_shortcut(new.as_str(), |app, _, event| {
-            if event.state() == ShortcutState::Pressed {
-                take_over(app);
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || {
+        let Some(gs) = handle.try_state::<GlobalShortcut<R>>() else {
+            return;
+        };
+        if let Some(old) = old {
+            if let Err(e) = gs.unregister(old.as_str()) {
+                eprintln!("Tetituts: pintasan {old} gagal dilepas: {e}");
             }
-        });
-        if let Err(e) = r {
-            eprintln!("Tetituts: pintasan ambil alih {new} gagal didaftarkan: {e}");
         }
-        // Dicatat walau gagal (mis. dipakai aplikasi lain): tidak dicoba ulang tiap state.
-        *cur = Some(new);
+        if let Some(new) = new_opt {
+            let r = gs.on_shortcut(new.as_str(), |app, _, event| {
+                if event.state() == ShortcutState::Pressed {
+                    take_over(app);
+                }
+            });
+            if let Err(e) = r {
+                eprintln!("Tetituts: pintasan ambil alih {new} gagal didaftarkan: {e}");
+            }
+        }
+    }) {
+        eprintln!("Tetituts: pintasan tidak dapat dijadwalkan: {e}");
     }
 }
 
@@ -491,6 +548,7 @@ fn show_found(found: Option<impl Surface>, why: Raise) -> bool {
 
 /// Kait prompt pairing untuk jembatan: jendela dari `find` (nyata: jendela utama) dimunculkan
 /// dengan `Raise::Prompt` (Dock memantul). Tes memberi `find` berupa perekam.
+#[cfg(test)]
 pub(crate) fn prompt_hook<S: Surface>(
     find: impl Fn() -> Option<S> + Send + 'static,
 ) -> crate::runtime::PromptHook {
@@ -499,12 +557,15 @@ pub(crate) fn prompt_hook<S: Surface>(
     })
 }
 
-/// Pencari jendela utama untuk [`prompt_hook`].
-pub(crate) fn main_window<R: Runtime>(
-    app: &AppHandle<R>,
-) -> impl Fn() -> Option<tauri::WebviewWindow<R>> + Send + 'static {
+/// Kait prompt pairing untuk aplikasi nyata: pastikan eksekusi berjalan di thread utama UI.
+pub(crate) fn main_prompt_hook<R: Runtime>(app: &AppHandle<R>) -> crate::runtime::PromptHook {
     let app = app.clone();
-    move || app.get_webview_window(MAIN_LABEL)
+    Box::new(move || {
+        let h = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            show_main(&h, Raise::Prompt);
+        });
+    })
 }
 
 /// Menu yang memunculkan jendela utama: "Izinkan pemasangan" juga, agar hitung mundur dan
@@ -540,13 +601,13 @@ fn toggle_pause<R: Runtime>(app: &AppHandle<R>) {
         };
         if let Err(e) = toggle_pause_guarded(&rt) {
             eprintln!("Tetituts: jeda berbagi gagal: {e}");
-        }
-        // Paksa tampilan menyelaraskan centang dengan state (juga saat engine menolak).
-        if let Some(ctl) = app.try_state::<TrayCtl<R>>() {
-            *ctl.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        }
-        if let Some(s) = rt.state() {
-            on_state(&app, &s);
+            // Paksa tampilan menyelaraskan centang dengan state hanya saat engine menolak.
+            if let Some(ctl) = app.try_state::<TrayCtl<R>>() {
+                *ctl.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+            if let Some(s) = rt.state() {
+                on_state(&app, &s);
+            }
         }
     });
 }
@@ -775,8 +836,8 @@ mod tests {
 
     #[test]
     fn indicator_is_centered_below_the_top_edge() {
-        assert_eq!(top_center(0, 0, 1920, 1.0), (790, 40));
-        assert_eq!(top_center(-3456, 0, 3456, 2.0), (-3456 + 1388, 80));
+        assert_eq!(top_center(0, 0, 1920, 1.0), (776, 40));
+        assert_eq!(top_center(-3456, 0, 3456, 2.0), (-3456 + 1360, 80));
     }
 
     #[test]

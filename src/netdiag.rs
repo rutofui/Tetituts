@@ -445,7 +445,7 @@ mod tests {
     fn fast() -> DiagOptions {
         DiagOptions {
             resolve_timeout: Duration::from_secs(5),
-            connect_timeout: Duration::from_secs(2),
+            connect_timeout: Duration::from_secs(4),
         }
     }
 

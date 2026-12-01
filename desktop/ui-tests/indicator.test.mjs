@@ -31,7 +31,9 @@ test("controlling: arah kembali di layar tujuan atau pintasan jika tidak ada tep
   ];
   assert.equal(describe({ ...base, focus: { mode: "remote", peer: PC }, layout: { routes } }).hint,
     "Kembali lewat tepi kanan layar tujuan");
-  assert.equal(describe({ ...base, focus: { mode: "broadcast", members: [{}, {}] } }).text, "Mengendalikan 2 perangkat");
+  const bc = describe({ ...base, focus: { mode: "broadcast", members: [{}, {}] } });
+  assert.equal(bc.text, "Mengendalikan 2 perangkat");
+  assert.match(bc.hint, /^Kembali dengan Ctrl\+Alt\+Shift\+Esc/);
 });
 
 test("none dan peer tak dikenal", () => {
@@ -61,6 +63,25 @@ test("mount: render dari app_state + event, tombol memanggil take_over", async (
   assert.equal(text.textContent, "");
   assert.equal(btn.hidden, true);
   assert.equal(hint.hidden, true);
+  stop();
+  ipc.useReal();
+});
+
+test("mount: app_state yang lambat tidak menimpa event tetituts://state yang lebih baru", async () => {
+  const doc = new Element("html");
+  const text = doc.appendChild(new Element("div", doc));
+  const btn = doc.appendChild(new Element("button", doc));
+  const hint = doc.appendChild(new Element("span", doc));
+  doc.getElementById = (id) => ({ text, hint, "take-over": btn })[id];
+  ipc.useFake({
+    state: base,
+    handlers: { app_state: () => new Promise((r) => setTimeout(() => r(base), 20)) },
+  });
+  const stop = mount(doc);
+  ipc.emit(ipc.EVENTS.state, { ...base, controlled_by: { peer: MAC, broadcast: false } });
+  await new Promise((r) => setTimeout(r, 35));
+  assert.equal(text.textContent, "Dikendalikan oleh Mac Mini");
+  assert.equal(btn.hidden, false);
   stop();
   ipc.useReal();
 });

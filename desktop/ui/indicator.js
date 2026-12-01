@@ -46,7 +46,13 @@ export function describe(state, mac = false) {
   }
   if (focus?.mode === "broadcast") {
     const n = focus.members?.length ?? 0;
-    return { kind: "controlling", text: `Mengendalikan ${n} perangkat`, hint: "", canTakeOver: false };
+    const chord = chordLabel(state.settings?.chord, mac);
+    return {
+      kind: "controlling",
+      text: `Mengendalikan ${n} perangkat`,
+      hint: chord ? `Kembali dengan ${chord}` : "",
+      canTakeOver: false,
+    };
   }
   return { kind: "none", text: "", hint: "", canTakeOver: false };
 }
@@ -66,12 +72,18 @@ export function render(doc, state, mac = false) {
 }
 
 export function mount(doc, mac = false) {
+  let seen = false;
   const show = (state) => render(doc, state, mac);
   doc.getElementById("take-over").addEventListener("click", () => {
     invoke("take_over").catch((e) => console.error("take_over gagal", e));
   });
-  const stop = listen(EVENTS.state, show);
-  invoke("app_state").then(show, () => {});
+  const stop = listen(EVENTS.state, (s) => {
+    seen = true;
+    show(s);
+  });
+  invoke("app_state").then((s) => {
+    if (!seen) show(s);
+  }, () => {});
   return stop;
 }
 

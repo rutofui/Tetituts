@@ -27,6 +27,9 @@ pub type StateHook = Box<dyn FnMut(&AppState) + Send>;
 /// Kait yang dipanggil jembatan saat `PairingPrompt` tiba (memunculkan jendela utama).
 pub type PromptHook = Box<dyn FnMut() + Send>;
 
+/// Kait yang dipanggil jembatan saat `Notice` tiba (mis. overlay `identify` di peer).
+pub type NoticeHook = Box<dyn FnMut(&str, &str) + Send>;
+
 /// Semua bagian yang dibutuhkan satu runtime.
 pub struct Parts {
     pub cfg: EngineConfig,
@@ -46,12 +49,19 @@ pub struct Bridge {
     events: Receiver<EngineEvent>,
     hooks: Vec<StateHook>,
     on_prompt: Vec<PromptHook>,
+    on_notice: Vec<NoticeHook>,
 }
 
 impl Bridge {
     /// Tambah kait `PairingPrompt` (dipanggil sebelum event diteruskan ke webview).
     pub fn on_pairing_prompt(mut self, hook: PromptHook) -> Self {
         self.on_prompt.push(hook);
+        self
+    }
+
+    /// Tambah kait `Notice` (dipanggil sebelum event diteruskan ke webview).
+    pub fn on_notice(mut self, hook: NoticeHook) -> Self {
+        self.on_notice.push(hook);
         self
     }
 
@@ -64,6 +74,7 @@ impl Bridge {
             events,
             mut hooks,
             mut on_prompt,
+            mut on_notice,
         } = self;
         std::thread::Builder::new()
             .name("tetituts-events".into())
@@ -89,7 +100,12 @@ impl Bridge {
                         EngineEvent::LayoutPreview { .. } => EV_LAYOUT_PREVIEW,
                         EngineEvent::Transfer { .. } => EV_TRANSFER,
                         EngineEvent::Diagnosis { .. } => EV_DIAGNOSIS,
-                        EngineEvent::Notice { .. } => EV_NOTICE,
+                        EngineEvent::Notice { code, message } => {
+                            for hook in &mut on_notice {
+                                hook(code, message);
+                            }
+                            EV_NOTICE
+                        }
                     };
                     if let Ok(payload) = serde_json::to_value(&event) {
                         (rt.emit)(name, payload);
@@ -165,6 +181,7 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
             events,
             hooks: on_state,
             on_prompt: Vec::new(),
+            on_notice: Vec::new(),
         },
     ))
 }
@@ -432,8 +449,26 @@ pub fn start<R: tauri::Runtime>(
             .unwrap_or_else(|e| e.into_inner())
             .push((NOTICE_BLE, message));
     }
+    app.manage(crate::tray::AppSyncState::default());
+    let notice_app = app.clone();
     bridge
-        .on_pairing_prompt(crate::tray::prompt_hook(crate::tray::main_window(app)))
+        .on_pairing_prompt(crate::tray::main_prompt_hook(app))
+        .on_notice(Box::new(move |kind, message| {
+            if kind == "identify" {
+                let h = notice_app.clone();
+                let msg = message.to_string();
+                std::thread::spawn(move || {
+                    let model = h
+                        .try_state::<Rt>()
+                        .and_then(|rt| crate::identify::local_monitors(&rt).ok())
+                        .unwrap_or_default();
+                    let h2 = h.clone();
+                    let _ = h.run_on_main_thread(move || {
+                        crate::identify::show_from_notice(&h2, &model, &msg);
+                    });
+                });
+            }
+        }))
         .spawn()
         .map_err(|e| format!("thread jembatan event: {e}"))?;
     // C-4: `Rt` dikelola hanya bila jembatan hidup (penjaga `RunEvent::Reopen` di main.rs).
@@ -505,6 +540,7 @@ mod tests {
             events: rx,
             hooks: Vec::new(),
             on_prompt: Vec::new(),
+            on_notice: Vec::new(),
         }
         .on_pairing_prompt(Box::new(move || {
             count.fetch_add(1, Ordering::SeqCst);

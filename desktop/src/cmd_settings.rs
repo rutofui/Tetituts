@@ -25,10 +25,14 @@ pub fn settings_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     to_json(&state.settings)
 }
 
-fn validate(s: &Settings) -> Result<(), EngineError> {
+fn validate_for(s: &Settings, allow_empty_receive_dir: bool) -> Result<(), EngineError> {
     let name = s.name.trim();
-    if name.is_empty() || s.name.chars().count() > 64 || s.name.chars().any(char::is_control) {
-        return Err(invalid("name: 1..=64 karakter tanpa karakter kontrol"));
+    if name.is_empty()
+        || name.len() > tetituts::proto::MAX_NAME_BYTES
+        || s.name.len() > tetituts::proto::MAX_NAME_BYTES
+        || s.name.chars().any(char::is_control)
+    {
+        return Err(invalid("name: 1..=63 byte tanpa karakter kontrol"));
     }
     if s.port == 0 {
         return Err(invalid("port: harus 1..=65535"));
@@ -37,7 +41,9 @@ fn validate(s: &Settings) -> Result<(), EngineError> {
         .receive_dir
         .to_str()
         .ok_or_else(|| invalid("receive_dir: bukan UTF-8"))?;
-    check_abs_path("receive_dir", dir)?;
+    if !(allow_empty_receive_dir && dir.is_empty()) {
+        check_abs_path("receive_dir", dir)?;
+    }
     if !s.chord.is_valid() {
         return Err(invalid("chord: tuts tidak dikenal atau tanpa modifier"));
     }
@@ -46,7 +52,10 @@ fn validate(s: &Settings) -> Result<(), EngineError> {
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn settings_set(rt: tauri::State<'_, Rt>, settings: Settings) -> Result<(), EngineError> {
-    validate(&settings)?;
+    let allow_empty_receive_dir = rt
+        .state()
+        .is_some_and(|st| st.settings.receive_dir.as_os_str().is_empty());
+    validate_for(&settings, allow_empty_receive_dir)?;
     done(&rt, EngineCommand::UpdateSettings(settings))
 }
 
@@ -124,7 +133,11 @@ mod tests {
             });
         }
         cases.push(Settings {
-            name: "x".repeat(65),
+            name: "x".repeat(tetituts::proto::MAX_NAME_BYTES + 1),
+            ..good()
+        });
+        cases.push(Settings {
+            name: "é".repeat(32),
             ..good()
         });
         cases.push(Settings { port: 0, ..good() });
@@ -159,7 +172,19 @@ mod tests {
             h.rt(),
             Settings {
                 port: 65535,
-                name: "x".repeat(64),
+                name: "x".repeat(tetituts::proto::MAX_NAME_BYTES),
+                ..good()
+            },
+        )
+        .unwrap();
+        // receive_dir kosong diizinkan bila state tersimpan memang sudah kosong
+        let mut st = h.set_state();
+        st.settings.receive_dir = "".into();
+        h.rt().publish_state(st);
+        settings_set(
+            h.rt(),
+            Settings {
+                receive_dir: "".into(),
                 ..good()
             },
         )

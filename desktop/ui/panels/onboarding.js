@@ -107,7 +107,8 @@ export function mount(root, ctx) {
   }
 
   function updatePoll() {
-    if (!isMac || dead || !reqMissing()) {
+    const visible = !dead && !root.hasAttribute("hidden") && !doc.hidden;
+    if (!isMac || !visible || !reqMissing()) {
       stopPoll();
       return;
     }
@@ -123,6 +124,7 @@ export function mount(root, ctx) {
       guide.replaceChildren();
       return;
     }
+    const helpOpen = guide.querySelector('[data-role="macos-help"]')?.hasAttribute("open") ?? false;
     guide.hidden = false;
     const accMissing = isMissing(stateOf("accessibility")) || isMissing(stateOf("post_events"));
     const listenMissing = isMissing(stateOf("listen_events"));
@@ -192,12 +194,15 @@ export function mount(root, ctx) {
     );
 
     const help = el("details", { class: "onb-macos-help", "data-role": "macos-help" });
+    if (helpOpen) help.setAttribute("open", "");
     help.append(
       el("summary", {}, "Centang sudah aktif tetapi tetap tidak berjalan?"),
       el("p", {}, "Jika aplikasi baru diperbarui atau dibangun ulang, macOS kadang menyimpan entri izin lama. Pilih Tetituts di daftar Pengaturan Sistem, klik ikon minus (−) untuk menghapus, klik \"Tampilkan aplikasi di Finder\" lalu tambahkan ulang dan klik \"Mulai ulang aplikasi\"."),
     );
 
-    guide.replaceChildren(title, desc, step1, step2, help);
+    const steps = el("div", { class: "onb-macos-steps" });
+    steps.append(step1, step2);
+    guide.replaceChildren(title, desc, steps, help);
   }
 
   function btnTextFor(k, s) {
@@ -210,7 +215,7 @@ export function mount(root, ctx) {
   function render() {
     if (dead) return;
     const act = doc.activeElement;
-    const keepPerm = act?.closest?.("[data-perm]")?.getAttribute?.("data-perm");
+    const keepPerm = act && root.contains(act) ? act?.closest?.("[data-perm]")?.getAttribute?.("data-perm") : null;
     const keepAction = keepPerm ? act.getAttribute("data-action") : null;
     if (!perms || typeof perms !== "object") {
       summary.textContent = "Memuat status izin…";
@@ -268,11 +273,18 @@ export function mount(root, ctx) {
     refreshStatus(true);
   };
   const onVis = () => {
+    updatePoll();
     if (!doc.hidden) onFocus();
   };
   if (isMac) {
     globalThis.addEventListener?.("focus", onFocus);
     doc.addEventListener?.("visibilitychange", onVis);
+  }
+  let stopWatch = () => {};
+  if (typeof globalThis.MutationObserver === "function") {
+    const mo = new globalThis.MutationObserver(updatePoll);
+    mo.observe(root, { attributes: true, attributeFilter: ["hidden"] });
+    stopWatch = () => mo.disconnect();
   }
 
   root.replaceChildren(actions, summary, guide, message, list);
@@ -292,6 +304,7 @@ export function mount(root, ctx) {
     unmount() {
       dead = true;
       stopPoll();
+      stopWatch();
       if (isMac) {
         globalThis.removeEventListener?.("focus", onFocus);
         doc.removeEventListener?.("visibilitychange", onVis);

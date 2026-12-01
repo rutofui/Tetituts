@@ -51,10 +51,33 @@ fn logical_eq(m: &MonitorInfo, s: &Screen) -> bool {
         && near(f64::from(s.h) / s.scale, i64::from(m.h))
 }
 
+/// Cadangan DPI campuran: cocokkan koordinat/ukuran logis terhadap skala layar atau model.
+fn mixed_dpi_eq(m: &MonitorInfo, s: &Screen) -> bool {
+    let scale = if m.scale_milli >= 500 {
+        f64::from(m.scale_milli) / 1000.0
+    } else {
+        s.scale
+    };
+    let near = |a: f64, b: f64| (a - b).abs() <= 2.0;
+    (near(f64::from(s.w), f64::from(m.w) * scale)
+        && near(f64::from(s.h), f64::from(m.h) * scale)
+        && near(f64::from(s.x), f64::from(m.x) * scale)
+        && near(f64::from(s.y), f64::from(m.y) * scale))
+        || (near(f64::from(s.w) / s.scale, f64::from(m.w))
+            && near(f64::from(s.h) / s.scale, f64::from(m.h))
+            && near(f64::from(s.x) / scale, f64::from(m.x))
+            && near(f64::from(s.y) / scale, f64::from(m.y)))
+}
+
 fn size_eq(m: &MonitorInfo, s: &Screen) -> bool {
     (m.w, m.h) == (s.w, s.h)
-        || ((f64::from(s.w) / s.scale - f64::from(m.w)).abs() <= 1.0
-            && (f64::from(s.h) / s.scale - f64::from(m.h)).abs() <= 1.0)
+        || ((f64::from(s.w) / s.scale - f64::from(m.w)).abs() <= 2.0
+            && (f64::from(s.h) / s.scale - f64::from(m.h)).abs() <= 2.0)
+        || (m.scale_milli >= 500
+            && ((f64::from(s.w) - f64::from(m.w) * (f64::from(m.scale_milli) / 1000.0)).abs()
+                <= 2.0
+                && (f64::from(s.h) - f64::from(m.h) * (f64::from(m.scale_milli) / 1000.0)).abs()
+                    <= 2.0))
 }
 
 /// Pasangan `(nomor 1..n menurut model, indeks screen)`. Tiap monitor model mengambil screen
@@ -73,6 +96,7 @@ pub fn match_screens(model: &[MonitorInfo], screens: &[Screen]) -> Vec<(usize, u
         };
         let found = pick(&physical_eq, &used)
             .or_else(|| pick(&logical_eq, &used))
+            .or_else(|| pick(&mixed_dpi_eq, &used))
             .or_else(|| pick(&size_eq, &used));
         if let Some(j) = found {
             used[j] = true;
@@ -144,16 +168,39 @@ fn open_overlay<R: Runtime>(
     Ok(overlay)
 }
 
-/// Tampilkan jendela bernomor di monitor lokal (daftar model), lalu hancurkan setelah `SHOW_FOR`.
-fn show_local<R: Runtime>(
+/// Urai teks Notice(identify) format `"<detik>;<indeks>=<nomor>,..."` -> `(secs, [(idx, label)])`.
+pub fn parse_notice(msg: &str) -> Option<(u64, Vec<(usize, usize)>)> {
+    let (secs_str, body) = msg.split_once(';')?;
+    let secs = secs_str.trim().parse::<u64>().ok()?.clamp(1, 10);
+    let mut pairs = Vec::new();
+    for item in body.split(',').filter(|s| !s.trim().is_empty()) {
+        if pairs.len() >= MAX_MONITORS {
+            break;
+        }
+        let (i_str, n_str) = item.split_once('=')?;
+        let idx = i_str.trim().parse::<usize>().ok()?;
+        let label = n_str.trim().parse::<usize>().ok()?;
+        if label > 0 {
+            pairs.push((idx, label));
+        }
+    }
+    if pairs.is_empty() {
+        None
+    } else {
+        Some((secs, pairs))
+    }
+}
+
+fn show_numbered<R: Runtime>(
     app: &AppHandle<R>,
-    model: &[MonitorInfo],
+    duration: std::time::Duration,
+    pairs: &[(usize, usize)],
+    sc: &[Screen],
     guard: IdentifyGuard,
 ) -> Result<usize, EngineError> {
-    let screens = screens(app)?;
     let mut overlays: Vec<WebviewWindow<R>> = Vec::new();
-    for (number, j) in match_screens(model, &screens) {
-        match open_overlay(app, number, &screens[j]) {
+    for &(number, j) in pairs {
+        match open_overlay(app, number, &sc[j]) {
             Ok(o) => overlays.push(o),
             Err(error) => {
                 for o in overlays {
@@ -168,7 +215,7 @@ fn show_local<R: Runtime>(
     }
     let count = overlays.len();
     std::thread::spawn(move || {
-        std::thread::sleep(SHOW_FOR);
+        std::thread::sleep(duration);
         for o in overlays {
             let _ = o.destroy();
         }
@@ -177,7 +224,56 @@ fn show_local<R: Runtime>(
     Ok(count)
 }
 
-fn local_monitors(rt: &Rt) -> Result<Vec<MonitorInfo>, EngineError> {
+/// Tampilkan jendela bernomor di monitor lokal (daftar model), lalu hancurkan setelah `SHOW_FOR`.
+fn show_local<R: Runtime>(
+    app: &AppHandle<R>,
+    model: &[MonitorInfo],
+    guard: IdentifyGuard,
+) -> Result<usize, EngineError> {
+    let sc = screens(app)?;
+    let pairs = match_screens(model, &sc);
+    show_numbered(app, SHOW_FOR, &pairs, &sc, guard)
+}
+
+/// Tampilkan overlay penandaan monitor dari `Notice(identify)` (terutama di perangkat remote).
+/// Aman dipanggil pada thread utama UI; keluar segera bila identifikasi sudah berjalan.
+pub fn show_from_notice<R: Runtime>(app: &AppHandle<R>, model: &[MonitorInfo], message: &str) {
+    let Some((secs, idx_labels)) = parse_notice(message) else {
+        return;
+    };
+    if IDENTIFYING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let guard = IdentifyGuard;
+    let Ok(sc) = screens(app) else {
+        return;
+    };
+    let mut model_to_screen = std::collections::HashMap::new();
+    if !model.is_empty() {
+        for (number_1based, si) in match_screens(model, &sc) {
+            if let Some(mi) = number_1based.checked_sub(1) {
+                model_to_screen.insert(mi, si);
+            }
+        }
+    } else {
+        for si in 0..sc.len() {
+            model_to_screen.insert(si, si);
+        }
+    }
+    let pairs: Vec<(usize, usize)> = idx_labels
+        .into_iter()
+        .filter_map(|(idx, label)| model_to_screen.get(&idx).copied().map(|si| (label, si)))
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    let _ = show_numbered(app, std::time::Duration::from_secs(secs), &pairs, &sc, guard);
+}
+
+pub(crate) fn local_monitors(rt: &Rt) -> Result<Vec<MonitorInfo>, EngineError> {
     match rt.call(EngineCommand::GetLayout)? {
         Reply::Layout { detected, .. } => Ok(detected
             .into_iter()

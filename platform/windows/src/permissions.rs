@@ -44,40 +44,73 @@ impl Os {
 
 #[cfg(windows)]
 mod sys {
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, HANDLE};
     use windows_sys::Win32::Security::{
         GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel,
         TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// RID integritas token proses (`None` bila tidak dapat dibaca).
+    unsafe fn integrity_rid(proc: HANDLE) -> Option<u32> {
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(proc, TOKEN_QUERY, &mut tok) == 0 {
+            return None;
+        }
+        // u64 agar selaras 8 byte untuk TOKEN_MANDATORY_LABEL
+        let mut buf = [0u64; 32];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenIntegrityLevel,
+            buf.as_mut_ptr().cast(),
+            std::mem::size_of_val(&buf) as u32,
+            &mut len,
+        );
+        CloseHandle(tok);
+        if ok == 0 || (len as usize) < std::mem::size_of::<TOKEN_MANDATORY_LABEL>() {
+            return None;
+        }
+        let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        if sid.is_null() {
+            return None;
+        }
+        let count_ptr = GetSidSubAuthorityCount(sid);
+        if count_ptr.is_null() {
+            return None;
+        }
+        let n = *count_ptr;
+        if n == 0 {
+            return None;
+        }
+        let sub_ptr = GetSidSubAuthority(sid, u32::from(n) - 1);
+        if sub_ptr.is_null() {
+            return None;
+        }
+        Some(*sub_ptr)
+    }
 
     /// RID integritas token proses ini (sub-otoritas terakhir SID label).
     pub fn own_integrity_rid() -> Option<u32> {
+        unsafe { integrity_rid(GetCurrentProcess()) }
+    }
+
+    /// Benar bila `pid` berjalan pada integritas lebih tinggi daripada proses ini (UIPI memblokir hook LL).
+    pub fn is_pid_higher_integrity(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
         unsafe {
-            let mut tok: HANDLE = std::ptr::null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
-                return None;
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return GetLastError() == ERROR_ACCESS_DENIED;
             }
-            // u64 agar selaras 8 byte untuk TOKEN_MANDATORY_LABEL
-            let mut buf = [0u64; 32];
-            let mut len = 0u32;
-            let ok = GetTokenInformation(
-                tok,
-                TokenIntegrityLevel,
-                buf.as_mut_ptr().cast(),
-                std::mem::size_of_val(&buf) as u32,
-                &mut len,
-            );
-            CloseHandle(tok);
-            if ok == 0 {
-                return None;
-            }
-            let sid = (*(buf.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
-            let n = *GetSidSubAuthorityCount(sid);
-            if n == 0 {
-                return None;
-            }
-            Some(*GetSidSubAuthority(sid, u32::from(n) - 1))
+            let target = integrity_rid(h);
+            CloseHandle(h);
+            let own = own_integrity_rid();
+            matches!((own, target), (Some(o), Some(t)) if t > o)
         }
     }
 }
@@ -97,6 +130,11 @@ impl OsPermissions for Os {
             "permissions: tidak ada dialog izin di Windows",
         ))
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn is_pid_higher_integrity(pid: u32) -> bool {
+    sys::is_pid_higher_integrity(pid)
 }
 
 #[cfg(test)]

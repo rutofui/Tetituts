@@ -370,6 +370,11 @@ impl Clipboard {
         }
     }
 
+    pub fn drop_pending_files(&mut self, offer: OfferId) {
+        self.drop_pending_if(|p| matches!(p.offer.payload, Payload::Files(id) if id == offer));
+        self.dropped_files.retain(|&id| id != offer);
+    }
+
     fn drop_pending(&mut self) {
         self.drop_pending_if(|_| true);
     }

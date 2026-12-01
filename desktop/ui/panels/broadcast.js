@@ -39,18 +39,27 @@ export function mount(root, ctx) {
   const startable = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p));
 
   // Teks yang sama berturut-turut diberi/dilepas NBSP di akhir supaya aria-live tetap diumumkan ulang.
-  function say(t) { message = t; ctx.notify?.(t); msgLive.textContent = msgLive.textContent === t ? `${t}\u00a0` : t; render(); }
+  function say(t) {
+    if (dead) return;
+    message = t;
+    ctx.notify?.(t);
+    msgLive.textContent = msgLive.textContent === t ? `${t}\u00a0` : t;
+    render();
+  }
   const forget = () => { started = new Set(); seen.clear(); };
 
   async function call(cmd, args, okText) {
+    if (dead) return false;
     busy = true;
     render();
     try {
       await ctx.ipc.invoke(cmd, args);
+      if (dead) return false;
       busy = false;
       say(okText);
       return true;
     } catch (e) {
+      if (dead) return false;
       busy = false;
       say(`Gagal: ${e?.message ?? e?.code ?? "galat tak dikenal"}`);
       return false;
@@ -59,19 +68,23 @@ export function mount(root, ctx) {
 
   function start() {
     const targets = startable().map((p) => ({ peer: p.id, monitor: chosen.get(p.id) }));
-    if (!targets.length || busy || active()) return;
+    if (dead || !targets.length || busy || active()) return;
     forget();
     void call("broadcast_start", { members: targets, mode }, "Permintaan siaran dikirim.").then((ok) => {
-      if (!ok) return;
+      if (dead || !ok) return;
       started = new Set(targets.map((m) => m.peer));
       render();
     });
   }
 
   function stop() {
-    if (busy) return;
+    if (dead || busy) return;
     // Berhasil = Broadcast ini berakhir: lupakan penanda walau snapshot non-aktif tergabung (≤ 10 Hz).
-    void call("broadcast_stop", undefined, "Siaran dihentikan.").then((ok) => { if (ok) { forget(); render(); } });
+    void call("broadcast_stop", undefined, "Siaran dihentikan.").then((ok) => {
+      if (dead || !ok) return;
+      forget();
+      render();
+    });
   }
 
   function memberStatus(p, member) {
@@ -118,9 +131,14 @@ export function mount(root, ctx) {
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; hanya isi `body` yang dibangun ulang.
   const stateLive = el("p", "", { "aria-live": "polite", "data-role": "state" });
+  const ctrlHint = el("p", "Aktifkan pengendali di Pengaturan untuk menyiarkan input ke perangkat lain.", {
+    class: "broadcast-hint",
+    "data-role": "controller-hint",
+    hidden: "",
+  });
   const body = el("div");
   const msgLive = el("p", "", { "aria-live": "polite", "data-role": "message" });
-  const frame = [el("h2", "Siaran"), stateLive, body, msgLive];
+  const frame = [el("h2", "Siaran"), stateLive, ctrlHint, body, msgLive];
   const setText = (e, t) => { if (e.textContent.replace(/\u00a0$/, "") !== t) e.textContent = t; };
   let lastSig = null;
   let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang kerangka lagi
@@ -145,19 +163,20 @@ export function mount(root, ctx) {
     setText(stateLive, active()
       ? `Siaran aktif di ${members().length} perangkat.`
       : "Pilih perangkat yang akan menerima ketikan atau gerakan mouse secara bersamaan.");
+    ctrlHint.hidden = state?.me?.controller !== false;
     setText(msgLive, message);
     // Snapshot yang tidak mengubah isi tidak membangun ulang kontrol (dropdown terbuka, klik, fokus aman).
     const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, !!p.my_perms?.broadcast, p.monitors]),
       active() ? state.focus : null, [...chosen], mode, busy, [...started], [...seen]]);
     if (sig === lastSig) return;
     lastSig = sig;
-    const kids = [];
 
     const list = el("ul", undefined, { "aria-labelledby": "bc-targets" });
     const ps = peers();
     if (!ps.length) list.append(el("li", "Belum ada perangkat terpasang."));
     for (const p of ps) list.append(row(p));
-    kids.push(el("h3", "Perangkat tujuan", { id: "bc-targets" }), list);
+    const targetsCard = el("div", undefined, { class: "broadcast-card" });
+    targetsCard.append(el("h3", "Perangkat tujuan", { id: "bc-targets" }), list);
 
     const modeSel = el("select", undefined, { id: "bc-mode", "data-fk": "mode" });
     const currentMode = active() ? state.focus.broadcast_mode : mode;
@@ -172,7 +191,6 @@ export function mount(root, ctx) {
     modeSel.addEventListener("change", (e) => { mode = e.target.value; render(); });
     const modeField = el("div", undefined, { class: "broadcast-mode" });
     modeField.append(el("label", "Input yang disiarkan", { for: "bc-mode" }), modeSel);
-    kids.push(modeField);
 
     // aria-disabled, bukan disabled: tombol tetap bisa difokus sehingga fokus keyboard tidak jatuh ke body.
     const off = (b) => b.getAttribute("aria-disabled") === "true";
@@ -184,13 +202,18 @@ export function mount(root, ctx) {
     no.addEventListener("click", () => { if (!off(no)) stop(); });
     const actions = el("div", undefined, { class: "broadcast-actions" });
     actions.append(go, no);
-    kids.push(actions);
-    body.replaceChildren(...kids);
+    const controlsCard = el("div", undefined, { class: "broadcast-card" });
+    controlsCard.append(el("h3", "Kendali siaran"), modeField, actions);
+
+    const grid = el("div", undefined, { class: "broadcast-grid" });
+    grid.append(targetsCard, controlsCard);
+    body.replaceChildren(grid);
   }
 
   render();
   return {
     update(s) {
+      if (dead) return;
       state = s;
       const moved = [];
       for (const [id, mon] of [...chosen]) {

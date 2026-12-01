@@ -98,7 +98,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -310,9 +310,15 @@ pub(crate) enum CtlIn {
         gen: u64,
         item: LeaseItem,
     },
-    Captured(Captured),
+    Captured {
+        gen: u64,
+        item: Captured,
+    },
     /// Hasil pekerja `InputSource::start`.
-    SourceReady(io::Result<Box<dyn CaptureControl>>),
+    SourceReady {
+        gen: u64,
+        res: io::Result<Box<dyn CaptureControl>>,
+    },
 }
 
 /// Masukan thread tujuan.
@@ -614,16 +620,39 @@ pub fn host_monotonic_ns() -> u64 {
 
 /// Antrean `SyncSender<Captured>` yang diberikan ke `InputSource::start`.
 const CAPTURE_QUEUE: usize = 1024;
+/// Batas atas item `Captured` yang belum diproses di kanal `CtlIn` sebelum jembatan menahan baca
+/// (menjaga backpressure `CAPTURE_QUEUE` dan `ForceLocal(Overflow)` tanpa memblokir `CtlCmd`).
+const CAPTURE_PENDING_CAP: usize = 256;
 /// Selang pengecekan bendera henti jembatan capture.
 const BRIDGE_POLL: Duration = Duration::from_millis(100);
 
 /// Jembatan `Captured` -> `CtlIn::Captured` sampai `stop`, `Stopped`, atau kanal putus.
-fn bridge(rx: &Receiver<Captured>, stop: &AtomicBool, me: &Sender<CtlIn>) {
+fn bridge(
+    rx: &Receiver<Captured>,
+    stop: &AtomicBool,
+    me: &Sender<CtlIn>,
+    gen: u64,
+    pending: &AtomicUsize,
+) {
     loop {
+        while pending.load(Ordering::Acquire) >= CAPTURE_PENDING_CAP {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         match rx.recv_timeout(BRIDGE_POLL) {
             Ok(c) => {
                 let last = matches!(c, Captured::Stopped(_));
-                if stop.load(Ordering::Acquire) || me.send(CtlIn::Captured(c)).is_err() || last {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                pending.fetch_add(1, Ordering::AcqRel);
+                if me.send(CtlIn::Captured { gen, item: c }).is_err() {
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+                if last {
                     return;
                 }
             }
@@ -636,7 +665,16 @@ fn bridge(rx: &Receiver<Captured>, stop: &AtomicBool, me: &Sender<CtlIn>) {
                 // Sumber mati tanpa `Stopped` (utas capture panik) dan bukan karena kita:
                 // perlakukan sebagai Fatal agar router kembali Local dan sumber dimulai ulang.
                 if !stop.load(Ordering::Acquire) {
-                    let _ = me.send(CtlIn::Captured(Captured::Stopped(StopReason::Fatal)));
+                    pending.fetch_add(1, Ordering::AcqRel);
+                    if me
+                        .send(CtlIn::Captured {
+                            gen,
+                            item: Captured::Stopped(StopReason::Fatal),
+                        })
+                        .is_err()
+                    {
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 return;
             }
@@ -727,6 +765,8 @@ pub(crate) struct Ctl {
     /// Pengguna menyalakan sumber (tetap benar setelah `Stopped`, untuk `RestartSource`).
     want_source: bool,
     starting: bool,
+    source_gen: u64,
+    captured_pending: Arc<AtomicUsize>,
     bridge_stop: Option<Arc<AtomicBool>>,
     chord: Chord,
     watchdog: Option<Duration>,
@@ -764,6 +804,8 @@ impl Ctl {
             capture: None,
             want_source: false,
             starting: false,
+            source_gen: 0,
+            captured_pending: Arc::new(AtomicUsize::new(0)),
             bridge_stop: None,
             chord,
             watchdog,
@@ -793,8 +835,11 @@ impl Ctl {
             }
             CtlIn::Cmd(c) => self.on_cmd(c, &mut q),
             CtlIn::Lease { peer, gen, item } => self.on_lease(peer, gen, item, now, &mut q),
-            CtlIn::Captured(c) => self.on_captured(c, &mut q),
-            CtlIn::SourceReady(r) => self.on_source_ready(r),
+            CtlIn::Captured { gen, item } => {
+                self.captured_pending.fetch_sub(1, Ordering::AcqRel);
+                self.on_captured(gen, item, &mut q);
+            }
+            CtlIn::SourceReady { gen, res } => self.on_source_ready(gen, res),
         }
         self.settle(&mut q, now);
         true
@@ -977,10 +1022,13 @@ impl Ctl {
     /// yang juga menjadi jembatan `Captured` -> `CtlIn::Captured`.
     fn start_source(&mut self) {
         self.starting = true;
+        self.source_gen = self.source_gen.wrapping_add(1).max(1);
+        let gen = self.source_gen;
         let stop = Arc::new(AtomicBool::new(false));
         self.bridge_stop = Some(stop.clone());
         let source = self.source.clone();
         let me = self.me.clone();
+        let pending = self.captured_pending.clone();
         let spawned = std::thread::Builder::new()
             .name("tetituts-src".into())
             .spawn(move || {
@@ -988,12 +1036,12 @@ impl Ctl {
                 let started = lock(&source).start(tx);
                 match started {
                     Ok(cap) => {
-                        if me.send(CtlIn::SourceReady(Ok(cap))).is_ok() {
-                            bridge(&rx, &stop, &me);
+                        if me.send(CtlIn::SourceReady { gen, res: Ok(cap) }).is_ok() {
+                            bridge(&rx, &stop, &me, gen, &pending);
                         }
                     }
                     Err(e) => {
-                        let _ = me.send(CtlIn::SourceReady(Err(e)));
+                        let _ = me.send(CtlIn::SourceReady { gen, res: Err(e) });
                     }
                 }
             });
@@ -1005,7 +1053,13 @@ impl Ctl {
         }
     }
 
-    fn on_source_ready(&mut self, r: io::Result<Box<dyn CaptureControl>>) {
+    fn on_source_ready(&mut self, gen: u64, r: io::Result<Box<dyn CaptureControl>>) {
+        if gen != self.source_gen {
+            if let Ok(cap) = r {
+                cap.stop();
+            }
+            return;
+        }
         self.starting = false;
         match r {
             Ok(cap) => {
@@ -1013,6 +1067,7 @@ impl Ctl {
                     // Dimatikan selagi `start` berjalan.
                     self.stop_bridge();
                     cap.stop();
+                    self.ev.ctl(CtlEvent::Source(SourceState::Off));
                     return;
                 }
                 // Galat di sini tidak fatal: sumber memakai chord/watchdog bawaannya.
@@ -1030,9 +1085,9 @@ impl Ctl {
         }
     }
 
-    fn on_captured(&mut self, c: Captured, q: &mut VecDeque<RouterIn>) {
-        // Sisa kiriman jembatan lama setelah sumber dimatikan/mati.
-        if self.capture.is_none() {
+    fn on_captured(&mut self, gen: u64, c: Captured, q: &mut VecDeque<RouterIn>) {
+        // Sisa kiriman jembatan lama setelah sumber dimatikan/mati/diganti.
+        if gen != self.source_gen || self.capture.is_none() {
             return;
         }
         match c {
@@ -1724,6 +1779,14 @@ impl Tgt {
     fn on_cmd(&mut self, cmd: TgtCmd, now: Instant) {
         match cmd {
             TgtCmd::PeerUp { peer, gen, mux } => {
+                if let Some(old_gen) = self.peers.get(&peer).map(|(g, _)| *g) {
+                    if old_gen != gen && self.owner.is_some_and(|(p, g)| p == peer && g == old_gen)
+                    {
+                        let out = self.with_apply(|l, a| l.end_conn(old_gen, EndReason::Error, a));
+                        let owner = self.owner;
+                        self.deliver(out, owner);
+                    }
+                }
                 self.peers.insert(peer, (gen, mux));
             }
             TgtCmd::PeerDown { peer, gen } => {
@@ -1788,6 +1851,14 @@ impl Tgt {
         let owner = self.owner;
         self.deliver(out, owner);
         self.retry(now);
+        if self.sink.cleanup_pending() {
+            if let Some((_, mux)) = self.peers.get(&peer) {
+                let _ = mux.send_msg(Message::LeaseDenied {
+                    why: DenyReason::Busy,
+                });
+            }
+            return;
+        }
         if let LeasePurpose::Broadcast { monitor } = purpose {
             if usize::from(monitor) >= self.monitors.len() {
                 if let Some((_, mux)) = self.peers.get(&peer) {
@@ -3058,11 +3129,15 @@ mod tests {
         for (stopped, want_fatal) in [(true, false), (false, true)] {
             let (tx, rx) = mpsc::sync_channel::<Captured>(1);
             let (me, got) = mpsc::channel();
+            let pending = AtomicUsize::new(0);
             drop(tx);
-            bridge(&rx, &AtomicBool::new(stopped), &me);
+            bridge(&rx, &AtomicBool::new(stopped), &me, 1, &pending);
             let fatal = matches!(
                 got.try_recv(),
-                Ok(CtlIn::Captured(Captured::Stopped(StopReason::Fatal)))
+                Ok(CtlIn::Captured {
+                    gen: 1,
+                    item: Captured::Stopped(StopReason::Fatal),
+                })
             );
             assert_eq!(fatal, want_fatal, "stop={stopped}");
             assert!(got.try_recv().is_err());

@@ -1112,6 +1112,8 @@ pub trait HookHost {
     fn clipboard(&mut self) -> &mut dyn ClipboardBackend;
     fn spawn(&mut self, name: &str, job: Box<dyn FnOnce(JobTx) + Send>);
     fn now(&self) -> Instant;
+    /// Tutup koneksi kendali peer secara asinkron (best effort).
+    fn close_peer(&mut self, _peer: DeviceId) {}
 }
 
 /// Konteks yang diberikan engine ke tiap kait. Hanya valid selama panggilan kait.
@@ -1173,6 +1175,9 @@ impl<'a> HookCtx<'a> {
     }
     pub fn now(&self) -> Instant {
         self.host.now()
+    }
+    pub fn close_peer(&mut self, peer: DeviceId) {
+        self.host.close_peer(peer);
     }
 }
 

@@ -286,6 +286,9 @@ export function mount(root, ctx) {
   let current = null; // AppState terakhir
   let lastEndpoint = null; // endpoint diagnosis terakhir diminta
   let peersKey = null;
+  let lanSig = null;
+  let tsSig = null;
+  let bleSig = null;
 
   function h(tag, attrs = {}, text) {
     const el = doc.createElement(tag);
@@ -319,16 +322,27 @@ export function mount(root, ctx) {
   const lan = section("lan", "Perangkat di jaringan lokal");
   const lanError = h("p", { "data-role": "lan-error", role: "alert" });
   lanError.hidden = true;
+  const lanRetry = button("lan-retry", "Coba lagi", () => startLan());
+  lanRetry.hidden = true;
+  const lanErrBox = h("div", { class: "connect-lan-err" });
+  lanErrBox.append(lanError, lanRetry);
+  lanErrBox.hidden = true;
   const lanList = h("ul", { "data-role": "lan-list" });
   const lanEmpty = h("p", { "data-role": "lan-empty" }, "Belum ada perangkat yang ditemukan. Buka Tetituts di perangkat tujuan atau masukkan alamatnya.");
-  lan.s.append(lanError, lanEmpty, lanList);
+  lan.s.append(lanErrBox, lanEmpty, lanList);
 
   const manual = section("manual", "Alamat manual");
   const hostInput = h("input", { type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none" });
   const portInput = h("input", { type: "text", "data-field": "port", inputmode: "numeric" });
   hostInput.value = "";
   portInput.value = String(DEFAULT_PORT);
-  const peerSelect = h("select", { "data-field": "peer" });
+  const onManualKey = (e) => { if (e.key === "Enter") { e.preventDefault?.(); act(pairManual); } };
+  on(hostInput, "keydown", onManualKey);
+  on(portInput, "keydown", onManualKey);
+  const peerSelect = h("select", {
+    "data-field": "peer",
+    title: "Pilih perangkat terpasang untuk memeriksa batas 8 alamat manual",
+  });
   peerSelect.value = "";
   const field = (label, el) => { const l = h("label", {}, label); l.append(el); return l; };
   const fields = h("div", { class: "connect-fields" });
@@ -374,7 +388,15 @@ export function mount(root, ctx) {
   const diagEl = h("div", { "data-role": "diagnosis", "aria-live": "polite" });
   diagEl.hidden = true;
 
-  root.append(h("h2", {}, "Koneksi"), commonSupport, errorEl, statusEl, manual.s, diagEl, lan.s, ts.s, ble.s);
+  const head = h("div", { class: "connect-head" });
+  head.append(h("h2", {}, "Koneksi"), commonSupport);
+  const leftCol = h("div", { class: "connect-col" });
+  leftCol.append(manual.s, diagEl, lan.s);
+  const rightCol = h("div", { class: "connect-col" });
+  rightCol.append(ts.s, ble.s);
+  const grid = h("div", { class: "connect-grid" });
+  grid.append(leftCol, rightCol);
+  root.append(head, errorEl, statusEl, grid);
 
   // ---- aksi ----
   function showError(msg) { setText(errorEl, msg); }
@@ -454,16 +476,23 @@ export function mount(root, ctx) {
   function startLan() {
     lanOn = true;
     setText(lanError, "");
+    lanRetry.hidden = true;
+    lanErrBox.hidden = true;
     ipc.invoke("lan_browse", { on: true }).catch((e) => {
       if (alive) {
         setText(lanError, errorText(e));
+        lanRetry.hidden = lanError.hidden;
+        lanErrBox.hidden = lanError.hidden;
         lanEmpty.hidden = true;
       }
     });
   }
   // Visibilitas hanya memengaruhi BLE (pindai Bluetooth berhenti saat panel tersembunyi atau experimental.ble mati).
   function syncVisibility() {
-    if (!visible() || !bleEnabled()) stopBle();
+    if (!visible() || !bleEnabled()) {
+      stopBle();
+      setText(bleError, "");
+    }
   }
 
   async function checkManual() {
@@ -560,10 +589,24 @@ export function mount(root, ctx) {
 
     const cands = s?.candidates ?? [];
     const lanCandidates = cands.filter((c) => c.source === "lan");
-    lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false)));
+    const nextLanSig = JSON.stringify(lanCandidates);
+    if (nextLanSig !== lanSig) {
+      lanSig = nextLanSig;
+      lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false)));
+    }
     lanEmpty.hidden = !s || lanCandidates.length > 0 || !lanError.hidden;
-    tsList.replaceChildren(...cands.filter((c) => c.source === "tailscale").map((c) => candidateRow(c, true)));
-    bleList.replaceChildren(...cands.filter((c) => c.source === "ble" && c.ble_id).map(bleRow));
+    const tsCandidates = cands.filter((c) => c.source === "tailscale");
+    const nextTsSig = JSON.stringify(tsCandidates);
+    if (nextTsSig !== tsSig) {
+      tsSig = nextTsSig;
+      tsList.replaceChildren(...tsCandidates.map((c) => candidateRow(c, true)));
+    }
+    const bleCandidates = cands.filter((c) => c.source === "ble" && c.ble_id);
+    const nextBleSig = JSON.stringify(bleCandidates);
+    if (nextBleSig !== bleSig) {
+      bleSig = nextBleSig;
+      bleList.replaceChildren(...bleCandidates.map(bleRow));
+    }
     syncVisibility();
 
     // pilihan perangkat: bangun ulang hanya bila daftar berubah, pertahankan pilihan.

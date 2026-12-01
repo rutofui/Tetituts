@@ -271,9 +271,15 @@ pub fn app_reveal_location() -> Result<String, EngineError> {
     }
     #[cfg(target_os = "windows")]
     {
-        let arg = format!("/select,{}", target.display());
+        use std::os::windows::process::CommandExt;
+        let raw = target.display().to_string();
+        let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+        };
         std::process::Command::new("explorer.exe")
-            .arg(arg)
+            .raw_arg(format!("/select,\"{clean}\""))
             .spawn()
             .map_err(|e| {
                 EngineError::new("buka_lokasi_gagal", format!("gagal membuka Explorer: {e}"))
@@ -296,7 +302,11 @@ pub fn app_reveal_location() -> Result<String, EngineError> {
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn app_relaunch<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<(), EngineError> {
+pub fn app_relaunch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    rt: tauri::State<'_, Rt>,
+) -> Result<(), EngineError> {
+    crate::runtime::shutdown(&rt);
     app.restart();
     #[allow(unreachable_code)]
     Ok(())

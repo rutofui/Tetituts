@@ -26,10 +26,10 @@ def rr(d, dx=0, dy=0, grow=0):
 
 THEMES = {
     # tile gradient stops, shadow tint, glass tint, wheel colour
-    "light": dict(tile=("#FFC857", "#F7692F", "#C7301F"), shade="#7A1206", glass="#FFFFFF", wheel="#D8431F", glow=.42),
-    "dark": dict(tile=("#2A3550", "#131C30", "#070B14"), shade="#000000", glass="#FFB86B", wheel="#0B1220", glow=.16),
-    "tinted": dict(tile=("#3A3F4A", "#20242C", "#101216"), shade="#000000", glass="#FF8A4C", wheel="#14171C", glow=.12),
-    "clear": dict(tile=("#FFFFFF", "#F2F4F8", "#DDE2EA"), shade="#4A5670", glass="#FFFFFF", wheel="#9AA6BA", glow=.5),
+    "light": dict(tile=("#D5C3B5", "#C79C87", "#96715E"), shade="#574136", glass="#FFFFFF", wheel="#805540", glow=.42),
+    "dark": dict(tile=("#47403B", "#302B27", "#1E1C1B"), shade="#000000", glass="#E2BDA7", wheel="#292623", glow=.16),
+    "tinted": dict(tile=("#4E4945", "#33302D", "#211f1d"), shade="#000000", glass="#BBA393", wheel="#252321", glow=.12),
+    "clear": dict(tile=("#FFFFFF", "#F3EFE9", "#DED8D0"), shade="#605A54", glass="#FFFFFF", wheel="#938C84", glow=.5),
 }
 
 def icon(size, theme="light", uid="a", tile=True, style="", parts=("tile", "mouse", "key")):
@@ -85,8 +85,8 @@ if __name__ == "__main__":
     import sys
     from pathlib import Path
     rows = ""
-    for bg in ("#EEF1F6", "#0B1422"):
+    for bg in ("#F3EFE9", "#252321"):
         cells = "".join(icon(s, th, f"{th}{s}{bg[1]}") for th in THEMES for s in (200, 64, 32))
-        cells += flat(120, "#F7692F") + flat(32, "#888") + flat(16, "#888")
+        cells += flat(120, "#C79C87") + flat(32, "#888") + flat(16, "#888")
         rows += f'<div style="background:{bg};padding:30px;display:flex;gap:22px;align-items:center;flex-wrap:wrap">{cells}</div>'
     Path(sys.argv[1]).write_text(f'<body style="margin:0">{rows}</body>', encoding="utf8")

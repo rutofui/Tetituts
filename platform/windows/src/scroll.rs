@@ -110,12 +110,19 @@ pub fn absolute_on_virtual_desktop(
     ))
 }
 
-/// Piksel `px` (0..span) → nilai absolut 0..=65535. Dibulatkan KE ATAS supaya model konversi
-/// Windows `floor(abs * span / 65536)` kembali tepat ke `px` (berlaku untuk `span <= 65536`;
-/// lebih lebar hanya dijepit). Perilaku runtime Windows belum dibuktikan (GF-WIN.3/5).
+/// Piksel `px` (0..span) → nilai absolut 0..=65535. Titik ujung memetakan ke 0 dan 65535
+/// sehingga tepi terjauh desktop virtual selalu terjangkau; titik tengah dibidik dengan aman
+/// agar `floor(abs * span / 65536)` maupun `MulDiv(abs, span - 1, 65535)` tepat kembali ke `px`.
 fn virtual_abs(px: i64, span: i64) -> i32 {
     let px = px.clamp(0, span - 1);
-    ((px * 65536 + span - 1) / span).min(65535) as i32
+    if px == 0 {
+        0
+    } else if px == span - 1 {
+        65535
+    } else {
+        let bias = 32768_i64.max(span - 1);
+        ((px * 65536 + bias) / span).min(65535) as i32
+    }
 }
 
 #[cfg(test)]

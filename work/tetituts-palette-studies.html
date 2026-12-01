@@ -1,0 +1,37 @@
+<section id="tetituts-palettes" aria-label="Tetituts palette studies">
+<style>
+#tetituts-palettes{font-family:system-ui,sans-serif;color:var(--foreground);display:grid;gap:10px}
+#tetituts-palettes details{border-bottom:1px solid var(--border);padding-bottom:8px}
+#tetituts-palettes summary{display:flex;cursor:pointer;align-items:center;justify-content:space-between;gap:12px;min-height:46px;list-style:none}
+#tetituts-palettes summary::-webkit-details-marker{display:none}
+#tetituts-palettes .name{font-weight:600}
+#tetituts-palettes .name::before{content:"＋";display:inline-block;width:1.6em;color:var(--muted-foreground)}
+#tetituts-palettes [open] .name::before{content:"−"}
+#tetituts-palettes .strip{width:min(46%,230px);display:flex;overflow:hidden;border-radius:5px;height:25px}
+#tetituts-palettes .strip i{flex:1}
+#tetituts-palettes .stage{margin-top:4px;padding:16px;border-radius:12px;background:linear-gradient(115deg,var(--canvas),var(--wall));color:var(--ink)}
+#tetituts-palettes .glass{padding:16px;background:rgb(255 255 255/.62);border-radius:12px;border:1px solid rgba(255,255,255,.8)}
+#tetituts-palettes .device,#tetituts-palettes .controls{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+#tetituts-palettes .device{border:2px solid var(--outline);border-radius:7px;padding:12px}
+#tetituts-palettes .input{color:var(--outline);font-weight:600}
+#tetituts-palettes .controls{margin-top:12px}
+#tetituts-palettes .link{color:var(--link);font-weight:500}
+#tetituts-palettes .action{border-radius:20px;padding:6px 14px;background:var(--fill);font-weight:600}
+#tetituts-palettes .swatches{display:grid;grid-template-columns:repeat(6,1fr);gap:8px;margin:12px 0}
+#tetituts-palettes .chip{display:block;height:18px;border-radius:4px;margin-bottom:4px}
+#tetituts-palettes .swatches code{display:block;font-size:11px;background:transparent;color:var(--muted-foreground)}
+@media(max-width:540px){#tetituts-palettes .swatches{grid-template-columns:repeat(3,1fr)}}
+</style>
+<details open style="--canvas:#F3EFE9;--ink:#292623;--fill:#C79C87;--outline:#805540;--link:#456579;--wall:#D5C3B5">
+<summary><span class="name">Clay & Linen</span><span class="strip" aria-hidden="true"><i style="background:#F3EFE9"></i><i style="background:#D5C3B5"></i><i style="background:#C79C87"></i><i style="background:#805540"></i><i style="background:#456579"></i><i style="background:#292623"></i></span></summary>
+<div class="stage"><div class="glass"><div class="device"><strong>Studio PC</strong><span class="input">Receiving input</span></div><div class="controls"><span class="link">● Connected</span><span class="action">Return to this PC</span></div></div></div>
+<div class="swatches"><div><i class="chip" style="background:#F3EFE9"></i>Canvas<code>#F3EFE9</code></div><div><i class="chip" style="background:#292623"></i>Ink<code>#292623</code></div><div><i class="chip" style="background:#C79C87"></i>Primary<code>#C79C87</code></div><div><i class="chip" style="background:#805540"></i>Input outline<code>#805540</code></div><div><i class="chip" style="background:#456579"></i>Live link<code>#456579</code></div><div><i class="chip" style="background:#D5C3B5"></i>Wallpaper<code>#D5C3B5</code></div></div></details>
+<details  style="--canvas:#EFF1EA;--ink:#252D29;--fill:#A6B8A7;--outline:#4D6657;--link:#456579;--wall:#C8D2C4">
+<summary><span class="name">Sage & Chalk</span><span class="strip" aria-hidden="true"><i style="background:#EFF1EA"></i><i style="background:#C8D2C4"></i><i style="background:#A6B8A7"></i><i style="background:#4D6657"></i><i style="background:#456579"></i><i style="background:#252D29"></i></span></summary>
+<div class="stage"><div class="glass"><div class="device"><strong>Studio PC</strong><span class="input">Receiving input</span></div><div class="controls"><span class="link">● Connected</span><span class="action">Return to this PC</span></div></div></div>
+<div class="swatches"><div><i class="chip" style="background:#EFF1EA"></i>Canvas<code>#EFF1EA</code></div><div><i class="chip" style="background:#252D29"></i>Ink<code>#252D29</code></div><div><i class="chip" style="background:#A6B8A7"></i>Primary<code>#A6B8A7</code></div><div><i class="chip" style="background:#4D6657"></i>Input outline<code>#4D6657</code></div><div><i class="chip" style="background:#456579"></i>Live link<code>#456579</code></div><div><i class="chip" style="background:#C8D2C4"></i>Wallpaper<code>#C8D2C4</code></div></div></details>
+<details  style="--canvas:#F1EDEF;--ink:#2D272D;--fill:#B6A3B2;--outline:#70566D;--link:#456579;--wall:#CFC2CC">
+<summary><span class="name">Plum & Ash</span><span class="strip" aria-hidden="true"><i style="background:#F1EDEF"></i><i style="background:#CFC2CC"></i><i style="background:#B6A3B2"></i><i style="background:#70566D"></i><i style="background:#456579"></i><i style="background:#2D272D"></i></span></summary>
+<div class="stage"><div class="glass"><div class="device"><strong>Studio PC</strong><span class="input">Receiving input</span></div><div class="controls"><span class="link">● Connected</span><span class="action">Return to this PC</span></div></div></div>
+<div class="swatches"><div><i class="chip" style="background:#F1EDEF"></i>Canvas<code>#F1EDEF</code></div><div><i class="chip" style="background:#2D272D"></i>Ink<code>#2D272D</code></div><div><i class="chip" style="background:#B6A3B2"></i>Primary<code>#B6A3B2</code></div><div><i class="chip" style="background:#70566D"></i>Input outline<code>#70566D</code></div><div><i class="chip" style="background:#456579"></i>Live link<code>#456579</code></div><div><i class="chip" style="background:#CFC2CC"></i>Wallpaper<code>#CFC2CC</code></div></div></details>
+</section>

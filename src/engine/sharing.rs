@@ -128,6 +128,27 @@ impl Sharing {
             }
             let hello = self.sessions[&p].hello.clone();
             let ctrl = Self::controller_of(cx, p, hello.as_ref());
+            let role_changed = {
+                let s = self.sessions.get_mut(&p).expect("sess ada");
+                let changed = s.given.1 != ctrl;
+                if changed {
+                    s.given.1 = ctrl;
+                }
+                changed
+            };
+            if role_changed {
+                let s = &self.sessions[&p];
+                reqs.extend(self.clip.session_down(cx, p));
+                reqs.extend(self.clip.session_up(
+                    cx,
+                    p,
+                    ClipSession {
+                        name: s.given.0.clone(),
+                        peer_is_controller: ctrl,
+                        generation: gen,
+                    },
+                ));
+            }
             let mine = cx.perms(p).map(|(m, _)| m).unwrap_or_default();
             self.xfer.session(cx, p, gen, mine, ctrl);
         }
@@ -284,6 +305,14 @@ impl SharingHooks for Sharing {
                 if let Some(paths) = self.clip.files_for_request(cx, *version) {
                     self.xfer
                         .on_transfer_request(cx, peer, *offer, *destination, paths);
+                } else {
+                    let _ = cx.send(
+                        peer,
+                        Message::TransferCancel {
+                            offer: *offer,
+                            why: crate::proto::CancelReason::Error,
+                        },
+                    );
                 }
             }
             Message::TransferOffer {

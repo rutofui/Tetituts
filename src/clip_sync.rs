@@ -417,6 +417,11 @@ impl ClipSync {
         self.last_token = Some(meta.token);
     }
 
+    /// `Settings.name` berubah (berlaku untuk pengumuman/tawaran keluar berikutnya).
+    pub fn set_name(&mut self, name: String) {
+        self.self_name = name;
+    }
+
     // ------------------------------------------------------------ peer
 
     pub fn peer_up(&mut self, peer: DeviceId, info: PeerInfo, env: Env) -> Vec<Output> {
@@ -680,6 +685,22 @@ impl ClipSync {
         out
     }
 
+    /// Pembacaan clipboard OS gagal untuk `ReadLocal`: lepaskan waiters & fetch versi ini.
+    pub fn on_local_read_failed(&mut self, version: u64, _env: Env) -> Vec<Output> {
+        let mut out = Vec::new();
+        self.waiters.retain(|(v, _)| *v != version);
+        if self
+            .fetch
+            .as_ref()
+            .is_some_and(|f| f.source == Endpoint::Local && f.version == version)
+        {
+            self.fetch = None;
+            self.jobs.retain(|j| j.stage != Stage::WaitText);
+            out.push(Output::Status(ClipboardStatus::Failed));
+        }
+        out
+    }
+
     // ------------------------------------------------------------ pesan masuk
 
     pub fn on_message(&mut self, peer: DeviceId, msg: &Message, env: Env) -> Vec<Output> {
@@ -758,9 +779,10 @@ impl ClipSync {
         if self.announced.map(|a| a.version) != Some(version) {
             return;
         }
-        if self.add_waiter(version, Waiter::Peer(peer)) {
-            out.push(Output::ReadLocal { version });
-        }
+        // Selalu baca ulang: bila baca sebelumnya gagal tanpa laporan, penanti lama
+        // tidak boleh membuat permintaan berikutnya diam selamanya.
+        self.add_waiter(version, Waiter::Peer(peer));
+        out.push(Output::ReadLocal { version });
     }
 
     fn handle_data(
@@ -1108,10 +1130,46 @@ impl ClipSync {
         out
     }
 
+    /// Transfer berkas dari `from` untuk `offer` gagal/dibatalkan sebelum siap.
+    pub fn files_failed(&mut self, from: DeviceId, offer: OfferId, _env: Env) -> Vec<Output> {
+        let mut out = Vec::new();
+        if let Some(pos) = self
+            .staging
+            .iter()
+            .position(|s| s.peer == from && s.offer == offer)
+        {
+            let live = self.peers.contains_key(&from);
+            let s = self.staging.remove(pos);
+            self.clip.drop_pending_files(offer);
+            if live && s.reply {
+                self.send(
+                    &mut out,
+                    from,
+                    Message::ClipResult {
+                        version: s.version,
+                        applied: false,
+                    },
+                );
+            }
+            out.push(Output::Status(ClipboardStatus::Failed));
+        }
+        out
+    }
+
     pub fn expects_files(&self, peer: DeviceId, offer: OfferId) -> bool {
         self.staging
             .iter()
             .any(|s| s.peer == peer && s.offer == offer)
+    }
+
+    pub fn has_inflight_files(&self, offer: OfferId) -> bool {
+        self.inflight.iter().any(|i| {
+            i.retry
+                && matches!(
+                    i.publication.payload,
+                    crate::clipboard::Payload::Files(id) if id == offer
+                )
+        })
     }
 
     // ------------------------------------------------------------ hasil tulis dan waktu

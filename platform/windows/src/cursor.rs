@@ -18,19 +18,24 @@
 use crate::monitor_layout;
 use std::io;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::{
     SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateCursor, DestroyCursor, GetCursorPos, SetCursorPos, SetSystemCursor,
+    CreateCursor, DestroyCursor, GetCursorPos, GetSystemMetrics, SetCursorPos, SetSystemCursor,
     SystemParametersInfoW, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL,
     OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT,
-    SPI_SETCURSORS,
+    SM_CXCURSOR, SM_CYCURSOR, SPI_SETCURSORS,
 };
 
+const OCR_HELP: u32 = 32651;
+static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+
 /// Kursor sistem yang diganti kosong oleh `hide`.
-const HIDDEN: [u32; 13] = [
+const HIDDEN: [u32; 14] = [
     OCR_NORMAL,
     OCR_IBEAM,
     OCR_WAIT,
@@ -44,6 +49,7 @@ const HIDDEN: [u32; 13] = [
     OCR_NO,
     OCR_HAND,
     OCR_APPSTARTING,
+    OCR_HELP,
 ];
 
 /// Jalankan `f` dengan utas ini Per-Monitor-V2, lalu kembalikan kesadaran DPI sebelumnya.
@@ -69,16 +75,30 @@ pub(crate) fn position_physical() -> io::Result<(i32, i32)> {
     })
 }
 
-/// Lompat ke piksel fisik desktop virtual.
-pub(crate) fn warp_physical(x: i32, y: i32) -> io::Result<()> {
+/// Lompat ke piksel fisik desktop virtual dan pastikan mendarat (memanggil ulang sekali untuk
+/// bug DPI campuran lintas-monitor Windows); mengembalikan posisi pendaratan aktual.
+pub(crate) fn warp_physical_verified(x: i32, y: i32) -> io::Result<(i32, i32)> {
     per_monitor_v2(|| {
         // SAFETY: tanpa penunjuk.
         if unsafe { SetCursorPos(x, y) } == 0 {
-            Err(io::Error::last_os_error())
-        } else {
-            Ok(())
+            return Err(io::Error::last_os_error());
         }
+        let mut p = POINT { x, y };
+        if unsafe { GetCursorPos(&mut p) } != 0 && (p.x, p.y) != (x, y) {
+            unsafe { SetCursorPos(x, y) };
+            let _ = unsafe { GetCursorPos(&mut p) };
+        }
+        Ok((p.x, p.y))
     })
+}
+
+/// Lompat ke piksel fisik desktop virtual.
+pub(crate) fn warp_physical(x: i32, y: i32) -> io::Result<()> {
+    warp_physical_verified(x, y).map(|_| ())
+}
+
+pub(crate) fn is_hidden() -> bool {
+    CURSOR_HIDDEN.load(Ordering::Acquire)
 }
 
 /// Lompat ke titik di ruang logis `MonitorInfo` (di luar semua monitor: `InvalidInput`).
@@ -117,21 +137,26 @@ impl CursorGuard {
         if self.hidden {
             return Ok(());
         }
-        // Kursor 32x32 transparan: AND = 1 (pertahankan latar), XOR = 0.
-        let and = [0xff_u8; 128];
-        let xor = [0_u8; 128];
+        // Kursor transparan ukuran sistem: AND = 1 (pertahankan latar), XOR = 0.
+        let cw = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(16, 256) as usize;
+        let ch = unsafe { GetSystemMetrics(SM_CYCURSOR) }.clamp(16, 256) as usize;
+        let stride = ((cw + 15) / 16) * 2;
+        let and = vec![0xff_u8; stride * ch];
+        let xor = vec![0_u8; stride * ch];
+        let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };
         self.hidden = true; // `Drop` memulihkan walau hanya sebagian kursor yang berhasil diganti
+        CURSOR_HIDDEN.store(true, Ordering::Release);
         let mut first_err = None;
         for id in HIDDEN {
-            // SAFETY: buffer 128 byte = 32x32 piksel 1 bit; `SetSystemCursor` mengambil alih
+            // SAFETY: buffer selaras WORD berukuran `stride * ch`; `SetSystemCursor` mengambil alih
             // kursor bila berhasil, bila gagal kita yang membebaskannya.
             let cursor = unsafe {
                 CreateCursor(
-                    null_mut(),
+                    hinst,
                     0,
                     0,
-                    32,
-                    32,
+                    cw as i32,
+                    ch as i32,
                     and.as_ptr().cast(),
                     xor.as_ptr().cast(),
                 )
@@ -170,6 +195,7 @@ impl Drop for CursorGuard {
 /// dideklarasikan; utas capture tanpa jendela) dan berkas penanda; sisa kasus (proses dibunuh)
 /// dipulihkan pada `start` berikutnya.
 pub(crate) fn restore_system_cursors() {
+    CURSOR_HIDDEN.store(false, Ordering::Release);
     // SAFETY: tanpa penunjuk; kegagalan diabaikan (tak ada yang bisa dilakukan).
     unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) };
 }

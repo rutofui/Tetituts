@@ -112,6 +112,8 @@ export function mount(root, ctx) {
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
   const secClip = h("section", { "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
     text("h3", { id: "tr-clip-judul" }, "Papan klip"), clipStatus, clipRoute, clipBox, clipLive);
+  const leftCol = h("div", { class: "transfer-col" }, secZones, secClip);
+  const grid = h("div", { class: "transfer-grid" }, leftCol, secTransfers);
 
   const nameOf = (id) => {
     const p = state?.peers?.find((x) => x.id === id) ?? state?.roster?.find((x) => x.id === id);
@@ -194,6 +196,7 @@ export function mount(root, ctx) {
     } catch (e) {
       dropMsg = `Gagal mengirim ke ${z.name}: ${errText(e)}`;
     }
+    ctx.notify?.(dropMsg);
     shout(dropLive, dropMsg);
     render();
   }
@@ -251,12 +254,14 @@ export function mount(root, ctx) {
       input.addEventListener("input", () => dr.set(entry, input.value));
       row.appendChild(input);
       const pick = (action) => { ch.set(entry, action); notes.delete(t.offer); render(); };
-      row.appendChild(btn("Ganti nama", () => {
+      const doRename = () => {
         const name = (input.value ?? "").trim();
         dr.set(entry, input.value ?? "");
         if (badName(name)) { notes.set(t.offer, `Isi nama baru yang valid untuk ${entry} (tanpa garis miring).`); render(); shout(announce, notes.get(t.offer)); return; }
         pick({ type: "rename", name });
-      }, { "data-fk": fk("rename", entry) }));
+      };
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); doRename(); } });
+      row.appendChild(btn("Ganti nama", doRename, { "data-fk": fk("rename", entry) }));
       row.appendChild(btn("Lewati", () => pick({ type: "skip" }), { "data-fk": fk("skip", entry) }));
       row.appendChild(btn("Coba lagi", () => pick({ type: "retry" }), { "data-fk": fk("retry", entry) }));
       const c = ch.get(entry);
@@ -460,7 +465,7 @@ export function mount(root, ctx) {
     const caret = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
     if (!state) root.replaceChildren(heading, text("p", {}, "Memuat daftar transfer…"));
     else {
-      if (root.children[1] !== secZones) root.replaceChildren(heading, secZones, secTransfers, secClip);
+      if (root.children[1] !== grid) root.replaceChildren(heading, grid);
       drawZones();
       drawTransfers();
       drawClipboard();

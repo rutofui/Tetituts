@@ -30,21 +30,22 @@
 use crate::chord_state::{
     self, center_of, hook_stalled, translate_key, translate_mouse, ChordState, Core, Demote,
 };
-use crate::{cursor, inject, monitors};
+use crate::monitor_layout::PhysicalMonitor;
+use crate::{cursor, inject, monitors, permissions};
 use cursor::CursorGuard;
 use std::cell::RefCell;
 use std::io;
 use std::mem::{size_of, zeroed};
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tetituts::ports::{
     Barrier, CaptureControl, CaptureMode, Captured, Chord, InputSource, SourceCaps, StopReason,
 };
-use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::HiDpi::{
@@ -53,10 +54,16 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
 };
+use windows_sys::Win32::UI::Input::{
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetMessageW, PeekMessageW, PostThreadMessageW, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WM_APP, WM_QUIT, WM_TIMER, WM_USER,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, PeekMessageW, PostThreadMessageW,
+    RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HHOOK,
+    HWND_MESSAGE, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    WM_APP, WM_INPUT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSW,
 };
 
 // Konstanta murni di chord_state.rs dikunci ke nilai windows-sys (gagal kompilasi bila berbeda).
@@ -130,17 +137,127 @@ fn decide(time: u32, f: impl FnOnce(&mut Core) -> bool) -> bool {
     .unwrap_or(false)
 }
 
+const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+static RAW_CLASS_INIT: Once = Once::new();
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code == HC_ACTION && lparam != 0 {
         // SAFETY: untuk `HC_ACTION` lparam menunjuk `KBDLLHOOKSTRUCT` valid selama callback.
         let h = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let ev = translate_key(h.scanCode, h.flags, h.dwExtraInfo, inject::TAG);
+        if !ev.tagged && h.scanCode == 0x21d && (h.flags & chord_state::LLKHF_UP) != 0 {
+            with_ctx(|c| c.core.clear_local_lctrl());
+        }
         if decide(h.time, |core| core.key(ev, Instant::now())) {
             return 1;
         }
     }
     // SAFETY: meneruskan argumen hook apa adanya.
     unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+unsafe extern "system" fn raw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_INPUT && lp != 0 {
+        let mut raw: RAWINPUT = unsafe { zeroed() };
+        let mut size = size_of::<RAWINPUT>() as u32;
+        let got = unsafe {
+            GetRawInputData(
+                lp as HRAWINPUT,
+                RID_INPUT,
+                (&mut raw as *mut RAWINPUT).cast(),
+                &mut size,
+                size_of::<RAWINPUTHEADER>() as u32,
+            )
+        };
+        if got != u32::MAX && got >= size_of::<RAWINPUTHEADER>() as u32 && raw.header.dwType == RIM_TYPEMOUSE {
+            let m = unsafe { raw.data.mouse };
+            if m.ulExtraInformation != inject::TAG as u32
+                && (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0
+                && (m.lLastX, m.lLastY) != (0, 0)
+            {
+                let now = Instant::now();
+                with_ctx(|c| c.core.raw_motion(m.lLastX, m.lLastY, now));
+            }
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+}
+
+struct RawInputSink {
+    hwnd: HWND,
+}
+
+impl RawInputSink {
+    fn install() -> Option<Self> {
+        let class: Vec<u16> = "TetitutsCaptureRaw\0".encode_utf16().collect();
+        unsafe {
+            let hinst = GetModuleHandleW(null());
+            let mut reg_ok = true;
+            RAW_CLASS_INIT.call_once(|| {
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(raw_wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: null_mut(),
+                    hCursor: null_mut(),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: class.as_ptr(),
+                };
+                if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                    reg_ok = false;
+                }
+            });
+            if !reg_ok {
+                return None;
+            }
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                0,
+                0,
+                0,
+                0,
+                0,
+                HWND_MESSAGE,
+                null_mut(),
+                hinst,
+                null(),
+            );
+            if hwnd.is_null() {
+                return None;
+            }
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_INPUTSINK,
+                hwndTarget: hwnd,
+            };
+            if RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32) == 0 {
+                DestroyWindow(hwnd);
+                return None;
+            }
+            Some(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for RawInputSink {
+    fn drop(&mut self) {
+        unsafe {
+            let dev = RAWINPUTDEVICE {
+                usUsagePage: 0x01,
+                usUsage: 0x02,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: null_mut(),
+            };
+            let _ = RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            DestroyWindow(self.hwnd);
+        }
+    }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -222,17 +339,79 @@ fn held_mods_mask() -> u8 {
 
 // ------------------------------------------------------------ utas capture
 
-struct Cmd {
-    mode: CaptureMode,
-    at: Option<(i32, i32)>,
-    ack: mpsc::Sender<io::Result<()>>,
+enum Cmd {
+    SetMode {
+        mode: CaptureMode,
+        at: Option<(i32, i32)>,
+        ack: mpsc::Sender<io::Result<()>>,
+    },
+    Warp {
+        x: i32,
+        y: i32,
+        ack: mpsc::Sender<io::Result<()>>,
+    },
+}
+
+struct MonWatcher {
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl MonWatcher {
+    fn start() -> (Self, Receiver<Vec<PhysicalMonitor>>) {
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        let s2 = Arc::clone(&stop);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::Builder::new()
+            .name("tetituts-cap-mon".into())
+            .spawn(move || {
+                let mut last: Option<Vec<PhysicalMonitor>> = None;
+                let (m, cv) = &*s2;
+                let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    let res = cv.wait_timeout(g, MONITOR_REFRESH).unwrap_or_else(|e| e.into_inner());
+                    g = res.0;
+                    if *g {
+                        return;
+                    }
+                    drop(g);
+                    if let Ok(now) = monitors::physical() {
+                        if last.as_ref() != Some(&now) {
+                            last = Some(now.clone());
+                            if tx.send(now).is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    g = m.lock().unwrap_or_else(|e| e.into_inner());
+                    if *g {
+                        return;
+                    }
+                }
+            })
+            .ok();
+        (Self { stop, handle }, rx)
+    }
+}
+
+impl Drop for MonWatcher {
+    fn drop(&mut self) {
+        {
+            let (m, cv) = &*self.stop;
+            *m.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 struct Engine {
     hooks: Option<Hooks>,
     cmds: Receiver<Cmd>,
+    mon_rx: Receiver<Vec<PhysicalMonitor>>,
     last_slow: Instant,
-    last_monitors: Instant,
 }
 
 impl Engine {
@@ -240,35 +419,41 @@ impl Engine {
         if ctx(|c| c.core.mode())? == CaptureMode::Suppress {
             return Ok(());
         }
-        let monitors = monitors::physical().unwrap_or_default();
+        let monitors = ctx(|c| c.core.monitors().to_vec()).unwrap_or_default();
         let pos = cursor::position_physical()?;
-        let mut anchor = center_of(&monitors, pos).unwrap_or(pos);
+        let desired = center_of(&monitors, pos).unwrap_or(pos);
         let mut guard = CursorGuard::freeze()?;
         let _ = guard.hide(); // kosmetik (R-8): kegagalan menyembunyikan tidak fatal
-        if cursor::warp_physical(anchor.0, anchor.1).is_err() {
-            anchor = pos; // tak bisa memindah: jangkar di tempat sekarang
-        }
+        let anchor = cursor::warp_physical_verified(desired.0, desired.1).unwrap_or(pos);
         let mask = held_mods_mask();
         ctx(|c| {
-            if !monitors.is_empty() {
-                c.core.set_monitors(monitors);
-            }
             c.core.seed_mods(mask);
             c.core.enter_suppress(Instant::now(), anchor);
+            c.core.set_entry_origin(pos);
             c.cursor = Some(guard);
         })
     }
 
     fn enter_observe(&mut self, at: Option<(i32, i32)>) -> io::Result<()> {
-        let cursor = ctx(|c| {
+        let (cursor, origin) = ctx(|c| {
             c.core.enter_observe(Instant::now());
             c.core.take_restore();
-            c.cursor.take()
+            let cguard = c.cursor.take();
+            let orig = cguard.as_ref().map(CursorGuard::origin);
+            (cguard, orig)
         })?;
         // Kursor tetap tersembunyi sampai warp selesai, lalu selalu dipulihkan.
-        let result = at.map_or(Ok(()), |(x, y)| cursor::warp_logical(x, y));
+        let result = match at {
+            Some((x, y)) => cursor::warp_logical(x, y),
+            None => origin.map_or(Ok(()), |(ox, oy)| cursor::warp_physical(ox, oy)),
+        };
         drop(cursor);
         result
+    }
+
+    fn apply_warp(&mut self, x: i32, y: i32) -> io::Result<()> {
+        let _ = ctx(|c| c.core.reset_pointer());
+        cursor::warp_logical(x, y)
     }
 
     fn apply(&mut self, mode: CaptureMode, at: Option<(i32, i32)>) -> io::Result<()> {
@@ -278,15 +463,22 @@ impl Engine {
         }
     }
 
-    /// `WM_APP`: perintah `set_mode` dan pemulihan kursor sesudah penurunan otomatis.
+    /// `WM_APP`: perintah `set_mode`/`warp` dan pemulihan kursor sesudah penurunan otomatis.
     fn on_wake(&mut self) {
-        while let Ok(Cmd { mode, at, ack }) = self.cmds.try_recv() {
-            let r = self.apply(mode, at);
-            let ok = r.is_ok();
-            let sent = ack.send(r).is_ok();
-            if mode == CaptureMode::Suppress && ok && !sent {
-                // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: gagal-terbuka (D-20).
-                let _ = self.enter_observe(None);
+        while let Ok(cmd) = self.cmds.try_recv() {
+            match cmd {
+                Cmd::SetMode { mode, at, ack } => {
+                    let r = self.apply(mode, at);
+                    let ok = r.is_ok();
+                    let sent = ack.send(r).is_ok();
+                    if mode == CaptureMode::Suppress && ok && !sent {
+                        // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: gagal-terbuka (D-20).
+                        let _ = self.enter_observe(None);
+                    }
+                }
+                Cmd::Warp { x, y, ack } => {
+                    let _ = ack.send(self.apply_warp(x, y));
+                }
             }
         }
         let _ = ctx(|c| {
@@ -298,6 +490,10 @@ impl Engine {
 
     /// `WM_TIMER`. `false` = sumber berhenti (konsumen hilang atau hook tak bisa dipasang ulang).
     fn on_tick(&mut self) -> bool {
+        self.on_wake();
+        while let Ok(m) = self.mon_rx.try_recv() {
+            let _ = ctx(|c| c.core.set_monitors(m));
+        }
         let now = Instant::now();
         let Ok((gone, drift)) = ctx(|c| {
             c.core.tick(now);
@@ -312,12 +508,8 @@ impl Engine {
             return false;
         }
         if let Some((x, y)) = drift {
-            let _ = cursor::warp_physical(x, y); // atur ulang ke jangkar; kosmetik bila gagal
-        }
-        if now.saturating_duration_since(self.last_monitors) >= MONITOR_REFRESH {
-            self.last_monitors = now;
-            if let Ok(m) = monitors::physical() {
-                let _ = ctx(|c| c.core.set_monitors(m));
+            if cursor::position_physical().is_ok_and(|p| p != (x, y)) {
+                let _ = cursor::warp_physical(x, y); // atur ulang hanya bila kursor benar-benar bergeser
             }
         }
         if now.saturating_duration_since(self.last_slow) >= SLOW_CHECK {
@@ -327,20 +519,28 @@ impl Engine {
         true
     }
 
+    /// Periksa apakah jendela depan berjalan dengan integritas lebih tinggi (UIPI memblokir hook LL).
+    fn foreground_is_elevated() -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_null() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(fg, &mut pid) };
+        permissions::is_pid_higher_integrity(pid)
+    }
+
     /// Hook dicopot sistem tanpa kabar (T-7): input terjadi tetapi callback tak terpanggil.
-    ///
-    /// BATAS YANG DIKETAHUI (GF-WIN.2/.4, belum diuji di Windows nyata): hook LL proses integritas
-    /// Medium TIDAK menerima input saat jendela depan ber-elevasi (UIPI), dan input pena/sentuh
-    /// memperbarui `GetLastInputInfo` tanpa lewat hook LL mouse. Keduanya tampak seperti "hook
-    /// dicopot" di sini, sehingga terjadi `ForceLocal(TapTimeout)` + pasang ulang (tidak merusak,
-    /// tetapi Suppress berhenti sendiri). Sengaja tidak dibedakan: itu butuh `GetForegroundWindow` +
-    /// pembacaan integritas proses (token), tidak murah dan tak dapat dites murni.
     fn check_hooks(&mut self, now: Instant) -> bool {
         let Some(input) = last_input_tick() else {
             return true;
         };
         let stalled = ctx(|c| hook_stalled(input, c.last_hook)).unwrap_or(false);
         if !stalled {
+            return true;
+        }
+        if Self::foreground_is_elevated() {
+            let _ = ctx(|c| c.last_hook = input);
             return true;
         }
         let _ = ctx(|c| {
@@ -352,7 +552,12 @@ impl Engine {
         match Hooks::install() {
             Ok(h) => {
                 self.hooks = Some(h);
-                let _ = ctx(|c| c.last_hook = input);
+                let mask = held_mods_mask();
+                let _ = ctx(|c| {
+                    c.last_hook = input;
+                    c.core.seed_mods(mask);
+                    c.core.reset_pointer();
+                });
                 true
             }
             Err(_) => {
@@ -391,6 +596,10 @@ fn run(
     let mut core = Core::new(tx, state, now);
     core.set_monitors(monitors::physical().unwrap_or_default());
     core.seed_mods(held_mods_mask());
+    let _raw = RawInputSink::install();
+    if _raw.is_some() {
+        core.set_raw_input(true);
+    }
     CTX.with(|c| {
         *c.borrow_mut() = Some(Ctx {
             core,
@@ -407,11 +616,12 @@ fn run(
             return;
         }
     };
+    let (mon_watcher, mon_rx) = MonWatcher::start();
     let mut engine = Engine {
         hooks: Some(hooks),
         cmds,
+        mon_rx,
         last_slow: now,
-        last_monitors: now,
     };
     let _ = ready.send(Ok(tid));
     // SAFETY: timer utas (tanpa jendela) menghasilkan `WM_TIMER` di antrean utas ini.
@@ -429,6 +639,13 @@ fn run(
             lost = true;
             break;
         }
+        if !msg.hwnd.is_null() {
+            unsafe {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            continue;
+        }
         match msg.message {
             WM_APP => engine.on_wake(),
             WM_TIMER if !engine.on_tick() => {
@@ -442,6 +659,8 @@ fn run(
         // SAFETY: id timer dari `SetTimer` di atas.
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(null_mut(), timer) };
     }
+    drop(_raw);
+    drop(mon_watcher);
     // Input lokal kembali SEBELUM apa pun: hook dilepas, kursor dipulihkan.
     engine.hooks = None;
     let _ = ctx(|c| c.cursor.take());
@@ -539,7 +758,9 @@ impl Control {
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
         }
-        cursor::restore_system_cursors(); // jaring pengaman setelah utas capture selesai
+        if cursor::is_hidden() {
+            cursor::restore_system_cursors(); // jaring pengaman setelah utas capture selesai
+        }
     }
 
     fn command(&self, mode: CaptureMode, at: Option<(i32, i32)>) -> io::Result<()> {
@@ -554,7 +775,7 @@ impl Control {
         let (ack_tx, ack_rx) = mpsc::channel();
         if self.finished.load(Ordering::Acquire)
             || lock(&self.cmds)
-                .send(Cmd {
+                .send(Cmd::SetMode {
                     mode,
                     at,
                     ack: ack_tx,
@@ -571,7 +792,7 @@ impl Control {
                 if mode == CaptureMode::Suppress {
                     // Jawaban bisa tiba sesudah kita menyerah: antrekan Observe tanpa menunggu.
                     let (ack, _) = mpsc::channel();
-                    let _ = lock(&self.cmds).send(Cmd {
+                    let _ = lock(&self.cmds).send(Cmd::SetMode {
                         mode: CaptureMode::Observe,
                         at: None,
                         ack,
@@ -583,6 +804,26 @@ impl Control {
                     "utas capture tidak menjawab set_mode",
                 ))
             }
+        }
+    }
+
+    fn warp_cmd(&self, x: i32, y: i32) -> io::Result<()> {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        if self.finished.load(Ordering::Acquire)
+            || lock(&self.cmds)
+                .send(Cmd::Warp { x, y, ack: ack_tx })
+                .is_err()
+        {
+            return cursor::warp_logical(x, y);
+        }
+        self.wake();
+        match ack_rx.recv_timeout(ACK_TIMEOUT) {
+            Ok(r) => r,
+            Err(RecvTimeoutError::Disconnected) => cursor::warp_logical(x, y),
+            Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "utas capture tidak menjawab warp",
+            )),
         }
     }
 }
@@ -610,15 +851,32 @@ impl CaptureControl for Control {
     }
 
     fn warp(&self, x: i32, y: i32) -> io::Result<()> {
-        cursor::warp_logical(x, y)
+        self.warp_cmd(x, y)
     }
 
-    /// `GetAsyncKeyState` untuk VK 1..=254 (tuts dan tombol mouse), tanpa tuts kunci (Caps/Num/Scroll).
+    /// `GetAsyncKeyState` untuk tombol mouse & tuts keyboard standar yang valid (hindari VK IME/OEM/VK_PACKET palsu).
     fn any_held(&self) -> io::Result<bool> {
-        Ok((1..=254_i32)
-            .filter(|vk| !matches!(vk, 0x14 | 0x90 | 0x91))
-            // SAFETY: tanpa penunjuk; bit tertinggi = sedang turun.
-            .any(|vk| unsafe { GetAsyncKeyState(vk) } < 0))
+        let held = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+        let mouse_held = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().any(held);
+        let key_held = (0x08..=0xDF_i32)
+            .filter(|&vk| {
+                matches!(
+                    vk,
+                    0x08 | 0x09
+                        | 0x0D
+                        | 0x10..=0x13
+                        | 0x1B
+                        | 0x20..=0x2F
+                        | 0x30..=0x39
+                        | 0x41..=0x5D
+                        | 0x60..=0x87
+                        | 0xA0..=0xA5
+                        | 0xBA..=0xC0
+                        | 0xDB..=0xDF
+                )
+            })
+            .any(held);
+        Ok(mouse_held || key_held || held(0xE2))
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {

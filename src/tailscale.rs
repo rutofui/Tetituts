@@ -153,9 +153,8 @@ impl TailscaleStatus {
     }
 
     /// Tampilan untuk `AppState.me.tailscale`: alamat node lokal (hanya bila `Running`), yaitu IP
-    /// diri lalu nama MagicDNS diri bila sah (format sama dengan `candidates()`).
-    /// `TailscaleView.detail` (aditif G2→G3) belum diisi, sehingga NeedsLogin/NeedsMachineAuth/
-    /// Stopped tampil sama sebagai `Stopped`; pengisi WS-30 lanjutan/WS-40.
+    /// diri lalu nama MagicDNS diri bila sah (format sama dengan `candidates()`), beserta
+    /// detail pemeriksaan (mis. `NeedsLogin`) agar UI dapat menampilkan sebabnya.
     pub fn view(&self) -> TailscaleView {
         let addresses = match (&self.state, &self.self_node) {
             (TailscaleState::Running, Some(n)) => n.addresses(),
@@ -164,7 +163,7 @@ impl TailscaleStatus {
         TailscaleView {
             state: self.state,
             addresses,
-            detail: None,
+            detail: self.detail.clone(),
         }
     }
 

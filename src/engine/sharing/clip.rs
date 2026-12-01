@@ -234,16 +234,23 @@ impl ClipPart {
                     let _ = cx.send(to, msg);
                 }
                 Output::ReadLocal { version } => {
-                    if let Ok(read) = cx.clipboard().read() {
-                        let env = Self::env(cx);
-                        q.extend(self.sync().on_local_read(version, read, env));
-                    }
+                    let env = Self::env(cx);
+                    let outs = match cx.clipboard().read() {
+                        Ok(read) => self.sync().on_local_read(version, read, env),
+                        Err(_) => self.sync().on_local_read_failed(version, env),
+                    };
+                    q.extend(outs);
                 }
                 Output::Publish(p) => {
                     let result = self.write(cx, &p.payload, p.expect_token);
                     if let Ok(t) = result {
                         self.write_token = Some(t);
                         self.quiet_until = Some(cx.now() + FOREIGN_OURS_QUIET);
+                    }
+                    if !matches!(result, Err(PublishFailure::Busy)) {
+                        if let crate::clipboard::Payload::Files(offer) = &p.payload {
+                            self.files.remove(offer);
+                        }
                     }
                     if self.is_hub() {
                         self.origin = Some(self.peer_name(p.source));
@@ -306,8 +313,8 @@ impl ClipPart {
     ) -> Result<u64, PublishFailure> {
         let r = match payload {
             crate::clipboard::Payload::Text(t) => cx.clipboard().write_text(t, expect),
-            crate::clipboard::Payload::Files(offer) => match self.files.remove(offer) {
-                Some(paths) => cx.clipboard().write_files(&paths, expect),
+            crate::clipboard::Payload::Files(offer) => match self.files.get(offer) {
+                Some(paths) => cx.clipboard().write_files(paths, expect),
                 None => return Err(PublishFailure::Failed),
             },
         };
@@ -450,7 +457,16 @@ impl ClipPart {
             }
             EngineCommand::ClipboardPause(on) => reqs.extend(self.set_paused(cx, *on)),
             EngineCommand::UpdateSettings(s) => {
-                reqs.extend(self.set_paused(cx, s.clipboard_paused))
+                self.name = s.name.clone();
+                if let Some(sync) = &mut self.sync {
+                    sync.set_name(s.name.clone());
+                }
+                reqs.extend(self.set_paused(cx, s.clipboard_paused));
+            }
+            EngineCommand::SetPerms { peer, perms } if !self.peers.contains_key(peer) => {
+                reqs.extend(self.drive(cx, |s, env| {
+                    s.peer_updated(*peer, *perms, Perms::default(), env)
+                }));
             }
             _ => {}
         }
@@ -518,7 +534,8 @@ impl ClipPart {
             // TIKET WS-21 C-2: `ours` hanya dipercaya untuk tulisan terakhir kita.
             if meta.ours {
                 if self.quiet_until.is_some_and(|q| now < q) {
-                    // gema instans lain / salinan ulang dalam jeda: tidak diumumkan
+                    // gema instans lain / salinan ulang dalam jeda: abaikan tanpa memanggil on_local_change.
+                    return reqs;
                 } else {
                     meta.ours = false;
                 }
@@ -567,8 +584,10 @@ impl ClipPart {
         self.offer_versions.remove(&(from, offer));
         self.files.insert(offer, paths);
         let reqs = self.drive(cx, |s, env| s.files_ready(from, offer, env));
-        // Tanpa Publish (diblokir), jalur tak terpakai dibuang.
-        self.files.remove(&offer);
+        // Simpan jalur jika tulisan tertunda retry `Busy`; selain itu buang agar tak bocor.
+        if !self.sync().has_inflight_files(offer) {
+            self.files.remove(&offer);
+        }
         reqs
     }
 
@@ -582,22 +601,12 @@ impl ClipPart {
         if !self.expects_files(from, offer) {
             return Vec::new();
         }
-        // ClipSync belum punya `files_failed` (TIKET): tandai sendiri dan jawab hub.
         self.failed.insert((from, offer));
         self.files.remove(&offer);
-        let v = self.offer_versions.remove(&(from, offer));
-        if let (Some(version), Some(Role::Controller)) = (v, self.peers.get(&from).map(|r| r.role))
-        {
-            let _ = cx.send(
-                from,
-                Message::ClipResult {
-                    version,
-                    applied: false,
-                },
-            );
-        }
+        self.offer_versions.remove(&(from, offer));
+        let reqs = self.drive(cx, |s, env| s.files_failed(from, offer, env));
         self.status = ClipboardStatus::Failed;
-        Vec::new()
+        reqs
     }
 
     /// Sumber (bukan hub): hub meminta berkas untuk pengumuman `version`. Hanya bila

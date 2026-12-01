@@ -11,20 +11,20 @@ HERE = Path(__file__).resolve().parent
 sp, repo = Path(sys.argv[1]), Path(sys.argv[2])
 sp.mkdir(parents=True, exist_ok=True)
 sys.path.insert(0, str(HERE))
-from logo import icon, flat, SQ
+from logo import icon, flat, SQ, THEMES
 
 XMLNS = 'xmlns="http://www.w3.org/2000/svg"'
 standalone = lambda svg: svg.replace("<svg ", f"<svg {XMLNS} ", 1).replace(' aria-hidden="true" style=""', "")
 full = standalone(icon(1024, "light", uid="x"))
-mark_svg = standalone(flat(1024, "#101A2B"))
+mark_svg = standalone(flat(1024, "#292623"))
 mark = lambda color: flat(128, color).split(">", 1)[1].rsplit("</svg>", 1)[0]
 
-def tile(size, uid, stops=("#FFC857", "#F7692F", "#C7301F"), badge="", scale=.94):
+def tile(size, uid, stops=THEMES["light"]["tile"], badge="", scale=.94):
     """Small-size icon: below 24 px the glass layers turn to mush, so the tile carries the flat mark."""
     a, b, c = stops
     return (f'<svg {XMLNS} width="{size}" height="{size}" viewBox="0 0 128 128"><defs><linearGradient id="{uid}" x1=".1" y1="0" x2=".9" y2="1">'
             f'<stop offset="0" stop-color="{a}"/><stop offset=".52" stop-color="{b}"/><stop offset="1" stop-color="{c}"/></linearGradient></defs>'
-            f'<path d="{SQ}" fill="url(#{uid})"/><g transform="translate(64 64) scale({scale}) translate(-64 -66)">{mark("#fff")}{badge}</g></svg>')
+            f'<path d="{SQ}" fill="url(#{uid})"/><g transform="translate(64 64) scale({scale}) translate(-64 -66)">{mark("#292623")}{badge}</g></svg>')
 
 # Tray states: a shape beside the mouse, never a change of hue (brand guide, "In the background").
 BADGE = {
@@ -41,8 +41,8 @@ def tray_template(state, size):
 
 def tray_color(state, size):
     """Windows and Linux trays have no template images, so they get the small tile."""
-    stops = ("#9AA3B5", "#737C90", "#525A6C") if state == "idle" else ("#FFC857", "#F7692F", "#C7301F")
-    return tile(size, f"tray{state}", stops, BADGE[state].format(c="#fff"), scale=.9)
+    stops = ("#DAD0C8", "#C7BAB0", "#B6A69A") if state == "idle" else THEMES["light"]["tile"]
+    return tile(size, f"tray{state}", stops, BADGE[state].format(c="#292623"), scale=.9)
 
 SIZES = [16, 24, 32, 48, 64, 128, 256, 512, 1024]
 MAC = 824 / 1024          # macOS icon grid: artwork sits inside a 1024 canvas with a transparent margin

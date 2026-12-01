@@ -286,6 +286,10 @@ impl Decoder {
         self.swallow.is_some_and(|(_, _, grab)| grab)
     }
 
+    pub(crate) fn reset_rem(&mut self) {
+        self.rem = (0.0, 0.0);
+    }
+
     pub(crate) fn end_swallow(&mut self) {
         self.swallow = None;
     }
@@ -1238,7 +1242,7 @@ mod xcap {
             }
             let now = Instant::now();
             let mut moved = false;
-            {
+            let suppressing = {
                 let mut g = sh.lock();
                 for raw in raws {
                     let (d, m) = g.on_raw(raw, now);
@@ -1262,8 +1266,9 @@ mod xcap {
                 if let Some(why) = g.tick(now, sh.unresponsive(now)) {
                     demote(&mut g, conn, why, now);
                 }
-            }
-            if moved {
+                g.suppress()
+            };
+            if moved && !suppressing {
                 // Posisi pointer (roundtrip) di luar kunci; hanya dilaporkan dalam Observe.
                 let pos = conn
                     .query_pointer(root)
@@ -1361,6 +1366,7 @@ mod xcap {
                 CaptureMode::Observe => {
                     let mut g = sh.lock();
                     g.machine.set_observe();
+                    g.decoder.reset_rem();
                     release_excess(&mut g, &self.conn);
                     drop(g);
                     sh.cv.notify_all();
@@ -1435,6 +1441,35 @@ mod xcap {
             });
             let held = held_usages(c, &self.codes);
             let mut g = sh.lock();
+            if !grabbed_kb && !g.kb_held && !g.stopped {
+                drop(g);
+                let r = c
+                    .grab_keyboard(
+                        false,
+                        self.root,
+                        CURRENT_TIME,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
+                    .map_err(|e| x_err("GrabKeyboard", e))
+                    .and_then(|k| k.reply().map_err(|e| x_err("GrabKeyboard", e)));
+                match r {
+                    Ok(r) if r.status == GrabStatus::SUCCESS => {
+                        grabbed_kb = true;
+                    }
+                    Ok(r) => {
+                        let _ = c.ungrab_pointer(CURRENT_TIME);
+                        let _ = c.flush();
+                        return Err(grab_err("GrabKeyboard", r.status));
+                    }
+                    Err(e) => {
+                        let _ = c.ungrab_pointer(CURRENT_TIME);
+                        let _ = c.flush();
+                        return Err(e);
+                    }
+                }
+                g = sh.lock();
+            }
             if g.stopped {
                 drop(g);
                 let _ = c.ungrab_pointer(CURRENT_TIME);
@@ -1448,6 +1483,8 @@ mod xcap {
             g.kb_held = true;
             g.ptr_held = true;
             g.cursor = cursor;
+            g.decoder.end_swallow();
+            g.decoder.reset_rem();
             g.decoder.reseed(held);
             g.machine.set_suppress(Instant::now());
             drop(g);

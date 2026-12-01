@@ -807,12 +807,19 @@ impl InputSink for Sink {
                 first_err.get_or_insert(e);
             }
         }
-        // Hitungan klik direset SESUDAH `Up` (yang memakai hitungan `Down`-nya).
+        // Hitungan klik dan cache kursor direset SESUDAH `Up` (yang memakai hitungan `Down`-nya).
         self.clicks = Clicks::default();
+        self.cursor = None;
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let _ = self.finish_cleanup();
     }
 }
 

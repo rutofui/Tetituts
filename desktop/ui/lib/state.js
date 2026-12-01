@@ -34,6 +34,8 @@ export async function start() {
     eventSeen = true;
     set(s);
   });
+  await stopListen.ready;
+  if (gen !== generation) return current;
   try {
     const snapshot = await invoke("app_state");
     if (gen === generation && !eventSeen) set(snapshot);

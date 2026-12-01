@@ -105,10 +105,7 @@ fn invalid(message: &str) -> io::Error {
 impl Sink {
     /// Panggil setelah mendapat otorisasi lokal eksplisit untuk sesi ini.
     pub fn arm() -> io::Result<Sink> {
-        if env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11")
-            || env::var_os("WAYLAND_DISPLAY").is_some()
-            || env::var_os("WAYLAND_SOCKET").is_some()
-        {
+        if crate::detect_backend_from_env() != crate::Backend::X11 {
             return Err(refuse("X11 input requires a native X11 session"));
         }
         let display = env::var("DISPLAY").map_err(|_| refuse("Missing local X11 display"))?;

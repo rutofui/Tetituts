@@ -512,7 +512,15 @@ impl Decoder {
                 if !suppress {
                     // Koordinat monitor memakai batas kanan/bawah eksklusif. Titik
                     // pecahan sebelum batas tetap termasuk sel di sebelah dalam.
-                    out(Out::Pointer(raw.x.floor() as i32, raw.y.floor() as i32));
+                    let px = |v: f64| {
+                        let f = v.floor();
+                        if !f.is_finite() {
+                            0
+                        } else {
+                            f.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+                        }
+                    };
+                    out(Out::Pointer(px(raw.x), px(raw.y)));
                 }
             }
             22 => {
@@ -732,6 +740,8 @@ struct Shared {
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
     mode: Mutex<CaptureMode>,
     cancel: AtomicBool,
+    /// CFRunLoop milik utas capture agar `shutdown`/`set_mode` bisa membangunkannya seketika.
+    runloop: Mutex<Option<usize>>,
 }
 
 impl Shared {
@@ -740,7 +750,14 @@ impl Shared {
             state: Mutex::new(ChordState::new()),
             mode: Mutex::new(CaptureMode::Observe),
             cancel: AtomicBool::new(false),
+            runloop: Mutex::new(None),
         })
+    }
+
+    fn wake(&self) {
+        if let Some(rl) = *lock(&self.runloop) {
+            unsafe { CFRunLoopStop(rl as Ref) };
+        }
     }
 }
 
@@ -930,6 +947,7 @@ impl Engine {
         let cb = self.cb();
         cb.suppress = false;
         cb.decoder.end_swallow();
+        cb.decoder.scroll_rem = (0, 0);
     }
 
     /// Sesudah chord (K-3): pertahankan penelanan auto-repeat/Up tuts chord lewat tap ekor
@@ -977,7 +995,9 @@ impl Engine {
         self.swap(tap, true);
         self.tail = false;
         self.cursor = Some(cursor);
-        self.cb().decoder.end_swallow();
+        let cb = self.cb();
+        cb.decoder.end_swallow();
+        cb.decoder.scroll_rem = (0, 0);
         self.machine.set_suppress(now);
         self.sync_mode();
         Ok(())
@@ -1161,7 +1181,9 @@ fn run(
         }
     }
     let _ = ready.send(Ok(()));
+    *lock(&engine.shared.runloop) = Some(unsafe { CFRunLoopGetCurrent() } as usize);
     let outcome = engine.serve(&cmds);
+    *lock(&engine.shared.runloop) = None;
     engine.restore_local();
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if matches!(outcome, Outcome::Lost) {
@@ -1246,6 +1268,7 @@ impl Control {
 
     fn shutdown(&self) {
         self.shared.cancel.store(true, Ordering::Release);
+        self.shared.wake();
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
         }
@@ -1283,6 +1306,7 @@ impl CaptureControl for Control {
         if lock(&self.cmds).send((mode, ack_tx)).is_err() {
             return gone();
         }
+        self.shared.wake();
         match ack_rx.recv_timeout(ACK_TIMEOUT) {
             Ok(r) => r,
             Err(RecvTimeoutError::Disconnected) => gone(),
@@ -1293,6 +1317,7 @@ impl CaptureControl for Control {
                     // menunggu jawaban.
                     let (t, _) = mpsc::channel();
                     let _ = lock(&self.cmds).send((CaptureMode::Observe, t));
+                    self.shared.wake();
                 }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,

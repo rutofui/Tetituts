@@ -232,6 +232,9 @@ pub fn from_wire(msg: &Message, self_id: DeviceId) -> Option<LayoutDoc> {
         if out_unplaced.len() >= MAX_LAYOUT_DEVICES {
             break;
         }
+        if dev == self_id {
+            continue;
+        }
         if seen_unplaced.insert(dev) {
             out_unplaced.push(dref(dev).resolve(self_id));
         }
@@ -725,7 +728,17 @@ fn build_specs(
         let live = if up {
             detected
                 .get(&dev)
-                .map(|raw| normalize_detected_monitors(raw))
+                .map(|raw| {
+                    let mut mons = normalize_detected_monitors(raw);
+                    mons.retain(|m| {
+                        stored_valid.iter().any(|s| s.id == m.id)
+                            || !doc
+                                .unplaced_monitors
+                                .iter()
+                                .any(|um| um.device.resolve(self_id) == dev && um.id == m.id)
+                    });
+                    mons
+                })
                 .filter(|v| !v.is_empty())
         } else {
             None
@@ -1056,8 +1069,16 @@ pub fn smart_reconcile(
         .iter()
         .filter(|um| {
             let dev = um.device.resolve(self_id);
+            if placed_monitors_set.contains(&(dev, um.id.clone())) {
+                return false;
+            }
             let is_up = dev == self_id || online.contains(&dev);
-            !is_up && !placed_monitors_set.contains(&(dev, um.id.clone()))
+            if !is_up {
+                return true;
+            }
+            detected
+                .get(&dev)
+                .is_none_or(|mons| mons.iter().any(|m| m.id == um.id))
         })
         .cloned()
         .collect();
@@ -1141,7 +1162,12 @@ pub fn smart_merge_incoming(
                 continue;
             };
             if placed.is_empty() {
-                let (ox, oy, gb, rects) = place_device_rect(&mons, rel_bbox, ld.x as i64, ld.y as i64);
+                let (ox, oy, gb, rects) = place_device_rect(
+                    &mons,
+                    rel_bbox,
+                    i64::from(ld.x) + rel_bbox.left,
+                    i64::from(ld.y) + rel_bbox.top,
+                );
                 placed.push((dev, gb, rects));
                 merged.devices.push(LayoutDevice {
                     device: ld.device,

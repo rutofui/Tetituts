@@ -1497,13 +1497,11 @@ impl Net {
             ble_timeout: self.init_tuning.ble_handshake_timeout,
         });
         if let Some(ble) = &self.ble {
-            // Iklan BLE berpasangan dengan pendengar TCP; gagal = `BleStopped`, TCP tetap jalan.
+            // Iklan BLE berpasangan dengan pendengar TCP; gagal (adaptor tanpa peran periferal)
+            // tidak menyentuh pencarian BLE yang sedang berjalan, TCP tetap jalan.
             let (tx, rx) = mpsc::channel::<Box<dyn MessagePipe>>();
-            let ev = self.ev.clone();
             ble.host.post(move |t| {
-                if let Err(e) = t.advertise(true, tx) {
-                    ev.net(NetEvent::BleStopped(e.kind()));
-                }
+                let _ = t.advertise(true, tx);
             });
             let (ble, cx) = (ble.clone(), cx.clone());
             self.threads
@@ -1539,6 +1537,19 @@ impl Net {
         }
         for thread in self.threads.drain(..) {
             let _ = thread.join();
+        }
+    }
+
+    /// Mengganti nama iklan LAN; iklan yang sedang aktif dipasang ulang dengan nama baru.
+    pub fn set_advert_name(&mut self, name: String) {
+        if name == self.advert_name {
+            return;
+        }
+        self.advert_name = name;
+        if let (Some(_), Some(port)) = (&self.advert, self.port) {
+            self.drop_advert();
+            self.advert =
+                LanAdvertisement::start_wildcard(port, &self.advert_name, &self.own_id8).ok();
         }
     }
 
@@ -1578,7 +1589,7 @@ impl Net {
     /// Satu pekerja per peer sekaligus; aktor menegakkan lewat `DialState.inflight`.
     /// ponytail: gagal membuat thread pekerja tak dilaporkan (aktor tak boleh mengirim
     /// ke kanalnya sendiri secara blocking); `DialState.inflight` aktor perlu tenggat sendiri.
-    pub fn dial_control(&mut self, peer: DeviceId) {
+    pub fn dial_control(&mut self, peer: DeviceId) -> bool {
         let mut order = self.routes.attempt_order(peer);
         if order.is_empty() && self.ble.is_some() {
             // Peer tepercaya tanpa alamat (mis. pengendali yang MENERIMA pairing lewat BLE):
@@ -1596,7 +1607,7 @@ impl Net {
         ble_last(&mut order);
         let cx = self.dial_cx();
         let ble = self.ble.clone();
-        let _ = spawn_named("tetituts-dial", move || {
+        spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
             for (target, _source) in order {
                 let dialed = match (&target, &ble) {
@@ -1624,7 +1635,8 @@ impl Net {
                 }
             }
             cx.ev.net(NetEvent::DialFailed { peer, errors });
-        });
+        })
+        .is_ok()
     }
 
     /// Tolak koneksi masuk yang belum non-blocking (duplikat/dicabut/versi): pekerja
@@ -3417,6 +3429,11 @@ mod tests {
             started.elapsed() >= Duration::from_millis(500),
             "ditutup sebelum tenggat"
         );
+        // Utas pekerja melepas SlotGuard sesaat setelah menutup soket; beri waktu singkat agar deterministik di Windows.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while s.net.slots.used.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 0, "slot dilepas");
         assert!(next_net(&s.rx, Duration::from_millis(50)).is_none());
     }
@@ -4049,9 +4066,23 @@ mod tests {
         let other = fake.transport("lain");
         s.net.attach_ble(fake.transport("sisi"));
         let addr = s.listen();
+        // `set_listening` mem-post `advertise(true)` secara asinkron; beri waktu singkat agar siap.
         let mut pipes = Vec::new();
         for _ in 0..(BLE_HANDSHAKE_SLOTS + 6) {
-            pipes.push(other.connect("fake-ble-1").expect("pipa BLE diam"));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let pipe = loop {
+                match other.connect("fake-ble-1") {
+                    Ok(p) => break p,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::ConnectionRefused
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("pipa BLE diam: {e:?}"),
+                }
+            };
+            pipes.push(pipe);
         }
         thread::sleep(Duration::from_millis(300));
         let ble_used = s

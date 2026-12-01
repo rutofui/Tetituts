@@ -518,7 +518,7 @@ impl Connection {
     fn close_failed(&mut self) {
         self.failed = true;
         self.control_lifetime = None;
-        self.io.shutdown();
+        self.io.shutdown_write();
     }
 
     fn read_raw(&mut self) -> io::Result<Vec<u8>> {
@@ -622,6 +622,16 @@ impl Io {
         match &self.kind {
             IoKind::Tcp(socket) => {
                 let _ = socket.shutdown(Shutdown::Both);
+            }
+            IoKind::Duplex(duplex) => duplex.shutdown_handle().shutdown(),
+        }
+    }
+
+    fn shutdown_write(&self) {
+        match &self.kind {
+            IoKind::Tcp(socket) => {
+                // Tutup hanya sisi tulis agar frame keluar yang sudah terkirim tidak dibatalkan RST di Windows.
+                let _ = socket.shutdown(Shutdown::Write);
             }
             IoKind::Duplex(duplex) => duplex.shutdown_handle().shutdown(),
         }

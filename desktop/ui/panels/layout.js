@@ -28,10 +28,12 @@ export function mount(root, ctx) {
   let st = ctx.state?.get?.() ?? null; // AppState terakhir (nama, daring, pengendali)
   let drag = null;
   let busy = false;
+  let dead = false;
   let req = 0;
   let timer = null;
   let lastStateLayout = null;
   let view = { scale: 1, ox: 0, oy: 0, bx: 0, by: 0 };
+  let cardNodes = new Map();
   let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
   let loaded = false;
 
@@ -53,19 +55,19 @@ export function mount(root, ctx) {
   const unplaced = h("section", {}, h("h3", { text: "Belum ditempatkan" }), tray);
   const routesHeading = h("h3", { text: "Tepi yang bisa dilewati kursor" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Rincian tata letak" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Susun layar sesuai posisi fisiknya — tata letak otomatis tersinkron ke perangkat terhubung dan menyesuaikan saat monitor berubah. Pilih Terapkan untuk menyinkronkan perubahan manual." });
-  root.replaceChildren(
-    h("h2", { text: "Tata letak monitor" }),
-    hint, syncBadge, map,
-    h("div", { class: "layout-toolbar" }, bIdentify, bAuto, bCancel, bApply),
-    status, conflictList, unplaced, details,
-  );
+  const hint = h("p", { class: "layout-hint", text: "Seret layar sesuai posisi fisiknya — tata letak otomatis tersinkron ke perangkat terhubung dan menyesuaikan saat monitor berubah." });
+  const header = h("div", { class: "layout-head" }, h("h2", { text: "Tata letak monitor" }), syncBadge);
+  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bCancel, bApply);
+  const footer = h("div", { class: "layout-footer" }, conflictList, unplaced, details);
+  root.replaceChildren(header, hint, map, toolbar, footer);
 
   const say = (text, error = false) => {
+    if (dead) return;
     status.textContent = text;
     if (error) status.setAttribute("data-error", ""); else status.removeAttribute("data-error");
   };
   const fail = (e) => {
+    if (dead) return;
     const text = e?.message ?? String(e);
     say(text, true);
     ctx.notify(text);
@@ -99,6 +101,7 @@ export function mount(root, ctx) {
   };
 
   function render(focusKey) {
+    if (dead) return;
     // Kartu dan baki dibangun ulang: pertahankan fokus elemen yang sedang aktif.
     const a = dom.activeElement;
     let trayKey = null;
@@ -123,32 +126,54 @@ export function mount(root, ctx) {
     view = drag ? drag.view : computeView(rects);
     const hit = collisions(rects);
     const cards = {};
-    monitors.replaceChildren(
-      ...rects.map((r) => {
-        const key = `${r.device}:${r.id}`;
-        const v = toView(r, view);
-        const offline = isOffline(r.device);
-        const controller = isController(r.device);
-        const colliding = hit && rects.some((o) => o.device !== r.device && overlap(o, r));
-        const card = h("button", {
-          type: "button",
-          class: `layout-card${offline ? " offline" : ""}${colliding ? " collision" : ""}`,
-          tabindex: "0",
-          "data-device": r.device,
-          "data-monitor": r.id,
-          "data-x": r.x, "data-y": r.y, "data-w": r.w, "data-h": r.h,
-          "aria-label": `Monitor ${r.id}, ${nameOf(r.device)}${controller ? ", pengendali" : ""}${offline ? ", offline" : ""}${colliding ? ", bentrok" : ""}. Panah menggeser perangkat ${STEP} piksel, Shift dan panah ${BIG_STEP} piksel.`,
-        }, h("strong", { text: r.id }), h("small", { text: nameOf(r.device) }));
-        if (controller) card.append(h("span", { "data-badge": "pengendali", text: "Pengendali" }));
-        if (offline) card.append(h("span", { "data-badge": "offline", text: "Offline" }));
-        if (colliding) card.append(h("span", { "data-badge": "bentrok", text: "Bentrok" }));
-        Object.assign(card.style, { left: `${v.x}px`, top: `${v.y}px`, width: `${v.w}px`, height: `${v.h}px` });
-        card.addEventListener("pointerdown", (ev) => startDrag(ev, r.device));
+    const nextNodes = new Map();
+    const nextCards = [];
+    for (const r of rects) {
+      const key = `${r.device}:${r.id}`;
+      const v = toView(r, view);
+      const offline = isOffline(r.device);
+      const controller = isController(r.device);
+      const colliding = hit && rects.some((o) => o.device !== r.device && overlap(o, r));
+      const dragging = drag?.device === r.device;
+      const dName = nameOf(r.device);
+      let entry = cardNodes.get(key);
+      if (!entry) {
+        const card = h("button", { type: "button", tabindex: "0", "data-device": r.device, "data-monitor": r.id });
+        const title = h("strong", { text: r.id });
+        const sub = h("small", { text: dName });
+        const bCtrl = h("span", { "data-badge": "pengendali", text: "Pengendali" });
+        const bOff = h("span", { "data-badge": "offline", text: "Offline" });
+        const bCol = h("span", { "data-badge": "bentrok", text: "Bentrok" });
+        card.addEventListener("pointerdown", (ev) => startDrag(ev, r.device, r.id));
         card.addEventListener("keydown", (ev) => nudge(ev, r.device, key));
-        cards[key] = card;
-        return card;
-      }),
-    );
+        entry = { card, title, sub, bCtrl, bOff, bCol, sig: "" };
+      }
+      const cls = `layout-card${offline ? " offline" : ""}${colliding ? " collision" : ""}${dragging ? " dragging" : ""}`;
+      if (entry.card.getAttribute("class") !== cls) entry.card.setAttribute("class", cls);
+      if (entry.sub.textContent !== dName) entry.sub.textContent = dName;
+      entry.card.setAttribute("data-x", String(r.x));
+      entry.card.setAttribute("data-y", String(r.y));
+      entry.card.setAttribute("data-w", String(r.w));
+      entry.card.setAttribute("data-h", String(r.h));
+      entry.card.setAttribute("aria-label", `Monitor ${r.id}, ${dName}${controller ? ", pengendali" : ""}${offline ? ", offline" : ""}${colliding ? ", bentrok" : ""}. Panah menggeser perangkat ${STEP} piksel, Shift dan panah ${BIG_STEP} piksel.`);
+      const bSig = `${controller ? 1 : 0}${offline ? 1 : 0}${colliding ? 1 : 0}`;
+      if (entry.sig !== bSig) {
+        entry.sig = bSig;
+        const kids = [entry.title, entry.sub];
+        if (controller) kids.push(entry.bCtrl);
+        if (offline) kids.push(entry.bOff);
+        if (colliding) kids.push(entry.bCol);
+        entry.card.replaceChildren(...kids);
+      }
+      Object.assign(entry.card.style, { left: `${v.x}px`, top: `${v.y}px`, width: `${v.w}px`, height: `${v.h}px` });
+      nextNodes.set(key, entry);
+      nextCards.push(entry.card);
+      cards[key] = entry.card;
+    }
+    cardNodes = nextNodes;
+    if (nextCards.length !== monitors.children.length || nextCards.some((c, i) => monitors.children[i] !== c)) {
+      monitors.replaceChildren(...nextCards);
+    }
     cards[focusKey]?.focus?.();
 
     devList.replaceChildren(
@@ -240,6 +265,7 @@ export function mount(root, ctx) {
     shown = { routes: [], conflicts: [] };
     timer = setTimeout(() => {
       timer = null;
+      if (dead) return;
       const r = ++req;
       ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
     }, PREVIEW_DELAY_MS);
@@ -254,7 +280,7 @@ export function mount(root, ctx) {
   const invalidatePreviews = () => { clearTimeout(timer); timer = null; req++; };
 
   const stopPreview = ctx.ipc.listen(ctx.ipc.EVENTS.layout_preview, (ev) => {
-    if (!ev || ev.req !== req || timer || drag) return; // hanya req terbaru
+    if (dead || !ev || ev.req !== req || timer || drag) return; // hanya req terbaru
     shown = { routes: ev.routes ?? [], conflicts: ev.conflicts ?? [] };
     render();
   });
@@ -264,6 +290,7 @@ export function mount(root, ctx) {
     active = { doc: l.doc ?? emptyDoc(), detected: l.detected ?? active.detected, routes: l.routes ?? [], conflicts: l.conflicts ?? [] };
   }
   function load(l) {
+    if (dead) return;
     loaded = true;
     if (status.textContent === "Memuat tata letak…") say("");
     setActive(l);
@@ -274,14 +301,29 @@ export function mount(root, ctx) {
   }
 
   // --- drag kelompok (hanya pointer pertama yang memiliki drag) ---
-  function startDrag(ev, device) {
-    if (drag || busy || ev.button !== 0) return;
-    drag = { pointerId: ev.pointerId, device, x: ev.clientX, y: ev.clientY, start: clone(draft), valid: clone(draft), view: computeView(rectsNow()) };
+  function startDrag(ev, device, monitorId) {
+    if (dead || drag || busy || ev.button !== 0) return;
+    drag = {
+      pointerId: ev.pointerId,
+      device,
+      monitor: monitorId,
+      x: ev.clientX,
+      y: ev.clientY,
+      moved: false,
+      start: clone(draft),
+      valid: clone(draft),
+      startShown: clone(shown),
+      view: computeView(rectsNow()),
+    };
     map.setPointerCapture?.(ev.pointerId);
+    for (const e of cardNodes.values()) if (e.card.getAttribute("data-device") === device) e.card.classList?.add?.("dragging");
     ev.preventDefault?.();
   }
   map.addEventListener("pointermove", (ev) => {
-    if (!drag || ev.pointerId !== drag.pointerId) return;
+    if (dead || !drag || ev.pointerId !== drag.pointerId) return;
+    if (!drag.moved && ev.clientX === drag.x && ev.clientY === drag.y) return;
+    drag.moved = true;
+    shown = { routes: [], conflicts: [] };
     const { dx, dy } = toLogical(ev.clientX - drag.x, ev.clientY - drag.y, drag.view);
     let next = shift(drag.start, drag.device, dx, dy);
     const s = snap(globalRects(next), drag.device, Math.max(1, Math.round(SNAP_VIEW_PX / drag.view.scale)));
@@ -292,21 +334,30 @@ export function mount(root, ctx) {
     } else {
       drag.valid = clone(next);
       say("Perubahan belum disimpan.");
-      schedulePreview();
     }
     render();
   });
   function finishDrag(cancel) {
-    if (!drag) return;
-    const { pointerId, device } = drag;
+    if (dead || !drag) return;
+    const { pointerId, device, monitor, moved, start, valid, startShown } = drag;
     const invalid = collisions(globalRects(draft));
-    const next = cancel ? drag.start : drag.valid;
     drag = null;
     if (map.hasPointerCapture?.(pointerId)) map.releasePointerCapture(pointerId);
-    setDraft(next, `${device}:${next.devices.find((d) => d.device === device)?.monitors[0]?.id}`);
-    if (cancel) say("Gerakan dibatalkan.");
-    else if (invalid) say("Monitor bertumpuk. Posisi sebelumnya dipulihkan.", true);
-    else say("Perubahan belum disimpan.");
+    const focusTarget = `${device}:${monitor ?? valid.devices.find((d) => d.device === device)?.monitors[0]?.id}`;
+    if (!cancel && !moved) {
+      render(focusTarget);
+      return;
+    }
+    if (cancel) {
+      draft = start;
+      invalidatePreviews();
+      shown = dirty() ? startShown : { routes: active.routes, conflicts: active.conflicts };
+      render(focusTarget);
+      say("Gerakan dibatalkan.");
+      return;
+    }
+    say(invalid ? "Monitor bertumpuk. Posisi sebelumnya dipulihkan." : "Perubahan belum disimpan.", invalid);
+    setDraft(valid, focusTarget);
   }
   for (const [type, cancel] of [["pointerup", false], ["pointercancel", true], ["lostpointercapture", true]]) {
     map.addEventListener(type, (ev) => { if (drag && ev.pointerId === drag.pointerId) finishDrag(cancel); });
@@ -386,6 +437,9 @@ export function mount(root, ctx) {
       prevMidY = dy + minY + spanH / 2;
     }
     if (!next.devices.length) return say("Belum ada monitor terdeteksi untuk disusun.", true);
+    const placedSet = new Set(next.devices.map((d) => deviceKey(d.device)));
+    next.unplaced = [...new Set([...(active.doc.unplaced ?? []), ...(draft.unplaced ?? [])])]
+      .filter((id) => !placedSet.has(deviceKey(id)));
     draft = next;
     clearTimeout(timer);
     timer = null;
@@ -400,23 +454,27 @@ export function mount(root, ctx) {
   // --- tombol ---
   bAuto.addEventListener("click", autoArrange);
   bApply.addEventListener("click", async () => {
-    if (busy) return;
+    if (dead || busy) return;
     if (drag || collisions(rectsNow())) return say("Selesaikan gerakan tanpa benturan sebelum menerapkan.", true);
     busy = true;
     invalidatePreviews();
     render();
     try {
-      load(await ctx.ipc.invoke("layout_apply", { doc: clone(draft) })); // backend memvalidasi ulang
+      const res = await ctx.ipc.invoke("layout_apply", { doc: clone(draft) });
+      if (dead) return;
+      load(res); // backend memvalidasi ulang
       say("Tata letak diterapkan.");
     } catch (e) {
       fail(e);
     } finally {
-      busy = false;
-      render();
+      if (!dead) {
+        busy = false;
+        render();
+      }
     }
   });
   bCancel.addEventListener("click", () => {
-    if (busy) return;
+    if (dead || busy) return;
     if (drag) finishDrag(true);
     draft = clone(active.doc);
     shown = { routes: active.routes, conflicts: active.conflicts };
@@ -425,8 +483,10 @@ export function mount(root, ctx) {
     say("Perubahan dibatalkan.");
   });
   bIdentify.addEventListener("click", async () => {
+    if (dead) return;
     try {
       const r = await ctx.ipc.invoke("identify_monitors");
+      if (dead) return;
       say(r?.count ? `Nomor ditampilkan pada ${r.count} monitor.` : "Tidak ada monitor yang bisa diberi nomor.");
     } catch (e) {
       fail(e);
@@ -435,10 +495,11 @@ export function mount(root, ctx) {
 
   render();
   const resize = globalThis.ResizeObserver && new ResizeObserver(() => {
-    if (map.clientWidth && !drag) render();
+    if (!dead && map.clientWidth && !drag) render();
   });
   resize?.observe(map);
   ctx.ipc.invoke("layout_get").then((l) => {
+    if (dead) return;
     if (!drag && !dirty()) return load(l);
     setActive(l);
     render();
@@ -446,6 +507,7 @@ export function mount(root, ctx) {
 
   return {
     update(state) {
+      if (dead) return;
       st = state ?? st;
       const key = state?.layout ? JSON.stringify(state.layout) : null;
       if (key && key !== lastStateLayout) {
@@ -456,7 +518,10 @@ export function mount(root, ctx) {
       render();
     },
     unmount() {
+      dead = true;
       clearTimeout(timer);
+      timer = null;
+      cardNodes.clear();
       resize?.disconnect();
       stopPreview();
       dom.removeEventListener("keydown", onKey);

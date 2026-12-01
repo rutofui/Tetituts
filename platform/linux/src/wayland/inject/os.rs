@@ -15,9 +15,15 @@ use reis::event::{Connection, Device, DeviceCapability, EiEvent, EiEventConverte
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+fn ei_timestamp_us() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_micros().max(1);
+    u64::try_from(elapsed).unwrap_or(u64::MAX)
+}
 use tetituts::proto::MonitorInfo;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -139,9 +145,7 @@ impl Link for OsLink {
                 .ok_or_else(missing)?
                 .scroll_discrete(dx, dy),
         }
-        // ponytail: stempel waktu 0 (libei tidak mengekspos CLOCK_MONOTONIC tanpa libc); butir
-        // GF-WL: pastikan GNOME/KDE menerima 0 atau ganti dengan jam monotonik.
-        dev.device().frame(conn.serial(), 0);
+        dev.device().frame(conn.serial(), ei_timestamp_us());
         match conn.flush() {
             Ok(()) => Ok(()),
             // Buffer soket penuh: sisa tetap di buffer reis dan terkirim pada flush berikut.
@@ -258,13 +262,21 @@ fn describe(d: &Device) -> DeviceDesc {
 fn apply(state: &Mutex<State>, conn: &Connection, event: EiEvent) -> bool {
     let mut g = lock(state);
     match event {
-        EiEvent::SeatAdded(e) => e.seat.bind_capabilities(&[
-            DeviceCapability::Pointer,
-            DeviceCapability::PointerAbsolute,
-            DeviceCapability::Button,
-            DeviceCapability::Scroll,
-            DeviceCapability::Keyboard,
-        ]),
+        EiEvent::SeatAdded(e) => {
+            let caps: Vec<DeviceCapability> = [
+                DeviceCapability::Pointer,
+                DeviceCapability::PointerAbsolute,
+                DeviceCapability::Button,
+                DeviceCapability::Scroll,
+                DeviceCapability::Keyboard,
+            ]
+            .into_iter()
+            .filter(|c| e.seat.has_capability(*c))
+            .collect();
+            if !caps.is_empty() {
+                e.seat.bind_capabilities(&caps);
+            }
+        }
         EiEvent::DeviceAdded(e) => {
             g.descs.push(describe(&e.device));
             g.handles.push(e.device);

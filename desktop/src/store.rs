@@ -57,8 +57,30 @@ impl FileStore {
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
         file.write_all(&body)?;
         file.as_file().sync_all()?;
-        file.persist(self.path(name)).map_err(|e| e.error)?;
-        Ok(())
+        let target = self.path(name);
+        #[cfg(windows)]
+        {
+            for attempt in 0..5 {
+                match file.persist(&target) {
+                    Ok(_) => return Ok(()),
+                    Err(e)
+                        if attempt < 4
+                            && (e.error.kind() == io::ErrorKind::PermissionDenied
+                                || matches!(e.error.raw_os_error(), Some(5 | 32 | 33))) =>
+                    {
+                        file = e.file;
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(e) => return Err(e.error),
+                }
+            }
+            unreachable!()
+        }
+        #[cfg(not(windows))]
+        {
+            file.persist(&target).map_err(|e| e.error)?;
+            Ok(())
+        }
     }
 
     fn load_peers(&self) -> io::Result<Vec<PeerRecord>> {
