@@ -7,7 +7,7 @@
   flex-wrap: wrap;
   gap: 10px 16px;
 }
-.dev-list-heading { margin: 0; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
+.dev-list-heading { margin: 0; padding-bottom: 4px; }
 .dev-list-heading h3, .onb-actions h2, .dev-section[data-section="pairing-window"] h3 { margin: 0; }
 .dev-empty { margin: 0; padding: 18px 0; color: var(--muted); }
 
@@ -16,8 +16,12 @@
   grid-template-columns: minmax(0,1fr) auto;
   align-items: center;
   gap: 8px 12px;
-  border-bottom: 1px solid var(--line);
-  padding: 16px 0;
+  margin-top: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--rim);
+  border-radius: 14px;
+  background: var(--card);
+  box-shadow: 0 3px 9px rgba(16, 26, 43, .07);
 }
 .dev-info { overflow-wrap: anywhere; }
 .dev-meta, .dev-actions {
@@ -30,27 +34,40 @@
   color: var(--muted);
 }
 .dev-meta { font-size: .88em; margin-top: 3px; }
-.dev-meta [data-online="true"] { color: var(--accent); }
+/* Blue is a live link. Orange is where the mouse and keyboard are. Both always come with words. */
+.dev-meta [data-online="true"] { color: var(--link); font-weight: 600; }
+.dev-meta :is([data-field="focus"], [data-field="controlling"]) { color: var(--accent); font-weight: 600; }
+.dev-meta :is([data-online="true"], [data-field="focus"], [data-field="controlling"])::before {
+  content: "";
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-inline-end: 6px;
+  border-radius: 50%;
+  background: var(--bay);
+  vertical-align: 1px;
+}
+.dev-meta :is([data-field="focus"], [data-field="controlling"])::before { background: var(--fill); }
 .dev-meta [data-field="address"], .dev-code { font-family: ui-monospace, monospace; }
 .dev-details { grid-column: 1 / -1; }
 .dev-details > summary, .dev-dialog summary { width: fit-content; cursor: pointer; font-size: .91em; color: var(--accent); }
 .dev-details > p, .dev-dialog p { margin-block: 10px; }
 .dev-details .dev-actions { margin-top: 12px; }
-.dev-details .dev-perms, .dev-dialog fieldset { padding: 10px 14px; margin: 12px 0; border: 1px solid var(--line); }
+.dev-details .dev-perms, .dev-dialog fieldset { padding: 10px 14px; margin: 12px 0; border: 1px solid var(--line); border-radius: 12px; }
 .dev-details legend, .dev-dialog legend { font-weight: 600; padding-inline: 4px; }
 .dev-check { display: flex; gap: 8px; align-items: baseline; padding-block: 3px; }
 .dev-check input { flex: none; }
 .dev-options { display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .dev-status:not(:empty), .dev-controller { margin: 12px 0; }
 .dev-status:empty, .dev-hint[hidden], .dev-section[hidden] { display: none; }
-.dev-controller { border-inline-start: 2px solid var(--accent); padding-inline-start: 12px; }
+.dev-controller { padding: 10px 14px; border-radius: 14px; background: var(--accent-soft); }
 .dev-controller span { flex: 1 1 250px; }
 .dev-error { color: var(--danger); margin: 4px 0 0; }
-.dev-section[data-section="pairing-window"] { background: var(--soft); padding: 16px; }
+.dev-section[data-section="pairing-window"] { background: var(--soft); padding: 16px 18px; border-radius: 18px; }
 .dev-section[data-section="pairing-window"] > div { flex: 1 1 240px; }
 .dev-section[data-section="pairing-window"] p { margin: 4px 0 0; }
 
-.dev-backdrop { position: fixed; inset: 0; background: #111b2c66; z-index: 9; }
+.dev-backdrop { position: fixed; inset: 0; background: rgba(11, 20, 34, .42); z-index: 9; }
 .dev-dialog {
   box-sizing: border-box;
   position: fixed;
@@ -60,16 +77,19 @@
   width: min(480px, calc(100vw - 32px));
   max-height: calc(100vh - 40px);
   overflow: auto;
-  background: var(--surface);
+  background: var(--dialog);
   color: var(--ink);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 22px;
+  border: 1px solid var(--rim);
+  border-radius: 26px;
+  padding: 26px;
+  box-shadow: var(--rim-in), var(--shadow-3);
+  -webkit-backdrop-filter: blur(30px) saturate(150%);
+  backdrop-filter: blur(30px) saturate(150%);
   z-index: 10;
 }
 .dev-dialog h3 { margin: 0; }
 .dev-dialog code { overflow-wrap: anywhere; }
-.dev-dialog .dev-code { font-size: 2.2em; letter-spacing: .14em; color: var(--accent); }
+.dev-dialog .dev-code { font-size: 2.2em; font-weight: 600; letter-spacing: .14em; color: var(--accent); }
 .dev-dialog .dev-actions { margin-top: 18px; }
 .dev-dialog [aria-disabled="true"] { opacity: .55; }
 
@@ -85,7 +105,8 @@
 .onb-row button { justify-self: end; }
 .onb-row p { margin: 3px 0 0; }
 .onb-row p, .onb-state { font-size: .9em; color: var(--muted); }
-.onb-state[data-state="granted"] { color: var(--accent); }
+.onb-state[data-state="granted"] { color: var(--ink); }
+.onb-state[data-state="granted"]::before { content: "✓ "; color: var(--muted); }
 .onb-state[data-state="denied"] { font-weight: 600; color: var(--ink); }
 [data-panel="onboarding"] [data-role="message"]:empty { display: none; }
 

@@ -44,6 +44,8 @@ export function describe(state, mac = false) {
 
 export function render(doc, state, mac = false) {
   const v = describe(state, mac);
+  // Titik warna di indicator.html mengikuti jenis kendali (oranye = mengendalikan, biru = dikendalikan).
+  doc.body?.setAttribute?.("data-kind", v.kind);
   const text = doc.getElementById("text");
   if (text.textContent !== v.text) text.textContent = v.text;
   // Overlay tidak bisa difokus, jadi tooltip hampir tak pernah muncul: petunjuk ditulis terlihat.
