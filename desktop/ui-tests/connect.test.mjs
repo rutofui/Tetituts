@@ -268,7 +268,8 @@ const DIAG = [
 ];
 
 test("NETDIAG_ADVICE sama persis dengan literal saran di advice_for (src/netdiag.rs)", () => {
-  const src = fs.readFileSync(new URL("../../src/netdiag.rs", import.meta.url), "utf8");
+  // Checkout Windows (core.autocrlf) memberi CRLF; penanda akhir fungsi di bawah mengandaikan LF.
+  const src = fs.readFileSync(new URL("../../src/netdiag.rs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const start = src.indexOf("fn advice_for");
   assert.ok(start >= 0, "advice_for tidak ditemukan");
   const end = src.indexOf("\n}\n", start);
