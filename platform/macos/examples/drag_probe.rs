@@ -1,4 +1,4 @@
-//! `drag_probe` (SPIKE WS-75): probe drag native macOS. BUKAN produk; dijalankan manusia (H-4).
+//! `drag_probe` (SPIKE WS-75): probe drag native macOS. BUKAN produk; dijalankan manusia.
 //!
 //! ```text
 //! drag_probe [--self-test] <read|promise|cancel|inject|inject-cancel|abort-mid>
@@ -9,7 +9,7 @@
 //! Satu aksi laporan K-LAPORAN per percobaan, bernama `<mode>-NN`. Kode keluar: 0 semua lulus,
 //! 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak konklusif (ada skip / tanpa aksi).
 //! Harus diluncurkan sebagai bundel (`open -n -W Tetituts.app --args <mode> ...`), jangan dari terminal.
-//! Lihat `examples/drag_probe_h4.sh` dan RUN/rincian/WS-75-A-kode.md.
+//! Lihat `examples/drag_probe_h4.sh`
 
 #[cfg(not(target_os = "macos"))]
 fn main() {

@@ -209,11 +209,12 @@ fn validate_component(component: &str, path: &str) -> Result<(), ManifestError> 
         .to_ascii_uppercase();
     let numbered = |prefix: &str| {
         stem.strip_prefix(prefix)
-            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
     };
     let superscript_numbered = |prefix: &str| {
-        stem.strip_prefix(prefix)
-            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| matches!(c, '¹' | '²' | '³')))
+        stem.strip_prefix(prefix).is_some_and(|n| {
+            n.chars().count() == 1 && n.chars().all(|c| matches!(c, '¹' | '²' | '³'))
+        })
     };
     if matches!(
         stem.as_str(),
@@ -229,7 +230,7 @@ fn validate_component(component: &str, path: &str) -> Result<(), ManifestError> 
 }
 
 // ---------------------------------------------------------------------------
-// Pembangun manifest dari jalur lokal (WS-15, D-13)
+// Pembangun manifest dari jalur lokal
 // ---------------------------------------------------------------------------
 
 /// Galat "sumber berubah": berkas sumber tidak lagi sama dengan yang dipindai
@@ -657,7 +658,7 @@ mod tests {
             "a.",
             "a ",
             "bad?name",
-            // C-7: bidi/pemisah baris menyamarkan ekstensi.
+            // bidi/pemisah baris menyamarkan ekstensi.
             "foto\u{202E}gpj.exe",
             "a\u{2066}b\u{2069}",
             "a\u{200F}b",
@@ -689,6 +690,9 @@ mod tests {
                 validate(vec![file(path, 0)]),
                 Err(ManifestError::ReservedName(_))
             ));
+        }
+        for path in ["COM10", "com2024.txt", "LPT100.log", "COM¹²"] {
+            assert!(validate(vec![file(path, 0)]).is_ok(), "{path}");
         }
         assert!(matches!(
             validate(vec![file("Readme", 0), file("README", 0)]),

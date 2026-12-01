@@ -118,7 +118,7 @@ pub enum DiscoveryChange {
 
 /// Transient LAN candidates keyed by `fullname`, bounded by `MAX_CANDIDATES`.
 ///
-/// Known limits (L-12): the `<name> (2)` rename that mdns-sd performs on an instance
+/// Known limits: the `<name> (2)` rename that mdns-sd performs on an instance
 /// conflict is not yet proven on real multicast. A resolved entry with the same fullname
 /// overwrites the older `id8` (DNS-SD semantics; accepted).
 #[derive(Clone, Debug, Default)]

@@ -386,7 +386,7 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), LABEL_UNVERIFIED);
 });
 
-// C-2: sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
+// sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
 // (dikunci tes Rust `ipc_status_keeps_not_built_and_gate_wins`).
 test("matriks nyata: Windows = belum pernah dibangun, macOS = belum terverifikasi", async () => {
   const json = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
@@ -612,7 +612,7 @@ test("pair_with menolak alamat_manual_penuh -> LIMIT_MESSAGE yang jelas", async 
   assert.match(LIMIT_MESSAGE, /8 alamat manual.*tidak disimpan.*hapus/i);
 });
 
-// ---- WS-74: BLE fungsional + visibilitas panel (tiket WS-60) ----
+// ---- WS-74: BLE fungsional + visibilitas panel ----
 /** Pasang connect dengan handler tambahan; opsi hidden = root disembunyikan sebelum mount (seperti index.html). */
 async function mountVis(handlers = {}, { hidden = false, ble = true } = {}) {
   const env = await setupFake();

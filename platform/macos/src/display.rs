@@ -1,6 +1,6 @@
-//! Pemetaan tampilan (display) macOS: `CGDirectDisplayID` <-> UUID. LENGKAP dan BEKU (K-8, WS-01).
+//! Pemetaan tampilan (display) macOS: `CGDirectDisplayID` <-> UUID. LENGKAP dan BEKU.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `pub type DisplayId = u32;` `uuid_for(id: DisplayId) -> Option<String>`;
+//! KONSTRUKTOR BEKU: `pub type DisplayId = u32;` `uuid_for(id: DisplayId) -> Option<String>`;
 //! `display_for(uuid: &str) -> Option<DisplayId>`; `online_displays() -> io::Result<Vec<DisplayId>>`;
 //! `main_display() -> DisplayId`.
 //! Pengisi: WS-20 memakainya (modul ini tidak diubah). Mengubah tanda tangan ini butuh tiket/prosedur

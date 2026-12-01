@@ -101,12 +101,7 @@ Anda menghapus duplikatnya di Keychain Access.
 Lakukan setelah H-1a. Pasang bundel dengan identitas tadi:
 
 ```sh
-# Sebelum tetituts-selftest ada (sebelum WS-01): bungkus probe prototipe
-swift build --package-path prototypes/macos
-sh desktop/packaging/install-dev.sh prototypes/macos/.build/debug/MacProbe \
-  --identity "Tetituts Local Dev" --replace
-
-# Setelah WS-01: bundel uji-diri yang dibangun dengan fitur dev-hooks
+# Bundel uji-diri yang dibangun dengan fitur dev-hooks
 sh desktop/packaging/install-dev.sh platform/macos/target/debug/tetituts-selftest \
   --identity "Tetituts Local Dev" --replace
 open -n -W ~/Applications/Tetituts-dev/Tetituts.app --args request

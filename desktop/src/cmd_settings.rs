@@ -1,10 +1,10 @@
-//! Perintah pengaturan (K-5): settings_get, settings_set, pick_receive_dir.
+//! Perintah pengaturan: settings_get, settings_set, pick_receive_dir.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
-//! - `settings`: `Settings` (K-7). Divalidasi di batas IPC: `name` 1..=64 karakter tanpa karakter kontrol,
+//! - `settings`: `Settings`. Divalidasi di batas IPC: `name` 1..=64 karakter tanpa karakter kontrol,
 //!   `port` 1..=65535, `receive_dir` jalur absolut tanpa `..`, `chord` sah (`Chord::is_valid`).
 //! - `settings_get` -> `state.settings` (snapshot terakhir; `belum_tersedia` bila belum ada).
 //! - `pick_receive_dir` -> `{ path, label }` atau `null` bila dibatalkan; jalur hasil pemilih divalidasi

@@ -1,20 +1,20 @@
 //! Capture input macOS (sisi pengendali): tap Quartz pada utas sendiri dengan CFRunLoop,
-//! dibungkus sebagai `InputSource` + `CaptureControl` (K-3, U-3, D-20).
+//! dibungkus sebagai `InputSource` + `CaptureControl`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `capture::Source::new() -> io::Result<Source>`
+//! KONSTRUKTOR BEKU: `capture::Source::new() -> io::Result<Source>`
 //! (impl `tetituts::ports::InputSource`; `start` mengembalikan `Box<capture::Control>`
 //! sebagai `Box<dyn CaptureControl>`). Tanda tangan tidak boleh berubah.
 //!
 //! Mode (satu tap hidup pada satu waktu, diganti oleh utas capture):
 //! - `Observe`: tap LISTEN-ONLY untuk pointer (moved/dragged/button/scroll) dan
-//!   `flagsChanged` saja. TANPA tap keyboard penuh (D-20), jadi tuts biasa tidak terlihat
+//!   `flagsChanged` saja. TANPA tap keyboard penuh, jadi tuts biasa tidak terlihat
 //!   dan chord tidak dideteksi di sini (U-3(k)); event lokal selalu sampai ke aplikasi.
 //! - `Suppress`: tap AKTIF (`kCGEventTapOptionDefault`) yang mengembalikan NULL untuk semua
 //!   event non-`TAG` (event lokal dijatuhkan), ditambah tap keyboard penuh dan kursor
 //!   didisosiasi/disembunyikan lewat `crate::cursor::CursorGuard`. Delta mentah dari field
 //!   `kCGMouseEventDeltaX/Y`. Event bertanda `keymap::TAG` selalu dilewatkan.
 //!
-//! Keselamatan (D-20, gagal-terbuka):
+//! Keselamatan (gagal-terbuka):
 //! - `kCGEventTapDisabledByTimeout/ByUserInput` dalam `Suppress` -> turun ke `Observe` lalu
 //!   `ForceLocal(TapTimeout)`; pengaktifan ulang otomatis HANYA dalam `Observe`.
 //! - Secure Input (`IsSecureEventInputEnabled`): `set_mode(Suppress)` -> `Err(WouldBlock)`;
@@ -169,10 +169,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ------------------------------------------------------------ mesin mode (murni)
 
-/// Lama maksimum penelanan auto-repeat/Up tuts chord sesudah chord terdeteksi (K-3).
+/// Lama maksimum penelanan auto-repeat/Up tuts chord sesudah chord terdeteksi.
 const CHORD_TAIL: Duration = Duration::from_secs(3);
 
-/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (K-3, `Overflow`).
+/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 
 /// Sebab turun dari `Suppress` ke `Observe` tanpa menunggu router.
@@ -198,7 +198,7 @@ impl Demote {
     }
 }
 
-/// Reaksi callback terhadap `kCGEventTapDisabledBy*` (D-20).
+/// Reaksi callback terhadap `kCGEventTapDisabledBy*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapAction {
     /// Dalam `Observe`: nyalakan lagi tap (aman, hanya listen-only).
@@ -373,7 +373,7 @@ fn captured_of(o: Out, at: Instant) -> Captured {
     }
 }
 
-/// Piksel halus -> 1/120 takik (K-1) dengan `px_per_notch` piksel per takik. Sisa bertanda
+/// Piksel halus -> 1/120 takik dengan `px_per_notch` piksel per takik. Sisa bertanda
 /// (|sisa| < px_per_notch, satuan 1/120 takik x px) dibawa di `rem` agar tidak hilang.
 fn scroll_from_points(rem: &mut i64, point: i64, px_per_notch: i64) -> i32 {
     let total = rem.saturating_add(point.saturating_mul(120));
@@ -417,7 +417,7 @@ fn clamp_i32(v: i64) -> i32 {
 struct Decoder {
     /// Tuts chord yang sedang ditelan sampai `Up`-nya.
     swallow: Option<u16>,
-    /// Batas waktu penelanan sesudah chord (K-3, hanya saat tap ekor); `None` dalam `Suppress`.
+    /// Batas waktu penelanan sesudah chord (hanya saat tap ekor); `None` dalam `Suppress`.
     swallow_until: Option<Instant>,
     /// Sisa scroll kontinu (sumbu x, y) yang belum menjadi 1/120 takik utuh.
     scroll_rem: (i64, i64),
@@ -431,7 +431,7 @@ impl Decoder {
         self.swallow_until = None;
     }
 
-    /// Mulai penelanan ekor chord (K-3) sampai `Up` tuts atau `until`. Perlu `swallow` terisi.
+    /// Mulai penelanan ekor chord sampai `Up` tuts atau `until`. Perlu `swallow` terisi.
     fn begin_tail(&mut self, until: Instant) {
         self.swallow_until = self.swallow.map(|_| until);
     }
@@ -510,11 +510,11 @@ impl Decoder {
                     dy: clamp_i32(raw.dy),
                 }));
                 if !suppress {
-                    out(Out::Pointer(raw.x.round() as i32, raw.y.round() as i32));
+                    out(Out::Pointer(raw.x.floor() as i32, raw.y.floor() as i32));
                 }
             }
             22 => {
-                // K-1: positif = horizontal kiri, vertikal atas (sama dengan Quartz).
+                // positif = horizontal kiri, vertikal atas (sama dengan Quartz).
                 if raw.scroll_continuous {
                     // Kontinu: piksel halus dengan akumulator sisa.
                     let dx = scroll_from_points(&mut self.scroll_rem.0, raw.point_dx, PX);
@@ -785,7 +785,7 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
         return event;
     };
     if !cb.suppress && matches!(kind, 10 | 11) {
-        // Tap ekor chord (K-3): hanya auto-repeat/Up tuts chord ditelan, sisanya lewat.
+        // Tap ekor chord: hanya auto-repeat/Up tuts chord ditelan, sisanya lewat.
         return if cb.decoder.tail_swallows(kind, raw.keycode, at) {
             std::ptr::null_mut()
         } else {
@@ -828,7 +828,7 @@ struct Tap {
 
 impl Tap {
     /// `active`: tap aktif (menjatuhkan event) + keyboard penuh; selain itu listen-only
-    /// tanpa keyboard. Tap ekor chord (K-3) juga `active` tetapi dengan `Cb.suppress` salah,
+    /// tanpa keyboard. Tap ekor chord juga `active` tetapi dengan `Cb.suppress` salah,
     /// sehingga hanya `Decoder::tail_swallows` yang menjatuhkan event. Belum mengubah `Cb` (lihat `Engine::swap`).
     fn install(cb: *mut Cb, active: bool) -> io::Result<Tap> {
         let kinds: &[u32] = if active {
@@ -930,7 +930,7 @@ impl Engine {
         cb.decoder.end_swallow();
     }
 
-    /// Sesudah chord (K-3): pertahankan penelanan auto-repeat/Up tuts chord lewat tap ekor
+    /// Sesudah chord: pertahankan penelanan auto-repeat/Up tuts chord lewat tap ekor
     /// sampai `Up` terlihat atau `CHORD_TAIL` lewat. Gagal-terbuka: bila tap ekor tak bisa
     /// dipasang, jatuh ke `Observe` biasa.
     fn restore_tail(&mut self, now: Instant) -> io::Result<()> {
@@ -1122,7 +1122,7 @@ fn apply_cmd(
     let mut fatal = mode == CaptureMode::Observe && r.is_err();
     if reply_lost_suppress(mode, r, ack) {
         // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: engine
-        // mengira masih lokal. Gagal-terbuka (D-20): langsung kembali ke Observe.
+        // mengira masih lokal. Gagal-terbuka: langsung kembali ke Observe.
         fatal = enter(CaptureMode::Observe).is_err();
     }
     fatal
@@ -1180,7 +1180,7 @@ pub struct Source {
 }
 
 impl Source {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Tidak memeriksa izin dan tidak memasang tap
+    /// KONSTRUKTOR BEKU. Tidak memeriksa izin dan tidak memasang tap
     /// (itu terjadi di `start`).
     pub fn new() -> io::Result<Source> {
         Ok(Source { _private: () })
@@ -1487,8 +1487,17 @@ mod input_tests {
             run_decode(mv, &c, false, &mut Decoder::default()),
             vec![
                 Out::Input(Input::Motion { dx: 3, dy: -2 }),
-                Out::Pointer(10, 21)
+                Out::Pointer(10, 20)
             ]
+        );
+        let edge = Raw {
+            x: -0.25,
+            y: 799.75,
+            ..mv
+        };
+        assert_eq!(
+            run_decode(edge, &c, false, &mut Decoder::default()).last(),
+            Some(&Out::Pointer(-1, 799))
         );
         assert_eq!(
             run_decode(mv, &c, true, &mut Decoder::default()),
@@ -1827,7 +1836,7 @@ mod input_tests {
         assert_eq!(kinds, ["down", "motion4,6", "chord", "up"]);
     }
 
-    /// K-10: `spill` (antrean penuh lalu event esensial) membangun ulang Scroll/Pointer
+    /// `spill` (antrean penuh lalu event esensial) membangun ulang Scroll/Pointer
     /// gabungan; komponen x/y dan dx/dy tidak boleh tertukar dan urutan terjaga.
     #[test]
     fn input_spill_rebuilds_scroll_and_pointer_in_order() {
@@ -2227,7 +2236,7 @@ mod input_tests {
     }
 
     fn tail_decoder(now: Instant) -> Decoder {
-        // Keadaan tepat setelah chord Escape terdeteksi di Suppress, lalu turun (K-3).
+        // Keadaan tepat setelah chord Escape terdeteksi di Suppress, lalu turun.
         let mut dec = Decoder::default();
         let c = Chord::default();
         assert_eq!(

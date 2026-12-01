@@ -1,8 +1,8 @@
 //! Status izin OS. Windows tidak punya TCC; satu-satunya pembatas relevan adalah UIPI
 //! (tingkat integritas proses). Galat dispatch/hook per target tetap dilaporkan oleh `inject`/
-//! `capture` (T-5); di sini hanya keadaan proses sendiri.
+//! `capture`; di sini hanya keadaan proses sendiri.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `permissions::Os::new() -> io::Result<Os>` (impl `OsPermissions`).
+//! KONSTRUKTOR BEKU: `permissions::Os::new() -> io::Result<Os>` (impl `OsPermissions`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Pemetaan (kecocokan-port.md 3.3, kolom win): `PostEvents`/`ListenEvents`/`Accessibility`/

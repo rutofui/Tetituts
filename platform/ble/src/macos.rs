@@ -1,6 +1,6 @@
 //! Backend BLE macOS: CoreBluetooth lewat objc2.
 //!
-//! Antarmuka ke `lib.rs` (kontrak WS-74 bagian 3): `Central` (browse/connect) dan `Peripheral`
+//! Antarmuka ke `lib.rs`: `Central` (browse/connect) dan `Peripheral`
 //! (advertise). Pesan = satu nilai karakteristik <= mtu; arus byte/fragmen di atasnya.
 //!
 //! Model benang: setiap manager memakai dispatch queue serial sendiri. Semua panggilan CoreBluetooth

@@ -1,5 +1,5 @@
 #!/bin/sh
-# L-07: pembekuan pengendali / tujuan dengan SIGSTOP pada dua headless_peer (tanpa GUI, tanpa tap nyata).
+# pembekuan pengendali / tujuan dengan SIGSTOP pada dua headless_peer (tanpa GUI, tanpa tap nyata).
 usage() {
   cat <<'U'
 Pemakaian: freeze.sh [--report [BERKAS]] [--release] [--limit-ms 2000]

@@ -1,7 +1,6 @@
 //! Pengamat sesi Linux (`SessionWatch`) lewat logind di bus SISTEM D-Bus (zbus blocking).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `session::Watch::new() -> io::Result<Watch>`  (impl `SessionWatch`)
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `session::Watch::new() -> io::Result<Watch>`  (impl `SessionWatch`)
 //!
 //! Sumber: sinyal `Lock`/`Unlock` pada objek sesi proses ini (`GetSessionByPID`, cadangan
 //! `XDG_SESSION_ID`) dan `PrepareForSleep(bool)` pada `org.freedesktop.login1.Manager` (true ->

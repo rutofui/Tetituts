@@ -31,7 +31,7 @@ impl Identity {
         fingerprint(&self.certificate)
     }
 
-    /// Kunci privat untuk konfigurasi TLS transport multi-peer (WS-10). Hanya di
+    /// Kunci privat untuk konfigurasi TLS transport multi-peer. Hanya di
     /// dalam crate; tidak pernah ditulis ke luar selain lewat `credential_record`.
     pub(crate) fn private_key(&self) -> rustls::pki_types::PrivateKeyDer<'static> {
         self.key.clone_key().into()

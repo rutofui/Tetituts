@@ -1,4 +1,4 @@
-//! Penyusunan ulang monitor fisik → ruang logis (D-11). Murni; tidak digerbangi `cfg`.
+//! Penyusunan ulang monitor fisik → ruang logis. Murni; tidak digerbangi `cfg`.
 //! `arrange`: tiap monitor diskalakan ke piksel logis (`fisik * 96 / dpi`), posisi diturunkan dari
 //! tetangga yang sudah ditempatkan (ketetanggaan terjaga), sisa tumpang tindih digeser. Juga id
 //! perangkat stabil, urutan, dan konversi titik fisik <-> logis.
@@ -34,7 +34,7 @@ fn scale_round(value: i64, dpi: u32) -> i64 {
     }
 }
 
-/// Susun ulang monitor berpiksel fisik berskala campuran ke satu ruang logis (D-11): ukuran tiap
+/// Susun ulang monitor berpiksel fisik berskala campuran ke satu ruang logis: ukuran tiap
 /// monitor = fisik*96/dpi; posisi diturunkan HANYA dari tetangga yang sudah ditempatkan dan
 /// bersentuhan tepi secara fisik (`place`), sehingga monitor yang bersentuhan tepi tetap
 /// bersentuhan tepi di sisi yang sama. Sumbu sejajar-tepi: ujung rata dipertahankan bila ada, jika
@@ -185,7 +185,7 @@ fn placement_order(physical: &[PhysicalMonitor]) -> Vec<usize> {
 /// Koordinat logis monitor baru di sumbu sejajar-tepi, dijangkarkan pada TITIK AWAL segmen tepi
 /// bersama (`s = max(awal_m, awal_p)` fisik), bukan asal monitor rujukan: titik `s` jatuh di logis
 /// yang sama bagi kedua monitor, sehingga rentang tepi bersama tidak menyusut ke nol walau DPI
-/// berbeda dan monitor baru menjorok melewati asal rujukan (M-1).
+/// berbeda dan monitor baru menjorok melewati asal rujukan.
 fn edge_anchor(p_logical: i64, p_start: i64, m_start: i64, dpi_p: u32, dpi_m: u32) -> i64 {
     let s = m_start.max(p_start);
     p_logical + scale_round(s - p_start, dpi_p) - scale_round(s - m_start, dpi_m)
@@ -201,7 +201,7 @@ enum Side {
 
 /// Posisi logis monitor `i` (sudah bebas tumpang tindih). Jangkar HANYA dari tetangga yang sudah
 /// ditempatkan dan BERSENTUHAN tepi secara fisik (rentang bersama > 0); monitor yang sekadar
-/// berada di kiri/atas tanpa bersentuhan tidak ikut menentukan posisi (U-1). Tiap tetangga
+/// berada di kiri/atas tanpa bersentuhan tidak ikut menentukan posisi. Tiap tetangga
 /// menyumbang kandidat: sumbu tegak lurus tepi = tepi logis tetangga; sumbu sejajar tepi = ujung
 /// rata (bawah rata untuk tetangga kiri/kanan, kanan rata untuk tetangga atas/bawah; didahulukan)
 /// lalu awal segmen tepi bersama (`edge_anchor`). Dari semua kombinasi kandidat x × y, setelah
@@ -425,7 +425,7 @@ pub fn to_logical(physical: &[PhysicalMonitor], px: i32, py: i32) -> Option<(i32
     to_logical_in(physical, &arranged(physical), px, py)
 }
 
-/// [`arrange`] dengan cache satu entri (C-1): `to_physical`/`to_logical` dipanggil pada tiap
+/// [`arrange`] dengan cache satu entri: `to_physical`/`to_logical` dipanggil pada tiap
 /// `cursor::warp_logical`/`position`, sedangkan susunan monitor jarang berubah.
 fn arranged(physical: &[PhysicalMonitor]) -> Vec<MonitorInfo> {
     use std::sync::{Mutex, PoisonError};
@@ -493,7 +493,7 @@ mod tests {
         }
         assert_eq!(to_physical(&phys, -5, 0), None);
         assert_eq!(to_logical(&phys, 0, 5000), None);
-        // cache `arranged` (C-1): susunan lain tidak memakai hasil susunan sebelumnya
+        // cache `arranged`: susunan lain tidak memakai hasil susunan sebelumnya
         let left = [phys[0].clone(), mon("B", -3840, 0, 3840, 2160, 192, false)];
         assert_eq!(to_physical(&left, -960, 540), Some((-1920, 1080)));
         assert_eq!(to_logical(&left, -1920, 1080), Some((-960, 540)));
@@ -747,7 +747,7 @@ mod tests {
         assert!(arrange(&[]).is_empty());
     }
 
-    // ---- M-1 (D-11): ketetanggaan pada sumbu sejajar-tepi ----
+    // ---- M-1: ketetanggaan pada sumbu sejajar-tepi ----
 
     fn lr(m: &MonitorInfo) -> (i64, i64, i64, i64) {
         let (x, y) = (i64::from(m.x), i64::from(m.y));

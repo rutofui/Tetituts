@@ -287,7 +287,7 @@ test("zona drop di tujuan memakai roster; ditolak bila files_receive mati", asyn
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: MAC, paths: ["/tmp/a"] }]);
 });
 
-// C-3: tujuan terpilih hilang -> tidak pernah jatuh ke zona lain; minta pilih ulang.
+// tujuan terpilih hilang -> tidak pernah jatuh ke zona lain; minta pilih ulang.
 test("tujuan terpilih hilang: drop tidak dikirim ke perangkat lain", async () => {
   const m = await open((s) => { const c = structuredClone(s.peers[0]); c.id = X; c.name = "Laptop X"; s.peers.push(c); });
   one(m.root.querySelector(`[data-zone="${X}"]`), /^Pilih$/).click();
@@ -310,7 +310,7 @@ test("satu zona tanpa pilihan sebelumnya: drop langsung ke zona itu", async () =
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, paths: ["/tmp/a"] }]);
 });
 
-// C-5: roster tujuan memuat pengendali (TIKET WS-30) -> pengendali tampil sebagai zona drop.
+// roster tujuan memuat pengendali -> pengendali tampil sebagai zona drop.
 test("tujuan -> hub: entri pengendali di roster tampil dan menerima drop", async () => {
   const m = await open((s) => {
     s.me.controller = false;
@@ -321,7 +321,7 @@ test("tujuan -> hub: entri pengendali di roster tampil dan menerima drop", async
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, paths: ["/tmp/a"] }]);
 });
 
-// C-4: harness tidak punya fokus; tes ini memberi Element.focus + document.activeElement minimal.
+// harness tidak punya fokus; tes ini memberi Element.focus + document.activeElement minimal.
 test("fokus dan isi input konflik bertahan saat snapshot transfer lain; wilayah aria-live tetap", async () => {
   const had = Object.hasOwn(Element.prototype, "focus");
   Element.prototype.focus = function () { this.ownerDocument.activeElement = this; };
@@ -409,7 +409,7 @@ test("kirim clipboard saat Broadcast aktif: clipboard_send tanpa broadcast_stop"
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "clipboard_send").length, 1);
 });
 
-// C-1: gerbang = my_perms.clip_read && their_perms.clip_write (dest_leg_ok, src/clip_sync.rs).
+// gerbang = my_perms.clip_read && their_perms.clip_write (dest_leg_ok, src/clip_sync.rs).
 test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_write lawan)", async () => {
   const m = await open((s) => { const p = s.peers[0]; p.my_perms.clip_write = false; p.my_perms.clip_read = true; p.their_perms.clip_write = true; });
   const b = one(m.root, /^Kirim ke PC Kantor$/);

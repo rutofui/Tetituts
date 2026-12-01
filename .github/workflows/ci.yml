@@ -1,4 +1,4 @@
-# CI Tetituts (WS-77 sub-tugas 5). TIDAK AKTIF: hanya dapat dijalankan manual (workflow_dispatch).
+# CI Tetituts. TIDAK AKTIF: hanya dapat dijalankan manual (workflow_dispatch).
 #
 # Cara mengaktifkan (setelah Q-2 dijawab Ya dan repo GitHub privat ada): ganti blok `on:` dengan
 #
@@ -141,7 +141,7 @@ jobs:
       - name: Tes platform/linux --features wayland
         run: cargo test --locked --manifest-path platform/linux/Cargo.toml --features wayland
 
-  # Kait uji (K-9) hanya dikompilasi; biner distribusi tidak pernah memakainya. Murah: macOS saja.
+  # Kait uji hanya dikompilasi; biner distribusi tidak pernah memakainya. Murah: macOS saja.
   dev-hooks:
     name: desktop --features dev-hooks (macos)
     runs-on: macos-latest

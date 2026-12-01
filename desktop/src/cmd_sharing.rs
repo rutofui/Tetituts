@@ -1,6 +1,6 @@
-//! Perintah berbagi (K-5): clipboard_send, clipboard_pause, files_send, transfer_answer, transfer_resolve, transfer_cancel.
+//! Perintah berbagi: clipboard_send, clipboard_pause, files_send, transfer_answer, transfer_resolve, transfer_cancel.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
@@ -8,7 +8,7 @@
 //! - `paths`: 1..=10000 jalur absolut (<= 4096 karakter, tanpa `..`/NUL); `actions`: <= 10000 `ResolveAction`
 //!   (`entry` jalur relatif tanpa `..`/NUL; nama `rename` satu komponen tanpa pemisah/`.`/`..`/NUL, <= 255).
 //! - Hasil `files_send`: `Reply::Offer` -> `{ offer: "<32 hex>" }`.
-//! - Engine produksi selalu memasang kait berbagi WS-31 (TIKET T1), jadi `runtime::build`
+//! - Engine produksi selalu memasang kait berbagi (TIKET T1), jadi `runtime::build`
 //!   menyalakan `Rt::sharing`. Penjaga `belum_tersedia` (Notice, tanpa memanggil engine) tetap
 //!   ada untuk `Rt` tanpa kait (runtime uji `Harness::without_sharing`).
 

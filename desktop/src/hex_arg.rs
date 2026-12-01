@@ -1,4 +1,4 @@
-//! Argumen id hex untuk perintah K-5 (review WS-02 n-1).
+//! Argumen id hex untuk perintah.
 //!
 //! `peer` = `DeviceId` (64 karakter hex huruf kecil), `offer` = `OfferId` (32 karakter).
 //! Diurai dengan `tetituts::layout_doc::hexid::decode`, aturan yang sama dengan
@@ -13,9 +13,9 @@ use tetituts::proto::{DeviceId, OfferId};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HexId<const N: usize>(pub [u8; N]);
 
-/// Argumen `peer` (K-5).
+/// Argumen `peer`.
 pub type PeerArg = HexId<32>;
-/// Argumen `offer` (K-5).
+/// Argumen `offer`.
 pub type OfferArg = HexId<16>;
 
 impl<'de, const N: usize> Deserialize<'de> for HexId<N> {

@@ -1,4 +1,4 @@
-//! Trust store peer tepercaya multi-peer (D-07, K-7 `peers.json` lewat `engine::api::Store`).
+//! Trust store peer tepercaya multi-peer (K-7 `peers.json` lewat `engine::api::Store`).
 //!
 //! Tanda tangan publik MENGIKAT transport (verifier membaca store hidup per jabat
 //! tangan, sehingga pencabutan berlaku seketika untuk koneksi berikutnya).
@@ -27,7 +27,7 @@ pub struct TrustedPeer {
     pub perms: Perms,
     pub options: PeerOptions,
     pub addresses: Vec<String>,
-    /// Pairing belum dikonfirmasi (D-08). Peer `pending` TETAP diterima di kendali/data.
+    /// Pairing belum dikonfirmasi. Peer `pending` TETAP diterima di kendali/data.
     pub pending: bool,
     /// Detik sejak epoch Unix.
     pub added_at: u64,

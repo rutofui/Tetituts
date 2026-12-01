@@ -113,7 +113,7 @@ S "3b partition list (apple-tool:/codesign:) tidak dapat dibaca langsung di keyc
 [[ "$(count_cn)" -eq 1 ]] && P "4 jumlah sertifikat tetap 1" || F "4 jumlah sertifikat = $(count_cn)"
 [[ "$(sed -n 's/.*SHA-1: //p' "$work/out4.txt" | tail -1)" == "$sha3" ]] && P "4 SHA-1 sama" || F "4 SHA-1 berbeda"
 
-# C-1: kegagalan partition list fatal; jalankan ulang memperbaiki; idempoten
+# kegagalan partition list fatal; jalankan ulang memperbaiki; idempoten
 cn2="Tetituts WS03 Pw $$"
 new_kc "$kc2" || { echo "FAIL: create kc2"; exit 1; }
 TETITUTS_KEYCHAIN_PASSWORD=salah "$script" --keychain "$kc2" --no-trust --name "$cn2" </dev/null >"$work/o1a.txt" 2>"$work/e1a.txt"; rc=$?
@@ -132,13 +132,13 @@ TETITUTS_KEYCHAIN_PASSWORD=salah "$script" --keychain "$kc2" --no-trust --name "
 [[ $rc -ne 0 ]] && P "C1d jalur 'sudah ada' + password salah juga fatal (rc=$rc)" || F "C1d jalur ulang menelan kegagalan"
 TETITUTS_KEYCHAIN_PASSWORD=salah "$script" --check --keychain "$kc2" --no-trust --name "$cn2" </dev/null >/dev/null 2>&1; expect_rc "C1e --check baca-saja (tidak memanggil partition list)" 0 $?
 
-# C-7b: titik pada CN bukan wildcard
+# titik pada CN bukan wildcard
 new_kc "$kc3" || { echo "FAIL: create kc3"; exit 1; }
 import_ident "AbxDev $$" "$kc3"
 "$script" --keychain "$kc3" --no-trust --name "Ab.Dev $$" </dev/null >"$work/o7b.txt" 2>&1; expect_rc "C7b CN 'Ab.Dev' dibuat walau ada kunci 'AbxDev'" 0 $?
 grep -q "kunci terkena = 1" "$work/o7b.txt" && P "C7b 'Ab.Dev' tidak mengenai 'AbxDev' (kunci terkena = 1)" || F "C7b $(grep 'kunci\|Sudah' "$work/o7b.txt")"
 
-# C-2: keychain sistem ditolak (rc 2), termasuk lewat symlink; --dry-run pun ditolak
+# keychain sistem ditolak (rc 2), termasuk lewat symlink; --dry-run pun ditolak
 for bad in /Library/Keychains/System.keychain /System/Library/Keychains/SystemRootCertificates.keychain /Network/x.keychain; do
   out=$("$script" --dry-run --keychain "$bad" </dev/null 2>&1); rc=$?
   expect_rc "C2 --dry-run --keychain $bad" 2 $rc

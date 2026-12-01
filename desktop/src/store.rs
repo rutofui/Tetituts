@@ -1,4 +1,4 @@
-//! Penyimpanan konfigurasi (K-7) dan identitas (keyring per profil).
+//! Penyimpanan konfigurasi dan identitas (keyring per profil).
 //!
 //! `FileStore` = `tetituts::engine::api::Store` di atas tiga berkas JSON di direktori
 //! profil: `peers.json`, `settings.json`, `layout.json` (v2). Tulis atomik (berkas

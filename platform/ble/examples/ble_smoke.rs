@@ -1,4 +1,4 @@
-//! Uji asap BLE (H-2, dijalankan MANUSIA): cetak status adaptor, iklan 5 detik, scan 5 detik.
+//! Uji asap BLE (dijalankan MANUSIA): cetak status adaptor, iklan 5 detik, scan 5 detik.
 //! MEMBUAT manager CoreBluetooth => memicu dialog izin Bluetooth. Lihat
 //! `.orchestrator/.../rincian/WS-74-H2-uji-asap.md`. Hanya macOS.
 

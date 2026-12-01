@@ -1,6 +1,6 @@
-//! Perintah kendali (K-5): focus_set, take_over, broadcast_start, broadcast_stop.
+//! Perintah kendali: focus_set, take_over, broadcast_start, broadcast_stop.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:

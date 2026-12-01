@@ -1,4 +1,4 @@
-//! Bagian clipboard subsistem berbagi (WS-31): `ClipSync` (D-12) + pemantau
+//! Bagian clipboard subsistem berbagi: `ClipSync` + pemantau
 //! clipboard (polling token 250 ms lewat `peek`) + tulis clipboard OS dengan token
 //! harapan. Tanpa I/O jaringan/disk di thread engine.
 //!
@@ -9,7 +9,7 @@
 //! - Izin peer dibaca ulang dari `cx.perms` tiap panggilan (PermsChanged tidak sampai
 //!   ke kait, TIKET T3) lalu diteruskan sebagai `peer_updated`.
 //! - Penanda `ours` dari adaptor hanya dipercaya untuk token tulisan terakhir kita
-//!   (TIKET WS-21 C-2); lihat `FOREIGN_OURS_QUIET`.
+//!   (lihat `FOREIGN_OURS_QUIET`).
 //! - Teks clipboard tidak pernah masuk log/Notice/galat.
 
 use std::any::Any;

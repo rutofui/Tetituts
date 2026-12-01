@@ -1,4 +1,4 @@
-//! Scroll murni: `Input::Scroll` bermakna 1/120 takik (D-10, K-1); positif = kiri/atas.
+//! Scroll murni: `Input::Scroll` bermakna 1/120 takik; positif = kiri/atas.
 //! Windows memakai satuan yang sama (`WHEEL_DELTA` = 120 per takik) dan menerima nilai
 //! sub-takik, jadi injeksi meneruskannya langsung ("scroll 1/120 langsung").
 //! Juga memuat pemetaan murni `MoveTo` → koordinat absolut `SendInput` (`absolute_on_virtual_desktop`;

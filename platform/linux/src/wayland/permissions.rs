@@ -1,6 +1,6 @@
 //! Izin OS wayland (WS-72 S-MON).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::permissions::Os::new() -> io::Result<Os>`  (impl `OsPermissions`)
+//! KONSTRUKTOR BEKU: `wayland::permissions::Os::new() -> io::Result<Os>`  (impl `OsPermissions`)
 //!
 //! Wayland tidak punya izin persisten yang bisa dibaca (tanpa model TCC). Persetujuan diberikan lewat
 //! dialog portal saat sesi dibuat (capture/inject). Karena itu `status()` hanya melaporkan

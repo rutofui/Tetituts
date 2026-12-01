@@ -224,7 +224,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     )?;
     let takeover = MenuItem::with_id(app, ID_TAKEOVER, "Ambil alih", false, None::<&str>)?;
     let pair = MenuItem::with_id(app, ID_PAIR, pair_label(false), true, None::<&str>)?;
-    // Tanpa kait berbagi (WS-31) menu jeda nonaktif: sama dengan penjaga perintah berbagi.
+    // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
     let sharing = app.try_state::<Rt>().is_some_and(|rt| rt.sharing);
     let pause =
         CheckMenuItem::with_id(app, ID_PAUSE, "Jeda berbagi", sharing, false, None::<&str>)?;
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(prompt.ops(), ["show", "unminimize", "focus", "attention"]);
     }
 
-    /// C-1 (review-WS-40-ulang-2): kait prompt yang dipasang `runtime::start` memunculkan
+    /// kait prompt yang dipasang `runtime::start` memunculkan
     /// jendela lewat jalur nyata (`show_found` -> `raise`) dan meminta perhatian.
     #[test]
     fn prompt_hook_raises_the_found_window_and_asks_for_attention() {

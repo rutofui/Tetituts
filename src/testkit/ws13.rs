@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-13 (G-1): harness `Router` yang dipakai ulang (juga oleh
+//! Pembantu tes milik WS-13: harness `Router` yang dipakai ulang (juga oleh
 //! WS-30) dan matriks skenario deterministik di modul `router`.
 //!
 //! Modul MURNI (tanpa fitur `net`, tanpa `engine`/transport, tanpa jam atau

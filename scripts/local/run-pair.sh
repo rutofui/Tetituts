@@ -47,7 +47,7 @@ PK="$LOCAL_DIR/../../desktop/packaging"
 free_port() { python3 -I -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
 
 # track PID: catat pid + waktu mulainya (lstart) agar --stop tidak mengenai pid yang dipakai ulang.
-# LC_ALL=C TZ=UTC0: format lstart bergantung locale dan zona waktu; --start dan --stop dari terminal lain harus sama (C-1).
+# LC_ALL=C TZ=UTC0: format lstart bergantung locale dan zona waktu; --start dan --stop dari terminal lain harus sama.
 track() { echo "$1" >> "$STATE/pids"; LC_ALL=C TZ=UTC0 ps -p "$1" -o lstart= > "$STATE/lstart.$1"; }
 # ours PID: lstart sama dengan saat dicatat DAN command persis biner yang diluncurkan skrip (peka huruf;
 # sesi agent/cargo yang argumennya memuat jalur repo tidak cocok).
@@ -59,7 +59,7 @@ ours() {
 # re_esc TEKS: lolos-kan metakarakter ERE untuk pola pkill -f.
 re_esc() { printf '%s' "$1" | sed 's/[].[\*^$+?(){}|]/\\&/g'; }
 # kill_launched: profil a/b yang sudah diluncurkan (open -n) tetapi belum sempat di-track (verify gagal) tidak
-# dikenal stop_all (C-2). Pola berjangkar ^DEV_HOME(logis|fisik)/Tetituts.app/... + nama profil + spasi (C-3).
+# dikenal stop_all. Pola berjangkar ^DEV_HOME(logis|fisik)/Tetituts.app/... + nama profil + spasi.
 kill_launched() {
   [ -n "${NA:-}" ] || return 0
   _d=$(re_esc "$DEV_HOME"); _p=$(re_esc "$(cd "$DEV_HOME" 2>/dev/null && pwd -P || echo "$DEV_HOME")")
@@ -141,7 +141,7 @@ echo "$NA $NB" > "$STATE/names"
 PA=$(free_port); PB=$(free_port)
 [ "$PA" != "$PB" ] && [ "$PA" != 47391 ] && [ "$PB" != 47391 ] || die 1 "port bentrok"
 : > "$STATE/a.script"
-# TETITUTS_NO_DISCOVERY=1 (K-36/K-43): `open` biasa tidak meneruskan env shell; run-profile.sh meneruskan VAR=nilai lewat
+# TETITUTS_NO_DISCOVERY=1: `open` biasa tidak meneruskan env shell; run-profile.sh meneruskan VAR=nilai lewat
 # `open --env`. Build dev-hooks lalu tidak memanggil BrowseLan (tanpa mDNS browse dari UI). Gerbang H-1b di atas tetap berlaku.
 launch() { # nama port VAR=nilai...
   _n=$1; _p=$2; shift 2

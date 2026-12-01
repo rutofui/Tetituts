@@ -1,6 +1,6 @@
 //! Backend BLE Windows: WinRT lewat crate `windows` (Rust murni).
 //!
-//! Antarmuka ke `lib.rs` (kontrak WS-74 bagian 3): `Central` (browse/connect) dan `Peripheral`
+//! Antarmuka ke `lib.rs`: `Central` (browse/connect) dan `Peripheral`
 //! (advertise). Pesan = satu nilai karakteristik <= mtu.
 //!
 //! Penyederhanaan (disengaja, terdokumentasi):

@@ -304,7 +304,7 @@ test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () =>
   assert.equal(field(m, "name").value, "Sedang Mengetik");
 });
 
-// ---- WS-40/S3 (K-26): sakelar eksperimental + keterangan mulai ulang
+// ---- WS-40/S3: sakelar eksperimental + keterangan mulai ulang
 test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang; tersimpan lewat settings_set", async () => {
   const m = await open();
   for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);

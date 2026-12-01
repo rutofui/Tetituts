@@ -1,4 +1,4 @@
-//! Tes integrasi pairing: dua (atau lebih) engine nyata di loopback (WS-30 F2a).
+//! Tes integrasi pairing: dua (atau lebih) engine nyata di loopback.
 //! Harness: `tetituts::testkit::net` (`TestPeer`, `TcpRelay`, `MitmProxy`, `pair`).
 //! Tanpa sleep tetap: semua sinkronisasi lewat `wait_*`/`expect_*` (tenggat 10 s).
 #![cfg(feature = "net")]
@@ -248,7 +248,7 @@ fn mitm_transcript_shows_different_codes_and_rejection_trusts_nobody() {
 }
 
 /// Pairing yang berhenti sebelum `ConfirmAck` sampai ke pemrakarsa: host selesai,
-/// guest menyimpan entri `pending` (D-08). Mengembalikan peer, penerus (beku arah
+/// guest menyimpan entri `pending`. Mengembalikan peer, penerus (beku arah
 /// host -> guest), dan id.
 fn pending_guest() -> (TestPeer, TestPeer, TcpRelay) {
     let host = TestPeer::new("host");
@@ -384,7 +384,7 @@ fn controller_role_save_failure_rolls_back_the_trust_entry() {
     });
 }
 
-/// C-1 (D-14): probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
+/// probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
 /// tanpa perintah `ProbeTailscale`; selang digandakan selama Tailscale tidak berjalan.
 #[cfg(unix)]
 #[test]
@@ -401,7 +401,7 @@ fn tailscale_is_probed_at_start_and_periodically() {
         &cli,
         format!(
             // Mode dibaca SEBELUM hitungan dicatat: begitu `wait_runs(n)` melihat probe ke-n,
-            // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut (U-2).
+            // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut.
             "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\nif [ \"$m\" = jalan ]; then echo '{json}'; else exit 1; fi\n",
             mode.display(),
             count.display()
@@ -556,7 +556,7 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
     );
     wait_session(&a, &b);
 
-    // K-4/D-13: setelah resolusi Duplicate kait melihat satu sesi per peer dan tepat satu
+    // setelah resolusi Duplicate kait melihat satu sesi per peer dan tepat satu
     // sisi (klien TLS koneksi yang dipertahankan) menjadi pembuka kanal data. Sebelum
     // resolusi selesai bisa terlihat dua sesi sementara, jadi tunggu keadaan akhir
     // (satu koneksi tersisa sudah dipastikan di atas), lalu periksa predikatnya.
@@ -897,7 +897,7 @@ fn target_roster_hub_entry_follows_set_perms_on_the_hub() {
     );
 }
 
-/// R-1: `Roster` hanya diterima dari peer yang kita beri izin `control`; klaim
+/// `Roster` hanya diterima dari peer yang kita beri izin `control`; klaim
 /// `Hello.controller` saja tidak cukup. Setelah izin hub dicabut di tujuan, perubahan
 /// izin hub tidak lagi mengubah roster tujuan.
 #[test]

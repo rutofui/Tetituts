@@ -126,7 +126,7 @@ mod app {
         }
     }
 
-    /// Cap waktu host: jam monotonik sistem yang sama dengan log latensi engine (K-9).
+    /// Cap waktu host: jam monotonik sistem yang sama dengan log latensi engine.
     fn now_ns() -> u64 {
         tetituts::engine::control::host_monotonic_ns()
     }
@@ -772,6 +772,7 @@ mod app {
         handle
             .call(EngineCommand::Shutdown)
             .map_err(|e| format!("shutdown gagal: {}", e.code))?;
+        let _ = std::fs::remove_file(dir.join("dev-hooks-active.json"));
         Ok(())
     }
 

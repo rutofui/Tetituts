@@ -13,7 +13,7 @@
 //! 2. [`spawn_pump`]: thread "tetituts-sess" yang menguras `Receiver<Inbound>`
 //!    milik mux (WAJIB dikuras terus, lihat `link.rs` "Saluran masuk berbatas"),
 //!    menjalankan `SessionCore`, dan menerapkan `Action` lewat [`SessionHost`].
-//! 3. [`duplicate_verdict`]: aturan satu koneksi kendali per pasangan (D-06),
+//! 3. [`duplicate_verdict`]: aturan satu koneksi kendali per pasangan,
 //!    fungsi murni yang dipanggil aktor (`mod.rs`) saat koneksi tiba.
 //!
 //! # Yang BUKAN urusan berkas ini
@@ -51,7 +51,6 @@
 //! mendaftarkannya), dan hanya mengirim `Response`/`Input` setelah kita memberi
 //! `Grant` (aktor sudah mendaftarkannya). Frame yang tiba untuk peer yang belum
 //! atau tidak lagi terdaftar DIBUANG oleh thread penerima (bukan galat).
-#![allow(dead_code)]
 
 use crate::control_session::Frame;
 use crate::link::{Inbound, MuxHandle, KEEPALIVE_N_BASE};
@@ -80,7 +79,7 @@ pub(crate) struct HelloInfo {
     /// Peran pengendali (`settings.controller`).
     pub controller: bool,
     /// Daftar yang SAMA (isi dan urutan) dengan yang diberikan ke
-    /// `InputSink::set_monitors` (D-09).
+    /// `InputSink::set_monitors`.
     pub monitors: Vec<MonitorInfo>,
     /// Yang SAYA izinkan untuk peer ini (informasi UI lawan; penegakan lokal).
     pub perms: Perms,
@@ -232,6 +231,7 @@ impl SessionCore {
         }
     }
 
+    #[cfg(test)]
     pub fn is_ready(&self) -> bool {
         self.phase == Phase::Ready
     }
@@ -323,7 +323,7 @@ impl SessionCore {
     }
 }
 
-// ------------------------------------------------------------------ satu koneksi per pasangan (D-06)
+// ------------------------------------------------------------------ satu koneksi per pasangan
 
 /// Keterangan satu koneksi kendali untuk keputusan duplikat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,7 +344,7 @@ pub(crate) enum DuplicateVerdict {
     ReplaceStale,
 }
 
-/// D-06: dua koneksi kendali ke pasangan yang sama -> yang di-dial `DeviceId`
+/// dua koneksi kendali ke pasangan yang sama -> yang di-dial `DeviceId`
 /// lebih kecil dipertahankan. Kedua ujung menghitung sama persis karena
 /// masing-masing tahu siapa pendial tiap koneksi. Pendial yang sama (sambung
 /// ulang) -> `ReplaceStale`.
@@ -824,7 +824,7 @@ mod tests {
     enum Ev {
         Up(SessionUp),
         Ctl(DeviceId, u64, Frame),
-        Tgt(DeviceId, u64, Frame),
+        Tgt(Frame),
     }
 
     struct MockHost(Mutex<Sender<Ev>>);
@@ -838,9 +838,9 @@ mod tests {
                 let _ = self.0.lock().unwrap().send(Ev::Ctl(peer, gen, f));
             }
         }
-        fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem) {
+        fn to_target(&self, _peer: DeviceId, _gen: u64, item: LeaseItem) {
             if let LeaseItem::Frame(f) = item {
-                let _ = self.0.lock().unwrap().send(Ev::Tgt(peer, gen, f));
+                let _ = self.0.lock().unwrap().send(Ev::Tgt(f));
             }
         }
     }
@@ -920,7 +920,7 @@ mod tests {
             .unwrap();
         assert!(matches!(
             r.evs.recv_timeout(T).unwrap(),
-            Ev::Tgt(_, _, Frame::Response { .. })
+            Ev::Tgt(Frame::Response { .. })
         ));
         // Bye lawan: Closed(PeerBye) tepat sekali, thread berhenti.
         r.remote

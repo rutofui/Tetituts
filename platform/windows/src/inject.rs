@@ -1,17 +1,16 @@
-//! Injeksi input Windows (`SendInput`) sebagai `InputSink` (K-3). Disalin dari `WinInput`
+//! Injeksi input Windows (`SendInput`) sebagai `InputSink`. Disalin dari `WinInput`
 //! (`desktop/src/windows_input.rs`) dan disesuaikan dengan K-1/K-3/D-10: `MoveTo` absolut pada
 //! desktop virtual (`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK`; koordinat dihitung murni oleh
 //! `scroll::absolute_on_virtual_desktop` dari `set_monitors` + `monitors::physical()`; id/indeks tak
 //! dikenal = `Ok(())` + hitung), scroll 1/120 takik langsung, kontrol/tuts yang tidak ada di peta
-//! `Ok(())` + hitung (F-5; JANGAN `Err`), pengulangan tuts oleh `repeat::Driver` (D-10), galat
-//! `SendInput`/UIPI dilaporkan sebagai `Err` dispatch (T-5), `TAG` mengenali event hasil injeksi
+//! `Ok(())` + hitung (JANGAN `Err`), pengulangan tuts oleh `repeat::Driver`, galat
+//! `SendInput`/UIPI dilaporkan sebagai `Err` dispatch, `TAG` mengenali event hasil injeksi
 //! sendiri (dipakai capture). Modul ini hanya dikompilasi di Windows; terjemahan murninya diuji di
 //! `keymap`/`scroll`/`repeat`. Pemanggil mempersenjatai adaptor ini setelah otorisasi
 //! lokal, memvalidasi tiap input terhadap lease, dan mengulang pelepasan yang gagal sebelum lease baru.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `inject::Sink::arm() -> io::Result<Sink>`
+//! KONSTRUKTOR BEKU: `inject::Sink::arm() -> io::Result<Sink>`
 //! (impl `InputSink`; `PermissionDenied` bila desktop input tidak tersedia).
-//! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 use crate::keymap;
 use crate::monitor_layout::PhysicalMonitor;
@@ -191,7 +190,7 @@ impl InputSink for Sink {
                     self.post_checked(&events)?;
                 }
             }
-            // `monitor` = indeks ke daftar `set_monitors`; indeks/id tak dikenal bukan galat (F-5).
+            // `monitor` = indeks ke daftar `set_monitors`; indeks/id tak dikenal bukan galat.
             Input::MoveTo { monitor, x, y } => {
                 let id = self
                     .monitors

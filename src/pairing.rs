@@ -116,7 +116,7 @@ impl Pairing {
     }
 }
 
-/// Percobaan maksimum per jendela (D-08).
+/// Percobaan maksimum per jendela.
 pub const MAX_ATTEMPTS: u8 = 3;
 /// Sesi `pair/1` masuk serentak per jendela; lebih dari ini -> Abort Busy.
 pub const MAX_INBOUND_SESSIONS: usize = 8;
@@ -192,7 +192,7 @@ pub struct Progress {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// Ada kandidat menunggu keputusan lokal; jendela tidak dibuka ulang (F-8).
+    /// Ada kandidat menunggu keputusan lokal; jendela tidak dibuka ulang.
     CandidateWaiting,
 }
 
@@ -663,7 +663,7 @@ impl PairingWindow {
             let rejected =
                 abort.is_some_and(|a| a.remote && a.why == PairAbortReason::UserRejected);
             if rejected && matches!(self.state, WindowState::Open { .. }) {
-                // D-08: pairing ditolak pengguna (di sisi mana pun) menutup jendela.
+                // pairing ditolak pengguna (di sisi mana pun) menutup jendela.
                 self.close_window(CloseReason::Rejected);
             } else {
                 self.reset_slot();
@@ -676,7 +676,7 @@ impl PairingWindow {
 /// Pairing keluar (pemrakarsa), terikat pada satu koneksi keluar.
 ///
 /// Tidak memegang tenggat sendiri (menunggu `Nonce`, keputusan pengguna, dan
-/// `ConfirmAck` tidak dibatasi waktu di sini): pemanggil (WS-30) wajib menutup
+/// `ConfirmAck` tidak dibatasi waktu di sini): pemanggil wajib menutup
 /// koneksi pada tenggat jabat tangan/dialog lalu memanggil `disconnected`.
 pub struct OutboundPairing {
     sas: SasInitiator,
@@ -848,7 +848,7 @@ mod tests {
         }
     }
 
-    // ---- PairingWindow / OutboundPairing (D-08) ----
+    // ---- PairingWindow / OutboundPairing ----
 
     use crate::pair_sas::{encode_pair, PairAbortReason as Why};
     use crate::testkit::ws11::{connect, fake_cert, new_window, pump, start, window_cert, Conn};
@@ -953,7 +953,7 @@ mod tests {
         );
         assert_eq!(win.disconnected(c.id, t0), None);
         // Pemrakarsa menolak sebelum penjawab memutuskan: kandidat dilepas dan
-        // jendela tertutup `Rejected` (D-08: ditolak pengguna di sisi mana pun).
+        // jendela tertutup `Rejected` (ditolak pengguna di sisi mana pun).
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
         let abort = c.out.decide(false, t0).unwrap_err();
@@ -1177,7 +1177,7 @@ mod tests {
     #[test]
     fn disconnect_between_confirms_yields_pending_only_for_the_confirmed_side() {
         let t0 = Instant::now();
-        // D-08: `pending` hanya setelah confirm lokal DAN Confirm lawan diterima.
+        // `pending` hanya setelah confirm lokal DAN Confirm lawan diterima.
         // Pemrakarsa confirm (sampai), penjawab confirm (Confirm+Ack tak sampai), putus.
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
@@ -1205,7 +1205,7 @@ mod tests {
         assert_eq!(win.disconnected(c.id, t0), None);
         c.out.decide(true, t0).unwrap();
         assert_eq!(c.out.disconnected(), None);
-        // Keputusan ulang setelah confirm ditolak tanpa membuang sesi (R2 P-1).
+        // Keputusan ulang setelah confirm ditolak tanpa membuang sesi.
         let mut win = opened(t0);
         c = to_candidate(&mut win, 1, t0);
         let o = c.out.decide(true, t0).unwrap();

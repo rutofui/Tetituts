@@ -25,7 +25,7 @@ wayland = [
 [dependencies]
 tetituts = { path = "../..", default-features = false }
 
-# Dependensi OS (A-4): dideklarasikan sekarang agar manifest jarang berubah (WS-71/WS-72 mengisi
+# Dependensi OS: dideklarasikan sekarang agar manifest jarang berubah (WS-71/WS-72 mengisi
 # adaptor tanpa menyentuh Cargo.toml).
 [target.'cfg(target_os = "linux")'.dependencies]
 # X11 lewat RustConnection (Rust murni, tanpa libxcb).

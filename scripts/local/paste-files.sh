@@ -1,5 +1,5 @@
 #!/bin/sh
-# L-11: salin berkas dari `a` (clipboard memori, benih daftar berkas) -> `b` (bundel desktop, pasteboard sistem).
+# salin berkas dari `a` (clipboard memori, benih daftar berkas) -> `b` (bundel desktop, pasteboard sistem).
 usage() {
   cat <<'U'
 Pemakaian: paste-files.sh [--report [BERKAS]] [--check-prereqs]

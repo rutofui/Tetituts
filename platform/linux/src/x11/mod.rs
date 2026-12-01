@@ -5,13 +5,12 @@
 //! `capture.rs`, `clipboard.rs`, `monitors.rs` WAJIB `#[cfg(target_os = "linux")]` di berkas itu.
 //! Adaptor ber-API X11 lain (`inject`, `permissions`, `cursor`, `drag`) hanya dikompilasi di Linux.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::available() -> bool`,
+//! KONSTRUKTOR BEKU: `x11::available() -> bool`,
 //! `x11::adapters(opts: &AdapterOpts) -> io::Result<Adapters>`  (hanya Linux).
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 pub mod capture;
 // `clipboard` dan `monitors` punya bagian murni (daftar URI, penyusunan monitor) yang dites di host;
-// pemakaian x11rb di dalamnya WAJIB `#[cfg(target_os = "linux")]` di berkas itu (WS-71).
+// pemakaian x11rb di dalamnya WAJIB `#[cfg(target_os = "linux")]` di berkas itu.
 pub mod clipboard;
 pub mod held;
 pub mod keymap;

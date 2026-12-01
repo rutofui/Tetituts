@@ -1,5 +1,5 @@
 #!/bin/sh
-# L-10: bukti loopback transfer berkas = tes engine yang sudah ada, dipetakan ke sub-butir L-10.
+# bukti loopback transfer berkas = tes engine yang sudah ada, dipetakan ke sub-butir L-10.
 usage() {
   cat <<'U'
 Pemakaian: big-transfer.sh [--report [BERKAS]] [--skip-one-gib] [--list]

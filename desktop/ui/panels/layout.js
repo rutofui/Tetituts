@@ -51,7 +51,7 @@ export function mount(root, ctx) {
   const unplaced = h("section", {}, h("h3", { text: "Belum ditempatkan" }), tray);
   const routesHeading = h("h3", { text: "Tepi yang bisa dilewati kursor" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Rincian tata letak" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Seret layar atau gunakan tombol panah untuk menyusunnya. Rapatkan tepinya agar kursor bisa berpindah." });
+  const hint = h("p", { class: "layout-hint", text: "Susun layar sesuai posisi fisiknya, lalu pilih Terapkan. Kursor berpindah lewat bagian tepi yang disorot. Atur tata letak di setiap komputer yang Anda gunakan sebagai pengendali." });
   root.replaceChildren(
     h("h2", { text: "Tata letak monitor" }),
     hint, map,
