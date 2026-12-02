@@ -38,7 +38,7 @@
 //! `set_mode`; jalur turun-otomatis diamati lewat `Captured::ForceLocal`/`Chord` di kanal
 //! `start`. Keputusan murni (mesin mode, dekoder) diuji tanpa OS di `input_tests`.
 
-use crate::cursor::CursorGuard;
+use crate::cursor::{self, CursorGuard};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
 use std::collections::VecDeque;
@@ -402,18 +402,6 @@ enum Out {
     Chord,
 }
 
-/// Tuts modifier: (kode tuts virtual, bit perangkat `NX_DEVICE*KEYMASK`).
-const MOD_KEYS: [(i64, u64); 8] = [
-    (59, 0x1),    // Ctrl kiri
-    (56, 0x2),    // Shift kiri
-    (60, 0x4),    // Shift kanan
-    (55, 0x8),    // Cmd kiri
-    (54, 0x10),   // Cmd kanan
-    (58, 0x20),   // Option kiri
-    (61, 0x40),   // Option kanan
-    (62, 0x2000), // Ctrl kanan
-];
-
 fn mods_from_flags(flags: u64) -> ChordMods {
     ChordMods {
         ctrl: flags & keymap::FLAG_CTRL != 0,
@@ -511,6 +499,7 @@ impl Decoder {
                     out(Out::Chord);
                     return;
                 }
+                self.flags_changed(raw, out);
                 out(Out::Input(Input::Down(Ctl::Key(usage))));
             }
             11 => {
@@ -528,8 +517,8 @@ impl Decoder {
                 let button = match raw.kind {
                     1 | 2 => 1,
                     3 | 4 => 2,
-                    _ if raw.button_number == 2 => 3,
-                    _ => return, // tombol tambahan tidak dipetakan
+                    _ if (2..=4).contains(&raw.button_number) => raw.button_number as u16 + 1,
+                    _ => return,
                 };
                 out(Out::Input(if matches!(raw.kind, 1 | 3 | 25) {
                     Input::Down(Ctl::Button(button))
@@ -582,20 +571,43 @@ impl Decoder {
     /// nyata yang menjadi `Down`/`Up` (duplikat dibuang, event yang terlewat disinkronkan).
     /// Tuts yang menjadi sebab event dilaporkan lebih dulu. CapsLock/Fn tak dipetakan.
     fn flags_changed(&mut self, raw: &Raw, out: &mut dyn FnMut(Out)) {
-        let first = MOD_KEYS.iter().position(|&(code, _)| code == raw.keycode);
+        let mods = keymap::MODIFIERS;
+        let first = if raw.kind == 12 {
+            keymap::usage_for(raw.keycode)
+                .filter(|&usage| keymap::is_modifier(usage))
+                .map(|usage| usize::from(usage - 0xe0))
+        } else {
+            None
+        };
+        let mut reported = raw.flags;
+        for left in 0..4 {
+            let right = left + 4;
+            let (group, left_bit) = mods[left];
+            let (_, right_bit) = mods[right];
+            let sides = left_bit | right_bit;
+            if raw.flags & group != 0 && raw.flags & sides == 0 {
+                let held = self.held_mods & sides;
+                // Sistem bisa melaporkan bit umum saja. Pakai sisi dari tuts penyebab atau
+                // keadaan sebelumnya agar pintasan tetap menerima modifier sebelum hurufnya.
+                let inferred = match first.filter(|&i| i == left || i == right) {
+                    Some(i) if held != mods[i].1 => held ^ mods[i].1,
+                    _ if held != 0 => held,
+                    _ => left_bit,
+                };
+                reported |= inferred;
+            }
+        }
         let order = first
             .into_iter()
-            .chain((0..MOD_KEYS.len()).filter(|&i| Some(i) != first));
+            .chain((0..mods.len()).filter(|&i| Some(i) != first));
         for i in order {
-            let (code, bit) = MOD_KEYS[i];
-            let now_down = raw.flags & bit != 0;
+            let (_, bit) = mods[i];
+            let now_down = reported & bit != 0;
             if now_down == (self.held_mods & bit != 0) {
                 continue;
             }
             self.held_mods ^= bit;
-            let Some(usage) = keymap::usage_for(code) else {
-                continue;
-            };
+            let usage = 0xe0 + i as u16;
             out(Out::Input(if now_down {
                 Input::Down(Ctl::Key(usage))
             } else {
@@ -896,7 +908,21 @@ impl Tap {
         };
         let mask = kinds.iter().fold(0u64, |m, k| m | (1u64 << k));
         unsafe {
-            let port = CGEventTapCreate(1, 0, u32::from(!active), mask, callback, cb.cast());
+            const HID_TAP: u32 = 0;
+            const SESSION_TAP: u32 = 1;
+            // Tangkap pintasan sistem sedini mungkin. Beberapa konfigurasi izin hanya
+            // menyediakan tap sesi untuk aplikasi yang berjalan tanpa hak administrator.
+            let create = |location| {
+                CGEventTapCreate(location, 0, u32::from(!active), mask, callback, cb.cast())
+            };
+            let mut port = if active {
+                create(HID_TAP)
+            } else {
+                std::ptr::null_mut()
+            };
+            if port.is_null() {
+                port = create(SESSION_TAP);
+            }
             if port.is_null() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -954,6 +980,7 @@ struct Engine {
     cb: *mut Cb,
     tap: Option<Tap>,
     cursor: Option<CursorGuard>,
+    cursor_anchor: Option<(f64, f64)>,
     machine: Machine,
     /// Tap yang berlaku adalah tap ekor chord (aktif, menelan tuts chord saja).
     tail: bool,
@@ -981,6 +1008,7 @@ impl Engine {
     /// aktif dilepas. Tidak memasang tap pengganti.
     fn restore_local(&mut self) {
         self.cursor.take();
+        self.cursor_anchor = None;
         self.tap.take();
         self.tail = false;
         let cb = self.cb();
@@ -1029,11 +1057,18 @@ impl Engine {
             can_listen(),
         )?;
         let tap = Tap::install(self.cb, true)?;
-        let mut cursor = CursorGuard::freeze()?; // galat: `tap` baru dilepas, Observe utuh
-        let _ = cursor.hide(); // kosmetik (H4): kegagalan menyembunyikan tidak fatal
+        let anchor = cursor::position()?;
+        let mut cursor = CursorGuard::freeze().ok();
+        if let Some(guard) = &mut cursor {
+            let _ = guard.hide();
+        }
+        // Quartz bisa mengabaikan disosiasi kursor aplikasi latar. Jaga posisi aslinya
+        // lewat warp tanpa membuat event baru, dengan delta fisik tetap mengalir ke tujuan.
+        unsafe { CGSetLocalEventsSuppressionInterval(0.0) };
         self.swap(tap, true);
         self.tail = false;
-        self.cursor = Some(cursor);
+        self.cursor = cursor;
+        self.cursor_anchor = Some(anchor);
         let cb = self.cb();
         cb.decoder.end_swallow();
         cb.decoder.scroll_rem = (0, 0);
@@ -1142,6 +1177,13 @@ impl Engine {
                     return Outcome::Lost;
                 }
             }
+            if let Some((x, y)) = self.cursor_anchor {
+                if cursor::position()
+                    .is_ok_and(|(px, py)| (px - x).abs() >= 1.0 || (py - y).abs() >= 1.0)
+                {
+                    let _ = cursor::warp_cursor(x, y);
+                }
+            }
             if now.saturating_duration_since(last_slow) >= Duration::from_millis(250) {
                 last_slow = now;
                 if !self.slow_check() {
@@ -1209,6 +1251,7 @@ fn run(
         cb,
         tap: None,
         cursor: None,
+        cursor_anchor: None,
         machine: Machine::new(),
         tail: false,
     };
@@ -1513,7 +1556,7 @@ mod input_tests {
             run_decode(raw, &c, true, &mut dec),
             vec![Out::Input(Input::Down(Ctl::Button(3)))]
         );
-        for extra in [3, 4, 31, -1] {
+        for extra in [5, 31, -1] {
             raw.button_number = extra;
             assert!(run_decode(raw, &c, true, &mut dec).is_empty());
             raw.kind = 26;
@@ -1689,13 +1732,13 @@ mod input_tests {
             step(61, 0x2000 | 0x10 | 0x40),
             vec![Out::Input(Input::Down(Ctl::Key(0xe6)))]
         );
-        // Event yang terlewat disinkronkan: tuts penyebab dulu, sisanya menurut urutan MOD_KEYS.
+        // Event yang terlewat disinkronkan: tuts penyebab dulu, sisanya menurut urutan HID.
         assert_eq!(
             step(54, 0),
             vec![
                 Out::Input(Input::Up(Ctl::Key(0xe7))),
-                Out::Input(Input::Up(Ctl::Key(0xe6))),
                 Out::Input(Input::Up(Ctl::Key(0xe4))),
+                Out::Input(Input::Up(Ctl::Key(0xe6))),
             ]
         );
     }
@@ -1709,6 +1752,29 @@ mod input_tests {
         assert!(run_decode(flags_ev(63, 1 << 23), &c, false, &mut dec).is_empty());
         assert!(run_decode(flags_ev(9999, 0), &c, false, &mut dec).is_empty());
         assert_eq!(dec.held_mods, 0);
+    }
+
+    #[test]
+    fn input_screenshot_shortcut_recovers_modifier_flags_before_key() {
+        let mut decoder = Decoder::default();
+        let chord = Chord::default();
+        assert_eq!(
+            run_decode(flags_ev(60, keymap::FLAG_SHIFT), &chord, true, &mut decoder),
+            vec![Out::Input(Input::Down(Ctl::Key(0xe5)))]
+        );
+        // A Command flagsChanged event was missed. The key event carries the aggregate flags.
+        assert_eq!(
+            run_decode(
+                key(10, 21, keymap::FLAG_SHIFT | keymap::FLAG_META),
+                &chord,
+                true,
+                &mut decoder,
+            ),
+            vec![
+                Out::Input(Input::Down(Ctl::Key(0xe3))),
+                Out::Input(Input::Down(Ctl::Key(0x21))),
+            ]
+        );
     }
 
     #[test]
@@ -1736,8 +1802,8 @@ mod input_tests {
         );
         for flags in [CHORD_FLAGS | keymap::FLAG_META, keymap::FLAG_CTRL] {
             let out = run_decode(key(10, 53, flags), &c, true, &mut dec);
-            assert_eq!(out.len(), 1);
-            assert_ne!(out, vec![Out::Chord]);
+            assert!(!out.contains(&Out::Chord));
+            assert_eq!(out.last(), Some(&Out::Input(Input::Down(Ctl::Key(0x29)))));
         }
         // Chord kustom (Cmd+Q) menggantikan bawaan.
         let custom = Chord {
@@ -2239,14 +2305,19 @@ mod input_tests {
                 "tombol {button}"
             );
         }
-        // Down/Up tombol ekstra tetap diabaikan.
-        for kind in [25, 26] {
+        for (kind, input) in [
+            (25, Input::Down(Ctl::Button(4))),
+            (26, Input::Up(Ctl::Button(4))),
+        ] {
             let ev = Raw {
                 kind,
                 button_number: 3,
                 ..Raw::default()
             };
-            assert!(run_decode(ev, &c, true, &mut Decoder::default()).is_empty());
+            assert_eq!(
+                run_decode(ev, &c, true, &mut Decoder::default()),
+                vec![Out::Input(input)]
+            );
         }
     }
 

@@ -95,6 +95,7 @@ extern "C" {
         ...
     ) -> Event;
     fn CGEventGetLocation(event: Event) -> Point;
+    fn CGEventGetFlags(event: Event) -> u64;
     fn CGEventGetIntegerValueField(event: Event, field: u32) -> i64;
     fn CGEventSetIntegerValueField(event: Event, field: u32, value: i64);
     fn CGEventSetFlags(event: Event, flags: u64);
@@ -437,10 +438,10 @@ fn move_kind(held: &BTreeSet<Control>) -> (u32, u32) {
         (6, 0) // leftMouseDragged
     } else if held.contains(&Control::Button(2)) {
         (7, 1) // rightMouseDragged
-    } else if held.contains(&Control::Button(3)) {
-        (27, 2) // otherMouseDragged
     } else {
-        (5, 0) // mouseMoved
+        (3..=5)
+            .find(|&button| held.contains(&Control::Button(button)))
+            .map_or((5, 0), |button| (27, u32::from(button - 1)))
     }
 }
 
@@ -529,7 +530,12 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
             return Err(io::Error::other("pembuatan event Quartz gagal"));
         }
         CGEventSetIntegerValueField(event, F_USER_DATA, TAG);
-        CGEventSetFlags(event, flags);
+        let modifier_mask = keymap::MODIFIERS
+            .iter()
+            .fold(0, |mask, (group, bit)| mask | group | bit);
+        // Pertahankan flag bawaan event seperti keypad, tetapi gunakan modifier sesi
+        // jarak jauh untuk bit umum dan sisi fisiknya.
+        CGEventSetFlags(event, (CGEventGetFlags(event) & !modifier_mask) | flags);
         CGEventPost(0, event);
         CFRelease(event);
     }
@@ -956,7 +962,7 @@ mod input_tests {
             Action::Unsupported
         );
         assert_eq!(
-            tr(Input::Down(Control::Button(4)), &[]),
+            tr(Input::Down(Control::Button(6)), &[]),
             Action::Unsupported
         );
         // Up tanpa Down milik kita: tidak ada efek, tidak dihitung.
@@ -1366,7 +1372,7 @@ mod input_tests {
         s.dispatch(Input::Up(Control::Key(0xffff))).unwrap(); // Up tanpa Down: Noop
         s.dispatch(Input::Down(Control::Key(0x32))).unwrap(); // non-US #
         s.dispatch(Input::Down(Control::Key(0x32))).unwrap();
-        s.dispatch(Input::Down(Control::Button(4))).unwrap();
+        s.dispatch(Input::Down(Control::Button(6))).unwrap();
         assert_eq!(s.unmapped_usages(), vec![0x32, 0xffff]);
         assert_eq!(s.unsupported_count(), 4);
         assert!(!s.cleanup_pending());
@@ -1404,7 +1410,7 @@ mod input_tests {
                 down: true,
                 autorepeat: true
             }
-            && *f == keymap::FLAG_SHIFT));
+            && *f == (keymap::FLAG_SHIFT | 0x2)));
         // Setelah Up, tidak ada event lagi (Up adalah event terakhir untuk tuts itu).
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(specs(&log).len(), after_up);

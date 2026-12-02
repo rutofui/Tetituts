@@ -14,9 +14,8 @@
 //! - `Observe`: semua event diteruskan (`CallNextHookEx`); posisi/tombol/roda dilaporkan, tuts tidak.
 //! - `Suppress`: event non-`TAG` ditelan (nilai kembali 1). Kursor dijangkarkan di pusat monitor di
 //!   bawah kursor (`SetCursorPos`) dan disembunyikan; delta = `pt` hook - jangkar, karena event gerak
-//!   ditelan sehingga kursor tidak pernah bergerak [?]. Bila gerak menyimpang, kursor diatur ulang ke
-//!   jangkar pada tick berikutnya (25 ms). Ini delta BERAKSELERASI (Raw Input tak dipakai: butuh fitur
-//!   `windows-sys` `Win32_UI_Input` yang belum dideklarasikan); selisih T-3 diterima.
+//!   ditelan. Raw Input memberi delta fisik bila tersedia, dengan delta hook sebagai cadangan.
+//!   Posisi kursor diperiksa dan dikembalikan ke jangkar pada setiap tick (25 ms).
 //! - Event hasil injeksi sendiri (`dwExtraInfo == inject::TAG`) selalu lolos dan tak dilaporkan.
 //!   Event injeksi proses lain (`LLKHF_INJECTED`/`LLMHF_INJECTED`) diperlakukan sebagai input biasa
 //!   (kecocokan-port.md hanya menetapkan pengecualian `TAG`).
@@ -78,6 +77,8 @@ const _: () = {
     assert!(chord_state::WM_RBUTTONUP == w::WM_RBUTTONUP);
     assert!(chord_state::WM_MBUTTONDOWN == w::WM_MBUTTONDOWN);
     assert!(chord_state::WM_MBUTTONUP == w::WM_MBUTTONUP);
+    assert!(chord_state::WM_XBUTTONDOWN == w::WM_XBUTTONDOWN);
+    assert!(chord_state::WM_XBUTTONUP == w::WM_XBUTTONUP);
     assert!(chord_state::WM_MOUSEWHEEL == w::WM_MOUSEWHEEL);
     assert!(chord_state::WM_MOUSEHWHEEL == w::WM_MOUSEHWHEEL);
 };
@@ -144,7 +145,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     if code == HC_ACTION && lparam != 0 {
         // SAFETY: untuk `HC_ACTION` lparam menunjuk `KBDLLHOOKSTRUCT` valid selama callback.
         let h = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let ev = translate_key(h.scanCode, h.flags, h.dwExtraInfo, inject::TAG);
+        let ev = translate_key(h.vkCode, h.scanCode, h.flags, h.dwExtraInfo, inject::TAG);
         if !ev.tagged && h.scanCode == 0x21d && (h.flags & chord_state::LLKHF_UP) != 0 {
             with_ctx(|c| c.core.clear_local_lctrl());
         }
@@ -495,19 +496,19 @@ impl Engine {
             let _ = ctx(|c| c.core.set_monitors(m));
         }
         let now = Instant::now();
-        let Ok((gone, drift)) = ctx(|c| {
+        let Ok((gone, anchor)) = ctx(|c| {
             c.core.tick(now);
             if c.core.take_restore() {
                 c.cursor.take();
             }
-            (c.core.consumer_gone(), c.core.take_drift())
+            (c.core.consumer_gone(), c.core.suppress_anchor())
         }) else {
             return true;
         };
         if gone {
             return false;
         }
-        if let Some((x, y)) = drift {
+        if let Some((x, y)) = anchor {
             if cursor::position_physical().is_ok_and(|p| p != (x, y)) {
                 let _ = cursor::warp_physical(x, y); // atur ulang hanya bila kursor benar-benar bergeser
             }

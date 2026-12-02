@@ -14,6 +14,18 @@ pub const FLAG_CTRL: u64 = 1 << 18;
 pub const FLAG_ALT: u64 = 1 << 19;
 pub const FLAG_META: u64 = 1 << 20;
 
+/// `CGEventFlags` umum dan bit `NX_DEVICE*KEYMASK` menurut urutan HID 0xe0..=0xe7.
+pub(crate) const MODIFIERS: [(u64, u64); 8] = [
+    (FLAG_CTRL, 0x1),
+    (FLAG_SHIFT, 0x2),
+    (FLAG_ALT, 0x20),
+    (FLAG_META, 0x8),
+    (FLAG_CTRL, 0x2000),
+    (FLAG_SHIFT, 0x4),
+    (FLAG_ALT, 0x40),
+    (FLAG_META, 0x10),
+];
+
 /// HID usage -> kode tuts virtual macOS; `None` bila tidak dipetakan.
 ///
 /// Batasan injeksi: Mute/Volume (0x7f..=0x81) dan tuts media lain pada sebagian sistem
@@ -91,27 +103,19 @@ pub fn is_modifier(usage: u16) -> bool {
 
 /// Bit modifier `CGEventFlags` untuk himpunan tuts modifier yang tertahan.
 pub fn modifier_flags(held: &BTreeSet<u16>) -> u64 {
-    [
-        (0xe0, FLAG_CTRL),
-        (0xe1, FLAG_SHIFT),
-        (0xe2, FLAG_ALT),
-        (0xe3, FLAG_META),
-        (0xe4, FLAG_CTRL),
-        (0xe5, FLAG_SHIFT),
-        (0xe6, FLAG_ALT),
-        (0xe7, FLAG_META),
-    ]
-    .into_iter()
-    .filter(|(key, _)| held.contains(key))
-    .fold(0, |flags, (_, flag)| flags | flag)
+    MODIFIERS
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| held.contains(&(0xe0 + *i as u16)))
+        .fold(0, |flags, (_, (group, bit))| flags | group | bit)
 }
 
-/// Tombol mouse K-1 (1 kiri, 2 kanan, 3 tengah) -> `(tombol CG, jenis down, jenis up)`.
+/// Tombol mouse K-1 -> `(tombol CG, jenis down, jenis up)`.
 pub fn mouse_button(button: u16) -> Option<(u32, u32, u32)> {
     match button {
         1 => Some((0, 1, 2)),
         2 => Some((1, 3, 4)),
-        3 => Some((2, 25, 26)),
+        3..=5 => Some((u32::from(button - 1), 25, 26)),
         _ => None,
     }
 }
@@ -126,13 +130,14 @@ mod input_tests {
         assert_eq!(keycode(0xe7), Some(54));
         assert_eq!(keycode(0xffff), None);
         assert_eq!(keycode(0x32), None);
-        assert_eq!(mouse_button(4), None);
+        assert_eq!(mouse_button(6), None);
         assert_eq!(mouse_button(0), None);
         assert_eq!(mouse_button(3), Some((2, 25, 26)));
-        assert_eq!(modifier_flags(&BTreeSet::from([0xe1])), 1 << 17);
+        assert_eq!(mouse_button(5), Some((4, 25, 26)));
+        assert_eq!(modifier_flags(&BTreeSet::from([0xe1])), FLAG_SHIFT | 0x2);
         assert_eq!(
             modifier_flags(&BTreeSet::from([0xe0, 0xe5])),
-            FLAG_CTRL | FLAG_SHIFT
+            FLAG_CTRL | FLAG_SHIFT | 0x1 | 0x4
         );
     }
 

@@ -91,6 +91,8 @@ pub(crate) const WM_RBUTTONUP: u32 = 0x0205;
 pub(crate) const WM_MBUTTONDOWN: u32 = 0x0207;
 pub(crate) const WM_MBUTTONUP: u32 = 0x0208;
 pub(crate) const WM_MOUSEWHEEL: u32 = 0x020a;
+pub(crate) const WM_XBUTTONDOWN: u32 = 0x020b;
+pub(crate) const WM_XBUTTONUP: u32 = 0x020c;
 pub(crate) const WM_MOUSEHWHEEL: u32 = 0x020e;
 
 /// Event keyboard hook yang sudah diterjemahkan. `usage` = HID usage; `None` = tuts tak
@@ -105,14 +107,14 @@ pub(crate) struct KeyEv {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MouseKind {
     Move(i32, i32),
-    /// Tombol 1 kiri, 2 kanan, 3 tengah.
+    /// Tombol 1 kiri, 2 kanan, 3 tengah, 4 dan 5 tombol tambahan.
     Button(u8, bool),
     /// Satuan 1/120 takik, positif = kiri/atas.
     Wheel {
         dx: i32,
         dy: i32,
     },
-    /// Tombol tambahan (XBUTTON) dan pesan lain: tak dilaporkan.
+    /// Pesan lain tidak diteruskan.
     Other,
 }
 
@@ -129,21 +131,19 @@ pub(crate) fn usage_for_scan(scan: u16) -> Option<u16> {
 }
 
 /// `scan`/`flags` dari `KBDLLHOOKSTRUCT`. Scan > 0xff (mis. Ctrl palsu AltGr 0x21d) tidak dipetakan.
-pub(crate) fn translate_key(scan: u32, flags: u32, extra: usize, tag: usize) -> KeyEv {
+pub(crate) fn translate_key(vk: u32, scan: u32, flags: u32, extra: usize, tag: usize) -> KeyEv {
     let extended = flags & LLKHF_EXTENDED != 0;
-    let usage = u16::try_from(scan)
-        .ok()
-        .filter(|s| *s <= 0xff)
-        .and_then(|s| {
-            let full = if extended { 0xe000 | s } else { s };
-            // NumLock tiba sebagai 0xe045 atau 0x45; Right Shift kadang 0xe036.
-            let norm = match full {
-                0x45 => 0xe045,
-                0xe036 => 0x36,
-                other => other,
-            };
-            usage_for_scan(norm)
-        });
+    let usage = crate::keymap::usage_for_virtual_key(vk).or_else(|| {
+        let scan = u16::from(u8::try_from(scan).ok()?);
+        let full = if extended { 0xe000 | scan } else { scan };
+        // NumLock tiba sebagai 0xe045 atau 0x45; Right Shift kadang 0xe036.
+        let normal = match full {
+            0x45 => 0xe045,
+            0xe036 => 0x36,
+            other => other,
+        };
+        usage_for_scan(normal)
+    });
     KeyEv {
         usage,
         down: flags & LLKHF_UP == 0,
@@ -169,6 +169,11 @@ pub(crate) fn translate_mouse(
         WM_RBUTTONUP => MouseKind::Button(2, false),
         WM_MBUTTONDOWN => MouseKind::Button(3, true),
         WM_MBUTTONUP => MouseKind::Button(3, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => match mouse_data >> 16 {
+            1 => MouseKind::Button(4, msg == WM_XBUTTONDOWN),
+            2 => MouseKind::Button(5, msg == WM_XBUTTONDOWN),
+            _ => MouseKind::Other,
+        },
         WM_MOUSEWHEEL => MouseKind::Wheel { dx: 0, dy: wheel },
         // Windows: positif = kanan; K-1: positif = kiri.
         WM_MOUSEHWHEEL => MouseKind::Wheel {
@@ -439,10 +444,9 @@ pub(crate) struct Core {
     mode: CaptureMode,
     since: Option<Instant>,
     keys: [Held; 256],
-    buttons: [Held; 4],
+    buttons: [Held; 6],
     anchor: (i32, i32),
     suppress_from: Option<(i32, i32)>,
-    drift: bool,
     raw_input: bool,
     last_raw_at: Option<Instant>,
     last_pt: Option<(i32, i32)>,
@@ -467,10 +471,9 @@ impl Core {
             mode: CaptureMode::Observe,
             since: None,
             keys: [Held::None; 256],
-            buttons: [Held::None; 4],
+            buttons: [Held::None; 6],
             anchor: (0, 0),
             suppress_from: None,
-            drift: false,
             raw_input: false,
             last_raw_at: None,
             last_pt: None,
@@ -519,7 +522,6 @@ impl Core {
             if !inside {
                 if let Some(new_anchor) = center_of(&self.monitors, self.anchor) {
                     self.anchor = new_anchor;
-                    self.drift = true;
                 }
             }
         }
@@ -548,10 +550,9 @@ impl Core {
         std::mem::take(&mut self.restore)
     }
 
-    /// Pusat `Suppress` bila gerak lokal menyimpang darinya sejak pemanggilan terakhir.
-    pub(crate) fn take_drift(&mut self) -> Option<(i32, i32)> {
-        (self.mode == CaptureMode::Suppress && std::mem::take(&mut self.drift))
-            .then_some(self.anchor)
+    /// Posisi kursor lokal yang harus dipertahankan selama `Suppress`.
+    pub(crate) fn suppress_anchor(&self) -> Option<(i32, i32)> {
+        (self.mode == CaptureMode::Suppress).then_some(self.anchor)
     }
 
     /// Sinkronkan modifier tertahan dari OS (bit i = usage `0xe0 + i`): modifier fisik yang tak
@@ -593,7 +594,6 @@ impl Core {
         self.since = None;
         self.last_pt = None;
         self.suppress_from = None;
-        self.drift = false;
         self.motion_rem = (0, 0);
         self.restore = true;
         let any = self
@@ -613,7 +613,6 @@ impl Core {
         self.since = Some(now);
         self.anchor = anchor;
         self.suppress_from = None;
-        self.drift = false;
         self.motion_rem = (0, 0);
         self.last_pt = None;
         self.tail_until = None;
@@ -744,11 +743,6 @@ impl Core {
             MouseKind::Move(x, y) => {
                 if suppress {
                     if self.using_raw_motion(now) {
-                        if (x.saturating_sub(self.anchor.0)).abs() > 16
-                            || (y.saturating_sub(self.anchor.1)).abs() > 16
-                        {
-                            self.drift = true;
-                        }
                         return true;
                     }
                     // Tolak event basi yang masih di antrean tepi tepat sebelum SetCursorPos berlaku.
@@ -771,7 +765,6 @@ impl Core {
                         y.saturating_sub(self.anchor.1),
                     );
                     if (dx, dy) != (0, 0) {
-                        self.drift = true;
                         let (lx, ly) = self.scaled_motion(dx, dy, self.anchor);
                         if (lx, ly) != (0, 0) {
                             self.pump.motion(lx, ly, now);
@@ -800,7 +793,7 @@ impl Core {
                 false
             }
             MouseKind::Button(n, down) => {
-                let b = usize::from(n.min(3));
+                let b = usize::from(n);
                 if down {
                     if self.buttons[b] != Held::None {
                         if !suppress && self.buttons[b] == Held::Captured {
@@ -1009,7 +1002,7 @@ mod tests {
 
     #[test]
     fn translate_key_maps_scan_codes_and_flags() {
-        let k = |scan, flags, extra| translate_key(scan, flags, extra, TAG);
+        let k = |scan, flags, extra| translate_key(0, scan, flags, extra, TAG);
         assert_eq!(k(0x1e, 0, 0).usage, Some(0x04)); // A
         assert!(k(0x1e, 0, 0).down);
         assert!(!k(0x1e, LLKHF_UP, 0).down);
@@ -1021,6 +1014,9 @@ mod tests {
         assert_eq!(k(0x7e, 0, 0).usage, None);
         assert!(k(0x1e, 0, TAG).tagged);
         assert!(!k(0x1e, 0, 0).tagged);
+        for scan in [0x37, 0x54] {
+            assert_eq!(translate_key(0x2c, scan, 0, 0, TAG).usage, Some(0x46));
+        }
     }
 
     #[test]
@@ -1039,7 +1035,8 @@ mod tests {
         assert_eq!(m(WM_LBUTTONDOWN, 0, 0).kind, MouseKind::Button(1, true));
         assert_eq!(m(WM_RBUTTONUP, 0, 0).kind, MouseKind::Button(2, false));
         assert_eq!(m(WM_MBUTTONDOWN, 0, 0).kind, MouseKind::Button(3, true));
-        assert_eq!(m(0x020b, 1 << 16, 0).kind, MouseKind::Other); // XBUTTON1
+        assert_eq!(m(WM_XBUTTONDOWN, 1 << 16, 0).kind, MouseKind::Button(4, true));
+        assert_eq!(m(WM_XBUTTONUP, 2 << 16, 0).kind, MouseKind::Button(5, false));
         let up = 120u32 << 16;
         let down = u32::from((-120i16) as u16) << 16;
         assert_eq!(
@@ -1365,14 +1362,14 @@ mod tests {
     }
 
     #[test]
-    fn suppress_motion_is_delta_from_anchor_and_requests_recentering() {
+    fn suppress_motion_is_delta_from_anchor_and_keeps_it_until_release() {
         let (mut c, rx, _, t) = core(64);
+        assert_eq!(c.suppress_anchor(), None);
         c.enter_suppress(t, (500, 500));
+        assert_eq!(c.suppress_anchor(), Some((500, 500)));
         assert!(c.mouse(mev(MouseKind::Move(507, 496)), t));
-        assert_eq!(c.take_drift(), Some((500, 500)));
-        assert_eq!(c.take_drift(), None);
         assert!(c.mouse(mev(MouseKind::Move(500, 500)), t)); // sudah di jangkar: delta nol
-        assert_eq!(c.take_drift(), None);
+        assert_eq!(c.suppress_anchor(), Some((500, 500)));
         assert_eq!(inputs(&drain(&rx)), vec![Input::Motion { dx: 7, dy: -4 }]);
         // Pointer tidak dikirim dalam Suppress
         c.set_monitors(vec![mon("a", 0, 0, 1920, 1080, true)]);
@@ -1380,6 +1377,8 @@ mod tests {
         assert!(!drain(&rx)
             .iter()
             .any(|c| matches!(c, Captured::Pointer { .. })));
+        c.enter_observe(t);
+        assert_eq!(c.suppress_anchor(), None);
     }
 
     #[test]

@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 
 /// Penanda `dwExtraInfo` pada event hasil injeksi sendiri; capture mengenalinya lewat nilai ini.
@@ -351,11 +351,13 @@ fn scroll_events(dx: i32, dy: i32) -> Vec<INPUT> {
 fn control_event(control: Control, release: bool) -> Option<INPUT> {
     match control {
         Control::Key(usage) => {
-            let (scan, extended) = keymap::split(keymap::scan_code(usage)?);
-            let mut flags = KEYEVENTF_SCANCODE;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
+            let (vk, scan, mut flags) = if let Some(vk) = keymap::virtual_key(usage) {
+                (vk, 0, 0)
+            } else {
+                let (scan, extended) = keymap::split(keymap::scan_code(usage)?);
+                let flags = KEYEVENTF_SCANCODE | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                (0, scan, flags)
+            };
             if release {
                 flags |= KEYEVENTF_KEYUP;
             }
@@ -363,7 +365,7 @@ fn control_event(control: Control, release: bool) -> Option<INPUT> {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: 0,
+                        wVk: vk,
                         wScan: scan,
                         dwFlags: flags,
                         time: 0,
@@ -373,13 +375,14 @@ fn control_event(control: Control, release: bool) -> Option<INPUT> {
             })
         }
         Control::Button(button) => {
-            let (down, up) = match button {
-                1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                2 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                3 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            let (down, up, data) = match button {
+                1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                2 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                3 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                4 | 5 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(button - 3)),
                 _ => return None,
             };
-            Some(mouse(0, 0, 0, if release { up } else { down }))
+            Some(mouse(0, 0, data, if release { up } else { down }))
         }
     }
 }
@@ -419,7 +422,12 @@ mod tests {
             KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE
         );
         assert_eq!(key.dwExtraInfo, TAG);
-        assert!(control_event(Control::Key(0x46), false).is_none());
+        let snapshot = unsafe { control_event(Control::Key(0x46), true).unwrap().Anonymous.ki };
+        assert_eq!(snapshot.wVk, 0x2c);
+        assert_eq!(snapshot.dwFlags, KEYEVENTF_KEYUP);
+        let xbutton = unsafe { control_event(Control::Button(4), false).unwrap().Anonymous.mi };
+        assert_eq!(xbutton.dwFlags, MOUSEEVENTF_XDOWN);
+        assert_eq!(xbutton.mouseData, 1);
         assert!(control_event(Control::Button(9), false).is_none());
         // Up tanpa Down tidak mengirim apa pun dan tidak galat
         assert!(sink().dispatch(Input::Up(Control::Key(0xe4))).is_ok());
@@ -428,7 +436,7 @@ mod tests {
     #[test]
     fn unmapped_controls_and_moveto_are_ok_and_counted() {
         let mut s = sink();
-        assert!(s.dispatch(Input::Down(Control::Key(0x46))).is_ok());
+        assert!(s.dispatch(Input::Down(Control::Key(0xffff))).is_ok());
         assert!(s.dispatch(Input::Down(Control::Button(9))).is_ok());
         assert!(s
             .dispatch(Input::MoveTo {
