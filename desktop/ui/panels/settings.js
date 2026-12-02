@@ -1,4 +1,5 @@
 import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
+import { EVENTS } from "../lib/ipc.js";
 import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "./connect.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
@@ -55,6 +56,8 @@ export function mount(root, ctx) {
   let latest = null; // Settings terbaru dari backend (settings_get / state.settings); dasar collect()
   const touched = new Set(); // nama kontrol yang disunting pengguna; tidak ditimpa refill
   let saving = false;
+  let picking = false;
+  let installing = false;
   let support = ctx.state?.get?.()?.support;
 
   // ---- DOM ----
@@ -122,6 +125,9 @@ export function mount(root, ctx) {
   for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
 
   const updates = group("Pembaruan aplikasi");
+  updates.setAttribute("data-app-updates", "");
+  updates.setAttribute("tabindex", "-1");
+  updates.setAttribute("aria-label", "Pembaruan aplikasi");
   updates.hidden = true;
   const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
   const autoUpdate = el("input", { type: "checkbox", id: "settings-auto-update", disabled: "" });
@@ -129,7 +135,12 @@ export function mount(root, ctx) {
   autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Pasang pembaruan otomatis saat aplikasi dibuka"), autoUpdate);
   const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Periksa pembaruan");
   const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
-  updates.append(appVersion, autoUpdateRow, updateButton, updateStatus);
+  const progress = el("progress", { max: "100", "aria-label": "Progres unduhan pembaruan" });
+  const percent = el("span", { "aria-hidden": "true" });
+  const updateProgress = el("div", { class: "settings-update-progress" });
+  updateProgress.hidden = true;
+  updateProgress.append(progress, percent);
+  updates.append(appVersion, autoUpdateRow, updateButton, updateStatus, updateProgress);
 
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const dirtyNote = el("span", { class: "settings-hint", "data-role": "dirty-note", id: "settings-dirty-note" }, "Ada perubahan yang belum disimpan.");
@@ -258,6 +269,7 @@ export function mount(root, ctx) {
       node.textContent = labels[k] ?? "";
       node.hidden = !labels[k];
     }
+    if (installing) return;
     // sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
     // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
     const inert = {
@@ -275,7 +287,7 @@ export function mount(root, ctx) {
 
   // ---- aksi ----
   async function doSave() {
-    if (saving) return;
+    if (saving || installing) return;
     clearErrors();
     if (!latest) { formErr.textContent = "Tunggu sampai pengaturan selesai dimuat."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
@@ -313,9 +325,18 @@ export function mount(root, ctx) {
   }
 
   async function doPick() {
+    if (picking || installing) return;
+    picking = true;
     clearErrors();
     let r;
-    try { r = await ctx.ipc.invoke("pick_receive_dir"); } catch (e) { if (alive) formErr.textContent = `Gagal memilih folder: ${errText(e)}`; return; }
+    try {
+      r = await ctx.ipc.invoke("pick_receive_dir");
+    } catch (e) {
+      if (alive) formErr.textContent = `Gagal memilih folder: ${errText(e)}`;
+      return;
+    } finally {
+      picking = false;
+    }
     if (!alive || !r || typeof r.path !== "string" || !r.path) return; // batal = tidak berubah
     draftDir = r.path;
     draftDirLabel = r.label ?? "";
@@ -327,35 +348,100 @@ export function mount(root, ctx) {
   }
 
   let availableVersion = null;
-  async function doUpdate(automatic = false) {
-    if (updateButton.hasAttribute("disabled")) return;
-    let installing = false;
+  let checkingOrInstalling = false;
+  let updateNotice = 0;
+  const announceUpdate = (message) => {
+    if (root.hidden) {
+      updateNotice = ctx.notify?.(message, {
+        panel: "settings", label: "Lihat pembaruan", update: true, ifIdle: true,
+      });
+    }
+  };
+
+  const stopProgress = ctx.ipc.listen?.(EVENTS.app_update_progress, (event) => {
+    if (!alive || !installing || updateProgress.hidden) return;
+    if (event?.phase === "installing") {
+      updateStatus.textContent = `Memasang versi ${availableVersion}…`;
+      updateProgress.hidden = true;
+      return;
+    }
+    const { downloaded, total } = event ?? {};
+    if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded) && downloaded >= 0) {
+      const value = Math.min(100, Math.floor(downloaded / total * 100));
+      progress.setAttribute("value", String(value));
+      percent.textContent = `${value}%`;
+    }
+  });
+  if (stopProgress) cleanups.push(stopProgress);
+
+  async function doUpdate(onLaunch = false) {
+    if (checkingOrInstalling) return;
+    checkingOrInstalling = true;
     let restarting = false;
-    updateButton.setAttribute("disabled", "");
+    let locked = [];
+    updateButton.setAttribute("aria-disabled", "true");
     try {
       if (!availableVersion) {
         updateStatus.textContent = "Memeriksa pembaruan…";
         availableVersion = await ctx.ipc.invoke("app_update_check");
+        if (!alive) return;
         updateStatus.textContent = availableVersion
           ? `Versi ${availableVersion} tersedia. Tetituts akan dimulai ulang setelah pemasangan.`
           : "Tetituts sudah menggunakan versi terbaru.";
-        if (!automatic || !autoUpdate.checked || !availableVersion || !alive) return;
+        ctx.update_available?.(availableVersion);
+        if (!availableVersion || !onLaunch || !autoUpdate.checked) {
+          if (availableVersion && onLaunch) announceUpdate(`Pembaruan Tetituts ${availableVersion} tersedia.`);
+          return;
+        }
       }
-      if (saving || hasChanges()) {
-        updateStatus.textContent = "Simpan perubahan pengaturan sebelum memasang pembaruan.";
+      if (picking || saving || hasChanges()) {
+        updateStatus.textContent = picking
+          ? "Selesaikan pemilihan folder sebelum memasang pembaruan."
+          : "Simpan perubahan pengaturan sebelum memasang pembaruan.";
+        if (onLaunch) announceUpdate(`Pembaruan Tetituts ${availableVersion} tersedia.`);
         return;
       }
       installing = true;
-      updateStatus.textContent = "Mengunduh dan memasang pembaruan…";
+      // Pembaruan bisa memulai ulang aplikasi begitu unduhan selesai.
+      locked = [...Object.values(controls), pick, save].filter((node) => !node.hasAttribute("disabled"));
+      for (const node of locked) node.setAttribute("disabled", "");
+      ctx.dismiss_notice?.(updateNotice);
+      updateStatus.textContent = `Mengunduh versi ${availableVersion}…`;
+      progress.removeAttribute("value");
+      percent.textContent = "";
+      updateProgress.hidden = false;
       await ctx.ipc.invoke("app_update_install", { version: availableVersion });
       restarting = true;
+      if (!alive) return;
+      ctx.update_available?.(null);
       updateStatus.textContent = "Memulai ulang Tetituts…";
     } catch (e) {
-      if (e?.code === "versi_berubah") availableVersion = null;
-      updateStatus.textContent = `${installing ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+      if (!alive) return;
+      if (e?.code === "versi_berubah") {
+        availableVersion = null;
+        ctx.update_available?.(null);
+      }
+      if (!onLaunch || autoUpdate.checked || installing) {
+        const message = e?.code === "sesi_aktif"
+          ? errText(e)
+          : `${installing ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+        updateStatus.textContent = message;
+        if (onLaunch && installing) announceUpdate(message);
+      } else {
+        updateStatus.textContent = "";
+      }
     } finally {
-      updateButton.textContent = availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
-      if (!restarting) updateButton.removeAttribute("disabled");
+      updateProgress.hidden = true;
+      updateButton.textContent = restarting
+        ? "Memulai ulang…"
+        : availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
+      if (!restarting) {
+        checkingOrInstalling = false;
+        installing = false;
+        for (const node of locked) node.removeAttribute("disabled");
+        if (locked.length) showSupport();
+        updateButton.removeAttribute("aria-disabled");
+      }
     }
   }
 
@@ -387,13 +473,14 @@ export function mount(root, ctx) {
       ctx.notify("Gagal menyimpan opsi pembaruan otomatis.");
     }
   });
-  ctx.ipc.invoke("app_update_info").then((info) => {
+  ctx.ipc.invoke("app_update_info").then(async (info) => {
+    if (info.enabled) await stopProgress?.ready;
     if (!alive) return;
     updates.hidden = false;
     appVersion.textContent = `Versi terpasang ${info.version}`;
     updateButton.hidden = !info.enabled;
     if (!info.enabled) {
-      updateStatus.textContent = "Pembaruan tidak tersedia untuk build ini.";
+      updateStatus.textContent = info.reason || "Pembaruan tidak tersedia untuk build ini.";
       return;
     }
     try {
@@ -402,7 +489,7 @@ export function mount(root, ctx) {
     } catch {
       updateStatus.textContent = "Opsi pembaruan otomatis tidak dapat dimuat.";
     }
-    if (autoUpdate.checked) void doUpdate(true);
+    void doUpdate(true);
   }).catch(() => {});
 
   // ---- muat awal: settings_get, cadangan state.settings ----

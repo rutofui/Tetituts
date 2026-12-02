@@ -42,7 +42,7 @@ test("memuat dari settings_get", async () => {
   assert.ok(m.ipc.calls().some((c) => c.cmd === "settings_get"));
 });
 
-test("pembaruan memeriksa versi, meminta klik pemasangan, dan memulihkan tombol saat rilis berubah", async () => {
+test("pemeriksaan saat aplikasi dibuka membutuhkan klik untuk memasang dan kembali ke periksa saat versi berubah", async () => {
   const attempts = [];
   const m = await open({ ctx: { os: "macos", ipc: { async invoke(cmd, args) {
     if (cmd === "settings_get") return rawSettings();
@@ -56,15 +56,17 @@ test("pembaruan memeriksa versi, meminta klik pemasangan, dan memulihkan tombol 
   const button = q(m, '[data-action="app-update"]');
   assert.equal(q(m, '[data-role="app-version"]').textContent, "Versi terpasang 0.1.4");
   assert.equal(button.hidden, false);
-  button.click();
-  await tick();
   assert.equal(button.textContent, "Pasang versi 0.1.5");
   assert.deepEqual(attempts, []);
   button.click();
   await tick();
   assert.deepEqual(attempts, ["0.1.5"]);
   assert.equal(button.textContent, "Periksa pembaruan");
-  assert.equal(button.hasAttribute("disabled"), false);
+  assert.equal(button.hasAttribute("aria-disabled"), false);
+  button.click();
+  await tick();
+  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.deepEqual(attempts, ["0.1.5"]);
 });
 
 test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka kembali", async () => {
@@ -95,7 +97,7 @@ test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka 
   const first = startSettings();
   await tick();
   assert.equal(first.toggle.checked, false);
-  assert.equal(checks, 0);
+  assert.equal(checks, 1, "cek versi dijalankan walau pemasangan otomatis mati");
   first.toggle.checked = true;
   first.toggle.dispatch("change");
   first.panel.unmount();
@@ -103,13 +105,13 @@ test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka 
   const disabled = startSettings(false);
   await tick();
   assert.ok(disabled.toggle.hasAttribute("disabled"));
-  assert.equal(checks, 0);
+  assert.equal(checks, 1);
   disabled.panel.unmount();
 
   const next = startSettings();
   await tick();
   assert.equal(next.toggle.checked, true);
-  assert.equal(checks, 1);
+  assert.equal(checks, 2);
   edit(next, "name", "Belum disimpan");
   releaseCheck("0.1.5");
   await tick();
@@ -121,6 +123,53 @@ test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka 
   await tick();
   assert.deepEqual(attempts, ["0.1.5"]);
   assert.match(q(clean, '[data-role="app-update-status"]').textContent, /Memulai ulang/);
+});
+
+test("progres unduhan ditampilkan dan pengaturan kembali dapat disunting jika pemasangan gagal", async () => {
+  const env = await mountPanel("settings");
+  const fake = {
+    ...env.fake,
+    handlers: {
+      ...env.fake.handlers,
+      app_update_info: () => ({ version: "0.1.4", enabled: true }),
+      app_update_check: () => "0.1.5",
+      app_update_install: () => {
+        env.ipc.emit("tetituts://app-update-progress", { phase: "downloading", downloaded: 5, total: null });
+        return installation;
+      },
+    },
+  };
+  let fail;
+  const installation = new Promise((_, reject) => { fail = reject; });
+  env.panel.unmount();
+  env.ipc.useFake(fake);
+  env.ctx.state.reset();
+  const panel = mod.mount(env.root, env.ctx);
+  await tick();
+  const button = q(env, '[data-action="app-update"]');
+  const progress = q(env, "progress");
+  const status = q(env, '[data-role="app-update-status"]');
+  const name = field(env, "name");
+  button.click();
+  await tick();
+  assert.ok(!progress.parent.hidden);
+  assert.ok(!progress.hasAttribute("value"));
+  assert.ok(name.hasAttribute("disabled"));
+  panel.update(env.raw.state);
+  assert.ok(field(env, "exp_ble").hasAttribute("disabled"));
+  env.ipc.emit("tetituts://app-update-progress", { phase: "downloading", downloaded: 50, total: 100 });
+  assert.equal(progress.getAttribute("value"), "50");
+  env.ipc.emit("tetituts://app-update-progress", { phase: "installing", downloaded: 100, total: 100 });
+  assert.match(status.textContent, /Memasang versi 0.1.5/);
+  assert.ok(progress.parent.hidden);
+  fail(new Error("Koneksi terputus."));
+  await tick();
+  assert.match(status.textContent, /Gagal memasang/);
+  assert.equal(button.getAttribute("aria-disabled"), null);
+  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.ok(!name.hasAttribute("disabled"));
+  assert.ok(field(env, "exp_drag_native").hasAttribute("disabled"));
+  panel.unmount();
 });
 
 test("cadangan state.settings bila settings_get gagal", async () => {
@@ -598,8 +647,8 @@ function updateIpc(installs, hold = {}) {
 }
 async function clickInstall(m) {
   const b = q(m, '[data-action="app-update"]');
-  b.click(); await tick(); // periksa
-  b.click(); await tick(); // pasang
+  b.click();
+  await tick();
 }
 
 test("suntingan selama Simpan tetap perubahan sampai dan sesudah snapshot hasil Simpan; pemasangan ditahan", async () => {

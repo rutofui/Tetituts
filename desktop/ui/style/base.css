@@ -155,7 +155,7 @@ body {
 .shell-nav [data-nav="onboarding"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z'/%3E%3Cpath d='M9 12l2 2 4-4'/%3E%3C/svg%3E"); }
 .shell-nav [data-nav="settings"] { --ico: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 7h8M18 7h2M4 17h2M12 17h8'/%3E%3Ccircle cx='15' cy='7' r='2.5'/%3E%3Ccircle cx='9' cy='17' r='2.5'/%3E%3C/svg%3E"); }
 .shell-nav [data-nav="onboarding"] { margin-top: 8px; position: relative; }
-.shell-nav [data-nav="onboarding"][data-attention="true"]::after {
+.shell-nav [data-attention="true"]::after {
   content: "";
   flex: none;
   margin-inline-start: auto;
@@ -165,6 +165,7 @@ body {
   border-radius: 50%;
   background: var(--danger);
 }
+.shell-nav [data-nav="settings"][data-attention="true"]::after { background: var(--link); }
 .shell-nav [data-pending]::after {
   content: attr(data-pending);
   margin-inline-start: auto;

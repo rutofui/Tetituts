@@ -97,7 +97,7 @@ fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
 /// `dev_fixtures` (hanya build `dev-hooks`).
 fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     let builder = with_plugins(builder);
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "dev-hooks")]
     let builder = builder.invoke_handler(app_handler![

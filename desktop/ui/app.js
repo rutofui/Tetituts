@@ -15,6 +15,7 @@ export async function start(doc = globalThis.document) {
   const onboardingNav = doc.querySelector('[data-nav="onboarding"]');
 
   const transferNav = doc.querySelector('[data-nav="transfer"]');
+  const settingsNav = doc.querySelector('[data-nav="settings"]');
   const pairingDialog = () => sections.devices?.querySelector('[role="dialog"]');
   let noticeTimer = null;
   let noticeSeq = 0; // identitas pemberitahuan yang sedang tampil
@@ -40,8 +41,17 @@ export async function start(doc = globalThis.document) {
     dismiss_notice(id) {
       if (id && id === noticeSeq) clearNotice();
     },
+    update_available(version) {
+      if (version) {
+        settingsNav?.setAttribute("data-attention", "true");
+        settingsNav?.setAttribute("aria-label", `Pengaturan, pembaruan versi ${version} tersedia`);
+      } else {
+        settingsNav?.removeAttribute("data-attention");
+        settingsNav?.removeAttribute("aria-label");
+      }
+    },
     notify(text, opts) {
-      if (!noticeEl) return 0;
+      if (!noticeEl || (opts?.ifIdle && noticeEl.textContent)) return 0;
       const id = ++noticeSeq;
       clearTimeout(noticeTimer);
       noticeTimer = null;
@@ -112,6 +122,9 @@ export async function start(doc = globalThis.document) {
         );
         const review = opts.review && dest.querySelector("[data-send-review]");
         dest = item || (review && !review.hidden && review) || dest.querySelector("[data-awaiting]") || dest;
+      } else if (name === "settings" && opts.update) {
+        const updates = dest.querySelector("[data-app-updates]");
+        if (updates && !updates.hidden) dest = updates;
       }
       dest.focus?.();
     }

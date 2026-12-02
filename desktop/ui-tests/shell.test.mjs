@@ -266,6 +266,45 @@ test("ctx.notify(text, {panel}): teks tampil, tombol Buka membuka panel; tanpa p
   env.state.reset();
 });
 
+test("versi baru ditandai di navigasi dan tombol pemberitahuan memfokuskan kartu pembaruan", async () => {
+  const env = await setupFake();
+  const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
+  const doc = createDocument(["devices", "settings"]);
+  doc.querySelector('[data-panel="settings"]').hidden = true;
+  let finishCheck;
+  const pending = new Promise((resolve) => { finishCheck = resolve; });
+  env.ipc.useFake({
+    ...env.fake,
+    handlers: {
+      ...env.fake.handlers,
+      app_update_info: () => ({ version: "0.1.4", enabled: true }),
+      app_update_check: () => pending,
+    },
+  });
+  const shell = await app.start(doc);
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  try {
+    const notice = doc.querySelector("[data-notice]");
+    finishCheck("0.1.5");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.match(doc.querySelector('[data-nav="settings"]').getAttribute("aria-label"), /0.1.5/);
+    assert.equal(notice.textContent, "Pembaruan Tetituts 0.1.5 tersedia.");
+    notice.querySelector('[data-action="notice-open"]').click();
+    assert.ok(!doc.querySelector('[data-panel="settings"]').hidden);
+    assert.ok(focused.at(-1) === doc.querySelector("[data-app-updates]"));
+    assert.equal(notice.textContent, "");
+
+    shell.ctx.notify("Notifikasi kiriman masuk", { panel: "transfer" });
+    shell.ctx.notify("Pembaruan tersedia", { panel: "settings", ifIdle: true });
+    assert.equal(notice.textContent, "Notifikasi kiriman masuk");
+  } finally {
+    delete Element.prototype.focus;
+    shell.stop();
+    env.state.reset();
+  }
+});
+
 test("event tetituts://notice tampil di wilayah notice", async () => {
   const { env, shell, doc } = await boot();
   env.ipc.emit("tetituts://notice", { type: "notice", code: "belum_tersedia", message: "Berbagi belum tersedia." });

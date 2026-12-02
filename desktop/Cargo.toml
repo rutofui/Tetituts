@@ -40,7 +40,7 @@ wayland = ["platform-linux/wayland"]
 # Transport BLE eksperimental (bawaan mati; diisi WS-74).
 ble = ["dep:platform-ble"]
 
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

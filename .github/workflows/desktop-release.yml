@@ -1,6 +1,16 @@
 name: Rilis desktop
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'src/**'
+      - 'platform/**'
+      - 'desktop/**'
+      - '!desktop/**/*.md'
+      - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
 
 permissions:
@@ -8,17 +18,110 @@ permissions:
 
 concurrency:
   group: desktop-release
+  queue: max
+
+defaults:
+  run:
+    shell: bash
 
 jobs:
+  prepare:
+    name: Siapkan versi rilis
+    if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    # GitHub hanya menampilkan draf rilis kepada token dengan izin tulis.
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.signing.outputs.publish }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Tentukan versi dan periksa percobaan sebelumnya
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 - <<'PY'
+          import os, tomllib
+
+          with open("desktop/Cargo.toml", "rb") as manifest:
+              major, minor, patch = map(int, tomllib.load(manifest)["package"]["version"].split("."))
+          patch += int(os.environ["GITHUB_RUN_NUMBER"])
+          if any(part < 0 or part > 65535 for part in (major, minor, patch)):
+              raise SystemExit("Versi rilis melampaui rentang versi Windows.")
+          print(f"{major}.{minor}.{patch}")
+          PY
+          )
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp)
+          existing=$(jq -c --arg tag "v$version" 'flatten | map(select(.tag_name == $tag)) | first // {}' <<< "$releases")
+          if [[ "$existing" != '{}' ]]; then
+            jq -e --arg sha "$GITHUB_SHA" '.target_commitish == $sha' <<< "$existing" > /dev/null ||
+              { echo "::error::Tag v$version sudah dipakai oleh commit lain."; exit 1; }
+            if jq -e '.draft == false' <<< "$existing" > /dev/null; then
+              echo "Rilis v$version sudah diterbitkan."
+              exit 0
+            fi
+          fi
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version")
+          jq -e --arg tag "refs/tags/v$version" --arg sha "$GITHUB_SHA" \
+            'all(.[] | select(.ref == $tag); .object.sha == $sha)' <<< "$refs" > /dev/null ||
+            { echo "::error::Tag v$version sudah mengarah ke commit lain."; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+      - name: Periksa konfigurasi penandatanganan
+        id: signing
+        if: steps.version.outputs.build == 'true'
+        env:
+          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          missing=0
+          for name in TAURI_UPDATER_PUBLIC_KEY TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Atur $name di pengaturan GitHub Actions repositori."
+              missing=1
+            fi
+          done
+          if [[ "$missing" != 0 ]]; then exit 1; fi
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
+                      APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            if [[ -z "${!name}" ]]; then
+              echo "::warning::Kredensial penandatanganan dan notarisasi Apple belum lengkap. Paket akan tersedia di Actions."
+              echo 'publish=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.version.outputs.build == 'true'
+        with:
+          node-version: 22
+      - name: Tes UI
+        if: steps.version.outputs.build == 'true'
+        run: node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
+
   build:
     name: Rilis ${{ matrix.target }}
-    if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    needs: prepare
+    if: needs.prepare.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
     timeout-minutes: 90
     strategy:
-      max-parallel: 1 # Tauri Action menggabungkan platform di latest.json yang sama.
+      # Tauri Action menggabungkan platform di latest.json yang sama hanya untuk rilis produksi.
+      max-parallel: ${{ needs.prepare.outputs.publish == 'true' && 1 || 3 }}
       matrix:
         include:
           - os: macos-latest
@@ -31,6 +134,11 @@ jobs:
             rust_targets: x86_64-pc-windows-msvc
             bundles: nsis
             cli_native: cli-win32-x64-msvc
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            rust_targets: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+            cli_native: cli-linux-x64-gnu
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -41,54 +149,60 @@ jobs:
         with:
           node-version: 22
 
-      - name: Siapkan kanal pembaruan
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+      - name: Dependensi paket Linux
+        if: runner.os == 'Linux'
         run: |
-          [[ -n "$PUBLIC_KEY" ]] || { echo 'Atur TAURI_UPDATER_PUBLIC_KEY.' >&2; exit 1; }
-          version=$(cargo metadata --locked --no-deps --manifest-path desktop/Cargo.toml --format-version 1 | jq -er '.packages[0].version')
-          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
-          if grep -Fxq "v$version" <<< "$published"; then
-            echo "Versi $version sudah diterbitkan. Naikkan versi aplikasi sebelum merilis." >&2
-            exit 1
-          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libdbus-1-dev \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
+            libgtk-3-dev libx11-dev libxtst-dev libxi-dev libfuse2 patchelf xdg-utils \
+            desktop-file-utils file
+
+      - name: Konfigurasi paket
+        env:
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          PUBLISH: ${{ needs.prepare.outputs.publish }}
+        run: |
           node --input-type=module <<'JS'
           import { writeFileSync } from 'node:fs';
-          writeFileSync('desktop/tauri.release.json', JSON.stringify({
-            bundle: { createUpdaterArtifacts: true },
-            plugins: { updater: {
+          const publish = process.env.PUBLISH === 'true';
+          const bundle = { createUpdaterArtifacts: publish };
+          if (process.platform === 'linux') {
+            // tray-icon membuka pustaka ini saat runtime; linuxdeploy tidak menemukannya via ldd.
+            bundle.linux = { appimage: { files: {
+              '/usr/lib/libayatana-appindicator3.so.1': '/usr/lib/x86_64-linux-gnu/libayatana-appindicator3.so.1',
+              '/usr/share/doc/libayatana-appindicator3-1/copyright': '/usr/share/doc/libayatana-appindicator3-1/copyright',
+            } } };
+          }
+          if (process.platform === 'darwin' && !publish) {
+            bundle.macOS = { signingIdentity: '-' };
+          }
+          const config = {
+            version: process.env.VERSION,
+            bundle,
+          };
+          if (publish) {
+            config.plugins = { updater: {
               pubkey: process.env.PUBLIC_KEY.trim(),
               endpoints: [`https://github.com/${process.env.GITHUB_REPOSITORY}/releases/latest/download/latest.json`],
-            } },
-          }));
+            } };
+          }
+          writeFileSync('desktop/tauri.release.json', JSON.stringify(config));
           JS
-
-      - name: Periksa kredensial macOS
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-            [[ -n "${!name}" ]] || { echo "Atur secret $name." >&2; exit 1; }
-          done
 
       - name: Pasang CLI Tauri
         run: npm install --global @tauri-apps/cli@2.13.0 @tauri-apps/${{ matrix.cli_native }}@2.13.0
 
       - name: Bangun dan unggah ke draf rilis
+        if: needs.prepare.outputs.publish == 'true'
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
           GITHUB_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
           APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
@@ -97,43 +211,95 @@ jobs:
           APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
         with:
           releaseCommitish: ${{ github.sha }}
-          tagName: v__VERSION__
-          releaseName: Tetituts v__VERSION__
+          tagName: v${{ needs.prepare.outputs.version }}
+          releaseName: Tetituts v${{ needs.prepare.outputs.version }}
           releaseDraft: true
+          releaseBody: macOS universal (.dmg), Windows x64 (.exe), Linux x64 (AppImage atau .deb).
+          generateReleaseNotes: true
           projectPath: desktop
           tauriScript: tauri
           args: --config tauri.release.json --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
           updaterJsonPreferNsis: true
 
-  verify:
-    name: Verifikasi draf dan tanda tangan
-    needs: build
+      - name: Bangun paket uji
+        if: needs.prepare.outputs.publish == 'false'
+        working-directory: desktop
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
+        run: tauri build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
+
+      - name: Simpan paket uji ke Actions
+        if: needs.prepare.outputs.publish == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Tetituts-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
+          path: |
+            desktop/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            desktop/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
+            desktop/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            desktop/target/${{ matrix.target }}/release/bundle/deb/*.deb
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    name: Verifikasi paket dan terbitkan rilis
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    permissions:
+      contents: write
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Periksa paket kedua platform dan manifest pembaruan
+      - name: Periksa paket ketiga platform dan manifest pembaruan
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           sudo apt-get update
           sudo apt-get install -y minisign
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/Cargo.toml", "rb"))["package"]["version"])')
-          release=$(gh api "repos/$GH_REPO/releases/tags/v$version")
-          jq -e '.draft' <<< "$release"
-          gh release download "v$version" --dir release --pattern '*.dmg' --pattern '*_universal.app.tar.gz' --pattern '*_x64-setup.exe' --pattern latest.json
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --slurp)
+          release=$(jq -ec --arg tag "v$VERSION" --arg sha "$GITHUB_SHA" \
+            'flatten | first(.[] | select(.tag_name == $tag and .target_commitish == $sha and .draft))' <<< "$releases")
+          gh release download "v$VERSION" --dir release \
+            --pattern '*.dmg' --pattern '*_universal.app.tar.gz' --pattern '*_x64-setup.exe' \
+            --pattern '*.AppImage' --pattern '*.deb' --pattern latest.json
           cd release
-          ls *.dmg
+          ls -- *.dmg
+          test "$(dpkg-deb -f ./*.deb Version)" = "$VERSION"
           printf '%s' "$PUBLIC_KEY" | tr -d '[:space:]' | base64 --decode > updater.pub
-          jq -e --arg version "$version" '.version == $version' latest.json
-          for platform in darwin-aarch64 darwin-x86_64 windows-x86_64; do
-            package=( *_universal.app.tar.gz )
-            if [[ "$platform" == windows-* ]]; then package=( *_x64-setup.exe ); fi
-            url=$(jq -er --arg file "${package[0]}" '.assets[] | select(.name == $file) | .url' <<< "$release")
-            jq -e --arg platform "$platform" --arg url "$url" '.platforms[$platform].url == $url' latest.json
-            jq -er --arg platform "$platform" '.platforms[$platform].signature' latest.json | base64 --decode > updater.sig
-            minisign -Vm "${package[0]}" -p updater.pub -x updater.sig
-            awk -F '\t' -v version="version:$version" '$NF == version { found=1 } END { exit !found }' updater.sig
-          done
+          jq -e --arg version "$VERSION" '.version == $version' latest.json
+
+          verify_package() {
+            local package=$1 url platform
+            shift
+            url=$(jq -er --arg file "$package" '.assets[] | select(.name == $file and .state == "uploaded") | .url' <<< "$release")
+            for platform in "$@"; do
+              jq -e --arg platform "$platform" --arg url "$url" '.platforms[$platform].url == $url' latest.json
+              jq -er --arg platform "$platform" '.platforms[$platform].signature' latest.json | base64 --decode > updater.sig
+              minisign -Vm "$package" -p updater.pub -x updater.sig
+              awk -F '\t' -v version="version:$VERSION" '/^trusted comment: / && $NF == version { found=1 } END { exit !found }' updater.sig
+            done
+          }
+          verify_package *_universal.app.tar.gz darwin-aarch64 darwin-x86_64 darwin-aarch64-app darwin-x86_64-app
+          verify_package *_x64-setup.exe windows-x86_64 windows-x86_64-nsis
+          verify_package *.AppImage linux-x86_64 linux-x86_64-appimage
+          verify_package *.deb linux-x86_64-deb
+          appimage=( ./*.AppImage )
+          chmod +x "${appimage[0]}"
+          "${appimage[0]}" --appimage-extract usr/lib/libayatana-appindicator3.so.1
+          test -s squashfs-root/usr/lib/libayatana-appindicator3.so.1
+
+          # Percobaan lama yang selesai setelah versi baru tetap dapat diterbitkan sebagai riwayat.
+          highest=$(jq -r 'flatten | .[] | select(.draft == false and .prerelease == false)
+            | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .[1:]' <<< "$releases" | sort -V | tail -1)
+          latest=false
+          if [[ "$(printf '%s\n' "$highest" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]; then
+            latest=true
+          fi
+          gh release edit "v$VERSION" --draft=false --latest="$latest"

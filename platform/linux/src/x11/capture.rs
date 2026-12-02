@@ -1384,7 +1384,7 @@ mod xcap {
                 g.kb_held
             };
             let c = &*self.conn;
-            let grabbed_kb = if kb_before {
+            let mut grabbed_kb = if kb_before {
                 false // ekor chord masih memegangnya
             } else {
                 let r = c
@@ -1403,8 +1403,8 @@ mod xcap {
                 }
                 true
             };
-            let undo_kb = |c: &RustConnection| {
-                if grabbed_kb {
+            let undo_kb = |grabbed_here| {
+                if grabbed_here {
                     let _ = c.ungrab_keyboard(CURRENT_TIME);
                     let _ = c.flush();
                 }
@@ -1425,11 +1425,11 @@ mod xcap {
             match r {
                 Ok(r) if r.status == GrabStatus::SUCCESS => {}
                 Ok(r) => {
-                    undo_kb(c);
+                    undo_kb(grabbed_kb);
                     return Err(grab_err("GrabPointer", r.status));
                 }
                 Err(e) => {
-                    undo_kb(c);
+                    undo_kb(grabbed_kb);
                     return Err(e);
                 }
             }
@@ -1472,7 +1472,7 @@ mod xcap {
             if g.stopped {
                 drop(g);
                 let _ = c.ungrab_pointer(CURRENT_TIME);
-                undo_kb(c);
+                undo_kb(grabbed_kb);
                 let _ = c.flush();
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,

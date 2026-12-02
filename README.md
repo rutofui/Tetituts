@@ -23,7 +23,7 @@ The current targets are **macOS** and **Windows x64**. Linux support is experime
 3. On the receiving computer, open **Perangkat → Izinkan pemasangan**. On the other computer, select **Pasangkan** next to the device and confirm that both pairing codes match.
 4. Enable **Kendalikan perangkat lain** in **Pengaturan** on the computer with the keyboard and mouse. Arrange the displays in **Tata Letak**, then move the pointer across the shared edge.
 
-Signed release builds can check and install updates from **Pengaturan → Pembaruan aplikasi**. [Release and update setup](desktop/packaging/README.md#rilis-desktop-dan-pembaruan).
+Signed release builds for macOS, Windows x64, and Linux x64 (AppImage) check for updates at startup. Install a new version from **Pengaturan → Pembaruan aplikasi**. [Release and update setup](desktop/packaging/README.md#rilis-desktop-dan-pembaruan).
 
 ## Build from source
 

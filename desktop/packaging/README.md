@@ -225,9 +225,15 @@ Di GitHub, buka **Actions → Installer Windows → Run workflow**. Setelah uji 
 
 ## Rilis desktop dan pembaruan
 
-Workflow **Rilis desktop** membangun macOS universal (Apple Silicon dan Intel) serta Windows x64. Paket awal berupa DMG atau installer NSIS. Di versi rilis yang mendukung pembaruan, buka **Pengaturan → Pembaruan aplikasi**. Aktifkan **Pasang pembaruan otomatis saat aplikasi dibuka** agar Tetituts memasang versi baru pada peluncuran berikutnya jika tersedia. Opsi ini awalnya nonaktif. Untuk memasang secara manual, pilih **Periksa pembaruan**, lalu pilih versi yang akan dipasang. Tetituts dimulai ulang setelah pemasangan di tempat dengan profil, perangkat pasangan, dan tata letak yang sama. Untuk beralih dari build lama atau lokal, pasang rilis pertama yang mendukung pembaruan di atas versi yang terpasang.
+Setiap push yang mengubah kode atau paket aplikasi di `main` menjalankan workflow **Rilis desktop**. Workflow membuat DMG untuk macOS (Apple Silicon dan Intel), installer NSIS untuk Windows x64, serta AppImage dan `.deb` untuk Linux x64.
 
-GitHub Releases di repo Tetituts menyajikan artefak dan `latest.json`. Workflow memakai token bawaan GitHub Actions. Isi pengaturan berikut pada repo Tetituts.
+Selama kredensial Apple belum lengkap, unduh paket uji dari **Actions → Rilis desktop → pilih run → Artifacts**. Ekstrak ZIP untuk mendapatkan installer. DMG uji ditandatangani secara ad-hoc dan izin macOS mungkin perlu diberikan lagi pada build berikutnya. Berikan izin eksekusi pada AppImage setelah mengekstrak ZIP (`chmod +x Tetituts_*.AppImage`). Mode uji menghasilkan artefak Actions tanpa tag, GitHub Release, atau pembaruan dalam aplikasi.
+
+Setelah kredensial Apple lengkap, workflow menerbitkan rilis ke GitHub Releases setelah semua paket dan tanda tangan updater terverifikasi. Untuk pembaruan dalam aplikasi di Linux, simpan AppImage di folder yang bisa Anda tulisi dan jalankan. Pengguna `.deb` dapat mengunduh dan memasang paket baru dari GitHub Releases.
+
+Tetituts memeriksa pembaruan saat dibuka. Jika versi baru tersedia, buka **Pengaturan → Pembaruan aplikasi** dan klik tombol **Pasang versi …**. Panel menunjukkan progres unduhan dan Tetituts dimulai ulang setelah pemasangan. Jika Tetituts mendeteksi transfer, kendali perangkat, atau siaran yang masih aktif, pemasangan ditunda dan bisa dicoba lagi setelah sesi selesai. Aktifkan **Pasang pembaruan otomatis saat aplikasi dibuka** agar Tetituts juga memasang pembaruan saat diluncurkan. Opsi ini awalnya nonaktif. Pemasangan mempertahankan profil, perangkat pasangan, dan tata letak. Untuk beralih dari build lama atau lokal, pasang rilis pertama yang mendukung pembaruan di atas versi yang terpasang.
+
+Rilis produksi menyajikan artefak dan `latest.json` melalui GitHub Releases. Workflow memakai token bawaan GitHub Actions. Isi pengaturan Tauri berikut untuk menjalankan workflow, lalu tambahkan kredensial Apple ketika siap menerbitkan rilis produksi.
 
 | Jenis | Nama | Isi |
 | --- | --- | --- |
@@ -238,13 +244,13 @@ GitHub Releases di repo Tetituts menyajikan artefak dan `latest.json`. Workflow 
 
 Simpan cadangan kunci updater dan gunakan pasangan kunci serta identitas signing macOS yang sama untuk rilis selanjutnya. Tanda tangan updater memverifikasi paket dan versinya. Tanda tangan Authenticode Windows mengikuti proses distribusi Windows yang terpisah. [Updater Tauri](https://v2.tauri.app/plugin/updater/) · [Code signing macOS](https://v2.tauri.app/distribute/sign/macos/)
 
-Untuk setiap versi baru, ubah `version` di `desktop/Cargo.toml` dan sinkronkan `desktop/Cargo.lock`. Jalankan **Rilis desktop** dari `main`. Setelah verifikasi berhasil, periksa draf di GitHub Releases dan publikasikan sebagai rilis terbaru. Gunakan opsi **Sertakan build eksperimental Linux** pada workflow **CI** untuk pengujian Linux.
+Versi rilis memakai mayor dan minor dari `desktop/Cargo.toml`. Nomor patch adalah patch di manifest ditambah nomor run workflow. Percobaan ulang run yang sama menggunakan versi dan commit yang sama. Saat berpindah seri, naikkan mayor atau minor di manifest dan sinkronkan `desktop/Cargo.lock`. Setelah menambahkan atau memperbaiki kredensial rilis, jalankan **Rilis desktop** dari `main` atau jalankan ulang seluruh job agar konfigurasi diperiksa lagi. Gunakan opsi **Sertakan build eksperimental Linux** pada workflow **CI** untuk pengujian Linux yang lebih luas.
 
 ## Bundel macOS
 
 Bundel macOS lokal dibuat lewat `build-macos-app.sh` dengan tanda tangan ad-hoc atau identitas pengembangan. Pengujian rilis Developer ID mengikuti GF-DIST.
 
-Pada workflow rilis, Tauri CLI membaca variabel `APPLE_*`
+Pada build produksi, Tauri CLI membaca variabel `APPLE_*`
 yang sama dan sudah menandatangani + menotarisasi `.app` sendiri. Jangan
 jalankan `sign-notarize.sh` lagi pada `.app` itu (notarisasi dua kali), atau
 kosongkan variabel `APPLE_*` saat bundler berjalan. `sign-notarize.sh` hanya

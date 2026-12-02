@@ -21,6 +21,7 @@ export const EVENTS = Object.freeze({
   transfer: "tetituts://transfer",
   diagnosis: "tetituts://diagnosis",
   notice: "tetituts://notice",
+  app_update_progress: "tetituts://app-update-progress",
 });
 
 let fake = null;
