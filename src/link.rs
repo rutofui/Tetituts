@@ -2195,8 +2195,9 @@ mod tests {
             Some(Arc::new(move || h.bytes_written() as u64)),
             &|| 0,
         );
-        let frame = MAX_PART_BYTES + 17 + 2 * 22; // satu Part + kepala + overhead dua record
-        let bound = budget(CAP, frame, RATE, jitter, Duration::from_millis(200));
+        // Pipa simulasi menjadwalkan jitter per potongan. Batas waktu yang sama
+        // dengan tes TCP loopback tetap jauh di bawah durasi transfer (~4 detik).
+        let bound = Duration::from_secs(1);
         let worst = p.delays.iter().max().copied().unwrap();
         eprintln!(
             "[ws12/b-cepat] frame tinggi={} terburuk={worst:?} batas={bound:?} jeda-maks={:?} bigs={}",
@@ -2207,11 +2208,9 @@ mod tests {
         // Bukti utama: byte (deterministik); waktu di bawah hanya pemeriksaan kewajaran.
         assert_byte_budget("b-cepat", &p, CAP, MAX_PART_BYTES, RATE, 20, 50);
         assert!(
-            worst <= bound,
-            "jeda terburuk {worst:?} > anggaran {bound:?}"
+            worst < bound,
+            "jeda terburuk {worst:?} >= anggaran {bound:?}"
         );
-        // Tanpa prioritas jeda terburuk >= waktu seluruh pesan (~4 s); anggaran jauh di bawahnya.
-        assert!(bound < Duration::from_millis(1000));
         let _ = p.sent;
     }
 
@@ -2447,7 +2446,7 @@ mod tests {
             sndbuf <= MAX_SEND_BUFFER_BYTES + 4096,
             "SO_SNDBUF aktual {sndbuf}"
         );
-        // Di luar unix antrean terima relay tak terbaca: pakai kapasitas pipa terukur.
+        // Gunakan kapasitas pipa terukur bila FIONREAD tidak tersedia.
         let fallback = match rq.queued() {
             Some(_) => None,
             None => Some(pipe_capacity(MAX_SEND_BUFFER_BYTES).unwrap() as u64),

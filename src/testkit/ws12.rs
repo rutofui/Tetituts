@@ -364,7 +364,7 @@ impl RelayQueue {
     /// tertahan di penyangga kirim kernel klien) inilah antrean kernel di depan frame
     /// yang baru ditulis mux; macOS menumbuhkan penyangga terima loopback sendiri
     /// (390-650 KiB terukur), jadi nilainya harus dibaca saat itu juga, bukan ditebak.
-    /// `None` tanpa relay atau di luar unix.
+    /// `None` tanpa relay atau bila antrean tidak dapat dibaca.
     pub fn queued(&self) -> Option<u64> {
         let guard = self.0.lock().ok()?;
         let sock = guard.as_ref()?;
@@ -372,7 +372,23 @@ impl RelayQueue {
         {
             rustix::io::ioctl_fionread(sock).ok()
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+
+            const FIONREAD: i32 = 0x4004_667f;
+            #[link(name = "ws2_32")]
+            unsafe extern "system" {
+                fn ioctlsocket(socket: usize, command: i32, bytes: *mut u32) -> i32;
+            }
+
+            let mut bytes = 0;
+            // SAFETY: `sock` dijaga tetap hidup, dan FIONREAD menulis satu u_long.
+            let result =
+                unsafe { ioctlsocket(sock.as_raw_socket() as usize, FIONREAD, &mut bytes) };
+            (result == 0).then_some(u64::from(bytes))
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = sock;
             None
