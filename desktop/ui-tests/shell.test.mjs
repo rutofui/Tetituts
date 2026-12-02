@@ -152,10 +152,10 @@ test("hanya lib/ipc.js menyentuh __TAURI__; tidak ada import keluar desktop/ui/"
     if (!/\.(js|mjs|html|css)$/.test(f)) continue;
     const text = fs.readFileSync(f, "utf8");
     const rel = path.relative(UI_DIR, f);
-    if (rel !== path.join("lib", "ipc.js") && !/^(identify|indicator)\./.test(rel)) {
+    if (rel !== path.join("lib", "ipc.js") && !/^identify\./.test(rel)) {
       assert.ok(!text.includes("__TAURI__"), `${rel} memuat __TAURI__`);
     }
-    if (/^(identify|indicator)\./.test(rel) || !/\.(js|mjs)$/.test(f)) continue;
+    if (/^identify\./.test(rel) || !/\.(js|mjs)$/.test(f)) continue;
     const specs = [...text.matchAll(/(?:import|export)\s[^'"`;]*?from\s*['"]([^'"]+)['"]|import\s*['"]([^'"]+)['"]|import\(\s*['"`]([^'"`]+)['"`]/g)].map((m) => m[1] ?? m[2] ?? m[3]);
     for (const s of specs) {
       if (s.startsWith("node:")) continue;

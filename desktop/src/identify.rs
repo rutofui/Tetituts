@@ -270,7 +270,13 @@ pub fn show_from_notice<R: Runtime>(app: &AppHandle<R>, model: &[MonitorInfo], m
     if pairs.is_empty() {
         return;
     }
-    let _ = show_numbered(app, std::time::Duration::from_secs(secs), &pairs, &sc, guard);
+    let _ = show_numbered(
+        app,
+        std::time::Duration::from_secs(secs),
+        &pairs,
+        &sc,
+        guard,
+    );
 }
 
 pub(crate) fn local_monitors(rt: &Rt) -> Result<Vec<MonitorInfo>, EngineError> {
@@ -477,21 +483,6 @@ mod capability_tests {
     }
 
     #[test]
-    fn indicator_may_only_read_state_and_take_over() {
-        let cap = json("capabilities/indicator.json");
-        assert_eq!(cap["windows"], serde_json::json!(["indicator"]));
-        assert_eq!(
-            perms(&cap),
-            set(&[
-                "allow-app-state",
-                "allow-take-over",
-                "core:event:allow-listen",
-                "core:event:allow-unlisten"
-            ])
-        );
-    }
-
-    #[test]
     fn identify_windows_and_wildcards_have_no_capability() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
         let mut seen = BTreeSet::new();
@@ -515,7 +506,7 @@ mod capability_tests {
                 assert_eq!(perms(&cap), set(&["allow-dev-fixtures"]));
             }
         }
-        assert_eq!(seen, set(&["main", "indicator"]));
+        assert_eq!(seen, set(&[crate::tray::MAIN_LABEL]));
     }
 
     /// Penegakan nyata: konteks asli (ACL hasil build.rs) di runtime tiruan, tiap jendela memanggil
@@ -570,9 +561,6 @@ mod capability_tests {
 
         assert!(passed(call("main", "take_over")));
         assert!(passed(call("main", "set_listening")));
-        assert!(passed(call("indicator", "app_state")));
-        assert!(passed(call("indicator", "take_over")));
-        assert!(denied(call("indicator", "set_listening")));
         assert!(denied(call("identify-1", "app_state")));
         assert!(denied(call("identify-1", "take_over")));
         assert!(denied(call("lain", "take_over")));

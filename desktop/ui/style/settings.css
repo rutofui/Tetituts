@@ -14,6 +14,8 @@
 .settings-form h3 { margin: 0 0 8px; }
 .settings-hint, .settings-support, .settings-dir { color: var(--muted); }
 .settings-hint { margin: 0 0 6px; font-size: .88em; }
+.settings-update-status { margin: 8px 0 0; color: var(--muted); font-size: .88em; }
+.settings-update-status:empty { display: none; }
 .settings-row {
   display: grid;
   grid-template-columns: minmax(110px, 1.4fr) minmax(0, 2fr);

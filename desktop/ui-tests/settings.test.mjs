@@ -42,6 +42,31 @@ test("memuat dari settings_get", async () => {
   assert.ok(m.ipc.calls().some((c) => c.cmd === "settings_get"));
 });
 
+test("pembaruan memeriksa versi, meminta klik pemasangan, dan memulihkan tombol saat rilis berubah", async () => {
+  const attempts = [];
+  const m = await open({ ctx: { os: "macos", ipc: { async invoke(cmd, args) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "0.1.4", enabled: true };
+    if (cmd === "app_update_check") return "0.1.5";
+    if (cmd === "app_update_install") {
+      attempts.push(args.version);
+      throw { code: "versi_berubah", message: "Periksa pembaruan kembali." };
+    }
+  } } } });
+  const button = q(m, '[data-action="app-update"]');
+  assert.equal(q(m, '[data-role="app-version"]').textContent, "Versi terpasang 0.1.4");
+  assert.equal(button.hidden, false);
+  button.click();
+  await tick();
+  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.deepEqual(attempts, []);
+  button.click();
+  await tick();
+  assert.deepEqual(attempts, ["0.1.5"]);
+  assert.equal(button.textContent, "Periksa pembaruan");
+  assert.equal(button.hasAttribute("disabled"), false);
+});
+
 test("cadangan state.settings bila settings_get gagal", async () => {
   const raw = readRawFixtures();
   delete raw.events.settings; // tanpa handler -> belum_tersedia

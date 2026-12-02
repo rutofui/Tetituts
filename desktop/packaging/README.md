@@ -219,15 +219,34 @@ Set-Location desktop
 npm.cmd exec --yes --package=@tauri-apps/cli@2.13.0 --package=@tauri-apps/cli-win32-x64-msvc@2.13.0 -- tauri build --bundles nsis -- --locked
 ```
 
-Ambil `Tetituts_<versi>_x64-setup.exe` dari `desktop/target/release/bundle/nsis/`. Versi paket Windows dan pilihan installer ada di `desktop/tauri.windows.conf.json`. Installer memasang aplikasi untuk pengguna saat ini dan mengunduh WebView2 bila diperlukan. [Opsi installer Windows Tauri](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options)
+Ambil `Tetituts_<versi>_x64-setup.exe` dari `desktop/target/release/bundle/nsis/`. Versi untuk kedua platform ada di `desktop/Cargo.toml`. Pilihan installer Windows ada di `desktop/tauri.windows.conf.json`. Installer memasang aplikasi untuk pengguna saat ini dan mengunduh WebView2 bila diperlukan. [Opsi installer Windows Tauri](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options)
 
 Di GitHub, buka **Actions → Installer Windows → Run workflow**. Setelah uji pemasangan dan pencopotan berhasil, unduh artefak **Tetituts-Windows-x64**, lalu ekstrak ZIP untuk mendapatkan installer.
+
+## Rilis desktop dan pembaruan
+
+Workflow **Rilis desktop** membangun macOS universal (Apple Silicon dan Intel) serta Windows x64. Paket awal berupa DMG atau installer NSIS. Di versi rilis yang mendukung pembaruan, buka **Pengaturan → Pembaruan aplikasi → Periksa pembaruan**, lalu pilih versi yang akan dipasang. Tetituts dimulai ulang setelah pemasangan di tempat dengan profil, perangkat pasangan, dan tata letak yang sama. Untuk beralih dari build lama atau lokal, pasang rilis pertama yang mendukung pembaruan di atas versi yang terpasang.
+
+Repo sumber bersifat privat. Buat satu repo GitHub publik dengan commit awal untuk menyajikan artefak dan `latest.json`. Atur Actions variables dan secrets pada repo sumber:
+
+| Jenis | Nama | Isi |
+| --- | --- | --- |
+| Variable | `TETITUTS_RELEASE_REPOSITORY` | `owner/repo` dari repo distribusi publik |
+| Variable | `TAURI_UPDATER_PUBLIC_KEY` | Isi berkas `.pub` yang dihasilkan `tauri signer generate` |
+| Secret | `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Isi kunci privat updater dan kata sandinya |
+| Secret | `TETITUTS_RELEASE_TOKEN` | Fine-grained token dengan izin **Contents: Read and write** pada repo distribusi saja |
+| Secret | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Sertifikat Developer ID Application `.p12` dalam base64, kata sandi ekspor, dan nama identitas signing |
+| Secret | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Akun Apple Developer, app-specific password, dan ID tim untuk notarisasi bundel |
+
+Simpan cadangan kunci updater dan gunakan pasangan kunci serta identitas signing macOS yang sama untuk rilis selanjutnya. Tanda tangan updater memverifikasi paket dan versinya. Tanda tangan Authenticode Windows mengikuti proses distribusi Windows yang terpisah. [Updater Tauri](https://v2.tauri.app/plugin/updater/) · [Code signing macOS](https://v2.tauri.app/distribute/sign/macos/)
+
+Naikkan `version` di `desktop/Cargo.toml`, sinkronkan `desktop/Cargo.lock`, lalu jalankan **Rilis desktop** dari commit rilis. Setelah langkah verifikasi berhasil, periksa draf di repo distribusi dan publikasikan sebagai rilis terbaru. Gunakan opsi **Sertakan build eksperimental Linux** pada workflow **ci** untuk pengujian Linux.
 
 ## Bundel macOS
 
 Bundel macOS lokal dibuat lewat `build-macos-app.sh` dengan tanda tangan ad-hoc atau identitas pengembangan. Pengujian rilis Developer ID mengikuti GF-DIST.
 
-Bila kelak `cargo tauri build` dipakai: tauri-cli membaca variabel `APPLE_*`
+Pada workflow rilis, Tauri CLI membaca variabel `APPLE_*`
 yang sama dan sudah menandatangani + menotarisasi `.app` sendiri. Jangan
 jalankan `sign-notarize.sh` lagi pada `.app` itu (notarisasi dua kali), atau
 kosongkan variabel `APPLE_*` saat bundler berjalan. `sign-notarize.sh` hanya

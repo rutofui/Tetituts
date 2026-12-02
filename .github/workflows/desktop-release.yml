@@ -1,0 +1,140 @@
+name: Rilis desktop
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-release
+
+jobs:
+  build:
+    name: Rilis ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1 # Tauri Action menggabungkan platform di latest.json yang sama.
+      matrix:
+        include:
+          - os: macos-latest
+            target: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: app,dmg
+            cli_native: cli-darwin-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            bundles: nsis
+            cli_native: cli-win32-x64-msvc
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.rust_targets }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Siapkan kanal pembaruan
+        id: channel
+        shell: bash
+        env:
+          RELEASE_REPOSITORY: ${{ vars.TETITUTS_RELEASE_REPOSITORY }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          [[ "$RELEASE_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || {
+            echo 'Atur TETITUTS_RELEASE_REPOSITORY dengan nama owner/repo.' >&2; exit 1;
+          }
+          [[ -n "$PUBLIC_KEY" ]] || { echo 'Atur TAURI_UPDATER_PUBLIC_KEY.' >&2; exit 1; }
+          info=$(curl -fsS "https://api.github.com/repos/$RELEASE_REPOSITORY")
+          RELEASE_INFO="$info" node --input-type=module <<'JS'
+          import { appendFileSync, writeFileSync } from 'node:fs';
+          const { private: isPrivate, owner, name, default_branch } = JSON.parse(process.env.RELEASE_INFO);
+          if (isPrivate !== false) throw new Error('Repo rilis harus dapat diakses tanpa login.');
+          appendFileSync(process.env.GITHUB_OUTPUT, `owner=${owner.login}\nrepo=${name}\nbranch=${default_branch}\n`);
+          writeFileSync('desktop/tauri.release.json', JSON.stringify({
+            bundle: { createUpdaterArtifacts: true },
+            plugins: { updater: {
+              pubkey: process.env.PUBLIC_KEY.trim(),
+              endpoints: [`https://github.com/${owner.login}/${name}/releases/latest/download/latest.json`],
+            } },
+          }));
+          JS
+
+      - name: Periksa kredensial macOS
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
+            [[ -n "${!name}" ]] || { echo "Atur secret $name." >&2; exit 1; }
+          done
+
+      - name: Pasang CLI Tauri
+        run: npm install --global @tauri-apps/cli@2.13.0 @tauri-apps/${{ matrix.cli_native }}@2.13.0
+
+      - name: Bangun dan unggah ke draf rilis
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.TETITUTS_RELEASE_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+        with:
+          owner: ${{ steps.channel.outputs.owner }}
+          repo: ${{ steps.channel.outputs.repo }}
+          releaseCommitish: ${{ steps.channel.outputs.branch }}
+          tagName: v__VERSION__
+          releaseName: Tetituts v__VERSION__
+          releaseDraft: true
+          projectPath: desktop
+          tauriScript: tauri
+          args: --config tauri.release.json --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
+          updaterJsonPreferNsis: true
+
+  verify:
+    name: Verifikasi draf dan tanda tangan
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Periksa paket kedua platform dan manifest pembaruan
+        env:
+          GH_TOKEN: ${{ secrets.TETITUTS_RELEASE_TOKEN }}
+          GH_REPO: ${{ vars.TETITUTS_RELEASE_REPOSITORY }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y minisign
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("desktop/Cargo.toml", "rb"))["package"]["version"])')
+          release=$(gh api "repos/$GH_REPO/releases/tags/v$version")
+          jq -e '.draft' <<< "$release"
+          gh release download "v$version" --dir release --pattern '*.dmg' --pattern '*_universal.app.tar.gz' --pattern '*_x64-setup.exe' --pattern latest.json
+          cd release
+          ls *.dmg
+          printf '%s' "$PUBLIC_KEY" | tr -d '[:space:]' | base64 --decode > updater.pub
+          jq -e --arg version "$version" '.version == $version' latest.json
+          for platform in darwin-aarch64 darwin-x86_64 windows-x86_64; do
+            package=( *_universal.app.tar.gz )
+            if [[ "$platform" == windows-* ]]; then package=( *_x64-setup.exe ); fi
+            url=$(jq -er --arg file "${package[0]}" '.assets[] | select(.name == $file) | .url' <<< "$release")
+            jq -e --arg platform "$platform" --arg url "$url" '.platforms[$platform].url == $url' latest.json
+            jq -er --arg platform "$platform" '.platforms[$platform].signature' latest.json | base64 --decode > updater.sig
+            minisign -Vm "${package[0]}" -p updater.pub -x updater.sig
+            awk -F '\t' -v version="version:$version" '$NF == version { found=1 } END { exit !found }' updater.sig
+          done

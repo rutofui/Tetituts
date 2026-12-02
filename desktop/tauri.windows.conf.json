@@ -1,6 +1,5 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "version": "0.1.3",
   "bundle": {
     "targets": ["nsis"],
     "windows": {

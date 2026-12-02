@@ -1,14 +1,20 @@
 # Tetituts
 
-Tetituts dirancang untuk berbagi mouse, keyboard, clipboard, dan berkas antar-PC. Aplikasi desktop tersedia sebagai installer Windows x64 dan bundel pengembangan macOS. [Rencana pengembangan](BUILDING_PLAN.md)
+Tetituts berbagi mouse, keyboard, clipboard, dan berkas antar-PC. Rilis desktop berfokus pada macOS dan Windows x64. [Rencana pengembangan](BUILDING_PLAN.md)
 
 ## Instal di Windows
 
-1. Jalankan `Tetituts_0.1.3_x64-setup.exe` pada Windows 10 atau 11 x64. Installer memasang Tetituts untuk akun Windows Anda. Bila Microsoft Edge WebView2 Runtime belum tersedia, installer memerlukan internet untuk mengunduhnya.
-2. Buka **Start → Tetituts**. Menu **Perangkat** menampilkan komputer lokal. Untuk menutup aplikasi sepenuhnya, pilih **Keluar** pada ikon Tetituts di area notifikasi.
+1. Jalankan `Tetituts_<versi>_x64-setup.exe` pada Windows 10 atau 11 x64. Installer memasang Tetituts untuk akun Windows Anda. Bila Microsoft Edge WebView2 Runtime belum tersedia, installer memerlukan internet untuk mengunduhnya.
+2. Buka **Start → Tetituts**. Menu **Perangkat** menampilkan komputer lokal.
 3. Untuk mencopot aplikasi, buka **Pengaturan → Aplikasi**, pilih **Tetituts**, lalu pilih **Copot pemasangan**.
 
 Installer ini belum ditandatangani dengan sertifikat penerbit. Untuk menghasilkan berkas setup dari kode sumber atau GitHub Actions, lihat [panduan membangun installer Windows](desktop/packaging/README.md#installer-windows-x64).
+
+## Penggunaan desktop
+
+Menutup jendela menyembunyikan Tetituts dan perangkat tetap terhubung. Di macOS, pilih **Tampilkan Tetituts** dari ikon menu bar. Di Windows, klik ikon Tetituts di area notifikasi. Pilih **Keluar** dari menu ikon untuk menghentikan aplikasi.
+
+Perangkat yang telah dipasangkan akan tersambung otomatis saat bisa dijangkau, selama opsi **Sambung otomatis** aktif. Pada build yang mendukung pembaruan, gunakan **Pengaturan → Pembaruan aplikasi** untuk memeriksa dan memasang versi baru.
 
 ## Status (jujur)
 

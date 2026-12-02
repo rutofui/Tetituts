@@ -1,12 +1,6 @@
-//! Tray, overlay indikator, pintasan global ambil alih, dan autostart (WS-40 butir 5 dan 6).
-//! Antarmuka beku di dalam WS-40 (dipanggil dari `main.rs`/`runtime.rs`):
-//! - `install(app)`: pasang ikon tray + menu; membaca `app.state::<crate::app_rt::Rt>()`.
-//! - `on_state(app, state)`: dipanggil jembatan event untuk tiap `AppState` baru
-//!   (perbarui status tray, tampil/sembunyikan overlay indikator).
+//! Ikon dan menu tray, pintasan global ambil alih, dan autostart.
 //!
 //! Keputusan:
-//! - Overlay `indicator` dibuat dinamis (lazy, sekali) dari sini dan dipakai ulang (hide/show);
-//!   labelnya cocok dengan `capabilities/indicator.json`.
 //! - Pintasan global Ambil alih: plan hanya menyebut "pintasan global" tanpa tuts. Dipakai
 //!   `settings.chord` (chord darurat "kembali ke lokal", Q-5) karena maknanya sama: merebut komputer
 //!   ini kembali. Terdaftar hanya selama `controlled_by` ada.
@@ -22,14 +16,12 @@ use std::sync::Mutex;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Manager, PhysicalPosition, Runtime, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_global_shortcut::{GlobalShortcut, ShortcutState};
 use tetituts::engine::api::{AppState, Chord, EngineCommand, FocusMode};
 use tetituts::proto::FocusTarget;
 
 pub const TRAY_ID: &str = "main";
-/// Label jendela overlay; sama dengan `windows` di `capabilities/indicator.json`.
-pub const INDICATOR_LABEL: &str = "indicator";
 pub(crate) const MAIN_LABEL: &str = "main";
 
 const ID_SHOW: &str = "show";
@@ -38,10 +30,6 @@ const ID_TAKEOVER: &str = "takeover";
 const ID_PAIR: &str = "pair";
 const ID_PAUSE: &str = "pause";
 const ID_QUIT: &str = "quit";
-
-const INDICATOR_W: f64 = 368.0;
-const INDICATOR_H: f64 = 54.0;
-const INDICATOR_TOP: f64 = 40.0;
 
 // ---------------------------------------------------------------- logika murni
 
@@ -94,8 +82,7 @@ pub fn tray_image(glyph: TrayGlyph) -> Image<'static> {
     }
 }
 
-/// Tampilan tray/overlay yang diturunkan dari `AppState`; dibandingkan agar state beruntun
-/// (hingga 10 Hz) yang tak mengubah apa pun tidak menyentuh menu atau jendela.
+/// Tampilan tray yang diturunkan dari `AppState`; hanya perubahan yang menyentuh menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayView {
     pub status: String,
@@ -105,8 +92,6 @@ pub struct TrayView {
     pub pairing_open: bool,
     pub pairing_enabled: bool,
     pub pause_checked: bool,
-    /// Overlay tampil: dikendalikan (Ambil alih) atau pengendali yang fokusnya di peer.
-    pub overlay: bool,
 }
 
 fn peer_name(state: &AppState, id: &tetituts::proto::DeviceId) -> String {
@@ -153,7 +138,6 @@ pub fn view(state: &AppState) -> TrayView {
         pairing_open,
         pairing_enabled: !pairing_open && state.me.listening,
         pause_checked: state.clipboard.paused,
-        overlay: state.controlled_by.is_some() || state.focus.mode != FocusMode::Local,
     }
 }
 
@@ -191,21 +175,12 @@ pub fn desired_shortcut(state: &AppState) -> Option<String> {
         .and_then(|_| chord_accelerator(&state.settings.chord))
 }
 
-/// Pojok kiri atas overlay (fisik): tengah atas monitor, `margin` logis dari tepi atas.
-pub fn top_center(mon_x: i32, mon_y: i32, mon_w: u32, scale: f64) -> (i32, i32) {
-    let w = (INDICATOR_W * scale).round() as i64;
-    let x = i64::from(mon_x) + (i64::from(mon_w) - w) / 2;
-    let y = i64::from(mon_y) + (INDICATOR_TOP * scale).round() as i64;
-    (x as i32, y as i32)
-}
-
 // ---------------------------------------------------------------- tray
 
-/// Keadaan sinkronisasi shell yang terpisah dari ikon tray agar overlay, autostart,
+/// Keadaan sinkronisasi shell yang terpisah dari ikon tray agar autostart
 /// dan pintasan global tetap berjalan meski tray OS tidak tersedia.
 #[derive(Default)]
 pub struct AppSyncState {
-    overlay: Mutex<Option<bool>>,
     autostart: Mutex<Option<bool>>,
     shortcut: Mutex<Option<String>>,
 }
@@ -252,13 +227,27 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         ],
     )?;
     // `icon_templated` = `icon` di Windows/Linux; di macOS gambar dipakai sebagai template.
-    TrayIconBuilder::with_id(TRAY_ID)
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("Tetituts")
         .icon_templated(tray_image(TrayGlyph::Idle))
         .menu(&menu)
-        .show_menu_on_left_click(true)
-        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()))
-        .build(app)?;
+        .show_menu_on_left_click(!cfg!(target_os = "windows"))
+        .on_menu_event(|app, event| on_menu(app, event.id().as_ref()));
+    #[cfg(target_os = "windows")]
+    let builder = builder.on_tray_icon_event(|tray, event| {
+        use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+        if matches!(
+            event,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            }
+        ) {
+            show_main(tray.app_handle(), Raise::User);
+        }
+    });
+    builder.build(app)?;
     if app.try_state::<AppSyncState>().is_none() {
         app.manage(AppSyncState::default());
     }
@@ -277,44 +266,15 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-fn sync_overlay_and_prefs<R: Runtime>(
-    app: &AppHandle<R>,
-    sync: &AppSyncState,
-    state: &AppState,
-    v: &TrayView,
-) {
-    let show_changed = {
-        let mut last = sync.overlay.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == Some(v.overlay) {
-            false
-        } else {
-            *last = Some(v.overlay);
-            true
-        }
-    };
-    if show_changed {
-        let handle = app.clone();
-        let show = v.overlay;
-        if let Err(e) = app.run_on_main_thread(move || {
-            if let Err(e) = set_overlay(&handle, show) {
-                eprintln!("Tetituts: overlay indikator gagal: {e}");
-            }
-        }) {
-            eprintln!("Tetituts: overlay tidak dapat dijadwalkan: {e}");
-        }
-    }
-    apply_autostart(app, sync, state.settings.autostart);
-    apply_shortcut(app, sync, desired_shortcut(state));
-}
-
 pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
-    let v = view(state);
     if let Some(sync) = app.try_state::<AppSyncState>() {
-        sync_overlay_and_prefs(app, &sync, state, &v);
+        apply_autostart(app, &sync, state.settings.autostart);
+        apply_shortcut(app, &sync, desired_shortcut(state));
     }
     let Some(ctl) = app.try_state::<TrayCtl<R>>() else {
         return;
     };
+    let v = view(state);
     let changed = {
         let mut last = ctl.last.lock().unwrap_or_else(|e| e.into_inner());
         if last.as_ref() == Some(&v) {
@@ -363,50 +323,6 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
                 eprintln!("Tetituts: ikon tray gagal diperbarui: {e}");
             }
         }
-    }
-}
-
-fn set_overlay<R: Runtime>(app: &AppHandle<R>, show: bool) -> tauri::Result<()> {
-    let window = match app.get_webview_window(INDICATOR_LABEL) {
-        Some(w) => w,
-        None if !show => return Ok(()),
-        None => WebviewWindowBuilder::new(
-            app,
-            INDICATOR_LABEL,
-            WebviewUrl::App("indicator.html".into()),
-        )
-        .title("Indikator Tetituts")
-        .inner_size(INDICATOR_W, INDICATOR_H)
-        .decorations(false)
-        .resizable(false)
-        .maximizable(false)
-        .minimizable(false)
-        .closable(false)
-        .shadow(false)
-        .focused(false)
-        .focusable(false)
-        .always_on_top(true)
-        .visible_on_all_workspaces(true)
-        .skip_taskbar(true)
-        .visible(false)
-        .build()?,
-    };
-    if show {
-        // MockRuntime tidak mengimplementasikan primary_monitor (panik): lewati di tes.
-        if !cfg!(test) {
-            if let Ok(Some(m)) = app.primary_monitor() {
-                let (x, y) = top_center(
-                    m.position().x,
-                    m.position().y,
-                    m.size().width,
-                    m.scale_factor(),
-                );
-                window.set_position(PhysicalPosition::new(x, y))?;
-            }
-        }
-        window.show()
-    } else {
-        window.hide()
     }
 }
 
@@ -535,7 +451,16 @@ fn raise(w: &impl Surface, why: Raise) {
 /// Munculkan dan fokuskan jendela utama (menu Tampilkan/Izinkan pemasangan, prompt
 /// pairing, klik ikon Dock). `false` bila jendela utama tidak ada.
 pub(crate) fn show_main<R: Runtime>(app: &AppHandle<R>, why: Raise) -> bool {
-    show_found(app.get_webview_window(MAIN_LABEL), why)
+    let window = app.get_webview_window(MAIN_LABEL);
+    #[cfg(target_os = "macos")]
+    if window
+        .as_ref()
+        .is_some_and(|w| w.is_visible().is_ok_and(|visible| !visible))
+        && app.tray_by_id(TRAY_ID).is_some()
+    {
+        let _ = app.set_dock_visibility(true);
+    }
+    show_found(window, why)
 }
 
 fn show_found(found: Option<impl Surface>, why: Raise) -> bool {
@@ -685,7 +610,7 @@ mod tests {
     fn view_flags_follow_state() {
         let mut s = fixture();
         let v = view(&s);
-        assert!(!v.can_return_local && !v.can_take_over && !v.overlay);
+        assert!(!v.can_return_local && !v.can_take_over);
         assert!(v.pairing_enabled && !v.pairing_open && !v.pause_checked);
 
         s.controlled_by = Some(ControlledBy {
@@ -693,18 +618,18 @@ mod tests {
             broadcast: false,
         });
         let v = view(&s);
-        assert!(v.can_take_over && v.overlay && !v.can_return_local);
+        assert!(v.can_take_over && !v.can_return_local);
 
         s.controlled_by = None;
         s.focus.mode = FocusMode::Remote;
         let v = view(&s);
-        assert!(v.can_return_local && v.overlay && !v.can_take_over);
+        assert!(v.can_return_local && !v.can_take_over);
 
         s.focus = tetituts::engine::api::FocusState::local();
         s.pairing.open_until = Some(1);
         s.clipboard.paused = true;
         let v = view(&s);
-        assert!(v.pairing_open && !v.pairing_enabled && v.pause_checked && !v.overlay);
+        assert!(v.pairing_open && !v.pairing_enabled && v.pause_checked);
         assert_eq!(pair_label(true), "Pemasangan terbuka\u{2026}");
         assert_eq!(pair_label(false), "Izinkan pemasangan (60 detik)");
 
@@ -835,48 +760,20 @@ mod tests {
     }
 
     #[test]
-    fn indicator_is_centered_below_the_top_edge() {
-        assert_eq!(top_center(0, 0, 1920, 1.0), (776, 40));
-        assert_eq!(top_center(-3456, 0, 3456, 2.0), (-3456 + 1360, 80));
-    }
-
-    #[test]
-    fn indicator_label_matches_its_capability() {
-        let cap: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/indicator.json")).unwrap();
-        assert_eq!(cap["windows"], serde_json::json!([INDICATOR_LABEL]));
-        let main: serde_json::Value =
-            serde_json::from_str(include_str!("../capabilities/main.json")).unwrap();
-        assert_eq!(main["windows"], serde_json::json!([MAIN_LABEL]));
-    }
-
-    // Runtime tiruan: overlay dibuat lazy lalu dipakai ulang. `install` tidak diuji di sini:
-    // menu muda macOS hanya dapat dibuat di thread utama (bukan thread tes).
-    #[test]
-    fn mock_runtime_overlay_is_lazy_and_reused() {
+    fn control_changes_do_not_open_a_window() {
         let app = tauri::test::mock_app();
         let h = app.handle();
+        h.manage(AppSyncState::default());
         let mut s = fixture();
-        on_state(h, &s); // tanpa TrayCtl: tidak panik
-        set_overlay(h, false).unwrap();
-        assert!(
-            h.get_webview_window(INDICATOR_LABEL).is_none(),
-            "tidak dibuat bila tak perlu"
-        );
         s.controlled_by = Some(ControlledBy {
             peer: peer_id(&s, "Mac Mini"),
             broadcast: false,
         });
-        assert!(view(&s).overlay);
-        set_overlay(h, true).unwrap();
-        assert!(h.get_webview_window(INDICATOR_LABEL).is_some());
-        set_overlay(h, true).unwrap(); // dipakai ulang: tidak galat label ganda
-        set_overlay(h, false).unwrap();
-        assert!(
-            h.get_webview_window(INDICATOR_LABEL).is_some(),
-            "disembunyikan, bukan dibuang"
-        );
-        assert_eq!(h.webview_windows().len(), 1);
+        on_state(h, &s);
+        s.controlled_by = None;
+        s.focus.mode = FocusMode::Remote;
+        on_state(h, &s);
+        assert!(h.webview_windows().is_empty());
     }
 
     #[derive(Clone, Default)]
@@ -932,10 +829,10 @@ mod tests {
         let app = tauri::test::mock_app();
         let h = app.handle();
         assert!(!show_main(h, Raise::User), "tanpa jendela utama");
-        tauri::WebviewWindowBuilder::new(h, INDICATOR_LABEL, Default::default())
+        tauri::WebviewWindowBuilder::new(h, "auxiliary", Default::default())
             .build()
             .unwrap();
-        assert!(!show_main(h, Raise::Prompt), "overlay bukan jendela utama");
+        assert!(!show_main(h, Raise::Prompt));
         tauri::WebviewWindowBuilder::new(h, MAIN_LABEL, Default::default())
             .build()
             .unwrap();

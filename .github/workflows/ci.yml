@@ -8,7 +8,8 @@
 #       branches: [main]
 #     pull_request:
 #
-# Jalur ini membuktikan status `aplikasi-terkompilasi` untuk Windows dan Linux tanpa perangkat.
+# Jalur ini membuktikan status `aplikasi-terkompilasi` untuk macOS dan Windows tanpa perangkat.
+# Pengujian Linux (termasuk Wayland) tersedia lewat opsi include_linux.
 # Tanpa rahasia. Tanpa bundler/signing (itu skrip desktop/packaging, dijalankan lokal). Fitur `ble`
 # (eksperimental) hanya dibangun di job `ble` (macOS: tes ble_gate + clippy). Build desktop biasa TANPA `dev-hooks`.
 # Aksi pihak ketiga dipin ke SHA komit (versi di komentar). Toolchain Rust dipin ke 1.99.1 = versi lokal
@@ -18,6 +19,11 @@ name: ci
 
 on:
   workflow_dispatch:
+    inputs:
+      include_linux:
+        description: Sertakan build eksperimental Linux
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,21 +44,13 @@ defaults:
 jobs:
   # Matriks utama: build aplikasi desktop (tanpa dev-hooks) + tes crate akar, desktop, dan platform OS.
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: test (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || matrix.platform == 'windows' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-24.04 = LTS terkini; menyediakan libwebkit2gtk-4.1-dev (Tauri 2).
-        os: [macos-latest, windows-latest, ubuntu-24.04]
-        include:
-          - os: macos-latest
-            platform: macos
-          - os: windows-latest
-            platform: windows
-          - os: ubuntu-24.04
-            platform: linux
+        platform: ${{ fromJSON(inputs.include_linux && '["macos", "windows", "linux"]' || '["macos", "windows"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -112,6 +110,7 @@ jobs:
 
   # Backend Wayland eksperimental (fitur `wayland`, bawaan mati) pada Ubuntu.
   wayland:
+    if: inputs.include_linux
     name: desktop --features wayland (ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 60

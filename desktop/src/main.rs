@@ -15,6 +15,7 @@ mod cmd_peers;
 mod cmd_settings;
 mod cmd_sharing;
 mod cmd_state;
+mod cmd_update;
 #[cfg(feature = "dev-hooks")]
 mod dev_hooks;
 mod hex_arg;
@@ -41,6 +42,9 @@ macro_rules! app_handler {
             cmd_state::os_permissions_request,
             cmd_state::app_reveal_location,
             cmd_state::app_relaunch,
+            cmd_update::app_update_info,
+            cmd_update::app_update_check,
+            cmd_update::app_update_install,
             cmd_pairing::pairing_open,
             cmd_pairing::pairing_close,
             cmd_pairing::pair_with,
@@ -90,6 +94,8 @@ fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
 /// `dev_fixtures` (hanya build `dev-hooks`).
 fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     let builder = with_plugins(builder);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "dev-hooks")]
     let builder = builder.invoke_handler(app_handler![
         identify::identify_monitors,
@@ -250,9 +256,7 @@ fn main() {
                 fail_start(app.handle(), &detail);
                 return Ok(());
             }
-            // Tray gagal tidak fatal: tanpa tray, tombol tutup jendela keluar dari aplikasi
-            // (lihat on_window_event). Batasan: di Linux tray-icon memuat libappindicator
-            // secara dinamis dan panik sendiri bila pustakanya tidak ada.
+            // Tray gagal tidak fatal. Dock atau taskbar dapat memulihkan jendela.
             if let Err(e) = tray::install(app.handle()) {
                 eprintln!("Tetituts: ikon tray tidak tersedia: {e}");
                 if let Some(rt) = app.try_state::<app_rt::Rt>() {
@@ -265,18 +269,23 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Menutup jendela utama = sembunyikan; keluar lewat menu tray. Tanpa tray tidak ada
-            // cara memunculkannya lagi, jadi tutup = keluar.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == tray::MAIN_LABEL {
-                    let handle = window.app_handle();
-                    if handle.tray_by_id(tray::TRAY_ID).is_some() {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    } else {
-                        handle.exit(0);
-                    }
+            let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            let app = window.app_handle();
+            if window.label() != tray::MAIN_LABEL || app.try_state::<app_rt::Rt>().is_none() {
+                return;
+            }
+            api.prevent_close();
+            if app.tray_by_id(tray::TRAY_ID).is_some() {
+                if let Err(err) = window.hide() {
+                    eprintln!("Tetituts: jendela tidak dapat disembunyikan: {err}");
+                } else {
+                    #[cfg(target_os = "macos")]
+                    let _ = app.set_dock_visibility(false);
                 }
+            } else {
+                let _ = window.minimize();
             }
         });
     // Galat setup (mis. jendela config gagal dibuat): pesan + kode keluar 1, tanpa panik.
@@ -305,7 +314,7 @@ fn main() {
 /// Kode dan pesan Notice bila ikon tray gagal dipasang (khusus desktop).
 const NOTICE_NO_TRAY: &str = "tray";
 const NO_TRAY_MESSAGE: &str =
-    "Ikon tray tidak tersedia; menutup jendela akan keluar dari Tetituts.";
+    "Ikon tray tidak tersedia. Buka kembali Tetituts dari Dock atau taskbar.";
 
 #[cfg(test)]
 mod tests {
@@ -327,6 +336,7 @@ mod tests {
             );
         }
         assert!(assets.iter().all(|(key, _)| !key.starts_with("/selftest.")));
+        assert!(assets.get(&"indicator.html".into()).is_none());
     }
 
     /// Runtime tanpa engine: semua `Rt::call` menghasilkan `belum_tersedia`.
@@ -403,10 +413,10 @@ mod tests {
                 .build()
                 .expect("jendela tiruan")
         };
-        let (overlay, main) = (window(tray::INDICATOR_LABEL), window(tray::MAIN_LABEL));
         let notices = || events.lock().unwrap().clone();
-        let _ = invoke(&overlay, "app_state", json!({}));
-        assert!(notices().is_empty(), "overlay tidak boleh menguras Notice");
+        let _ = invoke(&window("auxiliary"), "app_state", json!({}));
+        assert!(notices().is_empty());
+        let main = window(tray::MAIN_LABEL);
         let _ = invoke(&main, "app_state", json!({}));
         let _ = invoke(&main, "app_state", json!({}));
         let got = notices();
@@ -414,7 +424,7 @@ mod tests {
         assert_eq!(got[0].0, app_rt::EV_NOTICE);
         assert_eq!(got[0].1["type"], "notice");
         assert_eq!(got[0].1["code"], "tray");
-        assert!(got[0].1["message"].as_str().unwrap().contains("keluar"));
+        assert_eq!(got[0].1["message"], NO_TRAY_MESSAGE);
     }
 
     fn not_available() -> Value {

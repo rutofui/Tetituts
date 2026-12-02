@@ -109,6 +109,14 @@ export function mount(root, ctx) {
   const experiments = group("Fitur eksperimental");
   experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Setelah menyimpan, mulai ulang aplikasi untuk menerapkan perubahan ini."));
   for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
+
+  const updates = group("Pembaruan aplikasi");
+  updates.hidden = true;
+  const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
+  const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Periksa pembaruan");
+  const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
+  updates.append(appVersion, updateButton, updateStatus);
+
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
   const footer = el("div", { class: "settings-footer" });
@@ -228,6 +236,34 @@ export function mount(root, ctx) {
     syncDirty();
   }
 
+  let availableVersion = null;
+  async function doUpdate() {
+    if (updateButton.hasAttribute("disabled")) return;
+    const version = availableVersion;
+    if (version && (saving || touched.size)) {
+      updateStatus.textContent = "Simpan perubahan pengaturan sebelum memasang pembaruan.";
+      return;
+    }
+    updateButton.setAttribute("disabled", "");
+    updateStatus.textContent = version ? "Mengunduh dan memasang pembaruan…" : "Memeriksa pembaruan…";
+    try {
+      if (version) {
+        await ctx.ipc.invoke("app_update_install", { version });
+        updateStatus.textContent = "Memulai ulang Tetituts…";
+        return;
+      }
+      availableVersion = await ctx.ipc.invoke("app_update_check");
+      updateStatus.textContent = availableVersion
+        ? `Versi ${availableVersion} tersedia. Tetituts akan dimulai ulang setelah pemasangan.`
+        : "Tetituts sudah menggunakan versi terbaru.";
+    } catch (e) {
+      if (e?.code === "versi_berubah") availableVersion = null;
+      updateStatus.textContent = `${version ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+    }
+    updateButton.textContent = availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
+    updateButton.removeAttribute("disabled");
+  }
+
   for (const [f, c] of Object.entries(controls)) {
     const mark = () => { touched.add(f); syncDirty(); };
     on(c, "input", mark);
@@ -238,6 +274,14 @@ export function mount(root, ctx) {
   on(controls.port, "keydown", onEnter);
   on(save, "click", () => { void doSave(); });
   on(pick, "click", () => { void doPick(); });
+  on(updateButton, "click", () => { void doUpdate(); });
+  ctx.ipc.invoke("app_update_info").then((info) => {
+    if (!alive) return;
+    updates.hidden = false;
+    appVersion.textContent = `Versi terpasang ${info.version}`;
+    updateButton.hidden = !info.enabled;
+    if (!info.enabled) updateStatus.textContent = "Pembaruan tidak tersedia untuk build ini.";
+  }).catch(() => {});
 
   // ---- muat awal: settings_get, cadangan state.settings ----
   showSupport();

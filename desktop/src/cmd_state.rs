@@ -178,9 +178,7 @@ pub(crate) fn check_abs_path(what: &str, path: &str) -> Result<(), EngineError> 
 
 // ---------------------------------------------------------------- perintah
 
-/// `AppState` terakhir (snapshot jembatan event). Notice tertunda sejak start dipancarkan
-/// hanya untuk jendela utama: overlay `indicator` juga memanggil `app_state` dan tidak
-/// boleh menguras Notice sebelum webview utama mendengarkannya.
+/// `AppState` terakhir. Notice sejak start dipancarkan saat jendela utama siap.
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn app_state<R: tauri::Runtime>(
     window: tauri::Window<R>,
@@ -250,7 +248,10 @@ pub(crate) fn resolve_bundle_or_exe(exe: &Path) -> std::path::PathBuf {
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn app_reveal_location() -> Result<String, EngineError> {
     let exe = std::env::current_exe().map_err(|e| {
-        EngineError::new("buka_lokasi_gagal", format!("gagal membaca lokasi aplikasi: {e}"))
+        EngineError::new(
+            "buka_lokasi_gagal",
+            format!("gagal membaca lokasi aplikasi: {e}"),
+        )
     })?;
     let target = resolve_bundle_or_exe(&exe);
     #[cfg(target_os = "macos")]
