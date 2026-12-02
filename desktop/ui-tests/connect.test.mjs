@@ -460,6 +460,29 @@ test("LAN: lan_browse gagal tampil di section, tidak melempar", async () => {
   assert.match(txt(sec(m, "lan").querySelector('[data-role="lan-error"]')), /belum tersedia/);
 });
 
+test("LAN: setelah pencarian dicoba kembali, petunjuk tampil hingga komputer LAN ditemukan", async () => {
+  let first = true;
+  const m = await mountVis({ lan_browse() {
+    if (first) { first = false; throw new Error("Pencarian terhenti"); }
+  } });
+  await tick();
+  const section = sec(m, "lan");
+  const empty = section.querySelector('[data-role="lan-empty"]');
+  const retry = section.querySelector('[data-action="lan-retry"]');
+  const otherRoutes = m.s.candidates.filter((c) => c.source !== "lan");
+  m.panel.update({ ...m.s, candidates: otherRoutes });
+  assert.ok(empty.hidden);
+  assert.equal(retry.hidden, false);
+  retry.click();
+  await tick();
+  assert.equal(empty.hidden, false);
+  assert.match(txt(empty), /jaringan yang sama melalui Wi-Fi atau kabel/);
+  assert.match(txt(empty), /Di komputer tujuan, buka Tetituts/);
+  m.panel.update(m.s);
+  assert.ok(empty.hidden);
+  m.panel.unmount();
+});
+
 // ---- Tailscale ----
 test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });

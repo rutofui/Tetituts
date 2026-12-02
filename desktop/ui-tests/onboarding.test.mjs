@@ -13,7 +13,7 @@ const row = (m, k) => m.root.querySelector(`[data-perm="${k}"]`);
 const stateText = (m, k) => row(m, k).querySelector('[data-role="state"]').textContent;
 const btn = (m, k) => row(m, k).querySelector('[data-action="request"]');
 const summary = (m) => m.root.querySelector('[data-role="summary"]').textContent;
-const message = (m) => m.root.querySelector('[role="status"]').textContent;
+const message = (m) => m.root.querySelector('[data-role="message"]').textContent;
 
 async function mounted(raw = readRawFixtures()) {
   const m = await mountPanel("onboarding", { raw });
@@ -189,7 +189,7 @@ test("onboarding.js tanpa string global Tauri", () => {
   assert.ok(!src.includes("__TAURI__"));
 });
 
-test("macOS: panduan 2 langkah, Finder/relaunch, tombol pengaturan jaringan/bt/clip, dan recheck otomatis saat fokus", async () => {
+test("macOS: akses jaringan lokal, bantuan input terpisah dan periksa ulang saat fokus", async () => {
   const listeners = {};
   const origAdd = globalThis.addEventListener;
   const origRem = globalThis.removeEventListener;
@@ -216,9 +216,19 @@ test("macOS: panduan 2 langkah, Finder/relaunch, tombol pengaturan jaringan/bt/c
     const guide = m.root.querySelector("[data-macos-guide]");
     assert.ok(guide && !guide.hasAttribute("hidden"), "panduan macOS tampil");
     assert.ok(m.root.querySelector('[data-role="macos-help"]'), "bantuan pemecahan masalah tersedia");
-    assert.equal(btn(m, "local_network").textContent, "Buka Pengaturan");
+    const openNetwork = m.root.querySelector('[data-action="network-settings"]');
+    const seeDevices = m.root.querySelector('[data-action="network-devices"]');
+    assert.ok(openNetwork.hasAttribute("data-primary"));
+    openNetwork.click();
+    await tick();
+    assert.ok(seeDevices.hasAttribute("data-primary"));
+    assert.deepEqual(m.ipc.calls()[0].args, { which: "local_network" });
+    let shown;
+    m.ctx.show = (panel) => { shown = panel; };
+    seeDevices.click();
+    assert.equal(shown, "connect");
     assert.equal(btn(m, "pasteboard").textContent, "Buka Pengaturan");
-    assert.equal(m.root.querySelectorAll("li").length, 6);
+    assert.equal(m.root.querySelectorAll("li").length, 5);
 
     m.root.querySelector('[data-action="reveal-app"]').click();
     await tick();
@@ -231,8 +241,9 @@ test("macOS: panduan 2 langkah, Finder/relaunch, tombol pengaturan jaringan/bt/c
     listeners.focus();
     await tick();
     const calls = m.ipc.calls();
-    assert.deepEqual(calls.map((c) => c.cmd), ["app_reveal_location", "app_relaunch", "os_permissions_status"]);
-    assert.equal(summary(m), "6 izin diberikan.");
+    assert.deepEqual(calls.map((c) => c.cmd), ["os_permissions_request", "app_reveal_location", "app_relaunch", "os_permissions_status"]);
+    assert.ok(m.root.querySelector('[data-role="summary"]').hidden);
+    assert.ok(openNetwork.hidden);
     m.panel.unmount();
     assert.equal(listeners.focus, undefined, "listener focus dibersihkan saat unmount");
   } finally {
@@ -241,4 +252,27 @@ test("macOS: panduan 2 langkah, Finder/relaunch, tombol pengaturan jaringan/bt/c
     if (origRem === undefined) delete globalThis.removeEventListener;
     else globalThis.removeEventListener = origRem;
   }
+});
+
+test("macOS: status LAN yang tak terbaca mengikuti penemuan perangkat tanpa menganggap izin diberikan", async () => {
+  const raw = readRawFixtures();
+  Object.assign(raw.state.os_permissions, { accessibility: "granted", local_network: "unknown" });
+  raw.state.candidates = [{ source: "ble" }];
+  raw.state.peers = [];
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+  m.panel.update(raw.state);
+  const title = m.root.querySelector('[id="onb-network-title"]');
+  const help = m.root.querySelector('[data-role="macos-help"]');
+  assert.equal(title.textContent, "Hubungkan lewat jaringan lokal");
+  assert.ok(help.contains(m.root.querySelector('[data-action="relaunch-app"]')));
+  assert.equal(help.hasAttribute("open"), false);
+  m.ipc.useFake({ state: raw.state, handlers: { os_permissions_request: () => { throw Error(); } } });
+  m.root.querySelector('[data-action="network-settings"]').click();
+  await tick();
+  assert.match(m.root.querySelector('[data-role="network-message"]').textContent, /Privasi & Keamanan → Jaringan Lokal/);
+  m.panel.update({ ...raw.state, candidates: [{ source: "lan" }] });
+  assert.match(title.textContent, /Perangkat ditemukan/);
+  m.panel.update(raw.state);
+  assert.equal(title.textContent, "Hubungkan lewat jaringan lokal");
+  m.panel.unmount();
 });

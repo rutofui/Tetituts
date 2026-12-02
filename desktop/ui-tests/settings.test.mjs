@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mountPanel, readRawFixtures, UI_DIR } from "./harness.mjs";
+import { createDocument, mountPanel, readRawFixtures, UI_DIR } from "./harness.mjs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
@@ -65,6 +65,62 @@ test("pembaruan memeriksa versi, meminta klik pemasangan, dan memulihkan tombol 
   assert.deepEqual(attempts, ["0.1.5"]);
   assert.equal(button.textContent, "Periksa pembaruan");
   assert.equal(button.hasAttribute("disabled"), false);
+});
+
+test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka kembali", async () => {
+  const storage = new Map();
+  const attempts = [];
+  let checks = 0;
+  let releaseCheck;
+  const checkedVersion = new Promise((resolve) => { releaseCheck = resolve; });
+  function startSettings(enabled = true) {
+    const doc = createDocument(["settings"]);
+    doc.defaultView = { localStorage: {
+      getItem: (key) => storage.get(key),
+      setItem: (key, value) => storage.set(key, value),
+    } };
+    const root = doc.querySelector('[data-panel="settings"]');
+    const panel = mod.mount(root, { os: "macos", ipc: { async invoke(cmd, args) {
+      if (cmd === "settings_get") return rawSettings();
+      if (cmd === "app_update_info") return { version: "0.1.4", enabled };
+      if (cmd === "app_update_check") {
+        checks += 1;
+        return checkedVersion;
+      }
+      if (cmd === "app_update_install") attempts.push(args.version);
+    } } });
+    return { root, panel, toggle: root.querySelector('[id="settings-auto-update"]') };
+  }
+
+  const first = startSettings();
+  await tick();
+  assert.equal(first.toggle.checked, false);
+  assert.equal(checks, 0);
+  first.toggle.checked = true;
+  first.toggle.dispatch("change");
+  first.panel.unmount();
+
+  const disabled = startSettings(false);
+  await tick();
+  assert.ok(disabled.toggle.hasAttribute("disabled"));
+  assert.equal(checks, 0);
+  disabled.panel.unmount();
+
+  const next = startSettings();
+  await tick();
+  assert.equal(next.toggle.checked, true);
+  assert.equal(checks, 1);
+  edit(next, "name", "Belum disimpan");
+  releaseCheck("0.1.5");
+  await tick();
+  assert.deepEqual(attempts, []);
+  assert.match(q(next, '[data-role="app-update-status"]').textContent, /Simpan perubahan/);
+  next.panel.unmount();
+
+  const clean = startSettings();
+  await tick();
+  assert.deepEqual(attempts, ["0.1.5"]);
+  assert.match(q(clean, '[data-role="app-update-status"]').textContent, /Memulai ulang/);
 });
 
 test("cadangan state.settings bila settings_get gagal", async () => {

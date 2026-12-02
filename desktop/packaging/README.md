@@ -225,7 +225,7 @@ Di GitHub, buka **Actions → Installer Windows → Run workflow**. Setelah uji 
 
 ## Rilis desktop dan pembaruan
 
-Workflow **Rilis desktop** membangun macOS universal (Apple Silicon dan Intel) serta Windows x64. Paket awal berupa DMG atau installer NSIS. Di versi rilis yang mendukung pembaruan, buka **Pengaturan → Pembaruan aplikasi → Periksa pembaruan**, lalu pilih versi yang akan dipasang. Tetituts dimulai ulang setelah pemasangan di tempat dengan profil, perangkat pasangan, dan tata letak yang sama. Untuk beralih dari build lama atau lokal, pasang rilis pertama yang mendukung pembaruan di atas versi yang terpasang.
+Workflow **Rilis desktop** membangun macOS universal (Apple Silicon dan Intel) serta Windows x64. Paket awal berupa DMG atau installer NSIS. Di versi rilis yang mendukung pembaruan, buka **Pengaturan → Pembaruan aplikasi**. Aktifkan **Pasang pembaruan otomatis saat aplikasi dibuka** agar Tetituts memasang versi baru pada peluncuran berikutnya jika tersedia. Opsi ini awalnya nonaktif. Untuk memasang secara manual, pilih **Periksa pembaruan**, lalu pilih versi yang akan dipasang. Tetituts dimulai ulang setelah pemasangan di tempat dengan profil, perangkat pasangan, dan tata letak yang sama. Untuk beralih dari build lama atau lokal, pasang rilis pertama yang mendukung pembaruan di atas versi yang terpasang.
 
 GitHub Releases di repo Tetituts menyajikan artefak dan `latest.json`. Workflow memakai token bawaan GitHub Actions. Isi pengaturan berikut pada repo Tetituts.
 

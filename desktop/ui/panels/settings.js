@@ -32,6 +32,7 @@ export function validateSettings(s) {
 }
 
 const errText = (e) => e?.message ?? String(e);
+const AUTO_UPDATE_KEY = "tetituts.autoUpdate";
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
@@ -113,9 +114,12 @@ export function mount(root, ctx) {
   const updates = group("Pembaruan aplikasi");
   updates.hidden = true;
   const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
+  const autoUpdate = el("input", { type: "checkbox", id: "settings-auto-update", disabled: "" });
+  const autoUpdateRow = el("div", { class: "settings-row" });
+  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Pasang pembaruan otomatis saat aplikasi dibuka"), autoUpdate);
   const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Periksa pembaruan");
   const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
-  updates.append(appVersion, updateButton, updateStatus);
+  updates.append(appVersion, autoUpdateRow, updateButton, updateStatus);
 
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
@@ -237,31 +241,36 @@ export function mount(root, ctx) {
   }
 
   let availableVersion = null;
-  async function doUpdate() {
+  async function doUpdate(automatic = false) {
     if (updateButton.hasAttribute("disabled")) return;
-    const version = availableVersion;
-    if (version && (saving || touched.size)) {
-      updateStatus.textContent = "Simpan perubahan pengaturan sebelum memasang pembaruan.";
-      return;
-    }
+    let installing = false;
+    let restarting = false;
     updateButton.setAttribute("disabled", "");
-    updateStatus.textContent = version ? "Mengunduh dan memasang pembaruan…" : "Memeriksa pembaruan…";
     try {
-      if (version) {
-        await ctx.ipc.invoke("app_update_install", { version });
-        updateStatus.textContent = "Memulai ulang Tetituts…";
+      if (!availableVersion) {
+        updateStatus.textContent = "Memeriksa pembaruan…";
+        availableVersion = await ctx.ipc.invoke("app_update_check");
+        updateStatus.textContent = availableVersion
+          ? `Versi ${availableVersion} tersedia. Tetituts akan dimulai ulang setelah pemasangan.`
+          : "Tetituts sudah menggunakan versi terbaru.";
+        if (!automatic || !autoUpdate.checked || !availableVersion || !alive) return;
+      }
+      if (saving || touched.size) {
+        updateStatus.textContent = "Simpan perubahan pengaturan sebelum memasang pembaruan.";
         return;
       }
-      availableVersion = await ctx.ipc.invoke("app_update_check");
-      updateStatus.textContent = availableVersion
-        ? `Versi ${availableVersion} tersedia. Tetituts akan dimulai ulang setelah pemasangan.`
-        : "Tetituts sudah menggunakan versi terbaru.";
+      installing = true;
+      updateStatus.textContent = "Mengunduh dan memasang pembaruan…";
+      await ctx.ipc.invoke("app_update_install", { version: availableVersion });
+      restarting = true;
+      updateStatus.textContent = "Memulai ulang Tetituts…";
     } catch (e) {
       if (e?.code === "versi_berubah") availableVersion = null;
-      updateStatus.textContent = `${version ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+      updateStatus.textContent = `${installing ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+    } finally {
+      updateButton.textContent = availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
+      if (!restarting) updateButton.removeAttribute("disabled");
     }
-    updateButton.textContent = availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
-    updateButton.removeAttribute("disabled");
   }
 
   for (const [f, c] of Object.entries(controls)) {
@@ -275,12 +284,30 @@ export function mount(root, ctx) {
   on(save, "click", () => { void doSave(); });
   on(pick, "click", () => { void doPick(); });
   on(updateButton, "click", () => { void doUpdate(); });
+  on(autoUpdate, "change", () => {
+    try {
+      doc.defaultView.localStorage.setItem(AUTO_UPDATE_KEY, String(autoUpdate.checked));
+    } catch {
+      autoUpdate.checked = !autoUpdate.checked;
+      ctx.notify("Gagal menyimpan opsi pembaruan otomatis.");
+    }
+  });
   ctx.ipc.invoke("app_update_info").then((info) => {
     if (!alive) return;
     updates.hidden = false;
     appVersion.textContent = `Versi terpasang ${info.version}`;
     updateButton.hidden = !info.enabled;
-    if (!info.enabled) updateStatus.textContent = "Pembaruan tidak tersedia untuk build ini.";
+    if (!info.enabled) {
+      updateStatus.textContent = "Pembaruan tidak tersedia untuk build ini.";
+      return;
+    }
+    try {
+      autoUpdate.checked = doc.defaultView.localStorage.getItem(AUTO_UPDATE_KEY) === "true";
+      autoUpdate.removeAttribute("disabled");
+    } catch {
+      updateStatus.textContent = "Opsi pembaruan otomatis tidak dapat dimuat.";
+    }
+    if (autoUpdate.checked) void doUpdate(true);
   }).catch(() => {});
 
   // ---- muat awal: settings_get, cadangan state.settings ----

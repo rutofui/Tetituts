@@ -328,7 +328,8 @@ export function mount(root, ctx) {
   lanErrBox.append(lanError, lanRetry);
   lanErrBox.hidden = true;
   const lanList = h("ul", { "data-role": "lan-list" });
-  const lanEmpty = h("p", { "data-role": "lan-empty" }, "Belum ada perangkat yang ditemukan. Buka Tetituts di perangkat tujuan atau masukkan alamatnya.");
+  const lanEmpty = h("p", { "data-role": "lan-empty" },
+    "Belum ada komputer yang ditemukan. Hubungkan kedua komputer ke jaringan yang sama melalui Wi-Fi atau kabel. Di komputer tujuan, buka Tetituts dan pastikan “Terima koneksi masuk” aktif di Pengaturan. Daftar ini diperbarui otomatis.");
   lan.s.append(lanErrBox, lanEmpty, lanList);
 
   const manual = section("manual", "Alamat manual");
@@ -478,6 +479,7 @@ export function mount(root, ctx) {
     setText(lanError, "");
     lanRetry.hidden = true;
     lanErrBox.hidden = true;
+    lanEmpty.hidden = !current || lanList.children.length > 0;
     ipc.invoke("lan_browse", { on: true }).catch((e) => {
       if (alive) {
         setText(lanError, errorText(e));
