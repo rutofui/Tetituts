@@ -2,6 +2,7 @@
 name = "tetituts-desktop"
 version = "0.1.4"
 edition = "2021"
+license = "MIT"
 publish = false
 
 [build-dependencies]

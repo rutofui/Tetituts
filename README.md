@@ -41,4 +41,4 @@ Tetituts berbagi mouse, keyboard, papan klip, dan berkas antarkomputer. Mulai da
 
 ## License
 
-A project license is pending.
+Tetituts is available under the [MIT License](LICENSE).

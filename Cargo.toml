@@ -2,6 +2,7 @@
 name = "tetituts"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 
 # Dependensi inti sampai G-5 (A-4, didaftar WS-00). Daftar akhir:
