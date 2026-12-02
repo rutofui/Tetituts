@@ -331,6 +331,11 @@ pub struct DetectedMonitors {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
     Done,
+    /// `UpdateSettings -> { settings_rev }`: revisi pengaturan efektif sesudah perubahan
+    /// diterapkan (sama dengan `AppState.settings_rev` snapshot yang memuatnya). Aditif.
+    Settings {
+        settings_rev: u64,
+    },
     /// `pair_with -> { attempt }`.
     Attempt {
         attempt: u64,
@@ -686,6 +691,11 @@ pub struct PeerView {
     pub last_error: Option<String>,
     /// Sistem operasi lawan bila sudah `Hello`.
     pub os: Option<Os>,
+    /// Belum terhubung, tetapi engine sedang atau akan mencoba menyambung (dial
+    /// berjalan, `Connect` eksplisit menunggu, atau sambung otomatis tanpa `hold`).
+    /// Aditif; dihilangkan dari JSON bila `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub connecting: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -808,6 +818,37 @@ pub struct TransferView {
     /// dari JSON bila `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// Tawaran masuk yang menunggu jawaban: sisa waktu menjawab (ms) dari jam
+    /// monoton engine, dihitung ulang tiap kali snapshot diserahkan ke UI
+    /// ([`AppState::refresh_answer_times`]). Aditif; dihilangkan bila `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_in_ms: Option<u64>,
+    /// Tenggat monoton sumber `answer_in_ms`; diisi kait transfer. Tidak diserialisasi.
+    #[serde(skip)]
+    pub answer_deadline: Option<std::time::Instant>,
+    /// Transfer masuk berkas (bukan papan klip): folder tempat entri diterbitkan
+    /// (sesudah `prepare_receive_dir`). Hanya di Rust: jalur bisa non-UTF-8, jadi
+    /// UI hanya menerima [`TransferView::can_reveal`].
+    #[serde(skip)]
+    pub saved_dir: Option<PathBuf>,
+    /// `saved_dir` diketahui: perintah `transfer_reveal` dapat memperlihatkan
+    /// berkasnya. Aditif; dihilangkan bila `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_reveal: bool,
+}
+
+impl AppState {
+    /// Isi ulang `answer_in_ms` tiap transfer dari `answer_deadline` terhadap `now`
+    /// (jam monoton). Dipanggil engine saat membangun snapshot dan desktop saat
+    /// menyerahkan snapshot tersimpan, sehingga snapshot lama tidak memperpanjang
+    /// hitung mundur di UI.
+    pub fn refresh_answer_times(&mut self, now: std::time::Instant) {
+        for v in &mut self.transfers {
+            v.answer_in_ms = v
+                .answer_deadline
+                .map(|d| d.saturating_duration_since(now).as_millis() as u64);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -874,6 +915,16 @@ pub struct AppState {
     pub pairing: PairingView,
     pub settings: Settings,
     pub support: Vec<SupportCell>,
+    /// Revisi `settings`: naik setiap kali pengaturan efektif engine berubah (Simpan dari UI
+    /// maupun perubahan lain). Snapshot yang mengantre sebelum perubahan membawa revisi
+    /// lebih rendah, sehingga UI dapat membedakannya dari perubahan yang lebih baru.
+    /// Aditif; dihilangkan bila 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub settings_rev: u64,
+}
+
+fn is_zero(v: &u64) -> bool {
+    *v == 0
 }
 
 impl AppState {
@@ -907,6 +958,7 @@ impl AppState {
             },
             settings,
             support: Vec::new(),
+            settings_rev: 0,
         }
     }
 }

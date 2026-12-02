@@ -174,7 +174,12 @@ test("validasi: nama kosong, port tak sah, chord tak sah, tanpa invoke", async (
   edit(m, "port", "80");
   for (const k of ["ctrl", "alt", "shift", "meta"]) edit(m, `chord_${k}`, false);
   await save();
-  assert.match(err(m, "chord"), /tombol pengubah/);
+  assert.match(err(m, "chord"), /Ctrl, Alt\/Option, atau Cmd\/Win/);
+  // Shift saja akan memakan ketikan huruf besar di perangkat tujuan.
+  edit(m, "chord_shift", true);
+  await save();
+  assert.match(err(m, "chord"), /Shift saja/);
+  edit(m, "chord_shift", false);
   edit(m, "chord_ctrl", true);
   edit(m, "chord_key", "Foo");
   await save();
@@ -194,6 +199,9 @@ test("fungsi murni validateSettings dan chordValid", () => {
   for (const k of ["Escape", "KeyA", "Digit0", "F1", "F12", "F24", "Space", "ArrowUp", "Minus"]) assert.equal(chordValid(c(k)), true, k);
   for (const k of ["F0", "F25", "F01", "Digit10", "Keya", "KeyAB", "Esc", "", "Foo", "ShiftLeft"]) assert.equal(chordValid(c(k)), false, k);
   assert.equal(chordValid(c("Escape", false)), false);
+  assert.equal(chordValid({ ...c("KeyA", false), shift: true }), false, "Shift saja");
+  assert.equal(chordValid({ ...c("KeyA", false), shift: true, alt: true }), true);
+  assert.equal(chordValid({ ...c("KeyA", false), meta: true }), true);
   assert.equal(chordValid(null), false);
 });
 
@@ -461,4 +469,250 @@ test("validasi menolak karakter kontrol dan Enter mengirim settings_set", async 
   await tick();
   assert.equal(setCalls(m).length, 1);
   assert.equal(setCalls(m)[0].args.settings.name, "Nama Enter");
+});
+
+// ---- audit UI/UX 2 ----
+test("perubahan belum disimpan dan pergantian port terlihat di dekat kontrolnya", async () => {
+  const m = await open();
+  const dirty = q(m, '[data-role="dirty-note"]');
+  const portNote = q(m, '[data-role="port-note"]');
+  assert.ok(dirty.hidden && portNote.hidden);
+  edit(m, "name", "Nama baru");
+  assert.ok(!dirty.hidden);
+  assert.equal(q(m, '[data-action="save"]').getAttribute("aria-describedby"), "settings-dirty-note");
+  assert.ok(portNote.hidden, "port tidak disentuh");
+  edit(m, "port", "25000");
+  assert.ok(!portNote.hidden);
+  assert.equal(field(m, "port").getAttribute("aria-describedby"), "settings-port-note");
+  edit(m, "port", String(rawSettings().port));
+  assert.ok(portNote.hidden, "port kembali ke nilai tersimpan");
+  edit(m, "name", rawSettings().name);
+  assert.ok(dirty.hidden, "semua nilai kembali ke yang tersimpan: tidak ada perubahan");
+  assert.ok(!q(m, '[data-action="save"]').hasAttribute("data-dirty"));
+  // Port yang sudah dikembalikan tidak lagi dianggap suntingan: pembaruan dari luar diikuti.
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), port: 30112 } });
+  assert.equal(field(m, "port").value, "30112");
+  assert.ok(dirty.hidden && portNote.hidden);
+  // Nol di depan: nilai yang disimpan sama, jadi bukan pergantian port.
+  edit(m, "port", "030112");
+  assert.ok(portNote.hidden && dirty.hidden);
+  edit(m, "port", "30112");
+  edit(m, "name", "Nama baru");
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.ok(dirty.hidden);
+  assert.ok(!q(m, '[data-action="save"]').hasAttribute("aria-describedby"));
+});
+
+test("memilih kembali folder tersimpan tidak menimpa folder baru dari luar", async () => {
+  const m = await open();
+  const saved = rawSettings().receive_dir;
+  m.ipc.useFake({ state: m.raw.state, handlers: { pick_receive_dir: () => ({ path: saved, label: "x" }), settings_set: () => undefined } });
+  q(m, '[data-action="pick-dir"]').click();
+  await tick();
+  assert.ok(q(m, '[data-role="dirty-note"]').hidden);
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), receive_dir: "/review/new" } });
+  q(m, '[data-action="save"]').click();
+  await tick();
+  const sent = setCalls(m).at(-1);
+  assert.equal(sent.args.settings.receive_dir, "/review/new");
+});
+
+test("memilih kembali folder tersimpan selama Simpan berjalan tidak menimpa folder baru", async () => {
+  const m = await open();
+  const saved = rawSettings().receive_dir;
+  let release;
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    pick_receive_dir: () => ({ path: saved, label: "x" }),
+    settings_set: () => (release ? undefined : new Promise((r) => { release = r; })),
+  } });
+  edit(m, "name", "Nama baru");
+  q(m, '[data-action="save"]').click();
+  q(m, '[data-action="pick-dir"]').click();
+  await tick();
+  release();
+  await tick();
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), name: "Nama baru", receive_dir: "/review/new" } });
+  edit(m, "name", "Nama lain");
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.equal(setCalls(m).at(-1).args.settings.receive_dir, "/review/new");
+});
+
+test("pilihan folder terakhir selama Simpan tidak hilang oleh snapshot di tengah IPC", async () => {
+  const m = await open();
+  const a = rawSettings().receive_dir;
+  let pickPath = "/review/B";
+  let release;
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    pick_receive_dir: () => ({ path: pickPath, label: "x" }),
+    settings_set: () => new Promise((r) => { release = r; }),
+  } });
+  q(m, '[data-action="pick-dir"]').click(); // A -> B
+  await tick();
+  q(m, '[data-action="save"]').click(); // mengirim B
+  pickPath = a;
+  q(m, '[data-action="pick-dir"]').click(); // kembali ke A selagi IPC berjalan
+  await tick();
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), receive_dir: a } }); // snapshot lama
+  release();
+  await tick();
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), receive_dir: "/review/B" } });
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden, "pilihan A masih perubahan yang belum disimpan");
+  assert.match(q(m, '[data-field="receive_dir"]').textContent, new RegExp(a.replace(/[/.]/g, "\\$&")));
+});
+
+test("snapshot lama selama Simpan tidak membuat pilihan baru dianggap tersimpan atau membuka pemasangan pembaruan", async () => {
+  const m = await open();
+  const a = rawSettings().receive_dir;
+  let pickPath = "/review/B";
+  let release;
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    pick_receive_dir: () => ({ path: pickPath, label: "x" }),
+    settings_set: () => new Promise((r) => { release = r; }),
+  } });
+  q(m, '[data-action="pick-dir"]').click(); // A -> B
+  await tick();
+  q(m, '[data-action="save"]').click(); // mengirim B
+  pickPath = a;
+  q(m, '[data-action="pick-dir"]').click(); // kembali ke A selagi IPC berjalan
+  await tick();
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), receive_dir: a } }); // snapshot lama
+  release();
+  await tick();
+  // Sebelum snapshot B tiba: A tetap perubahan yang belum disimpan.
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
+  assert.ok(m.notes.some((t) => /masih perlu disimpan/.test(t)), m.notes.join(" | "));
+});
+
+// IPC palsu untuk skenario Simpan + pemasangan pembaruan; `hold.settings` menunda settings_set.
+function updateIpc(installs, hold = {}) {
+  return { async invoke(cmd, args) {
+    if (cmd === "settings_get") return hold.get ? hold.get : rawSettings();
+    if (cmd === "settings_set") return hold.settings ? hold.settings : undefined;
+    if (cmd === "app_update_info") return { version: "0.1.4", enabled: true };
+    if (cmd === "app_update_check") return "0.1.5";
+    if (cmd === "app_update_install") { installs.push(args.version); return undefined; }
+    return undefined;
+  } };
+}
+async function clickInstall(m) {
+  const b = q(m, '[data-action="app-update"]');
+  b.click(); await tick(); // periksa
+  b.click(); await tick(); // pasang
+}
+
+test("suntingan selama Simpan tetap perubahan sampai dan sesudah snapshot hasil Simpan; pemasangan ditahan", async () => {
+  const installs = [];
+  let release;
+  const hold = { settings: new Promise((r) => { release = r; }) };
+  const m = await open({ ctx: { os: "macos", ipc: updateIpc(installs, hold) } });
+  const a = rawSettings().name;
+  edit(m, "name", "B");
+  q(m, '[data-action="save"]').click(); // mengirim B
+  edit(m, "name", a); // kembali ke A selagi IPC berjalan
+  release();
+  await tick();
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden, "A masih berbeda dari B yang tersimpan");
+  // Snapshot sesudah Simpan memuat B (desktop memperbarui snapshot tersimpannya saat
+  // settings_set berhasil, jadi snapshot yang dipancarkan ulang pun memuat B).
+  await clickInstall(m);
+  assert.deepEqual(installs, [], "pembaruan tidak dipasang selama ada perubahan");
+  // Snapshot yang memuat B mengonfirmasi; formulir tetap A sebagai suntingan.
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), name: "B" } });
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
+  assert.equal(field(m, "name").value, a);
+});
+
+test("Simpan tidak membuang suntingan bidang lain yang dibuat selama IPC", async () => {
+  let release;
+  const hold = { settings: new Promise((r) => { release = r; }) };
+  const m = await open({ ctx: { os: "macos", ipc: updateIpc([], hold) } });
+  edit(m, "name", "Nama baru");
+  q(m, '[data-action="save"]').click();
+  // Snapshot menyalakan pengendali; pengguna mematikannya lagi sebelum balasan Simpan.
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), controller: true } });
+  edit(m, "controller", false);
+  release();
+  await tick();
+  assert.equal(field(m, "controller").checked, false);
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
+});
+
+test("suntingan sebelum pengaturan termuat dihitung sebagai perubahan tertunda", async () => {
+  const installs = [];
+  let loaded;
+  const hold = { get: new Promise((r) => { loaded = r; }) };
+  const m = await mountPanel("settings", { ctx: { os: "macos", ipc: updateIpc(installs, hold) } });
+  await tick();
+  edit(m, "name", "Ketikan awal");
+  await clickInstall(m);
+  assert.deepEqual(installs, [], "pemasangan ditahan");
+  loaded(rawSettings());
+  await tick();
+  assert.equal(field(m, "name").value, "Ketikan awal");
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
+});
+
+test("snapshot berevisi lama sesudah Simpan tidak melepas nilai hasil Simpan; revisi lebih baru diikuti", async () => {
+  const installs = [];
+  let release;
+  const hold = { settings: new Promise((r) => { release = r; }) };
+  const m = await open({ ctx: { os: "macos", ipc: updateIpc(installs, hold) } });
+  const a = rawSettings().name;
+  const snap = (name, rev) => ({ ...m.raw.state, settings: { ...rawSettings(), name }, settings_rev: rev });
+  m.panel.update(snap(a, 5));
+  edit(m, "name", "B");
+  q(m, '[data-action="save"]').click(); // dikirim pada revisi 5
+  edit(m, "name", a); // kembali ke A selagi IPC berjalan
+  release();
+  await tick();
+  // Snapshot A yang mengantre sebelum engine menerapkan Simpan (revisi 5) tiba sesudah balasan.
+  m.panel.update(snap(a, 5));
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden, "A masih berbeda dari B yang tersimpan");
+  await clickInstall(m);
+  assert.deepEqual(installs, [], "pembaruan ditahan");
+  // Snapshot berevisi 6 memuat B (hasil Simpan): A tetap perubahan.
+  m.panel.update(snap("B", 6));
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
+  assert.equal(field(m, "name").value, a);
+  // Perubahan luar yang lebih baru (revisi 7) diikuti setelah suntingan dikembalikan.
+  edit(m, "name", "B");
+  m.panel.update(snap("Dari luar", 7));
+  assert.equal(field(m, "name").value, "Dari luar");
+  assert.ok(q(m, '[data-role="dirty-note"]').hidden);
+});
+
+test("snapshot pra-Simpan dengan revisi lebih tinggi dari yang terlihat tidak melepas hasil Simpan", async () => {
+  const installs = [];
+  let release;
+  const hold = { settings: new Promise((r) => { release = r; }) };
+  const m = await open({ ctx: { os: "macos", ipc: updateIpc(installs, hold) } });
+  const a = rawSettings().name;
+  const snap = (name, rev) => ({ ...m.raw.state, settings: { ...rawSettings(), name }, settings_rev: rev });
+  m.panel.update(snap(a, 5));
+  edit(m, "name", "B");
+  q(m, '[data-action="save"]').click(); // panel melihat revisi 5; engine sudah di revisi 6 (tray)
+  edit(m, "name", a);
+  release({ settings_rev: 7 }); // engine menerapkan Simpan pada revisi 7
+  await tick();
+  m.panel.update(snap(a, 6)); // snapshot revisi 6 (sebelum Simpan) tiba sesudah balasan
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden, "A masih berbeda dari B yang tersimpan");
+  await clickInstall(m);
+  assert.deepEqual(installs, [], "pembaruan ditahan");
+  m.panel.update(snap("B", 7));
+  assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
+  assert.equal(field(m, "name").value, a);
+});
+
+test("spasi yang sedang diketik di nama tidak dihapus oleh snapshot lain", async () => {
+  const m = await open();
+  const base = rawSettings().name;
+  edit(m, "name", `${base} `);
+  m.panel.update({ ...m.raw.state, settings: rawSettings() }); // snapshot lain (mis. progres transfer)
+  assert.equal(field(m, "name").value, `${base} `);
+  edit(m, "name", `${base} Utama`);
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.equal(setCalls(m).at(-1).args.settings.name, `${base} Utama`);
 });

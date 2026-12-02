@@ -266,7 +266,7 @@ button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(
 /* One Soft Clay action per view, labelled in Ink. */
 .onb-network [data-primary],
 .connect-actions [data-action="pair"],
-.layout-toolbar [data-action="apply"],
+.layout-toolbar [data-action="apply"]:not([aria-disabled="true"]),
 [data-panel="broadcast"] [data-action="start"]:not([aria-disabled="true"]),
 .settings-form [data-action="save"],
 .dev-dialog [data-action="pair-accept"],

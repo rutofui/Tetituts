@@ -9,9 +9,11 @@ const EXPERIMENTAL = [
   ["wayland", "Wayland"],
 ];
 
-/** Port `Chord::is_valid`: key dikenal dan minimal satu modifier aktif. */
+/** Port `Chord::is_valid` + aturan desktop (cmd_settings::validate_for): key dikenal dan minimal
+ *  satu dari Ctrl, Alt/Option, atau Meta aktif. Shift saja ditolak karena akan memakan ketikan
+ *  huruf besar dan simbol di perangkat yang sedang dikendalikan. */
 export function chordValid(chord) {
-  return !!chord && KEY_LABELS.has(chord.key) && MODS.some((m) => chord[m] === true);
+  return !!chord && KEY_LABELS.has(chord.key) && ["ctrl", "alt", "meta"].some((m) => chord[m] === true);
 }
 
 const utf8Len = (s) => new TextEncoder().encode(s).length;
@@ -27,7 +29,11 @@ export function validateSettings(s) {
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
   if (!Number.isInteger(port) || port < 1 || port > 65535) errors.port = "Port harus bilangan bulat 1 sampai 65535.";
-  if (!chordValid(s?.chord)) errors.chord = "Pilih setidaknya satu tombol pengubah dan satu tombol utama.";
+  if (!chordValid(s?.chord)) {
+    errors.chord = KEY_LABELS.has(s?.chord?.key) && s?.chord?.shift
+      ? "Tambahkan Ctrl, Alt/Option, atau Cmd/Win. Shift saja akan mengganggu ketikan huruf besar."
+      : "Pilih Ctrl, Alt/Option, atau Cmd/Win, ditambah satu tombol utama.";
+  }
   return { ok: Object.keys(errors).length === 0, errors };
 }
 
@@ -78,6 +84,10 @@ export function mount(root, ctx) {
   const device = group("Komputer ini");
   line(device, "name", "Nama perangkat", "text");
   line(device, "port", "Port koneksi", "number");
+  const portNote = el("p", { class: "settings-hint", "data-role": "port-note", id: "settings-port-note" },
+    "Setelah port diganti, perangkat lain perlu menyambung ulang ke port baru.");
+  portNote.hidden = true;
+  device.append(portNote);
   controls.port.setAttribute("min", "1");
   controls.port.setAttribute("max", "65535");
   line(device, "listening", "Terima koneksi masuk", "checkbox");
@@ -122,24 +132,84 @@ export function mount(root, ctx) {
   updates.append(appVersion, autoUpdateRow, updateButton, updateStatus);
 
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
+  const dirtyNote = el("span", { class: "settings-hint", "data-role": "dirty-note", id: "settings-dirty-note" }, "Ada perubahan yang belum disimpan.");
+  dirtyNote.hidden = true;
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
   const footer = el("div", { class: "settings-footer" });
-  footer.append(formErr, save);
+  footer.append(formErr, dirtyNote, save);
   form.append(footer);
   root.replaceChildren(el("h2", {}, "Pengaturan"), form);
 
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
   let draftDirLabel = "";
+  // Nilai tersimpan satu kontrol, dalam bentuk yang sama dengan draftValue().
+  function savedValue(field, src = latest) {
+    const s = src ?? {};
+    if (field === "receive_dir") return s.receive_dir ?? "";
+    if (field === "name") return s.name ?? "";
+    if (field === "port") return String(s.port ?? "");
+    if (field === "chord_key") return s.chord?.key ?? "";
+    if (field.startsWith("chord_")) return !!s.chord?.[field.slice(6)];
+    if (field.startsWith("exp_")) return !!s.experimental?.[field.slice(4)];
+    return !!s[field];
+  }
+  // Nilai yang dikonfirmasi Simpan, per kontrol (bentuk savedValue). Nilai ini menjadi dasar
+  // pembanding dan isi formulir sampai snapshot dengan `settings_rev` LEBIH TINGGI dari revisi
+  // saat Simpan dikirim tiba: snapshot yang sudah mengantre sebelum engine menerapkan Simpan
+  // membawa revisi lama dan tidak boleh membuat suntingan terbaru tampak tersimpan. Snapshot
+  // berevisi lebih tinggi memuat hasil Simpan atau perubahan luar yang lebih baru (W-1).
+  // Engine lama tanpa settings_rev: dilepas pada snapshot pertama sesudah Simpan.
+  const pinned = new Map();
+  let latestRev = null; // settings_rev snapshot terakhir (null bila engine tidak mengirimnya)
+  // Revisi yang harus dicapai snapshot agar `pinned` dilepas: revisi efektif dari balasan
+  // settings_set (`>=`), atau bila engine tidak mengirimnya, revisi terakhir saat Simpan
+  // dikirim (`>`).
+  let pinnedRev = null;
+  let pinnedExact = false;
+  const baseValue = (f) => (pinned.has(f) ? pinned.get(f) : savedValue(f));
+  /** Pengaturan tersimpan menurut panel: snapshot terakhir + nilai yang dikonfirmasi Simpan. */
+  function effective() {
+    const out = { ...latest, chord: { ...(latest?.chord ?? {}) }, experimental: { ...(latest?.experimental ?? {}) } };
+    for (const [f, v] of pinned) {
+      if (f === "port") out.port = Number(v);
+      else if (f === "chord_key") out.chord.key = v;
+      else if (f.startsWith("chord_")) out.chord[f.slice(6)] = v;
+      else if (f.startsWith("exp_")) out.experimental[f.slice(4)] = v;
+      else out[f] = v;
+    }
+    return out;
+  }
+  // Bentuk yang akan disimpan: teks dipangkas, port sebagai angka ("024832" sama dengan 24832).
+  const norm = (field, v) => {
+    if (typeof v !== "string" || field === "receive_dir") return v;
+    const t = v.trim();
+    return field === "port" && /^\d+$/.test(t) ? String(Number(t)) : t;
+  };
+  const same = (f) => norm(f, draftValue(f)) === norm(f, baseValue(f));
+  /** Ada suntingan yang nilainya berbeda dari yang tersimpan (bukan sekadar pernah disentuh).
+   *  Sebelum pengaturan termuat, setiap suntingan dianggap perubahan yang tertunda. */
+  const hasChanges = () => (latest ? [...touched].some((f) => !same(f)) : touched.size > 0);
   const syncDirty = () => {
-    if (touched.size > 0) save.setAttribute("data-dirty", "true");
-    else save.removeAttribute("data-dirty");
+    const dirty = hasChanges();
+    if (dirty) {
+      save.setAttribute("data-dirty", "true");
+      save.setAttribute("aria-describedby", "settings-dirty-note");
+    } else {
+      save.removeAttribute("data-dirty");
+      save.removeAttribute("aria-describedby");
+    }
+    dirtyNote.hidden = !dirty;
+    const portChanged = touched.has("port") && !!latest && !same("port");
+    portNote.hidden = !portChanged;
+    if (portChanged) controls.port.setAttribute("aria-describedby", "settings-port-note");
+    else controls.port.removeAttribute("aria-describedby");
   };
   const mine = (f) => !touched.has(f);
   /** Isi ulang kontrol yang belum disunting dari `latest`. */
   function fill() {
-    const s = latest;
-    if (!s) return;
+    if (!latest) return;
+    const s = effective();
     if (mine("name")) controls.name.value = s.name ?? "";
     if (mine("port")) controls.port.value = String(s.port ?? "");
     if (mine("listening")) controls.listening.checked = !!s.listening;
@@ -161,8 +231,9 @@ export function mount(root, ctx) {
 
   /** Objek Settings LENGKAP: dasar `latest`, hanya bidang `touched` ditimpa dari kontrol. */
   function collect() {
-    const out = { ...latest, experimental: { ...(latest?.experimental ?? {}) } };
-    const chord = { ...(latest?.chord ?? {}) };
+    const eff = effective();
+    const out = { ...eff, experimental: { ...(eff.experimental ?? {}) } };
+    const chord = { ...(eff.chord ?? {}) };
     if (touched.has("name")) out.name = controls.name.value.trim();
     if (touched.has("port")) out.port = controls.port.value;
     for (const f of ["listening", "controller", "auto_accept_files", "autostart"]) if (touched.has(f)) out[f] = !!controls[f].checked;
@@ -208,7 +279,8 @@ export function mount(root, ctx) {
     clearErrors();
     if (!latest) { formErr.textContent = "Tunggu sampai pengaturan selesai dimuat."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
-    const sent = new Map([...touched].map((field) => [field, draftValue(field)]));
+    const sentFields = new Set(touched);
+    const sendRev = latestRev;
     const s = collect();
     const v = validateSettings(s);
     if (!v.ok) {
@@ -219,13 +291,19 @@ export function mount(root, ctx) {
     saving = true;
     save.setAttribute("disabled", "");
     try {
-      await ctx.ipc.invoke("settings_set", { settings: s });
+      const res = await ctx.ipc.invoke("settings_set", { settings: s });
       if (!alive) return;
       if (latest === base) latest = s;
-      for (const [field, value] of sent) if (draftValue(field) === value) touched.delete(field);
+      // Bidang yang dikirim: nilai yang dikonfirmasi menjadi dasar sampai snapshot memuatnya.
+      // Bidang lain tetap mengikuti snapshot (R-1).
+      for (const f of sentFields) pinned.set(f, savedValue(f, s));
+      if (Number.isFinite(res?.settings_rev)) { pinnedRev = res.settings_rev; pinnedExact = true; }
+      else { pinnedRev = sendRev; pinnedExact = false; }
+      // Lepas suntingan yang sama dengan dasar itu; suntingan selama IPC yang berbeda tetap.
+      for (const field of [...touched]) if (draftValue(field) === baseValue(field)) touched.delete(field);
       syncDirty();
       fill();
-      ctx.notify(touched.size ? "Pengaturan disimpan. Perubahan terbaru masih perlu disimpan." : "Pengaturan disimpan");
+      ctx.notify(hasChanges() ? "Pengaturan disimpan. Perubahan terbaru masih perlu disimpan." : "Pengaturan disimpan");
     } catch (e) {
       if (alive) formErr.textContent = `Gagal menyimpan: ${errText(e)}`;
     } finally {
@@ -242,7 +320,9 @@ export function mount(root, ctx) {
     draftDir = r.path;
     draftDirLabel = r.label ?? "";
     showDir();
+    // Sama dengan kontrol lain: memilih kembali folder tersimpan bukan suntingan.
     touched.add("receive_dir");
+    if (!saving && latest && same("receive_dir")) touched.delete("receive_dir");
     syncDirty();
   }
 
@@ -261,7 +341,7 @@ export function mount(root, ctx) {
           : "Tetituts sudah menggunakan versi terbaru.";
         if (!automatic || !autoUpdate.checked || !availableVersion || !alive) return;
       }
-      if (saving || touched.size) {
+      if (saving || hasChanges()) {
         updateStatus.textContent = "Simpan perubahan pengaturan sebelum memasang pembaruan.";
         return;
       }
@@ -280,7 +360,16 @@ export function mount(root, ctx) {
   }
 
   for (const [f, c] of Object.entries(controls)) {
-    const mark = () => { touched.add(f); syncDirty(); };
+    // Suntingan yang kembali ke nilai tersimpan dilepas agar pembaruan dari luar tetap diikuti.
+    // Selama penyimpanan berjalan bidang tetap ditandai (R-2: suntingan tidak boleh hilang).
+    // Dilepas hanya bila teks mentahnya persis sama: nilai yang dipangkas (indikator dan
+    // payload) tidak boleh membuat fill() menulis ulang kontrol saat pengguna masih mengetik
+    // (mis. spasi di antara kata).
+    const mark = () => {
+      touched.add(f);
+      if (!saving && latest && draftValue(f) === baseValue(f)) touched.delete(f);
+      syncDirty();
+    };
     on(c, "input", mark);
     on(c, "change", mark);
   }
@@ -324,7 +413,7 @@ export function mount(root, ctx) {
       s = ctx.state?.get?.()?.settings;
       if (!s && alive) formErr.textContent = `Gagal memuat pengaturan: ${errText(e)}`;
     }
-    if (alive && s && !latest) { latest = s; fill(); }
+    if (alive && s && !latest) { latest = s; fill(); syncDirty(); }
   })();
 
   return {
@@ -332,7 +421,16 @@ export function mount(root, ctx) {
       support = state?.support;
       showSupport();
       // Pengaturan berubah dari luar panel: ikuti, kecuali kontrol yang sedang disunting.
-      if (state?.settings) { latest = state.settings; fill(); }
+      if (state?.settings) {
+        latest = state.settings;
+        const rev = Number.isFinite(state.settings_rev) ? state.settings_rev : null;
+        if (rev !== null) latestRev = Math.max(latestRev ?? 0, rev);
+        // Nilai hasil Simpan digantikan snapshot yang lebih baru dari Simpan itu.
+        const reached = rev === null || pinnedRev === null || (pinnedExact ? rev >= pinnedRev : rev > pinnedRev);
+        if (!saving && pinned.size && reached) pinned.clear();
+        fill();
+        syncDirty();
+      }
     },
     unmount() {
       alive = false;

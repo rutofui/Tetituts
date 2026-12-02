@@ -665,6 +665,10 @@ fn remembered_peer_reconnects_after_restart_and_network_loss_without_controller(
     relay.refuse(true);
     relay.cut();
     guest.expect_state("jaringan terputus", |s| s.peers.iter().any(|p| !p.online));
+    // Sambung otomatis terus mencoba selama tujuan menolak.
+    guest.expect_state("mencoba menyambung", |s| {
+        s.peers.iter().any(|p| !p.online && p.connecting)
+    });
     relay.refuse(false);
     wait_session(&host, &guest);
 }
@@ -687,6 +691,10 @@ fn manual_disconnect_holds_off_incoming_reconnect_until_resumed() {
     let accepted = relay.accepted();
     host.call_ok(Cmd::Disconnect { peer: guest.id });
     host.expect_state("diputus manual", |s| s.peers.iter().all(|p| !p.online));
+    // Ditahan setelah Hentikan: UI tidak boleh menampilkan percobaan yang masih berjalan.
+    host.expect_state("ditahan, tidak mencoba", |s| {
+        s.peers.iter().all(|p| !p.connecting)
+    });
     assert!(poll_until(WAIT, || relay.accepted() > accepted));
     assert!(poll_until(WAIT, || relay.open_connections() == 0));
     assert!(host.state().peers.iter().all(|p| !p.online));

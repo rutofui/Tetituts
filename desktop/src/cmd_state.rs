@@ -191,9 +191,11 @@ pub fn app_state<R: tauri::Runtime>(
 }
 
 fn snapshot(rt: &Rt) -> Result<Value, EngineError> {
-    let state = rt
+    let mut state = rt
         .state()
         .ok_or_else(|| EngineError::new(codes::NOT_AVAILABLE, "engine belum menerbitkan state"))?;
+    // Snapshot tersimpan bisa sudah lama: jangan memperpanjang hitung mundur tawaran di UI.
+    state.refresh_answer_times(std::time::Instant::now());
     to_json(&state)
 }
 
@@ -231,6 +233,57 @@ pub fn os_permissions_request(
         .map_err(|e| EngineError::new("izin_os_gagal", format!("permintaan izin OS gagal: {e}")))
 }
 
+/// Perlihatkan `target` di pengelola berkas tanpa membukanya: Finder (`open -R`, tidak pernah
+/// meluncurkan bundel `.app`), Explorer (`/select`), atau folder induknya di Linux (`xdg-open`).
+/// Di Linux hanya dipakai untuk lokasi aplikasi sendiri; `transfer_reveal` tidak tersedia di sana.
+/// Galat memakai `code`.
+pub(crate) fn reveal_path(target: &Path, code: &'static str) -> Result<(), EngineError> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-R")
+            .arg(target)
+            .status()
+            .map_err(|e| EngineError::new(code, format!("gagal membuka Finder: {e}")))?;
+        if !status.success() {
+            return Err(EngineError::new(
+                code,
+                format!("Finder gagal menampilkan {}", target.display()),
+            ));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let raw = target.display().to_string();
+        let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+        };
+        // Explorer mengembalikan kode keluar 1 walau berhasil; cukup pastikan prosesnya mulai.
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+            .map_err(|e| EngineError::new(code, format!("gagal membuka Explorer: {e}")))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Tanpa mengikuti symlink: berkas (atau symlink) diwakili folder induknya.
+        let dir = match target.symlink_metadata() {
+            Ok(m) if m.is_dir() => target,
+            _ => target.parent().unwrap_or(target),
+        };
+        // Tidak ditunggu: sebagian konfigurasi menjalankan pengelola berkas di proses depan,
+        // sehingga menunggu status keluar akan menahan IPC sampai jendelanya ditutup.
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| EngineError::new(code, format!("gagal membuka pengelola berkas: {e}")))?;
+    }
+    Ok(())
+}
+
 /// Kembalikan bundel `.app` bila `exe` berjalan di dalamnya (macOS), atau path executable apa adanya.
 pub(crate) fn resolve_bundle_or_exe(exe: &Path) -> std::path::PathBuf {
     for anc in exe.ancestors() {
@@ -254,51 +307,7 @@ pub fn app_reveal_location() -> Result<String, EngineError> {
         )
     })?;
     let target = resolve_bundle_or_exe(&exe);
-    #[cfg(target_os = "macos")]
-    {
-        let status = std::process::Command::new("open")
-            .arg("-R")
-            .arg(&target)
-            .status()
-            .map_err(|e| {
-                EngineError::new("buka_lokasi_gagal", format!("gagal membuka Finder: {e}"))
-            })?;
-        if !status.success() {
-            return Err(EngineError::new(
-                "buka_lokasi_gagal",
-                format!("Finder gagal menampilkan {}", target.display()),
-            ));
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let raw = target.display().to_string();
-        let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else {
-            raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
-        };
-        std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{clean}\""))
-            .spawn()
-            .map_err(|e| {
-                EngineError::new("buka_lokasi_gagal", format!("gagal membuka Explorer: {e}"))
-            })?;
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let dir = target.parent().unwrap_or(&target);
-        std::process::Command::new("xdg-open")
-            .arg(dir)
-            .spawn()
-            .map_err(|e| {
-                EngineError::new(
-                    "buka_lokasi_gagal",
-                    format!("gagal membuka pengelola berkas: {e}"),
-                )
-            })?;
-    }
+    reveal_path(&target, "buka_lokasi_gagal")?;
     Ok(target.display().to_string())
 }
 
@@ -433,6 +442,30 @@ pub(crate) mod testkit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_snapshot_recomputes_answer_time_instead_of_replaying_it() {
+        use std::time::{Duration, Instant};
+        let h = testkit::Harness::new();
+        let mut st = h.set_state();
+        st.transfers[0].answer_deadline = Some(Instant::now() + Duration::from_secs(30));
+        st.transfers[0].answer_in_ms = Some(60_000); // nilai basi dari saat snapshot dibangun
+        *h.rt().last_state.lock().unwrap() = Some(st);
+        let v = snapshot(&h.rt()).unwrap();
+        let ms = v["transfers"][0]["answer_in_ms"].as_u64().unwrap();
+        assert!(ms <= 30_000 && ms > 25_000, "{ms}");
+        // patch_state yang memancarkan ulang juga menghitung ulang.
+        h.rt().patch_state(|_| true);
+        let (_, payload) = h.events.lock().unwrap().last().cloned().unwrap();
+        assert!(payload["transfers"][0]["answer_in_ms"].as_u64().unwrap() <= 30_000);
+        // Tanpa tenggat: tidak ada sisa waktu.
+        h.rt().patch_state(|s| {
+            s.transfers[0].answer_deadline = None;
+            true
+        });
+        let (_, payload) = h.events.lock().unwrap().last().cloned().unwrap();
+        assert!(payload["transfers"][0].get("answer_in_ms").is_none());
+    }
 
     #[test]
     fn support_matrix_deserializes_and_all_cells_wait_for_gate() {

@@ -47,13 +47,15 @@ export class Element {
   get hidden() { return this.attrs.has("hidden"); }
   set hidden(v) { if (v) this.attrs.set("hidden", ""); else this.attrs.delete("hidden"); }
   contains(n) { for (; n; n = n.parent) if (n === this) return true; return false; }
+  closest(sel) { for (let n = this; n; n = n.parent) if (n._matches?.(sel)) return n; return null; }
   appendChild(c) { c.parent = this; this.children.push(c); return c; }
   append(...cs) { for (const c of cs) this.appendChild(c); }
   replaceChildren(...cs) { this.children = []; this.append(...cs); }
   addEventListener(t, fn) { const s = this.listeners.get(t) ?? new Set(); s.add(fn); this.listeners.set(t, s); }
   removeEventListener(t, fn) { this.listeners.get(t)?.delete(fn); }
   dispatch(t, ev = {}) { for (const fn of [...(this.listeners.get(t) ?? [])]) fn({ type: t, target: this, ...ev }); }
-  click() { this.dispatch("click"); }
+  // Seperti peramban: tombol beratribut disabled tidak menerima klik.
+  click() { if (this.attrs.has("disabled") || this.disabled === true) return; this.dispatch("click"); }
   _matches(sel) {
     const m = /^([a-z]*)(?:\[([\w-]+)(?:="([^"]*)")?\])?$/i.exec(sel.trim());
     if (!m) return false;

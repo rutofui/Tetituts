@@ -19,7 +19,12 @@
 [data-panel="transfer"] .drop-hint,
 [data-panel="transfer"] [data-progress],
 [data-panel="transfer"] [data-clip-route],
-[data-panel="transfer"] [data-choice] { color: var(--muted); font-size: .88em; }
+[data-panel="transfer"] [data-choice],
+[data-panel="transfer"] [data-size],
+[data-panel="transfer"] [data-deadline],
+[data-panel="transfer"] .conflict-help { color: var(--muted); font-size: .88em; }
+[data-panel="transfer"] .transfer-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; flex-wrap: wrap; }
+[data-panel="transfer"] .transfer-head h3 { margin: 0; }
 
 [data-panel="transfer"] .zone {
   display: flex;
@@ -31,7 +36,8 @@
 }
 [data-panel="transfer"] .zone:first-child { border-top: 1px solid var(--line); }
 [data-panel="transfer"] .zone-on { background: var(--accent-soft); border-radius: 10px; border-color: transparent; box-shadow: inset 0 0 0 1.5px var(--accent); }
-[data-panel="transfer"] .zone-off { opacity: .62; }
+/* Hanya nama yang diredupkan: alasan dan tombol perbaikan harus tetap terbaca penuh. */
+[data-panel="transfer"] .zone-off strong { opacity: .62; }
 [data-panel="transfer"] .zone div { display: grid; overflow-wrap: anywhere; }
 [data-panel="transfer"] .zone span { color: var(--muted); font-size: .86em; }
 [data-panel="transfer"] .zone-why::first-letter { text-transform: uppercase; }

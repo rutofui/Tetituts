@@ -23,7 +23,7 @@ function derive(mut) {
   mut?.(s);
   return { raw, s };
 }
-async function open(mut, over = {}) {
+async function open(mut, over = {}, extra = {}) {
   const { raw, s } = derive(mut);
   // Backend palsu menjawab perintah tanpa handler dengan undefined (bukan belum_tersedia); panggilan tetap tercatat.
   // over[cmd](args): jawaban pengganti untuk perintah tertentu (mis. galat).
@@ -32,7 +32,7 @@ async function open(mut, over = {}) {
     ...real,
     invoke: (c, a) => (over[c] ? (async () => over[c](a))() : real.invoke(c, a).catch((e) => { if (e.code === "belum_tersedia") return undefined; throw e; })),
   };
-  const m = await mountPanel("transfer", { raw, ctx: { ipc } });
+  const m = await mountPanel("transfer", { raw, ctx: { ipc, ...extra } });
   m.panel.update(s);
   m.s = s;
   return m;
@@ -207,7 +207,7 @@ test("konflik: transfer_resolve berbentuk arg_resolve_action.json; tanpa tebakan
   input.dispatch("input");
   one(row(ex.entry), /^Ganti nama$/).click();
   one(row("b.txt"), /^Lewati$/).click();
-  one(row("c.txt"), /^Coba lagi$/).click();
+  one(row("c.txt"), /^Simpan lagi$/).click();
   one(m.root, /^Terapkan pilihan$/).click();
   await tick();
   const calls = m.ipc.calls().filter((c) => c.cmd === "transfer_resolve");
@@ -298,7 +298,7 @@ test("zona drop menolak bila izin file mati (pengendali)", async () => {
   one(m.root.querySelector(`[data-zone="${MAC}"]`), /^Pilih$/).click();
   await m.drops[0](["/tmp/a.txt"]);
   assert.equal(m.ipc.calls().filter((c) => c.cmd === "files_send").length, 0);
-  assert.match(txt(m.root.querySelector(`[data-zone="${MAC}"]`)), /Mac Mini.*izin kirim berkas/);
+  assert.match(txt(m.root.querySelector(`[data-zone="${MAC}"]`)), /Mac Mini.*Izinkan komputer ini mengirim berkas ke Mac Mini/);
   assert.ok(m.root.querySelector('[data-action="send-files"]').getAttribute("aria-disabled") === "true");
 });
 
@@ -741,7 +741,9 @@ test("R2-2a: klik zona -> tombol menandai perangkat terpilih", async () => {
   const b = fkEl(m, `z:${PC}|pick`);
   assert.equal(b.getAttribute("aria-pressed"), "true");
   assert.equal(b.textContent, "Terpilih");
-  assert.equal(b.getAttribute("aria-label"), "Pilih PC Kantor sebagai tujuan");
+  // Nama aksesibel memuat teks yang terlihat (WCAG 2.5.3).
+  assert.equal(b.getAttribute("aria-label"), "Terpilih: PC Kantor");
+  assert.equal(fkEl(m, `z:${MAC}|pick`).getAttribute("aria-label"), "Pilih: Mac Mini");
   assert.equal(fkEl(m, `z:${MAC}|pick`).getAttribute("aria-pressed"), "false");
 });
 
@@ -812,10 +814,19 @@ test("R2-3: klik ganda 'Terapkan pilihan' sebelum backend menjawab hanya mengiri
   b.click();
   await tick();
   assert.equal(n, 1);
-  // setelah backend menjawab, kunci dilepas: kirim ulang diizinkan
+  // Balasan IPC saja tidak melepas kunci (hasil datang lewat snapshot): klik ulang tidak terkirim.
+  one(m.root, /^Terapkan pilihan$/).click();
+  await tick();
+  assert.equal(n, 1);
+  // Konflik berubah menurut engine: kunci dilepas, kirim ulang diizinkan.
+  const s2 = structuredClone(m.s);
+  s2.transfers[0].state = { type: "conflict", entries: ["a.txt", "b.txt"] };
+  m.panel.update(s2);
+  one(m.root, /^Lewati semua$/).click();
   one(m.root, /^Terapkan pilihan$/).click();
   await tick();
   assert.equal(n, 2);
+  m.panel.unmount();
 });
 
 // ---------------------------------------------------------------- WS-40/S3 (tiket K-19, review-WS-52-ulang-3 N3-1..N3-3)
@@ -866,8 +877,16 @@ test("N3-3: 'Terapkan pilihan' ber-aria-busy dan aria-disabled selama menunggu b
   assert.ok(!busy.hasAttribute("disabled"), "tidak boleh disabled: fokus jatuh ke body");
   release();
   await tick();
+  // Balasan IPC belum berarti hasil: tetap sibuk sampai engine mengubah konflik.
+  const waiting = one(m.root, /^Terapkan pilihan$/);
+  assert.ok(waiting.getAttribute("aria-busy") === "true");
+  const s2 = structuredClone(m.s);
+  s2.transfers[0].state = { type: "conflict", entries: ["b.txt"] };
+  m.panel.update(s2);
+  one(m.root, /^Lewati$/).click();
   const done = one(m.root, /^Terapkan pilihan$/);
   assert.ok(done.getAttribute("aria-busy") === null && done.getAttribute("aria-disabled") === null);
+  m.panel.unmount();
 });
 
 test("fokus keyboard bertahan ketika pengiriman diproses dan pemilih dibatalkan", async () => {
@@ -892,4 +911,416 @@ test("fokus keyboard bertahan ketika pengiriman diproses dan pemilih dibatalkan"
     assert.equal(m.root.ownerDocument.activeElement, pick);
     m.panel.unmount();
   });
+});
+
+// ---- audit UI/UX 2 ----
+test("tawaran masuk menampilkan ukuran dan sisa waktu menurut jam monoton engine", async () => {
+  let mono = 5_000;
+  const offered = (ms, total = 157286400) => (s) => {
+    s.transfers = [{ ...s.transfers[1], total, state: { type: "offered" }, ...(ms === undefined ? {} : { answer_in_ms: ms }) }];
+  };
+  const realNow = Date.now;
+  Date.now = () => 1; // jam dinding mundur tidak boleh memengaruhi hitung mundur
+  const mounted = [];
+  try {
+    const m = await open(offered(42_000), {}, { now: () => mono });
+    mounted.push(m);
+    const li = () => m.root.querySelector("li[data-awaiting]");
+    assert.equal(txt(li().querySelector("[data-size]")), "Ukuran 150.0 MB");
+    assert.match(txt(li().querySelector("[data-deadline]")), /sekitar 42 detik/);
+    const offer = m.s.transfers[0].offer;
+    const partial = () => m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total: m.s.transfers[0].total, state: { type: "offered" } });
+    mono += 12_000; // tanpa snapshot baru (event parsial saja): dihitung turun dari jam monoton UI
+    partial();
+    assert.match(txt(li().querySelector("[data-deadline]")), /sekitar 30 detik/);
+    // Snapshot baru dari engine menyetel ulang sisa waktu.
+    const s2 = structuredClone(m.s);
+    s2.transfers[0].answer_in_ms = 20_000;
+    m.panel.update(s2);
+    assert.match(txt(li().querySelector("[data-deadline]")), /sekitar 20 detik/);
+    // Event transfer parsial membawa nilai lama: tidak menyetel ulang.
+    mono += 5_000;
+    partial();
+    assert.match(txt(li().querySelector("[data-deadline]")), /sekitar 15 detik/);
+    mono += 20_000;
+    partial();
+    assert.match(txt(li().querySelector("[data-deadline]")), /hampir habis/);
+    // Snapshot penuh berikutnya tanpa answer_in_ms: angka lama tidak dibiarkan tampil.
+    const s3 = structuredClone(m.s);
+    delete s3.transfers[0].answer_in_ms;
+    m.panel.update(s3);
+    assert.ok(li().querySelector("[data-deadline]").hidden);
+    m.panel.unmount();
+    // Tanpa answer_in_ms (engine lama): tidak menebak sisa waktu.
+    const old = await open(offered(undefined), {}, { now: () => mono });
+    mounted.push(old);
+    assert.ok(old.root.querySelector("[data-deadline]").hidden);
+    old.panel.unmount();
+    // Berkas kosong tetap menampilkan ukurannya.
+    const empty = await open(offered(1000, 0), {}, { now: () => mono });
+    mounted.push(empty);
+    assert.equal(txt(empty.root.querySelector("[data-size]")), "Ukuran 0 B");
+    empty.panel.unmount();
+    // Tawaran keluar tidak diberi hitung mundur penerima.
+    const out = await open(withTransfer({ type: "offered" }, { direction: "send", answer_in_ms: 1000 }));
+    mounted.push(out);
+    assert.ok(!out.root.querySelector("[data-deadline]"));
+    out.panel.unmount();
+  } finally {
+    Date.now = realNow;
+    for (const x of mounted) x.panel.unmount(); // timer hitung mundur tidak boleh tertinggal
+  }
+});
+
+test("transfer masuk selesai menampilkan berkasnya di folder tempat ia disimpan", async () => {
+  const done = { type: "done", entries: [{ entry: "a.txt", outcome: { type: "published", renamed: null } }] };
+  const saved = { direction: "receive", can_reveal: true };
+  const m = await open(withTransfer(done, saved));
+  one(m.root, /^Tampilkan berkas$/).click();
+  await tick();
+  // Tawaran ini yang dikirim, bukan folder dari pengaturan saat ini.
+  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "transfer_reveal").map((c) => c.args), [{ offer: OFFER }]);
+  const fail = await open(withTransfer(done, saved), { transfer_reveal: () => { throw { code: "buka_folder_gagal", message: "Folder berkas ini tidak ditemukan lagi." }; } });
+  one(fail.root, /^Tampilkan berkas$/).click();
+  await tick();
+  assert.match(txt(fail.root.querySelector("[data-note]")), /tidak ditemukan lagi/);
+  // Kiriman keluar, papan klip/relay tanpa can_reveal, dan tanpa entri tersimpan: tanpa tombol.
+  for (const [st, extra] of [
+    [done, { ...saved, direction: "send" }],
+    [done, { direction: "receive" }],
+    [{ type: "done", entries: [{ entry: "a", outcome: { type: "skipped" } }] }, saved],
+  ]) {
+    const o = await open(withTransfer(st, extra));
+    assert.equal(buttons(o.root, /^Tampilkan berkas$/).length, 0, JSON.stringify(extra));
+  }
+});
+
+test("pilihan konflik terkunci sampai engine mengubah konflik, bukan sampai balasan IPC", async () => {
+  let release;
+  let sent = 0;
+  const conflict = withTransfer({ type: "conflict", entries: ["a.txt", "b.txt"] }, { direction: "receive" });
+  const m = await open(conflict, { transfer_resolve: () => { sent++; return new Promise((r) => { release = r; }); } });
+  const locked = () => one(m.root, /^Lewati semua$/).getAttribute("aria-disabled") === "true";
+  one(m.root, /^Lewati semua$/).click();
+  one(m.root, /^Terapkan pilihan$/).click();
+  await tick();
+  one(m.root, /^Simpan lagi semua$/).click();
+  one(m.root.querySelector('li[data-entry="a.txt"]'), /^Simpan lagi$/).click();
+  for (const e of ["a.txt", "b.txt"]) {
+    assert.match(txt(m.root.querySelector(`li[data-entry="${e}"]`)), /Pilihan: lewati/, e);
+  }
+  assert.ok(locked());
+  assert.ok(m.root.querySelector('li[data-entry="a.txt"]').querySelector("input").hasAttribute("readonly"));
+  // Balasan IPC tiba lebih dulu: masih terkunci, karena hasil engine belum terlihat.
+  release();
+  await tick();
+  assert.ok(locked(), "balasan IPC bukan hasil resolusi");
+  one(m.root, /^Simpan lagi semua$/).click();
+  one(m.root, /^Terapkan pilihan$/).click();
+  await tick();
+  assert.equal(sent, 1);
+  assert.match(txt(m.root.querySelector('li[data-entry="a.txt"]')), /Pilihan: lewati/);
+  // Snapshot berikutnya dengan konflik yang sama: tetap terkunci; konflik berubah: terbuka.
+  m.panel.update(structuredClone(m.s));
+  assert.ok(locked());
+  const s2 = structuredClone(m.s);
+  s2.transfers[0].state = { type: "conflict", entries: ["b.txt"] };
+  m.panel.update(s2);
+  assert.equal(one(m.root.querySelector('li[data-entry="b.txt"]'), /^Lewati$/).getAttribute("aria-disabled"), null);
+  m.panel.unmount();
+  // Perintah ditolak: langsung terbuka lagi.
+  const bad = await open(conflict, { transfer_resolve: () => { throw { code: "x", message: "ditolak" }; } });
+  one(bad.root, /^Lewati semua$/).click();
+  one(bad.root, /^Terapkan pilihan$/).click();
+  await tick();
+  assert.equal(one(bad.root, /^Lewati semua$/).getAttribute("aria-disabled"), null);
+  bad.panel.unmount();
+});
+
+test("fokus pindah ke sisa daftar atau judulnya saat kartu disembunyikan", async () => {
+  const focused = [];
+  const proto = Element.prototype;
+  proto.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
+  try {
+    const m = await open((s) => { s.transfers = [{ ...s.transfers[0], state: { type: "cancelled" } }]; });
+    const hide = one(m.root, /^Sembunyikan$/);
+    m.root.ownerDocument.activeElement = hide;
+    hide.click();
+    const heading = m.root.querySelector('[id="tr-daftar-judul"]');
+    assert.ok(focused.at(-1) === heading, "judul daftar menerima fokus");
+    assert.equal(heading.getAttribute("tabindex"), "-1");
+    const m2 = await open((s) => { s.transfers = [{ ...s.transfers[0], state: { type: "failed", why: "declined" } }]; });
+    const clear = one(m2.root, /^Bersihkan riwayat$/);
+    m2.root.ownerDocument.activeElement = clear;
+    clear.click();
+    assert.ok(focused.at(-1) === m2.root.querySelector('[id="tr-daftar-judul"]'), "Bersihkan riwayat yang hilang memindah fokus");
+  } finally {
+    delete proto.focus;
+  }
+});
+
+test("transfer berakhir bisa disembunyikan satu per satu atau sekaligus", async () => {
+  const m = await open((s) => {
+    const a = s.transfers[0];
+    s.transfers = [
+      { ...a, offer: "c1".repeat(16), state: { type: "cancelled" } },
+      { ...a, offer: "c2".repeat(16), state: { type: "failed", why: "declined" } },
+      { ...a, offer: "c3".repeat(16), state: { type: "running" } },
+    ];
+  });
+  const shown = () => m.root.querySelectorAll("li[data-transfer]").map((li) => li.getAttribute("data-transfer"));
+  const clear = one(m.root, /^Bersihkan riwayat$/);
+  assert.equal(clear.hidden, false);
+  one(m.root.querySelector(`[data-transfer="${"c1".repeat(16)}"]`), /^Sembunyikan$/).click();
+  assert.deepEqual(shown(), ["c2".repeat(16), "c3".repeat(16)]);
+  assert.equal(buttons(m.root.querySelector(`[data-transfer="${"c3".repeat(16)}"]`), /^Sembunyikan$/).length, 0, "transfer berjalan tidak bisa disembunyikan");
+  clear.click();
+  assert.deepEqual(shown(), ["c3".repeat(16)]);
+  assert.equal(clear.hidden, true);
+  assert.match(m.root.querySelector("[data-announce]").textContent, /disembunyikan/);
+  // Snapshot berikutnya tidak memunculkan kembali yang sudah disembunyikan.
+  m.panel.update(structuredClone(m.s));
+  assert.deepEqual(shown(), ["c3".repeat(16)]);
+});
+
+test("konflik banyak nama: pilihan untuk semua lalu Terapkan", async () => {
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt", "c.txt"] }, { direction: "receive" }));
+  assert.match(txt(m.root), /Berkas yang sudah ada tidak ditimpa/);
+  one(m.root, /^Lewati semua$/).click();
+  one(m.root, /^Terapkan pilihan$/).click();
+  await tick();
+  const calls = m.ipc.calls().filter((c) => c.cmd === "transfer_resolve");
+  assert.deepEqual(calls[0].args.actions, ["a.txt", "b.txt", "c.txt"].map((entry) => ({ entry, action: { type: "skip" } })));
+  const single = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }));
+  assert.equal(buttons(single.root, /semua$/).length, 0, "satu nama tidak butuh pilihan massal");
+});
+
+test("tujuan tanpa izin kirim berkas menawarkan jalan ke Perangkat", async () => {
+  const shown = [];
+  const m = await open((s) => { s.peers[1].online = true; });
+  m.ctx.show = (p) => shown.push(p);
+  const zone = m.root.querySelector(`[data-zone="${MAC}"]`);
+  one(zone, /^Atur izin$/).click();
+  assert.deepEqual(shown, ["devices"]);
+  assert.equal(buttons(m.root.querySelector(`[data-zone="${PC}"]`), /^Atur izin$/).length, 0);
+});
+
+test("kunci konflik dilepas setelah batas waktu bila engine tidak mengubah apa pun", async () => {
+  const realST = globalThis.setTimeout;
+  const pending = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { if (ms === 5000) { pending.push(fn); return { unref() {} }; } return realST(fn, ms, ...a); };
+  try {
+    const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }), { transfer_resolve: () => undefined });
+    one(m.root, /^Lewati$/).click();
+    one(m.root, /^Terapkan pilihan$/).click();
+    await tick();
+    assert.equal(one(m.root, /^Lewati$/).getAttribute("aria-disabled"), "true");
+    assert.equal(pending.length, 1);
+    pending[0](); // mis. engine menolak semua nama lewat Notice: konflik tetap sama
+    assert.equal(one(m.root, /^Lewati$/).getAttribute("aria-disabled"), null);
+    m.panel.unmount();
+  } finally {
+    globalThis.setTimeout = realST;
+  }
+});
+
+test("jawaban terlambat pengiriman lama tidak membuka kunci pengiriman baru", async () => {
+  const realST = globalThis.setTimeout;
+  const timers = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { if (ms === 5000) { timers.push(fn); return { unref() {} }; } return realST(fn, ms, ...a); };
+  try {
+    const pending = [];
+    const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }), {
+      transfer_resolve: () => new Promise((res, rej) => pending.push({ res, rej })),
+    });
+    const busy = () => one(m.root, /^Terapkan pilihan$/).getAttribute("aria-busy") === "true";
+    one(m.root, /^Lewati$/).click();
+    one(m.root, /^Terapkan pilihan$/).click();
+    await tick();
+    assert.equal(timers.length, 0, "batas waktu baru dimulai setelah engine menerima perintah");
+    pending[0].res();
+    await tick();
+    assert.equal(timers.length, 1);
+    timers[0](); // engine tidak mengubah apa pun: kunci dilepas
+    assert.ok(!busy());
+    one(m.root, /^Simpan lagi$/).click();
+    one(m.root, /^Terapkan pilihan$/).click();
+    await tick();
+    assert.equal(pending.length, 2);
+    assert.ok(busy());
+    timers[0](); // timer pengiriman lama terpanggil lagi: tidak berpengaruh
+    assert.ok(busy(), "timer lama tidak melepas kunci baru");
+    m.panel.unmount();
+  } finally {
+    globalThis.setTimeout = realST;
+  }
+});
+
+test("ID tawaran yang disembunyikan lalu dipakai ulang untuk tawaran aktif tampil lagi", async () => {
+  const m = await open((s) => { s.transfers = [{ ...s.transfers[1], state: { type: "cancelled" } }]; });
+  one(m.root, /^Sembunyikan$/).click();
+  assert.equal(m.root.querySelectorAll("li[data-transfer]").length, 0);
+  const s2 = structuredClone(m.s);
+  s2.transfers[0].state = { type: "offered" };
+  m.panel.update(s2);
+  const li = m.root.querySelector("li[data-awaiting]");
+  assert.ok(li, "tawaran aktif dengan ID lama tampil");
+  one(li, /^Terima$/);
+  m.panel.unmount();
+});
+
+test("snapshot yang tertunda tidak memperpanjang hitung mundur tawaran yang sama", async () => {
+  let mono = 0;
+  const m = await open((s) => { s.transfers = [{ ...s.transfers[1], state: { type: "offered" }, answer_in_ms: 20_000 }]; }, {}, { now: () => mono });
+  const deadline = () => txt(m.root.querySelector("[data-deadline]"));
+  assert.match(deadline(), /sekitar 20 detik/);
+  mono += 5_000;
+  const late = structuredClone(m.s);
+  late.transfers[0].answer_in_ms = 24_000; // dibangun lebih awal, tiba terlambat
+  m.panel.update(late);
+  assert.match(deadline(), /sekitar 15 detik/);
+  m.panel.unmount();
+});
+
+test("event parsial yang mengubah keadaan mencabut can_reveal sampai snapshot penuh", async () => {
+  const done = (entry) => ({ type: "done", entries: [{ entry, outcome: { type: "published", renamed: null } }] });
+  const m = await open(withTransfer(done("lama.txt"), { direction: "receive", can_reveal: true }));
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 1);
+  const offer = m.s.transfers[0].offer;
+  const total = m.s.transfers[0].total;
+  // ID dipakai ulang: accepted lalu done untuk berkas baru, sebelum snapshot penuh tiba.
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total, state: { type: "accepted" } });
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: total, total, state: done("baru.txt") });
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 0, "belum dikonfirmasi snapshot penuh");
+  const s2 = structuredClone(m.s);
+  s2.transfers[0].state = done("baru.txt");
+  s2.transfers[0].can_reveal = true;
+  m.panel.update(s2);
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 1);
+  m.panel.unmount();
+});
+
+test("balasan sukses pengiriman lama tidak menimpa pesan gagal pengiriman baru", async () => {
+  const realST = globalThis.setTimeout;
+  const timers = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { if (ms === 5000) { timers.push(fn); return { unref() {} }; } return realST(fn, ms, ...a); };
+  try {
+    const pending = [];
+    const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }), {
+      transfer_resolve: () => new Promise((res, rej) => pending.push({ res, rej })),
+    });
+    one(m.root, /^Lewati$/).click();
+    one(m.root, /^Terapkan pilihan$/).click();
+    // Konflik berubah (engine) sebelum balasan pertama: kunci lepas, kirim pilihan kedua.
+    const s2 = structuredClone(m.s);
+    s2.transfers[0].state = { type: "conflict", entries: ["b.txt"] };
+    m.panel.update(s2);
+    one(m.root, /^Lewati$/).click();
+    one(m.root, /^Terapkan pilihan$/).click();
+    pending[1].rej({ code: "x", message: "ditolak engine" });
+    await tick();
+    assert.match(txt(m.root.querySelector("[data-note]")), /Gagal: ditolak engine/);
+    pending[0].res();
+    await tick();
+    assert.match(txt(m.root.querySelector("[data-note]")), /Gagal: ditolak engine/, "pesan terbaru dipertahankan");
+    m.panel.unmount();
+  } finally {
+    globalThis.setTimeout = realST;
+  }
+});
+
+test("event parsial berakhir -> aktif (ID dipakai ulang) menunggu snapshot penuh", async () => {
+  const notes = [];
+  const m = await open((s) => { s.transfers = [{ ...s.transfers[1], label: "catatan-lama.txt", state: { type: "cancelled" } }]; });
+  m.ctx.notify = (t) => notes.push(t);
+  m.root.hidden = true; // panel lain terbuka: tawaran baru biasanya memicu pemberitahuan
+  const offer = m.s.transfers[0].offer;
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total: 1, state: { type: "offered" } });
+  assert.equal(m.root.querySelector("li[data-awaiting]"), null, "belum ada Terima/Tolak untuk identitas lama");
+  assert.ok(!notes.some((t) => /catatan-lama/.test(t)), "tidak ada pemberitahuan dengan nama lama");
+  const s2 = structuredClone(m.s);
+  s2.transfers[0] = { ...s2.transfers[0], label: "laporan-baru.txt", state: { type: "offered" } };
+  m.panel.update(s2);
+  assert.match(txt(m.root.querySelector("li[data-awaiting]")), /laporan-baru\.txt/);
+  assert.ok(notes.some((t) => /laporan-baru/.test(t)));
+  assert.ok(!notes.some((t) => /catatan-lama/.test(t)));
+  m.panel.unmount();
+});
+
+test("ID tersembunyi dipakai transfer baru yang selesai sebelum snapshot: kartunya tampil", async () => {
+  const done = (entry) => ({ type: "done", entries: [{ entry, outcome: { type: "published", renamed: null } }] });
+  const m = await open((s) => { s.transfers = [{ ...s.transfers[1], label: "lama.txt", state: done("lama.txt"), can_reveal: true }]; });
+  one(m.root, /^Sembunyikan$/).click();
+  assert.equal(m.root.querySelectorAll("li[data-transfer]").length, 0);
+  const offer = m.s.transfers[0].offer;
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total: 1, state: { type: "accepted" } });
+  const s2 = structuredClone(m.s);
+  s2.transfers[0] = { ...s2.transfers[0], label: "baru.txt", state: done("baru.txt"), can_reveal: true };
+  m.panel.update(s2);
+  assert.match(txt(m.root.querySelector("li[data-transfer]")), /baru\.txt/);
+  // Snapshot berikutnya yang sama dengan saat disembunyikan tetap tersembunyi.
+  one(m.root, /^Sembunyikan$/).click();
+  m.panel.update(structuredClone(s2));
+  assert.equal(m.root.querySelectorAll("li[data-transfer]").length, 0);
+  m.panel.unmount();
+});
+
+test("event parsial pemakaian ulang mencabut Tampilkan berkas kartu lama yang masih terlihat", async () => {
+  const done = { type: "done", entries: [{ entry: "lama.txt", outcome: { type: "published", renamed: null } }] };
+  const m = await open(withTransfer(done, { direction: "receive", can_reveal: true }));
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 1);
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer: m.s.transfers[0].offer, done: 0, total: 1, state: { type: "accepted" } });
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 0);
+  m.panel.unmount();
+});
+
+test("transfer baru dengan ID, nama, dan hasil sama (ukuran beda) tidak tetap tersembunyi", async () => {
+  const done = { type: "done", entries: [{ entry: "laporan.txt", outcome: { type: "published", renamed: null } }] };
+  const m = await open((s) => { s.transfers = [{ ...s.transfers[1], label: "laporan.txt", total: 8, done: 8, state: done }]; });
+  one(m.root, /^Sembunyikan$/).click();
+  const offer = m.s.transfers[0].offer;
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total: 16, state: { type: "accepted" } });
+  const s2 = structuredClone(m.s);
+  s2.transfers[0] = { ...s2.transfers[0], total: 16, done: 16 };
+  m.panel.update(s2);
+  assert.equal(m.root.querySelectorAll("li[data-transfer]").length, 1);
+  m.panel.unmount();
+});
+
+test("event parsial sesudah pemakaian ulang ditahan: hasil baru tidak tampil di bawah judul lama", async () => {
+  const done = (entry) => ({ type: "done", entries: [{ entry, outcome: { type: "published", renamed: null } }] });
+  const m = await open((s) => { s.transfers = [{ ...s.transfers[1], label: "lama.txt", state: done("lama.txt") }]; });
+  const offer = m.s.transfers[0].offer;
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total: 1, state: { type: "accepted" } });
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 1, total: 1, state: done("baru.txt") });
+  const card = () => txt(m.root.querySelector("li[data-transfer]"));
+  assert.doesNotMatch(card(), /baru\.txt/, "hasil baru menunggu identitas dari snapshot");
+  const s2 = structuredClone(m.s);
+  s2.transfers[0] = { ...s2.transfers[0], label: "baru.txt", state: done("baru.txt") };
+  m.panel.update(s2);
+  assert.match(card(), /baru\.txt/);
+  assert.doesNotMatch(card(), /lama\.txt/);
+  m.panel.unmount();
+});
+
+test("snapshot tersimpan yang dipancarkan ulang tidak mengembalikan identitas atau Tampilkan berkas transfer lama", async () => {
+  const done = (entry) => ({ type: "done", entries: [{ entry, outcome: { type: "published", renamed: null } }] });
+  const m = await open(withTransfer(done("lama.txt"), { direction: "receive", label: "lama.txt", can_reveal: true }));
+  const offer = m.s.transfers[0].offer;
+  const old = structuredClone(m.s);
+  for (const st of ["accepted", "running", "verified"]) {
+    m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 0, total: 1, state: { type: st } });
+  }
+  // Izin OS berubah: desktop memancarkan ulang snapshot tersimpan yang masih memuat transfer lama.
+  m.panel.update({ ...old, os_permissions: { ...old.os_permissions, accessibility: "granted" } });
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 0, "tombol lama tidak kembali");
+  m.ipc.emit("tetituts://transfer", { type: "transfer", offer, done: 1, total: 1, state: done("baru.txt") });
+  assert.doesNotMatch(txt(m.root.querySelector("li[data-transfer]")), /baru\.txt/, "hasil baru tidak di bawah judul lama");
+  // Snapshot engine yang memuat transfer baru melepas penahanan.
+  const s2 = structuredClone(old);
+  s2.transfers[0] = { ...s2.transfers[0], label: "baru.txt", state: done("baru.txt"), can_reveal: true };
+  m.panel.update(s2);
+  assert.match(txt(m.root.querySelector("li[data-transfer]")), /baru\.txt/);
+  assert.equal(buttons(m.root, /^Tampilkan berkas$/).length, 1);
+  m.panel.unmount();
 });

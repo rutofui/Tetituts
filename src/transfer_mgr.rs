@@ -1578,6 +1578,13 @@ impl TransferMgr {
                 // Pengisi origin/relay: WS-31 (G3).
                 origin: None,
                 relay: false,
+                answer_in_ms: None,
+                // Tawaran masuk menunggu pengguna: tenggat jawab (dikonversi build_state).
+                answer_deadline: x
+                    .deadline
+                    .filter(|_| x.role == Role::In && x.phase == Phase::AwaitUser),
+                saved_dir: None,
+                can_reveal: false,
             })
             .collect()
     }

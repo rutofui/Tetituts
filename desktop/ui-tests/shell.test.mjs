@@ -492,3 +492,34 @@ test("notifikasi kiriman bersih saat membuka Berkas dari sidebar atau sistem", a
     }
   } finally { shell.stop(); env.state.reset(); }
 });
+
+// ---- audit UI/UX 2 ----
+test("menu Izin sistem disembunyikan di luar macOS bila tidak ada izin yang perlu diurus", async () => {
+  const { env, shell, doc } = await boot();
+  try {
+    const nav = doc.querySelector('[data-nav="onboarding"]');
+    shell.ctx.os = "windows";
+    const perms = (v) => Object.fromEntries(["post_events", "listen_events", "accessibility", "local_network", "bluetooth", "pasteboard"].map((k) => [k, v]));
+    env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, os_permissions: perms("not_applicable") });
+    assert.equal(nav.hidden, true);
+    env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, os_permissions: { ...perms("not_applicable"), post_events: "not_determined" } });
+    assert.equal(nav.hidden, false, "Wayland: izin diminta saat sesi dimulai");
+    shell.ctx.os = "macos";
+    env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, os_permissions: perms("not_applicable") });
+    assert.equal(nav.hidden, false, "macOS selalu menampilkan Izin sistem");
+  } finally { shell.stop(); env.state.reset(); }
+});
+
+test("dismiss_notice hanya menutup pemberitahuan yang dimaksud", async () => {
+  const { env, shell, doc } = await boot();
+  try {
+    const el = doc.querySelector("[data-notice]");
+    const a = shell.ctx.notify("Pesan A");
+    shell.ctx.dismiss_notice(a);
+    assert.equal(el.textContent, "");
+    const b = shell.ctx.notify("Pesan B");
+    shell.ctx.notify("Pesan C");
+    shell.ctx.dismiss_notice(b); // sudah digantikan C: C tetap tampil
+    assert.match(el.children.length ? [el.textContent, ...el.children.map((c) => c.textContent)].join(" ") : el.textContent, /Pesan C/);
+  } finally { shell.stop(); env.state.reset(); }
+});

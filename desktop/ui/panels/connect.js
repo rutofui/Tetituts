@@ -149,6 +149,29 @@ const defaultPortOk = (p) => Number.isInteger(p) && p >= 1 && p <= 65535;
 
 function done(host, port, canonical) { return { ok: true, canonical, host, port }; }
 
+/** Alamat kandidat terurut dari yang paling mungkin terjangkau: IPv4 biasa, IPv6 global, nama
+ *  host, lalu link-local (IPv4 169.254.x.x, IPv6 fe80::). Urutan asal dipertahankan dalam kelas. */
+export function sortAddresses(addresses) {
+  const list = (addresses ?? []).filter((a) => typeof a === "string" && a);
+  const host = (a) => {
+    const m = /^\[([^\]]+)\](?::\d+)?$/.exec(a);
+    if (m) return m[1];
+    return /^[^:]+:\d+$/.test(a) ? a.slice(0, a.lastIndexOf(":")) : a;
+  };
+  const rank = (a) => {
+    const h = host(a).toLowerCase();
+    if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return h.startsWith("169.254.") ? 3 : 0;
+    if (h.includes(":")) return /^fe[89ab]/.test(h) ? 4 : 1;
+    return 2; // nama host
+  };
+  return list.map((a, i) => [rank(a), i, a]).sort((x, y) => x[0] - y[0] || x[1] - y[1]).map((x) => x[2]);
+}
+
+/** Alamat pertama dari `sortAddresses`, atau null. */
+export function preferredAddress(addresses) {
+  return sortAddresses(addresses)[0] ?? null;
+}
+
 /** Cermin RouteTarget::parse_input(input, default_port). canonical = Display Rust. */
 export function parseManual(input, defaultPort = DEFAULT_PORT) {
   input = rustTrim(String(input ?? ""));
@@ -356,6 +379,15 @@ export function mount(root, ctx) {
   const on = (el, type, fn) => { el.addEventListener(type, fn); bound.push([el, type, fn]); };
   const setText = (el, text) => { el.textContent = text ?? ""; el.hidden = !text; };
 
+  // Kontrol baris kandidat: listener langsung, tidak dicatat di `bound`. Baris dibuang utuh
+  // saat daftar dibangun ulang, sehingga catatan untuk dilepas saat unmount hanya akan
+  // menahan elemen lama di memori selama sesi.
+  function rowButton(action, label, fn) {
+    const b = h("button", { type: "button", "data-action": action }, label);
+    b.addEventListener("click", (e) => { if (alive) fn(e); });
+    return b;
+  }
+
   function button(action, label, fn) {
     const b = h("button", { type: "button", "data-action": action }, label);
     on(b, "click", fn);
@@ -373,7 +405,7 @@ export function mount(root, ctx) {
     const s = h("section", { "data-section": name });
     const support = h("p", { "data-role": "support" });
     support.hidden = true;
-    s.append(h("h3", {}, title), support);
+    s.append(h("h3", { tabindex: "-1" }, title), support);
     return { s, support };
   }
   const lan = section("lan", "Perangkat di jaringan lokal");
@@ -572,8 +604,25 @@ export function mount(root, ctx) {
   }
 
   // Alamat kandidat -> bentuk kanonis; tidak sah = galat tanpa invoke.
-  function candidateAddr(c) {
-    const first = c.addresses?.[0];
+  // Kandidat beralamat lebih dari satu: pengguna bisa memilih alamat lain bila yang pertama gagal.
+  // sumber|nama -> alamat pilihan (satu per kandidat). Kandidat bernama sama (mis. HostName
+  // Tailscale) punya alamat berbeda, jadi pilihan dipulihkan dari alamat yang masih ada di
+  // daftar kandidat itu; alamat baru dari discovery tidak menghapus pilihan yang masih ada.
+  // Saat diklik, nilai <select> baris itu sendiri yang dipakai.
+  const chosenAddr = new Map();
+  function addressPicker(c) {
+    const list = sortAddresses(c.addresses);
+    if (list.length < 2) return null;
+    const key = `${c.source}|${c.name}`;
+    const sel = h("select", { "data-field": "candidate-address", "aria-label": `Alamat untuk ${c.name}` });
+    for (const a of list) { const o = h("option", { value: a }, a); sel.append(o); }
+    sel.value = (chosenAddr.get(key) ?? []).find((a) => list.includes(a)) ?? list[0];
+    sel.addEventListener("change", () => chosenAddr.set(key, [...(chosenAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]));
+    return sel;
+  }
+  function candidateAddr(c, sel) {
+    const list = sortAddresses(c.addresses);
+    const first = sel && list.includes(sel.value) ? sel.value : list[0];
     if (!first) { showError("Perangkat ini belum punya alamat."); return null; }
     const p = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (!p.ok) { showError(`${first}: ${p.message}`); return null; }
@@ -581,25 +630,44 @@ export function mount(root, ctx) {
   }
 
   function bleRow(c) {
-    const li = h("li", { "data-candidate": c.name });
+    const li = h("li", { "data-candidate": c.name, "data-cand-addrs": c.ble_id ?? "" });
     li.append(h("span", { "data-role": "name" }, c.name));
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Sudah dipasangkan"));
-    li.append(button("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => {
+    li.append(rowButton("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => {
       setText(bleError, "");
       return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
     return li;
   }
 
+  // Daftar kandidat dibangun ulang saat discovery berubah: kembalikan fokus ke kontrol yang
+  // sama pada kandidat yang sama (nama sama dan masih berbagi alamat/ID BLE, tepat satu).
+  function keepFocus(list, rebuild) {
+    const a = doc.activeElement;
+    const row = a && list.contains(a) ? Array.from(list.children).find((r) => r.contains(a)) : null;
+    const ctl = row && (a.getAttribute("data-action") ? ["data-action", a.getAttribute("data-action")]
+      : a.getAttribute("data-field") ? ["data-field", a.getAttribute("data-field")] : null);
+    rebuild();
+    if (!ctl) return;
+    const was = new Set((row.getAttribute("data-cand-addrs") ?? "").split(",").filter(Boolean));
+    const hits = Array.from(list.children).filter((r) => r.getAttribute("data-candidate") === row.getAttribute("data-candidate")
+      && (r.getAttribute("data-cand-addrs") ?? "").split(",").some((x) => was.has(x)));
+    const next = hits.length === 1 ? hits[0].querySelector(`[${ctl[0]}="${ctl[1]}"]`) : null;
+    (next && !next.hasAttribute("disabled") ? next : list.closest?.("section")?.querySelector("h3"))?.focus?.();
+  }
+
   function candidateRow(c, withTry) {
-    const li = h("li", { "data-candidate": c.name });
+    const li = h("li", { "data-candidate": c.name, "data-cand-addrs": sortAddresses(c.addresses).join(",") });
     li.append(h("span", { "data-role": "name" }, c.name), h("span", { "data-role": "addr" }, ` ${(c.addresses ?? []).join(", ")}`));
+    const pickAddr = addressPicker(c);
+    if (pickAddr) li.append(pickAddr);
+    const addrOf = () => candidateAddr(c, pickAddr);
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Sudah dipasangkan"));
     if (withTry) {
-      li.append(button("try", "Periksa koneksi", () => act(async () => { const a = candidateAddr(c); if (a) await diagnose(a); })));
+      li.append(rowButton("try", "Periksa koneksi", () => act(async () => { const a = addrOf(); if (a) await diagnose(a); })));
     }
-    li.append(button("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => act(async () => { const a = candidateAddr(c); if (a) await pair(a); })));
+    li.append(rowButton("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => act(async () => { const a = addrOf(); if (a) await pair(a); })));
     return li;
   }
 
@@ -655,7 +723,7 @@ export function mount(root, ctx) {
     const nextLanSig = JSON.stringify(lanCandidates);
     if (nextLanSig !== lanSig) {
       lanSig = nextLanSig;
-      lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false)));
+      keepFocus(lanList, () => lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false))));
       if (discovery.error && lanCandidates.length) reportLanError("");
     }
     lanEmpty.hidden = !s || lanCandidates.length > 0 || !lanError.hidden;
@@ -663,13 +731,13 @@ export function mount(root, ctx) {
     const nextTsSig = JSON.stringify(tsCandidates);
     if (nextTsSig !== tsSig) {
       tsSig = nextTsSig;
-      tsList.replaceChildren(...tsCandidates.map((c) => candidateRow(c, true)));
+      keepFocus(tsList, () => tsList.replaceChildren(...tsCandidates.map((c) => candidateRow(c, true))));
     }
     const bleCandidates = cands.filter((c) => c.source === "ble" && c.ble_id);
     const nextBleSig = JSON.stringify(bleCandidates);
     if (nextBleSig !== bleSig) {
       bleSig = nextBleSig;
-      bleList.replaceChildren(...bleCandidates.map(bleRow));
+      keepFocus(bleList, () => bleList.replaceChildren(...bleCandidates.map(bleRow)));
     }
     syncVisibility();
 

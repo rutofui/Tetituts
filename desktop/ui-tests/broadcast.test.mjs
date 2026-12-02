@@ -436,3 +436,98 @@ test("N3-2: fokus di luar panel (kontrol panel lain ber-data-fk sama) tidak dita
     assert.ok(focused.length === 0, "fokus sudah di kontrol yang benar: tidak perlu memanggil focus");
   } finally { delete Element.prototype.focus; }
 });
+
+// ---- audit UI/UX 2 ----
+test("Mulai siaran nonaktif menyebut apa yang kurang", async () => {
+  const { m, raw } = await idle();
+  const why = () => byAttr(m.root, "data-role", "start-why")[0];
+  assert.ok(!why().hidden);
+  assert.match(why().textContent, /Pilih minimal satu perangkat tujuan/);
+  assert.equal(btn(m.root, "start").getAttribute("aria-describedby"), "bc-start-why");
+  pick(m, A);
+  assert.ok(why().hidden);
+  assert.ok(!btn(m.root, "start").hasAttribute("aria-describedby"));
+  // Monitor pilihan hilang: alasan menyebut perangkatnya.
+  const st = structuredClone(raw.state);
+  st.peers[0].monitors = st.peers[0].monitors.map((mon) => ({ ...mon, id: `${mon.id}-baru` }));
+  m.panel.update(st);
+  assert.match(why().textContent, /Monitor pilihan untuk PC Kantor tidak ada lagi\. Pilih monitor tujuan kembali/);
+});
+
+test("monitor terakhir perangkat terpilih hilang: petunjuk tidak menyuruh memilih dari pemilih kosong", async () => {
+  const { m, raw } = await idle();
+  pick(m, A);
+  const st = structuredClone(raw.state);
+  st.peers[0].monitors = [];
+  m.panel.update(st);
+  const why = byAttr(m.root, "data-role", "start-why")[0];
+  assert.match(why.textContent, /tidak terdeteksi lagi\. Batalkan pilihan perangkat itu atau sambungkan kembali monitornya/);
+  assert.doesNotMatch(why.textContent, /Pilih monitor/);
+  assert.ok(isOff(btn(m.root, "start")));
+});
+
+test("pengumuman monitor hilang sama dengan petunjuk tombol Mulai", async () => {
+  const notes = [];
+  const { m, raw } = await idle();
+  m.ctx.notify = (t) => notes.push(t);
+  pick(m, A);
+  const st = structuredClone(raw.state);
+  st.peers[0].monitors = [];
+  m.panel.update(st);
+  const why = byAttr(m.root, "data-role", "start-why")[0].textContent;
+  assert.equal(notes.at(-1), why);
+  assert.doesNotMatch(notes.at(-1), /Pilih monitor/);
+  assert.equal(byAttr(m.root, "data-role", "message")[0].textContent.replace(/\u00a0$/, ""), why);
+});
+
+test("pengumuman diperbarui bila monitor terakhir ikut hilang setelah pilihan hilang", async () => {
+  const notes = [];
+  const { m, raw } = await idle();
+  m.ctx.notify = (t) => notes.push(t);
+  pick(m, A);
+  const st = structuredClone(raw.state);
+  st.peers[0].monitors = st.peers[0].monitors.map((mon) => ({ ...mon, id: `${mon.id}-baru` }));
+  m.panel.update(st);
+  assert.match(notes.at(-1), /Pilih monitor tujuan kembali/);
+  const st2 = structuredClone(st);
+  st2.peers[0].monitors = [];
+  m.panel.update(st2);
+  const why = byAttr(m.root, "data-role", "start-why")[0].textContent;
+  const live = byAttr(m.root, "data-role", "message")[0].textContent.replace(/\u00a0$/, "");
+  assert.equal(live, why);
+  assert.equal(notes.at(-1), why);
+  assert.match(why, /tidak terdeteksi lagi/);
+});
+
+test("pengumuman monitor hilang dibersihkan saat pengguna memilih monitor pengganti", async () => {
+  const { m, raw } = await idle();
+  pick(m, A);
+  const st = structuredClone(raw.state);
+  st.peers[0].monitors = st.peers[0].monitors.map((mon) => ({ ...mon, id: `${mon.id}-baru` }));
+  m.panel.update(st);
+  const live = () => byAttr(m.root, "data-role", "message")[0].textContent;
+  assert.match(live(), /Pilih monitor tujuan kembali/);
+  const sel = row(m.root, A).querySelector("select");
+  sel.value = "0";
+  sel.dispatch("change", { target: sel });
+  assert.equal(live().replace(/\u00a0$/, ""), "");
+  assert.ok(!isOff(btn(m.root, "start")));
+});
+
+test("pemberitahuan shell monitor hilang ditarik saat pilihan diperbaiki", async () => {
+  const shown = [];
+  const dismissed = [];
+  const { m, raw } = await idle();
+  let seq = 0;
+  m.ctx.notify = (t) => { shown.push(t); return ++seq; };
+  m.ctx.dismiss_notice = (id) => dismissed.push(id);
+  pick(m, A);
+  const st = structuredClone(raw.state);
+  st.peers[0].monitors = st.peers[0].monitors.map((mon) => ({ ...mon, id: `${mon.id}-baru` }));
+  m.panel.update(st);
+  const id = seq;
+  const sel = row(m.root, A).querySelector("select");
+  sel.value = "0";
+  sel.dispatch("change", { target: sel });
+  assert.deepEqual(dismissed, [id]);
+});

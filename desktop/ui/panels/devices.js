@@ -1,13 +1,15 @@
-import { DEFAULT_PORT, lanDiscovery, localAddressList, localOs, parseManual } from "./connect.js";
+import { DEFAULT_PORT, lanDiscovery, localAddressList, localOs, parseManual, sortAddresses } from "./connect.js";
 import { formatChord } from "../lib/keyboard.js";
 
+// Izin yang SAYA berikan (proto::Perms). Setiap label menyebut siapa melakukan apa ke siapa,
+// supaya arah izin tidak tertukar. `n` = nama perangkat lain.
 const PERMS = [
-  ["control", "Terima kendali mouse dan keyboard"],
-  ["broadcast", "Terima siaran mouse dan keyboard"],
-  ["clip_read", "Izinkan pembacaan papan klip komputer ini"],
-  ["clip_write", "Izinkan penulisan ke papan klip komputer ini"],
-  ["files_send", "Kirim berkas dari komputer ini"],
-  ["files_receive", "Terima berkas di komputer ini"],
+  ["control", (n) => `${n} boleh mengendalikan komputer ini`],
+  ["broadcast", (n) => `${n} boleh menyiarkan mouse dan keyboard ke komputer ini`],
+  ["clip_read", (n) => `${n} boleh membaca papan klip komputer ini`],
+  ["clip_write", (n) => `${n} boleh mengisi papan klip komputer ini`],
+  ["files_send", (n) => `Komputer ini boleh mengirim berkas ke ${n}`],
+  ["files_receive", (n) => `${n} boleh mengirim berkas ke komputer ini`],
 ];
 const CAPS = {
   control_target: "Dapat dikendalikan",
@@ -48,6 +50,10 @@ export function mount(root, ctx) {
   let timer = null;
   let dlg = null;
   let forgetAsk = null;
+  // sumber|nama -> alamat pilihan pengguna (satu per kandidat). Kandidat bernama sama punya
+  // alamat berbeda, jadi pilihan dipulihkan dari alamat yang masih ada di daftar kandidat itu;
+  // alamat baru dari discovery tidak menghapus pilihan yang masih tersedia.
+  const candAddr = new Map();
   // Tampilkan perubahan lokal sampai engine mengirim nilai yang sama.
   // ponytail: entri bertahan bila engine tak pernah memantulkan nilai persis; hapus juga saat sukses bila itu terjadi.
   const pendingPerms = new Map();
@@ -80,7 +86,7 @@ export function mount(root, ctx) {
   const permBanner = el("div", { class: "dev-hint dev-perm-banner", "data-role": "macos-perm-banner" });
   permBanner.hidden = true;
   const hint = el("div", { class: "dev-hint dev-controller" });
-  const hintText = el("span", { "data-hint": "controller" });
+  const hintText = el("span", { "data-hint": "controller", id: "dev-controller-hint" });
   hint.append(hintText, btn("settings", "Buka pengaturan", () => ctx.show("settings")));
   const back = el("div", { "data-slot": "back" });
   const head = el("div", { class: "dev-head" });
@@ -95,7 +101,44 @@ export function mount(root, ctx) {
   const dlgSlot = el("div", { "data-slot": "dialog" });
   root.replaceChildren(head, status, permBanner, hint, winEl, grid, dlgSlot);
 
-  const say = (t) => { if (!dead) status.textContent = t; };
+  // Pemberitahuan shell untuk galat terakhir; ditarik saat pesan berikutnya menggantikannya.
+  let errNotice = 0;
+  const dropNotice = () => { if (errNotice) { ctx.dismiss_notice?.(errNotice); errNotice = 0; } };
+  const say = (t) => {
+    if (dead) return;
+    dropNotice();
+    status.setAttribute("aria-live", "polite");
+    status.textContent = t;
+  };
+  // Baris status terlihat: panel tampil dan kotaknya SELURUHNYA berada di irisan wadah gulir
+  // (`main`) DAN viewport (pada jendela sempit halaman ikut bergulir). Baris yang terpotong
+  // dianggap tidak terlihat: pesannya bisa terbaca tidak utuh atau tidak sama sekali.
+  function statusVisible() {
+    if (root.hidden) return false;
+    const r = status.getBoundingClientRect?.();
+    if (!r) return true;
+    if (!(r.bottom > r.top)) return false; // tanpa tinggi: tidak tampil
+    const box = root.closest?.("main")?.getBoundingClientRect?.();
+    const vh = doc.defaultView?.innerHeight ?? Infinity;
+    const top = Math.max(box?.top ?? 0, 0);
+    const bottom = Math.min(box?.bottom ?? Infinity, vh);
+    return r.top >= top && r.bottom <= bottom;
+  }
+  // Galat selalu ditulis ke baris status. Bila baris itu tidak terlihat (panel tersembunyi atau
+  // tergulir), galat juga tampil sebagai pemberitahuan. Hanya satu yang diumumkan: teks ditulis
+  // dulu tanpa region live (baris kosong tidak tampil sehingga baru bisa diukur sesudahnya),
+  // lalu diumumkan lewat baris status bila terlihat, atau lewat pemberitahuan bila tidak.
+  function sayError(t, opts) {
+    if (dead) return;
+    dropNotice();
+    status.setAttribute("aria-live", "off");
+    status.textContent = t;
+    if (statusVisible()) {
+      status.setAttribute("aria-live", "polite");
+      status.textContent = "";
+      status.textContent = t;
+    } else errNotice = ctx.notify?.(t, opts) ?? 0;
+  }
   async function run(cmd, args, okText) {
     try {
       await ctx.ipc.invoke(cmd, args);
@@ -103,10 +146,9 @@ export function mount(root, ctx) {
       return true;
     } catch (e) {
       if (dead) return false;
-      if (e?.code === "bukan_pengendali") say(HINT_CONTROLLER);
-      else say((typeof e?.message === "string" && e.message) || "Terjadi galat.");
-      if (cmd === "pairing_confirm" && dlg?.attempt === args.attempt) dlg.error.textContent = status.textContent;
-      else ctx.notify?.(status.textContent);
+      const msg = e?.code === "bukan_pengendali" ? HINT_CONTROLLER : (typeof e?.message === "string" && e.message) || "Terjadi galat.";
+      if (cmd === "pairing_confirm" && dlg?.attempt === args.attempt) { say(msg); dlg.error.textContent = msg; }
+      else sayError(msg);
       return false;
     }
   }
@@ -130,6 +172,7 @@ export function mount(root, ctx) {
     if (r) meta.append(el("span", { "data-field": "route" },
       `${SOURCES[r.kind] ?? r.kind} (${r.class === "fast" || r.class === "cepat" ? "cepat" : "lambat"})`));
     if (p.pending_pair) meta.append(el("span", { "data-field": "pending" }, "Menunggu konfirmasi pemasangan"));
+    if (!p.online && p.connecting) meta.append(el("span", { "data-field": "connecting" }, "Mencoba menyambung…"));
     const fn = focusNote(p);
     if (fn) meta.append(el("span", { "data-field": "focus" }, fn));
     if (state?.controlled_by?.peer === p.id) {
@@ -139,12 +182,29 @@ export function mount(root, ctx) {
     if (p.last_error) info.append(el("p", { class: "dev-error", "data-field": "last_error" }, p.last_error));
 
     const acts = el("div", { class: "dev-actions" });
+    const name = p.name || "perangkat ini";
     const disconnect = btn("disconnect", p.online ? "Putuskan" : "Hentikan percobaan koneksi", () => run("peer_disconnect", { peer: p.id }));
-    const focus = btn("focus", "Kendalikan", () => run("focus_set", { target: { type: "peer", peer: p.id } }),
-      p.online ? {} : { disabled: "", title: "Perangkat sedang terputus" });
-    if (p.online && state?.me?.controller && chord) focus.setAttribute("aria-describedby", "dev-return-shortcut");
-    if (p.online) acts.append(focus, disconnect);
-    else acts.append(btn("connect", "Sambungkan", () => run("peer_connect", { peer: p.id }, "Menyambungkan…")));
+    if (p.online) {
+      // Kendali hanya bisa dimulai bila komputer ini pengendali DAN perangkat itu mengizinkannya.
+      const notController = state?.me?.controller === false;
+      const why = !notController && !p.their_perms?.control ? `Aktifkan izin kendali di ${name} untuk komputer ini.` : "";
+      const focus = btn("focus", "Kendalikan", () => run("focus_set", { target: { type: "peer", peer: p.id } }));
+      const described = [];
+      if (notController || why) {
+        focus.disabled = true;
+        focus.setAttribute("disabled", "");
+      }
+      if (notController) described.push("dev-controller-hint"); // petunjuk pengendali di atas daftar
+      else if (why) {
+        const whyId = `dev-why-${p.id}`;
+        info.append(el("p", { class: "dev-hint", id: whyId, "data-field": "control-why" }, why));
+        described.push(whyId);
+      } else if (state?.me?.controller && chord) described.push("dev-return-shortcut");
+      if (described.length) focus.setAttribute("aria-describedby", described.join(" "));
+      acts.append(focus, disconnect);
+    } else {
+      acts.append(btn("connect", "Sambungkan", () => run("peer_connect", { peer: p.id }, "Menyambungkan…")));
+    }
     row.append(info, acts);
 
     const details = el("details", { class: "dev-details" });
@@ -153,9 +213,10 @@ export function mount(root, ctx) {
     const caps = (p.caps ?? []).map((c) => CAPS[c] ?? c).join(", ");
     details.append(el("p", { "data-field": "caps" }, `Kemampuan: ${caps || "belum diketahui"}`));
     const manage = el("div", { class: "dev-actions" });
-    if (!p.online) manage.append(focus, disconnect);
+    // Hentikan percobaan hanya bila engine melaporkan percobaan menyambung yang masih berjalan.
+    if (!p.online && p.connecting) manage.append(disconnect);
     if (forgetAsk === p.id) {
-      manage.append(el("span", { "data-field": "forget-ask" }, `Lupakan ${p.name}? Anda perlu memasangkannya lagi untuk menyambung.`));
+      manage.append(el("span", { "data-field": "forget-ask" }, `Lupakan ${name}? Anda perlu memasangkannya lagi untuk menyambung.`));
       manage.append(btn("forget-confirm", "Ya, lupakan", () => {
         forgetAsk = null;
         pendingPerms.delete(p.id);
@@ -170,9 +231,9 @@ export function mount(root, ctx) {
 
     const mine = settle(pendingPerms, p.id, allPerms(p.my_perms));
     const fs = el("fieldset", { class: "dev-perms" });
-    fs.append(el("legend", {}, `Izin Anda untuk ${p.name || "perangkat ini"}`));
+    fs.append(el("legend", {}, `Yang Anda izinkan untuk ${name}`));
     for (const [k, label] of PERMS) {
-      fs.append(check(label, mine[k], () => {
+      fs.append(check(label(name), mine[k], () => {
         const perms = Object.fromEntries(PERMS.map(([pk]) => [pk, !!fs.querySelector(`[data-perm="${pk}"]`)?.checked]));
         pendingPerms.set(p.id, perms);
         change("peer_set_perms", { peer: p.id, perms }, "Izin diperbarui.", drop(pendingPerms, p.id, perms));
@@ -182,7 +243,7 @@ export function mount(root, ctx) {
     const theirs = allPerms(p.their_perms);
     const on = PERMS.filter(([k]) => theirs[k]).map(([k]) => k);
     details.append(el("p", { "data-field": "their_perms" },
-      `Izin dari ${p.name || "perangkat ini"}: ${on.length ? on.map((k) => THEIR[k]).join(", ") : "tidak ada"}.`));
+      `Yang diizinkan ${name} untuk komputer ini: ${on.length ? on.map((k) => THEIR[k](name)).join(", ") : "tidak ada"}.`));
 
     const o = settle(pendingOpts, p.id, allOpts(p.options));
     const os = el("div", { class: "dev-options" });
@@ -199,17 +260,25 @@ export function mount(root, ctx) {
     return row;
   }
   const THEIR = {
-    // Sudut pandang pengguna lokal. files_send milik lawan mengizinkan kita menerima.
-    control: "mengendalikan perangkat",
-    broadcast: "menyiarkan mouse dan keyboard",
-    clip_read: "membaca papan klipnya",
-    clip_write: "mengisi papan klipnya",
-    files_send: "menerima berkas yang dikirim perangkat itu",
-    files_receive: "mengirim berkas ke perangkat itu",
+    // Izin milik lawan, dari sudut pandang komputer ini. files_send milik lawan = lawan boleh mengirim ke kita.
+    control: (n) => `mengendalikan ${n}`,
+    broadcast: (n) => `menyiarkan mouse dan keyboard ke ${n}`,
+    clip_read: (n) => `membaca papan klip ${n}`,
+    clip_write: (n) => `mengisi papan klip ${n}`,
+    files_send: (n) => `menerima berkas dari ${n}`,
+    files_receive: (n) => `mengirim berkas ke ${n}`,
   };
 
+  // Identitas kandidat: sumber + nama + id BLE + alamat (kandidat bernama sama punya alamat
+  // berbeda). Bila identitas itu tidak ada lagi, fokus pindah ke judul daftar, bukan ke
+  // kandidat lain yang kebetulan bernama sama.
+  const candId = (c) => `${c.source}|${c.name}|${c.ble_id ?? ""}|${sortAddresses(c.addresses).join(",")}`;
   function candRow(c, i) {
-    const row = el("li", { class: "dev-cand", "data-candidate": String(i) });
+    // data-cand-id: identitas stabil untuk memulihkan fokus walau urutan kandidat berubah.
+    const row = el("li", {
+      class: "dev-cand", "data-candidate": String(i), "data-cand-id": candId(c),
+      "data-cand-base": `${c.source}|${c.name}|${c.ble_id ?? ""}`, "data-cand-addrs": sortAddresses(c.addresses).join(","),
+    });
     const info = el("div", { class: "dev-info" });
     info.append(el("strong", { "data-field": "name" }, c.name || "Perangkat tanpa nama"));
     const meta = el("div", { class: "dev-meta" });
@@ -219,12 +288,33 @@ export function mount(root, ctx) {
     info.append(meta);
     row.append(info);
     let endpoint = null;
+    const list = c.source === "ble" ? [] : sortAddresses(c.addresses);
+    const key = `${c.source}|${c.name}`;
+    const saved = () => (candAddr.get(key) ?? []).find((a) => list.includes(a));
+    let sel = null;
+    // Saat diklik, nilai <select> baris ini sendiri yang dipakai.
+    const addrOf = () => (sel && list.includes(sel.value) ? sel.value : saved() ?? list[0]);
+    const toEndpoint = (addr) => {
+      const parsed = parseManual(addr, state?.me?.port || DEFAULT_PORT);
+      return { type: "ip", value: parsed.ok ? parsed.canonical : addr };
+    };
     if (c.source === "ble") { if (c.ble_id) endpoint = { type: "ble", value: c.ble_id }; }
-    else if (c.addresses?.length) {
-      const parsed = parseManual(c.addresses[0], state?.me?.port || DEFAULT_PORT);
-      endpoint = { type: "ip", value: parsed.ok ? parsed.canonical : c.addresses[0] };
+    else if (list.length) endpoint = toEndpoint(addrOf());
+    // Lebih dari satu alamat: pengguna bisa mencoba alamat lain bila yang pertama gagal.
+    if (list.length > 1) {
+      sel = el("select", { "data-action": "address", "aria-label": `Alamat untuk ${c.name || "perangkat ini"}` });
+      for (const a of list) sel.append(el("option", { value: a }, a));
+      // Pulihkan dari pilihan tersimpan, bukan dari nilai bawaan <select> (opsi pertama).
+      sel.value = saved() ?? list[0];
+      sel.addEventListener("change", () => {
+        candAddr.set(key, [...(candAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]);
+      });
+      row.append(sel);
     }
-    const b = btn("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => run("pair_with", { endpoint }, `Memasangkan dengan ${c.name}…`));
+    const b = btn("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => {
+      const ep = c.source === "ble" ? endpoint : list.length ? toEndpoint(addrOf()) : null;
+      if (ep) run("pair_with", { endpoint: ep }, `Memasangkan dengan ${c.name}…`);
+    });
     if (!endpoint) { b.disabled = true; b.setAttribute("disabled", ""); }
     row.append(b);
     return row;
@@ -291,21 +381,16 @@ export function mount(root, ctx) {
     box.append(el("p", { class: "dev-code", "data-field": "code", "aria-label": "Kode pemasangan" }, d.code));
     box.append(el("p", { "data-field": "peer_name" }, `Nama perangkat: ${d.name}`));
     box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
-      "Nama perangkat belum terverifikasi. Pastikan kode di kedua layar sama."));
-    box.append(el("p", { class: "dev-hint", "data-field": "stale_note" },
-      "Jika perangkat lain menolak, dialog ini dapat tetap terbuka hingga 120 detik. Menekan Cocok setelah itu tidak memasangkan perangkat."));
+      "Nama ini belum terverifikasi. Pilih Cocok hanya bila kode di kedua layar sama."));
     if (d.changed) {
       box.append(el("p", { class: "dev-hint", role: "alert", "data-field": "changed_note" },
         "Permintaan baru menggantikan permintaan sebelumnya. Periksa ulang kode dan nama perangkat."));
     }
-    const det = el("details", { "data-field": "fingerprint_box" });
-    det.append(el("summary", {}, "Sidik jari perangkat"));
-    det.append(el("code", { "data-field": "fingerprint" }, d.fingerprint));
-    box.append(det);
+    const who = d.name || "perangkat ini";
     const fs = el("fieldset", {});
-    fs.append(el("legend", {}, `Izin Anda untuk ${d.name || "perangkat ini"}`));
+    fs.append(el("legend", {}, `Yang Anda izinkan untuk ${who}`));
     for (const [k, label] of PERMS) {
-      fs.append(check(label, d.perms[k], (v) => { d.perms[k] = v; }, { "data-dperm": k }));
+      fs.append(check(label(who), d.perms[k], (v) => { d.perms[k] = v; }, { "data-dperm": k }));
     }
     box.append(fs);
     if (d.initiator) {
@@ -313,6 +398,13 @@ export function mount(root, ctx) {
       box.append(el("p", { class: "dev-hint", "data-field": "controller_note" },
         "Pengendali dapat membaca data yang diteruskannya, termasuk ketikan, isi papan klip, dan berkas."));
     }
+    // Rincian teknis di balik satu ringkasan: keputusan utama tetap kode + izin.
+    const det = el("details", { "data-field": "fingerprint_box" });
+    det.append(el("summary", {}, "Detail keamanan"));
+    det.append(el("p", {}, "Sidik jari perangkat:"), el("code", { "data-field": "fingerprint" }, d.fingerprint));
+    det.append(el("p", { class: "dev-hint", "data-field": "stale_note" },
+      "Bila perangkat lain sudah menolak, dialog ini bisa tetap terbuka hingga 120 detik. Memilih Cocok setelah itu tidak memasangkan perangkat."));
+    box.append(det);
     d.box = box;
     d.acts = el("div", { class: "dev-actions" });
     d.error = el("p", { role: "alert", class: "dev-error", "data-pair-error": "" });
@@ -399,32 +491,75 @@ export function mount(root, ctx) {
     } else if (ev.type === "pairing_result") {
       if (dlg?.attempt === ev.attempt) closeDialog();
       const t = ev.ok ? "Pemasangan berhasil" : `Pemasangan gagal: ${WHY[ev.why] ?? ev.why ?? "tidak diketahui"}`;
-      say(t);
-      if (!ev.ok) ctx.notify?.(t, { panel: "devices" });
+      if (ev.ok) say(t);
+      else sayError(t, { panel: "devices" });
     }
   }
 
   // Kunci fokus = wadah terdekat (peer | kandidat | section | slot) + atribut aksi/izin/opsi.
-  const SCOPES = ["data-peer", "data-candidate", "data-section", "data-slot"];
+  const SCOPES = ["data-peer", "data-cand-id", "data-candidate", "data-section", "data-slot"];
   function focusKey() {
     const a = doc.activeElement;
     if (!a?.closest || !root.contains(a)) return null;
+    // Judul daftar kandidat (tujuan fokus saat kandidat terfokus hilang) dibangun ulang tiap render.
+    if (a.getAttribute("id") === "dev-h-cand") return { heading: "dev-h-cand" };
     const at = ["data-perm", "data-option", "data-action"].find((x) => a.getAttribute(x) != null);
     if (!at) return null;
     for (const s of SCOPES) {
       const c = a.closest(`[${s}]`);
-      if (c) return c.getAttribute(s) === "dialog" ? null : { s, sv: c.getAttribute(s), at, v: a.getAttribute(at) };
+      if (c) {
+        if (c.getAttribute(s) === "dialog") return null;
+        const k = { s, sv: c.getAttribute(s), at, v: a.getAttribute(at) };
+        if (s === "data-cand-id") { k.base = c.getAttribute("data-cand-base"); k.addrs = c.getAttribute("data-cand-addrs"); }
+        return k;
+      }
     }
     return null;
   }
   function restoreFocus(k) {
     if (!k) return;
-    const c = Array.from(root.querySelectorAll(`[${k.s}]`)).find((r) => r.getAttribute(k.s) === k.sv);
-    const next = c?.querySelector(`[${k.at}="${k.v}"]`) ?? c?.querySelector('[data-action="forget-cancel"]') ?? c?.querySelector("summary");
+    if (k.heading) return root.querySelector(`[id="${k.heading}"]`)?.focus?.();
+    let c = Array.from(root.querySelectorAll(`[${k.s}]`)).find((r) => r.getAttribute(k.s) === k.sv);
+    // Discovery menambah/mengurangi alamat kandidat yang sama: cari kandidat dengan nama sama
+    // yang masih berbagi alamat. Bila tidak tepat satu, identitasnya ambigu (lihat di bawah).
+    if (!c && k.base) {
+      const was = new Set((k.addrs ?? "").split(",").filter(Boolean));
+      const hits = Array.from(root.querySelectorAll("[data-cand-base]")).filter((r) => r.getAttribute("data-cand-base") === k.base
+        && (r.getAttribute("data-cand-addrs") ?? "").split(",").some((x) => was.has(x)));
+      if (hits.length === 1) c = hits[0];
+    }
+    // Target yang kini nonaktif (mis. Kendalikan setelah izin dicabut) tidak bisa difokus:
+    // pindah ke kontrol aktif pertama pada baris yang sama.
+    // Target harus aktif DAN terlihat: kontrol di dalam <details> tertutup (selain summary-nya)
+    // atau di bawah elemen tersembunyi tidak bisa menerima fokus.
+    const visible = (e) => {
+      for (let n = e; n && n !== root; n = n.parentElement ?? n.parent) {
+        const up = n.parentElement ?? n.parent;
+        if (n.hidden) return false;
+        if (up?.tagName === "DETAILS" && !up.hasAttribute("open") && n.tagName !== "SUMMARY") return false;
+      }
+      return true;
+    };
+    const usable = (e) => (e && !e.hasAttribute("disabled") && visible(e) ? e : null);
+    const firstUsable = c ? Array.from(c.querySelectorAll("button")).find((b) => usable(b)) : null;
+    const next = usable(c?.querySelector(`[${k.at}="${k.v}"]`)) ?? usable(c?.querySelector('[data-action="forget-cancel"]'))
+      ?? firstUsable ?? usable(c?.querySelector("summary"))
+      ?? (k.s === "data-cand-id" ? root.querySelector('[id="dev-h-cand"]') : null);
     next?.focus?.();
   }
+  let candSig = null;
+  // Masih terpasang di panel (bukan simpul lama yang sudah diganti render).
+  const attached = (e) => {
+    let n = e;
+    for (; n && n !== root; n = n.parentNode ?? n.parent) {
+      const up = n.parentNode ?? n.parent;
+      if (!up || !Array.from(up.children).includes(n)) return false;
+    }
+    return n === root;
+  };
   function render() {
     const fk = focusKey();
+    const focusedBefore = fk ? doc.activeElement : null;
     const isMac = (ctx.os ?? localOs()) === "macos";
     const osPerm = state?.os_permissions;
     const needMacPerm = isMac && osPerm && ["accessibility", "listen_events", "post_events"].some(
@@ -459,23 +594,30 @@ export function mount(root, ctx) {
     peersEl.replaceChildren(header, ...(chord && canControl && !away ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" },
       state ? "Belum ada perangkat yang dipasangkan." : "Menunggu daftar perangkat…"));
     const cands = state?.candidates ?? [];
-    const nearby = el("div", { class: "dev-list-heading" });
-    nearby.append(el("h3", { id: "dev-h-cand" }, "Perangkat terdekat"),
-      btn("connect-address", "Sambung lewat alamat", () => ctx.show("connect")));
-    const cl = el("ul", { class: "dev-list" });
-    cl.append(...cands.map(candRow));
-    candEl.replaceChildren(nearby);
-    if (discovery.error) {
-      candEl.append(el("p", { class: "dev-error", role: "alert" }, discovery.error),
-        btn("lan-retry", "Coba lagi", () => discovery.retry?.()));
+    // Daftar kandidat dibangun ulang hanya bila isinya berubah: snapshot lain (mis. progres
+    // transfer) tidak boleh melepas pemilih alamat yang sedang terbuka.
+    const nextCandSig = JSON.stringify([cands, discovery.error ?? null, !!state, state?.me?.port ?? null]);
+    if (nextCandSig !== candSig) {
+      candSig = nextCandSig;
+      const nearby = el("div", { class: "dev-list-heading" });
+      nearby.append(el("h3", { id: "dev-h-cand", tabindex: "-1" }, "Perangkat terdekat"),
+        btn("connect-address", "Sambung lewat alamat", () => ctx.show("connect")));
+      const cl = el("ul", { class: "dev-list" });
+      cl.append(...cands.map(candRow));
+      candEl.replaceChildren(nearby);
+      if (discovery.error) {
+        candEl.append(el("p", { class: "dev-error", role: "alert" }, discovery.error),
+          btn("lan-retry", "Coba lagi", () => discovery.retry?.()));
+      }
+      if (cands.length) candEl.append(cl);
+      else if (!discovery.error) candEl.append(el("p", { class: "dev-empty" },
+        "Belum ada perangkat ditemukan. Buka Tetituts di komputer lain pada jaringan yang sama."));
     }
-    if (cands.length) candEl.append(cl);
-    else if (!discovery.error) candEl.append(el("p", { class: "dev-empty" },
-      "Belum ada perangkat ditemukan. Buka Tetituts di komputer lain pada jaringan yang sama."));
     candEl.hidden = !state;
     winEl.hidden = !state;
     renderWindow();
-    restoreFocus(fk);
+    // Elemen terfokus yang masih terpasang tidak perlu (dan tidak boleh) difokus ulang.
+    if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
   }
 
   const stopListen = ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing);

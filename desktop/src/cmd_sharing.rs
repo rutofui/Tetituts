@@ -1,4 +1,5 @@
-//! Perintah berbagi: clipboard_send, clipboard_pause, files_send, transfer_answer, transfer_resolve, transfer_cancel.
+//! Perintah berbagi: clipboard_send, clipboard_pause, files_send, transfer_answer, transfer_resolve, transfer_cancel,
+//! transfer_reveal.
 //!
 //! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
@@ -8,6 +9,9 @@
 //! - `paths`: 1..=10000 jalur absolut (<= 4096 karakter, tanpa `..`/NUL); `actions`: <= 10000 `ResolveAction`
 //!   (`entry` jalur relatif tanpa `..`/NUL; nama `rename` satu komponen tanpa pemisah/`.`/`..`/NUL, <= 255).
 //! - Hasil `files_send`: `Reply::Offer` -> `{ offer: "<32 hex>" }`.
+//! - `transfer_reveal`: perlihatkan berkas yang diterima tawaran itu di pengelola berkas. Lokasi
+//!   diambil dari `TransferView.saved_dir` snapshot terakhir (folder terbit aktual, bukan
+//!   pengaturan saat ini); hanya transfer masuk berkas yang selesai dengan entri terbit.
 //! - Engine produksi selalu memasang kait berbagi (TIKET T1), jadi `runtime::build`
 //!   menyalakan `Rt::sharing`. Penjaga `belum_tersedia` (Notice, tanpa memanggil engine) tetap
 //!   ada untuk `Rt` tanpa kait (runtime uji `Harness::without_sharing`).
@@ -16,9 +20,10 @@ use crate::app_rt::Rt;
 use crate::cmd_state::{check_abs_path, done, invalid, unexpected};
 use crate::hex_arg::{OfferArg, PeerArg};
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tetituts::engine::api::{
-    codes, hexid, EngineCommand, EngineError, EntryAction, Reply, ResolveAction,
+    codes, hexid, AppState, EngineCommand, EngineError, EntryAction, EntryOutcomeView, Reply,
+    ResolveAction, TransferDirection, TransferState,
 };
 
 const MAX_PATHS: usize = 10_000;
@@ -177,6 +182,69 @@ pub fn transfer_cancel(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), 
     )
 }
 
+const REVEAL_FAILED: &str = "buka_folder_gagal";
+
+/// Berkas atau folder yang diperlihatkan untuk tawaran `offer`: entri terbit pertama yang masih
+/// ada di folder terbitnya, atau folder itu sendiri. Nama entri dari engine satu komponen
+/// (divalidasi saat terbit), tetap diperiksa agar tidak keluar dari folder.
+fn reveal_target(state: &AppState, offer: [u8; 16]) -> Result<PathBuf, EngineError> {
+    let gone = || EngineError::new(REVEAL_FAILED, "Folder berkas ini tidak ditemukan lagi.");
+    let t = state
+        .transfers
+        .iter()
+        .find(|t| t.offer == offer)
+        .ok_or_else(|| invalid("offer: transfer tidak ditemukan"))?;
+    let (TransferDirection::Receive, TransferState::Done { entries }, Some(dir)) =
+        (&t.direction, &t.state, &t.saved_dir)
+    else {
+        return Err(invalid("offer: bukan transfer masuk berkas yang selesai"));
+    };
+    let names: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| match &e.outcome {
+            EntryOutcomeView::Published { renamed } => Some(renamed.as_deref().unwrap_or(&e.entry)),
+            _ => None,
+        })
+        .collect();
+    if names.is_empty() {
+        return Err(invalid("offer: tidak ada berkas yang tersimpan"));
+    }
+    // Folder terbit harus masih direktori sungguhan (bukan symlink pengganti).
+    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Err(gone());
+    }
+    // Entri terbit pertama yang masih ada sebagai berkas/folder sungguhan (symlink tidak
+    // diikuti; nama harus satu komponen); bila tidak ada, folder terbitnya.
+    let file = names.iter().find_map(|name| {
+        let mut parts = Path::new(name).components();
+        let (Some(std::path::Component::Normal(n)), None) = (parts.next(), parts.next()) else {
+            return None;
+        };
+        let f = dir.join(n);
+        f.symlink_metadata()
+            .is_ok_and(|m| m.is_file() || m.is_dir())
+            .then_some(f)
+    });
+    Ok(file.unwrap_or_else(|| dir.clone()))
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn transfer_reveal(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), EngineError> {
+    // Linux: pengelola berkas hanya menerima nama jalur lewat `xdg-open`, yang dapat
+    // menjalankan berkas bila jalur ditukar di antara pemeriksaan dan pembukaan.
+    if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
+        return Err(EngineError::new(
+            codes::NOT_AVAILABLE,
+            "Menampilkan berkas belum tersedia di sistem ini.",
+        ));
+    }
+    let state = rt
+        .state()
+        .ok_or_else(|| EngineError::new(codes::NOT_AVAILABLE, "engine belum menerbitkan state"))?;
+    let target = reveal_target(&state, offer.offer_id())?;
+    crate::cmd_state::reveal_path(&target, REVEAL_FAILED)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +259,102 @@ mod tests {
         } else {
             p.to_string()
         }
+    }
+
+    #[test]
+    fn reveal_target_uses_saved_dir_of_that_transfer() {
+        use tetituts::engine::api::EntryResult;
+        let tmp = tempfile::tempdir().unwrap();
+        // Engine melaporkan jalur kanonik (hasil prepare_receive_dir).
+        let dir = tmp.path().canonicalize().unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        std::fs::write(dir.join("a (2).txt"), b"x").unwrap();
+        let mut st: AppState =
+            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let published = |entry: &str, renamed: Option<&str>| EntryResult {
+            entry: entry.into(),
+            outcome: EntryOutcomeView::Published {
+                renamed: renamed.map(Into::into),
+            },
+        };
+        let mut t = st.transfers[0].clone();
+        t.offer = [0x22; 16];
+        t.direction = TransferDirection::Receive;
+        t.saved_dir = Some(dir.clone());
+        let set = |st: &mut AppState, t: &tetituts::engine::api::TransferView| {
+            st.transfers = vec![t.clone()];
+        };
+        let done = |entries| TransferState::Done { entries };
+        let code = |r: Result<PathBuf, EngineError>| r.unwrap_err().code;
+
+        t.state = done(vec![published("a.txt", None)]);
+        set(&mut st, &t);
+        assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir.join("a.txt"));
+        t.state = done(vec![
+            EntryResult {
+                entry: "lewat".into(),
+                outcome: EntryOutcomeView::Skipped,
+            },
+            published("a.txt", Some("a (2).txt")),
+        ]);
+        set(&mut st, &t);
+        assert_eq!(
+            reveal_target(&st, [0x22; 16]).unwrap(),
+            dir.join("a (2).txt")
+        );
+        // Entri pertama sudah dipindah: entri terbit berikutnya yang masih ada.
+        t.state = done(vec![
+            published("hilang.txt", None),
+            published("a.txt", None),
+        ]);
+        set(&mut st, &t);
+        assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir.join("a.txt"));
+        // Berkas sudah dipindah, atau nama tidak satu komponen: folder terbitnya.
+        for name in ["hilang.txt", "../luar.txt"] {
+            t.state = done(vec![published(name, None)]);
+            set(&mut st, &t);
+            assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir, "{name}");
+        }
+        // Tidak ada yang tersimpan, arah kirim, belum selesai, tanpa folder, tawaran tak dikenal.
+        t.state = done(vec![EntryResult {
+            entry: "a.txt".into(),
+            outcome: EntryOutcomeView::Failed,
+        }]);
+        set(&mut st, &t);
+        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        t.state = done(vec![published("a.txt", None)]);
+        let mut send = t.clone();
+        send.direction = TransferDirection::Send;
+        set(&mut st, &send);
+        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        let mut running = t.clone();
+        running.state = TransferState::Running;
+        set(&mut st, &running);
+        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        let mut clip = t.clone();
+        clip.saved_dir = None;
+        set(&mut st, &clip);
+        assert_eq!(code(reveal_target(&st, [0x22; 16])), "argumen_tidak_valid");
+        set(&mut st, &t);
+        assert_eq!(code(reveal_target(&st, [0x33; 16])), "argumen_tidak_valid");
+        // Entri terbit diganti symlink ke luar folder: tidak diikuti, foldernya yang diperlihatkan.
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::fs::remove_file(dir.join("a.txt")).unwrap();
+            std::os::unix::fs::symlink(outside.path(), dir.join("a.txt")).unwrap();
+            assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir);
+            // Folder terbit sendiri diganti symlink: ditolak.
+            let moved = dir.with_extension("asli");
+            std::fs::rename(&dir, &moved).unwrap();
+            std::os::unix::fs::symlink(outside.path(), &dir).unwrap();
+            assert_eq!(code(reveal_target(&st, [0x22; 16])), REVEAL_FAILED);
+            std::fs::remove_file(&dir).unwrap();
+            std::fs::rename(&moved, &dir).unwrap();
+        }
+        // Folder terbit sudah dihapus.
+        drop(tmp);
+        assert_eq!(code(reveal_target(&st, [0x22; 16])), REVEAL_FAILED);
     }
 
     #[test]

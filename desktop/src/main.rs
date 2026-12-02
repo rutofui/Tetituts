@@ -74,7 +74,8 @@ macro_rules! app_handler {
             cmd_net::diagnose,
             cmd_settings::settings_get,
             cmd_settings::settings_set,
-            cmd_settings::pick_receive_dir
+            cmd_settings::pick_receive_dir,
+            cmd_sharing::transfer_reveal
             $(, $extra)*
         ]
     };
@@ -606,15 +607,20 @@ mod tests {
             ),
             ("pick_send_files", json!({})),
             ("pick_receive_dir", json!({})),
+            ("transfer_reveal", json!({ "offer": "22".repeat(16) })),
         ];
-        assert_eq!(cases.len(), 37);
+        assert_eq!(cases.len(), 38);
         for (cmd, args) in cases {
             if cmd.starts_with("os_permissions_") {
                 continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine
             }
             if matches!(
                 cmd,
-                "pick_send_files" | "pick_receive_dir" | "app_reveal_location" | "app_relaunch"
+                "pick_send_files"
+                    | "pick_receive_dir"
+                    | "transfer_reveal"
+                    | "app_reveal_location"
+                    | "app_relaunch"
             ) {
                 continue; // memanggil dialog/aksi OS atau AppHandle di luar runtime tiruan
             }

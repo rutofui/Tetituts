@@ -30,6 +30,8 @@ const WHY = {
 const whyText = (w) => (typeof w === "string" && Object.hasOwn(WHY, w) ? WHY[w] : "alasan tidak dikenal");
 
 const STALL_MS = 3000; // tanpa kemajuan selama ini: laju tidak ditampilkan
+const TERMINAL = new Set(["done", "failed", "cancelled"]);
+const RESOLVE_HOLD_MS = 5000; // batas kunci pilihan konflik bila engine tidak mengubah apa pun
 const needsAnswer = (t) => t.direction === "receive" && t.state?.type === "offered";
 const needsAction = (t) => needsAnswer(t) || t.state?.type === "conflict";
 
@@ -61,11 +63,31 @@ export function mount(root, ctx) {
   let dropMsg = "";
   const rates = new Map(); // offer -> { done, t, rate }
   const cancelling = new Set(); // offer yang permintaan batalnya sudah dikirim
-  const resolving = new Set(); // offer yang transfer_resolve-nya sedang menunggu jawaban backend
+  // offer -> tanda tangan konflik saat transfer_resolve dikirim. Balasan IPC hanya berarti
+  // perintah diterima; hasilnya tiba lewat snapshot/event. Kunci dilepas saat konflik itu
+  // berubah (fase atau daftar entri), saat perintah gagal, atau setelah RESOLVE_HOLD_MS tanpa
+  // perubahan (mis. engine menolak semua nama dengan Notice).
+  const resolving = new Map();
+  const conflictSig = (t) => JSON.stringify([t.state?.type, t.state?.entries ?? null]);
+  const latestResolve = new Map(); // offer -> pengiriman transfer_resolve terbaru (untuk pesan hasil)
   const choices = new Map(); // offer -> Map(entry -> action)
   const drafts = new Map(); // offer -> Map(entry -> teks input nama)
   const notes = new Map(); // offer -> pesan galat/info lokal
   const seenStatus = new Map(); // offer -> teks status terakhir (untuk pengumuman)
+  // offer masuk yang menunggu jawaban -> tenggat pada jam monoton UI. Sumbernya `answer_in_ms`
+  // (sisa waktu dari jam monoton engine saat snapshot); jam dinding tidak dipakai sama sekali.
+  const answerAt = new Map();
+  const mono = () => (typeof ctx.now === "function" ? ctx.now() : globalThis.performance.now());
+  // offer -> tanda tangan transfer berakhir yang disembunyikan pengguna. Bila snapshot penuh
+  // memuat transfer berbeda dengan ID yang sama (ID dipakai ulang), kartunya tampil lagi
+  // walaupun transfer baru itu juga sudah berakhir.
+  const dismissed = new Map();
+  const endSig = (t) => JSON.stringify([t.direction, t.peer, t.label, t.total, t.state]);
+  // ID yang terlihat dipakai ulang (event parsial berakhir -> aktif) -> tanda tangan catatan
+  // lama. Semua event parsial berikutnya untuk ID itu ditahan, dan "Tampilkan berkas" dimatikan,
+  // sampai snapshot penuh memuat transfer yang BERBEDA dari catatan lama. Snapshot tersimpan yang
+  // dipancarkan ulang (mis. saat izin OS berubah) masih memuat catatan lama dan tidak melepasnya.
+  const reusedIds = new Map();
   const cards = new Map(); // offer -> { li, sig, prog, line }: kartu dipakai ulang selama tanda tangannya sama
   const sigs = { zones: null, clip: null };
   let stallTimer = null;
@@ -120,9 +142,13 @@ export function mount(root, ctx) {
     text("h3", { id: "tr-zona-judul" }, "Kirim berkas"),
     dropHint, zoneBox, pick, review, dropLive);
   const listBox = h("div", {});
+  const listHeading = text("h3", { id: "tr-daftar-judul", tabindex: "-1" }, "Transfer");
+  const clearDone = btn("Bersihkan riwayat", () => {
+    hide((state?.transfers ?? []).filter((t) => TERMINAL.has(t.state?.type) && !dismissed.has(t.offer)).map((t) => t.offer));
+  }, { "data-fk": "t|clear" });
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
   const secTransfers = h("section", { "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
-    text("h3", { id: "tr-daftar-judul" }, "Transfer"), listBox, announce);
+    h("div", { class: "transfer-head" }, listHeading, clearDone), listBox, announce);
   const clipStatus = text("p", { "aria-live": "polite", "data-clip-status": "" }, "");
   const clipRoute = text("p", { "data-clip-route": "" }, "");
   const clipBox = h("div", {});
@@ -153,13 +179,38 @@ export function mount(root, ctx) {
         prev.t = now;
       }
       if (t.state?.type !== "conflict") { choices.delete(t.offer); drafts.delete(t.offer); }
+      if (!needsAnswer(t)) answerAt.delete(t.offer);
+      // ID tawaran bisa dipakai ulang setelah catatan berakhir kedaluwarsa: tawaran aktif baru
+      // dengan ID yang pernah disembunyikan harus tampil lagi.
+      if (!TERMINAL.has(t.state?.type)) dismissed.delete(t.offer);
+      const held = resolving.get(t.offer);
+      if (held && held.sig !== conflictSig(t)) { clearTimeout(held.timer); resolving.delete(t.offer); }
       if (!["offered", "accepted", "running", "suspended", "verified", "conflict"].includes(t.state?.type)) cancelling.delete(t.offer);
     }
-    for (const m of [rates, choices, drafts, notes, seenStatus, cards]) for (const k of [...m.keys()]) if (!live.has(k)) m.delete(k);
+    for (const m of [rates, choices, drafts, notes, seenStatus, cards, answerAt]) for (const k of [...m.keys()]) if (!live.has(k)) m.delete(k);
+    for (const k of [...dismissed.keys()]) if (!live.has(k)) dismissed.delete(k);
+    for (const [k, held] of [...resolving]) if (!live.has(k)) { clearTimeout(held.timer); resolving.delete(k); }
+    for (const k of [...latestResolve.keys()]) if (!live.has(k)) latestResolve.delete(k);
     for (const k of [...cancelling]) if (!live.has(k)) cancelling.delete(k);
     if (selected !== null && !zones().some((z) => z.id === selected)) {
       selected = null;
       dropMsg = "Perangkat tujuan tidak lagi tersedia. Pilih perangkat lain.";
+    }
+  }
+
+  // Snapshot penuh: tenggat jawab = jam monoton UI saat diterima + sisa waktu menurut engine.
+  // Event transfer parsial membawa answer_in_ms lama, jadi tidak dipakai untuk menghitung ulang.
+  function stamp(snapshot) {
+    const t0 = mono();
+    for (const t of snapshot.transfers ?? []) {
+      if (!needsAnswer(t)) continue;
+      // Snapshot penuh tanpa sisa waktu: jangan biarkan angka lama tampil.
+      // Tenggat tidak pernah mundur selama tawaran yang sama menunggu: snapshot yang tertunda
+      // di jalan tidak memperpanjang hitung mundur.
+      if (Number.isFinite(t.answer_in_ms)) {
+        const at = t0 + t.answer_in_ms;
+        answerAt.set(t.offer, Math.min(at, answerAt.get(t.offer) ?? at));
+      } else answerAt.delete(t.offer);
     }
   }
 
@@ -168,6 +219,24 @@ export function mount(root, ctx) {
     const i = state.transfers.findIndex((t) => t.offer === p.offer);
     if (i < 0) return;
     const { type, ...rest } = p; // eslint-disable-line no-unused-vars
+    // can_reveal hanya sah untuk hasil yang dikonfirmasi snapshot penuh (yang juga disimpan
+    // desktop untuk transfer_reveal). Event parsial yang mengubah keadaan mencabutnya.
+    const cur = state.transfers[i];
+    // Berakhir -> aktif lewat event parsial = ID dipakai ulang untuk tawaran baru; label, peer,
+    // dan asal di event ini masih milik catatan lama. Tunggu snapshot penuh yang memuat
+    // identitas tawaran baru sebelum menampilkan Terima/Tolak atau pemberitahuan.
+    if (reusedIds.has(p.offer)) return;
+    if (TERMINAL.has(cur.state?.type) && rest.state && !TERMINAL.has(rest.state.type)) {
+      reusedIds.set(p.offer, endSig(cur));
+      // Hasil lama tidak boleh lagi bisa diperlihatkan; identitas baru menunggu snapshot penuh.
+      if (cur.can_reveal) {
+        state = { ...state, transfers: state.transfers.map((t, j) => (j === i ? { ...t, can_reveal: false } : t)) };
+        render();
+      }
+      return;
+    }
+    const changed = rest.state !== undefined && JSON.stringify(rest.state) !== JSON.stringify(cur.state);
+    if (changed && !("can_reveal" in rest)) rest.can_reveal = false;
     ingest({ ...state, transfers: state.transfers.map((t, j) => (j === i ? { ...t, ...rest } : t)) });
     render();
   }
@@ -178,7 +247,8 @@ export function mount(root, ctx) {
     if (state.me?.controller) {
       return (state.peers ?? []).map((p) => ({
         id: p.id, name: p.name, label: p.receive_label,
-        why: !p.online ? "perangkat tidak terhubung" : !p.my_perms?.files_send ? "izin kirim berkas belum diberikan" : null,
+        why: !p.online ? "perangkat tidak terhubung" : !p.my_perms?.files_send ? `Izinkan komputer ini mengirim berkas ke ${p.name} di Perangkat.` : null,
+        fix: p.online && !p.my_perms?.files_send,
       }));
     }
     // Tujuan: roster dari hub. Hub sendiri hanya tampil bila roster memuatnya.
@@ -207,7 +277,8 @@ export function mount(root, ctx) {
     render();
     if (root.hidden) ctx.notify?.("Berkas siap ditinjau.", { panel: "transfer", label: "Tinjau berkas", review: true });
     else if (!z || z.why) {
-      const firstAvailable = [...zoneBox.querySelectorAll("button")].find((b) => !b.hasAttribute("disabled"));
+      const firstAvailable = [...zoneBox.querySelectorAll("button")]
+        .find((b) => b.getAttribute("data-fk")?.endsWith("|pick") && !b.hasAttribute("disabled"));
       (firstAvailable ?? review).focus?.();
     } else review.focus?.();
   }
@@ -276,30 +347,42 @@ export function mount(root, ctx) {
       if (z.label) details.appendChild(text("span", {}, `Folder tujuan: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
       li.appendChild(details);
-      li.appendChild(btn(on ? "Terpilih" : "Pilih", () => {
+      if (z.fix) li.appendChild(btn("Atur izin", () => ctx.show?.("devices"), { "data-fk": `z:${z.id}|perms` }));
+      const label = on ? "Terpilih" : "Pilih";
+      li.appendChild(btn(label, () => {
         if (sending || z.why) return;
         selected = z.id;
         dropMsg = "";
         render();
         if (files.length) send.focus?.();
-      }, { disabled: !!z.why || sending, "aria-label": `Pilih ${z.name} sebagai tujuan`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
+      }, { disabled: !!z.why || sending, "aria-label": `${label}: ${z.name}`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
       kids.push(li);
     }
     zoneBox.replaceChildren(...kids);
   }
 
   // ---------------------------------------------------------------- daftar transfer
-  async function call(offer, cmd, args, okMsg) {
+  // Kembalikan true bila engine menerima perintah. `isCurrent` (opsional): jawaban untuk
+  // permintaan yang sudah digantikan tidak boleh menimpa pesan permintaan yang lebih baru.
+  async function call(offer, cmd, args, okMsg, isCurrent) {
+    let ok = true;
+    let err = null;
     try {
       await ctx.ipc.invoke(cmd, args);
-      if (okMsg) notes.set(offer, okMsg); else notes.delete(offer);
     } catch (e) {
-      notes.set(offer, `Gagal: ${errText(e)}`);
+      ok = false;
+      err = e;
+    }
+    if (isCurrent && !isCurrent()) return ok;
+    if (ok) { if (okMsg) notes.set(offer, okMsg); else notes.delete(offer); }
+    else {
+      notes.set(offer, `Gagal: ${errText(err)}`);
       cancelling.delete(offer);
     }
     render();
     const n = notes.get(offer);
     if (n) shout(announce, n);
+    return ok;
   }
 
   function renderConflict(t, li) {
@@ -309,38 +392,68 @@ export function mount(root, ctx) {
     choices.set(t.offer, ch);
     drafts.set(t.offer, dr);
     const fk = (what, entry) => `t:${t.offer}|${what}|${entry}`;
+    // Selama transfer_resolve berjalan, pilihan yang dikirim dikunci agar layar sama dengan yang diproses backend.
+    const locked = resolving.has(t.offer);
+    const lock = (attrs) => (locked ? { ...attrs, "aria-disabled": "true" } : attrs);
     const ul = h("ul", { "data-conflicts": "" });
     for (const entry of entries) {
       const row = h("li", { "data-entry": entry });
       row.appendChild(text("span", {}, entry));
-      const input = h("input", { type: "text", "aria-label": `Nama baru untuk ${entry}`, placeholder: "Nama baru", "data-fk": fk("name", entry) });
+      const input = h("input", { type: "text", "aria-label": `Nama baru untuk ${entry}`, placeholder: "Nama baru", "data-fk": fk("name", entry), readonly: locked });
       input.value = dr.get(entry) ?? "";
       input.addEventListener("input", () => dr.set(entry, input.value));
       row.appendChild(input);
-      const pick = (action) => { ch.set(entry, action); notes.delete(t.offer); render(); };
+      const pick = (action) => { if (resolving.has(t.offer)) return; ch.set(entry, action); notes.delete(t.offer); render(); };
       const doRename = () => {
+        if (resolving.has(t.offer)) return;
         const name = (input.value ?? "").trim();
         dr.set(entry, input.value ?? "");
         if (badName(name)) { notes.set(t.offer, `Isi nama baru yang valid untuk ${entry} (tanpa garis miring).`); render(); shout(announce, notes.get(t.offer)); return; }
         pick({ type: "rename", name });
       };
       input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); doRename(); } });
-      row.appendChild(btn("Ganti nama", doRename, { "data-fk": fk("rename", entry) }));
-      row.appendChild(btn("Lewati", () => pick({ type: "skip" }), { "data-fk": fk("skip", entry) }));
-      row.appendChild(btn("Coba lagi", () => pick({ type: "retry" }), { "data-fk": fk("retry", entry) }));
+      row.appendChild(btn("Ganti nama", doRename, lock({ "data-fk": fk("rename", entry) })));
+      row.appendChild(btn("Lewati", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry) })));
+      row.appendChild(btn("Simpan lagi", () => pick({ type: "retry" }), lock({
+        "data-fk": fk("retry", entry), title: "Coba simpan dengan nama yang sama, misalnya setelah berkas lama dipindahkan",
+      })));
       const c = ch.get(entry);
-      row.appendChild(text("span", { "data-choice": "" }, c ? ` Pilihan: ${c.type === "rename" ? `ganti nama menjadi ${c.name}` : c.type === "skip" ? "lewati" : "coba lagi"}` : " Belum dipilih"));
+      row.appendChild(text("span", { "data-choice": "" }, c ? ` Pilihan: ${c.type === "rename" ? `ganti nama menjadi ${c.name}` : c.type === "skip" ? "lewati" : "simpan lagi dengan nama yang sama"}` : " Belum dipilih"));
       ul.appendChild(row);
+    }
+    li.appendChild(text("p", { class: "conflict-help" },
+      "Simpan lagi mencoba nama yang sama, misalnya setelah berkas lama dipindahkan. Berkas yang sudah ada tidak ditimpa."));
+    if (entries.length > 1) {
+      const all = (action) => { if (resolving.has(t.offer)) return; for (const e of entries) ch.set(e, action); notes.delete(t.offer); render(); };
+      li.appendChild(h("div", { class: "conflict-bulk", role: "group", "aria-label": "Pilihan untuk semua nama" },
+        btn("Lewati semua", () => all({ type: "skip" }), lock({ "data-fk": `t:${t.offer}|skip-all` })),
+        btn("Simpan lagi semua", () => all({ type: "retry" }), lock({ "data-fk": `t:${t.offer}|retry-all` }))));
     }
     li.appendChild(ul);
     const ready = entries.length > 0 && entries.every((e) => ch.has(e));
     li.appendChild(btn("Terapkan pilihan", () => {
       if (!ready) { notes.set(t.offer, "Pilih tindakan untuk setiap nama yang bentrok."); render(); shout(announce, notes.get(t.offer)); return; }
-      if (resolving.has(t.offer)) return; // klik ganda sebelum backend menjawab
-      resolving.add(t.offer);
+      if (resolving.has(t.offer)) return; // klik ganda sebelum engine menjawab
+      // Setiap pengiriman punya identitas sendiri: jawaban terlambat dari pengiriman lama
+      // tidak boleh melepas kunci pengiriman yang lebih baru.
+      const held = { sig: conflictSig(t), timer: null };
+      const unlock = () => {
+        if (resolving.get(t.offer) !== held) return;
+        clearTimeout(held.timer);
+        resolving.delete(t.offer);
+        if (!dead) render();
+      };
+      resolving.set(t.offer, held);
+      latestResolve.set(t.offer, held);
       render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
       const actions = entries.map((entry) => ({ entry, action: ch.get(entry) }));
-      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim.").finally(() => { resolving.delete(t.offer); render(); });
+      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim.", () => resolving.get(t.offer) === held || latestResolve.get(t.offer) === held).then((ok) => {
+        if (!ok) return unlock();
+        // Engine menerima perintah; batas waktu cadangan dihitung sejak itu.
+        if (dead || resolving.get(t.offer) !== held) return;
+        held.timer = setTimeout(unlock, RESOLVE_HOLD_MS);
+        held.timer?.unref?.();
+      });
     }, { "data-fk": `t:${t.offer}|apply`, ...(ready && !resolving.has(t.offer) ? {} : { "aria-disabled": "true" }), ...(resolving.has(t.offer) ? { "aria-busy": "true" } : {}) }));
   }
 
@@ -356,6 +469,12 @@ export function mount(root, ctx) {
       ul.appendChild(text("li", { "data-entry": e.entry, "data-outcome": o ?? "" }, `${e.entry}: ${s}`));
     }
     li.appendChild(ul);
+    // Hanya bila engine mengetahui folder terbit aktual tawaran ini (bukan papan klip/relay).
+    if (t.direction === "receive" && t.can_reveal && entries.some((e) => e.outcome?.type === "published")) {
+      li.appendChild(btn("Tampilkan berkas", () => call(t.offer, "transfer_reveal", { offer: t.offer }), {
+        "data-fk": `t:${t.offer}|reveal`, "aria-label": `Tampilkan ${t.label} di folder`,
+      }));
+    }
   }
 
   function renderTransfer(t, changes) {
@@ -403,7 +522,11 @@ export function mount(root, ctx) {
     }
     seenStatus.set(t.offer, status);
 
-    let prog = null, line = null;
+    let prog = null, line = null, deadline = null;
+    if (needsAnswer(t)) {
+      if (Number.isFinite(t.total) && t.total >= 0) li.appendChild(text("p", { "data-size": "" }, `Ukuran ${fmtBytes(t.total)}`));
+      deadline = li.appendChild(text("p", { "data-deadline": "" }, ""));
+    }
     if (["running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {
       prog = li.appendChild(h("progress", { "aria-label": `Progres ${t.label}` }));
       line = li.appendChild(text("p", { "data-progress": "" }, ""));
@@ -427,14 +550,44 @@ export function mount(root, ctx) {
         call(t.offer, "transfer_cancel", { offer: t.offer });
       }, { "data-fk": `t:${t.offer}|cancel` }));
     }
+    if (TERMINAL.has(st.type)) {
+      li.appendChild(btn("Sembunyikan", () => hide([t.offer]), { "data-fk": `t:${t.offer}|hide`, "aria-label": `Sembunyikan ${t.label} dari daftar` }));
+    }
     const n = notes.get(t.offer);
     if (n) li.appendChild(text("p", { "data-note": "" }, n));
-    return { li, prog, line };
+    return { li, prog, line, deadline };
+  }
+
+  // Sisa waktu menjawab tawaran masuk, diperbarui di tempat; kembalikan ms sampai detik berikutnya.
+  function fillDeadline(c, t) {
+    if (!c.deadline) return Infinity;
+    const at = answerAt.get(t.offer);
+    c.deadline.hidden = at === undefined; // engine lama tanpa answer_in_ms: jangan menebak
+    if (at === undefined) return Infinity;
+    const left = at - mono();
+    const secs = Math.max(0, Math.ceil(left / 1000));
+    setText(c.deadline, secs > 0 ? `Jawab dalam sekitar ${secs} detik.` : "Waktu menjawab hampir habis.");
+    return secs > 0 ? left - (secs - 1) * 1000 : Infinity;
+  }
+
+  function hide(offers) {
+    const a = doc.activeElement;
+    // Tombol yang ditekan (Sembunyikan di kartu, atau Bersihkan riwayat) bisa hilang: fokus pindah
+    // ke kartu tersisa pertama, atau ke judul daftar.
+    const hadFocus = a && (listBox.contains(a) || a === clearDone);
+    for (const o of offers) {
+      const t = (state?.transfers ?? []).find((x) => x.offer === o);
+      if (t) dismissed.set(o, endSig(t));
+    }
+    render();
+    const lost = !doc.activeElement || (!listBox.contains(doc.activeElement) && doc.activeElement !== clearDone) || clearDone.hidden;
+    if (hadFocus && lost) (listBox.querySelector("[data-transfer]") ?? listHeading).focus?.();
+    shout(announce, offers.length > 1 ? `${offers.length} transfer disembunyikan.` : "Transfer disembunyikan.");
   }
 
   // Semua yang memengaruhi isi kartu selain `done` (progres diperbarui di tempat).
   function cardSig(t) {
-    const { done, ...rest } = t; // eslint-disable-line no-unused-vars
+    const { done, answer_in_ms, ...rest } = t; // eslint-disable-line no-unused-vars
     return JSON.stringify([rest, nameOf(t.peer), notes.get(t.offer) ?? null, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
   }
 
@@ -456,7 +609,7 @@ export function mount(root, ctx) {
   const listUl = h("ul", {});
   const listEmpty = text("p", {}, "Belum ada transfer.");
   function drawTransfers() {
-    const list = [...(state?.transfers ?? [])].sort((a, b) =>
+    const list = [...(state?.transfers ?? [])].filter((t) => !dismissed.has(t.offer)).sort((a, b) =>
       Number(needsAnswer(b)) - Number(needsAnswer(a)) || Number(needsAction(b)) - Number(needsAction(a)));
     sync(grid, list.length && needsAction(list[0]) ? [secTransfers, leftCol] : [leftCol, secTransfers]);
     const changes = [];
@@ -466,10 +619,11 @@ export function mount(root, ctx) {
       const sig = cardSig(t);
       let c = cards.get(t.offer);
       if (!c || c.sig !== sig) { c = { ...renderTransfer(t, changes), sig }; cards.set(t.offer, c); }
-      wake = Math.min(wake, fillProgress(c, t, now));
+      wake = Math.min(wake, fillProgress(c, t, now), fillDeadline(c, t));
       return c.li;
     });
     sync(listUl, lis);
+    clearDone.hidden = !list.some((t) => TERMINAL.has(t.state?.type));
     sync(listBox, [list.length ? listUl : listEmpty]);
     if (changes.length) setText(announce, changes.join(" "));
     // Transfer macet tidak memicu snapshot; timer ini yang menghapus laju basi.
@@ -551,14 +705,35 @@ export function mount(root, ctx) {
   const stopDrop = ctx.on_file_drop?.((paths) => stage(paths, true));
   const stopEvent = ctx.ipc.listen(TRANSFER_EVENT, onTransferEvent);
   const first = ctx.state?.get?.();
-  if (first) ingest(first);
+  if (first) { stamp(first); ingest(first); }
   render();
 
   return {
-    update(next) { if (next) ingest(next); render(); },
+    update(snapshot) {
+      if (snapshot) {
+        // Snapshot penuh: transfer dengan ID tersembunyi tetapi isi berbeda = transfer baru.
+        const ids = new Set((snapshot.transfers ?? []).map((t) => t.offer));
+        for (const k of [...reusedIds.keys()]) if (!ids.has(k)) reusedIds.delete(k);
+        for (const t of snapshot.transfers ?? []) {
+          if (reusedIds.has(t.offer)) {
+            if (reusedIds.get(t.offer) === endSig(t)) continue; // masih catatan lama
+            reusedIds.delete(t.offer);
+            dismissed.delete(t.offer); // transfer baru dengan ID yang pernah disembunyikan
+          } else if (dismissed.has(t.offer) && dismissed.get(t.offer) !== endSig(t)) dismissed.delete(t.offer);
+        }
+        if (reusedIds.size) {
+          snapshot = { ...snapshot, transfers: snapshot.transfers.map((t) => (reusedIds.has(t.offer) ? { ...t, can_reveal: false } : t)) };
+        }
+        stamp(snapshot);
+        ingest(snapshot);
+      }
+      render();
+    },
     unmount() {
       dead = true;
       clearTimeout(stallTimer);
+      for (const held of resolving.values()) clearTimeout(held.timer);
+      resolving.clear();
       if (typeof stopDrop === "function") stopDrop();
       if (typeof stopEvent === "function") stopEvent();
       root.replaceChildren();

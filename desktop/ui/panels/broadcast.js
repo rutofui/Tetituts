@@ -4,6 +4,15 @@ const MODES = [
   ["both", "Keyboard dan mouse"],
 ];
 
+/** Monitor pilihan hilang. Masih ada monitor lain: pilih ulang. Tanpa monitor sama sekali,
+ *  pemilihnya kosong dan nonaktif, jadi arahkan ke tindakan yang memang tersedia. Dipakai
+ *  bersama oleh petunjuk tombol Mulai dan pengumuman, supaya keduanya tidak bertentangan. */
+function lostMonitorText(p) {
+  return p.monitors?.length
+    ? `Monitor pilihan untuk ${p.name} tidak ada lagi. Pilih monitor tujuan kembali atau batalkan pilihan perangkat.`
+    : `Monitor ${p.name} tidak terdeteksi lagi. Batalkan pilihan perangkat itu atau sambungkan kembali monitornya.`;
+}
+
 export function unavailableReason(p) {
   if (!p.online) return "Tidak terhubung";
   const missing = [];
@@ -32,6 +41,8 @@ export function mount(root, ctx) {
   const seen = new Set();
   let busy = false;
   let message = "";
+  let lastLost = ""; // pengumuman monitor hilang terakhir
+  let lostNotice = 0; // identitas pemberitahuan shell untuk pengumuman itu
 
   const peers = () => state?.peers ?? [];
   const active = () => state?.focus?.mode === "broadcast";
@@ -54,6 +65,23 @@ export function mount(root, ctx) {
     render();
   }
   const forget = () => { started = new Set(); seen.clear(); };
+
+  // Pengumuman mengikuti keadaan terkini pilihan yang perlu diperbaiki, sama dengan petunjuk
+  // tombol Mulai: berubah bila monitor terakhir ikut hilang, hilang bila pengguna sudah
+  // memilih monitor pengganti atau membatalkan pilihan perangkat.
+  function refreshLost() {
+    const lostNow = peers().filter((p) => p.online && chosen.get(p.id) === null).map(lostMonitorText).join(" ");
+    if (lostNow && lostNow !== lastLost) {
+      message = lostNow;
+      lostNotice = ctx.notify?.(message) ?? 0;
+    } else if (!lostNow && lastLost) {
+      if (message === lastLost) message = "";
+      // Pilihan sudah diperbaiki: tarik pemberitahuan itu (bukan pemberitahuan lain yang lebih baru).
+      ctx.dismiss_notice?.(lostNotice);
+      lostNotice = 0;
+    }
+    lastLost = lostNow;
+  }
 
   async function call(cmd, args, okText) {
     if (dead) return false;
@@ -115,6 +143,7 @@ export function mount(root, ctx) {
     box.addEventListener("change", (e) => {
       if (e.target.checked && ready) chosen.set(p.id, p.monitors[0].id);
       else chosen.delete(p.id);
+      refreshLost();
       render();
     });
     label.append(box, el("strong", p.name));
@@ -135,7 +164,7 @@ export function mount(root, ctx) {
     if (!ready || active() || !chosen.has(p.id)) sel.setAttribute("disabled", "");
     sel.addEventListener("change", (e) => {
       const monitor = p.monitors?.[Number(e.target.value)];
-      if (chosen.has(p.id) && monitor) { chosen.set(p.id, monitor.id); render(); }
+      if (chosen.has(p.id) && monitor) { chosen.set(p.id, monitor.id); refreshLost(); render(); }
     });
     if (sel.children.length) li.append(sel);
     return li;
@@ -210,7 +239,18 @@ export function mount(root, ctx) {
     // aria-disabled, bukan disabled: tombol tetap bisa difokus sehingga fokus keyboard tidak jatuh ke body.
     const off = (b) => b.getAttribute("aria-disabled") === "true";
     const go = el("button", "Mulai siaran", { type: "button", "data-action": "start", "data-fk": "start" });
-    if (!canStart(selectedTargets())) go.setAttribute("aria-disabled", "true");
+    const targets = selectedTargets();
+    if (!canStart(targets)) go.setAttribute("aria-disabled", "true");
+    // Alasan tombol Mulai nonaktif; pengendali mati sudah dijelaskan petunjuk di atas.
+    const lostSel = peers().filter((p) => p.online && chosen.get(p.id) === null);
+    const unavailable = peers().filter((p) => chosen.has(p.id) && chosen.get(p.id) !== null && unavailableReason(p));
+    const why = active() || busy || state?.me?.controller !== true ? ""
+      : lostSel.length ? lostSel.map(lostMonitorText).join(" ")
+      : !targets.length && unavailable.length ? `Perangkat terpilih belum tersedia. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
+      : !targets.length ? "Pilih minimal satu perangkat tujuan yang tersedia." : "";
+    const whyEl = el("p", why, { class: "broadcast-hint", id: "bc-start-why", "data-role": "start-why" });
+    whyEl.hidden = !why;
+    if (why) go.setAttribute("aria-describedby", "bc-start-why");
     go.addEventListener("click", () => { if (!off(go)) start(); });
     const no = el("button", "Hentikan siaran", { type: "button", "data-action": "stop", "data-fk": "stop" });
     if (!active() || busy) no.setAttribute("aria-disabled", "true");
@@ -218,7 +258,7 @@ export function mount(root, ctx) {
     const actions = el("div", undefined, { class: "broadcast-actions" });
     actions.append(go, no);
     const controlsCard = el("div", undefined, { class: "broadcast-card" });
-    controlsCard.append(el("h3", "Kendali siaran"), modeField, actions);
+    controlsCard.append(el("h3", "Kendali siaran"), modeField, actions, whyEl);
 
     const grid = el("div", undefined, { class: "broadcast-grid" });
     grid.append(targetsCard, controlsCard);
@@ -230,16 +270,14 @@ export function mount(root, ctx) {
     update(s) {
       if (dead) return;
       state = s;
-      const moved = [];
       for (const [id, mon] of [...chosen]) {
         const p = peers().find((x) => x.id === id);
         if (!p) chosen.delete(id);
         else if (p.online && mon != null && !p.monitors?.some((m) => m.id === mon)) {
           chosen.set(id, null);
-          moved.push(p.name);
         }
       }
-      if (moved.length) { message = `Monitor pilihan untuk ${moved.join(", ")} tidak ada lagi. Pilih monitor tujuan kembali atau batalkan pilihan perangkat.`; ctx.notify?.(message); }
+      refreshLost();
       if (active()) for (const m of members()) seen.add(m.peer);
       else if (wasActive) forget(); // Broadcast berakhir: lupakan
       wasActive = active();

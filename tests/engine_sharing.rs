@@ -513,11 +513,38 @@ fn file_hub_to_target_is_byte_exact() {
     let src = write_file(r.scratch.path(), "a.bin", 300_000, 1);
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
     let inc = wait_incoming(&r.b, &[], "tawaran tiba di B", offered);
+    // Sisa waktu menjawab dari jam monoton engine (ANSWER_TIMEOUT 60 dtk).
+    let left = inc
+        .answer_in_ms
+        .expect("tawaran masuk membawa sisa waktu menjawab");
+    assert!(left > 0 && left <= 60_000, "{left}");
     answer(&r.b, inc.offer, true);
-    wait_done(&r.b, inc.offer);
+    let got = wait_done(&r.b, inc.offer);
+    assert_eq!(got.answer_in_ms, None, "sudah dijawab");
+    let saved = got
+        .saved_dir
+        .clone()
+        .expect("folder terbit aktual dilaporkan");
+    assert!(saved.join("a.bin").is_file(), "{saved:?}");
+    // Linux tidak menyediakan "Tampilkan berkas" (xdg-open hanya menerima nama jalur).
+    assert_eq!(
+        got.can_reveal,
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    );
+    let json = serde_json::to_value(&got).unwrap();
+    assert!(json.get("saved_dir").is_none(), "jalur tidak dikirim ke UI");
+    assert_eq!(
+        json.get("can_reveal")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        got.can_reveal
+    );
     let sent = wait_done(&r.a, offer);
     assert_eq!(sent.direction, TransferDirection::Send);
     assert_eq!(sent.peer, r.b.id);
+    assert_eq!(sent.saved_dir, None, "pengirim tidak punya folder terbit");
+    assert!(!sent.can_reveal);
+    assert_eq!(sent.answer_in_ms, None);
     assert_same_file(&src, &recv_dir(&r.b).join("a.bin"));
     assert_clean(&r.a);
     assert_clean(&r.b);
@@ -1362,4 +1389,32 @@ fn hub_without_clip_write_for_target_does_not_apply_its_announcement() {
         },
         "hub clip_write=false",
     );
+}
+
+/// `AppState.settings_rev` naik tepat saat pengaturan efektif berubah; snapshot lain
+/// (mis. progres transfer) tidak menaikkannya.
+#[test]
+fn settings_rev_naik_hanya_saat_pengaturan_berubah() {
+    let r = Rig::new();
+    let before = r.a.state().settings_rev;
+    assert!(before > 0, "snapshot pertama sudah berevisi");
+    let mut want = r.a.state().settings;
+    want.auto_accept_files = !want.auto_accept_files;
+    // Balasan Simpan membawa revisi efektif saat perubahan diterapkan.
+    let Reply::Settings { settings_rev } = r.a.call_ok(Cmd::UpdateSettings(want.clone())) else {
+        panic!("UpdateSettings menjawab revisi");
+    };
+    assert_eq!(settings_rev, before + 1);
+    let st =
+        r.a.expect_state("revisi tercapai", |s| s.settings_rev >= settings_rev);
+    assert_eq!(
+        st.settings.auto_accept_files, want.auto_accept_files,
+        "snapshot pada revisi itu memuat hasil Simpan"
+    );
+    let after = st.settings_rev;
+    assert_eq!(after, settings_rev);
+    // Simpan nilai yang sama: tidak ada perubahan efektif, revisi tetap.
+    update_settings(&r.a, |_| {});
+    settle(&r.a);
+    assert_eq!(r.a.state().settings_rev, after);
 }

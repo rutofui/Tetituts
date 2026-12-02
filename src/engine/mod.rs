@@ -237,7 +237,9 @@ pub(crate) fn effective_settings(persisted: Option<Settings>, cfg: &EngineConfig
             let mut s =
                 Settings::secure_defaults(cfg.name.clone(), cfg.port, cfg.receive_dir.clone());
             s.controller = cfg.controller;
-            s.chord = cfg.chord.clone();
+            if cfg.chord.is_valid() {
+                s.chord = cfg.chord.clone();
+            }
             s
         }
         Some(mut s) => {
@@ -246,6 +248,11 @@ pub(crate) fn effective_settings(persisted: Option<Settings>, cfg: &EngineConfig
             }
             if s.receive_dir.as_os_str().is_empty() {
                 s.receive_dir = cfg.receive_dir.clone();
+            }
+            // Pintasan lama yang kini tidak sah (mis. Shift + huruf dari versi
+            // sebelumnya) diganti bawaan agar tidak memakan ketikan.
+            if !s.chord.is_valid() {
+                s.chord = crate::ports::Chord::default();
             }
             s.version = api::SETTINGS_VERSION;
             s
@@ -461,6 +468,7 @@ fn build(
         .hooks
         .unwrap_or_else(|| Box::new(sharing::Sharing::new(id, &cfg, &settings)));
     let mut core = Core {
+        settings_rev: (0, None),
         share: None,
         cfg,
         env_takeover_pause: env.takeover_pause,
@@ -729,6 +737,8 @@ const JOIN_BUDGET: Duration = Duration::from_secs(2);
 
 /// Seluruh state aktor kecuali kait.
 pub(crate) struct Core {
+    /// Revisi pengaturan untuk `AppState.settings_rev` dan pengaturan saat revisi terakhir.
+    pub settings_rev: (u64, Option<Settings>),
     /// T2: tampilan berbagi terakhir dari kait (`transfers`, `clipboard`).
     pub share: Option<(Vec<api::TransferView>, api::ClipboardView)>,
     pub cfg: EngineConfig,
@@ -2054,7 +2064,21 @@ impl Engine {
         self.apply_settings(settings.clone())?;
         let cmd = Cmd::UpdateSettings(settings);
         self.forward_to_hooks(&cmd);
-        Ok(Reply::Done)
+        // Revisi ditetapkan saat perubahan diterapkan, bukan saat snapshot berikutnya dibangun:
+        // UI menahan nilai hasil Simpan sampai snapshot mencapai revisi ini.
+        Ok(Reply::Settings {
+            settings_rev: self.settings_rev(),
+        })
+    }
+
+    /// Revisi pengaturan efektif; naik sekali untuk setiap perubahan `core.settings`.
+    fn settings_rev(&mut self) -> u64 {
+        let (rev, seen) = &mut self.core.settings_rev;
+        if seen.as_ref() != Some(&self.core.settings) {
+            *rev += 1;
+            *seen = Some(self.core.settings.clone());
+        }
+        *rev
     }
 
     fn cmd_shutdown(&mut self) -> Result<Reply, EngineError> {
@@ -2594,6 +2618,8 @@ impl Engine {
         e.dial.inflight = false;
         e.dial.forced = false;
         if e.dial.hold || e.live.is_some() {
+            // `PeerView.connecting` ikut berubah walau tidak ada galat baru.
+            self.dirty();
             return;
         }
         self.core.net.note_dial_failed(peer, &errors);
@@ -3340,6 +3366,7 @@ impl Engine {
             } else if let Some(e) = self.core.peers.get_mut(&id) {
                 e.dial.inflight = false;
                 e.dial.backoff.on_failure(now);
+                self.core.snapshot.mark(); // `PeerView.connecting` dapat berubah
             }
         }
     }
@@ -3506,6 +3533,13 @@ impl Engine {
                 receive_label: h.map(|h| h.receive_label.clone()).unwrap_or_default(),
                 last_error: e.and_then(|e| e.last_error.clone()),
                 os: h.map(|h| h.os),
+                // `hold` (Hentikan) menang atas dial yang masih berjalan: UI tidak boleh
+                // menampilkan percobaan yang sudah dihentikan pengguna.
+                connecting: live.is_none()
+                    && e.is_some_and(|e| {
+                        !e.dial.hold
+                            && (e.live.is_some() || e.dial.inflight || self.dial_candidate(e))
+                    }),
             });
         }
         let listening_port = self.core.net.listening_port();
@@ -3523,6 +3557,7 @@ impl Engine {
         let layout = self.layout_view(&self.core.layout);
         let pairing: PairingView = self.core.pairing.view(now, unix);
         let mut st = AppState::new(me, self.core.os_status, self.core.settings.clone());
+        st.settings_rev = self.settings_rev();
         st.peers = peers;
         st.roster = self.core.roster.clone();
         st.candidates = candidates;
@@ -3531,6 +3566,7 @@ impl Engine {
         // T2: `transfers` dan `clipboard` dari kait WS-31; `paused` tetap dari settings.
         if let Some((t, c)) = &self.core.share {
             st.transfers = t.clone();
+            st.refresh_answer_times(now);
             st.clipboard = api::ClipboardView {
                 paused: st.clipboard.paused,
                 ..c.clone()
@@ -3767,6 +3803,22 @@ mod tests {
         assert_eq!(merged.receive_dir, std::path::PathBuf::from("/r"));
         assert_eq!(merged.port, 4000);
         assert!(!merged.controller, "berkas menang atas config.controller");
+        let legacy = Settings {
+            chord: crate::ports::Chord {
+                ctrl: false,
+                alt: false,
+                shift: true,
+                meta: false,
+                key: "KeyA".into(),
+            },
+            ..Settings::default()
+        };
+        let fixed = effective_settings(Some(legacy), &cfg);
+        assert_eq!(
+            fixed.chord,
+            crate::ports::Chord::default(),
+            "chord Shift saja diganti bawaan"
+        );
     }
 
     fn record(name: &str) -> PeerRecord {

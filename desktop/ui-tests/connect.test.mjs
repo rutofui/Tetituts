@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { UI_DIR, createDocument, mountPanel, setupFake } from "./harness.mjs";
+import { UI_DIR, Element, createDocument, mountPanel, setupFake } from "./harness.mjs";
 
 const connect = await import(pathToFileURL(path.join(UI_DIR, "panels", "connect.js")).href);
 const { parseManual, manualLimitReached, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE, LABEL_UNVERIFIED, LABEL_NOT_BUILT, LABEL_NOT_DONE } = connect;
@@ -825,4 +825,105 @@ test("visibilitas: jalur MutationObserver (browser nyata) memicu sinkronisasi ya
   } finally {
     globalThis.MutationObserver = prev;
   }
+});
+
+// ---- audit UI/UX 2 ----
+test("preferredAddress: IPv4 biasa, lalu IPv6 global, link-local paling akhir", () => {
+  const pick = connect.preferredAddress;
+  assert.equal(pick(["fe80::1", "169.254.1.2", "192.168.1.20"]), "192.168.1.20");
+  assert.equal(pick(["[fe80::1]:24832", "[2001:db8::5]:24832"]), "[2001:db8::5]:24832");
+  assert.equal(pick(["fe80::1", "169.254.1.2"]), "169.254.1.2");
+  assert.equal(pick(["10.0.0.2:24832", "10.0.0.3"]), "10.0.0.2:24832", "urutan asal dipertahankan dalam kelas");
+  assert.equal(pick(["laptop.local", "fe80::1"]), "laptop.local");
+  assert.equal(pick([]), null);
+  assert.equal(pick(undefined), null);
+});
+
+test("LAN: kandidat beralamat lebih dari satu bisa dipasangkan lewat alamat lain", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const s = structuredClone(m.raw.state);
+  s.candidates = [{ name: "Ganda", addresses: ["fe80::2", "10.0.0.7", "192.168.1.31"], source: "lan", paired_hint: false, ble_id: null }];
+  m.panel.update(s);
+  const row = () => sec(m, "lan").querySelector('[data-candidate="Ganda"]');
+  const sel = row().querySelector('[data-field="candidate-address"]');
+  assert.deepEqual(sel.children.map((o) => o.getAttribute("value")), ["10.0.0.7", "192.168.1.31", "fe80::2"]);
+  row().querySelector('[data-action="pair"]').click();
+  await tick();
+  sel.value = "192.168.1.31";
+  sel.dispatch("change");
+  row().querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "pair_with").map((c) => c.args.endpoint.value), ["10.0.0.7:24832", "192.168.1.31:24832"]);
+  // Satu alamat: tanpa pemilih.
+  const one = structuredClone(m.raw.state);
+  m.panel.update(one);
+  assert.equal(sec(m, "lan").querySelector('[data-candidate="Laptop Linux"]').querySelector('[data-field="candidate-address"]'), null);
+  m.panel.unmount();
+});
+
+test("LAN: dua kandidat bernama sama memakai alamat yang terlihat di barisnya", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const s = structuredClone(m.raw.state);
+  s.candidates = [
+    { name: "laptop", addresses: ["10.0.0.1", "laptop-a.local"], source: "lan", paired_hint: false, ble_id: null },
+    { name: "laptop", addresses: ["10.0.0.2", "laptop-b.local"], source: "lan", paired_hint: false, ble_id: null },
+  ];
+  m.panel.update(s);
+  const rows = () => sec(m, "lan").querySelectorAll('[data-candidate="laptop"]');
+  const sel = (i) => rows()[i].querySelector('[data-field="candidate-address"]');
+  sel(0).value = "laptop-a.local"; sel(0).dispatch("change");
+  sel(1).value = "laptop-b.local"; sel(1).dispatch("change");
+  rows()[0].querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").at(-1).args.endpoint.value, "laptop-a.local:24832");
+  m.panel.unmount();
+});
+
+test("LAN: alamat pilihan bertahan saat discovery menambah alamat", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const s = structuredClone(m.raw.state);
+  s.candidates = [{ name: "Ganda", addresses: ["10.0.0.7", "192.168.1.31"], source: "lan", paired_hint: false, ble_id: null }];
+  m.panel.update(s);
+  const row = () => sec(m, "lan").querySelector('[data-candidate="Ganda"]');
+  const sel = () => row().querySelector('[data-field="candidate-address"]');
+  sel().value = "192.168.1.31"; sel().dispatch("change");
+  const s2 = structuredClone(s);
+  s2.candidates[0].addresses = ["10.0.0.7", "192.168.1.31", "10.0.0.8"];
+  m.panel.update(s2);
+  assert.equal(sel().value, "192.168.1.31");
+  row().querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").at(-1).args.endpoint.value, "192.168.1.31:24832");
+  m.panel.unmount();
+});
+
+test("LAN: fokus pemilih alamat bertahan saat perangkat lain ditemukan", async () => {
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); this.ownerDocument.activeElement = this; };
+  try {
+    const m = await mountPanel("connect", { ctx: { os: "macos" } });
+    const s = structuredClone(m.raw.state);
+    const laptop = { name: "Laptop", addresses: ["10.0.0.7", "192.168.1.31"], source: "lan", paired_hint: false, ble_id: null };
+    s.candidates = [laptop];
+    m.panel.update(s);
+    const sel = () => sec(m, "lan").querySelector('[data-candidate="Laptop"]').querySelector('[data-field="candidate-address"]');
+    m.root.ownerDocument.activeElement = sel();
+    const s2 = structuredClone(s);
+    s2.candidates = [{ name: "Kantor", addresses: ["10.0.0.9"], source: "lan", paired_hint: false, ble_id: null }, laptop];
+    m.panel.update(s2);
+    assert.ok(focused.at(-1) === sel(), "fokus kembali ke pemilih alamat Laptop");
+    m.panel.unmount();
+  } finally {
+    delete Element.prototype.focus;
+  }
+});
+
+test("LAN: tombol baris kandidat yang sudah dilepas tidak bereaksi sesudah unmount", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  m.panel.update(m.raw.state);
+  const pair = sec(m, "lan").querySelector('[data-candidate="Laptop Linux"]').querySelector('[data-action="pair"]');
+  m.panel.unmount();
+  pair.click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 0);
 });

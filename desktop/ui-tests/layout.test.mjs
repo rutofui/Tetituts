@@ -240,6 +240,7 @@ test("galat perintah ditampilkan, tidak dilempar", async () => {
   const m = await boot({ reply: twoDevs() });
   const err = { code: "x", message: "Gagal menerapkan." };
   m.ipc.useFake({ handlers: { layout_apply: () => { throw err; } } });
+  key(card(m.root, "self", "a"), "ArrowUp");
   button(m.root, "apply").click();
   await tick();
   assert.equal(statusText(m.root), "Gagal menerapkan.");
@@ -476,6 +477,7 @@ test("Tempatkan ditolak dan tombolnya nonaktif selama Terapkan berjalan", async 
   r.detected = [{ device: P, monitors: [{ id: "p", x: 0, y: 0, w: 10, h: 10 }] }];
   const done = deferred();
   const m = await boot({ reply: r, handlers: { layout_apply: (a) => done.p.then(() => ({ doc: a.doc, routes: [], conflicts: [] })) } });
+  key(card(m.root, "self", "a"), "ArrowUp");
   button(m.root, "apply").click();
   const place = m.root.querySelector("[data-unplaced-device]").querySelector("button");
   assert.ok(place.hasAttribute("disabled"), "Tempatkan nonaktif saat sibuk");
@@ -511,6 +513,9 @@ test("Terapkan/Batal saat sibuk: aria-disabled (bukan atribut disabled), klik ti
   assert.ok(statusText(m.root) === before, "Batal tidak mengubah status");
   done.resolve();
   await tick();
+  // Susunan baru sudah tersimpan: tanpa perubahan lagi, keduanya tampil nonaktif sampai ada suntingan.
+  for (const b of [apply, cancel]) assert.ok(b.getAttribute("aria-disabled") === "true", "tanpa perubahan");
+  up(m);
   for (const b of [apply, cancel]) assert.ok(b.getAttribute("aria-disabled") === "false", "aktif lagi");
   m.panel.unmount();
 });
@@ -667,7 +672,8 @@ test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & m
   const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
   const syncEl = m.root.querySelector("[data-sync-status]");
   assert.equal(syncEl.hasAttribute("hidden"), false);
-  assert.match(syncEl.textContent, /otomatis.*rev 3/);
+  assert.match(syncEl.textContent, /otomatis/);
+  assert.doesNotMatch(syncEl.textContent, /rev/, "nomor revisi internal tidak ditampilkan");
 
   button(m.root, "auto-arrange").click();
   await tick();
@@ -712,9 +718,12 @@ test("Susun otomatis menyimpan posisi offline dan menempatkan layar aktif baru t
   reply.doc.unplaced_monitors.push({ device: offline.device, id: "cadangan" });
   const m = await boot({ reply, state: toState(fx) });
   button(m.root, "auto-arrange").click();
+  // Hasil identik dengan susunan tersimpan (posisi offline utuh): tidak ada yang perlu diterapkan.
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  assert.match(statusText(m.root), /sudah sesuai/);
   button(m.root, "apply").click();
   await tick();
-  assert.deepEqual(m.applies[0].doc, reply.doc);
+  assert.equal(m.applies.length, 0);
   m.panel.unmount();
 
   reply.detected.push({ device: B, monitors: [{ id: "baru", x: 0, y: 0, w: 1920, h: 1080 }] });
@@ -729,4 +738,43 @@ test("Susun otomatis menyimpan posisi offline dan menempatkan layar aktif baru t
   const [local, added] = saved.devices;
   assert.equal(local.x + local.monitors[0].w, added.x);
   second.panel.unmount();
+});
+
+test("Susun otomatis yang menghasilkan susunan identik (sync otomatis) bukan perubahan", async () => {
+  const reply = {
+    doc: {
+      version: 2,
+      devices: [
+        { device: "self", x: 0, y: 0, monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] },
+        { device: "peer-b", x: 1920, y: 180, monitors: [{ id: "m1", x: 0, y: 0, w: 1280, h: 720 }] },
+      ],
+      unplaced: [],
+      unplaced_monitors: [],
+      sync: { revision: 4, updated_at_ms: 1700000000000, origin: "self", auto: true },
+    },
+    detected: [
+      { device: "self", monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] },
+      { device: "peer-b", monitors: [{ id: "m1", x: 0, y: 0, w: 1280, h: 720 }] },
+    ],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
+  button(m.root, "auto-arrange").click();
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  assert.match(statusText(m.root), /sudah sesuai/);
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(m.applies.length, 0, "tidak mengirim layout_apply");
+  m.panel.unmount();
+});
+
+test("gerakan yang kembali ke posisi tersimpan tidak diumumkan sebagai perubahan", async () => {
+  const m = await boot({ reply: twoDevs() });
+  key(card(m.root, "self", "a"), "ArrowUp");
+  assert.equal(statusText(m.root), "Perubahan belum disimpan.");
+  key(card(m.root, "self", "a"), "ArrowDown");
+  assert.equal(statusText(m.root), "Kembali ke susunan tersimpan.");
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  m.panel.unmount();
 });

@@ -10,6 +10,18 @@ Antigravity Orchestrator (Neon) memberi putusan **BERSIH** pada review ketiga. S
 - Jika teks papan klip sekaligus disalin ke komputer lokal dan diteruskan ke komputer lain, status pengiriman menunggu jawaban komputer tujuan. Tes juga mencakup balasan yang terlambat, koneksi terputus, dan pencabutan izin selama pengiriman. Tes notifikasi memeriksa nama pengirim, identitas tawaran, status jendela, dan pencegahan pemberitahuan ganda.
 - Sebanyak 332 tes UI, 114 tes desktop Rust, dan 964 tes mesin lulus. Tes tambahan mengirim berkas 1 GiB dan memverifikasi kesamaan hash sumber serta hasil terima. Seluruh 26 pemeriksaan WebView di macOS lulus tanpa galat konsol. WebView menggunakan data simulasi. Pengujian ujung ke ujung pada dua komputer fisik, notifikasi sistem Windows, dan pembaca layar belum dilakukan.
 
+## Audit kedua (revisi `601bd21`)
+
+Audit kedua menemukan 16 masalah. Codex Astra (GPT-6.2 Astra, effort Ultra) meninjau perbaikannya dalam 18 putaran dan memberi putusan **BERSIH** pada putaran terakhir.
+
+- **Berkas.** Tawaran masuk kini menampilkan ukuran dan sisa waktu menjawab dari jam monoton engine (`answer_in_ms`). Riwayat bisa disembunyikan. Konflik nama bisa diselesaikan untuk semua berkas sekaligus. Di macOS dan Windows, **Tampilkan berkas** menyorot berkas dari folder tempat tawaran itu benar-benar disimpan. Fitur ini sengaja tidak tersedia di Linux karena `xdg-open` hanya menerima nama jalur dan dapat menjalankan berkas.
+- **Perangkat.** Label izin kini menyebut siapa melakukan apa kepada siapa. **Kendalikan** dinonaktifkan dengan alasan bila pasti gagal. Status **Mencoba menyambung** berasal dari engine (`connecting`). Kandidat dengan beberapa alamat bisa dipasangkan lewat alamat lain. Rincian keamanan pemasangan dipindahkan ke **Detail keamanan**.
+- **Pengaturan.** Pintasan yang hanya memakai Shift ditolak oleh engine, dan pintasan lama seperti itu diganti dengan bawaan. Penanda perubahan memakai revisi pengaturan dari engine (`settings_rev`), sehingga snapshot lama tidak membuat suntingan tampak tersimpan dan pembaruan aplikasi tidak terpasang sebelum perubahan disimpan.
+- **Tata letak dan Siaran.** **Terapkan** dan **Batal** nonaktif bila tidak ada perubahan. Tombol **Mulai siaran** yang nonaktif kini menjelaskan apa yang kurang.
+- **Dipertahankan.** Label “Belum terverifikasi pada perangkat nyata” tetap tampil karena diwajibkan plan (L‑17/WS‑53).
+
+Verifikasi lokal: 398 tes UI, 967 tes engine, 118 tes desktop, dan 26 pemeriksaan WebView macOS lulus. Clippy bersih. Pengujian dengan dua komputer fisik, Windows, Linux, dan pembaca layar belum dilakukan.
+
 ## Kondisi sebelum perbaikan
 
 Risiko terbesar ditemukan pada alur berkas. Menjatuhkan berkas di halaman Perangkat bisa langsung mengirim tawaran ke komputer lain. Pada komputer penerima, pengguna yang sedang membuka Perangkat bisa melewatkan batas waktu 60 detik tanpa melihat permintaannya.

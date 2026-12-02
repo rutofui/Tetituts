@@ -139,11 +139,12 @@ impl Chord {
         key_name_usage(&self.key)
     }
 
-    /// Chord sah: `key` dikenal dan minimal satu modifier aktif (chord tanpa
-    /// modifier akan memakan tuts biasa). `CaptureControl::set_chord` menolak
-    /// chord yang tidak sah.
+    /// Chord sah: `key` dikenal dan minimal satu dari Ctrl, Alt, atau Meta aktif.
+    /// Chord tanpa modifier memakan tuts biasa; chord yang hanya memakai Shift
+    /// memakan ketikan huruf besar dan simbol di perangkat yang dikendalikan.
+    /// `CaptureControl::set_chord` menolak chord yang tidak sah.
     pub fn is_valid(&self) -> bool {
-        self.key_usage().is_some() && (self.ctrl || self.alt || self.shift || self.meta)
+        self.key_usage().is_some() && (self.ctrl || self.alt || self.meta)
     }
 }
 
@@ -688,5 +689,27 @@ mod tests {
             key: "Escape".into(),
         };
         assert!(!c.is_valid());
+        let shift_only = Chord {
+            ctrl: false,
+            alt: false,
+            shift: true,
+            meta: false,
+            key: "KeyA".into(),
+        };
+        assert!(!shift_only.is_valid(), "Shift saja memakan huruf besar");
+        for (ctrl, alt, meta) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            let c = Chord {
+                ctrl,
+                alt,
+                shift: true,
+                meta,
+                key: "KeyA".into(),
+            };
+            assert!(c.is_valid());
+        }
     }
 }

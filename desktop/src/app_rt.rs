@@ -102,7 +102,9 @@ impl Rt {
 
     /// Simpan snapshot dan pancarkan `tetituts://state`. Emit terjadi di bawah kunci
     /// agar urutan event sama dengan urutan snapshot tersimpan.
-    pub fn publish_state(&self, state: AppState) {
+    pub fn publish_state(&self, mut state: AppState) {
+        // Sisa waktu menjawab dihitung saat dipancarkan, bukan saat snapshot dibangun.
+        state.refresh_answer_times(std::time::Instant::now());
         let payload = serde_json::to_value(&state).unwrap_or(Value::Null);
         let mut g = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(state);
@@ -115,6 +117,8 @@ impl Rt {
         let mut g = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = g.as_mut() {
             if f(state) {
+                // Snapshot tersimpan bisa sudah lama: sisa waktu menjawab dihitung ulang.
+                state.refresh_answer_times(std::time::Instant::now());
                 let payload = serde_json::to_value(&*state).unwrap_or(Value::Null);
                 (self.emit)(EV_STATE, payload);
             }

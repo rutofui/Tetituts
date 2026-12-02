@@ -17,6 +17,7 @@ export async function start(doc = globalThis.document) {
   const transferNav = doc.querySelector('[data-nav="transfer"]');
   const pairingDialog = () => sections.devices?.querySelector('[role="dialog"]');
   let noticeTimer = null;
+  let noticeSeq = 0; // identitas pemberitahuan yang sedang tampil
   let noticeOffer = null;
   let noticePanel = null;
   const clearNotice = () => {
@@ -35,15 +36,20 @@ export async function start(doc = globalThis.document) {
       drops.add(fn);
       return () => drops.delete(fn);
     },
+    // Kembalikan identitas pemberitahuan; dismiss_notice(id) hanya menutupnya bila masih tampil.
+    dismiss_notice(id) {
+      if (id && id === noticeSeq) clearNotice();
+    },
     notify(text, opts) {
-      if (!noticeEl) return;
+      if (!noticeEl) return 0;
+      const id = ++noticeSeq;
       clearTimeout(noticeTimer);
       noticeTimer = null;
       noticePanel = opts?.panel ?? null;
       noticeOffer = opts?.offer ?? null;
       const msg = String(text ?? "");
       noticeEl.textContent = msg;
-      if (!msg) return;
+      if (!msg) return id;
       const target = opts?.panel;
       if (typeof target === "string" && sections[target]) {
         const b = doc.createElement("button");
@@ -68,6 +74,7 @@ export async function start(doc = globalThis.document) {
       x.textContent = "×";
       x.addEventListener("click", clearNotice);
       noticeEl.append(x);
+      return id;
     },
   };
 
@@ -127,6 +134,10 @@ export async function start(doc = globalThis.document) {
       const needPerm = isMac && p && ["accessibility", "listen_events", "post_events"].some(
         (k) => p[k] === "denied" || p[k] === "not_determined",
       );
+      // Di Windows/Linux tanpa izin yang perlu ditindaklanjuti, menu ini hanya berisi
+      // "Tidak berlaku": sembunyikan agar navigasi tidak menambah pilihan kosong.
+      const nothingToDo = !isMac && p && Object.values(p).every((v) => v === "granted" || v === "not_applicable");
+      onboardingNav.hidden = !!nothingToDo;
       if (needPerm) {
         onboardingNav.setAttribute("data-attention", "true");
         onboardingNav.setAttribute("aria-label", "Izin sistem, perlu perhatian");

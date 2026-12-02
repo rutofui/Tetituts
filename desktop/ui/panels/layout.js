@@ -227,10 +227,9 @@ export function mount(root, ctx) {
     if (trayKey !== null) (trayBtns[trayKey] ?? Object.values(trayBtns)[0] ?? bApply).focus?.();
     const syncMeta = dirty() ? null : active.doc?.sync;
     if (syncMeta && typeof syncMeta === "object") {
-      const rev = syncMeta.revision ? ` (rev ${syncMeta.revision})` : "";
       syncBadge.textContent = syncMeta.auto
-        ? `Tersusun & tersinkron otomatis ke perangkat terhubung${rev}`
-        : `Tersinkron ke perangkat terhubung${rev}`;
+        ? "Tersusun dan tersinkron otomatis ke perangkat terhubung"
+        : "Tersinkron ke perangkat terhubung";
       syncBadge.hidden = false;
     } else if (loaded && dirty()) {
       syncBadge.textContent = "Draf lokal — pilih Terapkan untuk menyinkronkan.";
@@ -243,7 +242,9 @@ export function mount(root, ctx) {
     bAuto.setAttribute("aria-disabled", canAutoArrange ? "false" : "true");
     // aria-disabled, bukan disabled: tombol terfokus yang di-disable menjatuhkan fokus ke body. Klik saat
     // busy ditolak oleh guard di handler.
-    for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", busy ? "true" : "false");
+    // Tanpa perubahan, Terapkan dan Batal tidak melakukan apa pun: tampilkan nonaktif.
+    const idle = busy || !dirty();
+    for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", idle ? "true" : "false");
   }
 
   function trayRow(key, attrs, label, onPlace) {
@@ -300,7 +301,21 @@ export function mount(root, ctx) {
     schedulePreview();
     render(focusKey);
   }
-  const dirty = () => JSON.stringify(draft) !== JSON.stringify(active.doc);
+  // Isi tata letak yang dapat disunting, tanpa metadata `sync` dan tanpa bergantung pada
+  // urutan properti/perangkat/monitor: Susun otomatis yang menghasilkan susunan identik
+  // bukan perubahan (Terapkan akan menandai tata letak manual dan menyinkronkannya ulang).
+  const canon = (d) => JSON.stringify({
+    devices: (d?.devices ?? []).map((g) => ({
+      device: g.device, x: g.x, y: g.y,
+      monitors: (g.monitors ?? []).map((m) => [m.id, m.x, m.y, m.w, m.h]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+    })).sort((a, b) => String(a.device).localeCompare(String(b.device))),
+    unplaced: [...(d?.unplaced ?? [])].map(String).sort(),
+    unplaced_monitors: (d?.unplaced_monitors ?? []).map((m) => `${m.device}:${m.id}`).sort(),
+  });
+  const dirty = () => canon(draft) !== canon(active.doc);
+  // Pesan status mengikuti draf yang sama dengan tombol Terapkan/Batal: gerakan yang kembali ke
+  // posisi tersimpan tidak diumumkan sebagai perubahan.
+  const sayDraft = () => say(dirty() ? "Perubahan belum disimpan." : "Kembali ke susunan tersimpan.");
   // Buang semua jawaban pratinjau yang masih beredar.
   const invalidatePreviews = () => { clearTimeout(timer); timer = null; req++; };
 
@@ -358,7 +373,7 @@ export function mount(root, ctx) {
       say("Monitor bertumpuk. Lepaskan untuk kembali ke posisi sebelumnya.", true);
     } else {
       drag.valid = clone(next);
-      say("Perubahan belum disimpan.");
+      sayDraft();
     }
     render();
   });
@@ -381,8 +396,9 @@ export function mount(root, ctx) {
       say("Gerakan dibatalkan.");
       return;
     }
-    say(invalid ? "Monitor bertumpuk. Posisi sebelumnya dipulihkan." : "Perubahan belum disimpan.", invalid);
     setDraft(valid, focusTarget);
+    if (invalid) say("Monitor bertumpuk. Posisi sebelumnya dipulihkan.", true);
+    else sayDraft();
   }
   for (const [type, cancel] of [["pointerup", false], ["pointercancel", true], ["lostpointercapture", true]]) {
     map.addEventListener(type, (ev) => { if (drag && ev.pointerId === drag.pointerId) finishDrag(cancel); });
@@ -405,8 +421,8 @@ export function mount(root, ctx) {
       if (dx * v[0] + dy * v[1] <= 0) return say("Monitor akan bertumpuk. Gerakan dibatalkan.", true);
       next = shift(draft, device, dx, dy);
     }
-    say("Perubahan belum disimpan.");
     setDraft(next, key);
+    sayDraft();
   }
 
   // --- menempatkan perangkat/monitor dari baki ---
@@ -498,7 +514,8 @@ export function mount(root, ctx) {
     const r = ++req;
     const first = next.devices[0];
     render(`${first.device}:${first.monitors[0].id}`);
-    say("Susunan otomatis dibuat. Klik Terapkan untuk menyinkronkan ke semua perangkat.");
+    say(dirty() ? "Susunan otomatis dibuat. Pilih Terapkan untuk menyinkronkan ke semua perangkat."
+      : "Susunan sudah sesuai dengan monitor yang terdeteksi.");
     ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
   }
 
@@ -507,6 +524,7 @@ export function mount(root, ctx) {
   bApply.addEventListener("click", async () => {
     if (dead || busy) return;
     if (drag || collisions(rectsNow())) return say("Selesaikan gerakan tanpa benturan sebelum menerapkan.", true);
+    if (!dirty()) return say("Belum ada perubahan untuk diterapkan.");
     busy = true;
     invalidatePreviews();
     render();
@@ -526,6 +544,7 @@ export function mount(root, ctx) {
   });
   bCancel.addEventListener("click", () => {
     if (dead || busy) return;
+    if (!drag && !dirty()) return;
     if (drag) finishDrag(true);
     draft = clone(active.doc);
     shown = { routes: active.routes, conflicts: active.conflicts };

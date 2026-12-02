@@ -639,6 +639,8 @@ struct Meta {
     /// Percobaan yang berjalan memakai `Start.gen`.
     gen: [u64; 2],
     at: Instant,
+    /// Masuk (berkas): folder tempat entri diterbitkan, dari pekerja penerima.
+    saved_dir: Option<PathBuf>,
 }
 
 impl Meta {
@@ -726,7 +728,8 @@ enum Job {
         peer: DeviceId,
         gen: u64,
         attempt: u64,
-        res: io::Result<(Receiver, Option<PathBuf>)>,
+        /// (penerima, folder cache papan klip, folder terbit berkas).
+        res: io::Result<(Receiver, Option<PathBuf>, Option<PathBuf>)>,
     },
     Dialed {
         offer: OfferId,
@@ -896,6 +899,16 @@ impl XferPart {
                     // B-2: relay di hub menampilkan asal sebenarnya (B) walau `peer == B`.
                     v.origin = m.origin.clone().filter(|o| m.relay || o.device != v.peer);
                     v.relay = m.relay;
+                    if m.kind == Kind::In && m.purpose != Purpose::Clipboard {
+                        v.saved_dir = m.saved_dir.clone();
+                        // Hanya hasil akhir dengan berkas terbit: sama dengan syarat `transfer_reveal`.
+                        // Linux tidak didukung: pengelola berkasnya hanya menerima nama jalur
+                        // lewat `xdg-open`, yang dapat menjalankan berkas bila jalur ditukar.
+                        v.can_reveal = cfg!(any(target_os = "macos", target_os = "windows"))
+                            && v.saved_dir.is_some()
+                            && matches!(&v.state, TransferState::Done { entries }
+                                if entries.iter().any(|e| matches!(e.outcome, crate::engine::api::EntryOutcomeView::Published { .. })));
+                    }
                 }
                 v.label = nfc(&v.label);
                 if let TransferState::Failed { why } = &mut v.state {
@@ -1047,6 +1060,20 @@ impl XferPart {
                 self.ev("park_declined_dropped");
             }
         }
+        // ID dipakai ulang setelah transfer sebelumnya berakhir (atau catatannya sudah
+        // dibuang): mgr memulai transfer baru, jadi metadata lama (purpose, asal, folder
+        // terbit) tidak boleh terbawa. Kelanjutan transfer yang belum berakhir tetap memakainya.
+        let reused = offered.as_ref().is_some_and(|(o, ..)| {
+            !self.mgr.views().iter().any(|v| {
+                v.offer == *o
+                    && !matches!(
+                        v.state,
+                        TransferState::Done { .. }
+                            | TransferState::Failed { .. }
+                            | TransferState::Cancelled
+                    )
+            })
+        });
         if auto {
             self.mgr.set_auto_accept(true);
         }
@@ -1058,12 +1085,26 @@ impl XferPart {
         // yang ditolak tidak boleh memenuhi `META_MAX`). Efek baru dijalankan sesudah
         // ini, jadi `start_*` selalu menemukan info-nya.
         if let Some((offer, origin, destination, purpose, entries, relay)) = offered {
-            if self
-                .mgr
-                .views()
-                .iter()
-                .any(|v| v.offer == offer && v.peer == peer)
-            {
+            let views = self.mgr.views();
+            if views.iter().any(|v| v.offer == offer && v.peer == peer) {
+                // Pergantian metadata hanya bila mgr benar-benar MEMBUAT transfer baru
+                // (sebelumnya berakhir/tidak ada, kini aktif untuk peer ini). Pengiriman
+                // ulang hasil berakhir (mis. `Done` setelah reconnect) mempertahankan
+                // metadata lama, termasuk folder terbit; metadata peer lain diganti.
+                let created = reused
+                    && views.iter().any(|v| {
+                        v.offer == offer
+                            && v.peer == peer
+                            && !matches!(
+                                v.state,
+                                TransferState::Done { .. }
+                                    | TransferState::Failed { .. }
+                                    | TransferState::Cancelled
+                            )
+                    });
+                if created {
+                    self.meta.remove(&offer);
+                }
                 self.remember(
                     cx,
                     peer,
@@ -1094,6 +1135,7 @@ impl XferPart {
         if self.meta.get(&offer).is_some_and(|m| m.peer != peer) {
             return; // tawaran milik peer lain: mgr menolaknya
         }
+
         if self.meta.len() >= META_MAX && !self.meta.contains_key(&offer) {
             self.prune(cx.now());
             if self.meta.len() >= META_MAX {
@@ -1115,6 +1157,7 @@ impl XferPart {
             entries: None,
             gen: [gen, 0],
             at: cx.now(),
+            saved_dir: None,
         });
         if relay {
             // Diisi ulang bila tawaran ber-id sama datang lagi setelah `cleanup` mengosongkannya.
@@ -1231,6 +1274,7 @@ impl XferPart {
                 entries: None,
                 gen: [gen, 0],
                 at: now,
+                saved_dir: None,
             },
         );
         let eff = self.mgr.send_files(now, offer, hop, peer, paths, purpose);
@@ -1317,6 +1361,7 @@ impl XferPart {
                 entries: None,
                 gen: [gen, 0],
                 at: now,
+                saved_dir: None,
             },
         );
         let eff = self
@@ -1582,7 +1627,7 @@ impl XferPart {
         cx.spawn(
             "xfer-receiver",
             Box::new(move |tx| {
-                let res = (|| -> io::Result<(Receiver, Option<PathBuf>)> {
+                let res = (|| -> io::Result<(Receiver, Option<PathBuf>, Option<PathBuf>)> {
                     if flags.is_cancelled() {
                         return Err(cancelled());
                     }
@@ -1595,7 +1640,7 @@ impl XferPart {
                         let c = guard.as_mut().expect("dibuka di atas");
                         let dest = c.reserve(offer, manifest.total_file_bytes(), Instant::now())?;
                         match Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES) {
-                            Ok(r) => Ok((r, Some(dest))),
+                            Ok(r) => Ok((r, Some(dest), None)),
                             Err(e) => {
                                 let _ = c.revoke(offer);
                                 Err(e)
@@ -1607,7 +1652,7 @@ impl XferPart {
                         let before = staging_names(&dest);
                         let r = Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES)?;
                         note_new_staging(&books, &dir, me, &dest, &before);
-                        Ok((r, None))
+                        Ok((r, None, Some(dest)))
                     }
                 })();
                 tx.send(Box::new(Job::ReceiverReady {
@@ -2231,16 +2276,19 @@ impl XferPart {
             } => {
                 if !self.fresh(cx, offer, peer, gen, attempt) {
                     self.ev("stale_receiver");
-                    if let Ok((r, _)) = res {
+                    if let Ok((r, _, _)) = res {
                         self.dispose(cx, offer, r);
                     }
                     return Ok(());
                 }
                 match res {
-                    Ok((receiver, dir)) => {
+                    Ok((receiver, dir, saved)) => {
                         if let Some(run) = self.run.get_mut(&offer) {
                             run.receiver = Some(receiver);
                             run.cache_dir = dir;
+                        }
+                        if let (Some(m), Some(saved)) = (self.meta.get_mut(&offer), saved) {
+                            m.saved_dir = Some(saved);
                         }
                         self.receiver_ready(cx, offer, attempt);
                     }
@@ -3276,6 +3324,71 @@ mod tests {
             }],
             hashes: vec![[3; 32]],
         }
+    }
+
+    /// ID tawaran dipakai ulang setelah transfer sebelumnya berakhir: metadata lama
+    /// (purpose, folder terbit) tidak terbawa ke tawaran baru.
+    #[test]
+    fn id_dipakai_ulang_setelah_berakhir_memulai_metadata_baru() {
+        let tmp = TempDir::new("xfer-reuse");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = [0x5a; 16];
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+            x.on_command(
+                &mut cx,
+                &EngineCommand::AnswerTransfer {
+                    offer,
+                    accept: false,
+                },
+            );
+        }
+        assert!(matches!(
+            state_of(&x, offer),
+            TransferState::Failed { .. } | TransferState::Cancelled
+        ));
+        x.meta.get_mut(&offer).unwrap().saved_dir = Some(tmp.path().to_path_buf());
+        x.meta.get_mut(&offer).unwrap().origin = Some(PeerName {
+            device: [0x77; 32],
+            name: "asal lama".into(),
+        });
+        // Tawaran yang sama dikirim ulang selagi catatan berakhir ditahan: mgr menjawab
+        // dari catatan itu (tetap berakhir), jadi metadata (folder terbit) dipertahankan.
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+        }
+        assert!(!matches!(state_of(&x, offer), TransferState::Offered));
+        assert_eq!(
+            x.meta.get(&offer).unwrap().saved_dir.as_deref(),
+            Some(tmp.path()),
+            "pengulangan hasil berakhir tidak menghapus metadata"
+        );
+        // Sesudah masa tahan (tanpa tick: metadata lama belum dipangkas prune), ID boleh
+        // dipakai tawaran baru dan metadata lama harus diganti saat mgr membuatnya.
+        h.now += std::time::Duration::from_secs(130);
+        let _ = x.mgr.tick(h.now); // hanya mgr: metadata XferPart sengaja belum dipangkas
+        assert!(
+            x.meta.contains_key(&offer),
+            "metadata lama masih ada sebelum tawaran baru"
+        );
+        {
+            let mut cx = HookCtx::new(&mut h);
+            x.on_message(&mut cx, P, &inbound_offer(offer), false);
+        }
+        assert_eq!(
+            state_of(&x, offer),
+            TransferState::Offered,
+            "tawaran baru diterima mgr"
+        );
+        let m = x.meta.get(&offer).expect("metadata tawaran baru");
+        assert_eq!(m.saved_dir, None, "folder terbit lama tidak terbawa");
+        assert_eq!(m.origin, None, "asal lama tidak terbawa");
+        assert!(!x.views().iter().any(|v| v.offer == offer && v.can_reveal));
     }
 
     fn answers(h: &MockHost) -> usize {

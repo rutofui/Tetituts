@@ -195,6 +195,10 @@ fn transfers() -> Vec<TransferView> {
             state: TransferState::Running,
             origin: None,
             relay: false,
+            answer_in_ms: None,
+            answer_deadline: None,
+            saved_dir: None,
+            can_reveal: false,
         },
         TransferView {
             offer: OFFER_B,
@@ -208,6 +212,10 @@ fn transfers() -> Vec<TransferView> {
             },
             origin: None,
             relay: false,
+            answer_in_ms: None,
+            answer_deadline: None,
+            saved_dir: None,
+            can_reveal: false,
         },
     ]
 }
@@ -256,6 +264,7 @@ fn app_state() -> AppState {
             receive_label: "Unduhan".into(),
             last_error: None,
             os: Some(tetituts::proto::Os::Windows),
+            connecting: false,
         },
         PeerView {
             id: MAC,
@@ -275,6 +284,7 @@ fn app_state() -> AppState {
             receive_label: String::new(),
             last_error: Some("koneksi ditolak".into()),
             os: None,
+            connecting: false,
         },
     ];
     st.roster = vec![RosterView {
