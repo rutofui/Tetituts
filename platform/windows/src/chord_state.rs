@@ -1035,8 +1035,14 @@ mod tests {
         assert_eq!(m(WM_LBUTTONDOWN, 0, 0).kind, MouseKind::Button(1, true));
         assert_eq!(m(WM_RBUTTONUP, 0, 0).kind, MouseKind::Button(2, false));
         assert_eq!(m(WM_MBUTTONDOWN, 0, 0).kind, MouseKind::Button(3, true));
-        assert_eq!(m(WM_XBUTTONDOWN, 1 << 16, 0).kind, MouseKind::Button(4, true));
-        assert_eq!(m(WM_XBUTTONUP, 2 << 16, 0).kind, MouseKind::Button(5, false));
+        assert_eq!(
+            m(WM_XBUTTONDOWN, 1 << 16, 0).kind,
+            MouseKind::Button(4, true)
+        );
+        assert_eq!(
+            m(WM_XBUTTONUP, 2 << 16, 0).kind,
+            MouseKind::Button(5, false)
+        );
         let up = 120u32 << 16;
         let down = u32::from((-120i16) as u16) << 16;
         assert_eq!(

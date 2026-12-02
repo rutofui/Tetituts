@@ -1056,8 +1056,8 @@ impl Engine {
             accessibility_trusted(),
             can_listen(),
         )?;
-        let tap = Tap::install(self.cb, true)?;
         let anchor = cursor::position()?;
+        let tap = Tap::install(self.cb, true)?;
         let mut cursor = CursorGuard::freeze().ok();
         if let Some(guard) = &mut cursor {
             let _ = guard.hide();

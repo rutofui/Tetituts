@@ -39,6 +39,7 @@ pub fn scan_code(usage: u16) -> Option<u16> {
         0x33..=0x39 => [0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3a][usize::from(usage - 0x33)],
         0x3a..=0x43 => usage + 1,
         0x44..=0x45 => usage + 0x13,
+        0x46 => 0xe037, // Print Screen, injeksi memakai VK_SNAPSHOT.
         0x47 => 0x46,
         // Pause memakai urutan E1 yang tidak bisa dikodekan KEYEVENTF_EXTENDEDKEY.
         0x49..=0x52 => [
@@ -86,6 +87,7 @@ mod tests {
         assert_eq!(scan_code(0x28), Some(0x1c)); // Enter
         assert_eq!(scan_code(0x3a), Some(0x3b)); // F1
         assert_eq!(scan_code(0x44), Some(0x57)); // F11
+        assert_eq!(scan_code(0x46), Some(0xe037)); // Print Screen
         assert_eq!(scan_code(0x52), Some(0xe048)); // panah atas
         assert_eq!(scan_code(0xe0), Some(0x1d)); // Ctrl kiri
         assert_eq!(scan_code(0xe4), Some(0xe01d)); // Ctrl kanan (extended)
@@ -94,7 +96,7 @@ mod tests {
 
     #[test]
     fn unmapped_keys_return_none() {
-        for usage in [0x00, 0x01, 0x32, 0x46, 0x48, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
+        for usage in [0x00, 0x01, 0x32, 0x48, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
             assert_eq!(scan_code(usage), None, "{usage:#x}");
         }
     }

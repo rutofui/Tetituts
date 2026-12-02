@@ -422,10 +422,12 @@ mod tests {
             KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE
         );
         assert_eq!(key.dwExtraInfo, TAG);
-        let snapshot = unsafe { control_event(Control::Key(0x46), true).unwrap().Anonymous.ki };
+        let snapshot = control_event(Control::Key(0x46), true).unwrap();
+        let snapshot = unsafe { snapshot.Anonymous.ki };
         assert_eq!(snapshot.wVk, 0x2c);
         assert_eq!(snapshot.dwFlags, KEYEVENTF_KEYUP);
-        let xbutton = unsafe { control_event(Control::Button(4), false).unwrap().Anonymous.mi };
+        let xbutton = control_event(Control::Button(4), false).unwrap();
+        let xbutton = unsafe { xbutton.Anonymous.mi };
         assert_eq!(xbutton.dwFlags, MOUSEEVENTF_XDOWN);
         assert_eq!(xbutton.mouseData, 1);
         assert!(control_event(Control::Button(9), false).is_none());
