@@ -1,4 +1,4 @@
-//! Identifikasi monitor (WS-40 butir 4, F-9). Nomor dan urutan monitor lokal berasal dari
+//! Identifikasi monitor. Nomor dan urutan monitor lokal berasal dari
 //! model tata letak engine (`LayoutView.detected`, entri `self`, urutan `MonitorProvider`),
 //! bukan dari urutan monitor Tauri; monitor Tauri hanya dicocokkan untuk menaruh jendela.
 //! Nomor `i + 1` sama dengan label lokal `Identify` di engine (`identify_plan`), dan peer
@@ -397,7 +397,7 @@ mod tests {
     }
 }
 
-/// Tes capability/ACL (WS-40 butir 7). Daftar perintah = `permissions/commands.rs`, berkas yang
+/// Tes capability/ACL. Daftar perintah = `permissions/commands.rs`, berkas yang
 /// sama dengan yang dibaca `build.rs`; daftar handler diambil dari teks `app_handler!` di main.rs.
 #[cfg(test)]
 mod capability_tests {

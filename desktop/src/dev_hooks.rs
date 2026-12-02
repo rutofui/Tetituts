@@ -1,8 +1,8 @@
-//! Kait uji (K-9), hanya dikompilasi dengan fitur Cargo `dev-hooks` (bawaan mati).
+//! Kait uji, hanya dikompilasi dengan fitur Cargo `dev-hooks` (bawaan mati).
 //!
 //! Berisi: penguraian variabel `TETITUTS_*` (fungsi murni dari pasangan env),
 //! penanda `dev-hooks-active.json`, dan perintah `dev_fixtures` (K-5/D-a).
-//! Variabel kosong dianggap tidak diatur. `--self-test` bukan bagian modul ini (WS-40).
+//! Variabel kosong dianggap tidak diatur. `--self-test` bukan bagian modul ini.
 
 use serde_json::{json, Map, Value};
 use std::io::Write;
@@ -307,7 +307,7 @@ pub fn dev_fixtures() -> Result<Value, EngineError> {
     fixtures_value().map_err(|m| EngineError::new("fixture_tidak_valid", m))
 }
 
-// ---------------------------------------------------------------- adaptor uji (K-9)
+// ---------------------------------------------------------------- adaptor uji
 
 use std::fs::File;
 use std::io;

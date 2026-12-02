@@ -177,7 +177,7 @@ test("tanpa akses __TAURI__ dan unmount bersih", async () => {
   assert.equal(m.root.children.length, 0);
 });
 
-// C-7: broadcast_start gagal -> tidak ada penanda "dikeluarkan" meski Broadcast kemudian aktif dari tempat lain.
+// broadcast_start gagal -> tidak ada penanda "dikeluarkan" meski Broadcast kemudian aktif dari tempat lain.
 test("dikeluarkan hanya setelah broadcast_start berhasil", async () => {
   const { m, raw } = await idle(); // tanpa handler -> broadcast_start gagal
   pick(m, A); pick(m, C);
@@ -199,7 +199,7 @@ test("dikeluarkan hanya untuk anggota yang pernah terlihat di focus.members", as
   assert.notEqual(row(m.root, C).getAttribute("data-status"), "dikeluarkan");
 });
 
-// C-6: monitor pilihan hilang dari snapshot -> indeks divalidasi ulang, tidak mengirim indeks basi.
+// monitor pilihan hilang dari snapshot -> indeks divalidasi ulang, tidak mengirim indeks basi.
 test("monitor terpilih hilang: indeks dikembalikan ke 0 dan pengguna diberi tahu", async () => {
   const { m, raw } = await idle();
   pick(m, A);
@@ -213,7 +213,7 @@ test("monitor terpilih hilang: indeks dikembalikan ke 0 dan pengguna diberi tahu
   assert.deepEqual(calls(m, "broadcast_start")[0].args.members, [{ peer: A, monitor: 0 }]);
 });
 
-// C-4: fokus pulih ke kontrol setara dan wilayah aria-live tidak dibuat ulang antar snapshot.
+// fokus pulih ke kontrol setara dan wilayah aria-live tidak dibuat ulang antar snapshot.
 test("fokus dan wilayah aria-live bertahan antar snapshot", async () => {
   const had = Object.hasOwn(Element.prototype, "focus");
   Element.prototype.focus = function () { this.ownerDocument.activeElement = this; };

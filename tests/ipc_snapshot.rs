@@ -1,4 +1,4 @@
-//! Snapshot IPC (K-5): men-serialisasi contoh `AppState`, tiap `EngineEvent`,
+//! Snapshot IPC: men-serialisasi contoh `AppState`, tiap `EngineEvent`,
 //! `Settings`, dan beberapa `Reply` ke `fixtures/ipc/*.json`. Tes gagal bila
 //! berkas berbeda dari hasil serialisasi; `TETITUTS_UPDATE_SNAPSHOTS=1`
 //! menulis ulang. Tidak ada fixture status yang ditulis tangan.

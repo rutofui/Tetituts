@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-12 (G-1), untuk tes `link::tests` (Mux nyata).
+//! Pembantu tes milik WS-12, untuk tes `link::tests` (Mux nyata).
 //! Didaftarkan WS-00 agar registri testkit tidak perlu berubah; isi ditulis WS-12.
 //!
 //! - [`RawPeer`]: ujung lawan TANPA mux di atas `NbConnection` `Generic`; tes

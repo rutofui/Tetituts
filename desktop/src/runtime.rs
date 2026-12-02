@@ -1,5 +1,5 @@
-//! Runtime desktop (WS-40): merakit engine (`tetituts::engine`) dengan adaptor per OS,
-//! penyimpanan berkas, dan jembatan `EngineEvent` -> webview (K-5). Menghasilkan `Rt`
+//! Runtime desktop: merakit engine (`tetituts::engine`) dengan adaptor per OS,
+//! penyimpanan berkas, dan jembatan `EngineEvent` -> webview. Menghasilkan `Rt`
 //! (`app_rt.rs`) yang didaftarkan ke Tauri lewat `app.manage`.
 //!
 //! Lapisan tipis dan dapat diuji tanpa Wry: [`build`] menerima semua bagian (`Parts`)
@@ -65,7 +65,7 @@ impl Bridge {
         self
     }
 
-    /// Satu thread: `State` -> `Rt::publish_state` + kait; lainnya -> `emit` (K-5).
+    /// Satu thread: `State` -> `Rt::publish_state` + kait; lainnya -> `emit`.
     /// Berhenti sendiri saat engine berhenti (kanal event ditutup). Galat membuat thread
     /// diteruskan ke pemanggil (`start` -> dialog fatal), bukan panik.
     pub fn spawn(self) -> io::Result<JoinHandle<()>> {
@@ -276,7 +276,7 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
 }
 
 /// Folder penerimaan untuk `start`: sama dengan engine, `settings.json` tersimpan menang
-/// atas bawaan profil (N-2). Lihat [`receive_or_notice`].
+/// atas bawaan profil. Lihat [`receive_or_notice`].
 pub fn receive_from_store(store: &FileStore, default: &Path) -> (PathBuf, Option<String>) {
     receive_or_notice(
         saved_receive_dir(store.load().ok().and_then(|p| p.settings)),
@@ -318,8 +318,8 @@ pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> Engin
     cfg
 }
 
-/// Adaptor OS (K-8). `ble` selalu `None`; `start` mengisinya lewat [`ble_transport`].
-/// `settings` = settings tersimpan; di Linux meneruskan [`want_wayland`] (K-26).
+/// Adaptor OS. `ble` selalu `None`; `start` mengisinya lewat [`ble_transport`].
+/// `settings` = settings tersimpan; di Linux meneruskan [`want_wayland`].
 #[allow(unused_variables)]
 pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result<Adapters> {
     let profile_name = profile.name.clone().unwrap_or_default();
@@ -341,7 +341,7 @@ pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result
     Ok(adapters)
 }
 
-/// Backend Wayland eksperimental Linux (K-26): hanya bila `experimental.wayland` true di
+/// Backend Wayland eksperimental Linux: hanya bila `experimental.wayland` true di
 /// `settings.json` tersimpan; absen = mati. Fitur Cargo `wayland` digerbangi platform_linux sendiri.
 /// Berlaku setelah aplikasi dimulai ulang.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -471,7 +471,7 @@ pub fn start<R: tauri::Runtime>(
         }))
         .spawn()
         .map_err(|e| format!("thread jembatan event: {e}"))?;
-    // C-4: `Rt` dikelola hanya bila jembatan hidup (penjaga `RunEvent::Reopen` di main.rs).
+    // `Rt` dikelola hanya bila jembatan hidup (penjaga `RunEvent::Reopen` di main.rs).
     // `Bridge` memegang salinan `Rt` sendiri; `tray::on_state` memeriksa `TrayCtl`.
     app.manage(rt);
     Ok(())

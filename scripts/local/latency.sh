@@ -1,5 +1,5 @@
 #!/bin/sh
-# L-14: latensi input (tekan/lepas) pengendali -> tujuan pada dua headless_peer.
+# latensi input (tekan/lepas) pengendali -> tujuan pada dua headless_peer.
 usage() {
   cat <<'U'
 Pemakaian: latency.sh [--report [BERKAS]] [--events N] [--interval-us US | --burst] [--release] [--logs DIR]
@@ -43,7 +43,7 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-# WS-80: 10000 event (10 s) habis sebelum transfer 1 GiB mulai mengalir (events_during_transfer=0).
+# 10000 event (10 s) habis sebelum transfer 1 GiB mulai mengalir (events_during_transfer=0).
 [ -n "$N" ] || { [ $LOAD = 1 ] && N=60000 || N=10000; }
 case $N in ''|*[!0-9]*) die 2 "--events bukan angka" ;; esac
 [ $((N % 2)) = 0 ] && [ "$N" -ge 2 ] || die 2 "--events harus genap >= 2"

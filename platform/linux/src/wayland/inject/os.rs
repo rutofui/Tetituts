@@ -186,7 +186,7 @@ type Portal = (
     Session<'static, RemoteDesktop<'static>>,
 );
 
-/// Dialog RemoteDesktop muncul di sini (utas pekerja). Tanpa restore token, tanpa ScreenCast (KT-2 A2).
+/// Dialog RemoteDesktop muncul di sini (utas pekerja). Tanpa restore token, tanpa ScreenCast.
 async fn open_portal() -> Result<(std::os::fd::OwnedFd, Portal), ashpd::Error> {
     let rd = RemoteDesktop::new().await?;
     let session = rd.create_session().await?;

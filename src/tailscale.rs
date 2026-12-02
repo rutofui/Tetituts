@@ -1,4 +1,4 @@
-//! Deteksi Tailscale dan kandidat tailnet (WS-16 sub-tugas 4, D-14).
+//! Deteksi Tailscale dan kandidat tailnet.
 //!
 //! Tailscale dideteksi dengan menjalankan CLI `tailscale status --json` (batas waktu
 //! [`STATUS_TIMEOUT`] = 2 s); LocalAPI ditolak. Engine memanggilnya saat start, berkala
@@ -37,10 +37,10 @@ use serde::Deserialize;
 
 use crate::engine::api::{CandidateSource, CandidateView, TailscaleState, TailscaleView};
 
-/// Kontrak WS-16: fungsi murni ada di `routes`; tidak diduplikasi.
+/// Kontrak: fungsi murni ada di `routes`; tidak diduplikasi.
 pub use crate::routes::is_tailscale_addr;
 
-/// Batas waktu `tailscale status --json` (D-14).
+/// Batas waktu `tailscale status --json`.
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(2);
 /// Batas keluaran standar yang dibaca dari CLI.
 pub const MAX_STATUS_BYTES: usize = 4 * 1024 * 1024;
@@ -466,14 +466,14 @@ fn read_limited<R: Read + Send + 'static>(
 /// memblokir pemanggil), dan stdout yang belum terbaca dalam [`READER_GRACE`] dianggap kosong
 /// (hasil `Unknown`). Kelompok proses tidak dibuat/dibunuh karena tidak ada dependensi `libc`.
 pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
-    let mut command = Command::new(cli);
+    let mut cmd = Command::new(cli);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-        command.creation_flags(CREATE_NO_WINDOW);
+        // CREATE_NO_WINDOW: aplikasi GUI tidak boleh memunculkan jendela konsol tiap probe.
+        cmd.creation_flags(0x0800_0000);
     }
-    let mut child = match command
+    let mut child = match cmd
         .args(["status", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

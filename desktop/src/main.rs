@@ -1,4 +1,4 @@
-//! Aplikasi desktop Tetituts (WS-40): runtime engine + adaptor OS + perintah K-5 +
+//! Aplikasi desktop Tetituts: runtime engine + adaptor OS + perintah +
 //! tray. `runtime.rs` merakit engine, `store.rs` menyimpan konfigurasi dan identitas,
 //! `cmd_*.rs` adalah perintah IPC (`tauri::State<'_, Rt>`), `tray.rs` menu bar/tray.
 
@@ -28,7 +28,7 @@ mod selftest_ui;
 mod store;
 mod tray;
 
-/// Seluruh perintah K-5 ditambah `$extra` (`identify_monitors` yang terikat ke runtime
+/// Seluruh perintah ditambah `$extra` (`identify_monitors` yang terikat ke runtime
 /// Wry, dan `dev_fixtures` pada build `dev-hooks`). Satu daftar K-5 untuk
 /// aplikasi nyata dan tes runtime tiruan.
 macro_rules! app_handler {
@@ -86,7 +86,7 @@ fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ))
 }
 
-/// Plugin dan invoke handler aplikasi nyata: perintah K-5, `identify_monitors`, dan
+/// Plugin dan invoke handler aplikasi nyata: perintah, `identify_monitors`, dan
 /// `dev_fixtures` (hanya build `dev-hooks`).
 fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     let builder = with_plugins(builder);
@@ -112,7 +112,7 @@ fn register_for_test<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder
 }
 
-/// `--self-test <mode> [--report <berkas>]` (K-9). Mengembalikan kode keluar bila argumen
+/// `--self-test <mode> [--report <berkas>]`. Mengembalikan kode keluar bila argumen
 /// itu ada (proses harus langsung keluar, tanpa membuka aplikasi); `None` bila tidak ada.
 /// Tanpa fitur `dev-hooks`, `--self-test` DITOLAK (kode 2) dan tidak menjalankan apa pun.
 fn self_test(args: &[String]) -> Option<i32> {
@@ -252,7 +252,7 @@ fn main() {
             }
             // Tray gagal tidak fatal: tanpa tray, tombol tutup jendela keluar dari aplikasi
             // (lihat on_window_event). Batasan: di Linux tray-icon memuat libappindicator
-            // secara dinamis dan panik sendiri bila pustakanya tidak ada (WS-71/WS-77).
+            // secara dinamis dan panik sendiri bila pustakanya tidak ada.
             if let Err(e) = tray::install(app.handle()) {
                 eprintln!("Tetituts: ikon tray tidak tersedia: {e}");
                 if let Some(rt) = app.try_state::<app_rt::Rt>() {

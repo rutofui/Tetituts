@@ -1,9 +1,9 @@
 //! Injeksi input macOS (sisi tujuan): `Input` K-1 -> event Quartz (`CGEventPost`).
-//! Disalin dari `desktop/src/macos_input.rs` lalu dibungkus sebagai `InputSink` (K-3); WS-20
+//! Disalin dari `desktop/src/macos_input.rs` lalu dibungkus sebagai `InputSink`; WS-20
 //! menambahkan pointer absolut, kursor virtual, hitungan klik, faktor scroll terukur dan
 //! pengulangan tuts.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `inject::Sink::arm() -> io::Result<Sink>`
+//! KONSTRUKTOR BEKU: `inject::Sink::arm() -> io::Result<Sink>`
 //! (impl `tetituts::ports::InputSink`; `PermissionDenied` bila posting event tidak
 //! diizinkan OS). Tanda tangan tidak boleh berubah.
 //!
@@ -15,10 +15,10 @@
 //! - Semua event (termasuk ulangan tuts) diberi `keymap::TAG` agar `capture` mengabaikan
 //!   event buatan sendiri.
 //! - `MoveTo{monitor,x,y}`: `monitor` = indeks pada daftar `set_monitors`; `MonitorInfo.id` =
-//!   UUID layar (K-8) -> `display::display_for` -> `CGDisplayBounds` (titik global Quartz,
+//!   UUID layar -> `display::display_for` -> `CGDisplayBounds` (titik global Quartz,
 //!   asal kiri-atas layar utama). `layout::denormalize` memetakan 0..=65535 ke 0..=lebar-1,
 //!   jadi 65535 = piksel terakhir DI DALAM layar. Indeks/UUID/layar tak dikenal -> `Ok` +
-//!   `unsupported_count` (T-2). `caps().pointer_absolute = true`.
+//!   `unsupported_count`. `caps().pointer_absolute = true`.
 //! - `Motion`: kursor virtual (posisi internal) + jepit ke GABUNGAN layar (titik terdekat di
 //!   gabungan persegi). Posisi virtual dipercaya selama event terakhir < `TRUST_WINDOW` (posting
 //!   Quartz asinkron: membaca ulang posisi Quartz saat event sebelumnya masih antre membuat
@@ -573,7 +573,7 @@ pub struct Sink {
 }
 
 impl Sink {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Panggil hanya setelah pengguna lokal mengizinkan
+    /// KONSTRUKTOR BEKU. Panggil hanya setelah pengguna lokal mengizinkan
     /// sesi ini. `PermissionDenied` bila `CGPreflightPostEventAccess` false.
     pub fn arm() -> io::Result<Sink> {
         if !can_post() {
@@ -706,7 +706,7 @@ impl Sink {
             }
             Action::MoveTo { monitor, x, y } => {
                 match move_target(&self.monitors, monitor, x, y, self.os.bounds) {
-                    // T-2: monitor tidak dikenal -> Ok + dihitung.
+                    // monitor tidak dikenal -> Ok + dihitung.
                     None => {
                         self.unsupported += 1;
                         return Ok(());
@@ -1014,7 +1014,7 @@ mod input_tests {
         assert_eq!(sp.len(), 1);
         assert_eq!(at_of(&sp[0]), Point { x: 1499.0, y: 0.0 });
         assert!(matches!(sp[0], Spec::Mouse { kind: 5, .. }));
-        // T-2: monitor tak dikenal -> Ok + hitung, tidak ada event.
+        // monitor tak dikenal -> Ok + hitung, tidak ada event.
         s.dispatch(Input::MoveTo {
             monitor: 9,
             x: 0,
@@ -1289,7 +1289,7 @@ mod input_tests {
 
     #[test]
     fn input_wheel_direction_matches_k1() {
-        // K-1: positif vertikal = atas, positif horizontal = kiri. Konvensi Quartz sama
+        // positif vertikal = atas, positif horizontal = kiri. Konvensi Quartz sama
         // (wheel1 positif = atas, wheel2 positif = kiri): tanda diteruskan tanpa dibalik.
         let mut acc = (0, 0);
         let px = PX_PER_NOTCH as i32;

@@ -1,14 +1,14 @@
-//! Mesin auto-repeat tuts (murni; dikompilasi di semua host). Dipakai `inject` macOS (WS-20) karena
+//! Mesin auto-repeat tuts (murni; dikompilasi di semua host). Dipakai `inject` macOS karena
 //! CGEvent sintetis tidak mengulang tuts sendiri.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `repeat::RepeatTiming { pub delay: Duration, pub interval: Duration }`;
+//! KONSTRUKTOR BEKU: `repeat::RepeatTiming { pub delay: Duration, pub interval: Duration }`;
 //! `repeat::system_timing() -> io::Result<RepeatTiming>` (kerangka: `Unsupported`);
 //! `repeat::Repeater::new(timing: RepeatTiming) -> Repeater` dengan `press(&mut self, usage: u16, now: Instant)`,
 //! `release(&mut self, usage: u16)`, `cancel_all(&mut self)`, `due(&mut self, now: Instant) -> Option<u16>`.
 //! Pengisi: WS-20 (penyempurnaan aturan; `system_timing` dari preferensi sistem). Mengubah tanda tangan ini
 //! butuh tiket/prosedur perubahan kontrak.
 //!
-//! WS-20: `system_timing` membaca `NSEvent.keyRepeatDelay/keyRepeatInterval` (macOS; host lain
+//! `system_timing` membaca `NSEvent.keyRepeatDelay/keyRepeatInterval` (macOS; host lain
 //! `Unsupported`). `Driver` (aditif) = utas pengulang milik pemanggil: `press`/`release`/`cancel_all`
 //! dipanggil dari utas mana pun, utas internal memanggil `poster(usage, flags)` untuk tiap ulangan
 //! (diposting SAAT mengunci status, jadi `release` yang kembali menjamin tidak ada ulangan sesudahnya).

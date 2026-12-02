@@ -11,7 +11,7 @@ path = "src/lib.rs"
 [dependencies]
 tetituts = { path = "../..", default-features = false }
 
-# Dependensi OS (A-4) dideklarasikan sekarang agar manifest jarang berubah (WS-70 mengisi adaptor tanpa
+# Dependensi OS dideklarasikan sekarang agar manifest jarang berubah (WS-70 mengisi adaptor tanpa
 # menyentuh Cargo.toml). Hanya crate Rust murni: cek silang x86_64-pc-windows-gnu tanpa mingw.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

@@ -1,9 +1,8 @@
-//! Monitor dan DPI per monitor (EnumDisplayMonitors, pola prototypes/windows). `monitors()` =
+//! Monitor dan DPI per monitor (EnumDisplayMonitors). `monitors()` =
 //! `monitor_layout::arrange(&physical())` (ruang logis, D-11); `physical()` = piksel fisik dengan id
 //! stabil, dipakai `inject`, `capture`, `cursor`; `watch` = polling 2 detik.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
-//! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
 
 use std::io;
 use std::ptr::{from_mut, null, null_mut};
@@ -46,7 +45,7 @@ struct DpiScope(DPI_AWARENESS_CONTEXT);
 
 impl DpiScope {
     /// Thread ini sementara Per-Monitor-V2 agar rect/DPI yang dibaca adalah piksel fisik sebenarnya
-    /// (pola prototypes/windows/src/windows.rs). `None` bila OS menolak (Windows < 10 1703).
+    ///. `None` bila OS menolak (Windows < 10 1703).
     fn per_monitor_v2() -> Option<DpiScope> {
         // Panggilan tanpa prasyarat; mengembalikan konteks lama atau NULL bila gagal.
         let previous =
@@ -183,11 +182,11 @@ impl MonitorProvider for Provider {
     /// Polling tiap 2 detik yang membandingkan `physical()` dengan pembacaan sebelumnya, bukan
     /// jendela pesan tersembunyi (`WM_DISPLAYCHANGE`/`WM_DPICHANGED`): tanpa kelas jendela, loop
     /// pesan, dan siklus hidup HWND yang tak bisa diuji tanpa mesin Windows; EnumDisplayMonitors
-    /// murah, dan jeda 2 detik sekaligus menjadi debounce (K-3). Perubahan antar pembacaan ke-n dan
+    /// murah, dan jeda 2 detik sekaligus menjadi debounce. Perubahan antar pembacaan ke-n dan
     /// ke-n+1 digabung menjadi satu `()`. Thread berhenti saat `send` gagal (penerima di-drop).
     ///
     /// BATAS (n-2): `std::sync::mpsc::Sender` tidak bisa memberi tahu bahwa penerima sudah di-drop
-    /// tanpa mengirim; kontrak `watch(Sender<()>)` (K-8) tidak membawa pegangan `Watch`/flag. Jadi
+    /// tanpa mengirim; kontrak `watch(Sender<()>)` tidak membawa pegangan `Watch`/flag. Jadi
     /// bila penerima di-drop dan tampilan tidak pernah berubah lagi, thread polling (satu per
     /// pemanggilan `watch`, bangun tiap 2 detik, murah) hidup sampai proses keluar; ia berhenti pada
     /// perubahan monitor berikutnya. Pemanggil cukup memanggil `watch` sekali per proses.

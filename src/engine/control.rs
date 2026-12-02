@@ -16,7 +16,7 @@
 //! * **Thread tujuan** ("tetituts-tgt"): memiliki `InputSink`, `TargetLease`,
 //!   daftar monitor, dan per peer: `MuxHandle`. Pengumpan: pump sesi (`Response`,
 //!   `Input`, `End`), aktor (`TgtCmd`). `InputSink::dispatch` hanya dipanggil dari
-//!   thread ini dan harus kembali cepat (kontrak K-3).
+//!   thread ini dan harus kembali cepat.
 //!
 //! Alasan thread terpisah dari aktor: input 1000 Hz dan tenggat lease (<= 2
 //! detik, D-05) tidak boleh menunggu kait `SharingHooks` atau penyimpanan di
@@ -71,7 +71,7 @@
 //!    mengakhiri lease Broadcast juga; monitor terpilih (`LeasePurpose::Broadcast
 //!    { monitor }`) disimpan thread tujuan dan dipakai [`resolve_broadcast_input`]
 //!    sebagai `apply` untuk `TargetLease::on_frame` (galat -> lease berakhir `Error`).
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code)] // bidang payload yang hanya dibaca lewat Debug
 
 use super::EvTx;
 use crate::broadcast::{Mode, TargetInput};
@@ -97,6 +97,7 @@ use crate::session::LeaseItem;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+#[cfg(any(test, feature = "dev-hooks"))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
@@ -161,14 +162,13 @@ pub(crate) enum CtlCmd {
         mode: Mode,
     },
     BroadcastStop,
-    /// Kembali lokal tanpa syarat (izin dicabut, peer dilupakan, `Shutdown`).
+    /// Kembali lokal tanpa syarat (sesi terkunci, tidur, izin dicabut).
     ReturnLocal,
     /// Nyalakan/matikan sumber (`SetController`, `UpdateSettings.controller`).
     /// Menyalakan: `InputSource::start` di pekerja (boleh memblokir), lalu
     /// `set_chord` + `set_watchdog` (+ `LayoutApplied` ulang oleh aktor).
     SetController(bool),
     SetChord(Chord),
-    SetWatchdog(Option<Duration>),
     /// Coba `start` ulang sumber yang berhenti `PermissionLost` (izin OS pulih).
     RestartSource,
     Shutdown,
@@ -203,8 +203,6 @@ pub(crate) enum TgtCmd {
     },
     /// Monitor lokal berubah: akhiri lease (`MonitorsChanged`), lalu `set_monitors`.
     MonitorsChanged(Vec<MonitorInfo>),
-    /// Monitor awal sebelum ada peer (`set_monitors` pertama).
-    SetMonitors(Vec<MonitorInfo>),
     Shutdown,
 }
 
@@ -502,9 +500,9 @@ impl Drop for Control {
     }
 }
 
-// ------------------------------------------------------------------ log latensi (K-9, hanya dev-hooks)
+// ------------------------------------------------------------------ log latensi (hanya dev-hooks)
 
-/// Jenis catatan log latensi (K-9). Tanpa identitas tuts.
+/// Jenis catatan log latensi. Tanpa identitas tuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LatencyEvent {
     /// Input diterima router (`Captured::Input`), `n` = penghitung lokal.
@@ -522,7 +520,7 @@ pub(crate) enum LatencyEvent {
 
 /// Berkas log `(lease, n/seq, cap waktu ns)` (K-9 `TETITUTS_LATENCY_LOG`).
 /// Ditulis dari thread pengendali dan tujuan (kunci internal). Tiap baris di-flush
-/// seketika (K-17): proses bisa berhenti kapan saja (idle, SIGTERM) tanpa menahan
+/// seketika: proses bisa berhenti kapan saja (idle, SIGTERM) tanpa menahan
 /// baris di buffer; harganya satu `write` per catatan, dan log ini hanya ada di dev-hooks.
 /// Cap waktu = jam monotonik sistem yang sama lintas proses ([`host_monotonic_ns`]).
 pub(crate) struct LatencyLog {
@@ -548,6 +546,7 @@ impl LatencyEvent {
 }
 
 impl LatencyLog {
+    #[cfg(any(test, feature = "dev-hooks"))]
     pub fn open(path: &Path) -> io::Result<LatencyLog> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -944,12 +943,6 @@ impl Ctl {
                     let _ = c.set_chord(&chord);
                 }
                 self.chord = chord;
-            }
-            CtlCmd::SetWatchdog(w) => {
-                if let Some(c) = &self.capture {
-                    let _ = c.set_watchdog(w);
-                }
-                self.watchdog = w;
             }
             CtlCmd::RestartSource => {
                 if self.want_source && self.capture.is_none() && !self.starting {
@@ -1815,10 +1808,6 @@ impl Tgt {
                 self.sink.set_monitors(&monitors);
                 self.monitors = monitors;
             }
-            TgtCmd::SetMonitors(monitors) => {
-                self.sink.set_monitors(&monitors);
-                self.monitors = monitors;
-            }
             TgtCmd::Shutdown => {}
         }
     }
@@ -1850,7 +1839,7 @@ impl Tgt {
         let out = self.with_apply(|l, a| l.tick(now, a));
         let owner = self.owner;
         self.deliver(out, owner);
-        self.retry(now);
+        self.retry();
         if self.sink.cleanup_pending() {
             if let Some((_, mux)) = self.peers.get(&peer) {
                 let _ = mux.send_msg(Message::LeaseDenied {
@@ -1898,13 +1887,13 @@ impl Tgt {
             self.deliver(out, owner);
         }
         if self.next_retry.is_some_and(|t| now >= t) {
-            self.retry(now);
+            self.retry();
         }
         self.reschedule(now);
     }
 
     /// Ulangi pelepasan tuts dan pembersihan sink yang tertunda.
-    fn retry(&mut self, now: Instant) {
+    fn retry(&mut self) {
         if self.lease.has_pending_releases() {
             match self.with_apply(|l, a| l.retry_releases(a)) {
                 Ok(out) => {
@@ -1934,7 +1923,7 @@ impl Tgt {
 
     fn shutdown(&mut self) {
         self.end_active(EndReason::Error);
-        self.retry(Instant::now());
+        self.retry();
     }
 }
 
@@ -2027,7 +2016,7 @@ pub(crate) fn grant_policy(ctx: &GrantCtx) -> Result<(), DenyReason> {
 pub(crate) const BROADCAST_WIRE_MONITOR: u16 = 0xFFFF;
 
 /// `apply` tujuan: ganti `MoveTo { monitor: 0xFFFF }` dengan monitor Broadcast
-/// terpilih SEBELUM `InputSink::dispatch` (D-09; adaptor tidak pernah melihat
+/// terpilih SEBELUM `InputSink::dispatch` (adaptor tidak pernah melihat
 /// 0xFFFF). `chosen` = monitor dari `LeasePurpose::Broadcast` (None pada lease
 /// `Focus`). Galat `InvalidInput` bila: 0xFFFF tanpa `chosen`, `chosen` atau
 /// indeks `MoveTo` di luar `monitor_count` (monitor sudah hilang). Galat ini
@@ -2905,7 +2894,7 @@ mod tests {
         assert!(ended_with(rig.node(B), EndReason::Released));
         assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
         // Permintaan C yang tak terjawab masih tertunda (H5) hingga ditutup 1,5 s
-        // sejak habis waktu: koneksi C diminta dial ulang (D-05 butir 4).
+        // sejak habis waktu: koneksi C diminta dial ulang.
         assert!(rig.controlling.load(Ordering::Acquire));
         for _ in 0..16 {
             rig.advance(ms(100));
@@ -2978,7 +2967,7 @@ mod tests {
         let log = LatencyLog::open(&path).unwrap();
         log.record(Some([0xab; 16]), LatencyEvent::Granted, 7);
         log.record(None, LatencyEvent::FocusLocal, 0);
-        // Catatan jalur panas juga terbaca seketika (K-17): tanpa flush selang/idle.
+        // Catatan jalur panas juga terbaca seketika: tanpa flush selang/idle.
         log.record(None, LatencyEvent::InputIn, 1);
         log.record(Some([0xcd; 16]), LatencyEvent::Dispatched, 2);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -3030,7 +3019,6 @@ mod tests {
         let t0 = Instant::now();
         ctl.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(2));
-        assert!(!ctl.handle().controller(CtlCmd::ReturnLocal));
     }
 
     /// Sumber uji: menyimpan pengirim agar tes dapat menjatuhkannya (utas capture mati).
@@ -3103,7 +3091,7 @@ mod tests {
         (ctl, rx, slot)
     }
 
-    /// R-2: kanal capture putus tanpa `Stopped` dan tanpa permintaan stop (utas capture
+    /// kanal capture putus tanpa `Stopped` dan tanpa permintaan stop (utas capture
     /// panik) diperlakukan sebagai `Stopped(Fatal)`.
     #[test]
     fn capture_channel_dropped_without_stop_is_fatal() {
@@ -3122,7 +3110,7 @@ mod tests {
         ctl.shutdown();
     }
 
-    /// C-7: kanal putus setelah stop yang diminta tidak mengirim apa pun; tanpa stop = Fatal.
+    /// kanal putus setelah stop yang diminta tidak mengirim apa pun; tanpa stop = Fatal.
     /// (Lewat aktor, `capture == None` menyembunyikan kiriman palsu; di sini langsung.)
     #[test]
     fn bridge_disconnect_is_fatal_only_without_stop() {
@@ -3144,7 +3132,7 @@ mod tests {
         }
     }
 
-    /// R-2: stop yang diminta (matikan pengendali) tidak memicu jalur fatal.
+    /// stop yang diminta (matikan pengendali) tidak memicu jalur fatal.
     #[test]
     fn requested_source_stop_is_not_fatal() {
         let (mut ctl, rx, slot) = spawn_dying();

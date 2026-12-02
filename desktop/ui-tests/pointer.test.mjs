@@ -1,4 +1,4 @@
-// Tes pointer/keyboard panel layout (WS-51). Memetakan SATU PER SATU desktop/ui-tests/legacy/pointer.test.js
+// Tes pointer/keyboard panel layout. Memetakan SATU PER SATU desktop/ui-tests/legacy/pointer.test.js
 // ke panel baru; kasus safeSnap legacy (geometry.test.js) dipetakan ke snap di geometry.test.mjs milik Sonnet-G.
 import test from "node:test";
 import assert from "node:assert/strict";

@@ -1,4 +1,4 @@
-//! `--self-test ui` (K-9), hanya build `dev-hooks`. Satu jendela `main` memuat `selftest.html`
+//! `--self-test ui`, hanya build `dev-hooks`. Satu jendela `main` memuat `selftest.html`
 //! (backend palsu dari `dev_fixtures`; tanpa engine, jaringan, capture, atau keyring nyata). Halaman
 //! mengirim hasil lewat `selftest_ui_report`; di sini hasil divalidasi, ditulis sebagai laporan
 //! K-LAPORAN (atomik: `<berkas>.tmp` lalu rename), dan proses keluar: 0 semua `pass`, 1 ada `fail`

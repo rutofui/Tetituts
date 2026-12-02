@@ -1,4 +1,4 @@
-// Tes lib/geometry.js (WS-51). Memetakan SATU PER SATU desktop/ui-tests/legacy/geometry.test.js;
+// Tes lib/geometry.js. Memetakan SATU PER SATU desktop/ui-tests/legacy/geometry.test.js;
 // `pc` legacy -> `device`. Kasus `contacts` legacy tidak dipetakan: rute kini hanya dari backend.
 import test from "node:test";
 import assert from "node:assert/strict";

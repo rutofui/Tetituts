@@ -27,7 +27,6 @@ Build desktop Windows x64 dan macOS sudah tersedia. Uji antarperangkat untuk ken
 | `desktop/packaging/` | Skrip bundel macOS, identitas signing uji, peluncur profil, uji-diri. Lihat [desktop/packaging/README.md](desktop/packaging/README.md). |
 | `platform/{macos,windows,linux,ble}/` | Adaptor per OS dan BLE; tiap paket mandiri (bukan workspace). `platform/macos` memuat biner `tetituts-selftest`. |
 | `docs/kontrak/` | Kontrak antar-modul, termasuk [format laporan uji-diri](docs/kontrak/laporan-uji-diri.md). |
-| `prototypes/` | Prototipe yang dipertahankan (macOS, Windows, Linux, editor tata letak). |
 
 ## Prasyarat
 

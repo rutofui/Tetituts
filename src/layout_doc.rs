@@ -1,5 +1,5 @@
-//! Dokumen tata letak v2 (K-6). Tipe ditulis WS-00 (S5); `to_geometry` dan
-//! `route_views` ditulis WS-13 (G-1). Modul murni (tanpa fitur `net`).
+//! Dokumen tata letak v2. Tipe ditulis WS-00 (S5); `to_geometry` dan
+//! `route_views` ditulis WS-13. Modul murni (tanpa fitur `net`).
 //!
 //! Kontrak: K-6 (bentuk JSON, fixture bersama `fixtures/layout/*.json`), D-11
 //! (piksel logis, satu fungsi geometri untuk pratinjau, validasi, dan router).
@@ -10,14 +10,14 @@
 //! - [`DeviceRef`], [`LayoutDoc`] (+ [`LayoutDevice`], [`LayoutMonitor`],
 //!   [`UnplacedMonitor`]), [`Conflict`], [`RouteView`], [`MonitorRef`],
 //!   [`SideName`].
-//! - [`LayoutFixture`] (+ [`LayoutExpect`]): format fixture K-6 bersama WS-13
+//! - [`LayoutFixture`] (+ [`LayoutExpect`]): format fixture bersama WS-13
 //!   dan WS-51.
 //!
 //! Tafsiran yang dipilih (K-6 tidak merinci): `Conflict` adalah enum bertanda
 //! `type` dengan varian awal `overlap`, `monitor_unplaced`, `device_unplaced`,
 //! `invalid_rect`; WS-13 menambah di akhir `monitor_resized`,
 //! `duplicate_device`, `duplicate_monitor`. `RouteView.from/to`
-//! berbentuk larik `[device, id]` persis fixture K-6, jadi pratinjau engine dan
+//! berbentuk larik `[device, id]` persis fixture, jadi pratinjau engine dan
 //! `expect.routes` fixture memakai tipe yang sama.
 
 use crate::layout::{Availability, Geometry, LayoutError, Monitor, MonitorId, Rect, Side};
@@ -234,7 +234,7 @@ impl<'de> Deserialize<'de> for LayoutVersion {
     }
 }
 
-/// Persegi relatif terhadap offset perangkat, piksel logis (D-11).
+/// Persegi relatif terhadap offset perangkat, piksel logis.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutMonitor {
     pub id: String,
@@ -269,7 +269,7 @@ pub struct LayoutSyncMeta {
     pub auto: bool,
 }
 
-/// `layout.json` v2 (K-6). Persegi global monitor = offset perangkat + persegi
+/// `layout.json` v2. Persegi global monitor = offset perangkat + persegi
 /// relatif.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutDoc {
@@ -666,7 +666,7 @@ pub struct RouteView {
     pub end: i64,
 }
 
-/// Konflik tata letak (K-6). Varian baru hanya ditambahkan di akhir.
+/// Konflik tata letak. Varian baru hanya ditambahkan di akhir.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Conflict {
@@ -690,7 +690,7 @@ pub enum Conflict {
     DuplicateMonitor { monitor: MonitorRef },
 }
 
-// ---------------------------------------------------------------- fixture K-6
+// ---------------------------------------------------------------- fixture
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutExpect {

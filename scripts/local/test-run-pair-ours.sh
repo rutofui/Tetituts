@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji ours()/track() run-pair.sh (E-3): --stop hanya boleh mengenai pid yang diluncurkan skrip.
+# Uji ours()/track() run-pair.sh: --stop hanya boleh mengenai pid yang diluncurkan skrip.
 # Tanpa GUI, tanpa build; proses uji hanya sleep/python3 di direktori sementara. Kode keluar 0 = lulus.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -34,7 +34,7 @@ track "$LAST"; expect 0 "$LAST" "bundel tetituts-desktop --profile a"
 echo "Thu Jan  1 00:00:00 1970" > "$STATE/lstart.$LAST"; expect 1 "$LAST" "lstart berbeda (pid dipakai ulang)"
 spawn sleep 86400
 expect 1 "$LAST" "pid tak tercatat"
-# C-1: lstart tercatat di satu locale/zona waktu harus tetap cocok di locale/zona lain (--stop dari terminal lain).
+# lstart tercatat di satu locale/zona waktu harus tetap cocok di locale/zona lain (--stop dari terminal lain).
 spawn sleep 86400
 track "$LAST"; L1=$LAST
 if (export LC_ALL=fr_FR.UTF-8 TZ=Asia/Jakarta; ours "$L1"); then got=0; else got=1; fi
@@ -42,7 +42,7 @@ if (export LC_ALL=fr_FR.UTF-8 TZ=Asia/Jakarta; ours "$L1"); then got=0; else got
 (export LC_ALL=fr_FR.UTF-8 TZ=Asia/Jakarta; track "$L1")
 [ "$(tail -n 1 "$STATE/lstart.$L1")" = "$(LC_ALL=C TZ=UTC0 ps -p "$L1" -o lstart=)" ] && echo "ok   track() mencatat lstart format C/UTC0" || { echo "GAGAL track() bergantung locale/TZ"; fail=1; }
 
-# C-1: stop_all dengan pid hidup yang tak cocok: peringatan, tidak dibunuh, kunci GUI dibiarkan.
+# stop_all dengan pid hidup yang tak cocok: peringatan, tidak dibunuh, kunci GUI dibiarkan.
 LOCK_DIR=$STATE/lock
 setup_stop() { rm -rf "$LOCK_DIR"; mkdir "$LOCK_DIR"; echo "$1" > "$LOCK_DIR/pid"; echo 1 > "$STATE/lockowner"
   echo "$1" > "$STATE/pids"; rm -f "$STATE"/lstart.*; }
@@ -59,7 +59,7 @@ stop_all 2>/dev/null; sleep 0.5
 if kill -0 "$ST" 2>/dev/null; then echo "GAGAL stop_all tak membunuh pid cocok"; fail=1; else echo "ok   stop_all membunuh pid cocok"; fi
 { [ -z "$STALE" ] && [ ! -d "$LOCK_DIR" ]; } && echo "ok   kunci GUI dilepas bila semua cocok" || { echo "GAGAL kunci tak dilepas"; fail=1; }
 
-# C-2/C-3: kill_launched menghentikan profil yang diluncurkan tetapi belum tercatat; pola berjangkar + nama profil + spasi.
+# kill_launched menghentikan profil yang diluncurkan tetapi belum tercatat; pola berjangkar + nama profil + spasi.
 # Biner palsu = symlink ke yes (argv[0] = jalur bundel, seperti biner Mach-O asli); stdout ke fifo yang tak dibaca (memblok, tanpa CPU).
 if [ -x /usr/bin/yes ]; then
   DEV_HOME=$STATE; NA=a; NB=b

@@ -1,4 +1,4 @@
-//! Pemrosesan input Windows (D-17, D-20). Panggilan Win32 ada di `capture.rs`
+//! Pemrosesan input Windows. Panggilan Win32 ada di `capture.rs`
 //! sehingga logika berikut dapat diuji di platform lain.
 //! - `ChordState`: chord darurat + watchdog (`Chord::matches`, tanpa tabel nama tuts sendiri).
 //! - `translate_key`/`translate_mouse`: bidang `KBDLLHOOKSTRUCT`/`MSLLHOOKSTRUCT` -> `KeyEv`/`MouseEv`
@@ -93,7 +93,7 @@ pub(crate) const WM_MBUTTONUP: u32 = 0x0208;
 pub(crate) const WM_MOUSEWHEEL: u32 = 0x020a;
 pub(crate) const WM_MOUSEHWHEEL: u32 = 0x020e;
 
-/// Event keyboard hook yang sudah diterjemahkan. `usage` = HID usage (K-1); `None` = tuts tak
+/// Event keyboard hook yang sudah diterjemahkan. `usage` = HID usage; `None` = tuts tak
 /// terpetakan (tetap ditelan dalam `Suppress`, tidak dilaporkan). `tagged` = hasil injeksi sendiri.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyEv {
@@ -105,9 +105,9 @@ pub(crate) struct KeyEv {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MouseKind {
     Move(i32, i32),
-    /// Tombol 1 kiri, 2 kanan, 3 tengah (K-1).
+    /// Tombol 1 kiri, 2 kanan, 3 tengah.
     Button(u8, bool),
-    /// Satuan 1/120 takik, positif = kiri/atas (K-1).
+    /// Satuan 1/120 takik, positif = kiri/atas.
     Wheel {
         dx: i32,
         dy: i32,
@@ -242,7 +242,7 @@ fn clamp_to_monitors(monitors: &[PhysicalMonitor], x: i32, y: i32) -> (i32, i32)
     best.map_or((x, y), |(_, pt)| pt)
 }
 
-/// Piksel fisik -> piksel logis (K-1: `Motion` dalam piksel logis pengendali) = `fisik * 96 / dpi`.
+/// Piksel fisik -> piksel logis (`Motion` dalam piksel logis pengendali) = `fisik * 96 / dpi`.
 /// `rem` = sisa bertanda (dalam satuan 1/dpi, dibulatkan ke nol) agar gerak lambat tidak hilang
 /// dan arah negatif simetris; pola yang sama dengan `scroll::Accumulator`.
 fn scale_axis(rem: &mut i32, physical: i32, dpi: u32) -> i32 {
@@ -255,9 +255,9 @@ fn scale_axis(rem: &mut i32, physical: i32, dpi: u32) -> i32 {
 
 // ------------------------------------------------------------ mesin capture (murni)
 
-/// Lama penelanan Up/auto-repeat tuts yang ditelan sesudah turun dari `Suppress` (K-3).
+/// Lama penelanan Up/auto-repeat tuts yang ditelan sesudah turun dari `Suppress`.
 const CHORD_TAIL: Duration = Duration::from_secs(3);
-/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (K-3, `Overflow`).
+/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 
 /// Sebab turun dari `Suppress` ke `Observe` tanpa menunggu router.
@@ -1295,7 +1295,7 @@ mod tests {
             .any(|c| matches!(c, Captured::Pointer { x: 100, y: 100, .. })));
     }
 
-    /// U-2: primer 96 dpi PERTAMA, monitor kedua 192 dpi; DPI dipilih per monitor (jangkar / `pt`),
+    /// primer 96 dpi PERTAMA, monitor kedua 192 dpi; DPI dipilih per monitor (jangkar / `pt`),
     /// bukan monitor pertama atau primer.
     #[test]
     fn motion_dpi_is_taken_from_the_monitor_under_anchor_or_pt() {
@@ -1565,7 +1565,7 @@ mod tests {
         c.seed_mods(0); // modifier Local dibersihkan, yang Captured (ditelan) tidak disentuh
     }
 
-    /// K-10: `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
+    /// `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
     #[test]
     fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
         let (tx, rx) = sync_channel(1);

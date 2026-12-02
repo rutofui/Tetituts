@@ -1,4 +1,4 @@
-// Tes panel layout (WS-51): segmen digambar hanya dari backend, untuk setiap fixtures/layout/*.json.
+// Tes panel layout: segmen digambar hanya dari backend, untuk setiap fixtures/layout/*.json.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -287,7 +287,7 @@ test("tata letak kosong: perangkat terdeteksi bisa ditempatkan dan disimpan", as
   m.panel.unmount();
 });
 
-// --- Perbaikan 1 (review WS-51): balapan pratinjau, susunan aktif, sibuk, fokus ---
+// --- Perbaikan 1: balapan pratinjau, susunan aktif, sibuk, fokus ---
 const B = "b".repeat(64);
 const up = (m) => key(card(m.root, "self", "a"), "ArrowUp");
 const emitPreview = (m, req, routes) => m.ipc.emit(m.ipc.EVENTS.layout_preview, { type: "layout_preview", req, routes, conflicts: [] });

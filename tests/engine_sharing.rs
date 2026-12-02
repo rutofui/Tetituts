@@ -1,4 +1,4 @@
-//! Tes integrasi berbagi (WS-31): tiga engine nyata di loopback, A = hub/pengendali,
+//! Tes integrasi berbagi: tiga engine nyata di loopback, A = hub/pengendali,
 //! B dan C = tujuan yang HANYA dipasangkan dengan A (lewat `TcpRelay` di depan B dan C).
 //! Kait berbagi produksi dipasang lewat `PeerOpts::sharing()`.
 //!
@@ -245,7 +245,7 @@ fn names(dir: &Path) -> Vec<String> {
         .map(|rd| {
             rd.filter_map(Result::ok)
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                // buku catatan staging per instans (K-2) bukan berkas pengguna
+                // buku catatan staging per instans bukan berkas pengguna
                 .filter(|n| !n.starts_with(".tetituts-staging-"))
                 .collect()
         })
@@ -263,7 +263,7 @@ fn leftovers(root: &Path) -> Vec<PathBuf> {
         for e in rd.filter_map(Result::ok) {
             let p = e.path();
             let name = e.file_name().to_string_lossy().into_owned();
-            // `.tetituts-staging-<id>` = buku catatan staging per instans (K-2), bukan sisa.
+            // `.tetituts-staging-<id>` = buku catatan staging per instans, bukan sisa.
             if name.starts_with(".tetituts-") && !name.starts_with(".tetituts-staging-") {
                 out.push(p.clone());
             }
@@ -987,7 +987,7 @@ fn clipboard_file_copied_on_hub_reaches_target_cache_and_becomes_ready_to_paste(
 /// Mulai unduhan clipboard-file lambat ke B dan tunggu sampai berjalan.
 fn start_slow_clipboard_download() -> (Rig, PathBuf) {
     // Salinan lokal B dibuat DULU dan diumumkan ke hub; salinan berkas di hub datang
-    // kemudian sehingga `latest` hub = berkas hub (D-12). Bila urutannya terbalik,
+    // kemudian sehingga `latest` hub = berkas hub. Bila urutannya terbalik,
     // `latest` = teks B dan hub tidak menawarkan apa pun ke B (bukan galat kait).
     let r = Rig::new();
     r.b.clipboard.external_set_text("lokal lama di B");
@@ -1174,7 +1174,7 @@ fn one_gib_transfer_hash_matches_source() {
     assert_clean(&r.b);
 }
 
-// ------------------------------------------------------------------ perbaikan 1 (review WS-31)
+// ------------------------------------------------------------------ perbaikan 1
 
 /// B-1: relay yang konfliknya dijawab > 30 s tidak boleh dibunuh pengawas `DATA_WAIT`.
 /// C-6 (review akhir): hub memakai `ManualClock`; 32 s dimajukan bertahap (bukan tidur

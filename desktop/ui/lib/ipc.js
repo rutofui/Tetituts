@@ -1,4 +1,4 @@
-// Satu-satunya modul yang boleh menyentuh globalThis.__TAURI__ (kontrak K-5).
+// Satu-satunya modul yang boleh menyentuh globalThis.__TAURI__.
 //
 // Kontrak: invoke(cmd, args) -> Promise; listen(event, handler) -> () => void (sinkron);
 //          useFake({ state, handlers }).

@@ -1,7 +1,7 @@
 //! Sinkronisasi clipboard antarperangkat (K-2 `Clip*`, K-3 `ports::ClipboardBackend`, D-12).
 //!
 //! Modul ini murni: tanpa I/O, tanpa thread, tanpa jam dinding (waktu masuk lewat
-//! [`Env::now`]). Engine (WS-31) memanggil metode [`ClipSync`] dari kait dan
+//! [`Env::now`]). Engine memanggil metode [`ClipSync`] dari kait dan
 //! menjalankan [`Output`] yang dikembalikan (kirim pesan, baca/tulis clipboard OS,
 //! transfer berkas). Hasil operasi OS dikembalikan lewat `on_local_read`,
 //! `publish_result`, `files_offered` dan `files_ready`.
@@ -3083,7 +3083,7 @@ mod tests {
         assert!(dump.iter().any(|l| l.contains("bytes")));
     }
 
-    // ---- Perbaikan 2: penarikan tulisan (N-1, n-5, n-6), langsung pada ClipSync
+    // ---- Perbaikan 2: penarikan tulisan, langsung pada ClipSync
 
     const HUB_ID: DeviceId = [1; 32];
 

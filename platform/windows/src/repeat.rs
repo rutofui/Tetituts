@@ -1,16 +1,15 @@
-//! Pengulangan tuts di tujuan (D-10): mesin status murni. Tuts yang ditahan diulang oleh adaptor
+//! Pengulangan tuts di tujuan: mesin status murni. Tuts yang ditahan diulang oleh adaptor
 //! tujuan dengan jeda dan laju OS tujuan, berhenti pada `Up`, pembersihan lease, atau galat.
 //! Tidak digerbangi `cfg`; tesnya jalan di host mana pun. Hanya tuts yang paling akhir ditekan yang
 //! diulang (seperti keyboard fisik); melepas tuts aktif menghentikan pengulangan.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01):
+//! KONSTRUKTOR BEKU:
 //! `RepeatTiming { pub delay: Duration, pub interval: Duration }`,
 //! `repeat::system_timing() -> io::Result<RepeatTiming>` (Windows: dari SPI; lainnya Unsupported),
 //! `Repeater::new(timing: RepeatTiming) -> Repeater` dengan `press(&mut self, usage: u16, now: Instant)`,
 //! `release(&mut self, usage: u16)`, `cancel_all(&mut self)`, `due(&mut self, now: Instant) -> Option<u16>`.
-//! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
-//! WS-70: `system_timing` membaca `SPI_GETKEYBOARDDELAY/SPEED` (hanya Windows; host lain `Unsupported`),
+//! `system_timing` membaca `SPI_GETKEYBOARDDELAY/SPEED` (hanya Windows; host lain `Unsupported`),
 //! konversinya murni di `timing_from_spi`. `Driver` (aditif; pola `platform/macos/src/repeat.rs`) =
 //! utas pengulang milik `inject::Sink`: `press`/`release`/`cancel_all` dari utas mana pun, utas
 //! internal memanggil `poster(usage)` untuk tiap ulangan SAAT memegang kunci status, jadi `release`

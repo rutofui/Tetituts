@@ -20,8 +20,8 @@ mod system_permissions {
             );
         }
         assert_eq!(a.local_network, PermState::Unknown);
-        // K-31 (WS-80): diisi dari +[CBManager authorization]; nilainya bergantung mesin, tetapi
-        // CBManager selalu ada di macOS ≥ 10.15 sehingga tidak boleh Unknown/NotApplicable (C-3).
+        // diisi dari +[CBManager authorization]; nilainya bergantung mesin, tetapi
+        // CBManager selalu ada di macOS ≥ 10.15 sehingga tidak boleh Unknown/NotApplicable.
         assert!(
             !matches!(a.bluetooth, PermState::Unknown | PermState::NotApplicable),
             "{:?}",

@@ -1,6 +1,6 @@
 //! Pembekuan kursor lokal saat mengendalikan perangkat lain (XFixes sembunyikan, WarpPointer).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::cursor::CursorGuard::freeze() -> io::Result<CursorGuard>`;
+//! KONSTRUKTOR BEKU: `x11::cursor::CursorGuard::freeze() -> io::Result<CursorGuard>`;
 //! `CursorGuard::hide(&mut self) -> io::Result<()>`; `CursorGuard::warp(&self, x: f64, y: f64) -> io::Result<()>`;
 //! `impl Drop` (pulihkan visibilitas); `x11::cursor::position() -> io::Result<(f64, f64)>`.
 //! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak. Tambahan

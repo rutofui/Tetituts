@@ -1,4 +1,4 @@
-//! Paket platform Windows (K-8, WS-01). Modul murni (`keymap`, `scroll`, `monitor_layout`, `repeat`)
+//! Paket platform Windows. Modul murni (`keymap`, `scroll`, `monitor_layout`, `repeat`)
 //! tidak digerbangi `cfg` agar tesnya berjalan di host mana pun; `chord_state` (keputusan capture)
 //! juga murni. `clipboard`, `permissions`, `power`, `session` digerbangi `cfg(any(windows, test))`:
 //! bagian murninya (logika) dites di host, bagian FFI-nya `cfg(windows)` di dalam berkas. `capture`,
@@ -173,7 +173,7 @@ pub fn adapters(_opts: &AdapterOpts) -> io::Result<Adapters> {
     Ok(zero::all())
 }
 
-/// Komponen nol (K-8): kemampuan kosong, tanpa efek. Dipakai `adapters()` sebagai cadangan dan dites.
+/// Komponen nol: kemampuan kosong, tanpa efek. Dipakai `adapters()` sebagai cadangan dan dites.
 mod zero {
     use std::io;
     use std::path::PathBuf;

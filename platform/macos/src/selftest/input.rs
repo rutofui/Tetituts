@@ -217,7 +217,7 @@ fn scroll_caps(caps: &[Captured]) -> (i64, i64) {
 }
 
 // Penilaian aksi `capture` (dipakai aksi nyata DAN tes murni terhadap `capture::simulate`).
-// Dalam Observe capture SENGAJA tidak melihat tuts (D-20): bukti hidup = `Pointer`.
+// Dalam Observe capture SENGAJA tidak melihat tuts: bukti hidup = `Pointer`.
 
 /// Capture Observe masih hidup: gerak mouse tanpa tag menjadi `Pointer`.
 fn judge_alive(caps: &[Captured]) -> Result<(), Fail> {
@@ -1087,7 +1087,7 @@ fn enter_suppress(ui: &Ui) -> Result<(), Fail> {
 
 /// Input lokal harus hidup: tuts sintetis tanpa tag ('b') sampai ke jendela dan, bila `cap`,
 /// capture (Observe) masih hidup, dibuktikan `Pointer` dari gerak mouse tanpa tag. Observe
-/// sengaja tidak melihat tuts (D-20), jadi tuts tidak dinilai di capture. Gerak kecil (+2 px)
+/// sengaja tidak melihat tuts, jadi tuts tidak dinilai di capture. Gerak kecil (+2 px)
 /// dari posisi kursor sekarang, lalu kursor dikembalikan ke tengah jendela.
 fn local_input_ok(ui: &mut Ui, cap: bool) -> Result<(), Fail> {
     ui.guard(true)?;
@@ -1280,7 +1280,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         check(ok, || {
             "chord Ctrl+Option+Shift+Escape tidak terdeteksi di Suppress".into()
         })?;
-        // Up tuts chord segera (selagi tap ekor <= CHORD_TAIL 3 s aktif): ditelan (K-3),
+        // Up tuts chord segera (selagi tap ekor <= CHORD_TAIL 3 s aktif): ditelan,
         // tidak sampai ke jendela lokal. Tuts lain lewat tap ekor dikunci tes `Decoder`.
         let m2 = ui.mark();
         post_key(0x29, false, mods, false)?;
@@ -1649,7 +1649,7 @@ mod input_tests {
         assert!(has_chord(&caps) && !has_chord(&caps[..3]));
     }
 
-    // ---- penilaian aksi `capture` terhadap `capture::simulate` (M-1): event tiruan memakai
+    // ---- penilaian aksi `capture` terhadap `capture::simulate`: event tiruan memakai
     // bidang yang sama dengan yang diset `post_key`/`post_mouse_moved`/`post_scroll`.
 
     use crate::capture::{simulate, FakeEvent};
@@ -1698,7 +1698,7 @@ mod input_tests {
 
     #[test]
     fn input_judge_local_input_alive_uses_pointer_not_keys_in_observe() {
-        // local_input_ok: keyDown 'b' + gerak tanpa tag. Observe tidak melihat tuts (D-20).
+        // local_input_ok: keyDown 'b' + gerak tanpa tag. Observe tidak melihat tuts.
         let both = [
             key_ev(0x05, true, false),
             key_ev(0x05, false, false),

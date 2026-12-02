@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-10 (G-1): pasangan `Connection` dalam memori di atas
+//! Pembantu tes milik WS-10: pasangan `Connection` dalam memori di atas
 //! `BlockingDuplex` (lewat `duplex_pair`), dengan jabat tangan TLS asli
 //! (`accept_any` / `connect_trusted`). Hanya ada dengan fitur `net`.
 #![cfg(feature = "net")]

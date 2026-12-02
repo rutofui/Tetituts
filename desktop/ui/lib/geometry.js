@@ -1,4 +1,4 @@
-// Geometri murni editor tata letak (WS-51): benturan, snap visual, model tampilan.
+// Geometri murni editor tata letak: benturan, snap visual, model tampilan.
 // Tanpa DOM, tanpa impor, tanpa kontak/rute antar-perangkat (rute selalu dari backend).
 // Persegi = { x, y, w, h }; monitor editor = { device, id, x, y, w, h }. Tepi bersentuhan BUKAN tumpang tindih.
 

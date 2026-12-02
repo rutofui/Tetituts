@@ -1,13 +1,13 @@
 //! Daftar monitor macOS (`MonitorProvider`) lewat CoreGraphics (tanpa NSScreen/thread utama).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
+//! KONSTRUKTOR BEKU: `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! `monitors()`: tampilan AKTIF yang bukan cermin sekunder (`CGDisplayMirrorsDisplay == 0`);
 //! `id` = `display::uuid_for` (UUID 36 huruf besar; tampilan tanpa UUID dilewati); `x,y,w,h` =
 //! `CGDisplayBounds` (titik logis, koordinat global, asal = pojok kiri atas layar utama);
 //! `scale_milli` = 1000 x lebar piksel / lebar titik mode tampilan (cadangan 1000, minimum 1000);
-//! `primary` = `CGMainDisplayID`. Urutan resmi (K-8; provider satu-satunya sumber urutan):
+//! `primary` = `CGMainDisplayID`. Urutan resmi (provider satu-satunya sumber urutan):
 //! utama dulu, lalu `(x, y, id)` ([`sort_monitors`]). Aman dari thread mana pun.
 //!
 //! `watch`: thread latar yang mengirim `()` saat daftar berubah. Dua pemicu:
@@ -128,7 +128,7 @@ fn display_scale_milli(id: u32) -> u32 {
     scale_milli(px, pt)
 }
 
-/// Urutan resmi (K-8): utama dulu, lalu `(x, y, id)` (murni).
+/// Urutan resmi: utama dulu, lalu `(x, y, id)` (murni).
 pub fn sort_monitors(list: &mut [MonitorInfo]) {
     list.sort_by(|a, b| {
         b.primary

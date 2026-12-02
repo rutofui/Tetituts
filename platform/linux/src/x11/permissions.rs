@@ -4,8 +4,7 @@
 //! `NotApplicable`, `bluetooth` = `Unknown` (seperti Windows). `request`: tiga izin input tidak punya
 //! dialog (kembali `Ok`, seperti Windows); sisanya `Unsupported`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::permissions::Os::new() -> io::Result<Os>`  (impl `OsPermissions`)
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `x11::permissions::Os::new() -> io::Result<Os>`  (impl `OsPermissions`)
 
 use std::io;
 use tetituts::ports::{OsPermissions, PermKind, PermState, PermStatus};

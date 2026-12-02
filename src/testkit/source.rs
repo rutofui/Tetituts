@@ -374,7 +374,7 @@ impl SourceHandle {
     }
 
     /// Chord yang berlaku: terakhir diterima sejak `start` terakhir, atau
-    /// `Chord::default()` (K-3; setelah `start` ulang kembali ke bawaan).
+    /// `Chord::default()` (setelah `start` ulang kembali ke bawaan).
     pub fn current_chord(&self) -> Chord {
         lock(&self.shared)
             .chords

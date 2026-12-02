@@ -35,7 +35,7 @@ check_binary() { # check_binary <binary> <label> <modes...>
   if [[ ! -f "$b" || ! -x "$b" ]]; then fail "$l: binary missing or not executable: $b"; return; fi
 
   # (b)+(c) hook names absent from the binary (the GUI is not launched, so this is the proof that K-9 is inert).
-  # Fail closed (N-1): a failing strings (xcrun shim without CLT/licence) or one that does not show the
+  # Fail closed: a failing strings (xcrun shim without CLT/licence) or one that does not show the
   # always-embedded asset key /index.html proves nothing, so the binary is never executed.
   strs="$work/strings.txt"
   if ! strings -a "$b" >"$strs" 2>/dev/null || ! grep -qF '/index.html' "$strs"; then
@@ -122,7 +122,7 @@ else
   echo "SKIP: control (set TETITUTS_DEVHOOKS_BIN to a binary built with --features dev-hooks)"
 fi
 
-# --- control: a failing strings must not lead to execution (N-1) ---
+# --- control: a failing strings must not lead to execution ---
 # Harmless fake "binary" that only records being run; it carries hook names a working strings would see.
 fake="$work/fake-bin"; ranlog="$work/fake-ran.log"
 printf '#!/bin/bash\n# dev_fixtures TETITUTS_SINK /index.html\necho "EXECUTED $*" >>%q\nexit 2\n' "$ranlog" >"$fake"; chmod +x "$fake"

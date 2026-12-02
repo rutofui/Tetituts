@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-11 (G-1): nonce deterministik dan sertifikat palsu
+//! Pembantu tes milik WS-11: nonce deterministik dan sertifikat palsu
 //! untuk mesin status pairing (`pair_sas`, `pairing`). Hanya dengan fitur `net`.
 #![cfg(feature = "net")]
 

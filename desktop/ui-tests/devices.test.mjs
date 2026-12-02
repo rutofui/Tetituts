@@ -403,7 +403,7 @@ test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", a
   } finally { delete Element.prototype.focus; mock.timers.reset(); }
 });
 
-// ---- perbaikan putaran 1 (review-WS-50): M-1/M-2/M-3, m-5/m-6/m-7, n-9/n-11
+// ---- perbaikan putaran 1: M-1/M-2/M-3, m-5/m-6/m-7, n-9/n-11
 // Harness tidak punya closest/focus/Tab: pasang di prototipe selama satu tes.
 async function withDom(fn) {
   const focused = [];
@@ -660,7 +660,7 @@ test("n-11: teks yang terlihat tidak memuat kata 'pairing'", async () => {
   assert.equal(q(w, '[id="dev-h-win"]').textContent, "Pemasangan masuk");
 });
 
-// ---- perbaikan putaran 2 (review-WS-50-ulang-1): M-N1, M-N2, m-N3
+// ---- perbaikan putaran 2: M-N1, M-N2, m-N3
 test("M-N1: section tersembunyi, fokus di panel lain: Escape tidak menolak pemasangan", async () => {
   const m = await open();
   m.ipc.emit(PAIRING, prompt());

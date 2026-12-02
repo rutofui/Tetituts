@@ -1,4 +1,4 @@
-//! Aktor engine (K-4) mengoordinasikan koneksi, pemasangan, kendali, dan
+//! Aktor engine mengoordinasikan koneksi, pemasangan, kendali, dan
 //! penemuan perangkat. Antarmuka perintah dan event ada di [`api`].
 //!
 //! # Model thread dan aliran event
@@ -38,7 +38,7 @@
 //! `net.rs`: soket, `RouteBook`, penemuan, link pairing.
 //!
 //! Entri `peers.json` yang rusak dibuang satu per satu dengan `Notice` (K30-21).
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code)] // bidang payload yang hanya dibaca lewat Debug
 
 pub mod api;
 pub mod control;
@@ -115,7 +115,7 @@ pub(crate) mod notice {
     pub const IDENTIFY: &str = "identify";
     /// Saluran kendali macet (Overflow) sehingga lease diakhiri.
     pub const LINK_STALLED: &str = "tautan_macet";
-    /// Alamat Manual peer sudah penuh (8); alamat baru tidak ditambahkan (WS-53).
+    /// Alamat Manual peer sudah penuh (8); alamat baru tidak ditambahkan.
     pub const MANUAL_FULL: &str = "alamat_manual_penuh";
 }
 
@@ -125,7 +125,7 @@ pub(crate) mod err {
     pub const OFFLINE: &str = "peer_offline";
     /// Pendengar gagal diikat.
     pub const LISTEN: &str = "listen_gagal";
-    /// Alamat Manual ke-9 untuk satu peer ditolak (WS-53; kode K-4).
+    /// Alamat Manual ke-9 untuk satu peer ditolak (kode K-4).
     pub const MANUAL_FULL: &str = super::api::codes::MANUAL_FULL;
 }
 
@@ -176,9 +176,11 @@ impl EngineClock for SystemClock {
 }
 
 /// Epoch jam dinding tiruan untuk `ManualClock` (jam manual tidak punya jam dinding).
+#[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub const MANUAL_CLOCK_EPOCH_MS: u64 = 1_800_000_000_000;
 
+#[cfg(any(test, feature = "testkit"))]
 impl EngineClock for crate::testkit::ManualClock {
     fn now(&self) -> Instant {
         crate::testkit::ManualClock::now(self)
@@ -199,7 +201,7 @@ impl EngineClock for crate::testkit::ManualClock {
 pub struct EngineEnv {
     pub clock: Arc<dyn EngineClock>,
     pub net: NetTuning,
-    /// Ganti kait berbagi (tes merekam panggilan kait; WS-31 mengganti `NoopHooks`).
+    /// Ganti kait berbagi (tes merekam panggilan kait).
     pub hooks: Option<Box<dyn SharingHooks>>,
     /// Jeda grant setelah `TakeOver` (`control::TAKEOVER_PAUSE`).
     pub takeover_pause: Duration,
@@ -216,7 +218,7 @@ impl Default for EngineEnv {
     }
 }
 
-/// Menjalankan engine (K-4). Lihat [`start_with`].
+/// Menjalankan engine. Lihat [`start_with`].
 pub fn start(
     cfg: EngineConfig,
     identity: Identity,
@@ -453,7 +455,7 @@ fn build(
 
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let os_status = permissions.status();
-    // T1: produksi memasang kait berbagi WS-31 (tes tetap boleh mengganti lewat env).
+    // T1: produksi memasang kait berbagi (tes tetap boleh mengganti lewat env).
     let sharing = true;
     let hooks = env
         .hooks
@@ -623,7 +625,7 @@ impl SessionHost for Wiring {
 
 // ------------------------------------------------------------------ snapshot <= 10 Hz
 
-/// Selang minimum antar `EngineEvent::State` (K-4: <= 10 Hz).
+/// Selang minimum antar `EngineEvent::State` (<= 10 Hz).
 pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Penahan laju snapshot: tandai kotor di tiap perubahan, terbitkan paling cepat
@@ -702,7 +704,7 @@ pub(crate) struct PeerEntry {
     /// `Hello` terakhir (tampilan caps/monitor/label tetap ada saat offline).
     pub last_hello: Option<HelloInfo>,
     pub last_error: Option<String>,
-    /// Sejak kapan entri `pending` (D-08: kedaluwarsa 10 menit, waktu `EngineClock`).
+    /// Sejak kapan entri `pending` (kedaluwarsa 10 menit, waktu `EngineClock`).
     pub pending_since: Option<Instant>,
     /// `Roster` terakhir yang kita kirim ke peer ini (hub; hindari kiriman ganda).
     pub roster_sent: Option<Vec<RosterView>>,
@@ -715,7 +717,7 @@ pub(crate) struct BroadcastInfo {
     pub evicted: Vec<DeviceId>,
 }
 
-/// Kedaluwarsa entri `pending` (D-08).
+/// Kedaluwarsa entri `pending`.
 pub(crate) const PENDING_TTL: Duration = Duration::from_secs(600);
 /// Selang polling `OsPermissions::status` untuk `AppState.os_permissions`.
 pub(crate) const OS_PERM_POLL: Duration = Duration::from_secs(2);
@@ -748,7 +750,7 @@ pub(crate) struct Core {
     pub _session: Box<dyn SessionWatch>,
     pub permissions: Box<dyn OsPermissions>,
     pub power: Box<dyn PowerHint>,
-    /// Penjaga aktivitas OS (D-17): dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
+    /// Penjaga aktivitas OS: dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
     pub power_guard: Option<Box<dyn Send>>,
     pub local_monitors: Vec<crate::proto::MonitorInfo>,
     pub local_addresses: Vec<String>,
@@ -767,7 +769,7 @@ pub(crate) struct Core {
     pub jobs_tx: mpsc::Sender<Box<dyn Any + Send>>,
     pub jobs_rx: mpsc::Receiver<Box<dyn Any + Send>>,
     pub last_os_poll: Option<Instant>,
-    /// Probe Tailscale otomatis berikutnya (C-1); `None` = segera (saat start).
+    /// Probe Tailscale otomatis berikutnya; `None` = segera (saat start).
     pub ts_next: Option<Instant>,
     /// Probe berturut-turut yang tidak `Running` (backoff selang probe otomatis).
     pub ts_misses: u32,
@@ -799,34 +801,7 @@ pub(crate) struct Engine {
     pub rx: Receiver<Ev>,
 }
 
-/// Kait bawaan sampai WS-31: tidak melakukan apa-apa; koneksi data ditutup.
-pub(crate) struct NoopHooks;
-
-impl SharingHooks for NoopHooks {
-    fn on_message(&mut self, _cx: &mut HookCtx<'_>, _peer: DeviceId, _msg: &Message) {}
-    fn on_command(&mut self, _cx: &mut HookCtx<'_>, _cmd: &EngineCommand) {}
-    fn on_focus_changed(&mut self, _cx: &mut HookCtx<'_>, _old: FocusView, _new: FocusView) {}
-    fn on_target_lease_changed(
-        &mut self,
-        _cx: &mut HookCtx<'_>,
-        _active: Option<(DeviceId, LeasePurpose)>,
-    ) {
-    }
-    fn on_peer_gone(&mut self, _cx: &mut HookCtx<'_>, _peer: DeviceId) {}
-    fn on_data_connection(
-        &mut self,
-        _cx: &mut HookCtx<'_>,
-        _peer: DeviceId,
-        _offer: OfferId,
-        _conn: crate::transport::Connection,
-    ) {
-        // Drop menutup koneksi.
-    }
-    fn on_job(&mut self, _cx: &mut HookCtx<'_>, _job: Box<dyn Any + Send>) {}
-    fn tick(&mut self, _cx: &mut HookCtx<'_>, _now: Instant) {}
-}
-
-/// Sisi engine dari `HookCtx` (K-4). Meminjam `Core` selama satu panggilan kait.
+/// Sisi engine dari `HookCtx`. Meminjam `Core` selama satu panggilan kait.
 /// Aturan: `send` -> `LiveSession.mux.send_msg` (hanya sesi `exposed`; selain itu
 /// `Err(Closed)`); `data_dialer` `Some` HANYA bila `dialer_is_local` (predikat arah,
 /// B-1) -> `net.data_dialer`; `binding` = `mux.binding()`; `route_class` =
@@ -1011,6 +986,7 @@ pub(crate) fn compute_caps(
 
 /// Sisa umur `pending` (detik) berdasarkan `added_at` (detik epoch) dan jam dinding;
 /// dipakai saat start agar restart tidak memperpanjang 10 menit.
+#[cfg(test)]
 pub(crate) fn pending_age(added_at_secs: u64, now_secs: u64) -> Duration {
     Duration::from_secs(now_secs.saturating_sub(added_at_secs))
 }
@@ -1438,7 +1414,7 @@ impl Engine {
             .peers
             .iter()
             .filter_map(|(id, e)| {
-                let live = e.live.as_ref().filter(|l| l.exposed)?;
+                e.live.as_ref().filter(|l| l.exposed)?;
                 Some((*id, e.last_hello.clone()?))
             })
             .collect()
@@ -1753,7 +1729,7 @@ impl Engine {
         make_controller: bool,
     ) -> Result<Reply, EngineError> {
         let now = self.now();
-        // Alamat Manual ke-9 ditolak, bukan mengusir yang lama (WS-53): pairing
+        // Alamat Manual ke-9 ditolak, bukan mengusir yang lama: pairing
         // dibatalkan lewat jalur penolakan biasa lalu perintah ini gagal.
         let full = accept
             && match (
@@ -2295,14 +2271,14 @@ impl Engine {
         if let Some(o) = &old {
             tp.options = o.options;
             tp.addresses = o.addresses.clone();
-            // C-7: pairing ulang peer yang sudah terkonfirmasi tidak turun ke `pending`
+            // pairing ulang peer yang sudah terkonfirmasi tidak turun ke `pending`
             // (dengan `added_at` lama entri itu langsung kedaluwarsa setelah restart).
             tp.pending &= o.pending;
             if !tp.pending {
                 tp.added_at = o.added_at;
             }
         }
-        // R-5: `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
+        // `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
         let routes_before = self.core.net.checkpoint_routes();
         if let (true, Some(target)) = (p.initiator, &p.dialed) {
             let have = self.core.net.persisted_addresses(id);
@@ -2323,7 +2299,7 @@ impl Engine {
         let pending = tp.pending;
         self.core.trust.insert(tp);
         // D-08 "disimpan atomik bersama entri kepercayaan": bila peran pengendali yang
-        // dipilih di dialog gagal disimpan, entri kepercayaan juga dibatalkan (C-7).
+        // dipilih di dialog gagal disimpan, entri kepercayaan juga dibatalkan.
         let mut peers_saved = false;
         let saved = self
             .persist_peers()
@@ -2371,7 +2347,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Hapus entri `pending` (D-08): ditolak `unknown_ca` atau kedaluwarsa 10 menit.
+    /// Hapus entri `pending`: ditolak `unknown_ca` atau kedaluwarsa 10 menit.
     fn remove_pending(&mut self, peer: DeviceId, message: &str) {
         let Some(tp) = self.core.trust.get(&peer) else {
             return;
@@ -2492,7 +2468,7 @@ impl Engine {
         }
     }
 
-    /// Putusan duplikat D-06 untuk koneksi baru. `true` = koneksi baru dipertahankan
+    /// Putusan duplikat untuk koneksi baru. `true` = koneksi baru dipertahankan
     /// (yang lama sudah ditutup); `false` = koneksi baru harus ditolak.
     fn resolve_duplicate(&mut self, peer: DeviceId, new_dialer_is_local: bool) -> bool {
         let Some(existing) = self
@@ -2835,7 +2811,7 @@ impl Engine {
             e.dial.backoff.reset();
             (live.mux.clone(), live.class)
         };
-        // Koneksi kendali berhasil = pairing terkonfirmasi (D-08).
+        // Koneksi kendali berhasil = pairing terkonfirmasi.
         let mut changed = false;
         if self.core.trust.get(&peer).is_some_and(|t| t.pending) {
             let _ = self.core.trust.update(&peer, |p| p.pending = false);
@@ -3072,10 +3048,7 @@ impl Engine {
                 self.dirty();
             }
             CtlEvent::LeaseOutcome {
-                peer,
-                gen,
-                req,
-                outcome,
+                peer, gen, outcome, ..
             } => {
                 let current = self
                     .core
@@ -3339,7 +3312,7 @@ impl Engine {
         }
     }
 
-    /// Probe Tailscale otomatis (C-1, D-14): saat start lalu tiap `tailscale_auto`; selang
+    /// Probe Tailscale otomatis: saat start lalu tiap `tailscale_auto`; selang
     /// digandakan (maks x16) selama Tailscale tidak `Running` (CLI tidak ada, mati, belum masuk).
     /// Jadwal pasti dihitung saat hasil tiba (`NetEvent::Tailscale`); di sini jadwal sementara
     /// agar probe yang tidak pernah menjawab tidak diulang tiap tick.
@@ -3542,7 +3515,7 @@ impl Engine {
         self.core.snapshot.emitted(now);
     }
 
-    /// Pasang/lepas power guard menurut keadaan (D-17).
+    /// Pasang/lepas power guard menurut keadaan.
     fn update_power_guard(&mut self) {
         let want = self.core.peers.values().any(|e| e.live.is_some())
             || self.core.incoming.is_some()
@@ -3889,7 +3862,7 @@ mod tests {
         assert!(!manual_full(&have, &target), "7 alamat: masih muat");
     }
 
-    /// R-5 (C-6): simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
+    /// simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
     /// baru (old=None) maupun peer yang sudah dipercaya (old=Some).
     #[test]
     fn failed_pairing_save_restores_manual_addresses() {

@@ -1,13 +1,13 @@
 //! Pemeriksaan dan permintaan izin macOS (TCC).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `permissions::Os::new() -> io::Result<Os>` (impl `OsPermissions`).
+//! KONSTRUKTOR BEKU: `permissions::Os::new() -> io::Result<Os>` (impl `OsPermissions`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! `status()`: `post_events` = `CGPreflightPostEventAccess`, `listen_events` = `CGPreflightListenEventAccess`,
 //! `accessibility` = `AXIsProcessTrusted` (Granted/Denied; preflight macOS tidak membedakan NotDetermined);
 //! `local_network` = `Unknown`; `bluetooth` = `+[CBManager authorization]` (properti kelas macOS 10.15+,
 //! TIDAK memicu dialog): 0 -> `NotDetermined`, 1 (restricted)/2 -> `Denied`, 3 -> `Granted`, lainnya
-//! atau kelas tak ada -> `Unknown` (K-31).
+//! atau kelas tak ada -> `Unknown`.
 //! `pasteboard` = `NSPasteboard.generalPasteboard.accessBehavior` (membacanya TIDAK memicu dialog;
 //! rincian/WS-21-A-privasi-pasteboard.md): `Default`/`Ask` -> `NotDetermined` (belum pernah/selalu
 //! bertanya; pengguna harus memilih "Izinkan" di Pengaturan), `AlwaysAllow` -> `Granted`,
@@ -271,7 +271,7 @@ mod tests {
         }
         assert_eq!(s.local_network, PermState::Unknown);
         // Nilai bergantung pada TCC mesin; yang dijamin: CBManager ada (macOS ≥ 10.15, minimum
-        // bundel 11.0) sehingga nilainya terbaca, bukan Unknown/NotApplicable, tanpa dialog (C-3).
+        // bundel 11.0) sehingga nilainya terbaca, bukan Unknown/NotApplicable, tanpa dialog.
         assert!(
             !matches!(s.bluetooth, PermState::Unknown | PermState::NotApplicable),
             "{:?}",

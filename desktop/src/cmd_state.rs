@@ -1,6 +1,6 @@
-//! Perintah status aplikasi dan izin OS (K-5): app_state, set_listening, set_controller, os_permissions_status, os_permissions_request.
+//! Perintah status aplikasi dan izin OS: app_state, set_listening, set_controller, os_permissions_status, os_permissions_request.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan). Tiap perintah memakai
+//! Perintah. Tiap perintah memakai
 //! `tauri::State<'_, Rt>` (`app_rt.rs`) dan diteruskan ke engine lewat `Rt::call`;
 //! perintah yang memanggil engine memakai `#[tauri::command(async)]` agar tidak
 //! memblokir thread utama. Berkas ini juga memegang pembantu bersama `cmd_*.rs`
@@ -22,11 +22,11 @@ use tetituts::engine::api::{codes, EngineCommand, EngineError, Reply, SupportCel
 use tetituts::ports::{OsPermissions, PermKind};
 use tetituts::proto::Os;
 
-/// Matriks dukungan yang disematkan ke biner (K-7). Diteruskan ke
+/// Matriks dukungan yang disematkan ke biner. Diteruskan ke
 /// `EngineConfig.support` lewat [`support_matrix`] (`runtime.rs`).
 pub const SUPPORT_MATRIX_JSON: &str = include_str!("../support-matrix.json");
 
-/// Nilai `os` yang sah di `support-matrix.json` (KONTRAK WS-02, papan):
+/// Nilai `os` yang sah di `support-matrix.json`:
 /// `macos`, `windows`, `linux` = nama serde `proto::Os` apa adanya (Linux = sesi X11,
 /// backend Linux v1), ditambah `linux_wayland` untuk sesi Wayland (eksperimental).
 #[allow(dead_code)]
@@ -50,7 +50,7 @@ pub const MATRIX_FEATURES: [(&str, &str); 8] = [
 #[allow(dead_code)]
 pub const MATRIX_ROUTES: [&str; 3] = ["lan", "tailscale", "ble"];
 
-/// Kunci `os` matriks untuk sebuah perangkat (KONTRAK WS-02): `Os` apa adanya,
+/// Kunci `os` matriks untuk sebuah perangkat: `Os` apa adanya,
 /// kecuali `Os::Linux` dengan sesi Wayland → `linux_wayland`. Untuk peer yang sesinya
 /// tidak diketahui, panggil dengan `wayland_session = false` (sel `linux`).
 #[allow(dead_code)]
@@ -101,7 +101,7 @@ impl MatrixEntry {
     }
 }
 
-/// `SupportCell.status` untuk sel yang fiturnya tidak dikompilasi di build ini (C-4).
+/// `SupportCell.status` untuk sel yang fiturnya tidak dikompilasi di build ini.
 pub const STATUS_NOT_IN_BUILD: &str = "tidak-ada-di-build";
 
 /// Mengurai [`SUPPORT_MATRIX_JSON`] ke entri dua bidang.
@@ -116,7 +116,7 @@ pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
     Ok(support_entries()?
         .into_iter()
         .map(|e| {
-            // C-4: rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
+            // rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
             // sakelar `experimental.ble` dan menulis "Tidak disertakan di build ini".
             let status = if e.route == "ble" && !cfg!(feature = "ble") {
                 STATUS_NOT_IN_BUILD.to_owned()
@@ -211,7 +211,7 @@ pub fn set_controller(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineEr
 
 /// Status izin OS terkini. Bila berbeda dari `last_state.os_permissions`, state
 /// diubah atomik lalu diterbitkan (`Rt::patch_state`) agar semua panel
-/// konsisten (review WS-50 n-10).
+/// konsisten.
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn os_permissions_status(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     let status = rt.perms.status();
@@ -460,7 +460,7 @@ mod tests {
             // "belum terverifikasi" untuk semua sel.
             assert_eq!(e.gate_status, "menunggu-gerbang", "{e:?}");
             // drag_native: WS-75 BERHENTI (Q-9 b), tak ada kode di OS mana pun. Adaptor yang
-            // aplikasinya belum pernah dibangun diteruskan apa adanya (C-2); selain itu
+            // aplikasinya belum pernah dibangun diteruskan apa adanya; selain itu
             // `menunggu-gerbang`.
             let drag = e.feature == "drag_native";
             assert_eq!(e.code_status == "belum dikerjakan", drag, "{e:?}");
@@ -554,7 +554,7 @@ mod tests {
             (Os::Windows, "windows"),
             (Os::Linux, "linux"),
         ] {
-            // Nama serde Os (K-4) = kunci matriks, sehingga `me.os`/`peer.os` langsung cocok.
+            // Nama serde Os = kunci matriks, sehingga `me.os`/`peer.os` langsung cocok.
             assert_eq!(serde_json::to_value(os).unwrap(), serde_json::json!(name));
             assert_eq!(matrix_os(os, false), name);
         }

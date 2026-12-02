@@ -1,5 +1,5 @@
 #!/bin/bash
-# Wraps a built executable into Tetituts.app (see WS-03 contract).
+# Wraps a built executable into Tetituts.app.
 [ -n "${BASH_VERSION:-}" ] || exec /bin/bash "$0" "$@"
 set -euo pipefail
 

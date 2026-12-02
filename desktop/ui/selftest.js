@@ -1,4 +1,4 @@
-// `--self-test ui` (K-9): halaman ini hanya dimuat biner dev-hooks. Backend SELALU palsu (fixture dari
+// `--self-test ui`: halaman ini hanya dimuat biner dev-hooks. Backend SELALU palsu (fixture dari
 // dev_fixtures): tidak ada engine, jaringan, capture, atau keyring nyata. Hasil dikirim ke Rust lewat
 // selftest_ui_report (K-LAPORAN: {version:1, mode:"ui", actions:[{name,status,detail}]}).
 import * as ipc from "./lib/ipc.js";
@@ -99,7 +99,7 @@ export async function runUiSelfTest(env) {
       await tick();
     });
   }
-  // K-15/L-03: pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
+  // pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
   await step("pairing-prompt-from-connect", async () => {
     if (!raw.events.event_pairing_prompt) return { ok: false, detail: "fixture event_pairing_prompt hilang" };
     doc.querySelector('[data-nav="connect"]').click();

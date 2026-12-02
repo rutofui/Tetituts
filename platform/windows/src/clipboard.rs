@@ -1,12 +1,12 @@
 //! Clipboard Windows (teks Unicode, daftar berkas, penanda rahasia/asal). Diisi WS-70/S4.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>` (impl `ClipboardBackend`). Tanpa `named`.
+//! KONSTRUKTOR BEKU: `clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>` (impl `ClipboardBackend`). Tanpa `named`.
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Rancangan (kecocokan-port.md 3.2, kolom win):
 //! - Token = `GetClipboardSequenceNumber()` (tanpa membuka clipboard; naik juga pada tulisan sendiri).
 //!   Tidak ada utas pendengar `AddClipboardFormatListener`: trait K-3 tidak punya kanal pemberitahuan,
-//!   engine memoll `change_token()` (D-12); pendengar hanya akan mempercepat (kolom win).
+//!   engine memoll `change_token()`; pendengar hanya akan mempercepat (kolom win).
 //! - `peek()` tanpa `OpenClipboard` (hanya `IsClipboardFormatAvailable`), kecuali dua penanda DWORD
 //!   (`CanIncludeInClipboardHistory`/`CanUploadToCloudClipboard`) yang nilainya harus dibaca; bila
 //!   clipboard tak bisa dibuka, penanda itu dianggap rahasia (konservatif: tidak diumumkan).
@@ -559,7 +559,7 @@ mod sys {
             })
         }
 
-        /// Buka-tulis atomik (D-12); `fill` menulis isi setelah `EmptyClipboard`.
+        /// Buka-tulis atomik; `fill` menulis isi setelah `EmptyClipboard`.
         fn write(
             &self,
             expect: u64,

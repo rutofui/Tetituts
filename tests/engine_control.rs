@@ -1,4 +1,4 @@
-//! Tes integrasi sesi kendali: 1 pengendali + 3 tujuan, engine nyata di loopback (WS-30 F2b).
+//! Tes integrasi sesi kendali: 1 pengendali + 3 tujuan, engine nyata di loopback.
 //! Harness: `tetituts::testkit::net` (`Fleet`, `TestPeer`, `TcpRelay`).
 //! Jam nyata. Sinkronisasi lewat `wait_*`/`poll_until`/hitungan byte penerus; satu-satunya
 //! penantian waktu tetap adalah jendela "tidak boleh terjadi" (`never`), pendek dan eksplisit.
@@ -400,7 +400,7 @@ fn locked_target_refuses_lease() {
 #[test]
 fn takeover_pause_blocks_refocus_until_it_expires() {
     // Jeda lebar: langkah sebelum asersi "di dalam jeda" (TakeOver, lease hilang, lepas tuts,
-    // Focus ditolak) butuh <1 s, jadi 5 s menyisakan margin untuk mesin sibuk (N-5).
+    // Focus ditolak) butuh <1 s, jadi 5 s menyisakan margin untuk mesin sibuk.
     let pause = Duration::from_secs(5);
     let f = Fleet::with_target_opts(1, control(), |o| o.takeover_pause(pause));
     apply_layout(&f.controller, &[f.id(0)]);

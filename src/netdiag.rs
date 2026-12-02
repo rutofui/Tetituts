@@ -5,7 +5,7 @@
 //! (selalu tiga, berurutan). Setelah satu langkah gagal, langkah berikutnya `Skipped`.
 //! [`diagnose_detailed`] sama, tetapi menyertakan `DiagCode` per langkah gagal untuk UI.
 //!
-//! Jabat tangan TLS disediakan pemanggil (engine WS-30) lewat closure; modul ini tidak
+//! Jabat tangan TLS disediakan pemanggil (engine) lewat closure; modul ini tidak
 //! membuat kredensial. Pemakai UI: kode `Some(..)` hanya pada langkah `Failed`.
 //!
 //! Catatan perilaku:

@@ -1,4 +1,4 @@
-//! `tetituts-selftest` (K-9; fitur `dev-hooks`): status/permintaan izin dan uji-diri tanpa UI.
+//! `tetituts-selftest` (fitur `dev-hooks`): status/permintaan izin dan uji-diri tanpa UI.
 //!
 //! ```text
 //! tetituts-selftest status [--report <berkas>]

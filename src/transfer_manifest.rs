@@ -230,7 +230,7 @@ fn validate_component(component: &str, path: &str) -> Result<(), ManifestError> 
 }
 
 // ---------------------------------------------------------------------------
-// Pembangun manifest dari jalur lokal (WS-15, D-13)
+// Pembangun manifest dari jalur lokal
 // ---------------------------------------------------------------------------
 
 /// Galat "sumber berubah": berkas sumber tidak lagi sama dengan yang dipindai
@@ -658,7 +658,7 @@ mod tests {
             "a.",
             "a ",
             "bad?name",
-            // C-7: bidi/pemisah baris menyamarkan ekstensi.
+            // bidi/pemisah baris menyamarkan ekstensi.
             "foto\u{202E}gpj.exe",
             "a\u{2066}b\u{2069}",
             "a\u{200F}b",

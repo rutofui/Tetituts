@@ -39,7 +39,7 @@
 //! * Label ASCII tanpa terminator; semua masukan panjang tetap, jadi
 //!   penyambungan tidak ambigu.
 //!
-//! Vektor K-2 (`E` = 00..1f, `fp_i` = 20..3f, `fp_r` = 40..5f, `N_i` =
+//! Vektor (`E` = 00..1f, `fp_i` = 20..3f, `fp_r` = 40..5f, `N_i` =
 //! 60..7f): `commit` = `2250131786ef...b8aa979a`; `N_r` = 80..9f -> `914556`;
 //! `N_r` = `0c 00` + 30 byte `00` -> `029303`. Keduanya diuji di modul tes.
 //!
@@ -91,7 +91,7 @@
 //! [`Confirmation`]: `None` bila belum confirm lokal atau sesi `Aborted`
 //! (Abort apa pun, termasuk `UserRejected` dari lawan) atau bila `Confirm` lawan
 //! belum diterima; `Pending` bila `Confirm` lokal terkirim DAN `Confirm` lawan
-//! diterima tetapi belum `Done` (D-08: entri disimpan bertanda menunggu; koneksi
+//! diterima tetapi belum `Done` (entri disimpan bertanda menunggu; koneksi
 //! putus di sini -> `Paired { pending: true }`); `Complete` bila `Done`. Di `Done` pesan apa pun
 //! (termasuk `Abort`) dijawab `Err(local Protocol)`, tetapi sesi TIDAK
 //! berubah: fase tetap `Done` dan `confirmation()` tetap `Complete`.
@@ -135,7 +135,7 @@ pub enum PairAbortReason {
     Protocol,
 }
 
-/// Pesan pairing (ALPN `pair/1`). Rumus dan urutan pesan: D-08 (WS-11).
+/// Pesan pairing (ALPN `pair/1`). Rumus dan urutan pesan: D-08.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PairMsg {
     Commit {
@@ -557,7 +557,7 @@ impl Core {
         match self.phase {
             SasPhase::Done => Confirmation::Complete,
             SasPhase::Aborted(_) => Confirmation::None,
-            // D-08: simpan (menunggu) hanya setelah confirm lokal DAN Confirm lawan.
+            // simpan (menunggu) hanya setelah confirm lokal DAN Confirm lawan.
             _ if self.local_confirmed && self.peer_confirmed => Confirmation::Pending,
             _ => Confirmation::None,
         }
@@ -1247,7 +1247,7 @@ mod tests {
         let mut p = to_compare(seq32(128));
         let a = p.i.decide(true).unwrap();
         assert_eq!(a, vec![PairMsg::Confirm]);
-        // D-08: belum ada Confirm lawan -> belum Pending.
+        // belum ada Confirm lawan -> belum Pending.
         assert_eq!(p.i.confirmation(), Confirmation::None);
         assert_eq!(p.r.confirmation(), Confirmation::None);
         let r_out = p.r.step(a[0].clone(), p.t0).unwrap();
@@ -1284,7 +1284,7 @@ mod tests {
 
     #[test]
     fn disconnect_between_confirms_is_pending_vs_none() {
-        // Confirm lokal saja (Confirm lawan belum diterima): None (D-08).
+        // Confirm lokal saja (Confirm lawan belum diterima): None.
         let mut p = to_compare(seq32(128));
         p.i.decide(true).unwrap(); // Confirm tidak sampai
         assert_eq!(p.i.confirmation(), Confirmation::None);

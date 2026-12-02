@@ -4,7 +4,7 @@ export const LABEL_UNVERIFIED = "Belum terverifikasi pada perangkat nyata";
 export const LABEL_NOT_BUILT = "Belum pernah dibangun untuk OS ini";
 export const LABEL_NOT_DONE = "Belum tersedia untuk OS ini";
 export const LABEL_NOT_IN_BUILD = "Tidak disertakan di build ini";
-/** Status sel yang ditulis desktop bila fitur Cargo-nya tidak ikut dikompilasi (C-4). */
+/** Status sel yang ditulis desktop bila fitur Cargo-nya tidak ikut dikompilasi. */
 export const STATUS_NOT_IN_BUILD = "tidak-ada-di-build";
 const STATUS_LABEL = {
   [STATUS_NOT_IN_BUILD]: LABEL_NOT_IN_BUILD,
@@ -24,7 +24,7 @@ export function supportLabel(status) {
  *  tanpa sel cocok = belum terverifikasi. Tanpa `match.feature`, sel `drag_native` (fitur
  *  eksperimental berlabel sendiri, belum dikerjakan di OS mana pun) tidak ikut menentukan label
  *  rute/OS. Sel `tidak-ada-di-build` (rute BLE di build tanpa fitur `ble`) hanya dihitung bila
- *  yang ditanya rute `ble`; fitur lain tetap ada di build lewat rute lain (U-1). */
+ *  yang ditanya rute `ble`; fitur lain tetap ada di build lewat rute lain. */
 export function supportFor(support, match) {
   const cells = (support ?? []).filter(
     (c) =>
@@ -471,7 +471,7 @@ export function mount(root, ctx) {
   }
   const stopBle = () => (bleActive ? setBle(false) : undefined);
 
-  // ---- LAN: penemuan otomatis sejak panel dipasang (K-33), apa pun visibilitasnya; berhenti saat unmount ----
+  // ---- LAN: penemuan otomatis sejak panel dipasang, apa pun visibilitasnya; berhenti saat unmount ----
   let lanOn = false;
   function startLan() {
     lanOn = true;

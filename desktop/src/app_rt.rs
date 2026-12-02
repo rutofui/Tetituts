@@ -55,7 +55,7 @@ pub struct Rt {
     pub emit: Emit,
     /// Direktori profil (config) tempat `peers.json`, `settings.json`, `layout.json`.
     pub profile_dir: PathBuf,
-    /// Kait berbagi (WS-31) terpasang di engine; `runtime::build` selalu `true` (T1).
+    /// Kait berbagi terpasang di engine; `runtime::build` selalu `true` (T1).
     /// `false` (hanya runtime uji) = keenam perintah berbagi membalas Notice + galat
     /// `belum_tersedia` tanpa memanggil engine (`cmd_sharing`).
     pub sharing: bool,

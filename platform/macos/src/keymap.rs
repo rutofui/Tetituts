@@ -1,4 +1,4 @@
-//! Peta tuts macOS (murni, tanpa FFI): HID usage (K-1, halaman keyboard 0x07) <->
+//! Peta tuts macOS (murni, tanpa FFI): HID usage (halaman keyboard 0x07) <->
 //! kode tuts virtual macOS (`kVK_*`), tidak bergantung tata letak. Dipakai `inject`
 //! (HID -> kode) dan `capture` (kode -> HID). Disalin dari `desktop/src/macos_input.rs`.
 

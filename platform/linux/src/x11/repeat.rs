@@ -1,7 +1,7 @@
 //! Mesin status MURNI untuk auto-repeat tuts (belum dipastikan [?]; WS-71 memutuskan: risiko
 //! pengulangan ganda bila server X mengulang tuts yang ditahan lewat XTEST). Bentuk sama dengan desain macOS.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `repeat::RepeatTiming { pub delay: Duration, pub interval: Duration }`,
+//! KONSTRUKTOR BEKU: `repeat::RepeatTiming { pub delay: Duration, pub interval: Duration }`,
 //! `repeat::system_timing() -> io::Result<RepeatTiming>` (Linux: XKB GetControls; lainnya Unsupported),
 //! `repeat::Repeater::new(timing: RepeatTiming) -> Repeater` dengan
 //! `press(&mut self, usage: u16, now: Instant)`, `release(&mut self, usage: u16)`,

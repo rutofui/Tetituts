@@ -1,6 +1,6 @@
 //! Pantau kunci/buka layar dan tidur/bangun (WTS, daya).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `session::Watch::new() -> io::Result<Watch>` (impl `SessionWatch`).
+//! KONSTRUKTOR BEKU: `session::Watch::new() -> io::Result<Watch>` (impl `SessionWatch`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Mekanisme (kecocokan-port.md 3.3, kolom win): `Watch::watch` memulai satu utas yang memiliki
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(power_signal(0x0A), None); // PBT_APMPOWERSTATUSCHANGE
     }
 
-    /// T-14: notifikasi display-state (`PBT_POWERSETTINGCHANGE`, 0x8013) bukan sinyal apa pun,
+    /// notifikasi display-state (`PBT_POWERSETTINGCHANGE`, 0x8013) bukan sinyal apa pun,
     /// sehingga tidak pernah menjadi `SessionEvent` (layar mati tanpa kunci bukan event).
     #[test]
     fn display_state_notification_is_not_an_event() {

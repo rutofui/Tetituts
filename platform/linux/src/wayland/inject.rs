@@ -1,7 +1,6 @@
 //! Injeksi input Wayland: portal RemoteDesktop (ashpd) + libei sebagai SENDER (reis). WS-72 S-INJ.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::inject::Sink::arm() -> io::Result<Sink>`  (impl `InputSink`)
-//! Pengisi: WS-72. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `wayland::inject::Sink::arm() -> io::Result<Sink>`  (impl `InputSink`)
 //!
 //! Struktur: inti MURNI di berkas ini (tanpa cfg, dites di host): penerjemah `Input` -> [`Cmd`],
 //! penentuan kemampuan dari deskripsi device + monitor ([`avail_from`]), denormalisasi `MoveTo`,
@@ -11,7 +10,7 @@
 //! Aturan:
 //! - `arm()` tidak memblokir dan tidak membuka dialog di utas pemanggil: utas pekerja membuat sesi
 //!   portal (dialog RemoteDesktop muncul di sana). Sebelum sesi siap `dispatch` = `Ok` + hitung.
-//! - `caps()` final setelah sesi berdiri (T-1); sebelum itu semua `false`. `pointer_absolute` true
+//! - `caps()` final setelah sesi berdiri; sebelum itu semua `false`. `pointer_absolute` true
 //!   HANYA bila ada device pointer_absolute yang `resumed` dan region-nya menutupi SEMUA monitor
 //!   dari `set_monitors` (KT-2 A1; A2..A4 -> false, engine memakai `Motion`).
 //! - `dispatch` tidak memblokir: menulis ke buffer soket ei non-blok. Kontrol tak didukung/tak
@@ -19,7 +18,7 @@
 //!   (`PermissionDenied`/`BrokenPipe`/`Other`) atau device dijeda compositor (KT-2 A5, `Other`).
 //! - T-6/KT-7: TIDAK ada pengulangan tuts; klien Wayland mengulang sendiri dari
 //!   `wl_keyboard.repeat_info`, compositor hanya menerima satu `Down`.
-//! - `Motion` = delta logis (KT-9) ke `ei_pointer.motion_relative` tanpa skala tambahan.
+//! - `Motion` = delta logis ke `ei_pointer.motion_relative` tanpa skala tambahan.
 
 // Di non-Linux hanya `NullLink` yang memakai inti ini; sisanya dipakai lapisan OS dan tes.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -152,7 +151,7 @@ pub(crate) enum Phase {
     Pending,
     /// Sesi berdiri dan sedikitnya satu device `resumed`.
     Ready,
-    /// Sesi berdiri tetapi semua device dijeda/hilang (KT-2 A5).
+    /// Sesi berdiri tetapi semua device dijeda/hilang.
     Paused,
     /// Sesi berakhir. `established` = pernah berdiri.
     Closed {

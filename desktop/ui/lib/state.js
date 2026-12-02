@@ -1,4 +1,4 @@
-// AppState terakhir (K-5). Sumber: invoke("app_state") awal + event tetituts://state.
+// AppState terakhir. Sumber: invoke("app_state") awal + event tetituts://state.
 // Tambahan aditif: start() (inisialisasi, mengembalikan Promise<AppState|null>),
 // reset() (untuk tes; berhenti mendengar dan melupakan state).
 import { invoke, listen, EVENTS } from "./ipc.js";

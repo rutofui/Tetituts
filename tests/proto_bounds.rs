@@ -1,4 +1,4 @@
-//! Bukti "batas sebelum alokasi" (K-2, F-18): decoder menolak prefiks jumlah/panjang
+//! Bukti "batas sebelum alokasi": decoder menolak prefiks jumlah/panjang
 //! palsu SEBELUM memori dipesan. Diukur dengan pengalokasi penghitung per-thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};

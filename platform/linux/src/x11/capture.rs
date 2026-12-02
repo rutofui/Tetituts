@@ -1,10 +1,9 @@
 //! Capture X11 (sisi pengendali): XInput2 raw events + grab pointer/keyboard di root, dibungkus
-//! `InputSource` + `CaptureControl` (K-3, U-3, D-20).
+//! `InputSource` + `CaptureControl`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::capture::Source::new() -> io::Result<Source>`  (impl `InputSource`;
+//! KONSTRUKTOR BEKU: `x11::capture::Source::new() -> io::Result<Source>`  (impl `InputSource`;
 //! `start` -> `Box<capture::Control>`; `Control` impl `CaptureControl` lengkap termasuk
 //! `set_chord`/`set_watchdog`).
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Berkas ini dikompilasi juga di host non-Linux: logika murni (chord, dekoder, pompa antrean,
 //! mesin mode) tidak digerbangi; seluruh pemakaian x11rb ada di `mod xcap` di bawah
@@ -22,7 +21,7 @@
 //! - `Suppress`: `GrabKeyboard` + `GrabPointer` di root (owner_events=false) + kursor disembunyikan
 //!   (`CursorGuard`) dan dikembalikan ke jangkar tiap kelompok gerak. Event dilaporkan sebagai
 //!   `Input`; aplikasi lokal tidak menerimanya. Grab sibuk -> `Err(WouldBlock)`.
-//! - Chord (D-17): `Chord::matches` pada Down tuts non-modifier dengan modifier dari pelacak
+//! - Chord: `Chord::matches` pada Down tuts non-modifier dengan modifier dari pelacak
 //!   tuts mentah. Dalam `Suppress`: turun ke `Observe` (pointer dilepas segera), kirim HANYA
 //!   `Chord(ReturnLocal)`, dan grab keyboard DIPERTAHANKAN sampai `Up` tuts chord (maks
 //!   `CHORD_TAIL`) agar repeat/Up-nya tidak bocor ke aplikasi. Dalam `Observe` hanya
@@ -62,7 +61,7 @@ fn unsupported(what: &str) -> io::Error {
     )
 }
 
-/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (K-3, `Overflow`).
+/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 /// Backlog esensial melewati ini -> `Overflow` (antrean tak pernah dikuras).
 const BACKLOG_MAX: usize = 1024;
@@ -1984,7 +1983,7 @@ mod tests {
         assert!(p.stalled_for(t).is_none());
     }
 
-    /// K-10: `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
+    /// `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
     #[test]
     fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
         let (mut p, rx) = pump(1);
@@ -2890,7 +2889,7 @@ mod tests {
         fn xvfb_capture_stop_and_drop_release_everything() {
             let rig = Rig::new(64);
             // Koneksi capture ditahan terbuka lewat `keep`: grab hanya bisa lepas karena ungrab
-            // eksplisit (`halt`), bukan karena server melepasnya saat koneksi putus (N-3).
+            // eksplisit (`halt`), bukan karena server melepasnya saat koneksi putus.
             for explicit in [true, false] {
                 let (tx, _rx) = sync_channel(8);
                 let ctl = xcap::start(tx).unwrap();
@@ -2934,7 +2933,7 @@ mod tests {
             );
         }
 
-        /// K-44: kabel `timer_loop` -> `timer_done`. Koneksi putus (`lost`) saat antrean engine
+        /// kabel `timer_loop` -> `timer_done`. Koneksi putus (`lost`) saat antrean engine
         /// penuh: utas pengawas sungguhan TIDAK boleh keluar sebelum `Stopped(Fatal)` terkuras.
         #[test]
         #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]

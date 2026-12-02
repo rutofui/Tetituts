@@ -1,4 +1,4 @@
-//! Tipe API engine (K-4) dan bentuk IPC (K-5).
+//! Tipe API engine dan bentuk IPC.
 //!
 //! Aturan serialisasi K-5 untuk semua tipe yang melintasi IPC: nama bidang
 //! `snake_case`; enum bertanda `{ "type": "<varian_snake_case>", ... }`;
@@ -20,8 +20,7 @@
 //!   `{ entry, outcome }`) dengan `EntryOutcomeView` bertanda `type`.
 //! - `RouteView`/`ConflictView` berasal dari `layout_doc` (`ConflictView` =
 //!   alias `Conflict`).
-//! - `EngineError` berbentuk `{ code, message }` (K-5) dengan `code` string.
-#![allow(dead_code)]
+//! - `EngineError` berbentuk `{ code, message }` dengan `code` string.
 
 use crate::broadcast::Mode;
 use crate::link::{ControlBinding, SendError};
@@ -54,7 +53,7 @@ pub use crate::proto::{
 /// Alias nama K-4: tampilan konflik = `layout_doc::Conflict`.
 pub type ConflictView = Conflict;
 
-/// Port bawaan (D-07, plan asal).
+/// Port bawaan (plan asal).
 pub const DEFAULT_PORT: u16 = 24832;
 /// Versi berkas `settings.json`.
 pub const SETTINGS_VERSION: u32 = 1;
@@ -83,7 +82,7 @@ pub mod caps_names {
 
 // ---------------------------------------------------------------- konfigurasi
 
-// `Chord` (Q-5) didefinisikan di `crate::ports` (murni, dipakai capture platform
+// `Chord` didefinisikan di `crate::ports` (murni, dipakai capture platform
 // tanpa `net`; N-1) dan di-re-export di atas.
 
 /// Satu sel matriks dukungan (`desktop/support-matrix.json`). Semua string
@@ -97,12 +96,12 @@ pub struct SupportCell {
     pub status: String,
 }
 
-/// Kait uji engine (K-9). Kosong tanpa fitur `dev-hooks`.
+/// Kait uji engine. Kosong tanpa fitur `dev-hooks`.
 #[cfg(not(feature = "dev-hooks"))]
 #[derive(Clone, Debug, Default)]
 pub struct DevHooks {}
 
-/// Kait uji engine (K-9): hanya yang relevan bagi engine. Kait adaptor
+/// Kait uji engine: hanya yang relevan bagi engine. Kait adaptor
 /// (`TETITUTS_SINK`, `TETITUTS_CLIPBOARD`, `TETITUTS_SOURCE`) dipasang desktop
 /// lewat `Adapters`; `TETITUTS_REQUIRE_TCC` dan `--self-test` milik desktop.
 #[cfg(feature = "dev-hooks")]
@@ -113,7 +112,7 @@ pub struct DevHooks {
     /// `TETITUTS_CAPTURE_MAX_SECS`: watchdog capture. Nilai ini TIDAK dibaca
     /// capture platform sendiri: engine menyerahkannya lewat
     /// `ports::CaptureControl::set_watchdog` setiap kali `InputSource::start`
-    /// berhasil (N-1). `tetituts-selftest` (tanpa engine) memanggil metode yang sama.
+    /// berhasil. `tetituts-selftest` (tanpa engine) memanggil metode yang sama.
     pub capture_max_secs: Option<u64>,
 }
 
@@ -170,9 +169,9 @@ impl EngineConfig {
     }
 }
 
-// ---------------------------------------------------------------- persistensi (K-7)
+// ---------------------------------------------------------------- persistensi
 
-/// Fitur eksperimental (K-7). Semua mati secara bawaan.
+/// Fitur eksperimental. Semua mati secara bawaan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Experimental {
@@ -181,7 +180,7 @@ pub struct Experimental {
     pub wayland: bool,
 }
 
-/// `settings.json` (K-7). Bidang yang hilang di berkas memakai nilai bawaan
+/// `settings.json`. Bidang yang hilang di berkas memakai nilai bawaan
 /// keamanan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -200,7 +199,7 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Nilai bawaan keamanan K-7: `listening` hidup; `controller`,
+    /// Nilai bawaan keamanan: `listening` hidup; `controller`,
     /// `auto_accept_files`, `autostart`, `clipboard_paused` dan semua
     /// `experimental` mati.
     pub fn secure_defaults(name: impl Into<String>, port: u16, receive_dir: PathBuf) -> Self {
@@ -221,7 +220,7 @@ impl Settings {
 }
 
 impl Default for Settings {
-    /// Nama dan folder penerimaan kosong (diisi pemanggil); sisanya bawaan K-7.
+    /// Nama dan folder penerimaan kosong (diisi pemanggil); sisanya bawaan.
     fn default() -> Self {
         Settings::secure_defaults(String::new(), DEFAULT_PORT, PathBuf::new())
     }
@@ -231,7 +230,7 @@ fn default_true() -> bool {
     true
 }
 
-/// Satu entri `peers.json` (K-7). Tidak ada rahasia. `perms` dan entri
+/// Satu entri `peers.json`. Tidak ada rahasia. `perms` dan entri
 /// kepercayaan disimpan atomik bersama.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRecord {
@@ -327,7 +326,7 @@ pub struct DetectedMonitors {
     pub monitors: Vec<MonitorInfo>,
 }
 
-/// Hasil perintah (K-5: "hasil perintah berasal dari `Reply`").
+/// Hasil perintah ("hasil perintah berasal dari `Reply`").
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
@@ -972,7 +971,7 @@ impl ReplyTx {
     }
 }
 
-/// Satu perintah beserta kanal balasannya; diterima aktor engine (WS-30).
+/// Satu perintah beserta kanal balasannya; diterima aktor engine.
 #[derive(Debug)]
 pub struct Call {
     pub cmd: EngineCommand,
@@ -1072,7 +1071,7 @@ pub struct JobTx {
 }
 
 impl JobTx {
-    /// Dibuat engine (WS-30): `tx` ke antrean `on_job`, `wake` membangunkan loop.
+    /// Dibuat engine: `tx` ke antrean `on_job`, `wake` membangunkan loop.
     pub fn new(tx: mpsc::Sender<Box<dyn Any + Send>>, wake: Arc<dyn Fn() + Send + Sync>) -> Self {
         JobTx { tx, wake }
     }
@@ -1096,7 +1095,7 @@ impl fmt::Debug for JobTx {
 
 // ---------------------------------------------------------------- kait subsistem berbagi
 
-/// Sisi engine dari [`HookCtx`]; diimplementasikan aktor engine (WS-30) dan
+/// Sisi engine dari [`HookCtx`]; diimplementasikan aktor engine dan
 /// tiruan uji. Tanda tangan dibekukan bersama `HookCtx`.
 pub trait HookHost {
     fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError>;
@@ -1135,7 +1134,7 @@ impl<'a> HookCtx<'a> {
     /// Rute yang sedang tidak tersedia ditandai `DataDialer::open` yang gagal,
     /// BUKAN `None`. Jadi `data_dialer(peer).is_some()` adalah predikat arah
     /// "sisi ini pembuka kanal data untuk `peer`"; kait memakainya, bukan
-    /// `is_controller()` (review WS-04 ulang-1 B-1).
+    /// `is_controller()`.
     pub fn data_dialer(&self, peer: DeviceId) -> Option<DataDialer> {
         self.host.data_dialer(peer)
     }

@@ -1,6 +1,6 @@
-//! Clipboard macOS (`ClipboardBackend`, NSPasteboard). Diisi WS-21.
+//! Clipboard macOS (`ClipboardBackend`, NSPasteboard).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01):
+//! KONSTRUKTOR BEKU:
 //! `clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>` (pasteboard umum);
 //! `clipboard::System::named(name: &str, opts: &AdapterOpts) -> io::Result<System>` (pasteboard bernama,
 //! untuk tes WS-21). Struct `System` mengimplementasikan `ClipboardBackend`.
@@ -25,11 +25,11 @@
 //! - `read()` memakai `stringForType` dan `readObjectsForClasses([NSURL], fileURLsOnly)`; Files
 //!   didahulukan. Batas ukuran (`MAX_CLIP_TEXT_BYTES`) ditegakkan inti (`clip_sync`), tidak diulang di sini.
 //!   `accessBehavior == AlwaysDeny` -> `Err(PermissionDenied)` tanpa membaca.
-//! - `write_*`: periksa-lalu-tulis (D-12, T-12). `changeCount != expect` -> `Err(Changed)` tanpa
+//! - `write_*`: periksa-lalu-tulis. `changeCount != expect` -> `Err(Changed)` tanpa
 //!   menyentuh pasteboard. Selain itu `clearContents()`; bila hasilnya `!= expect + 1` ada pihak lain
 //!   yang menyelip di jendela sempit antara pemeriksaan dan `clearContents`: isi pengguna sudah
 //!   terhapus oleh kita dan tak bisa dipulihkan, isi kita TIDAK ditulis, dan hasilnya `Err(Changed)`.
-//!   NSPasteboard tak punya operasi atomik "tulis bila changeCount == n"; jendela ini diterima (T-12).
+//!   NSPasteboard tak punya operasi atomik "tulis bila changeCount == n"; jendela ini diterima.
 //!   Token yang dikembalikan = nilai balik `clearContents` (`writeObjects` tidak menaikkan
 //!   `changeCount`), BUKAN `changeCount` yang dibaca ulang sesudah menulis: salinan pihak lain yang
 //!   menyelip sesudah `clearContents` tidak boleh tercatat sebagai token milik kita.
