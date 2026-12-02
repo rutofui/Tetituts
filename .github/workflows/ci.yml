@@ -116,7 +116,7 @@ jobs:
         run: cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 
       - name: Tes crate platform (${{ matrix.platform }})
-        run: cargo test --locked --manifest-path platform/${{ matrix.platform }}/Cargo.toml
+        run: cargo test --locked --manifest-path platform/${{ matrix.platform }}/Cargo.toml -- --test-threads=1
 
   # Backend Wayland eksperimental (fitur `wayland`, bawaan mati) pada Ubuntu.
   wayland:

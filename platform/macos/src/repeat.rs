@@ -387,7 +387,10 @@ mod input_tests {
     fn driver_repeats_with_flags_then_release_stops() {
         let (d, log) = recording(fast());
         d.press(0x04, 7);
-        std::thread::sleep(Duration::from_millis(250));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().len() < 3 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         d.release(0x04);
         let n = log.lock().unwrap().len();
         assert!(n >= 3, "ulangan terlalu sedikit: {n}");

@@ -379,28 +379,32 @@ mod tests {
     }
 
     fn rig(tx: Sender<()>) -> Rig {
-        rig_poll(tx, Duration::from_millis(30))
+        rig_poll(tx, Duration::from_millis(30), Duration::from_millis(40))
     }
 
-    fn rig_poll(tx: Sender<()>, poll: Duration) -> Rig {
+    fn rig_poll(tx: Sender<()>, poll: Duration, debounce: Duration) -> Rig {
         let ctl = Arc::new(Control::default());
         let list = Arc::new(Mutex::new(vec![mon("A", 0, 0, true)]));
         let (c2, l2) = (ctl.clone(), list.clone());
+        let (ready, started) = channel();
         let join = std::thread::spawn(move || {
+            let mut ready = Some(ready);
             run_watch(
                 &c2,
-                || Some(l2.lock().unwrap().clone()),
+                || {
+                    let snapshot = l2.lock().unwrap().clone();
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
+                    Some(snapshot)
+                },
                 &tx,
                 poll,
-                Duration::from_millis(40),
+                debounce,
             )
         });
         // Tunggu snapshot awal diambil agar perubahan uji dihitung sebagai perubahan.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !ctl.alive.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        std::thread::sleep(Duration::from_millis(60)); // alive diset sebelum snapshot awal
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
         Rig { ctl, list, join }
     }
 
@@ -436,11 +440,10 @@ mod tests {
         let (tx, rx) = channel();
         // Polling dimatikan (selang panjang): bila polling 30 ms jatuh tepat di antara `push` dan
         // `trigger`, polling sah mengirim sinyal sendiri dan tes jadi tidak deterministik.
-        let r = rig_poll(tx, Duration::from_secs(60));
+        let r = rig_poll(tx, Duration::from_secs(60), Duration::from_millis(200));
         for i in 1..=5 {
             r.list.lock().unwrap().push(mon("X", i, 0, false));
             trigger(&r.ctl);
-            std::thread::sleep(Duration::from_millis(10));
         }
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         std::thread::sleep(Duration::from_millis(250));
