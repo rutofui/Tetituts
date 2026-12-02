@@ -47,6 +47,7 @@ export function mount(root, ctx) {
   const monitors = h("div", { class: "layout-monitors" });
   const overlay = h("div", { class: "layout-routes", "aria-hidden": "true" });
   const emptyMap = h("p", { class: "layout-empty", text: "Belum ada monitor dalam tata letak." });
+  const noRoute = h("p", { class: "layout-route-warning", "data-no-route": true, role: "status", hidden: true });
   const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Peta tata letak monitor" }, emptyMap, monitors, overlay);
   const devList = h("ul", { "data-devices": true, "aria-label": "Perangkat" });
   const routeList = h("ul", { "data-route-list": true, "aria-label": "Rute aktif" });
@@ -55,10 +56,10 @@ export function mount(root, ctx) {
   const unplaced = h("section", {}, h("h3", { text: "Belum ditempatkan" }), tray);
   const routesHeading = h("h3", { text: "Tepi yang bisa dilewati kursor" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Rincian tata letak" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Seret layar sesuai posisi fisiknya — tata letak otomatis tersinkron ke perangkat terhubung dan menyesuaikan saat monitor berubah." });
+  const hint = h("p", { class: "layout-hint", text: "Seret layar hingga tepinya bertemu. Gunakan panah untuk menggeser 10 piksel, Alt + panah untuk 1 piksel, atau Shift + panah untuk 100 piksel." });
   const header = h("div", { class: "layout-head" }, h("h2", { text: "Tata letak monitor" }), syncBadge);
   const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bCancel, bApply);
-  const footer = h("div", { class: "layout-footer" }, conflictList, unplaced, details);
+  const footer = h("div", { class: "layout-footer" }, noRoute, conflictList, unplaced, details);
   root.replaceChildren(header, hint, map, toolbar, footer);
 
   const say = (text, error = false) => {
@@ -77,8 +78,10 @@ export function mount(root, ctx) {
   const nameOf = (id) => (id === "self" ? st?.me?.name ?? short(id) : peer(id)?.name ?? short(id));
   const isController = (id) => (id === "self" ? !!st?.me?.controller : st?.controlled_by?.peer === id);
   const isOffline = (id) => id !== "self" && peer(id)?.online === false;
-  const monName = (ref) => `${ref[1]} (${nameOf(ref[0])})`;
   const deviceKey = (id) => id === st?.me?.id ? "self" : id;
+  let screenNumbers = new Map();
+  const screenLabel = (device, id) => `Monitor ${screenNumbers.get(`${deviceKey(device)}:${id}`) ?? id}`;
+  const monName = ([device, id]) => `${screenLabel(device, id)} (${nameOf(device)})`;
 
   const rectsNow = () => globalRects(draft);
   function computeView(rects) {
@@ -89,13 +92,13 @@ export function mount(root, ctx) {
 
   const conflictText = (c) => {
     switch (c.type) {
-      case "monitor_unplaced": return `Tempatkan monitor ${monName(c.monitor)} agar kursor bisa berpindah ke sana.`;
-      case "monitor_resized": return `Ukuran monitor ${monName(c.monitor)} berubah dari ${c.was?.join("×")} menjadi ${c.now?.join("×")}. Periksa posisinya.`;
+      case "monitor_unplaced": return `Tempatkan ${monName(c.monitor)} agar kursor bisa berpindah ke sana.`;
+      case "monitor_resized": return `Ukuran ${monName(c.monitor)} berubah dari ${c.was?.join("×")} menjadi ${c.now?.join("×")}. Periksa posisinya.`;
       case "duplicate_device": return `Perangkat ${nameOf(c.device)} muncul lebih dari sekali.`;
-      case "duplicate_monitor": return `Monitor ${monName(c.monitor)} muncul lebih dari sekali.`;
+      case "duplicate_monitor": return `${monName(c.monitor)} muncul lebih dari sekali.`;
       case "device_unplaced": return `Perangkat ${nameOf(c.device)} belum ditempatkan.`;
-      case "invalid_rect": return `Ukuran monitor ${monName(c.monitor)} tidak sah.`;
-      case "overlap": return `Monitor ${monName(c.a)} dan ${monName(c.b)} tumpang tindih.`;
+      case "invalid_rect": return `Ukuran ${monName(c.monitor)} tidak sah.`;
+      case "overlap": return `${monName(c.a)} dan ${monName(c.b)} tumpang tindih.`;
       default: return "Susunan monitor perlu diperiksa.";
     }
   };
@@ -116,8 +119,11 @@ export function mount(root, ctx) {
       ...placedDevices,
       ...draft.unplaced_monitors.map((m) => deviceKey(m.device)),
     ]);
+    // layout_view mengirim urutan identifikasi fisik: lokal, lalu peer menurut ID.
+    screenNumbers = new Map();
     for (const { device, monitors } of active.detected) {
       const id = deviceKey(device);
+      for (const monitor of monitors) screenNumbers.set(`${id}:${monitor.id}`, screenNumbers.size + 1);
       if (monitors.length && !listedDevices.has(id)) unplacedDevices.add(id);
     }
     hint.hidden = !rects.length;
@@ -125,6 +131,21 @@ export function mount(root, ctx) {
     unplaced.hidden = !unplacedDevices.size && !draft.unplaced_monitors.length;
     details.hidden = !draft.devices.length && !shown.routes.length;
     routesHeading.hidden = !shown.routes.length;
+    const online = active.detected.filter((d) => d.monitors.length && !isOffline(d.device) && placedDevices.has(deviceKey(d.device)));
+    const reachable = new Set(["self"]);
+    if (loaded && !drag && !shown.pending && online.some((d) => deviceKey(d.device) === "self")) {
+      let count;
+      do {
+        count = reachable.size;
+        for (const route of shown.routes) {
+          if (reachable.has(deviceKey(route.from[0]))) reachable.add(deviceKey(route.to[0]));
+        }
+      } while (count !== reachable.size);
+      const missing = online.filter((d) => !reachable.has(deviceKey(d.device)));
+      noRoute.hidden = missing.length === 0;
+      const warning = missing.length ? `Kursor belum dapat mencapai ${missing.map((d) => nameOf(d.device)).join(", ")} dari komputer ini. Rapatkan tepi layar agar kursor dapat menyeberang.` : "";
+      if (noRoute.textContent !== warning) noRoute.textContent = warning;
+    } else noRoute.hidden = true;
     view = drag ? drag.view : computeView(rects);
     const hit = collisions(rects);
     const cards = {};
@@ -141,7 +162,7 @@ export function mount(root, ctx) {
       let entry = cardNodes.get(key);
       if (!entry) {
         const card = h("button", { type: "button", tabindex: "0", "data-device": r.device, "data-monitor": r.id });
-        const title = h("strong", { text: r.id });
+        const title = h("strong");
         const sub = h("small", { text: dName });
         const bCtrl = h("span", { "data-badge": "pengendali", text: "Pengendali" });
         const bOff = h("span", { "data-badge": "offline", text: "Offline" });
@@ -152,12 +173,14 @@ export function mount(root, ctx) {
       }
       const cls = `layout-card${offline ? " offline" : ""}${colliding ? " collision" : ""}${dragging ? " dragging" : ""}`;
       if (entry.card.getAttribute("class") !== cls) entry.card.setAttribute("class", cls);
+      const label = screenLabel(r.device, r.id);
+      if (entry.title.textContent !== label) entry.title.textContent = label;
       if (entry.sub.textContent !== dName) entry.sub.textContent = dName;
       entry.card.setAttribute("data-x", String(r.x));
       entry.card.setAttribute("data-y", String(r.y));
       entry.card.setAttribute("data-w", String(r.w));
       entry.card.setAttribute("data-h", String(r.h));
-      entry.card.setAttribute("aria-label", `Monitor ${r.id}, ${dName}${controller ? ", pengendali" : ""}${offline ? ", offline" : ""}${colliding ? ", bentrok" : ""}. Panah menggeser perangkat ${STEP} piksel, Shift dan panah ${BIG_STEP} piksel.`);
+      entry.card.setAttribute("aria-label", `${label}, ${dName}${controller ? ", pengendali" : ""}${offline ? ", offline" : ""}${colliding ? ", bentrok" : ""}. Panah menggeser perangkat ${STEP} piksel, Alt dan panah 1 piksel, Shift dan panah ${BIG_STEP} piksel.`);
       const bSig = `${controller ? 1 : 0}${offline ? 1 : 0}${colliding ? 1 : 0}`;
       if (entry.sig !== bSig) {
         entry.sig = bSig;
@@ -198,7 +221,7 @@ export function mount(root, ctx) {
     tray.replaceChildren(
       ...Array.from(unplacedDevices, (id) => trayRow(`d:${id}`, { "data-unplaced-device": id }, `Perangkat ${nameOf(id)}`, () => place(id))),
       ...draft.unplaced_monitors.map((m) =>
-        trayRow(`m:${m.device}:${m.id}`, { "data-unplaced-monitor": `${m.device}:${m.id}` }, `Monitor ${monName([m.device, m.id])}`, () => place(m.device, m.id))),
+        trayRow(`m:${m.device}:${m.id}`, { "data-unplaced-monitor": `${m.device}:${m.id}` }, monName([m.device, m.id]), () => place(m.device, m.id))),
     );
     // Baris yang terfokus hilang: jatuh ke tombol baki pertama, atau Terapkan bila baki kosong.
     if (trayKey !== null) (trayBtns[trayKey] ?? Object.values(trayBtns)[0] ?? bApply).focus?.();
@@ -264,7 +287,7 @@ export function mount(root, ctx) {
 
   function schedulePreview() {
     clearTimeout(timer);
-    shown = { routes: [], conflicts: [] };
+    shown = { routes: [], conflicts: [], pending: true };
     timer = setTimeout(() => {
       timer = null;
       if (dead) return;
@@ -373,12 +396,14 @@ export function mount(root, ctx) {
     const v = KEYS[ev.key];
     if (!v || busy || drag) return;
     ev.preventDefault?.();
-    const step = ev.shiftKey ? BIG_STEP : STEP;
-    const next = shift(draft, device, v[0] * step, v[1] * step);
+    const step = ev.altKey ? 1 : ev.shiftKey ? BIG_STEP : STEP;
+    let next = shift(draft, device, v[0] * step, v[1] * step);
     // Menolak hanya bila gerakan MENAMBAH benturan; dokumen yang sudah bentrok boleh diperbaiki.
-    if (collisions(globalRects(next)) && !collisions(rectsNow())) {
-      say("Monitor akan bertumpuk. Gerakan dibatalkan.", true);
-      return;
+    const current = rectsNow();
+    if (collisions(globalRects(next)) && !collisions(current)) {
+      const { dx, dy } = snap(current, device, step, v);
+      if (dx * v[0] + dy * v[1] <= 0) return say("Monitor akan bertumpuk. Gerakan dibatalkan.", true);
+      next = shift(draft, device, dx, dy);
     }
     say("Perubahan belum disimpan.");
     setDraft(next, key);
@@ -441,12 +466,35 @@ export function mount(root, ctx) {
     }
     if (!next.devices.length) return say("Belum ada monitor terdeteksi untuk disusun.", true);
     const placedSet = new Set(next.devices.map((d) => deviceKey(d.device)));
+    const retained = draft.devices.filter((d) => !placedSet.has(deviceKey(d.device)));
+    const local = next.devices.find((d) => deviceKey(d.device) === "self");
+    const savedLocal = draft.devices.find((d) => deviceKey(d.device) === "self");
+    if (local && savedLocal) {
+      const dx = savedLocal.x - local.x;
+      const dy = savedLocal.y - local.y;
+      for (const d of next.devices) { d.x += dx; d.y += dy; }
+    }
+    const fixed = globalRects({ devices: retained });
+    const moving = globalRects(next);
+    if (moving.some((m) => fixed.some((f) => overlap(f, m)))) {
+      // Ruang layar offline tetap dipesan. Geser seluruh kelompok aktif agar tepinya tetap tersambung.
+      const reserved = bounds(fixed);
+      const arranged = bounds(moving);
+      const left = reserved.x - (arranged.x + arranged.w);
+      const right = reserved.x + reserved.w - arranged.x;
+      const dx = Math.abs(left) < right ? left : right;
+      for (const d of next.devices) d.x += dx;
+    }
+    next.devices.push(...clone(retained));
+    next.unplaced_monitors = draft.unplaced_monitors.filter((m) => !next.devices.some(
+      (d) => deviceKey(d.device) === deviceKey(m.device) && d.monitors.some((placed) => placed.id === m.id),
+    ));
     next.unplaced = [...new Set([...(active.doc.unplaced ?? []), ...(draft.unplaced ?? [])])]
-      .filter((id) => !placedSet.has(deviceKey(id)));
+      .filter((id) => !next.devices.some((d) => deviceKey(d.device) === deviceKey(id)));
     draft = next;
     clearTimeout(timer);
     timer = null;
-    shown = { routes: [], conflicts: [] };
+    shown = { routes: [], conflicts: [], pending: true };
     const r = ++req;
     const first = next.devices[0];
     render(`${first.device}:${first.monitors[0].id}`);

@@ -22,7 +22,7 @@
   border-radius: 14px;
   background: var(--card);
 }
-.dev-list-heading, .onb-actions, .dev-controller, .dev-section[data-section="pairing-window"] {
+.dev-list-heading, .onb-actions, .dev-controller, .dev-window-actions {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -103,8 +103,11 @@
 .dev-controller span, .dev-perm-banner span { flex: 1 1 250px; }
 .dev-error { color: var(--danger); margin: 4px 0 0; }
 .dev-section[data-section="pairing-window"] { background: var(--soft); padding: 10px 14px; border-radius: 14px; border-color: var(--line); }
-.dev-section[data-section="pairing-window"] > div { flex: 1 1 240px; }
+.dev-window-actions > div { flex: 1 1 240px; }
 .dev-section[data-section="pairing-window"] p { margin: 2px 0 0; font-size: .88em; }
+.local-addresses { display: grid; gap: 4px; margin-top: 6px; }
+.local-addresses > div { display: flex; flex-wrap: wrap; gap: 6px; }
+.local-addresses input { min-width: 0; flex: 1 1 14em; font-family: var(--mono); }
 
 .dev-backdrop { position: fixed; inset: 0; background: rgba(37, 35, 33, .46); z-index: 9; }
 .dev-dialog {

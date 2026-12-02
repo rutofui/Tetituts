@@ -276,13 +276,12 @@ impl Cache {
             let path = entry.path();
             if entry.file_type()?.is_dir() {
                 std::fs::remove_dir_all(path)?;
-            } else if let Err(e) = std::fs::remove_file(&path) {
+            } else {
+                let removed = std::fs::remove_file(&path);
                 // Di Windows, tautan direktori/junction melaporkan is_dir() == false tetapi harus dihapus dengan remove_dir.
                 #[cfg(windows)]
-                if std::fs::remove_dir(&path).is_ok() {
-                    continue;
-                }
-                return Err(e);
+                let removed = removed.or_else(|e| std::fs::remove_dir(&path).map_err(|_| e));
+                removed?;
             }
         }
         Ok(Cache {

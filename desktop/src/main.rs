@@ -63,6 +63,7 @@ macro_rules! app_handler {
             cmd_control::broadcast_stop,
             cmd_sharing::clipboard_send,
             cmd_sharing::clipboard_pause,
+            cmd_sharing::pick_send_files,
             cmd_sharing::files_send,
             cmd_sharing::transfer_answer,
             cmd_sharing::transfer_resolve,
@@ -83,6 +84,7 @@ macro_rules! app_handler {
 fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
     builder
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -602,16 +604,17 @@ mod tests {
                 "settings_set",
                 json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::secure_defaults("Uji", 24832, std::env::temp_dir().join("r"))).unwrap() }),
             ),
+            ("pick_send_files", json!({})),
             ("pick_receive_dir", json!({})),
         ];
-        assert_eq!(cases.len(), 36);
+        assert_eq!(cases.len(), 37);
         for (cmd, args) in cases {
             if cmd.starts_with("os_permissions_") {
                 continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine
             }
             if matches!(
                 cmd,
-                "pick_receive_dir" | "app_reveal_location" | "app_relaunch"
+                "pick_send_files" | "pick_receive_dir" | "app_reveal_location" | "app_relaunch"
             ) {
                 continue; // memanggil dialog/aksi OS atau AppHandle di luar runtime tiruan
             }

@@ -1,4 +1,5 @@
-import { DEFAULT_PORT, localOs, parseManual } from "./connect.js";
+import { DEFAULT_PORT, lanDiscovery, localAddressList, localOs, parseManual } from "./connect.js";
+import { formatChord } from "../lib/keyboard.js";
 
 const PERMS = [
   ["control", "Terima kendali mouse dan keyboard"],
@@ -40,6 +41,8 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
+  const discovery = lanDiscovery(ctx);
+  const addresses = localAddressList(doc, ctx.notify);
   let state = null;
   let dead = false;
   let timer = null;
@@ -87,6 +90,8 @@ export function mount(root, ctx) {
   const grid = el("div", { class: "dev-grid" });
   grid.append(peersEl, candEl);
   const winEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
+  const winControls = el("div", { class: "dev-window-actions" });
+  winEl.append(winControls, addresses.root);
   const dlgSlot = el("div", { "data-slot": "dialog" });
   root.replaceChildren(head, status, permBanner, hint, winEl, grid, dlgSlot);
 
@@ -100,7 +105,8 @@ export function mount(root, ctx) {
       if (dead) return false;
       if (e?.code === "bukan_pengendali") say(HINT_CONTROLLER);
       else say((typeof e?.message === "string" && e.message) || "Terjadi galat.");
-      ctx.notify?.(status.textContent);
+      if (cmd === "pairing_confirm" && dlg?.attempt === args.attempt) dlg.error.textContent = status.textContent;
+      else ctx.notify?.(status.textContent);
       return false;
     }
   }
@@ -114,7 +120,7 @@ export function mount(root, ctx) {
     if (f?.mode === "broadcast" && (f.members ?? []).some((m) => m.peer === p.id)) return "Anggota siaran";
     return "";
   }
-  function peerRow(p, expanded) {
+  function peerRow(p, expanded, chord) {
     const row = el("li", { class: "dev-peer", "data-peer": p.id });
     const info = el("div", { class: "dev-info" });
     info.append(el("strong", { "data-field": "name" }, p.name || "Perangkat tanpa nama"));
@@ -136,6 +142,7 @@ export function mount(root, ctx) {
     const disconnect = btn("disconnect", p.online ? "Putuskan" : "Hentikan percobaan koneksi", () => run("peer_disconnect", { peer: p.id }));
     const focus = btn("focus", "Kendalikan", () => run("focus_set", { target: { type: "peer", peer: p.id } }),
       p.online ? {} : { disabled: "", title: "Perangkat sedang terputus" });
+    if (p.online && state?.me?.controller && chord) focus.setAttribute("aria-describedby", "dev-return-shortcut");
     if (p.online) acts.append(focus, disconnect);
     else acts.append(btn("connect", "Sambungkan", () => run("peer_connect", { peer: p.id }, "Menyambungkan…")));
     row.append(info, acts);
@@ -236,6 +243,7 @@ export function mount(root, ctx) {
     const kids = [info];
     if (winOpen()) {
       info.append(el("p", { "data-field": "countdown" }, countdownText()));
+      info.append(el("p", {}, `Di komputer lain, pilih Pasangkan di samping ${state?.me?.name || "nama komputer ini"}.`));
       info.append(el("p", { "data-field": "attempts" }, `Sisa percobaan: ${pv.attempts_left}`));
       kids.push(btn("pairing-close", "Tutup pemasangan", () => run("pairing_close", undefined)));
     } else {
@@ -245,7 +253,8 @@ export function mount(root, ctx) {
       kids.push(btn("pairing-open", "Izinkan pemasangan", () => run("pairing_open", undefined, "Pemasangan dibuka."),
         listening ? {} : { disabled: "", title: "Aktifkan terima koneksi masuk di Pengaturan" }));
     }
-    winEl.replaceChildren(...kids);
+    addresses.update(state?.me);
+    winControls.replaceChildren(...kids);
     if (winOpen() && !timer) timer = setInterval(tick, 1000);
     else if (!winOpen() && timer) stopTimer();
   }
@@ -306,7 +315,8 @@ export function mount(root, ctx) {
     }
     d.box = box;
     d.acts = el("div", { class: "dev-actions" });
-    box.append(d.acts);
+    d.error = el("p", { role: "alert", class: "dev-error", "data-pair-error": "" });
+    box.append(d.error, d.acts);
     renderActs(d);
     const backdrop = el("div", { class: "dev-backdrop" });
     backdrop.addEventListener("pointerdown", (e) => { e.preventDefault?.(); d.box?.focus?.(); });
@@ -323,9 +333,13 @@ export function mount(root, ctx) {
       ? { attempt: d.attempt, accept: true, perms: allPerms(d.perms), make_controller: d.initiator ? !!d.make : false }
       : rejectArgs(d.attempt);
     // Menolak adalah keputusan lokal: dialog selalu menutup, pengiriman best-effort.
-    if (accept) { d.sent = true; renderActs(d); } else closeDialog();
+    if (accept) { d.error.textContent = ""; d.sent = true; renderActs(d); } else closeDialog();
     const ok = await run("pairing_confirm", args, accept ? "Menunggu konfirmasi perangkat lain…" : "Pemasangan ditolak.");
-    if (!ok && accept && !dead && dlg === d) { d.sent = false; renderActs(d); d.box.focus?.(); }
+    if (!ok && accept && !dead && dlg === d) {
+      d.sent = false;
+      renderActs(d);
+      d.box.focus?.();
+    }
   }
   function focusables(n, out = []) {
     for (const c of Array.from(n.children)) {
@@ -436,8 +450,13 @@ export function mount(root, ctx) {
       .filter((row) => row.querySelector("details[open]")).map((row) => row.getAttribute("data-peer")));
     const header = el("h3", { id: "dev-h-peers", class: "dev-list-heading" }, "Perangkat tersimpan");
     const pl = el("ul", { class: "dev-list" });
-    pl.append(...peers.map((p) => peerRow(p, open.has(p.id))));
-    peersEl.replaceChildren(header, peers.length ? pl : el("p", { class: "dev-empty" },
+    const chord = formatChord(state?.settings?.chord, ctx.os ?? localOs());
+    pl.append(...peers.map((p) => peerRow(p, open.has(p.id), chord)));
+    const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, `Kembali ke komputer ini: ${chord}.`);
+    const canControl = state?.me?.controller && peers.some(p => p.online);
+    const away = f && f.mode !== "local";
+    if (chord && away) back.append(shortcut);
+    peersEl.replaceChildren(header, ...(chord && canControl && !away ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" },
       state ? "Belum ada perangkat yang dipasangkan." : "Menunggu daftar perangkat…"));
     const cands = state?.candidates ?? [];
     const nearby = el("div", { class: "dev-list-heading" });
@@ -445,7 +464,13 @@ export function mount(root, ctx) {
       btn("connect-address", "Sambung lewat alamat", () => ctx.show("connect")));
     const cl = el("ul", { class: "dev-list" });
     cl.append(...cands.map(candRow));
-    candEl.replaceChildren(nearby, cands.length ? cl : el("p", { class: "dev-empty" },
+    candEl.replaceChildren(nearby);
+    if (discovery.error) {
+      candEl.append(el("p", { class: "dev-error", role: "alert" }, discovery.error),
+        btn("lan-retry", "Coba lagi", () => discovery.retry?.()));
+    }
+    if (cands.length) candEl.append(cl);
+    else if (!discovery.error) candEl.append(el("p", { class: "dev-empty" },
       "Belum ada perangkat ditemukan. Buka Tetituts di komputer lain pada jaringan yang sama."));
     candEl.hidden = !state;
     winEl.hidden = !state;
@@ -454,6 +479,7 @@ export function mount(root, ctx) {
   }
 
   const stopListen = ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing);
+  discovery.addEventListener("change", render);
   state = ctx.state?.get?.() ?? null;
   render();
 
@@ -461,6 +487,7 @@ export function mount(root, ctx) {
     update(s) { if (dead) return; state = s ?? null; render(); },
     unmount() {
       dead = true;
+      discovery.removeEventListener("change", render);
       stopListen();
       doc.removeEventListener("keydown", onKey);
       stopTimer();

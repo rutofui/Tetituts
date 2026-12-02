@@ -331,6 +331,8 @@ pub struct ClipSync {
     jobs: Vec<Job>,
     handled: Option<Handled>,
     outstanding: Vec<Outstanding>,
+    /// Jalur yang ditampilkan di UI. Hanya jawaban tawaran ini boleh mengubah status kirim.
+    pending_result: Option<(DeviceId, u64)>,
     // tujuan
     lease: Option<(DeviceId, LeasePurpose)>,
     staging: Vec<Staging>,
@@ -394,6 +396,7 @@ impl ClipSync {
             jobs: Vec::new(),
             handled: None,
             outstanding: Vec::new(),
+            pending_result: None,
             lease: None,
             staging: Vec::new(),
             inflight: Vec::new(),
@@ -495,6 +498,7 @@ impl ClipSync {
             self.clear_latest();
         }
         if !(mine.clip_read && theirs.clip_write) {
+            self.fail_pending_result(peer, &mut out);
             self.jobs.retain(|j| j.dest != Endpoint::Peer(peer));
             self.cancel_outstanding_to(peer, |_| true, &mut out);
         }
@@ -548,6 +552,9 @@ impl ClipSync {
         self.paused = paused;
         self.clip.set_paused(paused);
         if paused {
+            if self.pending_result.take().is_some() {
+                out.push(Output::Status(ClipboardStatus::Idle));
+            }
             self.clear_latest();
             self.waiters.clear();
             self.announced = None;
@@ -570,6 +577,7 @@ impl ClipSync {
         if meta.ours && self.clip.owned_token() == Some(meta.token) {
             return out;
         }
+        self.pending_result = None;
         self.local_gen += 1;
         // Salinan baru membatalkan semua yang tertunda dan membatalkan layanan fetch lama.
         let _ = self.clip.local_copy(meta.token);
@@ -826,10 +834,10 @@ impl ClipSync {
         applied: bool,
         out: &mut Vec<Output>,
     ) {
-        let before = self.outstanding.len();
         self.outstanding
             .retain(|o| !(o.dest == peer && o.out_version == version));
-        if self.outstanding.len() != before {
+        if self.pending_result == Some((peer, version)) {
+            self.pending_result = None;
             out.push(Output::Status(if applied {
                 ClipboardStatus::Applied
             } else {
@@ -886,6 +894,7 @@ impl ClipSync {
                 self.apply_prepared(prepared, Some(peer), version, out);
             }
             ClipPayload::Files { offer } => {
+                self.pending_result = None;
                 self.staging.push(Staging {
                     prepared,
                     peer,
@@ -931,6 +940,7 @@ impl ClipSync {
     ) {
         match self.clip.apply(prepared) {
             Some(publication) => {
+                self.pending_result = None;
                 self.inflight.push(Inflight {
                     publication: publication.clone(),
                     reply,
@@ -994,6 +1004,7 @@ impl ClipSync {
 
     /// Hub: kirim eksplisit isi terbaru ke satu peer (berlaku juga saat Broadcast).
     pub fn send_to(&mut self, peer: DeviceId, env: Env) -> Result<Vec<Output>, SendError> {
+        self.pending_result = None;
         let ps = self.peers.get(&peer).ok_or(SendError::UnknownPeer)?;
         if ps.info.role != Role::Target {
             return Err(SendError::NotController);
@@ -1311,6 +1322,7 @@ impl ClipSync {
             }
             if self.inflight_valid(&self.inflight[i]) {
                 self.inflight[i].retry = false;
+                self.pending_result = None;
                 out.push(Output::Publish(self.inflight[i].publication.clone()));
                 i += 1;
             } else {
@@ -1491,6 +1503,9 @@ impl ClipSync {
         if !self.dest_supports(l.kind, dest) {
             return Err(SendError::Unsupported);
         }
+        // Begitu mulai mengambil atau menerapkan isi untuk tujuan baru, jawaban
+        // kiriman terdahulu sudah tidak menjelaskan pekerjaan yang terlihat.
+        self.pending_result = None;
         self.jobs.retain(|j| j.dest != dest);
         match l.kind {
             ClipKind::Text { .. } => {
@@ -1526,6 +1541,7 @@ impl ClipSync {
         if self.fetch.as_ref().is_some_and(|f| {
             f.source == l.source && f.session == l.session && f.version == l.version
         }) {
+            out.push(Output::Status(ClipboardStatus::Receiving));
             return;
         }
         self.fetch = Some(Fetch {
@@ -1543,6 +1559,11 @@ impl ClipSync {
             }
         }
         out.push(Output::Status(ClipboardStatus::Receiving));
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn preparing_route(&self) -> Option<(Endpoint, Endpoint)> {
+        Some((self.latest?.source, self.jobs.last()?.dest))
     }
 
     fn accept_fetched(&mut self, source: Endpoint, session: u64, version: u64, text: String) {
@@ -1628,6 +1649,7 @@ impl ClipSync {
         match self.peers.get_mut(&d) {
             Some(p) => {
                 p.out_version += 1;
+                self.pending_result = Some((d, p.out_version));
                 p.out_version
             }
             None => 0,
@@ -1652,6 +1674,10 @@ impl ClipSync {
                 .partition(|o| pred(o));
         self.outstanding = keep;
         for o in cancel {
+            if self.pending_result == Some((o.dest, o.out_version)) {
+                self.pending_result = None;
+                out.push(Output::Status(ClipboardStatus::Idle));
+            }
             out.push(Output::CancelFiles {
                 peer: Endpoint::Peer(o.dest),
                 offer: o.offer,
@@ -1670,6 +1696,7 @@ impl ClipSync {
 
     /// Buang pekerjaan hub dan sumber yang melibatkan `peer`.
     fn drop_peer_work(&mut self, peer: DeviceId, cancel: bool, out: &mut Vec<Output>) {
+        self.fail_pending_result(peer, out);
         let e = Endpoint::Peer(peer);
         if self.latest.is_some_and(|l| l.source == e) {
             self.clear_latest();
@@ -1680,6 +1707,13 @@ impl ClipSync {
             self.cancel_outstanding_to(peer, |_| true, out);
         } else {
             self.outstanding.retain(|o| o.dest != peer);
+        }
+    }
+
+    fn fail_pending_result(&mut self, peer: DeviceId, out: &mut Vec<Output>) {
+        if self.pending_result.is_some_and(|(p, _)| p == peer) {
+            self.pending_result = None;
+            out.push(Output::Status(ClipboardStatus::Failed));
         }
     }
 

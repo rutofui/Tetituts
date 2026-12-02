@@ -10,6 +10,7 @@ use crate::app_rt::{Emit, Rt, SharedPerms, EV_DIAGNOSIS, EV_LAYOUT_PREVIEW, EV_N
 use crate::app_rt::{EV_PAIRING, EV_TRANSFER};
 use crate::profile::{Profile, ProfileDirs};
 use crate::store::FileStore;
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
@@ -20,6 +21,7 @@ use tetituts::engine::api::{AppState, EngineCommand, EngineConfig, EngineEvent, 
 use tetituts::engine::{start_with, EngineEnv};
 use tetituts::identity::Identity;
 use tetituts::ports::Adapters;
+use tetituts::proto::OfferId;
 
 /// Kait yang dipanggil jembatan untuk tiap `AppState` baru (tray, pemutar skrip uji).
 pub type StateHook = Box<dyn FnMut(&AppState) + Send>;
@@ -113,6 +115,105 @@ impl Bridge {
                 }
             })
     }
+}
+
+/// Snapshot dapat berulang. Setelah tawaran terlihat di aplikasi, menyembunyikan
+/// jendela tidak memunculkan notifikasi kedua untuk tawaran yang sama.
+fn notify_new_offers(
+    state: &AppState,
+    previous: &mut HashSet<OfferId>,
+    window_state: impl Fn() -> Option<(bool, bool, bool)>,
+    mut notify: impl FnMut(String, &str, &str),
+) {
+    use tetituts::engine::api::{TransferDirection, TransferState};
+    let mut pending = HashSet::new();
+    for t in &state.transfers {
+        if t.direction != TransferDirection::Receive || t.state != TransferState::Offered {
+            continue;
+        }
+        pending.insert(t.offer);
+        if previous.contains(&t.offer) {
+            continue;
+        }
+        let Some((visible, focused, minimized)) = window_state() else {
+            continue;
+        };
+        if visible && focused && !minimized {
+            continue;
+        }
+        let sender = t
+            .origin
+            .as_ref()
+            .map(|p| p.name.as_str())
+            .or_else(|| {
+                state
+                    .peers
+                    .iter()
+                    .find(|p| p.id == t.peer)
+                    .map(|p| p.name.as_str())
+            })
+            .unwrap_or("perangkat lain");
+        notify(
+            tetituts::engine::api::hexid::encode(&t.offer),
+            sender,
+            &t.label,
+        );
+    }
+    *previous = pending;
+}
+
+fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> StateHook {
+    use tauri::{Emitter, Manager};
+    use tauri_plugin_notification::NotificationExt;
+
+    let app = app.clone();
+    let open = app.clone();
+    if let Err(e) = app.notification().on_action(move |action| {
+        let offer = action
+            .notification()
+            .and_then(|n| n.extra().get("offer"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        let handle = open.clone();
+        let _ = open.run_on_main_thread(move || {
+            crate::tray::show_main(&handle, crate::tray::Raise::User);
+            let _ = handle.emit_to(crate::tray::MAIN_LABEL, "tetituts://open-transfers", offer);
+        });
+    }) {
+        eprintln!("Tetituts: tindakan notifikasi tidak tersedia: {e}");
+    }
+    let mut previous = HashSet::new();
+    Box::new(move |state| {
+        let window = || app.get_webview_window(crate::tray::MAIN_LABEL);
+        notify_new_offers(
+            state,
+            &mut previous,
+            || {
+                let w = window()?;
+                Some((
+                    w.is_visible().unwrap_or(false),
+                    w.is_focused().unwrap_or(false),
+                    w.is_minimized().unwrap_or(false),
+                ))
+            },
+            |offer, sender, label| {
+                if let Err(e) = app
+                    .notification()
+                    .builder()
+                    .title(format!("Kiriman dari {sender}"))
+                    .extra("offer", offer)
+                    .body(format!("{label} · Buka Tetituts untuk meninjau."))
+                    .show()
+                {
+                    eprintln!("Tetituts: notifikasi kiriman gagal: {e}");
+                    if let Some(w) = window() {
+                        let _ =
+                            w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+                    }
+                }
+            },
+        );
+    })
 }
 
 /// Menjalankan engine dan membangun `Rt` + jembatan (belum berjalan).
@@ -410,7 +511,7 @@ pub fn start<R: tauri::Runtime>(
         }
         Err(message) => Some(message),
     };
-    let mut on_state: Vec<StateHook> = Vec::new();
+    let mut on_state = vec![incoming_file_notifications(app)];
     #[cfg(feature = "dev-hooks")]
     if let Some(hook) = crate::dev_hooks::install(hooks, &mut adapters, &mut cfg)? {
         on_state.push(hook);
@@ -517,6 +618,71 @@ mod tests {
         let long = "x".repeat(200);
         let cfg = engine_config(&Profile::default(), &long, &dirs());
         assert_eq!(cfg.name.len(), tetituts::proto::MAX_NAME_BYTES);
+    }
+
+    #[test]
+    fn native_offer_alerts_follow_window_and_transfer_state() {
+        use tetituts::engine::api::{PeerName, TransferDirection, TransferState};
+        let mut state: AppState =
+            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let mut transfer = state.transfers[0].clone();
+        let peer = state.peers[0].clone();
+        transfer.peer = peer.id;
+        transfer.direction = TransferDirection::Receive;
+        transfer.state = TransferState::Offered;
+        transfer.origin = None;
+        let offer = tetituts::engine::api::hexid::encode(&transfer.offer);
+        let mut prev = HashSet::new();
+        let mut alerts = Vec::new();
+        let mut update = |s: &AppState, window| {
+            notify_new_offers(
+                s,
+                &mut prev,
+                || window,
+                |id, sender, label| alerts.push((id, sender.to_owned(), label.to_owned())),
+            );
+            std::mem::take(&mut alerts)
+        };
+        for window in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            state.transfers.clear();
+            update(&state, Some(window));
+            state.transfers.push(transfer.clone());
+            assert_eq!(
+                update(&state, Some(window)),
+                vec![(offer.clone(), peer.name.clone(), transfer.label.clone())]
+            );
+            assert!(update(&state, Some(window)).is_empty());
+        }
+        for (dir, status) in [
+            (TransferDirection::Send, TransferState::Offered),
+            (TransferDirection::Receive, TransferState::Running),
+        ] {
+            state.transfers[0].direction = dir;
+            state.transfers[0].state = status;
+            assert!(update(&state, Some((false, false, false))).is_empty());
+        }
+        state.transfers[0] = transfer.clone();
+        assert!(update(&state, Some((true, true, false))).is_empty());
+        assert!(update(&state, Some((false, false, false))).is_empty());
+        state.transfers[0].offer = [8; 16];
+        state.transfers[0].origin = Some(PeerName {
+            device: peer.id,
+            name: "Asal".into(),
+        });
+        assert_eq!(update(&state, Some((false, false, false)))[0].1, "Asal");
+        state.peers.clear();
+        state.transfers[0].origin = None;
+        state.transfers[0].offer = [9; 16];
+        assert_eq!(
+            update(&state, Some((false, false, false)))[0].1,
+            "perangkat lain"
+        );
+        state.transfers[0].offer = [10; 16];
+        assert!(update(&state, None).is_empty());
     }
 
     #[test]

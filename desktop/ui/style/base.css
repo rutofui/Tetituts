@@ -157,15 +157,23 @@ body {
 .shell-nav [data-nav="onboarding"] { margin-top: 8px; position: relative; }
 .shell-nav [data-nav="onboarding"][data-attention="true"]::after {
   content: "";
-  position: absolute;
-  inset-inline-end: 10px;
-  inset-block-start: 50%;
+  flex: none;
+  margin-inline-start: auto;
   width: 8px;
   height: 8px;
-  margin-block-start: -4px;
+
   border-radius: 50%;
   background: var(--danger);
 }
+.shell-nav [data-pending]::after {
+  content: attr(data-pending);
+  margin-inline-start: auto;
+  padding: 0 .45em;
+  border-radius: 1em;
+  color: var(--on-accent);
+  background: var(--fill);
+}
+body:has(.dev-dialog) .shell-notice { visibility: hidden; }
 .shell-nav button:hover { background: var(--soft); border: 0; }
 .shell-nav button[aria-current="page"] {
   color: var(--ink);

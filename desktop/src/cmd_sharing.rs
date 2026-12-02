@@ -34,6 +34,30 @@ pub(crate) fn require_sharing(rt: &Rt) -> Result<(), EngineError> {
     Err(EngineError::new(codes::NOT_AVAILABLE, NOT_INSTALLED))
 }
 
+/// Membuka pemilih berkas saja. Pengiriman menunggu konfirmasi terpisah di UI.
+#[tauri::command(async)]
+pub fn pick_send_files<R: tauri::Runtime>(
+    window: tauri::WebviewWindow<R>,
+) -> Result<Vec<String>, EngineError> {
+    use tauri_plugin_dialog::DialogExt;
+    window
+        .dialog()
+        .file()
+        .set_parent(&window)
+        .blocking_pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|file| {
+            let path = file
+                .into_path()
+                .map_err(|e| invalid(format!("Jalur berkas tidak sah: {e}")))?;
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| invalid("Nama berkas bukan UTF-8"))
+        })
+        .collect()
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn clipboard_send(rt: tauri::State<'_, Rt>, peer: PeerArg) -> Result<(), EngineError> {
     require_sharing(&rt)?;

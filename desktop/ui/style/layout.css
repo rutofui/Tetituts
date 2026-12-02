@@ -103,6 +103,7 @@
   gap: 6px;
 }
 .layout-footer h3 { margin: 0 0 4px; font-size: .88rem; color: var(--muted); }
+.layout-route-warning { margin: 0; color: var(--accent); font-size: .88rem; }
 [data-panel="layout"] [data-status]:empty, [data-panel="layout"] ul:empty { margin: 0; }
 [data-panel="layout"] [data-status][data-error], [data-panel="layout"] [data-conflicts] { color: var(--danger); }
 .layout-details { border-top: 1px solid var(--line); padding-top: 6px; font-size: .88rem; }

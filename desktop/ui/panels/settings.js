@@ -1,4 +1,4 @@
-import { KEY_LABELS } from "../lib/keyboard.js";
+import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "./connect.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
@@ -86,7 +86,7 @@ export function mount(root, ctx) {
   const control = group("Mouse dan keyboard");
   line(control, "controller", "Kendalikan perangkat lain", "checkbox", true);
   const os = ctx.os ?? localOs();
-  const modLabels = { ctrl: "Ctrl", alt: os === "macos" ? "Option" : "Alt", shift: "Shift", meta: os === "macos" ? "Cmd" : os === "windows" ? "Win" : "Super" };
+  const modLabels = modifierLabels(os);
   const chordBox = el("span", { class: "settings-chord", role: "group", "aria-label": "Pintasan kembali ke komputer ini" });
   for (const m of MODS) {
     const lab = el("label");
@@ -153,6 +153,12 @@ export function mount(root, ctx) {
   }
   function showDir() { dirVal.textContent = draftDirLabel ? `${draftDirLabel} (${draftDir})` : draftDir; }
 
+  function draftValue(field) {
+    if (field === "receive_dir") return draftDir;
+    const control = controls[field];
+    return control.getAttribute("type") === "checkbox" ? control.checked : control.value;
+  }
+
   /** Objek Settings LENGKAP: dasar `latest`, hanya bidang `touched` ditimpa dari kontrol. */
   function collect() {
     const out = { ...latest, experimental: { ...(latest?.experimental ?? {}) } };
@@ -202,7 +208,7 @@ export function mount(root, ctx) {
     clearErrors();
     if (!latest) { formErr.textContent = "Tunggu sampai pengaturan selesai dimuat."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
-    const sent = new Set(touched); // R-2: suntingan selama invoke tetap ditandai
+    const sent = new Map([...touched].map((field) => [field, draftValue(field)]));
     const s = collect();
     const v = validateSettings(s);
     if (!v.ok) {
@@ -216,10 +222,10 @@ export function mount(root, ctx) {
       await ctx.ipc.invoke("settings_set", { settings: s });
       if (!alive) return;
       if (latest === base) latest = s;
-      for (const f of sent) touched.delete(f);
+      for (const [field, value] of sent) if (draftValue(field) === value) touched.delete(field);
       syncDirty();
       fill();
-      ctx.notify("Pengaturan disimpan");
+      ctx.notify(touched.size ? "Pengaturan disimpan. Perubahan terbaru masih perlu disimpan." : "Pengaturan disimpan");
     } catch (e) {
       if (alive) formErr.textContent = `Gagal menyimpan: ${errText(e)}`;
     } finally {

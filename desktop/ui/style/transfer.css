@@ -35,6 +35,11 @@
 [data-panel="transfer"] .zone div { display: grid; overflow-wrap: anywhere; }
 [data-panel="transfer"] .zone span { color: var(--muted); font-size: .86em; }
 [data-panel="transfer"] .zone-why::first-letter { text-transform: uppercase; }
+[data-send-review] { margin: .5rem 0; padding: .65rem .75rem; border: 1px solid var(--accent); border-radius: 10px; }
+[data-send-review] h4 { margin: 0 0 .35rem; }
+[data-send-review] .send-files { margin-bottom: .45rem; max-height: 8em; overflow: auto; overflow-wrap: anywhere; }
+[data-panel="transfer"] [data-action="send-files"]:not([aria-disabled="true"]) { background: var(--fill); color: var(--on-accent); }
+[data-panel="transfer"] li[data-awaiting] { padding-inline-start: .65rem; border-inline-start: 3px solid var(--accent); }
 [data-panel="transfer"] li[data-transfer] { overflow-wrap: anywhere; padding: .5rem 0; }
 [data-panel="transfer"] li[data-transfer] + li { border-top: 1px solid var(--line); }
 [data-panel="transfer"] progress { width: 100%; height: .45rem; accent-color: var(--accent); }

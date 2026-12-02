@@ -32,6 +32,7 @@
     "allow-broadcast-stop",
     "allow-clipboard-send",
     "allow-clipboard-pause",
+    "allow-pick-send-files",
     "allow-files-send",
     "allow-transfer-answer",
     "allow-transfer-resolve",

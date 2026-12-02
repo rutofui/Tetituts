@@ -24,7 +24,8 @@ const POLL_MS = 2500;
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
-  const isMac = (ctx.os ?? localOs()) === "macos";
+  const os = ctx.os ?? localOs();
+  const isMac = os === "macos";
   let dead = false;
   let perms = null;
   let recheck_result = null; // hasil Periksa ulang, diprioritaskan sampai state berubah
@@ -125,8 +126,10 @@ export function mount(root, ctx) {
       if (r && typeof r === "object") {
         recheck_result = r;
         recheck_base = base;
-        perms = r;
-        render();
+        if (!same(perms, r)) {
+          perms = r;
+          render();
+        }
       }
     }, (e) => {
       statusBusy = false;
@@ -234,6 +237,8 @@ export function mount(root, ctx) {
   function render() {
     if (dead) return;
     const act = doc.activeElement;
+    const inGuide = act && guide.contains(act);
+    const guideAction = inGuide ? act.getAttribute("data-action") : null;
     const keepPerm = act && root.contains(act) ? act?.closest?.("[data-perm]")?.getAttribute?.("data-perm") : null;
     const keepAction = keepPerm ? act.getAttribute("data-action") : null;
     if (!perms || typeof perms !== "object") {
@@ -255,17 +260,18 @@ export function mount(root, ctx) {
     let need = 0, unknown = 0, granted = 0;
     const rows = PERMS.filter(([k]) => network.hidden || k !== "local_network").map(([k, name, why]) => {
       const s = stateOf(k);
-      const btnText = btnTextFor(k, s);
-      if (isMissing(s)) need++;
+      const portal = os === "linux" && (k === "post_events" || k === "listen_events") && s === "not_determined";
+      const btnText = portal ? null : btnTextFor(k, s);
+      if (!portal && isMissing(s)) need++;
       if (s === "unknown") unknown++;
       if (s === "granted") granted++;
       const li = el("li", { class: "onb-row", "data-perm": k });
       const info = el("div");
       info.append(
         el("strong", { "data-role": "name" }, name),
-        el("p", { "data-role": "why" }, isMac && k === "bluetooth" ? "Opsional untuk koneksi Bluetooth." : why),
+        el("p", { "data-role": "why" }, portal ? "Wayland akan meminta persetujuan saat sesi kendali dimulai." : isMac && k === "bluetooth" ? "Opsional untuk koneksi Bluetooth." : why),
       );
-      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, LABEL[s]));
+      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, portal ? "Saat sesi dimulai" : LABEL[s]));
       if (btnText) {
         const b = el("button", {
           type: "button",
@@ -280,12 +286,16 @@ export function mount(root, ctx) {
     list.replaceChildren(...rows);
     if (keepPerm) {
       const again = list.querySelector(`[data-perm="${keepPerm}"]`)?.querySelector(`[data-action="${keepAction}"]`);
-      if (again) again.focus();
+      (again ?? recheckBtn).focus?.();
+    } else if (inGuide) {
+      const again = guideAction ? guide.querySelector(`[data-action="${guideAction}"]`) : guide.querySelector("summary");
+      (again ?? guide.querySelector('[data-action="guide-accessibility"]') ?? guide.querySelector('[data-action="guide-listen"]') ?? guide.querySelector("summary"))?.focus?.();
     }
     const notes = [];
     if (need) notes.push(`${need} izin belum diberikan.`);
     if (unknown) notes.push(`Periksa status ${unknown} izin di pengaturan sistem.`);
-    summary.textContent = notes.join(" ") || (granted ? `${granted} izin diberikan.` : "Sistem ini tidak memerlukan izin tersebut.");
+    const sessionPermission = os === "linux" && ["listen_events", "post_events"].some(k => stateOf(k) === "not_determined");
+    summary.textContent = notes.join(" ") || (sessionPermission ? "Izin input diminta saat sesi kendali dimulai." : granted ? `${granted} izin diberikan.` : "Sistem ini tidak memerlukan izin tersebut.");
     updatePoll();
   }
 

@@ -264,6 +264,63 @@ export function errorText(e) {
   return String(e?.message ?? e ?? "Galat tak dikenal");
 }
 
+// Perangkat dan Koneksi mengamati satu pencarian LAN milik shell.
+export function lanDiscovery(ctx) {
+  return ctx.lanDiscovery ??= new EventTarget();
+}
+
+export function localAddressList(doc, notify) {
+  const root = doc.createElement("div");
+  root.setAttribute("class", "local-addresses");
+  const title = doc.createElement("strong");
+  title.textContent = "Alamat komputer ini";
+  let previous = null;
+  function update(me) {
+    const addresses = new Set();
+    if (me?.listening) for (const raw of me.addresses ?? []) {
+      const parsed = parseManual(raw, me.port);
+      if (parsed.ok) addresses.add(parsed.canonical);
+    }
+    const key = JSON.stringify([...addresses]);
+    if (key === previous) return;
+    previous = key;
+    root.hidden = addresses.size === 0;
+    root.replaceChildren(title);
+    for (const address of addresses) {
+      const row = doc.createElement("div");
+      const input = doc.createElement("input");
+      input.setAttribute("type", "text");
+      input.setAttribute("readonly", "");
+      input.setAttribute("aria-label", "Alamat LAN komputer ini");
+      input.value = address;
+      const copy = doc.createElement("button");
+      copy.setAttribute("type", "button");
+      copy.setAttribute("aria-label", `Salin alamat komputer ini ${address}`);
+      copy.textContent = "Salin alamat";
+      copy.addEventListener("click", async () => {
+        try {
+          await doc.defaultView.navigator.clipboard.writeText(address);
+        } catch {
+          input.focus();
+          input.select();
+          try {
+            if (doc.execCommand?.("copy")) {
+              notify?.("Alamat komputer ini disalin.");
+              return;
+            }
+          } catch { /* WebView membatasi akses papan klip; alamat tetap terpilih. */ }
+          notify?.("Alamat dipilih. Gunakan pintasan Salin untuk menyalinnya.");
+          return;
+        }
+        notify?.("Alamat komputer ini disalin.");
+      });
+      row.append(input, copy);
+      root.append(row);
+    }
+  }
+  return { root, update };
+}
+
 // ---- Tailscale ----
 const TS_TEXT = {
   running: "Tailscale aktif",
@@ -320,6 +377,8 @@ export function mount(root, ctx) {
     return { s, support };
   }
   const lan = section("lan", "Perangkat di jaringan lokal");
+  const discovery = lanDiscovery(ctx);
+  const addresses = localAddressList(doc, ctx.notify);
   const lanError = h("p", { "data-role": "lan-error", role: "alert" });
   lanError.hidden = true;
   const lanRetry = button("lan-retry", "Coba lagi", () => startLan());
@@ -330,7 +389,7 @@ export function mount(root, ctx) {
   const lanList = h("ul", { "data-role": "lan-list" });
   const lanEmpty = h("p", { "data-role": "lan-empty" },
     "Belum ada komputer yang ditemukan. Hubungkan kedua komputer ke jaringan yang sama melalui Wi-Fi atau kabel. Di komputer tujuan, buka Tetituts dan pastikan “Terima koneksi masuk” aktif di Pengaturan. Daftar ini diperbarui otomatis.");
-  lan.s.append(lanErrBox, lanEmpty, lanList);
+  lan.s.append(lanErrBox, lanEmpty, lanList, addresses.root);
 
   const manual = section("manual", "Alamat manual");
   const hostInput = h("input", { type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none" });
@@ -474,21 +533,22 @@ export function mount(root, ctx) {
 
   // ---- LAN: penemuan otomatis sejak panel dipasang, apa pun visibilitasnya; berhenti saat unmount ----
   let lanOn = false;
+  function reportLanError(message) {
+    discovery.error = message;
+    setText(lanError, message);
+    lanRetry.hidden = lanError.hidden;
+    lanErrBox.hidden = lanError.hidden;
+    lanEmpty.hidden = !current || lanList.children.length > 0 || !!message;
+    discovery.dispatchEvent(new Event("change"));
+  }
   function startLan() {
     lanOn = true;
-    setText(lanError, "");
-    lanRetry.hidden = true;
-    lanErrBox.hidden = true;
-    lanEmpty.hidden = !current || lanList.children.length > 0;
+    reportLanError("");
     ipc.invoke("lan_browse", { on: true }).catch((e) => {
-      if (alive) {
-        setText(lanError, errorText(e));
-        lanRetry.hidden = lanError.hidden;
-        lanErrBox.hidden = lanError.hidden;
-        lanEmpty.hidden = true;
-      }
+      if (alive) reportLanError(`Pencarian jaringan lokal gagal. ${errorText(e)}`);
     });
   }
+  discovery.retry = startLan;
   // Visibilitas hanya memengaruhi BLE (pindai Bluetooth berhenti saat panel tersembunyi atau experimental.ble mati).
   function syncVisibility() {
     if (!visible() || !bleEnabled()) {
@@ -578,6 +638,7 @@ export function mount(root, ctx) {
 
   function render() {
     const s = current;
+    addresses.update(s?.me);
     renderSupport(lan.support, "lan");
     renderSupport(manual.support, "lan");
     renderSupport(ts.support, "tailscale");
@@ -595,6 +656,7 @@ export function mount(root, ctx) {
     if (nextLanSig !== lanSig) {
       lanSig = nextLanSig;
       lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false)));
+      if (discovery.error && lanCandidates.length) reportLanError("");
     }
     lanEmpty.hidden = !s || lanCandidates.length > 0 || !lanError.hidden;
     const tsCandidates = cands.filter((c) => c.source === "tailscale");
@@ -667,6 +729,7 @@ export function mount(root, ctx) {
       const wasLan = lanOn;
       const wasBle = bleActive;
       alive = false;
+      delete discovery.retry;
       stopWatch();
       offDiag();
       for (const [el, type, fn] of bound) el.removeEventListener(type, fn);

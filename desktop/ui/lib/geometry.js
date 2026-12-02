@@ -43,18 +43,25 @@ export const moveDevice = (rects, device, dx, dy) =>
 // Geser terkecil kelompok `device` agar tepinya menempel tepi kelompok lain (|d| <= threshold, satuan logis).
 // Tidak pernah menimbulkan benturan baru: tepi tiap pasangan yang bertumpang di sumbu tegak lurus adalah
 // kandidat, jadi |d| terpilih tidak melebihi celah mana pun (fuzz 300.000 kasus, review WS-51).
-export function snap(rects, device, threshold) {
+export function snap(rects, device, threshold, direction = null) {
   const moving = rects.filter((r) => r.device === device);
   const others = rects.filter((r) => r.device !== device);
+  // Saat memakai panah, hanya tepi di depan gerakan yang dapat menghentikannya.
+  const gaps = (near, far, axis) => {
+    if (!direction) return [near, far];
+    if (direction[axis] > 0 && near >= 0) return [near];
+    if (direction[axis] < 0 && far <= 0) return [far];
+    return [];
+  };
   let bestX = Infinity;
   let bestY = Infinity;
   for (const a of moving)
     for (const b of others) {
       if (Math.max(a.y, b.y) < Math.min(a.y + a.h, b.y + b.h))
-        for (const d of [b.x - (a.x + a.w), b.x + b.w - a.x])
+        for (const d of gaps(b.x - (a.x + a.w), b.x + b.w - a.x, 0))
           if (Math.abs(d) < Math.abs(bestX)) bestX = d;
       if (Math.max(a.x, b.x) < Math.min(a.x + a.w, b.x + b.w))
-        for (const d of [b.y - (a.y + a.h), b.y + b.h - a.y])
+        for (const d of gaps(b.y - (a.y + a.h), b.y + b.h - a.y, 1))
           if (Math.abs(d) < Math.abs(bestY)) bestY = d;
     }
   if (Math.abs(bestX) <= threshold && Math.abs(bestX) <= Math.abs(bestY))

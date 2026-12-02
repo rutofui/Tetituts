@@ -3,6 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import vm from "node:vm";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { UI_DIR, Element, createDocument, readRawFixtures, setupFake, mountPanel, lib } from "./harness.mjs";
 
@@ -187,6 +188,51 @@ test("Identifikasi memanggil identify_monitors dan menampilkan jumlah", async ()
   await tick();
   assert.ok(m.ipc.calls().some((c) => c.cmd === "identify_monitors"));
   assert.match(statusText(m.root), /3 monitor/);
+  m.panel.unmount();
+});
+
+test("nomor pada peta mengikuti layar fisik, termasuk layar terdeteksi yang belum ditempatkan", async () => {
+  const r = twoDevs();
+  const [a, b] = r.doc.devices;
+  r.detected = [
+    { device: a.device, monitors: [a.monitors[0], { ...a.monitors[0], id: "cadangan" }] },
+    { device: b.device, monitors: b.monitors },
+  ];
+  const m = await boot({ reply: r });
+  assert.equal(card(m.root, "self", "a").querySelector("strong").textContent, "Monitor 1");
+  assert.equal(card(m.root, B, "b").querySelector("strong").textContent, "Monitor 3");
+  const state = clone(readRawFixtures().state);
+  state.layout = { ...r, detected: [{ ...r.detected[0], monitors: [a.monitors[0]] }, r.detected[1]] };
+  m.panel.update(state);
+  assert.equal(card(m.root, B, "b").querySelector("strong").textContent, "Monitor 2");
+  assert.match(card(m.root, B, "b").getAttribute("aria-label"), /Monitor 2/);
+  m.panel.unmount();
+});
+
+test("overlay fisik menampilkan nomor global melebihi jumlah maksimum per komputer", () => {
+  const script = fs.readFileSync(path.join(UI_DIR, "identify.js"), "utf8");
+  const label = { textContent: "", style: {} };
+  vm.runInNewContext(script, { location: { search: "?number=33" }, URLSearchParams, document: { getElementById: () => label } });
+  assert.equal(label.textContent, "33");
+});
+
+test("celah tiga piksel: petunjuk rute, Alt+panah satu piksel, panah merapatkan tepi", async () => {
+  const r = twoDevs();
+  const routes = r.routes;
+  r.routes = [];
+  r.doc.devices[1].x += 3;
+  r.detected = r.doc.devices.map(({ device, monitors }) => ({ device, monitors }));
+  const m = await boot({ reply: r, answer: () => ({ routes, conflicts: [] }) });
+  const warning = m.root.querySelector("[data-no-route]");
+  assert.equal(warning.hidden, false);
+  const screen = card(m.root, B, "b");
+  key(screen, "ArrowLeft", { altKey: true });
+  assert.equal(screen.getAttribute("data-x"), "102");
+  key(screen, "ArrowLeft");
+  assert.equal(screen.getAttribute("data-x"), "100");
+  await tick(DEBOUNCE);
+  assert.equal(warning.hidden, true);
+  assert.equal(drawn(m.root).length, 1);
   m.panel.unmount();
 });
 
@@ -657,4 +703,30 @@ test("autoArrange mempertahankan peer offline yang belum terdeteksi di baki unpl
   assert.deepEqual(m.previews[0].doc.unplaced, [offlinePeer]);
   assert.equal(m.root.querySelectorAll("[data-unplaced-device]").length, 1);
   m.panel.unmount();
+});
+
+test("Susun otomatis menyimpan posisi offline dan menempatkan layar aktif baru tanpa bertabrakan", async () => {
+  const fx = fixtures.find((f) => f.name === "monitor-offline");
+  const reply = { doc: clone(fx.doc), detected: toDetected(fx), routes: [], conflicts: [] };
+  const offline = reply.doc.devices[1];
+  reply.doc.unplaced_monitors.push({ device: offline.device, id: "cadangan" });
+  const m = await boot({ reply, state: toState(fx) });
+  button(m.root, "auto-arrange").click();
+  button(m.root, "apply").click();
+  await tick();
+  assert.deepEqual(m.applies[0].doc, reply.doc);
+  m.panel.unmount();
+
+  reply.detected.push({ device: B, monitors: [{ id: "baru", x: 0, y: 0, w: 1920, h: 1080 }] });
+  const second = await boot({ reply });
+  button(second.root, "auto-arrange").click();
+  button(second.root, "apply").click();
+  await tick();
+  const saved = second.applies[0].doc;
+  assert.deepEqual(saved.devices.find((d) => d.device === offline.device), offline);
+  const { globalRects, collisions } = await lib("geometry");
+  assert.equal(collisions(globalRects(saved)), false);
+  const [local, added] = saved.devices;
+  assert.equal(local.x + local.monitors[0].w, added.x);
+  second.panel.unmount();
 });

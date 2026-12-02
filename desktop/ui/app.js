@@ -14,10 +14,16 @@ export async function start(doc = globalThis.document) {
   const localName = doc.querySelector("[data-local-name]");
   const onboardingNav = doc.querySelector('[data-nav="onboarding"]');
 
+  const transferNav = doc.querySelector('[data-nav="transfer"]');
+  const pairingDialog = () => sections.devices?.querySelector('[role="dialog"]');
   let noticeTimer = null;
+  let noticeOffer = null;
+  let noticePanel = null;
   const clearNotice = () => {
     clearTimeout(noticeTimer);
     noticeTimer = null;
+    noticeOffer = null;
+    noticePanel = null;
     if (noticeEl) noticeEl.textContent = "";
   };
 
@@ -33,6 +39,8 @@ export async function start(doc = globalThis.document) {
       if (!noticeEl) return;
       clearTimeout(noticeTimer);
       noticeTimer = null;
+      noticePanel = opts?.panel ?? null;
+      noticeOffer = opts?.offer ?? null;
       const msg = String(text ?? "");
       noticeEl.textContent = msg;
       if (!msg) return;
@@ -41,8 +49,10 @@ export async function start(doc = globalThis.document) {
         const b = doc.createElement("button");
         b.setAttribute("type", "button");
         b.setAttribute("data-action", "notice-open");
-        b.textContent = "Buka";
-        b.addEventListener("click", () => ctx.show(target));
+        b.textContent = opts?.label || "Buka";
+        b.addEventListener("click", () => {
+          show(target, true, opts);
+        });
         noticeEl.append(b);
       } else {
         noticeTimer = setTimeout(() => {
@@ -73,8 +83,9 @@ export async function start(doc = globalThis.document) {
     }
   }
 
-  function show(name, focus = false) {
-    if (!sections[name]) return;
+  function show(name, focus = false, opts = {}) {
+    if (!sections[name] || (name !== "devices" && pairingDialog())) return false;
+    if (name === noticePanel) clearNotice();
     const changed = sections[name].hidden;
     for (const [n, el] of Object.entries(sections)) {
       if (n === name) el.removeAttribute("hidden");
@@ -87,8 +98,17 @@ export async function start(doc = globalThis.document) {
     if (main && changed) main.scrollTop = 0;
     if (focus) {
       sections[name].setAttribute("tabindex", "-1");
-      sections[name].focus?.();
+      let dest = sections[name];
+      if (name === "transfer") {
+        const item = Array.from(dest.querySelectorAll("[data-transfer]")).find(
+          row => opts.offer && row.getAttribute("data-transfer") === opts.offer,
+        );
+        const review = opts.review && dest.querySelector("[data-send-review]");
+        dest = item || (review && !review.hidden && review) || dest.querySelector("[data-awaiting]") || dest;
+      }
+      dest.focus?.();
     }
+    return true;
   }
   for (const b of doc.querySelectorAll("[data-nav]")) {
     b.addEventListener("click", () => show(b.getAttribute("data-nav")));
@@ -107,8 +127,25 @@ export async function start(doc = globalThis.document) {
       const needPerm = isMac && p && ["accessibility", "listen_events", "post_events"].some(
         (k) => p[k] === "denied" || p[k] === "not_determined",
       );
-      if (needPerm) onboardingNav.setAttribute("data-attention", "true");
-      else onboardingNav.removeAttribute("data-attention");
+      if (needPerm) {
+        onboardingNav.setAttribute("data-attention", "true");
+        onboardingNav.setAttribute("aria-label", "Izin sistem, perlu perhatian");
+      } else {
+        onboardingNav.removeAttribute("data-attention");
+        onboardingNav.removeAttribute("aria-label");
+      }
+    }
+    if (transferNav) {
+      const pending = (s?.transfers ?? []).filter(t => t.direction === "receive" && t.state?.type === "offered");
+      if (noticeOffer && !pending.some(t => t.offer === noticeOffer)) clearNotice();
+      const count = pending.length;
+      if (count) {
+        transferNav.setAttribute("data-pending", String(count));
+        transferNav.setAttribute("aria-label", `Berkas, ${count} kiriman menunggu`);
+      } else {
+        transferNav.removeAttribute("data-pending");
+        transferNav.removeAttribute("aria-label");
+      }
     }
     for (const p of Object.values(mounted)) {
       try {
@@ -134,6 +171,9 @@ export async function start(doc = globalThis.document) {
     show("devices");
     if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
   });
+  const stopOpenTransfers = ipc.listen("tetituts://open-transfers", (offer) => {
+    if (!show("transfer", true, {offer})) ctx.notify("Selesaikan pemasangan untuk melihat kiriman.", { panel: "transfer", label: "Lihat kiriman", offer });
+  });
   const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
     if (typeof ev === "object" && ev?.code === "identify") return;
     const msg = typeof ev === "string" ? ev : ev?.message;
@@ -156,6 +196,7 @@ export async function start(doc = globalThis.document) {
       stopDrop();
       stopPairing();
       stopNotice();
+      stopOpenTransfers();
       for (const p of Object.values(mounted)) p.unmount();
     },
   };

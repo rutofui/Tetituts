@@ -46,14 +46,13 @@ pub enum TrayGlyph {
     Paused,
 }
 
-/// Jeda menang atas segalanya (pengguna memintanya secara eksplisit), lalu "input sedang di
-/// perangkat lain", lalu "ada tautan hidup".
+/// Kendali aktif selalu terlihat, termasuk saat hanya papan klip dijeda.
 pub fn glyph(state: &AppState) -> TrayGlyph {
-    if state.clipboard.paused {
-        TrayGlyph::Paused
-    } else if state.focus.mode != FocusMode::Local {
+    if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
         TrayGlyph::Controlling
-    } else if state.controlled_by.is_some() || state.peers.iter().any(|p| p.online) {
+    } else if state.clipboard.paused {
+        TrayGlyph::Paused
+    } else if state.peers.iter().any(|p| p.online) {
         TrayGlyph::Connected
     } else {
         TrayGlyph::Idle
@@ -209,8 +208,14 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let pair = MenuItem::with_id(app, ID_PAIR, pair_label(false), true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
     let sharing = app.try_state::<Rt>().is_some_and(|rt| rt.sharing);
-    let pause =
-        CheckMenuItem::with_id(app, ID_PAUSE, "Jeda berbagi", sharing, false, None::<&str>)?;
+    let pause = CheckMenuItem::with_id(
+        app,
+        ID_PAUSE,
+        "Jeda papan klip",
+        sharing,
+        false,
+        None::<&str>,
+    )?;
     let quit = MenuItem::with_id(app, ID_QUIT, "Keluar", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -652,14 +657,16 @@ mod tests {
             peer: peer_id(&s, "Mac Mini"),
             broadcast: false,
         });
-        assert_eq!(glyph(&s), TrayGlyph::Connected);
+        assert_eq!(glyph(&s), TrayGlyph::Controlling);
         s.controlled_by = None;
         s.focus.mode = FocusMode::Remote;
         assert_eq!(glyph(&s), TrayGlyph::Controlling);
         s.focus.mode = FocusMode::Broadcast;
         assert_eq!(glyph(&s), TrayGlyph::Controlling);
         s.clipboard.paused = true;
-        assert_eq!(glyph(&s), TrayGlyph::Paused, "jeda menang atas kendali");
+        assert_eq!(glyph(&s), TrayGlyph::Controlling);
+        s.focus = tetituts::engine::api::FocusState::local();
+        assert_eq!(glyph(&s), TrayGlyph::Paused);
     }
 
     #[test]

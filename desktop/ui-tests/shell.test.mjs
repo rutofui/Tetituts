@@ -434,3 +434,61 @@ test("state.start menunggu listen.ready sebelum memanggil app_state", async () =
     ipc.useReal();
   }
 });
+
+test("notifikasi dan navigasi tetap di bawah dialog pemasangan", async () => {
+  const { env, shell, doc, visible } = await boot();
+  try {
+    env.ipc.emit("tetituts://pairing", env.raw.events.event_pairing_prompt);
+    shell.ctx.notify("Ada kiriman", {panel: "transfer", label: "Lihat kiriman"});
+    const open = doc.querySelector('[data-action="notice-open"]');
+    assert.equal(open.textContent, "Lihat kiriman");
+    open.click();
+    env.ipc.emit("tetituts://open-transfers", {});
+    assert.ok(visible("devices"));
+    env.ipc.emit("tetituts://pairing", env.raw.events.event_pairing_result);
+    env.ipc.emit("tetituts://open-transfers", {});
+    assert.ok(visible("transfer"));
+  } finally { shell.stop(); env.state.reset(); }
+});
+
+test("indikator kiriman dan pemberitahuan berakhir mengikuti status permintaan", async () => {
+  const { env, shell, doc } = await boot();
+  try {
+    const t = {...env.raw.state.transfers[0], direction: "receive", state: {type: "offered"}};
+    const nav = doc.querySelector('[data-nav="transfer"]');
+    env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: [t]});
+    assert.equal(nav.getAttribute("data-pending"), "1");
+    assert.equal(nav.getAttribute("aria-label"), "Berkas, 1 kiriman menunggu");
+    env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: []});
+    assert.equal(nav.hasAttribute("data-pending"), false);
+    assert.equal(doc.querySelector("[data-notice]").textContent, "");
+  } finally { shell.stop(); env.state.reset(); }
+});
+
+test("pemberitahuan menempatkan fokus pada kiriman yang dimaksud", async () => {
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  const { env, shell, doc } = await boot();
+  try {
+    const t = {...env.raw.state.transfers[0], direction: "receive", state: {type: "offered"}};
+    const second = {...t, offer: "f".repeat(32), label: "Bukti.pdf"};
+    env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: [t, second]});
+    doc.querySelector('[data-action="notice-open"]').click();
+    assert.equal(focused.at(-1).getAttribute("data-transfer"), second.offer);
+    env.ipc.emit("tetituts://open-transfers", t.offer);
+    assert.equal(focused.at(-1).getAttribute("data-transfer"), t.offer);
+  } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
+});
+
+test("notifikasi kiriman bersih saat membuka Berkas dari sidebar atau sistem", async () => {
+  const { env, shell, doc } = await boot();
+  try {
+    for (const via of ["sidebar", "system"]) {
+      doc.querySelector('[data-nav="devices"]').click();
+      shell.ctx.notify("Lihat kiriman", {panel: "transfer"});
+      if (via === "sidebar") doc.querySelector('[data-nav="transfer"]').click();
+      else env.ipc.emit("tetituts://open-transfers", null);
+      assert.equal(doc.querySelector("[data-notice]").textContent, "");
+    }
+  } finally { shell.stop(); env.state.reset(); }
+});

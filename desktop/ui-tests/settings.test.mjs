@@ -367,13 +367,17 @@ test("R-2: suntingan selama settings_set berjalan tidak hilang", async () => {
   edit(m, "name", "X");
   q(m, '[data-action="save"]').click();
   await tick();
+  edit(m, "name", "Y");
   edit(m, "autostart", true);
   release();
   await tick();
+  assert.equal(field(m, "name").value, "Y");
   assert.equal(field(m, "autostart").checked, true);
+  assert.match(m.notes.at(-1), /masih perlu disimpan/);
   q(m, '[data-action="save"]').click();
   await tick();
   assert.equal(m.sent[1].autostart, true);
+  assert.equal(m.sent[1].name, "Y");
 });
 
 test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () => {

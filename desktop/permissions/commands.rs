@@ -30,6 +30,7 @@
     "broadcast_stop",
     "clipboard_send",
     "clipboard_pause",
+    "pick_send_files",
     "files_send",
     "transfer_answer",
     "transfer_resolve",

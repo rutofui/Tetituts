@@ -77,3 +77,11 @@ test("fitView/toView/toLogical: skala otomatis tanpa batas tetap", () => {
   assert.deepEqual(g.toLogical(25, -3, v), { dx: 250, dy: -30 });
   assert.deepEqual(g.fitView([], { w: 800, h: 400 }, 12), { scale: 1, ox: 12, oy: 12, bx: 0, by: 0 });
 });
+
+test("panah merapatkan celah di arah gerakan walau tepi lain lebih dekat", () => {
+  const middle = { ...a, device: "b", x: 103 };
+  for (const [x, y] of [[203, 0], [205, 0], [103, -100]]) {
+    const rooms = [a, middle, { ...a, device: "c", x, y }];
+    assert.deepEqual(g.snap(rooms, "b", 10, [-1, 0]), {dx: -3, dy: 0});
+  }
+});

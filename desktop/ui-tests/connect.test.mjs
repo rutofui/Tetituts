@@ -483,6 +483,45 @@ test("LAN: setelah pencarian dicoba kembali, petunjuk tampil hingga komputer LAN
   m.panel.unmount();
 });
 
+test("Perangkat dan Koneksi berbagi galat penemuan, percobaan ulang, dan alamat LAN yang dapat disalin", async () => {
+  const m = await setupFake();
+  let attempts = 0;
+  m.ipc.useFake({ ...m.fake, handlers: { lan_browse: ({ on }) => {
+    if (on && ++attempts === 1) throw new Error("Jaringan tidak tersedia");
+  } } });
+  const doc = createDocument(["devices", "connect"]);
+  const copied = [];
+  doc.defaultView = { navigator: { clipboard: { writeText: async value => copied.push(value) } } };
+  const ctx = { ipc: m.ipc, state: m.state, os: "macos" };
+  const deviceRoot = doc.querySelector('[data-panel="devices"]');
+  const connectRoot = doc.querySelector('[data-panel="connect"]');
+  const devices = (await import("../ui/panels/devices.js")).mount(deviceRoot, ctx);
+  const connection = connect.mount(connectRoot, ctx);
+  try {
+    const s = structuredClone(m.raw.state);
+    s.candidates = [];
+    s.me.port = 24999;
+    s.me.addresses = ["192.0.2.47", "[2001:db8::1]:24999"];
+    devices.update(s);
+    connection.update(s);
+    await tick();
+    assert.match(deviceRoot.querySelector('[role="alert"]').textContent, /Jaringan tidak tersedia/);
+    deviceRoot.querySelector('[data-action="lan-retry"]').click();
+    await tick();
+    assert.equal(attempts, 2);
+    assert.ok(!deviceRoot.querySelector('[data-action="lan-retry"]'));
+    assert.ok(connectRoot.querySelector('[data-action="lan-retry"]').hidden);
+    for (const panel of [deviceRoot, connectRoot]) {
+      panel.querySelector('[aria-label="Salin alamat komputer ini 192.0.2.47:24999"]').click();
+      panel.querySelector('[aria-label="Salin alamat komputer ini [2001:db8::1]:24999"]').click();
+    }
+    await tick();
+    assert.deepEqual(copied, ["192.0.2.47:24999", "[2001:db8::1]:24999", "192.0.2.47:24999", "[2001:db8::1]:24999"]);
+    devices.update({ ...s, me: { ...s.me, listening: false } });
+    assert.ok(!deviceRoot.querySelector('[aria-label="Alamat LAN komputer ini"]'));
+  } finally { devices.unmount(); connection.unmount(); }
+});
+
 // ---- Tailscale ----
 test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });

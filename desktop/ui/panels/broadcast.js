@@ -6,7 +6,10 @@ const MODES = [
 
 export function unavailableReason(p) {
   if (!p.online) return "Tidak terhubung";
-  if (!p.my_perms?.broadcast) return "Izin siaran belum diberikan";
+  const missing = [];
+  if (!p.their_perms?.control) missing.push("kendali");
+  if (!p.their_perms?.broadcast) missing.push("siaran");
+  if (missing.length) return `Aktifkan izin ${missing.join(" dan ")} di ${p.name} untuk komputer ini.`;
   if (!p.monitors?.length) return "Monitor belum terdeteksi";
   return null;
 }
@@ -21,7 +24,7 @@ export function mount(root, ctx) {
   };
 
   let state = ctx.state?.get?.() ?? null;
-  const chosen = new Map(); // peer -> indeks monitor
+  const chosen = new Map(); // peer -> ID monitor stabil; null bila perlu dipilih kembali
   let mode = "both";
   // "Dikeluarkan" = peer yang broadcast_start-nya BERHASIL dari panel ini (started) DAN pernah
   // terlihat di focus.members Broadcast ini (seen), lalu hilang darinya. Ingatan lokal, hanya tampilan.
@@ -36,7 +39,11 @@ export function mount(root, ctx) {
   let wasActive = active();
 
   // Anggota yang bisa dikirim: dipilih DAN masih tersedia.
-  const startable = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p));
+  const selectedTargets = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p))
+    .map((p) => ({ peer: p.id, monitor: p.monitors.findIndex((m) => m.id === chosen.get(p.id)) }));
+  const canStart = (targets) => state?.me?.controller === true && !busy && !active()
+    && targets.length > 0 && targets.every((t) => t.monitor >= 0)
+    && !peers().some((p) => p.online && chosen.get(p.id) === null);
 
   // Teks yang sama berturut-turut diberi/dilepas NBSP di akhir supaya aria-live tetap diumumkan ulang.
   function say(t) {
@@ -67,8 +74,8 @@ export function mount(root, ctx) {
   }
 
   function start() {
-    const targets = startable().map((p) => ({ peer: p.id, monitor: chosen.get(p.id) }));
-    if (dead || !targets.length || busy || active()) return;
+    const targets = selectedTargets();
+    if (dead || !canStart(targets)) return;
     forget();
     void call("broadcast_start", { members: targets, mode }, "Permintaan siaran dikirim.").then((ok) => {
       if (dead || !ok) return;
@@ -106,7 +113,7 @@ export function mount(root, ctx) {
     box.checked = active() ? !!member : chosen.has(p.id);
     if (!ready && !chosen.has(p.id) || active()) box.setAttribute("disabled", "");
     box.addEventListener("change", (e) => {
-      if (e.target.checked) chosen.set(p.id, chosen.get(p.id) ?? 0);
+      if (e.target.checked && ready) chosen.set(p.id, p.monitors[0].id);
       else chosen.delete(p.id);
       render();
     });
@@ -115,27 +122,35 @@ export function mount(root, ctx) {
     if (note) li.append(el("span", note, { class: "member-status" }));
 
     const sel = el("select", undefined, { "aria-label": `Monitor untuk ${p.name}`, "data-fk": `b:${p.id}|monitor` });
-    const cur = member ? member.monitor : chosen.get(p.id) ?? 0;
+    const cur = member ? member.monitor : chosen.has(p.id)
+      ? (p.monitors ?? []).findIndex((m) => m.id === chosen.get(p.id)) : 0;
+    if (cur < 0) sel.append(el("option", "Pilih monitor…", { value: "", disabled: "", selected: "" }));
     (p.monitors ?? []).forEach((m, i) => {
       const o = el("option", `Monitor ${i + 1}${m.primary ? " (utama)" : ""} · ${m.w} × ${m.h}`, { value: String(i) });
       if (i === cur) o.setAttribute("selected", "");
       sel.append(o);
     });
     if (member && !p.monitors?.[cur]) sel.append(el("option", `Monitor ${cur + 1}`, { value: String(cur) }));
-    sel.value = String(cur);
-    if (!ready || active()) sel.setAttribute("disabled", "");
-    sel.addEventListener("change", (e) => { chosen.set(p.id, Number(e.target.value)); render(); });
+    sel.value = cur < 0 ? "" : String(cur);
+    if (!ready || active() || !chosen.has(p.id)) sel.setAttribute("disabled", "");
+    sel.addEventListener("change", (e) => {
+      const monitor = p.monitors?.[Number(e.target.value)];
+      if (chosen.has(p.id) && monitor) { chosen.set(p.id, monitor.id); render(); }
+    });
     if (sel.children.length) li.append(sel);
     return li;
   }
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; hanya isi `body` yang dibangun ulang.
   const stateLive = el("p", "", { "aria-live": "polite", "data-role": "state" });
-  const ctrlHint = el("p", "Aktifkan pengendali di Pengaturan untuk menyiarkan input ke perangkat lain.", {
+  const ctrlHint = el("p", "Aktifkan “Kendalikan perangkat lain” untuk memulai siaran. ", {
     class: "broadcast-hint",
     "data-role": "controller-hint",
     hidden: "",
   });
+  const openSettings = el("button", "Buka pengaturan", { type: "button" });
+  openSettings.addEventListener("click", () => ctx.show("settings"));
+  ctrlHint.append(openSettings);
   const body = el("div");
   const msgLive = el("p", "", { "aria-live": "polite", "data-role": "message" });
   const frame = [el("h2", "Siaran"), stateLive, ctrlHint, body, msgLive];
@@ -166,8 +181,8 @@ export function mount(root, ctx) {
     ctrlHint.hidden = state?.me?.controller !== false;
     setText(msgLive, message);
     // Snapshot yang tidak mengubah isi tidak membangun ulang kontrol (dropdown terbuka, klik, fokus aman).
-    const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, !!p.my_perms?.broadcast, p.monitors]),
-      active() ? state.focus : null, [...chosen], mode, busy, [...started], [...seen]]);
+    const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.their_perms?.control, p.their_perms?.broadcast, p.monitors]),
+      state?.me?.controller, active() ? state.focus : null, [...chosen], mode, busy, [...started], [...seen]]);
     if (sig === lastSig) return;
     lastSig = sig;
 
@@ -195,7 +210,7 @@ export function mount(root, ctx) {
     // aria-disabled, bukan disabled: tombol tetap bisa difokus sehingga fokus keyboard tidak jatuh ke body.
     const off = (b) => b.getAttribute("aria-disabled") === "true";
     const go = el("button", "Mulai siaran", { type: "button", "data-action": "start", "data-fk": "start" });
-    if (active() || busy || !startable().length) go.setAttribute("aria-disabled", "true");
+    if (!canStart(selectedTargets())) go.setAttribute("aria-disabled", "true");
     go.addEventListener("click", () => { if (!off(go)) start(); });
     const no = el("button", "Hentikan siaran", { type: "button", "data-action": "stop", "data-fk": "stop" });
     if (!active() || busy) no.setAttribute("aria-disabled", "true");
@@ -219,9 +234,12 @@ export function mount(root, ctx) {
       for (const [id, mon] of [...chosen]) {
         const p = peers().find((x) => x.id === id);
         if (!p) chosen.delete(id);
-        else if (mon > 0 && mon >= (p.monitors?.length ?? 0)) { chosen.set(id, 0); moved.push(p.name); }
+        else if (p.online && mon != null && !p.monitors?.some((m) => m.id === mon)) {
+          chosen.set(id, null);
+          moved.push(p.name);
+        }
       }
-      if (moved.length) { message = `Monitor pilihan untuk ${moved.join(", ")} tidak ada lagi. Periksa Monitor 1 sebelum memulai siaran.`; ctx.notify?.(message); }
+      if (moved.length) { message = `Monitor pilihan untuk ${moved.join(", ")} tidak ada lagi. Pilih monitor tujuan kembali atau batalkan pilihan perangkat.`; ctx.notify?.(message); }
       if (active()) for (const m of members()) seen.add(m.peer);
       else if (wasActive) forget(); // Broadcast berakhir: lupakan
       wasActive = active();

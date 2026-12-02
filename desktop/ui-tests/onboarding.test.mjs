@@ -133,6 +133,39 @@ test("update dengan os_permissions sama tidak merender ulang", async () => {
   assert.ok(btn(m, "bluetooth") === b, "tombol tidak boleh dibangun ulang");
 });
 
+test("panduan macOS mempertahankan fokus setelah pemeriksaan dan memindahkannya ke izin berikutnya", async () => {
+  const raw = readRawFixtures();
+  Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied" });
+  const m = await mountAny("onboarding", { raw, ctx: { os: "macos" } });
+  m.ipc.useFake({ handlers: { os_permissions_status: () => structuredClone(raw.state.os_permissions) } });
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  try {
+    m.panel.update(raw.state);
+    const accessibility = m.root.querySelector('[data-action="guide-accessibility"]');
+    m.doc.activeElement = accessibility;
+    m.root.querySelector('[data-action="recheck"]').click();
+    await tick();
+    assert.ok(m.root.querySelector('[data-action="guide-accessibility"]') === accessibility);
+    const updated = structuredClone(raw.state);
+    updated.os_permissions.accessibility = "granted";
+    m.panel.update(updated);
+    assert.equal(focused.at(-1)?.getAttribute("data-action"), "guide-listen");
+  } finally { m.panel.unmount(); delete Element.prototype.focus; }
+});
+
+test("Wayland menjelaskan kapan dialog portal muncul", async () => {
+  const raw = readRawFixtures();
+  const m = await mountAny("onboarding", { raw, ctx: { os: "linux" } });
+  raw.state.os_permissions = Object.fromEntries(Object.keys(raw.state.os_permissions).map(k => [k, "not_applicable"]));
+  raw.state.os_permissions.post_events = "not_determined";
+  m.panel.update(raw.state);
+  assert.ok(!btn(m, "post_events"));
+  assert.match(summary(m), /saat sesi kendali dimulai/);
+  assert.match(row(m, "post_events").querySelector('[data-role="why"]').textContent, /Wayland/);
+  m.panel.unmount();
+});
+
 test("hasil Periksa ulang bertahan sampai os_permissions di state berubah", async () => {
   const raw = readRawFixtures();
   const all = Object.fromEntries(Object.keys(raw.state.os_permissions).map((k) => [k, "granted"]));

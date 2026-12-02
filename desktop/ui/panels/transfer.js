@@ -30,6 +30,8 @@ const WHY = {
 const whyText = (w) => (typeof w === "string" && Object.hasOwn(WHY, w) ? WHY[w] : "alasan tidak dikenal");
 
 const STALL_MS = 3000; // tanpa kemajuan selama ini: laju tidak ditampilkan
+const needsAnswer = (t) => t.direction === "receive" && t.state?.type === "offered";
+const needsAction = (t) => needsAnswer(t) || t.state?.type === "conflict";
 
 function fmtBytes(n) {
   if (!Number.isFinite(n) || n < 0) return "0 B";
@@ -53,7 +55,9 @@ export function mount(root, ctx) {
   const doc = root.ownerDocument;
   let state = null;
   let selected = null; // id zona drop terpilih
-  let lostSel = false; // tujuan terpilih hilang: jangan jatuh ke zona tunggal sampai pengguna memilih ulang
+  let files = [];
+  let sending = false;
+  let picking = false;
   let dropMsg = "";
   const rates = new Map(); // offer -> { done, t, rate }
   const cancelling = new Set(); // offer yang permintaan batalnya sudah dikirim
@@ -97,11 +101,24 @@ export function mount(root, ctx) {
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
   const zoneBox = h("div", {});
   const heading = text("h2", {}, "Berkas");
-  const dropHint = text("p", { class: "drop-hint" }, "Pilih perangkat tujuan, lalu seret berkas ke jendela ini.");
+  const dropHint = text("p", { class: "drop-hint" }, "Pilih perangkat tujuan. Pilih berkas atau seret ke jendela ini untuk meninjau kiriman.");
   const dropLive = text("p", { "aria-live": "polite", "data-drop-msg": "" }, "");
+  const fileNames = h("ul", { class: "send-files", "aria-label": "Berkas yang akan dikirim" });
+  const send = btn("Kirim berkas", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
+  const cancel = btn("Batalkan kiriman", () => {
+    if (sending) return;
+    files = [];
+    dropMsg = "";
+    render();
+    pick.focus?.();
+  }, { "data-fk": "send|cancel" });
+  const reviewTitle = text("h4", { id: "tr-tinjau-judul" }, "");
+  const review = h("div", { "data-send-review": "", "data-fk": "send|review", tabindex: "-1", "aria-labelledby": "tr-tinjau-judul", role: "group" },
+    reviewTitle, fileNames, send, cancel);
+  const pick = btn("Pilih berkas…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick" });
   const secZones = h("section", { "aria-labelledby": "tr-zona-judul", "data-zones": "" },
     text("h3", { id: "tr-zona-judul" }, "Kirim berkas"),
-    dropHint, zoneBox, dropLive);
+    dropHint, zoneBox, pick, review, dropLive);
   const listBox = h("div", {});
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
   const secTransfers = h("section", { "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
@@ -142,7 +159,6 @@ export function mount(root, ctx) {
     for (const k of [...cancelling]) if (!live.has(k)) cancelling.delete(k);
     if (selected !== null && !zones().some((z) => z.id === selected)) {
       selected = null;
-      lostSel = true;
       dropMsg = "Perangkat tujuan tidak lagi tersedia. Pilih perangkat lain.";
     }
   }
@@ -179,32 +195,75 @@ export function mount(root, ctx) {
     render();
   }
 
-  async function onDrop(paths) {
-    if (!Array.isArray(paths) || !paths.length) return;
-    const zs = zones();
-    let z = selected === null ? null : zs.find((x) => x.id === selected);
-    if (!z && selected === null && !lostSel && zs.length === 1) z = zs[0];
-    if (!z) {
-      return say(lostSel
-        ? "Berkas tidak dikirim. Pilih perangkat tujuan lagi."
-        : "Pilih perangkat tujuan sebelum menyeret berkas.");
+  function stage(paths, navigate) {
+    if (dead || !Array.isArray(paths) || !paths.length) return;
+    if (sending) return say("Tawaran sebelumnya sedang dikirim. Tambahkan berkas lagi setelah selesai.");
+    files = [...paths];
+    fileNames.replaceChildren(...files.map((path) => text("li", { title: path }, path.replace(/^.*[\\/]/, "") || path)));
+    const z = zones().find((x) => x.id === selected);
+    dropMsg = z && !z.why ? "" : "Pilih perangkat tujuan untuk melanjutkan.";
+    if (navigate && root.hidden) ctx.show?.("transfer");
+    if (dropMsg) shout(dropLive, dropMsg);
+    render();
+    if (root.hidden) ctx.notify?.("Berkas siap ditinjau.", { panel: "transfer", label: "Tinjau berkas", review: true });
+    else if (!z || z.why) {
+      const firstAvailable = [...zoneBox.querySelectorAll("button")].find((b) => !b.hasAttribute("disabled"));
+      (firstAvailable ?? review).focus?.();
+    } else review.focus?.();
+  }
+
+  async function pickFiles() {
+    if (picking || sending) return;
+    picking = true;
+    pick.setAttribute("aria-disabled", "true");
+    const previous = files;
+    try {
+      const paths = await ctx.ipc.invoke("pick_send_files");
+      if (files === previous) stage(paths, false);
+    } catch (e) {
+      if (!dead) say(`Gagal memilih berkas: ${errText(e)}`);
+    } finally {
+      picking = false;
+      render();
     }
-    if (z.why) return say(`Berkas tidak dikirim ke ${z.name}: ${z.why}.`);
+  }
+
+  async function sendFiles() {
+    const z = zones().find((x) => x.id === selected);
+    if (sending || !files.length || !z || z.why) return;
+    const paths = files;
+    sending = true;
+    dropMsg = "";
+    render();
     try {
       await ctx.ipc.invoke("files_send", { peer: z.id, paths });
+      if (dead) return;
+      files = [];
       dropMsg = `Tawaran ${paths.length} item dikirim ke ${z.name}.`;
     } catch (e) {
+      if (dead) return;
       dropMsg = `Gagal mengirim ke ${z.name}: ${errText(e)}`;
+    } finally {
+      sending = false;
     }
-    ctx.notify?.(dropMsg);
+    const returnFocus = !files.length && !root.hidden && review.contains(doc.activeElement);
     shout(dropLive, dropMsg);
     render();
+    if (returnFocus) pick.focus?.();
   }
 
   function drawZones() {
     const zs = zones();
+    const z = zs.find((x) => x.id === selected);
+    review.hidden = !files.length;
+    setText(reviewTitle, `${files.length} item${z ? ` untuk ${z.name}` : " dipilih"}`);
+    setText(send, sending ? "Mengirim tawaran…" : z ? `Kirim berkas ke ${z.name}` : "Kirim berkas");
+    for (const [button, off] of [[pick, picking || sending], [send, sending || !z || !!z.why], [cancel, sending]]) {
+      if (off) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    }
     setText(dropLive, dropMsg);
-    const sig = JSON.stringify([zs, selected]);
+    const sig = JSON.stringify([zs, selected, sending]);
     if (sig === sigs.zones) return;
     sigs.zones = sig;
     const kids = [];
@@ -217,8 +276,13 @@ export function mount(root, ctx) {
       if (z.label) details.appendChild(text("span", {}, `Folder tujuan: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
       li.appendChild(details);
-      li.appendChild(btn(on ? "Terpilih" : "Pilih", () => { selected = z.id; lostSel = false; dropMsg = ""; render(); },
-        { "aria-label": `Pilih ${z.name} sebagai tujuan`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
+      li.appendChild(btn(on ? "Terpilih" : "Pilih", () => {
+        if (sending || z.why) return;
+        selected = z.id;
+        dropMsg = "";
+        render();
+        if (files.length) send.focus?.();
+      }, { disabled: !!z.why || sending, "aria-label": `Pilih ${z.name} sebagai tujuan`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
       kids.push(li);
     }
     zoneBox.replaceChildren(...kids);
@@ -306,7 +370,7 @@ export function mount(root, ctx) {
     li.appendChild(text("strong", {}, `${dir}: ${t.label}`));
     const st = t.state ?? {};
     let status = "";
-    let cancelable = true;
+    let cancelable = !needsAnswer(t);
     switch (st.type) {
       case "offered": status = t.direction === "receive" ? "Terima kiriman ini?" : "Menunggu jawaban penerima"; break;
       case "accepted": status = "Tawaran diterima, menyiapkan transfer"; break;
@@ -332,8 +396,11 @@ export function mount(root, ctx) {
     }
     li.appendChild(text("p", { "data-status": "" }, status));
     const prev = seenStatus.get(t.offer);
-    const needsAction = (st.type === "offered" && t.direction === "receive") || st.type === "conflict";
-    if (prev !== status && (prev !== undefined || needsAction)) changes.push(`${dir}: ${t.label}. ${status}.`);
+    if (needsAction(t)) li.setAttribute("data-awaiting", "");
+    if (prev !== status && (prev !== undefined || needsAction(t))) changes.push(`${dir}: ${t.label}. ${status}.`);
+    if (prev !== status && needsAnswer(t) && root.hidden) {
+      ctx.notify?.(`${dir}: ${t.label}. Terima atau tolak kiriman ini.`, { panel: "transfer", label: "Lihat kiriman", offer: t.offer });
+    }
     seenStatus.set(t.offer, status);
 
     let prog = null, line = null;
@@ -389,7 +456,9 @@ export function mount(root, ctx) {
   const listUl = h("ul", {});
   const listEmpty = text("p", {}, "Belum ada transfer.");
   function drawTransfers() {
-    const list = state?.transfers ?? [];
+    const list = [...(state?.transfers ?? [])].sort((a, b) =>
+      Number(needsAnswer(b)) - Number(needsAnswer(a)) || Number(needsAction(b)) - Number(needsAction(a)));
+    sync(grid, list.length && needsAction(list[0]) ? [secTransfers, leftCol] : [leftCol, secTransfers]);
     const changes = [];
     const now = Date.now();
     let wake = Infinity;
@@ -442,13 +511,13 @@ export function mount(root, ctx) {
       for (const p of state.peers ?? []) {
         // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
         // mengizinkan clipboard-nya ditulis.
-        const why = !p.online ? "perangkat tidak terhubung" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "akses papan klip belum diizinkan" : null;
+        const why = cb.paused ? "sinkronisasi sedang dijeda" : !p.online ? "perangkat tidak terhubung" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "akses papan klip belum diizinkan" : null;
         kids.push(btn(`Kirim ke ${p.name}`, async () => {
           if (why) { clipMsg = `Papan klip tidak dikirim ke ${p.name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
-          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = `Isi papan klip dikirim ke ${p.name}.`; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
+          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
           shout(clipLive, clipMsg);
           render();
-        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why } : {}) }));
+        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Kirim ke ${p.name}, ${why}` } : {}) }));
       }
     }
     clipBox.replaceChildren(...kids);
@@ -479,7 +548,7 @@ export function mount(root, ctx) {
     if (caret && b.getAttribute("data-fk") === key) b.setSelectionRange?.(...caret);
   }
 
-  const stopDrop = ctx.on_file_drop?.(onDrop);
+  const stopDrop = ctx.on_file_drop?.((paths) => stage(paths, true));
   const stopEvent = ctx.ipc.listen(TRANSFER_EVENT, onTransferEvent);
   const first = ctx.state?.get?.();
   if (first) ingest(first);

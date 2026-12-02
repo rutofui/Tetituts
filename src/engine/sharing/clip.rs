@@ -257,7 +257,11 @@ impl ClipPart {
                         self.recipient = Some(self.me_name());
                     }
                     let env = Self::env(cx);
-                    q.extend(self.sync().publish_result(p.prepared, result, env));
+                    // Selesaikan publikasi lokal sebelum memproses kiriman berikutnya.
+                    let completed = self.sync().publish_result(p.prepared, result, env);
+                    for output in completed.into_iter().rev() {
+                        q.push_front(output);
+                    }
                 }
                 Output::NeedFiles {
                     source,
@@ -299,7 +303,18 @@ impl ClipPart {
                         }
                     }
                 }
-                Output::Status(s) => self.status = s.into(),
+                Output::Status(s) => {
+                    self.status = s.into();
+                    if s == SyncStatus::Receiving {
+                        if let Some((source, dest)) = self.sync().preparing_route() {
+                            let name = |endpoint| match endpoint {
+                                Endpoint::Local => self.me_name(),
+                                Endpoint::Peer(peer) => self.peer_name(peer),
+                            };
+                            (self.origin, self.recipient) = (Some(name(source)), Some(name(dest)));
+                        }
+                    }
+                }
             }
         }
         reqs
@@ -415,6 +430,13 @@ impl ClipPart {
         self.ensure(cx);
         let env = Self::env(cx);
         let outs = self.sync().on_message(peer, msg, env);
+        let accepted = outs.iter().any(|o| {
+            matches!(
+                o,
+                Output::Publish(_) | Output::Status(SyncStatus::Receiving)
+            )
+        });
+        reqs.extend(self.run(cx, outs));
         if let Message::ClipOffer {
             version,
             origin,
@@ -422,12 +444,6 @@ impl ClipPart {
             ..
         } = msg
         {
-            let accepted = outs.iter().any(|o| {
-                matches!(
-                    o,
-                    Output::Publish(_) | Output::Status(SyncStatus::Receiving)
-                )
-            });
             if accepted {
                 self.origin = Some(PeerName {
                     device: origin.id,
@@ -439,7 +455,6 @@ impl ClipPart {
                 }
             }
         }
-        reqs.extend(self.run(cx, outs));
         reqs
     }
 
@@ -450,9 +465,14 @@ impl ClipPart {
             EngineCommand::ClipboardSend { peer } => {
                 self.ensure(cx);
                 let env = Self::env(cx);
+                self.origin = None;
+                self.recipient = Some(self.peer_name(*peer));
                 match self.sync().send_to(*peer, env) {
                     Ok(outs) => reqs.extend(self.run(cx, outs)),
-                    Err(e) => cx.emit(send_notice(e)),
+                    Err(e) => {
+                        self.status = ClipboardStatus::Failed;
+                        cx.emit(send_notice(e));
+                    }
                 }
             }
             EngineCommand::ClipboardPause(on) => reqs.extend(self.set_paused(cx, *on)),
@@ -530,7 +550,6 @@ impl ClipPart {
         }
         self.seen_token = Some(meta.token);
         if Some(meta.token) != self.write_token {
-            self.status = ClipboardStatus::Idle;
             // TIKET WS-21 C-2: `ours` hanya dipercaya untuk tulisan terakhir kita.
             if meta.ours {
                 if self.quiet_until.is_some_and(|q| now < q) {
@@ -541,6 +560,9 @@ impl ClipPart {
                 }
             }
             if !meta.ours {
+                self.status = ClipboardStatus::Idle;
+                self.origin = None;
+                self.recipient = None;
                 self.local_token = Some(meta.token);
                 self.quiet_until = Some(now + FOREIGN_OURS_QUIET);
             }
@@ -683,6 +705,7 @@ mod tests {
     const ME: DeviceId = [1; 32];
     const HUB: DeviceId = [2; 32];
     const T1: DeviceId = [3; 32];
+    const T2: DeviceId = [4; 32];
     const SECRET: &str = "kata-sandi-rahasia-12345";
 
     struct Host {
@@ -931,6 +954,34 @@ mod tests {
         assert_eq!(v.recipient.unwrap().device, T1);
         let o = v.origin.unwrap();
         assert_eq!((o.device, o.name.as_str()), (ME, "saya"));
+        assert_eq!(v.status, ClipboardStatus::Sending);
+        let Message::ClipOffer { version, .. } = r.host.sent.last().unwrap().1 else {
+            unreachable!()
+        };
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version: version + 1,
+                applied: true,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Sending);
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version,
+                applied: true,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Applied);
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version,
+                applied: false,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Applied);
     }
 
     #[test]
@@ -945,6 +996,179 @@ mod tests {
                 ..
             }]
         ));
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+    }
+
+    fn waiting_for_t1() -> (Rig, u64) {
+        let mut r = rig(false, FocusView::Broadcast { members: vec![T1] });
+        r.h.external_set_text("pertama");
+        r.tick(300);
+        r.part
+            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        let Some((T1, Message::ClipOffer { version, .. })) = r.host.sent.last() else {
+            panic!("tawaran ke T1");
+        };
+        let version = *version;
+        assert_eq!(r.part.view().status, ClipboardStatus::Sending);
+        (r, version)
+    }
+
+    #[test]
+    fn late_clip_result_preserves_new_local_copy_status() {
+        for applied in [false, true] {
+            for (text, expected) in [
+                ("baru".to_string(), ClipboardStatus::Idle),
+                (
+                    "b".repeat(crate::proto::MAX_CLIP_TEXT_BYTES + 1),
+                    ClipboardStatus::TooLarge,
+                ),
+            ] {
+                let (mut r, version) = waiting_for_t1();
+                r.h.external_set_text(&text);
+                r.tick(600);
+                let latest = r.part.view();
+                assert_eq!(latest.status, expected);
+                assert!(latest.origin.is_none() && latest.recipient.is_none());
+                r.msg(T1, Message::ClipResult { version, applied });
+                assert_eq!(r.part.view(), latest);
+            }
+        }
+    }
+
+    fn announce_text_from_t2(r: &mut Rig) {
+        r.host.perms.insert(T2, (all(), all()));
+        r.part.session_up(
+            cx!(r),
+            T2,
+            ClipSession {
+                name: "tujuan kedua".into(),
+                peer_is_controller: false,
+                generation: 1,
+            },
+        );
+        r.msg(
+            T2,
+            Message::ClipAnnounce {
+                version: 1,
+                kind: crate::proto::ClipKind::Text { bytes: 4 },
+            },
+        );
+    }
+
+    #[test]
+    fn local_publish_and_forward_waits_for_recipient_ack() {
+        for (local_write_fails, applied) in [(false, false), (true, true)] {
+            let mut r = rig(false, FocusView::Local);
+            announce_text_from_t2(&mut r);
+            r.part
+                .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            r.h.set_fail_io(local_write_fails);
+            r.msg(
+                T2,
+                Message::ClipData {
+                    version: 1,
+                    text: "baru".into(),
+                },
+            );
+            assert_eq!(
+                r.h.content() == ClipContent::Text("baru".into()),
+                !local_write_fails
+            );
+            let view = r.part.view();
+            assert_eq!(view.origin.unwrap().device, T2);
+            assert_eq!(view.recipient.unwrap().device, T1);
+            assert_eq!(view.status, ClipboardStatus::Sending);
+            let (T1, Message::ClipOffer { version, .. }) = r.host.sent.last().unwrap() else {
+                panic!("tawaran ke T1");
+            };
+            r.msg(
+                T1,
+                Message::ClipResult {
+                    version: *version,
+                    applied,
+                },
+            );
+            let expected = if applied {
+                ClipboardStatus::Applied
+            } else {
+                ClipboardStatus::Failed
+            };
+            assert_eq!(r.part.view().status, expected);
+        }
+    }
+
+    #[test]
+    fn late_clip_result_preserves_new_fetch_and_publication_route() {
+        for applied in [false, true] {
+            for after_publish in [false, true] {
+                let (mut r, version) = waiting_for_t1();
+                announce_text_from_t2(&mut r);
+                r.part.on_focus_changed(cx!(r), FocusView::Local);
+                if after_publish {
+                    r.msg(
+                        T2,
+                        Message::ClipData {
+                            version: 1,
+                            text: "baru".into(),
+                        },
+                    );
+                }
+                let latest = r.part.view();
+                assert_eq!(latest.origin.as_ref().unwrap().device, T2);
+                assert_eq!(latest.recipient.as_ref().unwrap().device, ME);
+                assert_eq!(
+                    latest.status,
+                    if after_publish {
+                        ClipboardStatus::Applied
+                    } else {
+                        ClipboardStatus::Receiving
+                    }
+                );
+                r.msg(T1, Message::ClipResult { version, applied });
+                assert_eq!(r.part.view(), latest);
+            }
+        }
+    }
+
+    #[test]
+    fn losing_the_pending_recipient_finishes_only_its_send() {
+        for how in ["disconnect", "revoke", "permission", "unrelated"] {
+            let (mut r, version) = waiting_for_t1();
+            match how {
+                "disconnect" => {
+                    r.part.session_down(cx!(r), T1);
+                }
+                "revoke" => {
+                    r.part.revoke(cx!(r), T1);
+                }
+                "permission" => {
+                    r.host.perms.get_mut(&T1).unwrap().1.clip_write = false;
+                    r.tick(600);
+                }
+                _ => {
+                    r.part.session_down(cx!(r), [4; 32]);
+                }
+            }
+            let expected = if how == "unrelated" {
+                ClipboardStatus::Sending
+            } else {
+                ClipboardStatus::Failed
+            };
+            assert_eq!(r.part.view().status, expected, "{how}");
+            r.msg(
+                T1,
+                Message::ClipResult {
+                    version,
+                    applied: true,
+                },
+            );
+            let expected = if how == "unrelated" {
+                ClipboardStatus::Applied
+            } else {
+                ClipboardStatus::Failed
+            };
+            assert_eq!(r.part.view().status, expected, "{how}");
+        }
     }
 
     #[test]

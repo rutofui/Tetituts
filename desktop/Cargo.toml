@@ -20,6 +20,7 @@ tempfile = "3"
 tetituts = { path = ".." }
 platform-ble = { package = "tetituts-platform-ble", path = "../platform/ble", optional = true }
 zeroize = "1"
+tauri-plugin-notification = "2"
 
 [dev-dependencies]
 tauri = { version = "2.13", features = ["test", "tray-icon"] }

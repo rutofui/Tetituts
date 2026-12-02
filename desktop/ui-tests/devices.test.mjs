@@ -59,6 +59,19 @@ test("pending_pair tampil", async () => {
   assert.equal(q(m, `[data-peer="${P3}"] [data-field="pending"]`).textContent, "Menunggu konfirmasi pemasangan");
 });
 
+test("pintasan kembali yang terpasang tampil sebelum dan selama kendali", async () => {
+  const s = base();
+  s.focus = { mode: "local" };
+  s.settings.chord = { ctrl: false, alt: true, shift: false, meta: true, key: "KeyQ" };
+  const m = await open(s, { os: "macos" });
+  const peers = q(m, '[data-section="peers"]');
+  assert.match(peers.querySelector('[id="dev-return-shortcut"]').textContent, /Option \+ Cmd \+ Q/);
+  assert.equal(q(m, `[data-peer="${P3}"] [data-action="focus"]`).getAttribute("aria-describedby"), "dev-return-shortcut");
+  m.panel.update({ ...s, focus: { mode: "remote", peer: P3 } });
+  assert.match(q(m, '[data-slot="back"]').querySelector('[id="dev-return-shortcut"]').textContent, /Option \+ Cmd \+ Q/);
+  m.panel.unmount();
+});
+
 test("state null/kosong aman dan update berulang tidak menggandakan", async () => {
   const m = await open();
   m.panel.update(null);
@@ -344,6 +357,7 @@ test("Cocok tidak terkirim ganda; gagal mengaktifkan kembali; Tidak cocok menutu
   assert.equal(acc().getAttribute("disabled"), "");
   await tick();
   assert.equal(q(m, '[role="status"]').textContent, "Gagal kirim");
+  assert.equal(q(m, '[role="dialog"]').querySelector("[data-pair-error]").textContent, "Gagal kirim");
   assert.ok(acc().getAttribute("disabled") === null, "Cocok aktif lagi");
   fail = false;
   q(m, '[data-action="pair-reject"]').click();
