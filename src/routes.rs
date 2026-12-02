@@ -927,10 +927,7 @@ mod tests {
         b.add(p, ip("100.64.0.5:1"), RouteSource::Tailscale);
         b.mark_ok(p, &a);
         b.replace_source(p, RouteSource::Lan, vec![ip("10.0.0.3:1")]);
-        assert_eq!(
-            order(&b, p),
-            ["10.0.0.3:1", "100.64.0.5:1", "10.0.0.2:1"]
-        );
+        assert_eq!(order(&b, p), ["10.0.0.3:1", "100.64.0.5:1", "10.0.0.2:1"]);
         b.mark_ok(p, &ip("100.64.0.5:1"));
         b.remove(p, &ip("100.64.0.5:1"));
         assert_eq!(order(&b, p), ["10.0.0.3:1"]);

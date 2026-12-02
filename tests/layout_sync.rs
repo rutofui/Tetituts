@@ -206,7 +206,10 @@ fn manual_apply_layout_syncs_bidirectionally() {
             let b_entry = ca.devs.iter().find(|d| d.0 == b.id);
             ca.devs == cb.devs
                 && ca.conflicts == 0
-                && ca.sync.as_ref().is_some_and(|s| !s.auto && s.revision > rev_before)
+                && ca
+                    .sync
+                    .as_ref()
+                    .is_some_and(|s| !s.auto && s.revision > rev_before)
                 && a_entry.is_some_and(|d| d.1 == 0 && d.2 == -1080)
                 && b_entry.is_some_and(|d| d.1 == 0 && d.2 == 0)
         }),

@@ -1541,8 +1541,12 @@ impl Engine {
             return false;
         };
         let has_cap = h.caps.contains(Caps::LAYOUT_SYNC);
-        let ctrl_perm =
-            self.core.trust.get(&peer).is_some_and(|tp| tp.perms.control) || h.perms.control;
+        let ctrl_perm = self
+            .core
+            .trust
+            .get(&peer)
+            .is_some_and(|tp| tp.perms.control)
+            || h.perms.control;
         exposed && has_cap && ctrl_perm
     }
 

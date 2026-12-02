@@ -2297,10 +2297,7 @@ impl XferPart {
                 self.binds = self.binds.saturating_sub(1);
                 let ok = self.meta.get(&offer).is_some_and(|m| m.involves(peer))
                     && (self.run.contains_key(&offer)
-                        || self
-                            .meta
-                            .get(&offer)
-                            .is_some_and(|m| m.kind == Kind::Relay))
+                        || self.meta.get(&offer).is_some_and(|m| m.kind == Kind::Relay))
                     && Self::session_ok(cx, peer, gen);
                 let (true, Ok(conn)) = (ok, res) else {
                     self.ev("stale_bound");

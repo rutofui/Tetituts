@@ -965,8 +965,8 @@ impl Router {
         match c {
             // Input saat menunggu lease bukan bagian dari sesi tujuan; bila terlambat keluar
             // dari antrean, jangan terapkan lagi di layar tujuan (hindari gerak/tombol nyasar).
-            Captured::Input { at, .. }
-                if matches!(&self.state, State::Remote(remote) if at < remote.entered_at) => {}
+            Captured::Input { at, .. } if matches!(&self.state, State::Remote(remote) if at < remote.entered_at) =>
+                {}
             Captured::Input { input, .. } => self.on_input(input, now, held, out),
             Captured::Pointer { x, y, .. } => self.on_pointer(x, y, now, held, out),
             Captured::Activated {
@@ -2434,8 +2434,7 @@ impl Router {
                 let swapped = swap_control(c);
                 let map = &self.peers;
                 b.group.dispatch_mapped(|peer| {
-                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd)
-                    {
+                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd) {
                         swapped
                     } else {
                         c
@@ -2485,8 +2484,7 @@ impl Router {
             for c in std::mem::take(&mut b.held) {
                 let swapped = swap_control(c);
                 b.group.dispatch_mapped(|peer| {
-                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd)
-                    {
+                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd) {
                         swapped
                     } else {
                         c
@@ -2928,7 +2926,8 @@ mod tests {
         });
         assert!(
             sends(&out).iter().any(|(p, i)| {
-                *p == B && matches!(i, Input::MoveTo { monitor: 0, y, .. } if *y == normalize(719, 720))
+                *p == B
+                    && matches!(i, Input::MoveTo { monitor: 0, y, .. } if *y == normalize(719, 720))
             }),
             "diharapkan MoveTo terjepit saat layout menyusut: {out:?}"
         );

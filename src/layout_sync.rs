@@ -72,9 +72,7 @@ pub fn layout_rank(doc: &LayoutDoc, self_id: DeviceId) -> LayoutRank {
 
 /// Bandingkan dua `LayoutDoc` secara struktural (mengabaikan metadata `sync`).
 pub fn docs_structurally_equal(a: &LayoutDoc, b: &LayoutDoc) -> bool {
-    a.devices == b.devices
-        && a.unplaced == b.unplaced
-        && a.unplaced_monitors == b.unplaced_monitors
+    a.devices == b.devices && a.unplaced == b.unplaced && a.unplaced_monitors == b.unplaced_monitors
 }
 
 fn clamp_utf8(s: &str, max_bytes: usize) -> String {
@@ -546,13 +544,7 @@ fn flush_primary_coord(parent: BBox, child: BBox, side: Side, gap: i64) -> i64 {
 }
 
 /// Pastikan tepi tangensial cukup tumpang tindih saat `must_touch == true`.
-fn clamp_tangential(
-    desired: i64,
-    p_start: i64,
-    p_end: i64,
-    c_len: i64,
-    min_overlap: i64,
-) -> i64 {
+fn clamp_tangential(desired: i64, p_start: i64, p_end: i64, c_len: i64, min_overlap: i64) -> i64 {
     let p_len = p_end - p_start;
     let target_overlap = min_overlap.min(p_len).min(c_len).max(1);
     let lo = p_start - (c_len - target_overlap);
@@ -619,7 +611,12 @@ fn place_relative_to(
 
     // Kumpulan kandidat koordinat tangensial sepanjang tepi `parent` bila posisi
     // awal bentrok dengan perangkat lain.
-    let mut tan_candidates = vec![tan_start, p_tan0 + (p_tan1 - p_tan0 - c_tan_len) / 2, p_tan0, p_tan1 - c_tan_len];
+    let mut tan_candidates = vec![
+        tan_start,
+        p_tan0 + (p_tan1 - p_tan0 - c_tan_len) / 2,
+        p_tan0,
+        p_tan1 - c_tan_len,
+    ];
     for (_, pb, _) in placed {
         if horizontal {
             tan_candidates.push(pb.top - c_tan_len);
@@ -659,25 +656,33 @@ fn place_relative_to(
         let next_gap = match side {
             Side::Right => placed
                 .iter()
-                .filter(|(_, pb, rects)| device_rects_intersect(&cand.3, rects) || pb.right > cand.2.left)
+                .filter(|(_, pb, rects)| {
+                    device_rects_intersect(&cand.3, rects) || pb.right > cand.2.left
+                })
                 .map(|(_, pb, _)| pb.right - parent_bbox.right)
                 .filter(|g| *g > cur_gap)
                 .min(),
             Side::Left => placed
                 .iter()
-                .filter(|(_, pb, rects)| device_rects_intersect(&cand.3, rects) || pb.left < cand.2.right)
+                .filter(|(_, pb, rects)| {
+                    device_rects_intersect(&cand.3, rects) || pb.left < cand.2.right
+                })
                 .map(|(_, pb, _)| parent_bbox.left - pb.left)
                 .filter(|g| *g > cur_gap)
                 .min(),
             Side::Bottom => placed
                 .iter()
-                .filter(|(_, pb, rects)| device_rects_intersect(&cand.3, rects) || pb.bottom > cand.2.top)
+                .filter(|(_, pb, rects)| {
+                    device_rects_intersect(&cand.3, rects) || pb.bottom > cand.2.top
+                })
                 .map(|(_, pb, _)| pb.bottom - parent_bbox.bottom)
                 .filter(|g| *g > cur_gap)
                 .min(),
             Side::Top => placed
                 .iter()
-                .filter(|(_, pb, rects)| device_rects_intersect(&cand.3, rects) || pb.top < cand.2.bottom)
+                .filter(|(_, pb, rects)| {
+                    device_rects_intersect(&cand.3, rects) || pb.top < cand.2.bottom
+                })
                 .map(|(_, pb, _)| parent_bbox.top - pb.top)
                 .filter(|g| *g > cur_gap)
                 .min(),
@@ -819,8 +824,7 @@ fn is_already_clean(
         return false;
     }
     let online_placed = specs.iter().filter(|s| s.online).count();
-    if online_placed >= 2 && geom.routes().is_empty() && doc.sync.as_ref().is_some_and(|s| s.auto)
-    {
+    if online_placed >= 2 && geom.routes().is_empty() && doc.sync.as_ref().is_some_and(|s| s.auto) {
         return false;
     }
     true
@@ -931,7 +935,8 @@ pub fn smart_reconcile(
             } else {
                 parent_cur.left + (child_old.left - parent_old.left)
             };
-            let either_changed = changed_devs.contains(&parent_id) || changed_devs.contains(&child_id);
+            let either_changed =
+                changed_devs.contains(&parent_id) || changed_devs.contains(&child_id);
             let old_overlap_broken =
                 parent_old.intersects(child_old) && !parent_cur.intersects(child_old);
             let must_touch = rel.touched || either_changed || old_overlap_broken;
@@ -1189,43 +1194,43 @@ pub fn smart_merge_incoming(
                 })
                 .min_by_key(|(k, _, _, _, _, _)| *k);
 
-            let (cx, cy, gb, rects) = if let Some((_, _, parent_cur, p_old, c_old, rel)) = best_anchor
-            {
-                let desired_tan = if matches!(rel.side, Side::Left | Side::Right) {
-                    parent_cur.top + (c_old.top - p_old.top)
+            let (cx, cy, gb, rects) =
+                if let Some((_, _, parent_cur, p_old, c_old, rel)) = best_anchor {
+                    let desired_tan = if matches!(rel.side, Side::Left | Side::Right) {
+                        parent_cur.top + (c_old.top - p_old.top)
+                    } else {
+                        parent_cur.left + (c_old.left - p_old.left)
+                    };
+                    place_relative_to(
+                        parent_cur,
+                        &mons,
+                        rel_bbox,
+                        rel.side,
+                        desired_tan,
+                        0,
+                        true,
+                        rel.old_overlap.max(1),
+                        &placed,
+                    )
                 } else {
-                    parent_cur.left + (c_old.left - p_old.left)
+                    let anchor = placed
+                        .iter()
+                        .max_by_key(|(_, b, _)| b.right)
+                        .map(|(_, b, _)| *b)
+                        .expect("non-empty placed");
+                    let desired_top = anchor.top + (anchor.height() - rel_bbox.height()) / 2;
+                    place_relative_to(
+                        anchor,
+                        &mons,
+                        rel_bbox,
+                        Side::Right,
+                        desired_top,
+                        0,
+                        true,
+                        rel_bbox.height(),
+                        &placed,
+                    )
                 };
-                place_relative_to(
-                    parent_cur,
-                    &mons,
-                    rel_bbox,
-                    rel.side,
-                    desired_tan,
-                    0,
-                    true,
-                    rel.old_overlap.max(1),
-                    &placed,
-                )
-            } else {
-                let anchor = placed
-                    .iter()
-                    .max_by_key(|(_, b, _)| b.right)
-                    .map(|(_, b, _)| *b)
-                    .expect("non-empty placed");
-                let desired_top = anchor.top + (anchor.height() - rel_bbox.height()) / 2;
-                place_relative_to(
-                    anchor,
-                    &mons,
-                    rel_bbox,
-                    Side::Right,
-                    desired_top,
-                    0,
-                    true,
-                    rel_bbox.height(),
-                    &placed,
-                )
-            };
             placed.push((dev, gb, rects));
             merged.devices.push(LayoutDevice {
                 device: ld.device,
@@ -1291,7 +1296,12 @@ mod tests {
         let doc_a = LayoutDoc {
             version: Default::default(),
             devices: vec![
-                ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("mac", 0, 0, 1512, 982)]),
+                ldev(
+                    DeviceRef::SelfDevice,
+                    0,
+                    0,
+                    vec![lmon("mac", 0, 0, 1512, 982)],
+                ),
                 ldev(
                     DeviceRef::Peer(B),
                     1512,
@@ -1338,7 +1348,12 @@ mod tests {
     fn layout_rank_total_order_is_deterministic_and_symmetric() {
         let empty = LayoutDoc::empty();
         let auto = LayoutDoc {
-            devices: vec![ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("a", 0, 0, 100, 100)])],
+            devices: vec![ldev(
+                DeviceRef::SelfDevice,
+                0,
+                0,
+                vec![lmon("a", 0, 0, 100, 100)],
+            )],
             sync: Some(LayoutSyncMeta {
                 revision: 0,
                 updated_at_ms: 1000,
@@ -1348,12 +1363,22 @@ mod tests {
             ..LayoutDoc::empty()
         };
         let legacy = LayoutDoc {
-            devices: vec![ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("a", 0, 0, 100, 100)])],
+            devices: vec![ldev(
+                DeviceRef::SelfDevice,
+                0,
+                0,
+                vec![lmon("a", 0, 0, 100, 100)],
+            )],
             sync: None,
             ..LayoutDoc::empty()
         };
         let user_rev1 = LayoutDoc {
-            devices: vec![ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("a", 0, 0, 100, 100)])],
+            devices: vec![ldev(
+                DeviceRef::SelfDevice,
+                0,
+                0,
+                vec![lmon("a", 0, 0, 100, 100)],
+            )],
             sync: Some(LayoutSyncMeta {
                 revision: 1,
                 updated_at_ms: 10,
@@ -1401,7 +1426,12 @@ mod tests {
     fn smart_reconcile_reflows_when_monitor_swaps_wider_or_narrower() {
         let doc = LayoutDoc {
             devices: vec![
-                ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("mac", 0, 0, 1512, 982)]),
+                ldev(
+                    DeviceRef::SelfDevice,
+                    0,
+                    0,
+                    vec![lmon("mac", 0, 0, 1512, 982)],
+                ),
                 ldev(
                     DeviceRef::Peer(B),
                     1512,
@@ -1442,9 +1472,24 @@ mod tests {
     fn smart_reconcile_reflows_three_device_chain_without_overlap() {
         let doc = LayoutDoc {
             devices: vec![
-                ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("a0", 0, 0, 1200, 800)]),
-                ldev(DeviceRef::Peer(B), 1200, 0, vec![lmon("b0", 0, 0, 1000, 800)]),
-                ldev(DeviceRef::Peer(C), 2200, 0, vec![lmon("c0", 0, 0, 1000, 800)]),
+                ldev(
+                    DeviceRef::SelfDevice,
+                    0,
+                    0,
+                    vec![lmon("a0", 0, 0, 1200, 800)],
+                ),
+                ldev(
+                    DeviceRef::Peer(B),
+                    1200,
+                    0,
+                    vec![lmon("b0", 0, 0, 1000, 800)],
+                ),
+                ldev(
+                    DeviceRef::Peer(C),
+                    2200,
+                    0,
+                    vec![lmon("c0", 0, 0, 1000, 800)],
+                ),
             ],
             ..LayoutDoc::empty()
         };
@@ -1467,8 +1512,18 @@ mod tests {
     fn smart_reconcile_shifts_offline_device_out_of_overlap_without_removing_it() {
         let doc = LayoutDoc {
             devices: vec![
-                ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("a0", 0, 0, 1200, 800)]),
-                ldev(DeviceRef::Peer(B), 1200, 0, vec![lmon("b0", 0, 0, 1000, 800)]),
+                ldev(
+                    DeviceRef::SelfDevice,
+                    0,
+                    0,
+                    vec![lmon("a0", 0, 0, 1200, 800)],
+                ),
+                ldev(
+                    DeviceRef::Peer(B),
+                    1200,
+                    0,
+                    vec![lmon("b0", 0, 0, 1000, 800)],
+                ),
             ],
             ..LayoutDoc::empty()
         };
@@ -1487,15 +1542,30 @@ mod tests {
         // menerima LayoutSync [B, C] dari B. A tetap mempertahankan dirinya agar rute A<->B utuh.
         let local = LayoutDoc {
             devices: vec![
-                ldev(DeviceRef::SelfDevice, 0, 0, vec![lmon("a0", 0, 0, 1280, 800)]),
-                ldev(DeviceRef::Peer(B), 1280, 0, vec![lmon("b0", 0, 0, 1920, 1080)]),
+                ldev(
+                    DeviceRef::SelfDevice,
+                    0,
+                    0,
+                    vec![lmon("a0", 0, 0, 1280, 800)],
+                ),
+                ldev(
+                    DeviceRef::Peer(B),
+                    1280,
+                    0,
+                    vec![lmon("b0", 0, 0, 1920, 1080)],
+                ),
             ],
             ..LayoutDoc::empty()
         };
         let incoming = LayoutDoc {
             devices: vec![
                 ldev(DeviceRef::Peer(B), 0, 0, vec![lmon("b0", 0, 0, 1920, 1080)]),
-                ldev(DeviceRef::Peer(C), 1920, 0, vec![lmon("c0", 0, 0, 1920, 1080)]),
+                ldev(
+                    DeviceRef::Peer(C),
+                    1920,
+                    0,
+                    vec![lmon("c0", 0, 0, 1920, 1080)],
+                ),
             ],
             sync: Some(LayoutSyncMeta {
                 revision: 2,
