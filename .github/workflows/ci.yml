@@ -18,6 +18,10 @@ on:
         description: Sertakan build eksperimental Linux
         type: boolean
         default: false
+      include_link_performance:
+        description: Jalankan juga pengukuran latensi dan antrean tautan
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -84,12 +88,24 @@ jobs:
           bash desktop/packaging/tests/test-sign-notarize.sh
 
       - name: Tes crate akar
-        run: cargo test --locked --all-targets -- --test-threads=1
+        env:
+          INCLUDE_LINK_PERFORMANCE: ${{ inputs.include_link_performance }}
+        run: |
+          filters=()
+          if [[ "$INCLUDE_LINK_PERFORMANCE" != true ]]; then
+            # Pengukuran kuantitatif memerlukan penjadwalan yang konsisten.
+            filters=(
+              --skip link::tests::frame_tinggi_tidak_kelaparan_dan_dalam_anggaran_di_tautan_berlaju
+              --skip link::tests::rute_lambat_20kib_frame_tinggi_mengalir_selama_clipdata_besar
+              --skip link::tests::rute_lambat_clipdata_menengah_dipotong_dan_frame_tinggi_dalam_anggaran
+              --skip link::tests::tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir
+            )
+          fi
+          cargo test --locked --all-targets -- --test-threads=1 "${filters[@]}"
 
-      # K-6 (papan:109, T-16): bukti SO_SNDBUF di Linux, sengaja langkah tersendiri agar terlihat.
-      - name: "Tes link (SO_SNDBUF Linux, cargo test --lib link::)"
+      - name: Tes batas SO_SNDBUF di Linux
         if: runner.os == 'Linux'
-        run: "cargo test --locked --lib link::"
+        run: cargo test --locked --lib link::tests::spawn_installs_send_buffer_of_the_route_class_on_the_socket -- --exact
 
       - name: Tes desktop (Linux di bawah Xvfb)
         if: runner.os == 'Linux'

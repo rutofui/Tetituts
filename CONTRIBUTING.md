@@ -25,6 +25,8 @@ cargo fmt --check --manifest-path desktop/Cargo.toml
 
 For platform changes, run `cargo test --locked --manifest-path platform/macos/Cargo.toml` on macOS or `cargo test --locked --manifest-path platform/windows/Cargo.toml` on Windows. On macOS, use the development bundle for tests that need system permissions. [Desktop packaging and permissions](desktop/packaging/README.md).
 
+The full local suite includes four quantitative link tests for latency and socket queues. Shared GitHub runners can introduce scheduling delays that affect these measurements. The automatic CI run keeps the functional link tests enabled. To collect the four measurements in Actions, run **CI** manually with **Jalankan juga pengukuran latensi dan antrean tautan** checked.
+
 For input, clipboard, pairing, or transfer changes, test on two physical devices if available. Record the OS versions, connection type, direction, and result. Note where your verification used a simulated peer, cross-compilation, or a single machine. [Hardware test procedures](docs/gerbang/README.md).
 
 ## Open a pull request
