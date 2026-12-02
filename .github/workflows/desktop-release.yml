@@ -12,7 +12,10 @@ concurrency:
 jobs:
   build:
     name: Rilis ${{ matrix.target }}
+    if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private }}
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
     timeout-minutes: 90
     strategy:
       max-parallel: 1 # Tauri Action menggabungkan platform di latest.json yang sama.
@@ -39,27 +42,25 @@ jobs:
           node-version: 22
 
       - name: Siapkan kanal pembaruan
-        id: channel
         shell: bash
         env:
-          RELEASE_REPOSITORY: ${{ vars.TETITUTS_RELEASE_REPOSITORY }}
+          GH_TOKEN: ${{ github.token }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
-          [[ "$RELEASE_REPOSITORY" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || {
-            echo 'Atur TETITUTS_RELEASE_REPOSITORY dengan nama owner/repo.' >&2; exit 1;
-          }
           [[ -n "$PUBLIC_KEY" ]] || { echo 'Atur TAURI_UPDATER_PUBLIC_KEY.' >&2; exit 1; }
-          info=$(curl -fsS "https://api.github.com/repos/$RELEASE_REPOSITORY")
-          RELEASE_INFO="$info" node --input-type=module <<'JS'
-          import { appendFileSync, writeFileSync } from 'node:fs';
-          const { private: isPrivate, owner, name, default_branch } = JSON.parse(process.env.RELEASE_INFO);
-          if (isPrivate !== false) throw new Error('Repo rilis harus dapat diakses tanpa login.');
-          appendFileSync(process.env.GITHUB_OUTPUT, `owner=${owner.login}\nrepo=${name}\nbranch=${default_branch}\n`);
+          version=$(cargo metadata --locked --no-deps --manifest-path desktop/Cargo.toml --format-version 1 | jq -er '.packages[0].version')
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft == false) | .tag_name')
+          if grep -Fxq "v$version" <<< "$published"; then
+            echo "Versi $version sudah diterbitkan. Naikkan versi aplikasi sebelum merilis." >&2
+            exit 1
+          fi
+          node --input-type=module <<'JS'
+          import { writeFileSync } from 'node:fs';
           writeFileSync('desktop/tauri.release.json', JSON.stringify({
             bundle: { createUpdaterArtifacts: true },
             plugins: { updater: {
               pubkey: process.env.PUBLIC_KEY.trim(),
-              endpoints: [`https://github.com/${owner.login}/${name}/releases/latest/download/latest.json`],
+              endpoints: [`https://github.com/${process.env.GITHUB_REPOSITORY}/releases/latest/download/latest.json`],
             } },
           }));
           JS
@@ -85,7 +86,7 @@ jobs:
       - name: Bangun dan unggah ke draf rilis
         uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
         env:
-          GITHUB_TOKEN: ${{ secrets.TETITUTS_RELEASE_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
           APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
@@ -95,9 +96,7 @@ jobs:
           APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
           APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
         with:
-          owner: ${{ steps.channel.outputs.owner }}
-          repo: ${{ steps.channel.outputs.repo }}
-          releaseCommitish: ${{ steps.channel.outputs.branch }}
+          releaseCommitish: ${{ github.sha }}
           tagName: v__VERSION__
           releaseName: Tetituts v__VERSION__
           releaseDraft: true
@@ -115,8 +114,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Periksa paket kedua platform dan manifest pembaruan
         env:
-          GH_TOKEN: ${{ secrets.TETITUTS_RELEASE_TOKEN }}
-          GH_REPO: ${{ vars.TETITUTS_RELEASE_REPOSITORY }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
           sudo apt-get update

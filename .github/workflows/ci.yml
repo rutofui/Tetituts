@@ -1,13 +1,3 @@
-# CI Tetituts. TIDAK AKTIF: hanya dapat dijalankan manual (workflow_dispatch).
-#
-# Cara mengaktifkan (setelah Q-2 dijawab Ya dan repo GitHub privat ada): ganti blok `on:` dengan
-#
-#   on:
-#     workflow_dispatch:
-#     push:
-#       branches: [main]
-#     pull_request:
-#
 # Jalur ini membuktikan status `aplikasi-terkompilasi` untuk macOS dan Windows tanpa perangkat.
 # Pengujian Linux (termasuk Wayland) tersedia lewat opsi include_linux.
 # Tanpa rahasia. Tanpa bundler/signing (itu skrip desktop/packaging, dijalankan lokal). Fitur `ble`
@@ -15,9 +5,13 @@
 # Aksi pihak ketiga dipin ke SHA komit (versi di komentar). Toolchain Rust dipin ke 1.99.1 = versi lokal
 # yang dipakai proyek (rustc/cargo 1.99.1; tidak ada rust-toolchain.toml) agar `cargo fmt --check` stabil.
 # Saat menaikkan versi: perbarui SHA dan komentar bersama-sama.
-name: ci
+name: CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
     inputs:
       include_linux:
