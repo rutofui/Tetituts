@@ -19,6 +19,7 @@ Edit the source, then regenerate. Don't edit the outputs by hand.
 ## Regenerate
 
 Run from the repository root. `WORK` is any scratch folder for intermediate files.
+The brand guide commands create the HTML and PDF locally in `docs/brand`.
 
 ```sh
 WORK=/tmp/tetituts-brand
