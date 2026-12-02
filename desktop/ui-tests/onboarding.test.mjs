@@ -2,7 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { UI_DIR, Element, mountPanel, readRawFixtures } from "./harness.mjs";
+import { UI_DIR, Element, mountPanel as mountAny, readRawFixtures } from "./harness.mjs";
+
+// Tes generik memakai OS non-macOS agar hasilnya sama di mesin mana pun; macOS menampilkan
+// "Buka Pengaturan" untuk izin yang hanya bisa diatur di Pengaturan Sistem (diuji terpisah).
+const mountPanel = (name, opts = {}) => mountAny(name, { ...opts, ctx: { os: "windows", ...(opts.ctx ?? {}) } });
 
 const tick = () => new Promise((r) => setImmediate(r));
 const row = (m, k) => m.root.querySelector(`[data-perm="${k}"]`);

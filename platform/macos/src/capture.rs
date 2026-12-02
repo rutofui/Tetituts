@@ -75,6 +75,7 @@ extern "C" {
         user: *mut c_void,
     ) -> Ref;
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(event: Ref, field: u32) -> f64;
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventGetLocation(event: Ref) -> Point;
     fn CGEventTapEnable(tap: Ref, enable: bool);
@@ -317,6 +318,10 @@ struct Raw {
     button_number: i64,
     dx: i64,
     dy: i64,
+    /// Delta gerak presisi penuh (`CGEventGetDoubleValueField`). Field bilangan bulat
+    /// memotong pecahan, sehingga gerakan pelan/trackpad hilang dan kursor tujuan tersendat.
+    fdx: f64,
+    fdy: f64,
     scroll_dx: i64,
     scroll_dy: i64,
     /// `kCGScrollWheelEventIsContinuous`: trackpad/Magic Mouse (delta halus dalam piksel).
@@ -342,7 +347,14 @@ const F_POINT_DY: u32 = 96; // PointDeltaAxis1 (vertikal)
 const F_POINT_DX: u32 = 97; // PointDeltaAxis2 (horizontal)
 
 /// Baca bidang event lewat `field`; `None` untuk event bertanda `TAG` (hasil suntikan kita).
-fn raw_from(kind: u32, field: impl Fn(u32) -> i64, flags: u64, x: f64, y: f64) -> Option<Raw> {
+fn raw_from(
+    kind: u32,
+    field: impl Fn(u32) -> i64,
+    fdelta: (f64, f64),
+    flags: u64,
+    x: f64,
+    y: f64,
+) -> Option<Raw> {
     if field(F_TAG) == TAG {
         return None;
     }
@@ -353,6 +365,8 @@ fn raw_from(kind: u32, field: impl Fn(u32) -> i64, flags: u64, x: f64, y: f64) -
         button_number: field(F_BUTTON),
         dx: field(F_DX),
         dy: field(F_DY),
+        fdx: fdelta.0,
+        fdy: fdelta.1,
         scroll_dy: field(F_SCROLL_DY),
         scroll_dx: field(F_SCROLL_DX),
         scroll_continuous: field(F_CONTINUOUS) != 0,
@@ -421,11 +435,30 @@ struct Decoder {
     swallow_until: Option<Instant>,
     /// Sisa scroll kontinu (sumbu x, y) yang belum menjadi 1/120 takik utuh.
     scroll_rem: (i64, i64),
+    /// Sisa pecahan delta gerak (sumbu x, y) yang belum menjadi satu titik utuh.
+    motion_rem: (f64, f64),
     /// Bit perangkat modifier yang sudah dilaporkan tertahan.
     held_mods: u64,
 }
 
 impl Decoder {
+    /// Delta gerak utuh dengan sisa pecahan dibawa ke event berikutnya. Tanpa nilai presisi
+    /// (tes, event sintetis) dipakai field bilangan bulat.
+    fn motion_delta(&mut self, raw: &Raw) -> (i32, i32) {
+        let precise = raw.fdx.is_finite() && raw.fdy.is_finite() && (raw.fdx != 0.0 || raw.fdy != 0.0);
+        if !precise {
+            self.motion_rem = (0.0, 0.0);
+            return (clamp_i32(raw.dx), clamp_i32(raw.dy));
+        }
+        let step = |rem: &mut f64, d: f64| {
+            let total = *rem + d;
+            let whole = total.trunc();
+            *rem = total - whole;
+            whole.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+        };
+        (step(&mut self.motion_rem.0, raw.fdx), step(&mut self.motion_rem.1, raw.fdy))
+    }
+
     fn end_swallow(&mut self) {
         self.swallow = None;
         self.swallow_until = None;
@@ -505,10 +538,10 @@ impl Decoder {
                 }));
             }
             5..=7 | 27 => {
-                out(Out::Input(Input::Motion {
-                    dx: clamp_i32(raw.dx),
-                    dy: clamp_i32(raw.dy),
-                }));
+                let (dx, dy) = self.motion_delta(raw);
+                if dx != 0 || dy != 0 {
+                    out(Out::Input(Input::Motion { dx, dy }));
+                }
                 if !suppress {
                     // Koordinat monitor memakai batas kanan/bawah eksklusif. Titik
                     // pecahan sebelum batas tetap termasuk sel di sebelah dalam.
@@ -797,6 +830,12 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     let Some(raw) = raw_from(
         kind,
         |n| unsafe { CGEventGetIntegerValueField(event, n) },
+        unsafe {
+            (
+                CGEventGetDoubleValueField(event, F_DX),
+                CGEventGetDoubleValueField(event, F_DY),
+            )
+        },
         unsafe { CGEventGetFlags(event) },
         loc.x,
         loc.y,
@@ -1419,7 +1458,7 @@ pub(crate) fn simulate(mode: CaptureMode, chord: &Chord, events: &[FakeEvent]) -
                 .find(|(k, _)| *k == n)
                 .map_or(0, |&(_, v)| v)
         };
-        let Some(raw) = raw_from(ev.kind, field, ev.flags, ev.x, ev.y) else {
+        let Some(raw) = raw_from(ev.kind, field, (0.0, 0.0), ev.flags, ev.x, ev.y) else {
             continue;
         };
         dec.decode(chord, suppress, &raw, &mut |o| match o {
@@ -2080,7 +2119,7 @@ mod input_tests {
             (96, 9),
             (97, 10),
         ];
-        let raw = raw_from(22, fields(&list), 0x77, 1.5, 2.5).unwrap();
+        let raw = raw_from(22, fields(&list), (0.0, 0.0), 0x77, 1.5, 2.5).unwrap();
         assert_eq!(
             (raw.kind, raw.keycode, raw.autorepeat, raw.button_number),
             (22, 53, 1, 2)
@@ -2092,7 +2131,7 @@ mod input_tests {
         assert!(raw.scroll_continuous);
         assert_eq!((raw.flags, raw.x, raw.y), (0x77, 1.5, 2.5));
         assert!(
-            !raw_from(22, fields(&[]), 0, 0.0, 0.0)
+            !raw_from(22, fields(&[]), (0.0, 0.0), 0, 0.0, 0.0)
                 .unwrap()
                 .scroll_continuous
         );
@@ -2100,8 +2139,8 @@ mod input_tests {
 
     #[test]
     fn input_raw_from_drops_tagged_events() {
-        assert!(raw_from(5, fields(&[(42, TAG)]), 0, 0.0, 0.0).is_none());
-        assert!(raw_from(5, fields(&[(42, TAG ^ 1)]), 0, 0.0, 0.0).is_some());
+        assert!(raw_from(5, fields(&[(42, TAG)]), (0.0, 0.0), 0, 0.0, 0.0).is_none());
+        assert!(raw_from(5, fields(&[(42, TAG ^ 1)]), (0.0, 0.0), 0, 0.0, 0.0).is_some());
     }
 
     fn scroll_ev(cont: bool, line: (i64, i64), point: (i64, i64)) -> Raw {

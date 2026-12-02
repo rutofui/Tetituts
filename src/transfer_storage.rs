@@ -455,23 +455,6 @@ mod unix {
         cleaned: bool,
     }
 
-    fn remove_with_retry(path: &Path) -> io::Result<()> {
-        let mut budget = MOVE_RETRY_BUDGET_MS;
-        let mut attempt = 0;
-        loop {
-            match remove_entry(path) {
-                Err(error) if error.raw_os_error().is_some_and(is_transient_code) => {
-                    match take_retry_delay(attempt, &mut budget) {
-                        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
-                        None => return Err(error),
-                    }
-                    attempt += 1;
-                }
-                other => return other,
-            }
-        }
-    }
-
     impl Stage {
         fn create(destination: &Path) -> io::Result<Self> {
             if !destination.is_absolute() {
