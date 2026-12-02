@@ -225,7 +225,7 @@ pub(crate) fn sweep_orphans(books: &Path, dir: &Path, me: DeviceId) -> usize {
     } else if std::fs::symlink_metadata(&sweep_path).is_ok_and(|m| m.is_file()) {
         ledger_read(&sweep_path)
     } else {
-        return 0;
+        Vec::new()
     };
     // Juga gabungkan sisa berkas `.sweeping` sebelumnya jika ada.
     let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
