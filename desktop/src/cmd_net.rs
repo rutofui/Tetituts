@@ -27,12 +27,12 @@ fn browse_lan(rt: &Rt, on: bool, disabled: bool) -> Result<(), EngineError> {
 }
 
 #[cfg(feature = "dev-hooks")]
-fn discovery_env_disabled() -> bool {
+pub(crate) fn discovery_env_disabled() -> bool {
     discovery_disabled(std::env::var_os("TETITUTS_NO_DISCOVERY").as_deref())
 }
 
 #[cfg(not(feature = "dev-hooks"))]
-fn discovery_env_disabled() -> bool {
+pub(crate) fn discovery_env_disabled() -> bool {
     false
 }
 

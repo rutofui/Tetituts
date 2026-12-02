@@ -663,14 +663,14 @@ impl SnapshotGate {
 
 // ------------------------------------------------------------------ state aktor
 
-/// Keadaan dial kendali satu peer (hanya bila `settings.controller`, D-06).
+/// Keadaan dial sesi satu peer tepercaya.
 pub(crate) struct DialState {
     pub backoff: Backoff,
     /// Ada pekerja dial berjalan.
     pub inflight: bool,
     /// `Connect` eksplisit menunggu giliran (melewati backoff sekali).
     pub forced: bool,
-    /// `Disconnect` eksplisit: jangan dial otomatis sampai `Connect` berikut.
+    /// `Disconnect` eksplisit: tahan sesi sampai pengguna menyambungkannya kembali.
     pub hold: bool,
 }
 
@@ -692,6 +692,7 @@ pub(crate) struct LiveSession {
     pub pump: Option<JoinHandle<()>>,
     /// `Hello.caps` yang KITA kirim di sesi ini (K30-43: sambung ulang bila berubah).
     pub sent_caps: Caps,
+    pub sent_controller: bool,
     /// Peringkat `LayoutSync` terakhir yang dikirim pada sesi ini (hindari loop/duplikat).
     pub layout_sent: Option<layout_sync::LayoutRank>,
 }
@@ -1244,7 +1245,7 @@ impl Engine {
                 d = min_opt(d, Some(s + PENDING_TTL));
             }
             any_live |= e.live.is_some();
-            if c.settings.controller && self.dial_candidate(e) {
+            if self.dial_candidate(e) {
                 let at = if e.dial.forced {
                     now
                 } else {
@@ -1265,11 +1266,12 @@ impl Engine {
             return false;
         }
         e.dial.forced
-            || self
-                .core
-                .trust
-                .get(&e.id)
-                .is_some_and(|p| p.options.auto_connect)
+            || self.core.net.has_control_route(e.id)
+                && self
+                    .core
+                    .trust
+                    .get(&e.id)
+                    .is_some_and(|p| p.options.auto_connect)
     }
 
     fn handle_ev(&mut self, ev: Ev) {
@@ -1761,7 +1763,6 @@ impl Engine {
     }
 
     fn cmd_connect(&mut self, peer: DeviceId) -> Result<Reply, EngineError> {
-        self.require_controller()?;
         self.require_peer(&peer)?;
         let e = self.entry_mut(peer);
         if e.live.is_none() {
@@ -1883,6 +1884,11 @@ impl Engine {
         if let Err(e) = self.persist_peers() {
             let _ = self.core.trust.update(&peer, |p| p.options = old);
             return Err(storage_err(&e));
+        }
+        if auto_connect && !old.auto_connect {
+            let e = self.entry_mut(peer);
+            e.dial.hold = false;
+            e.dial.backoff.reset();
         }
         self.push_peer_params(peer);
         self.dirty();
@@ -2013,7 +2019,9 @@ impl Engine {
     }
 
     fn cmd_browse_lan(&mut self, on: bool) -> Result<Reply, EngineError> {
-        self.core.net.browse_lan(on)?;
+        self.core
+            .net
+            .browse_lan(on || self.core.net.background_lan())?;
         self.dirty();
         Ok(Reply::Done)
     }
@@ -2333,15 +2341,15 @@ impl Engine {
             self.notice(notice::STORE_FAILED, "pairing tidak dapat disimpan");
             return Err(err);
         }
-        let controller = self.core.settings.controller;
+        self.core
+            .net
+            .refresh_lan_routes(id, &crate::discovery::id8_of(&id));
         let e = self.entry_mut(id);
         e.pending_since = pending.then_some(now);
         e.last_error = None;
         e.dial.hold = false;
-        if controller {
-            e.dial.forced = true;
-            e.dial.backoff.reset();
-        }
+        e.dial.forced = p.initiator && e.live.is_none();
+        e.dial.backoff.reset();
         self.core.peers_dirty = true;
         self.dirty();
         Ok(())
@@ -2425,8 +2433,18 @@ impl Engine {
             }
             NetEvent::Lan(change) => {
                 let ids = self.trusted_id8();
-                self.core.net.apply_lan_change(change, &ids);
-                self.dirty();
+                let peer = match &change {
+                    crate::discovery::DiscoveryChange::Upsert(found) => {
+                        found.id8.as_ref().and_then(|id| ids.get(id)).copied()
+                    }
+                    crate::discovery::DiscoveryChange::Removed(_) => None,
+                };
+                if self.core.net.apply_lan_change(change, &ids) {
+                    if let Some(e) = peer.and_then(|id| self.core.peers.get_mut(&id)) {
+                        e.dial.backoff.reset();
+                    }
+                    self.dirty();
+                }
             }
             NetEvent::LanStopped(_) => {
                 // Langganan mDNS berakhir: bersihkan agar `BrowseLan(true)` berikutnya
@@ -2508,7 +2526,10 @@ impl Engine {
             self.core.net.reject_incoming(conn, ByeReason::Revoked);
             return;
         }
-        self.entry_mut(peer);
+        if self.entry_mut(peer).dial.hold {
+            self.core.net.reject_incoming(conn, ByeReason::Shutdown);
+            return;
+        }
         if !self.resolve_duplicate(peer, false) {
             self.core.net.reject_incoming(conn, ByeReason::Duplicate);
             return;
@@ -2524,14 +2545,16 @@ impl Engine {
         first: Message,
         remote: Option<SocketAddr>,
     ) {
-        let now = self.now();
-        {
-            let e = self.entry_mut(peer);
-            e.dial.inflight = false;
-            e.dial.forced = false;
-        }
         if !self.core.trust.contains(&peer) {
             return; // dicabut selama dial: `conn` dijatuhkan.
+        }
+        let now = self.now();
+        let e = self.entry_mut(peer);
+        e.dial.inflight = false;
+        e.dial.forced = false;
+        if e.dial.hold {
+            self.core.net.reject_incoming(conn, ByeReason::Shutdown);
+            return;
         }
         if let Message::Bye { why } = first {
             let note = match why {
@@ -2561,10 +2584,13 @@ impl Engine {
 
     fn on_dial_failed(&mut self, peer: DeviceId, errors: Vec<(RouteTarget, DialError)>) {
         let now = self.now();
-        {
-            let e = self.entry_mut(peer);
-            e.dial.inflight = false;
-            e.dial.forced = false;
+        let Some(e) = self.core.peers.get_mut(&peer) else {
+            return;
+        };
+        e.dial.inflight = false;
+        e.dial.forced = false;
+        if e.dial.hold || e.live.is_some() {
+            return;
         }
         self.core.net.note_dial_failed(peer, &errors);
         if errors.iter().any(|(_, e)| e.unknown_ca) {
@@ -2641,6 +2667,7 @@ impl Engine {
         };
         let hello = self.hello_info(peer);
         let sent_caps = hello.caps;
+        let sent_controller = hello.controller;
         let host = Arc::new(Wiring {
             ev: self.core.ev.clone(),
             ctl: self.core.ctl.handle(),
@@ -2673,6 +2700,7 @@ impl Engine {
             exposed: false,
             pump: Some(pump),
             sent_caps,
+            sent_controller,
             layout_sent: None,
         });
         self.update_power_guard();
@@ -2751,9 +2779,9 @@ impl Engine {
             e.last_error = close_error(&why);
             // Sambung ulang segera bila sesi sempat stabil; selain itu backoff
             // (cegah putaran sambung-putus dengan lawan yang menolak terus).
-            if live.dialer_is_local && lived >= Duration::from_secs(10) {
+            if lived >= Duration::from_secs(10) {
                 e.dial.backoff.reset();
-            } else if live.dialer_is_local {
+            } else {
                 e.dial.backoff.on_failure(now);
             }
             e.roster_sent = None;
@@ -3282,9 +3310,9 @@ impl Engine {
         }
     }
 
-    /// Dial kendali ke peer yang boleh (hanya pengendali, D-06).
+    /// Sambungkan peer tepercaya yang memiliki rute, tanpa bergantung pada peran input.
     fn maybe_dial(&mut self, now: Instant) {
-        if !self.core.settings.controller {
+        if self.core.shutting_down {
             return;
         }
         let due: Vec<DeviceId> = self
@@ -3337,6 +3365,9 @@ impl Engine {
             return;
         }
         self.core.last_os_poll = Some(now);
+        if self.core.net.background_lan() {
+            let _ = self.core.net.browse_lan(true);
+        }
         let st = self.core.permissions.status();
         if st != self.core.os_status {
             self.core.os_status = st;
@@ -3347,16 +3378,18 @@ impl Engine {
                 self.ctl_cmd(CtlCmd::RestartSource);
             }
         }
-        // Kemampuan lokal berubah sejak `Hello` terkirim: sambung ulang agar lawan tahu.
+        // Beri tahu lawan bila kemampuan atau peran lokal berubah sejak `Hello`.
         let caps = self.local_caps();
         let stale: Vec<DeviceId> = self
             .core
             .peers
             .iter()
             .filter(|(_, e)| {
-                e.live
-                    .as_ref()
-                    .is_some_and(|l| l.exposed && l.sent_caps != caps)
+                e.live.as_ref().is_some_and(|l| {
+                    l.exposed
+                        && (l.sent_caps != caps
+                            || l.sent_controller != self.core.settings.controller)
+                })
             })
             .map(|(id, _)| *id)
             .collect();
@@ -4193,7 +4226,7 @@ mod tests {
         let unknown = [7u8; 32];
         assert_eq!(
             h.call(Cmd::Connect { peer: unknown }).unwrap_err().code,
-            api::codes::NOT_CONTROLLER
+            api::codes::UNKNOWN_PEER
         );
         assert_eq!(
             h.call(Cmd::SetPeerOptions {

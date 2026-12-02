@@ -540,14 +540,11 @@ fn target_monitor_change_ends_the_lease() {
 }
 
 #[test]
-fn connect_and_focus_on_a_non_controller_device_fail_with_not_controller() {
+fn focus_on_a_non_controller_device_fails_with_not_controller() {
     let plain = TestPeer::new("biasa");
     let other: DeviceId = [7; 32];
-    for cmd in [
-        Cmd::Connect { peer: other },
-        Cmd::Focus(FocusTarget::Peer(other)),
-    ] {
-        let err = plain.call(cmd).expect_err("harus ditolak");
-        assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
-    }
+    let err = plain
+        .call(Cmd::Focus(FocusTarget::Peer(other)))
+        .expect_err("harus ditolak");
+    assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
 }

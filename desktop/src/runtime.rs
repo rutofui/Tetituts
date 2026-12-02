@@ -425,7 +425,8 @@ pub fn start<R: tauri::Runtime>(
     // Kait berbagi dipasang engine sendiri (TIKET T1, `start_with` saat `hooks` None) dengan
     // settings efektif engine; desktop TIDAK memasang kait kedua. Penanda `Rt::sharing` di
     // `build` mengikuti itu (tes penjaga: it_two_runtimes, caps FILE_* == `Rt::sharing`).
-    let env = EngineEnv::default();
+    let mut env = EngineEnv::default();
+    env.net.background_lan = !crate::cmd_net::discovery_env_disabled();
     let (rt, bridge) = build(Parts {
         cfg,
         identity,

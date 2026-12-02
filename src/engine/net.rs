@@ -115,6 +115,8 @@ pub struct NetTuning {
     pub bind: BindMode,
     /// Iklan mDNS (`LanAdvertisement::start_wildcard`). Tes: `false`.
     pub advertise: bool,
+    /// Pertahankan pencarian LAN selama runtime desktop aktif.
+    pub background_lan: bool,
     /// Tenggat jabat tangan masuk/keluar termasuk pembuka data: 2 detik.
     pub handshake_timeout: Duration,
     /// Jabat tangan masuk serentak: 8.
@@ -145,6 +147,7 @@ impl Default for NetTuning {
         NetTuning {
             bind: BindMode::Wildcard,
             advertise: true,
+            background_lan: false,
             handshake_timeout: Duration::from_secs(2),
             max_handshakes: 8,
             rate_burst: 16,
@@ -1586,6 +1589,10 @@ impl Net {
 
     // ---- dial kendali ----
 
+    pub fn has_control_route(&self, peer: DeviceId) -> bool {
+        self.routes.has_targets(peer) || (self.ble.is_some() && !self.ble_cands.is_empty())
+    }
+
     /// Dial kendali ke `peer` menurut `RouteBook::attempt_order(peer)` (snapshot saat
     /// dipanggil). Pekerja: resolve (`Host`) -> `TcpStream::connect_timeout` ->
     /// `transport::connect_trusted(.., Channel::Control, handshake_timeout)` ->
@@ -1597,18 +1604,18 @@ impl Net {
     /// ke kanalnya sendiri secara blocking); `DialState.inflight` aktor perlu tenggat sendiri.
     pub fn dial_control(&mut self, peer: DeviceId) -> bool {
         let mut order = self.routes.attempt_order(peer);
-        if order.is_empty() && self.ble.is_some() {
-            // Peer tepercaya tanpa alamat (mis. pengendali yang MENERIMA pairing lewat BLE):
-            // coba kandidat BLE hasil browse. Aman: dial dipaku ke sertifikat `peer`
-            // (`connect_trusted`), perangkat lain menolak. Maks `MAX_BLE_TARGETS` per percobaan.
-            // ponytail: tiap percobaan menyambung ke kandidat yang mungkin perangkat lain;
-            // ganti dengan petunjuk id8 di iklan BLE bila platform menyediakannya.
-            order = self
+        if self.ble.is_some() {
+            // Coba kandidat BLE yang belum tercatat sesudah rute IP. Sertifikat
+            // tetap dipaku ke peer, termasuk saat pengenal BLE berubah.
+            let candidates = self
                 .ble_cands
                 .iter()
+                .map(|c| RouteTarget::Ble(c.id.clone()))
+                .filter(|candidate| !order.iter().any(|(t, _)| t == candidate))
                 .take(routes::MAX_BLE_TARGETS)
-                .map(|c| (RouteTarget::Ble(c.id.clone()), RouteSource::Ble))
-                .collect();
+                .map(|target| (target, RouteSource::Ble))
+                .collect::<Vec<_>>();
+            order.extend(candidates);
         }
         ble_last(&mut order);
         let cx = self.dial_cx();
@@ -1949,6 +1956,10 @@ impl Net {
 
     // ---- penemuan ----
 
+    pub fn background_lan(&self) -> bool {
+        self.init_tuning.background_lan
+    }
+
     /// `BrowseLan(on)`: mulai/hentikan `LanBrowser` + thread poll (`lan_poll`) ->
     /// `NetEvent::Lan`. Berhenti membuang kandidat LAN.
     pub fn browse_lan(&mut self, on: bool) -> Result<(), EngineError> {
@@ -2145,16 +2156,23 @@ impl Net {
         let changed = self.lan.apply(change);
         if let Some(id8) = seen_id8 {
             if let Some(&peer) = trusted_id8.get(&id8) {
-                let targets = self
-                    .lan
-                    .iter()
-                    .filter(|found| found.id8.as_deref() == Some(id8.as_str()))
-                    .flat_map(|found| found.addresses.iter().map(|a| RouteTarget::Ip(*a)))
-                    .collect();
-                self.routes.replace_source(peer, RouteSource::Lan, targets);
+                self.refresh_lan_routes(peer, &id8);
             }
         }
         changed
+    }
+
+    /// Tautkan rute LAN yang sudah ditemukan ketika peer baru dipercaya.
+    pub fn refresh_lan_routes(&mut self, peer: DeviceId, id8: &str) {
+        let targets: Vec<_> = self
+            .lan
+            .iter()
+            .filter(|found| found.id8.as_deref() == Some(id8))
+            .flat_map(|found| found.addresses.iter().map(|a| RouteTarget::Ip(*a)))
+            .collect();
+        if !targets.is_empty() {
+            self.routes.replace_source(peer, RouteSource::Lan, targets);
+        }
     }
 
     /// Simpan status Tailscale lalu (hanya bila `Running`) isi rute `Tailscale` tiap peer
