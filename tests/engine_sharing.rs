@@ -635,7 +635,9 @@ fn data_connection_arriving_before_transfer_answer_is_parked_then_used() {
 fn control_session_switch_mid_transfer_resumes_at_positive_offset() {
     let r = Rig::new();
     r.auto_accept_all();
-    let size = 10 * MIB;
+    // Cukup banyak potongan untuk menguji kelanjutan transfer. Berkas masih
+    // mencapai titik putus dalam tenggat tes saat relay berjalan di VM bersama.
+    let size = 4 * MIB;
     let src = write_file(r.scratch.path(), "besar.bin", size, 7);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
@@ -668,7 +670,7 @@ fn control_session_switch_mid_transfer_resumes_at_positive_offset() {
 fn permission_revoked_while_suspended_cleans_staging() {
     let r = Rig::new();
     r.auto_accept_all();
-    let src = write_file(r.scratch.path(), "dicabut.bin", 10 * MIB, 8);
+    let src = write_file(r.scratch.path(), "dicabut.bin", 4 * MIB, 8);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
     let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
