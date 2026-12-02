@@ -2,7 +2,7 @@
 //!
 //! Modul MURNI (tanpa fitur `net`): hanya `std` dan `crate::proto`. Tidak ada I/O, resolver, jam,
 //! atau utas; semua keputusan deterministik sehingga mudah diuji. Pemakai: engine (`engine/net.rs`,
-//! WS-30) untuk dialer, penyatuan alamat per `DeviceId` setelah autentikasi (D-14), `route_class(peer)`
+//! WS-30) untuk dialer, penyatuan alamat per `DeviceId` setelah autentikasi, `route_class(peer)`
 //! untuk `HookCtx`, `PeerRoute {kind, class}` di IPC, dan tenggat I/O kanal data.
 //!
 //! Aturan yang dikodekan:
@@ -21,13 +21,13 @@
 //! "ble://<id>"), ditambah paling banyak satu alamat ingatan berawalan [`REMEMBERED_PREFIX`]
 //! ("last:<kanonis>"); lihat [`RouteBook::persisted_addresses`].
 //!
-//! Satu tata bahasa alamat (M-3): masukan pengguna lewat [`RouteTarget::parse_input`] (toleran:
+//! Satu tata bahasa alamat: masukan pengguna lewat [`RouteTarget::parse_input`] (toleran:
 //! boleh tanpa port, IPv6 tanpa kurung, titik akhir FQDN, huruf besar); bentuk simpanan lewat
 //! `FromStr` (ketat: port wajib). Keduanya memakai [`valid_host`] yang sama, yang juga menjadi
 //! aturan nama host bagi `discovery`, `tailscale`, dan WS-53. `FromStr` dan `Display` round-trip
 //! untuk setiap hasil `parse_input`.
 //!
-//! Sumber (M-2): satu alamat bisa terlihat dari beberapa sumber sekaligus; entri menyimpan
+//! Sumber: satu alamat bisa terlihat dari beberapa sumber sekaligus; entri menyimpan
 //! HIMPUNAN sumber, sehingga hilangnya satu sumber (mis. LAN berhenti melihat) tidak mengusir alamat
 //! yang juga ditambahkan sumber lain (mis. Manual). Tiap sumber punya batas sendiri.
 //! WS-74 memakai varian BLE ([`RouteSource::Ble`], [`RouteTarget::Ble`], [`RouteKind::Ble`]) yang sudah
@@ -44,9 +44,9 @@ use crate::proto::{
     MAX_PART_BYTES, MAX_PART_BYTES_SLOW,
 };
 
-/// Tenggat I/O per frame kanal data setelah terikat, rute cepat (D-13/F-16).
+/// Tenggat I/O per frame kanal data setelah terikat, rute cepat.
 pub const DATA_IO_TIMEOUT_FAST: Duration = Duration::from_secs(30);
-/// Tenggat I/O per frame kanal data setelah terikat, rute lambat (D-13/F-16).
+/// Tenggat I/O per frame kanal data setelah terikat, rute lambat.
 pub const DATA_IO_TIMEOUT_SLOW: Duration = Duration::from_secs(120);
 /// Batas jumlah alamat bersumber LAN per peer (lihat [`RouteBook::add`]).
 pub const MAX_LAN_TARGETS: usize = 8;
@@ -69,8 +69,8 @@ pub const MAX_HOST_BYTES: usize = 253;
 /// Panjang maksimum pengenal BLE (byte).
 pub const MAX_BLE_ID_BYTES: usize = 64;
 
-/// Kontrak WS-16 (dipakai `discovery`, `netdiag`, `tailscale`; `tailscale::is_tailscale_addr`
-/// me-re-export fungsi ini). Benar bila `ip` berada di rentang alamat Tailscale (D-14):
+/// Kontrak (dipakai `discovery`, `netdiag`, `tailscale`; `tailscale::is_tailscale_addr`
+/// me-re-export fungsi ini). Benar bila `ip` berada di rentang alamat Tailscale:
 /// `100.64.0.0/10` (CGNAT) atau `fd7a:115c:a1e0::/48`. Alamat IPv4-mapped IPv6 dinormalkan
 /// dulu. Penentuan berdasarkan rentang, bukan nama antarmuka. Signature beku dalam WS-16.
 pub fn is_tailscale_addr(ip: IpAddr) -> bool {
@@ -97,7 +97,7 @@ pub enum RouteSource {
     Manual,
     /// Hasil penemuan/penelusuran tailnet.
     Tailscale,
-    /// Bluetooth (WS-74).
+    /// Bluetooth.
     Ble,
 }
 
@@ -414,9 +414,9 @@ pub struct RouteParams {
     pub class: RouteClass,
     /// (masa lease, heartbeat, tenggat grant), D-05.
     pub lease: LeaseTiming,
-    /// Ukuran maksimum satu `Part` (D-04).
+    /// Ukuran maksimum satu `Part`.
     pub part_bytes: usize,
-    /// Tenggat I/O per frame kanal data setelah terikat (D-13/F-16).
+    /// Tenggat I/O per frame kanal data setelah terikat.
     pub data_io_timeout: Duration,
     /// Batas ukuran satu berkas (`Limits::max_file_bytes`).
     pub max_file_bytes: u64,
@@ -467,27 +467,28 @@ struct PeerRoutes {
     entries: Vec<Entry>,
     next_seq: u64,
     last_ok: Option<RouteTarget>,
-    /// Alamat `last:` hasil [`RouteBook::restore`] beserta sumber simpulannya, selama belum
-    /// dikonfirmasi penemuan (sumber yang sama menambah target itu lewat `add`/`replace_source`).
+    /// Alamat nonmanual terakhir yang berhasil. Tetap tersedia sebagai cadangan
+    /// bila dial gagal atau penemuan berhenti menawarkannya.
     remembered: Option<(RouteTarget, RouteSource)>,
     direct: Option<bool>,
     active: Option<(RouteTarget, RouteKind)>,
 }
 
 impl PeerRoutes {
-    /// `last_ok` hanya berarti bila alamatnya masih tercatat.
-    fn prune_last_ok(&mut self) {
+    /// Turunkan prioritas alamat yang hilang setelah sumbernya diperbarui.
+    fn prune_last_ok(&mut self, refreshed: Option<RouteSource>) {
         if let Some(t) = &self.last_ok {
-            if !self.entries.iter().any(|e| &e.target == t) {
+            let remembered = self
+                .remembered
+                .as_ref()
+                .is_some_and(|(target, source)| target == t && Some(*source) != refreshed);
+            if !remembered && !self.entries.iter().any(|e| &e.target == t) {
                 self.last_ok = None;
             }
         }
     }
 
     fn insert(&mut self, target: RouteTarget, source: RouteSource) {
-        if matches!(&self.remembered, Some((t, s)) if *t == target && *s == source) {
-            self.remembered = None;
-        }
         if let Some(e) = self.entries.iter_mut().find(|e| e.target == target) {
             e.sources |= source.bit();
         } else {
@@ -548,11 +549,11 @@ impl RouteBook {
     /// lain; entri dibuang hanya bila himpunannya jadi kosong. Menegakkan batas satu sumber tidak
     /// pernah mencabut sumber lain. Pengusiran ini DIAM (tanpa nilai balik): alamat Manual ke-9
     /// mengusir Manual tertua, dan [`RouteBook::restore`] tidak menghitungnya sebagai dilewati.
-    /// Pemanggil UI (WS-53) wajib menolak alamat Manual ke-9 sebelum memanggil engine (r1-5).
+    /// Pemanggil UI wajib menolak alamat Manual ke-9 sebelum memanggil engine (r1-5).
     pub fn add(&mut self, peer: DeviceId, target: RouteTarget, source: RouteSource) {
         let p = self.peers.entry(peer).or_default();
         p.insert(target, source);
-        p.prune_last_ok();
+        p.prune_last_ok(None);
     }
 
     /// Hapus satu alamat (semua sumber). `last_ok` yang sama ikut terhapus; rute aktif tidak diubah
@@ -560,7 +561,10 @@ impl RouteBook {
     pub fn remove(&mut self, peer: DeviceId, target: &RouteTarget) {
         if let Some(p) = self.peers.get_mut(&peer) {
             p.entries.retain(|e| &e.target != target);
-            p.prune_last_ok();
+            if p.remembered.as_ref().is_some_and(|(t, _)| t == target) {
+                p.remembered = None;
+            }
+            p.prune_last_ok(None);
         }
     }
 
@@ -586,7 +590,7 @@ impl RouteBook {
         for t in targets {
             p.insert(t, source);
         }
-        p.prune_last_ok();
+        p.prune_last_ok(Some(source));
     }
 
     /// Lupakan peer sepenuhnya (alamat, last_ok, petunjuk, rute aktif).
@@ -594,19 +598,34 @@ impl RouteBook {
         self.peers.remove(&peer);
     }
 
-    /// Urutan coba dial: `last_ok` lebih dulu (bila masih tercatat), lalu sisanya menurut sumber
-    /// LAN → manual → Tailscale → BLE, stabil dalam satu sumber, tanpa duplikat. Sumber yang
-    /// dikembalikan = sumber terendah di himpunan entri. Kosong bila tak ada.
-    pub fn attempt_order(&self, peer: DeviceId) -> Vec<(RouteTarget, RouteSource)> {
+    pub(crate) fn has_targets(&self, peer: DeviceId) -> bool {
         self.peers
             .get(&peer)
-            .map(|p| {
-                p.ordered()
-                    .into_iter()
-                    .map(|e| (e.target.clone(), e.lowest()))
-                    .collect()
-            })
-            .unwrap_or_default()
+            .is_some_and(|p| !p.entries.is_empty() || p.remembered.is_some())
+    }
+
+    /// Urutan coba dial: `last_ok` lebih dulu, lalu alamat sesuai prioritas sumber.
+    /// Alamat terakhir di luar daftar aktif tetap dicoba sebagai cadangan.
+    pub fn attempt_order(&self, peer: DeviceId) -> Vec<(RouteTarget, RouteSource)> {
+        let Some(p) = self.peers.get(&peer) else {
+            return Vec::new();
+        };
+        let mut order: Vec<_> = p
+            .ordered()
+            .into_iter()
+            .map(|e| (e.target.clone(), e.lowest()))
+            .collect();
+        if let Some((target, source)) = &p.remembered {
+            if !order.iter().any(|(t, _)| t == target) {
+                let i = if p.last_ok.as_ref() == Some(target) {
+                    0
+                } else {
+                    order.len()
+                };
+                order.insert(i, (target.clone(), *source));
+            }
+        }
+        order
     }
 
     /// Catat dial/autentikasi berhasil: `target` menjadi `last_ok` (bila tercatat) dan rute aktif.
@@ -614,35 +633,31 @@ impl RouteBook {
     /// dengan sumber `Manual`) tetapi tidak menjadi `last_ok`.
     pub fn mark_ok(&mut self, peer: DeviceId, target: &RouteTarget) {
         let p = self.peers.entry(peer).or_default();
-        let known = p
-            .entries
-            .iter()
-            .find(|e| &e.target == target)
-            .map(|e| e.lowest());
+        let entry = p.entries.iter().find(|e| &e.target == target);
+        let known = entry.map(Entry::lowest).or_else(|| {
+            p.remembered
+                .as_ref()
+                .filter(|(t, _)| t == target)
+                .map(|(_, source)| *source)
+        });
         let kind = route_kind(target, known.unwrap_or(RouteSource::Manual));
-        if known.is_some() {
+        if let Some(source) = known {
             p.last_ok = Some(target.clone());
+            p.remembered = if entry.is_some_and(|e| e.has(RouteSource::Manual)) {
+                None
+            } else {
+                Some((target.clone(), source))
+            };
         }
         p.active = Some((target.clone(), kind));
     }
 
     /// Catat dial gagal atau koneksi putus: bila `target` adalah `last_ok` atau rute aktif, dilepas.
-    /// Entri alamat tidak dihapus (masih layak dicoba lagi lewat urutan normal), KECUALI alamat
-    /// `last:` hasil [`RouteBook::restore`] yang belum dikonfirmasi penemuan: sumber simpulannya
-    /// dicabut (entri dibuang bila himpunannya kosong), agar alamat LAN usang dari jaringan lain
-    /// tidak terus dicoba paling awal.
+    /// Alamat tetap dapat dicoba, tetapi tidak lagi didahulukan.
     pub fn mark_failed(&mut self, peer: DeviceId, target: &RouteTarget) {
         if let Some(p) = self.peers.get_mut(&peer) {
             if p.last_ok.as_ref() == Some(target) {
                 p.last_ok = None;
-            }
-            if p.remembered.as_ref().is_some_and(|(t, _)| t == target) {
-                let (_, src) = p.remembered.take().expect("diperiksa di atas");
-                if let Some(e) = p.entries.iter_mut().find(|e| &e.target == target) {
-                    e.sources &= !src.bit();
-                }
-                p.entries.retain(|e| e.sources != 0);
-                p.prune_last_ok();
             }
             if p.active.as_ref().map(|(t, _)| t) == Some(target) {
                 p.active = None;
@@ -691,36 +706,39 @@ impl RouteBook {
     }
 
     /// Alamat untuk `PeerRecord.addresses`, bentuk kanonis, urutan coba: semua entri yang
-    /// himpunannya memuat `Manual` (niat pengguna), ditambah paling banyak SATU entri
-    /// `last:<kanonis>` ([`REMEMBERED_PREFIX`]) bila `last_ok` ada dan entrinya TIDAK memuat `Manual`.
+    /// himpunannya memuat `Manual` (niat pengguna), ditambah paling banyak satu entri
+    /// `last:<kanonis>` ([`REMEMBERED_PREFIX`]) untuk alamat nonmanual yang pernah berhasil.
     /// Alamat LAN/Tailscale hasil penemuan cepat usang (DHCP, tailnet) sehingga hanya diingat lewat
     /// `last:`; awalan itu membuat [`RouteBook::restore`] tidak menjadikannya `Manual`, jadi tidak
     /// menumpuk antar siklus simpan-muat. Muat kembali dengan [`RouteBook::restore`].
     pub fn persisted_addresses(&self, peer: DeviceId) -> Vec<String> {
-        self.peers
-            .get(&peer)
-            .map(|p| {
-                p.ordered()
-                    .into_iter()
-                    .filter_map(|e| {
-                        if e.has(RouteSource::Manual) {
-                            Some(e.target.to_string())
-                        } else if Some(&e.target) == p.last_ok.as_ref() {
-                            Some(format!("{REMEMBERED_PREFIX}{}", e.target))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let Some(p) = self.peers.get(&peer) else {
+            return Vec::new();
+        };
+        let mut manual: Vec<_> = p
+            .ordered()
+            .into_iter()
+            .filter(|e| e.has(RouteSource::Manual))
+            .map(|e| e.target.to_string())
+            .collect();
+        if let Some((target, _)) = &p.remembered {
+            let address = target.to_string();
+            if !manual.contains(&address) {
+                let i = if p.last_ok.as_ref() == Some(target) {
+                    0
+                } else {
+                    manual.len()
+                };
+                manual.insert(i, format!("{REMEMBERED_PREFIX}{address}"));
+            }
+        }
+        manual
     }
 
     /// Muat alamat tersimpan (`PeerRecord.addresses`, bentuk kanonis lewat `FromStr`, bukan
     /// `parse_input`). `last:<x>`: sumber disimpulkan (Ble untuk target Ble, Tailscale untuk rentang
     /// Tailscale atau `*.ts.net`, selain itu Lan), lalu menjadi `last_ok`; bila ada beberapa, yang
-    /// terakhir menang dan hanya itu yang dimuat. Sampai penemuan mengonfirmasinya (sumber yang sama
-    /// menambah target itu), [`RouteBook::mark_failed`] pada alamat itu mencabut sumber simpulannya.
+    /// terakhir menang dan hanya itu yang dimuat.
     /// Lainnya: `Ble` untuk target Ble, selain itu
     /// `Manual`. Alamat tidak sah dilewati; mengembalikan jumlah yang dilewati.
     pub fn restore(&mut self, peer: DeviceId, addresses: &[String]) -> usize {
@@ -756,11 +774,9 @@ impl RouteBook {
             } else {
                 RouteSource::Lan
             };
-            self.add(peer, t.clone(), src);
             let p = self.peers.entry(peer).or_default();
             p.last_ok = Some(t.clone());
             p.remembered = Some((t, src));
-            p.prune_last_ok();
         }
         skipped
     }
@@ -903,7 +919,7 @@ mod tests {
     }
 
     #[test]
-    fn last_ok_dropped_when_entry_removed_or_replaced() {
+    fn discovery_replaces_route_priority_and_manual_removal_drops_fallback() {
         let mut b = RouteBook::new();
         let p = id(1);
         let a = ip("10.0.0.2:1");
@@ -911,7 +927,7 @@ mod tests {
         b.add(p, ip("100.64.0.5:1"), RouteSource::Tailscale);
         b.mark_ok(p, &a);
         b.replace_source(p, RouteSource::Lan, vec![ip("10.0.0.3:1")]);
-        assert_eq!(order(&b, p), ["10.0.0.3:1", "100.64.0.5:1"]);
+        assert_eq!(order(&b, p), ["10.0.0.3:1", "100.64.0.5:1", "10.0.0.2:1"]);
         b.mark_ok(p, &ip("100.64.0.5:1"));
         b.remove(p, &ip("100.64.0.5:1"));
         assert_eq!(order(&b, p), ["10.0.0.3:1"]);
@@ -1258,7 +1274,10 @@ mod tests {
         assert!(o.iter().position(|a| a.starts_with("192.168.1.")).unwrap() < ts_pos);
         b.replace_source(p, RouteSource::Lan, vec![]);
         let o = order(&b, p);
-        assert!(!o.iter().any(|a| a.starts_with("192.168.1.")), "{o:?}");
+        assert!(
+            o.last().is_some_and(|a| a.starts_with("192.168.1.")),
+            "{o:?}"
+        );
         assert!(o.contains(&"100.64.0.5:24832".to_string()));
         for m in manual {
             assert!(o.contains(&m.to_string()));
@@ -1266,7 +1285,7 @@ mod tests {
     }
 
     #[test]
-    fn r1_1_unconfirmed_remembered_address_dropped_on_failure() {
+    fn remembered_address_is_used_as_fallback_after_failure() {
         let p = id(1);
         let lan = ip("192.168.1.5:24832");
         let saved: Vec<String> = vec![
@@ -1285,8 +1304,18 @@ mod tests {
             ]
         );
         b.mark_failed(p, &lan);
-        assert_eq!(order(&b, p), ["rumah.example:24832", "100.64.0.5:24832"]);
-        assert_eq!(b.persisted_addresses(p), ["rumah.example:24832"]);
+        assert_eq!(
+            order(&b, p),
+            [
+                "rumah.example:24832",
+                "100.64.0.5:24832",
+                "192.168.1.5:24832"
+            ]
+        );
+        assert_eq!(
+            b.persisted_addresses(p),
+            ["rumah.example:24832", "last:192.168.1.5:24832"]
+        );
 
         // dikonfirmasi penemuan LAN: gagal sekali tidak mencabutnya
         let mut b = RouteBook::new();
@@ -1295,7 +1324,7 @@ mod tests {
         b.mark_failed(p, &lan);
         assert_eq!(order(&b, p), ["192.168.1.5:24832", "rumah.example:24832"]);
 
-        // alamat ingatan yang juga Manual (berkas disunting tangan): hanya sumber simpulan dicabut
+        // Alamat ingatan yang juga Manual tetap muncul satu kali.
         let mut b = RouteBook::new();
         b.restore(
             p,

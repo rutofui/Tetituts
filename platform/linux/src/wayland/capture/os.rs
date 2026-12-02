@@ -159,7 +159,7 @@ fn zbus_unsupported(e: &zbus::Error) -> bool {
     }
 }
 
-/// Pemetaan galat ashpd -> konvensi galat port (KT-8 I1/I2).
+/// Pemetaan galat ashpd -> konvensi galat port.
 fn io_err(e: ashpd::Error) -> io::Error {
     use io::ErrorKind as K;
     let kind = match &e {
@@ -177,7 +177,7 @@ fn io_err(e: ashpd::Error) -> io::Error {
 
 // ---------------------------------------------------------------- probe
 
-/// Probe murah: antarmuka ada dan mengiklankan Keyboard+Pointer (KT-8). Hasil dikirim lewat kanal;
+/// Probe murah: antarmuka ada dan mengiklankan Keyboard+Pointer. Hasil dikirim lewat kanal;
 /// `Source::caps` menunggu paling lama `PROBE_TIMEOUT`.
 pub(super) fn spawn_probe() -> Option<Receiver<bool>> {
     let (tx, rx) = channel();
@@ -326,13 +326,19 @@ fn handle_ei(
     let pressed = |s: ei::button::ButtonState| s == ei::button::ButtonState::Press;
     match ev {
         EiEvent::SeatAdded(s) => {
-            s.seat.bind_capabilities(&[
+            let caps: Vec<DeviceCapability> = [
                 DeviceCapability::Pointer,
                 DeviceCapability::Keyboard,
                 DeviceCapability::Scroll,
                 DeviceCapability::Button,
-            ]);
-            let _ = ctx.flush();
+            ]
+            .into_iter()
+            .filter(|c| s.seat.has_capability(*c))
+            .collect();
+            if !caps.is_empty() {
+                s.seat.bind_capabilities(&caps);
+                let _ = ctx.flush();
+            }
             None
         }
         EiEvent::PointerMotion(m) => {

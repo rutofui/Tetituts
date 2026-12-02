@@ -386,9 +386,9 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), LABEL_UNVERIFIED);
 });
 
-// C-2: sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
+// sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
 // (dikunci tes Rust `ipc_status_keeps_not_built_and_gate_wins`).
-test("matriks nyata: Windows = belum pernah dibangun, macOS = belum terverifikasi", async () => {
+test("matriks nyata: rute IP Windows dan macOS menunggu verifikasi perangkat", async () => {
   const json = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
   const ipc = (e) =>
     e.code_status === "belum dikerjakan" ? e.code_status
@@ -396,12 +396,13 @@ test("matriks nyata: Windows = belum pernah dibangun, macOS = belum terverifikas
     : ["adaptor-terkompilasi", "belum dikompilasi"].includes(e.code_status) ? e.code_status
     : "menunggu-gerbang";
   const support = json.map((e) => ({ os: e.os, role: e.role, feature: e.feature, route: e.route, status: ipc(e) }));
-  for (const [os, want] of [["windows", LABEL_NOT_BUILT], ["linux", LABEL_NOT_BUILT], ["macos", LABEL_UNVERIFIED]]) {
+  for (const [os, want] of [["windows", LABEL_UNVERIFIED], ["linux", LABEL_NOT_BUILT], ["macos", LABEL_UNVERIFIED]]) {
     const m = await mountPanel("connect", { ctx: { os } });
     const s = structuredClone(m.raw.state);
     s.support = support;
     m.panel.update(s);
     assert.equal(txt(sec(m, "lan").querySelector('[data-role="support"]')), want, os);
+    assert.equal(txt(sec(m, "tailscale").querySelector('[data-role="support"]')), want, os);
   }
   // Label settings.js (supportFor): drag_native belum dikerjakan tidak menular ke label rute/OS.
   assert.equal(connect.supportFor(support, { os: "macos", route: "ble" }), LABEL_NOT_BUILT);
@@ -457,6 +458,29 @@ test("LAN: lan_browse gagal tampil di section, tidak melempar", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } }); // fixture tanpa handler lan_browse
   await tick();
   assert.match(txt(sec(m, "lan").querySelector('[data-role="lan-error"]')), /belum tersedia/);
+});
+
+test("LAN: setelah pencarian dicoba kembali, petunjuk tampil hingga komputer LAN ditemukan", async () => {
+  let first = true;
+  const m = await mountVis({ lan_browse() {
+    if (first) { first = false; throw new Error("Pencarian terhenti"); }
+  } });
+  await tick();
+  const section = sec(m, "lan");
+  const empty = section.querySelector('[data-role="lan-empty"]');
+  const retry = section.querySelector('[data-action="lan-retry"]');
+  const otherRoutes = m.s.candidates.filter((c) => c.source !== "lan");
+  m.panel.update({ ...m.s, candidates: otherRoutes });
+  assert.ok(empty.hidden);
+  assert.equal(retry.hidden, false);
+  retry.click();
+  await tick();
+  assert.equal(empty.hidden, false);
+  assert.match(txt(empty), /jaringan yang sama melalui Wi-Fi atau kabel/);
+  assert.match(txt(empty), /Di komputer tujuan, buka Tetituts/);
+  m.panel.update(m.s);
+  assert.ok(empty.hidden);
+  m.panel.unmount();
 });
 
 // ---- Tailscale ----
@@ -612,7 +636,7 @@ test("pair_with menolak alamat_manual_penuh -> LIMIT_MESSAGE yang jelas", async 
   assert.match(LIMIT_MESSAGE, /8 alamat manual.*tidak disimpan.*hapus/i);
 });
 
-// ---- WS-74: BLE fungsional + visibilitas panel (tiket WS-60) ----
+// ---- WS-74: BLE fungsional + visibilitas panel ----
 /** Pasang connect dengan handler tambahan; opsi hidden = root disembunyikan sebelum mount (seperti index.html). */
 async function mountVis(handlers = {}, { hidden = false, ble = true } = {}) {
   const env = await setupFake();

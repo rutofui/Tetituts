@@ -1,4 +1,4 @@
-//! Profil aplikasi (D-16, K-7, K-9): `--profile <nama>` dan `--port <n>`.
+//! Profil aplikasi: `--profile <nama>` dan `--port <n>`.
 //!
 //! Semua fungsi di sini murni (tanpa I/O, tanpa env). Profil bawaan (tanpa
 //! `--profile`) tidak mengubah apa pun: nama perangkat, direktori, dan akun
@@ -55,6 +55,15 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
     if name == "." || name == ".." {
         return Err(format!("nama profil \"{name}\" tidak boleh"));
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || matches!(
+            stem.as_bytes(),
+            [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
+        )
+    {
+        return Err(format!("nama profil \"{name}\" dicadangkan sistem"));
     }
     if !name
         .bytes()
@@ -144,7 +153,7 @@ impl Profile {
         }
     }
 
-    /// Akun keyring (K-7): `device-identity-v1` atau `device-identity-v1/<profil>`.
+    /// Akun keyring: `device-identity-v1` atau `device-identity-v1/<profil>`.
     pub fn keyring_account(&self) -> String {
         match &self.name {
             None => KEYRING_ACCOUNT.to_string(),

@@ -1,6 +1,6 @@
-//! Perintah jaringan (K-5): lan_browse, ble_browse, tailscale_probe, diagnose.
+//! Perintah jaringan: lan_browse, ble_browse, tailscale_probe, diagnose.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
@@ -27,12 +27,12 @@ fn browse_lan(rt: &Rt, on: bool, disabled: bool) -> Result<(), EngineError> {
 }
 
 #[cfg(feature = "dev-hooks")]
-fn discovery_env_disabled() -> bool {
+pub(crate) fn discovery_env_disabled() -> bool {
     discovery_disabled(std::env::var_os("TETITUTS_NO_DISCOVERY").as_deref())
 }
 
 #[cfg(not(feature = "dev-hooks"))]
-fn discovery_env_disabled() -> bool {
+pub(crate) fn discovery_env_disabled() -> bool {
     false
 }
 

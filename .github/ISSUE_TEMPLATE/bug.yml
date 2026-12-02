@@ -1,0 +1,37 @@
+name: Bug report
+description: Report a problem with installation, pairing, input, sharing, or another Tetituts feature.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, use [private reporting](https://github.com/rutofui/Tetituts/security/advisories/new).
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened?
+      description: Describe what you saw and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Tetituts version and device setup
+      description: Give the Tetituts version or commit and OS version for each device involved. For connections, identify the controller, the target, and the connection type.
+      placeholder: |
+        Controller — Tetituts 0.1.4, macOS on Apple Silicon
+        Target — Tetituts 0.1.4, Windows 11 x64
+        Connection — same Wi-Fi network
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to reproduce
+      description: List the actions in order and say how often the problem occurs. For input issues, include the screen arrangement, scaling, or keyboard shortcut if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Logs or screenshots
+      description: Add relevant error messages, sanitized logs, or screenshots. Remove credentials, private addresses, device names, and personal content before posting.

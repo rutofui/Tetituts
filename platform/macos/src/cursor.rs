@@ -1,6 +1,6 @@
 //! Kursor macOS: bekukan/sembunyikan/lompat dengan penjaga `Drop`. Diisi WS-20 (butir 7).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01):
+//! KONSTRUKTOR BEKU:
 //! `cursor::CursorGuard::freeze() -> io::Result<CursorGuard>`;
 //! `CursorGuard::hide(&mut self) -> io::Result<()>`;
 //! `CursorGuard::warp(&self, x: f64, y: f64) -> io::Result<()>`;
@@ -15,7 +15,7 @@
 //! - `hide` = `CGDisplayHideCursor(layar utama)`, idempoten per penjaga (satu hide, satu show
 //!   di `Drop`, jadi hitungan sembunyi OS seimbang). BATAS (KT-1 H4/(e)): OS hanya
 //!   menyembunyikan kursor untuk proses yang aktif (depan); dari latar belakang panggilan dapat
-//!   `Ok` tetapi kursor tetap terlihat. Itu kosmetik (R-8) dan tidak diperiksa di sini.
+//!   `Ok` tetapi kursor tetap terlihat. Itu kosmetik dan tidak diperiksa di sini.
 //! - `warp` = `CGWarpMouseCursorPosition` (titik global Quartz, kiri-atas layar utama). Tidak
 //!   mengubah `CGSetLocalEventsSuppressionInterval` (efek samping global): gerak lokal dapat
 //!   tertahan singkat sesudah warp; kosmetik.

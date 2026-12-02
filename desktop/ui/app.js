@@ -1,5 +1,6 @@
 import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
+import { localOs } from "./panels/connect.js";
 
 export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
 
@@ -11,6 +12,14 @@ export async function start(doc = globalThis.document) {
   const main = doc.querySelector("main");
   const local = doc.querySelector("[data-local]");
   const localName = doc.querySelector("[data-local-name]");
+  const onboardingNav = doc.querySelector('[data-nav="onboarding"]');
+
+  let noticeTimer = null;
+  const clearNotice = () => {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+    if (noticeEl) noticeEl.textContent = "";
+  };
 
   const ctx = {
     ipc,
@@ -22,7 +31,11 @@ export async function start(doc = globalThis.document) {
     },
     notify(text, opts) {
       if (!noticeEl) return;
-      noticeEl.textContent = String(text);
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
+      const msg = String(text ?? "");
+      noticeEl.textContent = msg;
+      if (!msg) return;
       const target = opts?.panel;
       if (typeof target === "string" && sections[target]) {
         const b = doc.createElement("button");
@@ -31,7 +44,20 @@ export async function start(doc = globalThis.document) {
         b.textContent = "Buka";
         b.addEventListener("click", () => ctx.show(target));
         noticeEl.append(b);
+      } else {
+        noticeTimer = setTimeout(() => {
+          noticeTimer = null;
+          noticeEl.textContent = "";
+        }, 6000);
+        noticeTimer?.unref?.();
       }
+      const x = doc.createElement("button");
+      x.setAttribute("type", "button");
+      x.setAttribute("data-action", "notice-dismiss");
+      x.setAttribute("aria-label", "Tutup pemberitahuan");
+      x.textContent = "×";
+      x.addEventListener("click", clearNotice);
+      noticeEl.append(x);
     },
   };
 
@@ -75,6 +101,15 @@ export async function start(doc = globalThis.document) {
       if (localName.textContent !== name) localName.textContent = name;
       local.hidden = !name;
     }
+    if (onboardingNav) {
+      const isMac = (ctx.os ?? localOs()) === "macos";
+      const p = s?.os_permissions;
+      const needPerm = isMac && p && ["accessibility", "listen_events", "post_events"].some(
+        (k) => p[k] === "denied" || p[k] === "not_determined",
+      );
+      if (needPerm) onboardingNav.setAttribute("data-attention", "true");
+      else onboardingNav.removeAttribute("data-attention");
+    }
     for (const p of Object.values(mounted)) {
       try {
         p.update(s);
@@ -100,8 +135,11 @@ export async function start(doc = globalThis.document) {
     if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
   });
   const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
+    if (typeof ev === "object" && ev?.code === "identify") return;
     const msg = typeof ev === "string" ? ev : ev?.message;
-    if (msg) ctx.notify(msg);
+    if (!msg) return;
+    if (typeof ev === "object" && ev?.code === "capture_berhenti") ctx.notify(msg, { panel: "onboarding" });
+    else ctx.notify(msg);
   });
   // Daftarkan pendengar sebelum app_state memancarkan pemberitahuan awal.
   await stopNotice.ready;
@@ -112,6 +150,8 @@ export async function start(doc = globalThis.document) {
     show,
     mounted,
     stop() {
+      clearTimeout(noticeTimer);
+      noticeTimer = null;
       stopState();
       stopDrop();
       stopPairing();

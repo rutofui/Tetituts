@@ -1,4 +1,4 @@
-//! Snapshot IPC (K-5): men-serialisasi contoh `AppState`, tiap `EngineEvent`,
+//! Snapshot IPC: men-serialisasi contoh `AppState`, tiap `EngineEvent`,
 //! `Settings`, dan beberapa `Reply` ke `fixtures/ipc/*.json`. Tes gagal bila
 //! berkas berbeda dari hasil serialisasi; `TETITUTS_UPDATE_SNAPSHOTS=1`
 //! menulis ulang. Tidak ada fixture status yang ditulis tangan.
@@ -34,9 +34,11 @@ fn check_snapshot(name: &str, text: &str) {
         std::fs::write(&path, text).unwrap();
         return;
     }
-    let want = std::fs::read_to_string(&path).unwrap_or_else(|_| {
-        panic!("snapshot {name} belum ada; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1")
-    });
+    let want = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| {
+            panic!("snapshot {name} belum ada; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1")
+        })
+        .replace("\r\n", "\n");
     assert_eq!(
         want, text,
         "snapshot {name} berubah; jalankan dengan TETITUTS_UPDATE_SNAPSHOTS=1 bila disengaja"

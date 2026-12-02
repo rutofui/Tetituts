@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest an improvement to Tetituts.
+body:
+  - type: textarea
+    id: use-case
+    attributes:
+      label: What are you trying to do?
+      description: Describe your workflow and where Tetituts falls short. Include the platforms involved if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would help?
+      description: Describe the behavior you would like and any workaround you use today.
+    validations:
+      required: true

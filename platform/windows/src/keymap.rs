@@ -4,6 +4,25 @@
 /// Awalan byte tinggi untuk scan code extended (`0xe0xx`).
 pub const EXTENDED_PREFIX: u16 = 0xe0;
 
+// Print Screen can report different scan codes depending on held modifiers. F13–F24
+// open shortcuts on extended keyboards even when the hook reports no usable scan code.
+#[cfg(any(windows, test))]
+pub(crate) fn virtual_key(usage: u16) -> Option<u16> {
+    match usage {
+        0x46 => Some(0x2c),                // VK_SNAPSHOT
+        0x68..=0x73 => Some(usage + 0x14), // VK_F13..=VK_F24
+        _ => None,
+    }
+}
+
+pub(crate) fn usage_for_virtual_key(vk: u32) -> Option<u16> {
+    match vk {
+        0x2c => Some(0x46),
+        0x7c..=0x87 => Some(vk as u16 - 0x14),
+        _ => None,
+    }
+}
+
 /// HID usage → scan code set 1. Byte tinggi `0xe0` = tuts extended (`KEYEVENTF_EXTENDEDKEY`).
 /// `None` = tuts tidak ada di peta (adaptor injeksi mengabaikannya dengan `Ok` + hitung, F-5/D-10).
 pub fn scan_code(usage: u16) -> Option<u16> {
@@ -20,15 +39,15 @@ pub fn scan_code(usage: u16) -> Option<u16> {
         0x33..=0x39 => [0x27, 0x28, 0x29, 0x33, 0x34, 0x35, 0x3a][usize::from(usage - 0x33)],
         0x3a..=0x43 => usage + 1,
         0x44..=0x45 => usage + 0x13,
-        // Print Screen punya urutan khusus yang injeksinya belum terverifikasi.
+        0x46 => 0xe037, // Print Screen, injeksi memakai VK_SNAPSHOT.
         0x47 => 0x46,
         // Pause memakai urutan E1 yang tidak bisa dikodekan KEYEVENTF_EXTENDEDKEY.
         0x49..=0x52 => [
             0xe052, 0xe047, 0xe049, 0xe053, 0xe04f, 0xe051, 0xe04d, 0xe04b, 0xe050, 0xe048,
         ][usize::from(usage - 0x49)],
         0x53..=0x65 => [
-            0x45, 0xe035, 0x37, 0x4a, 0x4e, 0xe01c, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47, 0x48,
-            0x49, 0x52, 0x53, 0x56, 0xe05d,
+            0xe045, 0xe035, 0x37, 0x4a, 0x4e, 0xe01c, 0x4f, 0x50, 0x51, 0x4b, 0x4c, 0x4d, 0x47,
+            0x48, 0x49, 0x52, 0x53, 0x56, 0xe05d,
         ][usize::from(usage - 0x53)],
         0x67 => 0x59,
         0xe0..=0xe7 => {
@@ -68,6 +87,7 @@ mod tests {
         assert_eq!(scan_code(0x28), Some(0x1c)); // Enter
         assert_eq!(scan_code(0x3a), Some(0x3b)); // F1
         assert_eq!(scan_code(0x44), Some(0x57)); // F11
+        assert_eq!(scan_code(0x46), Some(0xe037)); // Print Screen
         assert_eq!(scan_code(0x52), Some(0xe048)); // panah atas
         assert_eq!(scan_code(0xe0), Some(0x1d)); // Ctrl kiri
         assert_eq!(scan_code(0xe4), Some(0xe01d)); // Ctrl kanan (extended)
@@ -76,7 +96,7 @@ mod tests {
 
     #[test]
     fn unmapped_keys_return_none() {
-        for usage in [0x00, 0x01, 0x32, 0x46, 0x48, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
+        for usage in [0x00, 0x01, 0x32, 0x48, 0x66, 0x68, 0xdf, 0xe8, 0xffff] {
             assert_eq!(scan_code(usage), None, "{usage:#x}");
         }
     }
@@ -85,6 +105,17 @@ mod tests {
     fn modifiers_are_detected() {
         assert!((0xe0..=0xe7).all(is_modifier));
         assert!(![0x04, 0xdf, 0xe8].into_iter().any(is_modifier));
+    }
+
+    #[test]
+    fn virtual_keys_round_trip_for_screenshot_and_extended_function_keys() {
+        for usage in [0x46].into_iter().chain(0x68..=0x73) {
+            assert_eq!(
+                usage_for_virtual_key(u32::from(virtual_key(usage).unwrap())),
+                Some(usage)
+            );
+        }
+        assert_eq!(usage_for_virtual_key(0x2a), None);
     }
 
     #[test]

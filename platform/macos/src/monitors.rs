@@ -1,13 +1,13 @@
 //! Daftar monitor macOS (`MonitorProvider`) lewat CoreGraphics (tanpa NSScreen/thread utama).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
+//! KONSTRUKTOR BEKU: `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! `monitors()`: tampilan AKTIF yang bukan cermin sekunder (`CGDisplayMirrorsDisplay == 0`);
 //! `id` = `display::uuid_for` (UUID 36 huruf besar; tampilan tanpa UUID dilewati); `x,y,w,h` =
 //! `CGDisplayBounds` (titik logis, koordinat global, asal = pojok kiri atas layar utama);
 //! `scale_milli` = 1000 x lebar piksel / lebar titik mode tampilan (cadangan 1000, minimum 1000);
-//! `primary` = `CGMainDisplayID`. Urutan resmi (K-8; provider satu-satunya sumber urutan):
+//! `primary` = `CGMainDisplayID`. Urutan resmi (provider satu-satunya sumber urutan):
 //! utama dulu, lalu `(x, y, id)` ([`sort_monitors`]). Aman dari thread mana pun.
 //!
 //! `watch`: thread latar yang mengirim `()` saat daftar berubah. Dua pemicu:
@@ -128,7 +128,7 @@ fn display_scale_milli(id: u32) -> u32 {
     scale_milli(px, pt)
 }
 
-/// Urutan resmi (K-8): utama dulu, lalu `(x, y, id)` (murni).
+/// Urutan resmi: utama dulu, lalu `(x, y, id)` (murni).
 pub fn sort_monitors(list: &mut [MonitorInfo]) {
     list.sort_by(|a, b| {
         b.primary
@@ -379,28 +379,32 @@ mod tests {
     }
 
     fn rig(tx: Sender<()>) -> Rig {
-        rig_poll(tx, Duration::from_millis(30))
+        rig_poll(tx, Duration::from_millis(30), Duration::from_millis(40))
     }
 
-    fn rig_poll(tx: Sender<()>, poll: Duration) -> Rig {
+    fn rig_poll(tx: Sender<()>, poll: Duration, debounce: Duration) -> Rig {
         let ctl = Arc::new(Control::default());
         let list = Arc::new(Mutex::new(vec![mon("A", 0, 0, true)]));
         let (c2, l2) = (ctl.clone(), list.clone());
+        let (ready, started) = channel();
         let join = std::thread::spawn(move || {
+            let mut ready = Some(ready);
             run_watch(
                 &c2,
-                || Some(l2.lock().unwrap().clone()),
+                || {
+                    let snapshot = l2.lock().unwrap().clone();
+                    if let Some(ready) = ready.take() {
+                        let _ = ready.send(());
+                    }
+                    Some(snapshot)
+                },
                 &tx,
                 poll,
-                Duration::from_millis(40),
+                debounce,
             )
         });
         // Tunggu snapshot awal diambil agar perubahan uji dihitung sebagai perubahan.
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !ctl.alive.load(Ordering::SeqCst) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        std::thread::sleep(Duration::from_millis(60)); // alive diset sebelum snapshot awal
+        started.recv_timeout(Duration::from_secs(3)).unwrap();
         Rig { ctl, list, join }
     }
 
@@ -436,11 +440,10 @@ mod tests {
         let (tx, rx) = channel();
         // Polling dimatikan (selang panjang): bila polling 30 ms jatuh tepat di antara `push` dan
         // `trigger`, polling sah mengirim sinyal sendiri dan tes jadi tidak deterministik.
-        let r = rig_poll(tx, Duration::from_secs(60));
+        let r = rig_poll(tx, Duration::from_secs(60), Duration::from_millis(200));
         for i in 1..=5 {
             r.list.lock().unwrap().push(mon("X", i, 0, false));
             trigger(&r.ctl);
-            std::thread::sleep(Duration::from_millis(10));
         }
         rx.recv_timeout(Duration::from_secs(2)).unwrap();
         std::thread::sleep(Duration::from_millis(250));

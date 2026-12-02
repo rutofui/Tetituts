@@ -6,7 +6,7 @@
 //! `change_token()` = 0 konstan, operasi lain `Unsupported`; tidak ada polling/akses latar belakang
 //! di jalur itu. Portal Clipboard (C2) belum didukung.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>`
+//! KONSTRUKTOR BEKU: `wayland::clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>`
 //! (impl `ClipboardBackend`). Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Keputusan konstruktor: gagal sambung/tanpa manajer = `Ok` dengan C3 (bukan `Err`), sehingga

@@ -169,7 +169,7 @@ fn random_id() -> io::Result<SessionId> {
 }
 
 // ------------------------------------------------------------------------------------------
-// Mesin status lease tanpa I/O (WS-12, D-05).
+// Mesin status lease tanpa I/O.
 
 /// Penanda koneksi buram yang diberikan pemanggil (bukan dari kawat).
 pub type ConnId = u64;
@@ -209,7 +209,7 @@ pub enum LeaseEvent {
     ReleaseFailed(io::ErrorKind),
 }
 
-/// Tenggat pengendali yang habis (D-05 butir 1).
+/// Tenggat pengendali yang habis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpireCause {
     /// `Grant` tidak tiba dalam tenggat grant sejak `LeaseRequest`.
@@ -254,10 +254,10 @@ impl Out {
     }
 }
 
-/// Batas atas masa lease (D-05 butir 3).
+/// Batas atas masa lease.
 pub const MAX_LEASE_LIFETIME: Duration = Duration::from_millis(1500);
 /// Permintaan kedaluwarsa-tertunda yang tak terselesaikan sejak habis waktu selama ini
-/// → `LeaseEvent::CloseConnection` (D-05 butir 4).
+/// → `LeaseEvent::CloseConnection`.
 pub const STALE_CLOSE: Duration = Duration::from_millis(1500);
 
 /// Valid bila masa 1..=1500 ms, heartbeat > 0 dan < masa, tenggat grant > 0.
@@ -717,7 +717,7 @@ impl ControllerLease {
                         a.due = None;
                         a.last_response = Some(now);
                         out.frame(Frame::Response { id: a.id, nonce });
-                        // Satu masa sejak Response BENAR-BENAR dikirim (D-05 butir 1), bukan
+                        // Satu masa sejak Response BENAR-BENAR dikirim, bukan
                         // sejak jadwalnya: `tick` yang terlambat tidak memperpendek tenggat.
                         a.challenge_by = now.checked_add(self.lifetime).unwrap_or(now);
                     }

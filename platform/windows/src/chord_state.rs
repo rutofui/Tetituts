@@ -1,4 +1,4 @@
-//! Pemrosesan input Windows (D-17, D-20). Panggilan Win32 ada di `capture.rs`
+//! Pemrosesan input Windows. Panggilan Win32 ada di `capture.rs`
 //! sehingga logika berikut dapat diuji di platform lain.
 //! - `ChordState`: chord darurat + watchdog (`Chord::matches`, tanpa tabel nama tuts sendiri).
 //! - `translate_key`/`translate_mouse`: bidang `KBDLLHOOKSTRUCT`/`MSLLHOOKSTRUCT` -> `KeyEv`/`MouseEv`
@@ -91,9 +91,11 @@ pub(crate) const WM_RBUTTONUP: u32 = 0x0205;
 pub(crate) const WM_MBUTTONDOWN: u32 = 0x0207;
 pub(crate) const WM_MBUTTONUP: u32 = 0x0208;
 pub(crate) const WM_MOUSEWHEEL: u32 = 0x020a;
+pub(crate) const WM_XBUTTONDOWN: u32 = 0x020b;
+pub(crate) const WM_XBUTTONUP: u32 = 0x020c;
 pub(crate) const WM_MOUSEHWHEEL: u32 = 0x020e;
 
-/// Event keyboard hook yang sudah diterjemahkan. `usage` = HID usage (K-1); `None` = tuts tak
+/// Event keyboard hook yang sudah diterjemahkan. `usage` = HID usage; `None` = tuts tak
 /// terpetakan (tetap ditelan dalam `Suppress`, tidak dilaporkan). `tagged` = hasil injeksi sendiri.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct KeyEv {
@@ -105,14 +107,14 @@ pub(crate) struct KeyEv {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MouseKind {
     Move(i32, i32),
-    /// Tombol 1 kiri, 2 kanan, 3 tengah (K-1).
+    /// Tombol 1 kiri, 2 kanan, 3 tengah, 4 dan 5 tombol tambahan.
     Button(u8, bool),
-    /// Satuan 1/120 takik, positif = kiri/atas (K-1).
+    /// Satuan 1/120 takik, positif = kiri/atas.
     Wheel {
         dx: i32,
         dy: i32,
     },
-    /// Tombol tambahan (XBUTTON) dan pesan lain: tak dilaporkan.
+    /// Pesan lain tidak diteruskan.
     Other,
 }
 
@@ -129,16 +131,19 @@ pub(crate) fn usage_for_scan(scan: u16) -> Option<u16> {
 }
 
 /// `scan`/`flags` dari `KBDLLHOOKSTRUCT`. Scan > 0xff (mis. Ctrl palsu AltGr 0x21d) tidak dipetakan.
-pub(crate) fn translate_key(scan: u32, flags: u32, extra: usize, tag: usize) -> KeyEv {
+pub(crate) fn translate_key(vk: u32, scan: u32, flags: u32, extra: usize, tag: usize) -> KeyEv {
     let extended = flags & LLKHF_EXTENDED != 0;
-    let usage = u16::try_from(scan)
-        .ok()
-        .filter(|s| *s <= 0xff)
-        .and_then(|s| {
-            let full = if extended { 0xe000 | s } else { s };
-            // NumLock tiba sebagai 0xe045 pada sebagian keyboard [?]; Pause (urutan E1) tak dipetakan.
-            usage_for_scan(if full == 0xe045 { 0x45 } else { full })
-        });
+    let usage = crate::keymap::usage_for_virtual_key(vk).or_else(|| {
+        let scan = u16::from(u8::try_from(scan).ok()?);
+        let full = if extended { 0xe000 | scan } else { scan };
+        // NumLock tiba sebagai 0xe045 atau 0x45; Right Shift kadang 0xe036.
+        let normal = match full {
+            0x45 => 0xe045,
+            0xe036 => 0x36,
+            other => other,
+        };
+        usage_for_scan(normal)
+    });
     KeyEv {
         usage,
         down: flags & LLKHF_UP == 0,
@@ -164,6 +169,11 @@ pub(crate) fn translate_mouse(
         WM_RBUTTONUP => MouseKind::Button(2, false),
         WM_MBUTTONDOWN => MouseKind::Button(3, true),
         WM_MBUTTONUP => MouseKind::Button(3, false),
+        WM_XBUTTONDOWN | WM_XBUTTONUP => match mouse_data >> 16 {
+            1 => MouseKind::Button(4, msg == WM_XBUTTONDOWN),
+            2 => MouseKind::Button(5, msg == WM_XBUTTONDOWN),
+            _ => MouseKind::Other,
+        },
         WM_MOUSEWHEEL => MouseKind::Wheel { dx: 0, dy: wheel },
         // Windows: positif = kanan; K-1: positif = kiri.
         WM_MOUSEHWHEEL => MouseKind::Wheel {
@@ -208,7 +218,36 @@ fn monitor_at(monitors: &[PhysicalMonitor], pt: (i32, i32)) -> Option<&PhysicalM
         .or(monitors.first())
 }
 
-/// Piksel fisik -> piksel logis (K-1: `Motion` dalam piksel logis pengendali) = `fisik * 96 / dpi`.
+/// Jepit `(x, y)` ke dalam monitor terdekat bila titik hook `WM_MOUSEMOVE` sedikit melampaui
+/// batas monitor (MSLLHOOKSTRUCT mengirim kandidat sebelum klip OS).
+fn clamp_to_monitors(monitors: &[PhysicalMonitor], x: i32, y: i32) -> (i32, i32) {
+    if monitors.is_empty() {
+        return (x, y);
+    }
+    let px = i64::from(x);
+    let py = i64::from(y);
+    let mut best: Option<(i128, (i32, i32))> = None;
+    for m in monitors {
+        let min_x = i64::from(m.x);
+        let min_y = i64::from(m.y);
+        let max_x = min_x + i64::from(m.w).max(1) - 1;
+        let max_y = min_y + i64::from(m.h).max(1) - 1;
+        let cx = px.clamp(min_x, max_x);
+        let cy = py.clamp(min_y, max_y);
+        if cx == px && cy == py {
+            return (x, y);
+        }
+        let dx = i128::from(px - cx);
+        let dy = i128::from(py - cy);
+        let dist2 = dx * dx + dy * dy;
+        if best.is_none_or(|(b, _)| dist2 < b) {
+            best = Some((dist2, (cx as i32, cy as i32)));
+        }
+    }
+    best.map_or((x, y), |(_, pt)| pt)
+}
+
+/// Piksel fisik -> piksel logis (`Motion` dalam piksel logis pengendali) = `fisik * 96 / dpi`.
 /// `rem` = sisa bertanda (dalam satuan 1/dpi, dibulatkan ke nol) agar gerak lambat tidak hilang
 /// dan arah negatif simetris; pola yang sama dengan `scroll::Accumulator`.
 fn scale_axis(rem: &mut i32, physical: i32, dpi: u32) -> i32 {
@@ -221,9 +260,9 @@ fn scale_axis(rem: &mut i32, physical: i32, dpi: u32) -> i32 {
 
 // ------------------------------------------------------------ mesin capture (murni)
 
-/// Lama penelanan Up/auto-repeat tuts yang ditelan sesudah turun dari `Suppress` (K-3).
+/// Lama penelanan Up/auto-repeat tuts yang ditelan sesudah turun dari `Suppress`.
 const CHORD_TAIL: Duration = Duration::from_secs(3);
-/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (K-3, `Overflow`).
+/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 
 /// Sebab turun dari `Suppress` ke `Observe` tanpa menunggu router.
@@ -405,9 +444,11 @@ pub(crate) struct Core {
     mode: CaptureMode,
     since: Option<Instant>,
     keys: [Held; 256],
-    buttons: [Held; 4],
+    buttons: [Held; 6],
     anchor: (i32, i32),
-    drift: bool,
+    suppress_from: Option<(i32, i32)>,
+    raw_input: bool,
+    last_raw_at: Option<Instant>,
     last_pt: Option<(i32, i32)>,
     monitors: Vec<PhysicalMonitor>,
     /// `monitor_layout::arrange(&monitors)` (indeks sejajar), dihitung sekali di `set_monitors`.
@@ -430,9 +471,11 @@ impl Core {
             mode: CaptureMode::Observe,
             since: None,
             keys: [Held::None; 256],
-            buttons: [Held::None; 4],
+            buttons: [Held::None; 6],
             anchor: (0, 0),
-            drift: false,
+            suppress_from: None,
+            raw_input: false,
+            last_raw_at: None,
             last_pt: None,
             monitors: Vec::new(),
             logical: Vec::new(),
@@ -446,9 +489,42 @@ impl Core {
         self.mode
     }
 
+    pub(crate) fn set_raw_input(&mut self, on: bool) {
+        self.raw_input = on;
+    }
+
+    pub(crate) fn set_entry_origin(&mut self, from: (i32, i32)) {
+        self.suppress_from = Some(from);
+    }
+
+    pub(crate) fn reset_pointer(&mut self) {
+        self.last_pt = None;
+        self.motion_rem = (0, 0);
+    }
+
+    pub(crate) fn clear_local_lctrl(&mut self) {
+        if self.keys[0xe0] == Held::Local {
+            self.keys[0xe0] = Held::None;
+        }
+    }
+
     pub(crate) fn set_monitors(&mut self, monitors: Vec<PhysicalMonitor>) {
         self.logical = monitor_layout::arrange(&monitors);
         self.monitors = monitors;
+        if self.mode == CaptureMode::Suppress && !self.monitors.is_empty() {
+            let inside = self.monitors.iter().any(|m| {
+                let (x, y) = (i64::from(self.anchor.0), i64::from(self.anchor.1));
+                x >= i64::from(m.x)
+                    && x < i64::from(m.x) + i64::from(m.w)
+                    && y >= i64::from(m.y)
+                    && y < i64::from(m.y) + i64::from(m.h)
+            });
+            if !inside {
+                if let Some(new_anchor) = center_of(&self.monitors, self.anchor) {
+                    self.anchor = new_anchor;
+                }
+            }
+        }
     }
 
     /// Delta fisik -> `Motion` logis pada monitor yang memuat `at`; `(0, 0)` bila belum cukup.
@@ -474,10 +550,9 @@ impl Core {
         std::mem::take(&mut self.restore)
     }
 
-    /// Pusat `Suppress` bila gerak lokal menyimpang darinya sejak pemanggilan terakhir.
-    pub(crate) fn take_drift(&mut self) -> Option<(i32, i32)> {
-        (self.mode == CaptureMode::Suppress && std::mem::take(&mut self.drift))
-            .then_some(self.anchor)
+    /// Posisi kursor lokal yang harus dipertahankan selama `Suppress`.
+    pub(crate) fn suppress_anchor(&self) -> Option<(i32, i32)> {
+        (self.mode == CaptureMode::Suppress).then_some(self.anchor)
     }
 
     /// Sinkronkan modifier tertahan dari OS (bit i = usage `0xe0 + i`): modifier fisik yang tak
@@ -518,7 +593,7 @@ impl Core {
         self.mode = CaptureMode::Observe;
         self.since = None;
         self.last_pt = None;
-        self.drift = false;
+        self.suppress_from = None;
         self.motion_rem = (0, 0);
         self.restore = true;
         let any = self
@@ -537,7 +612,7 @@ impl Core {
         self.mode = CaptureMode::Suppress;
         self.since = Some(now);
         self.anchor = anchor;
-        self.drift = false;
+        self.suppress_from = None;
         self.motion_rem = (0, 0);
         self.last_pt = None;
         self.tail_until = None;
@@ -551,6 +626,8 @@ impl Core {
     pub(crate) fn enter_observe(&mut self, now: Instant) {
         if self.mode == CaptureMode::Suppress {
             self.leave_suppress(now);
+        } else {
+            self.reset_pointer();
         }
     }
 
@@ -630,6 +707,31 @@ impl Core {
         }
     }
 
+    fn using_raw_motion(&self, now: Instant) -> bool {
+        self.raw_input
+            && self
+                .last_raw_at
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_millis(500))
+    }
+
+    /// Delta relatif mentah dari `WM_INPUT` (`RIM_TYPEMOUSE` non-absolut).
+    pub(crate) fn raw_motion(&mut self, dx: i32, dy: i32, now: Instant) {
+        self.expire_tail(now);
+        self.last_raw_at = Some(now);
+        if (dx, dy) == (0, 0) {
+            return;
+        }
+        let at = if self.mode == CaptureMode::Suppress {
+            self.anchor
+        } else {
+            self.last_pt.unwrap_or((0, 0))
+        };
+        let (lx, ly) = self.scaled_motion(dx, dy, at);
+        if (lx, ly) != (0, 0) {
+            self.pump.motion(lx, ly, now);
+        }
+    }
+
     /// Callback mouse. `true` = telan event.
     pub(crate) fn mouse(&mut self, ev: MouseEv, now: Instant) -> bool {
         if ev.tagged {
@@ -640,13 +742,29 @@ impl Core {
         match ev.kind {
             MouseKind::Move(x, y) => {
                 if suppress {
+                    if self.using_raw_motion(now) {
+                        return true;
+                    }
+                    // Tolak event basi yang masih di antrean tepi tepat sebelum SetCursorPos berlaku.
+                    if let Some(from) = self.suppress_from {
+                        let far = (from.0.saturating_sub(self.anchor.0)).abs() > 64
+                            || (from.1.saturating_sub(self.anchor.1)).abs() > 64;
+                        let near_from = (x.saturating_sub(from.0)).abs() <= 32
+                            && (y.saturating_sub(from.1)).abs() <= 32;
+                        let recent = self
+                            .since
+                            .is_some_and(|s| now.saturating_duration_since(s) < Duration::from_millis(35));
+                        if far && near_from && recent {
+                            return true;
+                        }
+                        self.suppress_from = None;
+                    }
                     // Kursor beku di jangkar (event ditelan): delta = posisi - jangkar.
                     let (dx, dy) = (
                         x.saturating_sub(self.anchor.0),
                         y.saturating_sub(self.anchor.1),
                     );
                     if (dx, dy) != (0, 0) {
-                        self.drift = true;
                         let (lx, ly) = self.scaled_motion(dx, dy, self.anchor);
                         if (lx, ly) != (0, 0) {
                             self.pump.motion(lx, ly, now);
@@ -654,34 +772,43 @@ impl Core {
                     }
                     return true;
                 }
-                if let Some((px, py)) = self.last_pt {
-                    let (dx, dy) = (x.saturating_sub(px), y.saturating_sub(py));
-                    if (dx, dy) != (0, 0) {
-                        let (lx, ly) = self.scaled_motion(dx, dy, (x, y));
-                        if (lx, ly) != (0, 0) {
-                            self.pump.motion(lx, ly, now);
+                let clamped = clamp_to_monitors(&self.monitors, x, y);
+                if !self.using_raw_motion(now) {
+                    if let Some((px, py)) = self.last_pt {
+                        let (dx, dy) = (x.saturating_sub(px), y.saturating_sub(py));
+                        if (dx, dy) != (0, 0) {
+                            let (lx, ly) = self.scaled_motion(dx, dy, clamped);
+                            if (lx, ly) != (0, 0) {
+                                self.pump.motion(lx, ly, now);
+                            }
                         }
                     }
                 }
-                self.last_pt = Some((x, y));
+                self.last_pt = Some(clamped);
                 if let Some((lx, ly)) =
-                    monitor_layout::to_logical_in(&self.monitors, &self.logical, x, y)
+                    monitor_layout::to_logical_in(&self.monitors, &self.logical, clamped.0, clamped.1)
                 {
                     self.pump.pointer(lx, ly, now);
                 }
                 false
             }
             MouseKind::Button(n, down) => {
-                let b = usize::from(n.min(3));
+                let b = usize::from(n);
                 if down {
                     if self.buttons[b] != Held::None {
-                        return suppress; // pengulangan tak lazim: jangan dilaporkan dua kali
-                    }
-                    self.buttons[b] = if suppress {
-                        Held::Captured
+                        if !suppress && self.buttons[b] == Held::Captured {
+                            // Ekor chord: klik baru di Observe harus diperlakukan sebagai Local agar Up-nya tidak ditelan.
+                            self.buttons[b] = Held::Local;
+                        } else {
+                            return suppress; // pengulangan tak lazim: jangan dilaporkan dua kali
+                        }
                     } else {
-                        Held::Local
-                    };
+                        self.buttons[b] = if suppress {
+                            Held::Captured
+                        } else {
+                            Held::Local
+                        };
+                    }
                     self.pump.essential(
                         Captured::Input {
                             input: Input::Down(Control::Button(u16::from(n))),
@@ -875,7 +1002,7 @@ mod tests {
 
     #[test]
     fn translate_key_maps_scan_codes_and_flags() {
-        let k = |scan, flags, extra| translate_key(scan, flags, extra, TAG);
+        let k = |scan, flags, extra| translate_key(0, scan, flags, extra, TAG);
         assert_eq!(k(0x1e, 0, 0).usage, Some(0x04)); // A
         assert!(k(0x1e, 0, 0).down);
         assert!(!k(0x1e, LLKHF_UP, 0).down);
@@ -887,6 +1014,9 @@ mod tests {
         assert_eq!(k(0x7e, 0, 0).usage, None);
         assert!(k(0x1e, 0, TAG).tagged);
         assert!(!k(0x1e, 0, 0).tagged);
+        for scan in [0x37, 0x54] {
+            assert_eq!(translate_key(0x2c, scan, 0, 0, TAG).usage, Some(0x46));
+        }
     }
 
     #[test]
@@ -905,7 +1035,14 @@ mod tests {
         assert_eq!(m(WM_LBUTTONDOWN, 0, 0).kind, MouseKind::Button(1, true));
         assert_eq!(m(WM_RBUTTONUP, 0, 0).kind, MouseKind::Button(2, false));
         assert_eq!(m(WM_MBUTTONDOWN, 0, 0).kind, MouseKind::Button(3, true));
-        assert_eq!(m(0x020b, 1 << 16, 0).kind, MouseKind::Other); // XBUTTON1
+        assert_eq!(
+            m(WM_XBUTTONDOWN, 1 << 16, 0).kind,
+            MouseKind::Button(4, true)
+        );
+        assert_eq!(
+            m(WM_XBUTTONUP, 2 << 16, 0).kind,
+            MouseKind::Button(5, false)
+        );
         let up = 120u32 << 16;
         let down = u32::from((-120i16) as u16) << 16;
         assert_eq!(
@@ -1161,7 +1298,7 @@ mod tests {
             .any(|c| matches!(c, Captured::Pointer { x: 100, y: 100, .. })));
     }
 
-    /// U-2: primer 96 dpi PERTAMA, monitor kedua 192 dpi; DPI dipilih per monitor (jangkar / `pt`),
+    /// primer 96 dpi PERTAMA, monitor kedua 192 dpi; DPI dipilih per monitor (jangkar / `pt`),
     /// bukan monitor pertama atau primer.
     #[test]
     fn motion_dpi_is_taken_from_the_monitor_under_anchor_or_pt() {
@@ -1231,14 +1368,14 @@ mod tests {
     }
 
     #[test]
-    fn suppress_motion_is_delta_from_anchor_and_requests_recentering() {
+    fn suppress_motion_is_delta_from_anchor_and_keeps_it_until_release() {
         let (mut c, rx, _, t) = core(64);
+        assert_eq!(c.suppress_anchor(), None);
         c.enter_suppress(t, (500, 500));
+        assert_eq!(c.suppress_anchor(), Some((500, 500)));
         assert!(c.mouse(mev(MouseKind::Move(507, 496)), t));
-        assert_eq!(c.take_drift(), Some((500, 500)));
-        assert_eq!(c.take_drift(), None);
         assert!(c.mouse(mev(MouseKind::Move(500, 500)), t)); // sudah di jangkar: delta nol
-        assert_eq!(c.take_drift(), None);
+        assert_eq!(c.suppress_anchor(), Some((500, 500)));
         assert_eq!(inputs(&drain(&rx)), vec![Input::Motion { dx: 7, dy: -4 }]);
         // Pointer tidak dikirim dalam Suppress
         c.set_monitors(vec![mon("a", 0, 0, 1920, 1080, true)]);
@@ -1246,6 +1383,8 @@ mod tests {
         assert!(!drain(&rx)
             .iter()
             .any(|c| matches!(c, Captured::Pointer { .. })));
+        c.enter_observe(t);
+        assert_eq!(c.suppress_anchor(), None);
     }
 
     #[test]
@@ -1431,7 +1570,7 @@ mod tests {
         c.seed_mods(0); // modifier Local dibersihkan, yang Captured (ditelan) tidak disentuh
     }
 
-    /// K-10: `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
+    /// `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
     #[test]
     fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
         let (tx, rx) = sync_channel(1);
@@ -1466,5 +1605,28 @@ mod tests {
         c.enter_suppress(t, (0, 0));
         c.key(kev(KEY_A, true), t);
         assert!(c.consumer_gone());
+    }
+
+    #[test]
+    fn modifier_release_and_reenter_suppress_clears_stale_chord_state() {
+        let (mut c, rx, _, t) = core(64);
+        c.enter_suppress(t, (0, 0));
+        assert!(press_chord(&mut c, t));
+        assert_eq!(c.mode(), CaptureMode::Observe);
+        let _ = drain(&rx);
+        // Lepas semua tombol chord dalam Observe -> tail menelan Up-nya.
+        for u in [ESC, SHIFT, ALT, CTRL] {
+            assert!(c.key(kev(u, false), t));
+        }
+        // Masuk Suppress lagi harus bersih: menekan ESC sendiri tidak memicu chord palsu.
+        c.enter_suppress(t + Duration::from_secs(4), (0, 0));
+        assert!(c.key(kev(ESC, true), t + Duration::from_secs(4)));
+        assert_eq!(c.mode(), CaptureMode::Suppress);
+        let got = drain(&rx);
+        assert!(
+            !got.contains(&Captured::Chord(ChordAction::ReturnLocal)),
+            "chord palsu setelah modifier dilepas: {got:?}"
+        );
+        assert!(inputs(&got).contains(&Input::Down(Control::Key(ESC))));
     }
 }

@@ -1,4 +1,4 @@
-//! Verifier dan konfigurasi rustls untuk koneksi tepercaya dan pemasangan (D-07).
+//! Verifier dan konfigurasi rustls untuk koneksi tepercaya dan pemasangan.
 //!
 //! Semua verifier bersifat kustom (tidak pernah membangun `WebPkiClientVerifier`,
 //! F-12) dan membaca keadaan HIDUP (`TrustStore`, `PairAcceptGate`) pada setiap
@@ -39,8 +39,8 @@ fn bad_encoding() -> Error {
 /// antara ClientHello dan Certificate).
 ///
 /// BUKAN `PairingWindow` milik WS-11 (60 s, 3 percobaan): gerbang ini hanya
-/// bendera transport. Engine (WS-30) WAJIB menyinkronkannya dengan status jendela
-/// WS-11: buka dengan `open_until(tenggat jendela)` saat jendela dibuka, dan
+/// bendera transport. Engine WAJIB menyinkronkannya dengan status jendela
+/// buka dengan `open_until(tenggat jendela)` saat jendela dibuka, dan
 /// `close()` saat jendela kedaluwarsa, percobaan habis, atau pemasangan sukses.
 /// `open_until` menutup sendiri saat tenggat lewat sebagai jaring pengaman.
 #[derive(Clone, Debug, Default)]

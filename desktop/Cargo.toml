@@ -1,11 +1,12 @@
 [package]
 name = "tetituts-desktop"
-version = "0.1.0"
+version = "0.1.4"
 edition = "2021"
+license = "MIT"
 publish = false
 
 [build-dependencies]
-tauri-build = "2"
+tauri-build = { version = "2", features = [] }
 serde_json = "1"
 
 [dependencies]
@@ -22,14 +23,24 @@ zeroize = "1"
 
 [dev-dependencies]
 tauri = { version = "2.13", features = ["test", "tray-icon"] }
+tetituts = { path = "..", features = ["testkit"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+opt-level = "s"
+strip = true
 
 [features]
-# Kait uji (K-9), bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.
+# Kait uji, bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.
 dev-hooks = ["tetituts/dev-hooks", "platform-macos/dev-hooks"]
 # Backend Wayland eksperimental Linux (bawaan mati).
 wayland = ["platform-linux/wayland"]
 # Transport BLE eksperimental (bawaan mati; diisi WS-74).
 ble = ["dep:platform-ble"]
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6.3", features = ["apple-native"] }

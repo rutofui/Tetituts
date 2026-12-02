@@ -1,5 +1,5 @@
-//! Runtime desktop (WS-40): merakit engine (`tetituts::engine`) dengan adaptor per OS,
-//! penyimpanan berkas, dan jembatan `EngineEvent` -> webview (K-5). Menghasilkan `Rt`
+//! Runtime desktop: merakit engine (`tetituts::engine`) dengan adaptor per OS,
+//! penyimpanan berkas, dan jembatan `EngineEvent` -> webview. Menghasilkan `Rt`
 //! (`app_rt.rs`) yang didaftarkan ke Tauri lewat `app.manage`.
 //!
 //! Lapisan tipis dan dapat diuji tanpa Wry: [`build`] menerima semua bagian (`Parts`)
@@ -27,6 +27,9 @@ pub type StateHook = Box<dyn FnMut(&AppState) + Send>;
 /// Kait yang dipanggil jembatan saat `PairingPrompt` tiba (memunculkan jendela utama).
 pub type PromptHook = Box<dyn FnMut() + Send>;
 
+/// Kait yang dipanggil jembatan saat `Notice` tiba (mis. overlay `identify` di peer).
+pub type NoticeHook = Box<dyn FnMut(&str, &str) + Send>;
+
 /// Semua bagian yang dibutuhkan satu runtime.
 pub struct Parts {
     pub cfg: EngineConfig,
@@ -46,6 +49,7 @@ pub struct Bridge {
     events: Receiver<EngineEvent>,
     hooks: Vec<StateHook>,
     on_prompt: Vec<PromptHook>,
+    on_notice: Vec<NoticeHook>,
 }
 
 impl Bridge {
@@ -55,7 +59,13 @@ impl Bridge {
         self
     }
 
-    /// Satu thread: `State` -> `Rt::publish_state` + kait; lainnya -> `emit` (K-5).
+    /// Tambah kait `Notice` (dipanggil sebelum event diteruskan ke webview).
+    pub fn on_notice(mut self, hook: NoticeHook) -> Self {
+        self.on_notice.push(hook);
+        self
+    }
+
+    /// Satu thread: `State` -> `Rt::publish_state` + kait; lainnya -> `emit`.
     /// Berhenti sendiri saat engine berhenti (kanal event ditutup). Galat membuat thread
     /// diteruskan ke pemanggil (`start` -> dialog fatal), bukan panik.
     pub fn spawn(self) -> io::Result<JoinHandle<()>> {
@@ -64,6 +74,7 @@ impl Bridge {
             events,
             mut hooks,
             mut on_prompt,
+            mut on_notice,
         } = self;
         std::thread::Builder::new()
             .name("tetituts-events".into())
@@ -89,7 +100,12 @@ impl Bridge {
                         EngineEvent::LayoutPreview { .. } => EV_LAYOUT_PREVIEW,
                         EngineEvent::Transfer { .. } => EV_TRANSFER,
                         EngineEvent::Diagnosis { .. } => EV_DIAGNOSIS,
-                        EngineEvent::Notice { .. } => EV_NOTICE,
+                        EngineEvent::Notice { code, message } => {
+                            for hook in &mut on_notice {
+                                hook(code, message);
+                            }
+                            EV_NOTICE
+                        }
                     };
                     if let Ok(payload) = serde_json::to_value(&event) {
                         (rt.emit)(name, payload);
@@ -165,6 +181,7 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
             events,
             hooks: on_state,
             on_prompt: Vec::new(),
+            on_notice: Vec::new(),
         },
     ))
 }
@@ -259,7 +276,7 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
 }
 
 /// Folder penerimaan untuk `start`: sama dengan engine, `settings.json` tersimpan menang
-/// atas bawaan profil (N-2). Lihat [`receive_or_notice`].
+/// atas bawaan profil. Lihat [`receive_or_notice`].
 pub fn receive_from_store(store: &FileStore, default: &Path) -> (PathBuf, Option<String>) {
     receive_or_notice(
         saved_receive_dir(store.load().ok().and_then(|p| p.settings)),
@@ -301,8 +318,8 @@ pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> Engin
     cfg
 }
 
-/// Adaptor OS (K-8). `ble` selalu `None`; `start` mengisinya lewat [`ble_transport`].
-/// `settings` = settings tersimpan; di Linux meneruskan [`want_wayland`] (K-26).
+/// Adaptor OS. `ble` selalu `None`; `start` mengisinya lewat [`ble_transport`].
+/// `settings` = settings tersimpan; di Linux meneruskan [`want_wayland`].
 #[allow(unused_variables)]
 pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result<Adapters> {
     let profile_name = profile.name.clone().unwrap_or_default();
@@ -324,7 +341,7 @@ pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result
     Ok(adapters)
 }
 
-/// Backend Wayland eksperimental Linux (K-26): hanya bila `experimental.wayland` true di
+/// Backend Wayland eksperimental Linux: hanya bila `experimental.wayland` true di
 /// `settings.json` tersimpan; absen = mati. Fitur Cargo `wayland` digerbangi platform_linux sendiri.
 /// Berlaku setelah aplikasi dimulai ulang.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -408,7 +425,8 @@ pub fn start<R: tauri::Runtime>(
     // Kait berbagi dipasang engine sendiri (TIKET T1, `start_with` saat `hooks` None) dengan
     // settings efektif engine; desktop TIDAK memasang kait kedua. Penanda `Rt::sharing` di
     // `build` mengikuti itu (tes penjaga: it_two_runtimes, caps FILE_* == `Rt::sharing`).
-    let env = EngineEnv::default();
+    let mut env = EngineEnv::default();
+    env.net.background_lan = !crate::cmd_net::discovery_env_disabled();
     let (rt, bridge) = build(Parts {
         cfg,
         identity,
@@ -432,11 +450,29 @@ pub fn start<R: tauri::Runtime>(
             .unwrap_or_else(|e| e.into_inner())
             .push((NOTICE_BLE, message));
     }
+    app.manage(crate::tray::AppSyncState::default());
+    let notice_app = app.clone();
     bridge
-        .on_pairing_prompt(crate::tray::prompt_hook(crate::tray::main_window(app)))
+        .on_pairing_prompt(crate::tray::main_prompt_hook(app))
+        .on_notice(Box::new(move |kind, message| {
+            if kind == "identify" {
+                let h = notice_app.clone();
+                let msg = message.to_string();
+                std::thread::spawn(move || {
+                    let model = h
+                        .try_state::<Rt>()
+                        .and_then(|rt| crate::identify::local_monitors(&rt).ok())
+                        .unwrap_or_default();
+                    let h2 = h.clone();
+                    let _ = h.run_on_main_thread(move || {
+                        crate::identify::show_from_notice(&h2, &model, &msg);
+                    });
+                });
+            }
+        }))
         .spawn()
         .map_err(|e| format!("thread jembatan event: {e}"))?;
-    // C-4: `Rt` dikelola hanya bila jembatan hidup (penjaga `RunEvent::Reopen` di main.rs).
+    // `Rt` dikelola hanya bila jembatan hidup (penjaga `RunEvent::Reopen` di main.rs).
     // `Bridge` memegang salinan `Rt` sendiri; `tray::on_state` memeriksa `TrayCtl`.
     app.manage(rt);
     Ok(())
@@ -505,6 +541,7 @@ mod tests {
             events: rx,
             hooks: Vec::new(),
             on_prompt: Vec::new(),
+            on_notice: Vec::new(),
         }
         .on_pairing_prompt(Box::new(move || {
             count.fetch_add(1, Ordering::SeqCst);

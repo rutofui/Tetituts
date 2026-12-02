@@ -1,5 +1,5 @@
 #!/bin/sh
-# Satu perintah untuk butir berizin (L-04, L-05 otomatis, L-09 pasteboard umum, prasyarat L-03 UI/L-08/L-12/L-15).
+# Satu perintah untuk butir berizin (L-05 otomatis, L-09 pasteboard umum, prasyarat L-03 UI/L-08/L-12/L-15).
 usage() {
   cat <<'U'
 Pemakaian: berizin.sh [--grant] [--skip-build] [--report [BERKAS]]

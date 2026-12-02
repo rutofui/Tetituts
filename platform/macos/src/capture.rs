@@ -1,13 +1,13 @@
 //! Capture input macOS (sisi pengendali): tap Quartz pada utas sendiri dengan CFRunLoop,
-//! dibungkus sebagai `InputSource` + `CaptureControl` (K-3, U-3, D-20).
+//! dibungkus sebagai `InputSource` + `CaptureControl`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `capture::Source::new() -> io::Result<Source>`
+//! KONSTRUKTOR BEKU: `capture::Source::new() -> io::Result<Source>`
 //! (impl `tetituts::ports::InputSource`; `start` mengembalikan `Box<capture::Control>`
 //! sebagai `Box<dyn CaptureControl>`). Tanda tangan tidak boleh berubah.
 //!
 //! Mode (satu tap hidup pada satu waktu, diganti oleh utas capture):
 //! - `Observe`: tap LISTEN-ONLY untuk pointer (moved/dragged/button/scroll) dan
-//!   `flagsChanged` saja. TANPA tap keyboard penuh (D-20), jadi tuts biasa tidak terlihat
+//!   `flagsChanged` saja. TANPA tap keyboard penuh, jadi tuts biasa tidak terlihat
 //!   dan chord tidak dideteksi di sini (U-3(k)); event lokal selalu sampai ke aplikasi.
 //! - `Suppress`: tap AKTIF (`kCGEventTapOptionDefault`) yang mengembalikan NULL untuk semua
 //!   event non-`TAG` (event lokal dijatuhkan), ditambah tap keyboard penuh. `CursorGuard`
@@ -15,7 +15,7 @@
 //!   Delta mentah dari field `kCGMouseEventDeltaX/Y`. Event bertanda `keymap::TAG`
 //!   selalu dilewatkan.
 //!
-//! Keselamatan (D-20, gagal-terbuka):
+//! Keselamatan (gagal-terbuka):
 //! - `kCGEventTapDisabledByTimeout/ByUserInput` dalam `Suppress` -> turun ke `Observe` lalu
 //!   `ForceLocal(TapTimeout)`; pengaktifan ulang otomatis HANYA dalam `Observe`.
 //! - Secure Input (`IsSecureEventInputEnabled`): `set_mode(Suppress)` -> `Err(WouldBlock)`;
@@ -39,7 +39,7 @@
 //! `set_mode`; jalur turun-otomatis diamati lewat `Captured::ForceLocal`/`Chord` di kanal
 //! `start`. Keputusan murni (mesin mode, dekoder) diuji tanpa OS di `input_tests`.
 
-use crate::cursor::CursorGuard;
+use crate::cursor::{self, CursorGuard};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
 use std::collections::VecDeque;
@@ -76,6 +76,7 @@ extern "C" {
         user: *mut c_void,
     ) -> Ref;
     fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
+    fn CGEventGetDoubleValueField(event: Ref, field: u32) -> f64;
     fn CGEventGetFlags(event: Ref) -> u64;
     fn CGEventGetLocation(event: Ref) -> Point;
     fn CGEventTapEnable(tap: Ref, enable: bool);
@@ -170,10 +171,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 // ------------------------------------------------------------ mesin mode (murni)
 
-/// Lama maksimum penelanan auto-repeat/Up tuts chord sesudah chord terdeteksi (K-3).
+/// Lama maksimum penelanan auto-repeat/Up tuts chord sesudah chord terdeteksi.
 const CHORD_TAIL: Duration = Duration::from_secs(3);
 
-/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (K-3, `Overflow`).
+/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 
 /// Sebab turun dari `Suppress` ke `Observe` tanpa menunggu router.
@@ -199,7 +200,7 @@ impl Demote {
     }
 }
 
-/// Reaksi callback terhadap `kCGEventTapDisabledBy*` (D-20).
+/// Reaksi callback terhadap `kCGEventTapDisabledBy*`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TapAction {
     /// Dalam `Observe`: nyalakan lagi tap (aman, hanya listen-only).
@@ -318,6 +319,10 @@ struct Raw {
     button_number: i64,
     dx: i64,
     dy: i64,
+    /// Delta gerak presisi penuh (`CGEventGetDoubleValueField`). Field bilangan bulat
+    /// memotong pecahan, sehingga gerakan pelan/trackpad hilang dan kursor tujuan tersendat.
+    fdx: f64,
+    fdy: f64,
     scroll_dx: i64,
     scroll_dy: i64,
     /// `kCGScrollWheelEventIsContinuous`: trackpad/Magic Mouse (delta halus dalam piksel).
@@ -343,7 +348,14 @@ const F_POINT_DY: u32 = 96; // PointDeltaAxis1 (vertikal)
 const F_POINT_DX: u32 = 97; // PointDeltaAxis2 (horizontal)
 
 /// Baca bidang event lewat `field`; `None` untuk event bertanda `TAG` (hasil suntikan kita).
-fn raw_from(kind: u32, field: impl Fn(u32) -> i64, flags: u64, x: f64, y: f64) -> Option<Raw> {
+fn raw_from(
+    kind: u32,
+    field: impl Fn(u32) -> i64,
+    fdelta: (f64, f64),
+    flags: u64,
+    x: f64,
+    y: f64,
+) -> Option<Raw> {
     if field(F_TAG) == TAG {
         return None;
     }
@@ -354,6 +366,8 @@ fn raw_from(kind: u32, field: impl Fn(u32) -> i64, flags: u64, x: f64, y: f64) -
         button_number: field(F_BUTTON),
         dx: field(F_DX),
         dy: field(F_DY),
+        fdx: fdelta.0,
+        fdy: fdelta.1,
         scroll_dy: field(F_SCROLL_DY),
         scroll_dx: field(F_SCROLL_DX),
         scroll_continuous: field(F_CONTINUOUS) != 0,
@@ -374,7 +388,7 @@ fn captured_of(o: Out, at: Instant) -> Captured {
     }
 }
 
-/// Piksel halus -> 1/120 takik (K-1) dengan `px_per_notch` piksel per takik. Sisa bertanda
+/// Piksel halus -> 1/120 takik dengan `px_per_notch` piksel per takik. Sisa bertanda
 /// (|sisa| < px_per_notch, satuan 1/120 takik x px) dibawa di `rem` agar tidak hilang.
 fn scroll_from_points(rem: &mut i64, point: i64, px_per_notch: i64) -> i32 {
     let total = rem.saturating_add(point.saturating_mul(120));
@@ -388,18 +402,6 @@ enum Out {
     Pointer(i32, i32),
     Chord,
 }
-
-/// Tuts modifier: (kode tuts virtual, bit perangkat `NX_DEVICE*KEYMASK`).
-const MOD_KEYS: [(i64, u64); 8] = [
-    (59, 0x1),    // Ctrl kiri
-    (56, 0x2),    // Shift kiri
-    (60, 0x4),    // Shift kanan
-    (55, 0x8),    // Cmd kiri
-    (54, 0x10),   // Cmd kanan
-    (58, 0x20),   // Option kiri
-    (61, 0x40),   // Option kanan
-    (62, 0x2000), // Ctrl kanan
-];
 
 fn mods_from_flags(flags: u64) -> ChordMods {
     ChordMods {
@@ -418,21 +420,44 @@ fn clamp_i32(v: i64) -> i32 {
 struct Decoder {
     /// Tuts chord yang sedang ditelan sampai `Up`-nya.
     swallow: Option<u16>,
-    /// Batas waktu penelanan sesudah chord (K-3, hanya saat tap ekor); `None` dalam `Suppress`.
+    /// Batas waktu penelanan sesudah chord (hanya saat tap ekor); `None` dalam `Suppress`.
     swallow_until: Option<Instant>,
     /// Sisa scroll kontinu (sumbu x, y) yang belum menjadi 1/120 takik utuh.
     scroll_rem: (i64, i64),
+    /// Sisa pecahan delta gerak (sumbu x, y) yang belum menjadi satu titik utuh.
+    motion_rem: (f64, f64),
     /// Bit perangkat modifier yang sudah dilaporkan tertahan.
     held_mods: u64,
 }
 
 impl Decoder {
+    /// Delta gerak utuh dengan sisa pecahan dibawa ke event berikutnya. Tanpa nilai presisi
+    /// (tes, event sintetis) dipakai field bilangan bulat.
+    fn motion_delta(&mut self, raw: &Raw) -> (i32, i32) {
+        let precise =
+            raw.fdx.is_finite() && raw.fdy.is_finite() && (raw.fdx != 0.0 || raw.fdy != 0.0);
+        if !precise {
+            self.motion_rem = (0.0, 0.0);
+            return (clamp_i32(raw.dx), clamp_i32(raw.dy));
+        }
+        let step = |rem: &mut f64, d: f64| {
+            let total = *rem + d;
+            let whole = total.trunc();
+            *rem = total - whole;
+            whole.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+        };
+        (
+            step(&mut self.motion_rem.0, raw.fdx),
+            step(&mut self.motion_rem.1, raw.fdy),
+        )
+    }
+
     fn end_swallow(&mut self) {
         self.swallow = None;
         self.swallow_until = None;
     }
 
-    /// Mulai penelanan ekor chord (K-3) sampai `Up` tuts atau `until`. Perlu `swallow` terisi.
+    /// Mulai penelanan ekor chord sampai `Up` tuts atau `until`. Perlu `swallow` terisi.
     fn begin_tail(&mut self, until: Instant) {
         self.swallow_until = self.swallow.map(|_| until);
     }
@@ -479,6 +504,7 @@ impl Decoder {
                     out(Out::Chord);
                     return;
                 }
+                self.flags_changed(raw, out);
                 out(Out::Input(Input::Down(Ctl::Key(usage))));
             }
             11 => {
@@ -496,8 +522,8 @@ impl Decoder {
                 let button = match raw.kind {
                     1 | 2 => 1,
                     3 | 4 => 2,
-                    _ if raw.button_number == 2 => 3,
-                    _ => return, // tombol tambahan tidak dipetakan
+                    _ if (2..=4).contains(&raw.button_number) => raw.button_number as u16 + 1,
+                    _ => return,
                 };
                 out(Out::Input(if matches!(raw.kind, 1 | 3 | 25) {
                     Input::Down(Ctl::Button(button))
@@ -506,18 +532,26 @@ impl Decoder {
                 }));
             }
             5..=7 | 27 => {
-                out(Out::Input(Input::Motion {
-                    dx: clamp_i32(raw.dx),
-                    dy: clamp_i32(raw.dy),
-                }));
+                let (dx, dy) = self.motion_delta(raw);
+                if dx != 0 || dy != 0 {
+                    out(Out::Input(Input::Motion { dx, dy }));
+                }
                 if !suppress {
-                    // Router memakai batas layar [awal, akhir); floor menjaga titik
-                    // pecahan di piksel logis terakhir, termasuk pada layar berorigin negatif.
-                    out(Out::Pointer(raw.x.floor() as i32, raw.y.floor() as i32));
+                    // Koordinat monitor memakai batas kanan/bawah eksklusif. Titik
+                    // pecahan sebelum batas tetap termasuk sel di sebelah dalam.
+                    let px = |v: f64| {
+                        let f = v.floor();
+                        if !f.is_finite() {
+                            0
+                        } else {
+                            f.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32
+                        }
+                    };
+                    out(Out::Pointer(px(raw.x), px(raw.y)));
                 }
             }
             22 => {
-                // K-1: positif = horizontal kiri, vertikal atas (sama dengan Quartz).
+                // positif = horizontal kiri, vertikal atas (sama dengan Quartz).
                 if raw.scroll_continuous {
                     // Kontinu: piksel halus dengan akumulator sisa.
                     let dx = scroll_from_points(&mut self.scroll_rem.0, raw.point_dx, PX);
@@ -542,20 +576,43 @@ impl Decoder {
     /// nyata yang menjadi `Down`/`Up` (duplikat dibuang, event yang terlewat disinkronkan).
     /// Tuts yang menjadi sebab event dilaporkan lebih dulu. CapsLock/Fn tak dipetakan.
     fn flags_changed(&mut self, raw: &Raw, out: &mut dyn FnMut(Out)) {
-        let first = MOD_KEYS.iter().position(|&(code, _)| code == raw.keycode);
+        let mods = keymap::MODIFIERS;
+        let first = if raw.kind == 12 {
+            keymap::usage_for(raw.keycode)
+                .filter(|&usage| keymap::is_modifier(usage))
+                .map(|usage| usize::from(usage - 0xe0))
+        } else {
+            None
+        };
+        let mut reported = raw.flags;
+        for left in 0..4 {
+            let right = left + 4;
+            let (group, left_bit) = mods[left];
+            let (_, right_bit) = mods[right];
+            let sides = left_bit | right_bit;
+            if raw.flags & group != 0 && raw.flags & sides == 0 {
+                let held = self.held_mods & sides;
+                // Sistem bisa melaporkan bit umum saja. Pakai sisi dari tuts penyebab atau
+                // keadaan sebelumnya agar pintasan tetap menerima modifier sebelum hurufnya.
+                let inferred = match first.filter(|&i| i == left || i == right) {
+                    Some(i) if held != mods[i].1 => held ^ mods[i].1,
+                    _ if held != 0 => held,
+                    _ => left_bit,
+                };
+                reported |= inferred;
+            }
+        }
         let order = first
             .into_iter()
-            .chain((0..MOD_KEYS.len()).filter(|&i| Some(i) != first));
+            .chain((0..mods.len()).filter(|&i| Some(i) != first));
         for i in order {
-            let (code, bit) = MOD_KEYS[i];
-            let now_down = raw.flags & bit != 0;
+            let (_, bit) = mods[i];
+            let now_down = reported & bit != 0;
             if now_down == (self.held_mods & bit != 0) {
                 continue;
             }
             self.held_mods ^= bit;
-            let Some(usage) = keymap::usage_for(code) else {
-                continue;
-            };
+            let usage = 0xe0 + i as u16;
             out(Out::Input(if now_down {
                 Input::Down(Ctl::Key(usage))
             } else {
@@ -733,6 +790,8 @@ struct Shared {
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
     mode: Mutex<CaptureMode>,
     cancel: AtomicBool,
+    /// CFRunLoop milik utas capture agar `shutdown`/`set_mode` bisa membangunkannya seketika.
+    runloop: Mutex<Option<usize>>,
 }
 
 impl Shared {
@@ -741,7 +800,14 @@ impl Shared {
             state: Mutex::new(ChordState::new()),
             mode: Mutex::new(CaptureMode::Observe),
             cancel: AtomicBool::new(false),
+            runloop: Mutex::new(None),
         })
+    }
+
+    fn wake(&self) {
+        if let Some(rl) = *lock(&self.runloop) {
+            unsafe { CFRunLoopStop(rl as Ref) };
+        }
     }
 }
 
@@ -781,6 +847,12 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     let Some(raw) = raw_from(
         kind,
         |n| unsafe { CGEventGetIntegerValueField(event, n) },
+        unsafe {
+            (
+                CGEventGetDoubleValueField(event, F_DX),
+                CGEventGetDoubleValueField(event, F_DY),
+            )
+        },
         unsafe { CGEventGetFlags(event) },
         loc.x,
         loc.y,
@@ -788,7 +860,7 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
         return event;
     };
     if !cb.suppress && matches!(kind, 10 | 11) {
-        // Tap ekor chord (K-3): hanya auto-repeat/Up tuts chord ditelan, sisanya lewat.
+        // Tap ekor chord: hanya auto-repeat/Up tuts chord ditelan, sisanya lewat.
         return if cb.decoder.tail_swallows(kind, raw.keycode, at) {
             std::ptr::null_mut()
         } else {
@@ -831,7 +903,7 @@ struct Tap {
 
 impl Tap {
     /// `active`: tap aktif (menjatuhkan event) + keyboard penuh; selain itu listen-only
-    /// tanpa keyboard. Tap ekor chord (K-3) juga `active` tetapi dengan `Cb.suppress` salah,
+    /// tanpa keyboard. Tap ekor chord juga `active` tetapi dengan `Cb.suppress` salah,
     /// sehingga hanya `Decoder::tail_swallows` yang menjatuhkan event. Belum mengubah `Cb` (lihat `Engine::swap`).
     fn install(cb: *mut Cb, active: bool) -> io::Result<Tap> {
         let kinds: &[u32] = if active {
@@ -841,7 +913,21 @@ impl Tap {
         };
         let mask = kinds.iter().fold(0u64, |m, k| m | (1u64 << k));
         unsafe {
-            let port = CGEventTapCreate(1, 0, u32::from(!active), mask, callback, cb.cast());
+            const HID_TAP: u32 = 0;
+            const SESSION_TAP: u32 = 1;
+            // Tangkap pintasan sistem sedini mungkin. Beberapa konfigurasi izin hanya
+            // menyediakan tap sesi untuk aplikasi yang berjalan tanpa hak administrator.
+            let create = |location| {
+                CGEventTapCreate(location, 0, u32::from(!active), mask, callback, cb.cast())
+            };
+            let mut port = if active {
+                create(HID_TAP)
+            } else {
+                std::ptr::null_mut()
+            };
+            if port.is_null() {
+                port = create(SESSION_TAP);
+            }
             if port.is_null() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
@@ -882,8 +968,11 @@ impl Drop for Tap {
     }
 }
 
-/// Perintah ke utas capture: mode yang diminta dan kanal jawaban.
-type Cmd = (CaptureMode, mpsc::Sender<io::Result<()>>);
+/// Perintah ke utas capture untuk mengganti mode atau posisi parkir.
+enum Cmd {
+    Mode(CaptureMode, mpsc::Sender<io::Result<()>>),
+    Park(i32, i32),
+}
 
 enum Outcome {
     /// `stop`/`Drop`/konsumen hilang.
@@ -899,6 +988,7 @@ struct Engine {
     cb: *mut Cb,
     tap: Option<Tap>,
     cursor: Option<CursorGuard>,
+    cursor_anchor: Option<(f64, f64)>,
     machine: Machine,
     /// Tap yang berlaku adalah tap ekor chord (aktif, menelan tuts chord saja).
     tail: bool,
@@ -926,14 +1016,16 @@ impl Engine {
     /// Tidak memasang tap pengganti.
     fn restore_local(&mut self) {
         self.cursor.take();
+        self.cursor_anchor = None;
         self.tap.take();
         self.tail = false;
         let cb = self.cb();
         cb.suppress = false;
         cb.decoder.end_swallow();
+        cb.decoder.scroll_rem = (0, 0);
     }
 
-    /// Sesudah chord (K-3): pertahankan penelanan auto-repeat/Up tuts chord lewat tap ekor
+    /// Sesudah chord: pertahankan penelanan auto-repeat/Up tuts chord lewat tap ekor
     /// sampai `Up` terlihat atau `CHORD_TAIL` lewat. Gagal-terbuka: bila tap ekor tak bisa
     /// dipasang, jatuh ke `Observe` biasa.
     fn restore_tail(&mut self, now: Instant) -> io::Result<()> {
@@ -972,12 +1064,19 @@ impl Engine {
             accessibility_trusted(),
             can_listen(),
         )?;
+        let anchor = cursor::position()?;
         let tap = Tap::install(self.cb, true)?;
-        let cursor = CursorGuard::freeze()?; // galat: `tap` baru dilepas, Observe utuh
+        let cursor = CursorGuard::freeze().ok();
+        // Quartz bisa mengabaikan disosiasi kursor aplikasi latar. Jaga posisi aslinya
+        // lewat warp tanpa membuat event baru, dengan delta fisik tetap mengalir ke tujuan.
+        unsafe { CGSetLocalEventsSuppressionInterval(0.0) };
         self.swap(tap, true);
         self.tail = false;
-        self.cursor = Some(cursor);
-        self.cb().decoder.end_swallow();
+        self.cursor = cursor;
+        self.cursor_anchor = Some(anchor);
+        let cb = self.cb();
+        cb.decoder.end_swallow();
+        cb.decoder.scroll_rem = (0, 0);
         self.machine.set_suppress(now);
         self.sync_mode();
         Ok(())
@@ -1061,7 +1160,16 @@ impl Engine {
                     return Outcome::Lost;
                 }
             }
-            while let Ok((mode, ack)) = cmds.try_recv() {
+            while let Ok(cmd) = cmds.try_recv() {
+                let (mode, ack) = match cmd {
+                    Cmd::Mode(mode, ack) => (mode, ack),
+                    Cmd::Park(x, y) => {
+                        if let Some(anchor) = &mut self.cursor_anchor {
+                            *anchor = (f64::from(x), f64::from(y));
+                        }
+                        continue;
+                    }
+                };
                 let fatal = apply_cmd(mode, &ack, |m| match m {
                     CaptureMode::Suppress => self.enter_suppress(now),
                     CaptureMode::Observe => self.enter_observe(),
@@ -1081,6 +1189,13 @@ impl Engine {
             if let Some(why) = self.machine.tick(now, secure, stalled, watchdog) {
                 if !self.demote(why) {
                     return Outcome::Lost;
+                }
+            }
+            if let Some((x, y)) = self.cursor_anchor {
+                if cursor::position()
+                    .is_ok_and(|(px, py)| (px - x).abs() >= 1.0 || (py - y).abs() >= 1.0)
+                {
+                    let _ = cursor::warp_cursor(x, y);
                 }
             }
             if now.saturating_duration_since(last_slow) >= Duration::from_millis(250) {
@@ -1124,7 +1239,7 @@ fn apply_cmd(
     let mut fatal = mode == CaptureMode::Observe && r.is_err();
     if reply_lost_suppress(mode, r, ack) {
         // Pemanggil sudah menyerah (timeout) padahal Suppress berhasil: engine
-        // mengira masih lokal. Gagal-terbuka (D-20): langsung kembali ke Observe.
+        // mengira masih lokal. Gagal-terbuka: langsung kembali ke Observe.
         fatal = enter(CaptureMode::Observe).is_err();
     }
     fatal
@@ -1150,6 +1265,7 @@ fn run(
         cb,
         tap: None,
         cursor: None,
+        cursor_anchor: None,
         machine: Machine::new(),
         tail: false,
     };
@@ -1161,7 +1277,9 @@ fn run(
         }
     }
     let _ = ready.send(Ok(()));
+    *lock(&engine.shared.runloop) = Some(unsafe { CFRunLoopGetCurrent() } as usize);
     let outcome = engine.serve(&cmds);
+    *lock(&engine.shared.runloop) = None;
     engine.restore_local();
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if matches!(outcome, Outcome::Lost) {
@@ -1182,7 +1300,7 @@ pub struct Source {
 }
 
 impl Source {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Tidak memeriksa izin dan tidak memasang tap
+    /// KONSTRUKTOR BEKU. Tidak memeriksa izin dan tidak memasang tap
     /// (itu terjadi di `start`).
     pub fn new() -> io::Result<Source> {
         Ok(Source { _private: () })
@@ -1246,6 +1364,7 @@ impl Control {
 
     fn shutdown(&self) {
         self.shared.cancel.store(true, Ordering::Release);
+        self.shared.wake();
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
         }
@@ -1280,9 +1399,10 @@ impl CaptureControl for Control {
             )),
         };
         let (ack_tx, ack_rx) = mpsc::channel();
-        if lock(&self.cmds).send((mode, ack_tx)).is_err() {
+        if lock(&self.cmds).send(Cmd::Mode(mode, ack_tx)).is_err() {
             return gone();
         }
+        self.shared.wake();
         match ack_rx.recv_timeout(ACK_TIMEOUT) {
             Ok(r) => r,
             Err(RecvTimeoutError::Disconnected) => gone(),
@@ -1292,7 +1412,8 @@ impl CaptureControl for Control {
                     // engine mengira lokal. Antrekan Observe (diproses sesudahnya), tanpa
                     // menunggu jawaban.
                     let (t, _) = mpsc::channel();
-                    let _ = lock(&self.cmds).send((CaptureMode::Observe, t));
+                    let _ = lock(&self.cmds).send(Cmd::Mode(CaptureMode::Observe, t));
+                    self.shared.wake();
                 }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
@@ -1337,9 +1458,10 @@ impl CaptureControl for Control {
     }
 
     fn park_cursor(&self, x: i32, y: i32) -> io::Result<()> {
-        if self.mode() == CaptureMode::Suppress {
-            self.warp(x, y)?;
-        }
+        lock(&self.cmds)
+            .send(Cmd::Park(x, y))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "capture sudah berhenti"))?;
+        self.shared.wake();
         Ok(())
     }
 
@@ -1401,7 +1523,7 @@ pub(crate) fn simulate(mode: CaptureMode, chord: &Chord, events: &[FakeEvent]) -
                 .find(|(k, _)| *k == n)
                 .map_or(0, |&(_, v)| v)
         };
-        let Some(raw) = raw_from(ev.kind, field, ev.flags, ev.x, ev.y) else {
+        let Some(raw) = raw_from(ev.kind, field, (0.0, 0.0), ev.flags, ev.x, ev.y) else {
             continue;
         };
         dec.decode(chord, suppress, &raw, &mut |o| match o {
@@ -1456,7 +1578,7 @@ mod input_tests {
             run_decode(raw, &c, true, &mut dec),
             vec![Out::Input(Input::Down(Ctl::Button(3)))]
         );
-        for extra in [3, 4, 31, -1] {
+        for extra in [5, 31, -1] {
             raw.button_number = extra;
             assert!(run_decode(raw, &c, true, &mut dec).is_empty());
             raw.kind = 26;
@@ -1499,6 +1621,15 @@ mod input_tests {
                 Out::Pointer(10, 20)
             ]
         );
+        let edge = Raw {
+            x: -0.25,
+            y: 799.75,
+            ..mv
+        };
+        assert_eq!(
+            run_decode(edge, &c, false, &mut Decoder::default()).last(),
+            Some(&Out::Pointer(-1, 799))
+        );
         assert_eq!(
             run_decode(mv, &c, true, &mut Decoder::default()),
             vec![Out::Input(Input::Motion { dx: 3, dy: -2 })]
@@ -1528,21 +1659,22 @@ mod input_tests {
     }
 
     #[test]
-    fn input_fractional_pointer_stays_in_half_open_display_bounds() {
+    fn input_pointer_stays_inside_the_monitor_at_fractional_edges() {
         let chord = Chord::default();
-        // Sudut kanan bawah pada layar dengan origin (0, 0) dan layar di kiri/atasnya.
-        for ((x, y), (want_x, want_y)) in [
-            ((1919.75, 1079.5), (1919, 1079)),
-            ((-0.25, -0.25), (-1, -1)),
-        ] {
-            let mv = Raw {
+        let mut decoder = Decoder::default();
+        for (x, y, cell) in [(1439.75, 899.75, (1439, 899)), (-0.25, -0.25, (-1, -1))] {
+            let motion = Raw {
                 kind: 5,
+                dx: 1,
+                dy: 1,
                 x,
                 y,
                 ..Raw::default()
             };
-            let got = run_decode(mv, &chord, false, &mut Decoder::default());
-            assert_eq!(got.last(), Some(&Out::Pointer(want_x, want_y)));
+            assert_eq!(
+                run_decode(motion, &chord, false, &mut decoder).last(),
+                Some(&Out::Pointer(cell.0, cell.1))
+            );
         }
     }
 
@@ -1622,13 +1754,13 @@ mod input_tests {
             step(61, 0x2000 | 0x10 | 0x40),
             vec![Out::Input(Input::Down(Ctl::Key(0xe6)))]
         );
-        // Event yang terlewat disinkronkan: tuts penyebab dulu, sisanya menurut urutan MOD_KEYS.
+        // Event yang terlewat disinkronkan: tuts penyebab dulu, sisanya menurut urutan HID.
         assert_eq!(
             step(54, 0),
             vec![
                 Out::Input(Input::Up(Ctl::Key(0xe7))),
-                Out::Input(Input::Up(Ctl::Key(0xe6))),
                 Out::Input(Input::Up(Ctl::Key(0xe4))),
+                Out::Input(Input::Up(Ctl::Key(0xe6))),
             ]
         );
     }
@@ -1642,6 +1774,29 @@ mod input_tests {
         assert!(run_decode(flags_ev(63, 1 << 23), &c, false, &mut dec).is_empty());
         assert!(run_decode(flags_ev(9999, 0), &c, false, &mut dec).is_empty());
         assert_eq!(dec.held_mods, 0);
+    }
+
+    #[test]
+    fn input_screenshot_shortcut_recovers_modifier_flags_before_key() {
+        let mut decoder = Decoder::default();
+        let chord = Chord::default();
+        assert_eq!(
+            run_decode(flags_ev(60, keymap::FLAG_SHIFT), &chord, true, &mut decoder),
+            vec![Out::Input(Input::Down(Ctl::Key(0xe5)))]
+        );
+        // A Command flagsChanged event was missed. The key event carries the aggregate flags.
+        assert_eq!(
+            run_decode(
+                key(10, 21, keymap::FLAG_SHIFT | keymap::FLAG_META),
+                &chord,
+                true,
+                &mut decoder,
+            ),
+            vec![
+                Out::Input(Input::Down(Ctl::Key(0xe3))),
+                Out::Input(Input::Down(Ctl::Key(0x21))),
+            ]
+        );
     }
 
     #[test]
@@ -1669,8 +1824,8 @@ mod input_tests {
         );
         for flags in [CHORD_FLAGS | keymap::FLAG_META, keymap::FLAG_CTRL] {
             let out = run_decode(key(10, 53, flags), &c, true, &mut dec);
-            assert_eq!(out.len(), 1);
-            assert_ne!(out, vec![Out::Chord]);
+            assert!(!out.contains(&Out::Chord));
+            assert_eq!(out.last(), Some(&Out::Input(Input::Down(Ctl::Key(0x29)))));
         }
         // Chord kustom (Cmd+Q) menggantikan bawaan.
         let custom = Chord {
@@ -1855,7 +2010,7 @@ mod input_tests {
         assert_eq!(kinds, ["down", "motion4,6", "chord", "up"]);
     }
 
-    /// K-10: `spill` (antrean penuh lalu event esensial) membangun ulang Scroll/Pointer
+    /// `spill` (antrean penuh lalu event esensial) membangun ulang Scroll/Pointer
     /// gabungan; komponen x/y dan dx/dy tidak boleh tertukar dan urutan terjaga.
     #[test]
     fn input_spill_rebuilds_scroll_and_pointer_in_order() {
@@ -2000,7 +2155,9 @@ mod input_tests {
         let (tx, rx) = mpsc::channel::<Cmd>();
         *lock(&ctl.cmds) = tx;
         let worker = std::thread::spawn(move || {
-            let (mode, ack) = rx.recv().unwrap();
+            let Cmd::Mode(mode, ack) = rx.recv().unwrap() else {
+                panic!("perintah set_mode diharapkan");
+            };
             assert_eq!(mode, CaptureMode::Suppress);
             let _ = ack.send(Err(io::Error::new(ErrorKind::WouldBlock, "secure")));
         });
@@ -2052,7 +2209,7 @@ mod input_tests {
             (96, 9),
             (97, 10),
         ];
-        let raw = raw_from(22, fields(&list), 0x77, 1.5, 2.5).unwrap();
+        let raw = raw_from(22, fields(&list), (0.0, 0.0), 0x77, 1.5, 2.5).unwrap();
         assert_eq!(
             (raw.kind, raw.keycode, raw.autorepeat, raw.button_number),
             (22, 53, 1, 2)
@@ -2064,7 +2221,7 @@ mod input_tests {
         assert!(raw.scroll_continuous);
         assert_eq!((raw.flags, raw.x, raw.y), (0x77, 1.5, 2.5));
         assert!(
-            !raw_from(22, fields(&[]), 0, 0.0, 0.0)
+            !raw_from(22, fields(&[]), (0.0, 0.0), 0, 0.0, 0.0)
                 .unwrap()
                 .scroll_continuous
         );
@@ -2072,8 +2229,8 @@ mod input_tests {
 
     #[test]
     fn input_raw_from_drops_tagged_events() {
-        assert!(raw_from(5, fields(&[(42, TAG)]), 0, 0.0, 0.0).is_none());
-        assert!(raw_from(5, fields(&[(42, TAG ^ 1)]), 0, 0.0, 0.0).is_some());
+        assert!(raw_from(5, fields(&[(42, TAG)]), (0.0, 0.0), 0, 0.0, 0.0).is_none());
+        assert!(raw_from(5, fields(&[(42, TAG ^ 1)]), (0.0, 0.0), 0, 0.0, 0.0).is_some());
     }
 
     fn scroll_ev(cont: bool, line: (i64, i64), point: (i64, i64)) -> Raw {
@@ -2172,14 +2329,19 @@ mod input_tests {
                 "tombol {button}"
             );
         }
-        // Down/Up tombol ekstra tetap diabaikan.
-        for kind in [25, 26] {
+        for (kind, input) in [
+            (25, Input::Down(Ctl::Button(4))),
+            (26, Input::Up(Ctl::Button(4))),
+        ] {
             let ev = Raw {
                 kind,
                 button_number: 3,
                 ..Raw::default()
             };
-            assert!(run_decode(ev, &c, true, &mut Decoder::default()).is_empty());
+            assert_eq!(
+                run_decode(ev, &c, true, &mut Decoder::default()),
+                vec![Out::Input(input)]
+            );
         }
     }
 
@@ -2193,8 +2355,13 @@ mod input_tests {
             ctl.set_mode(CaptureMode::Suppress).unwrap_err().kind(),
             ErrorKind::TimedOut
         );
-        let modes: Vec<CaptureMode> = rx.try_iter().map(|(m, _)| m).collect();
-        assert_eq!(modes, vec![CaptureMode::Suppress, CaptureMode::Observe]);
+        assert!(matches!(
+            rx.try_iter().collect::<Vec<_>>().as_slice(),
+            [
+                Cmd::Mode(CaptureMode::Suppress, _),
+                Cmd::Mode(CaptureMode::Observe, _)
+            ]
+        ));
     }
 
     #[test]
@@ -2255,7 +2422,7 @@ mod input_tests {
     }
 
     fn tail_decoder(now: Instant) -> Decoder {
-        // Keadaan tepat setelah chord Escape terdeteksi di Suppress, lalu turun (K-3).
+        // Keadaan tepat setelah chord Escape terdeteksi di Suppress, lalu turun.
         let mut dec = Decoder::default();
         let c = Chord::default();
         assert_eq!(

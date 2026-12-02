@@ -1,6 +1,6 @@
-//! Perintah peer (K-5): peer_connect, peer_disconnect, peer_forget, peer_set_perms, peer_set_options.
+//! Perintah peer: peer_connect, peer_disconnect, peer_forget, peer_set_perms, peer_set_options.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:

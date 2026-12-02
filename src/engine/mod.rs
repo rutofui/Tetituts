@@ -1,4 +1,4 @@
-//! Aktor engine (K-4) mengoordinasikan koneksi, pemasangan, kendali, dan
+//! Aktor engine mengoordinasikan koneksi, pemasangan, kendali, dan
 //! penemuan perangkat. Antarmuka perintah dan event ada di [`api`].
 //!
 //! # Model thread dan aliran event
@@ -38,7 +38,7 @@
 //! `net.rs`: soket, `RouteBook`, penemuan, link pairing.
 //!
 //! Entri `peers.json` yang rusak dibuang satu per satu dengan `Notice` (K30-21).
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code)] // bidang payload yang hanya dibaca lewat Debug
 
 pub mod api;
 pub mod control;
@@ -47,16 +47,17 @@ pub mod sharing;
 
 use crate::broadcast::Mode;
 use crate::identity::Identity;
-use crate::layout_doc::{route_views, LayoutDoc};
+use crate::layout_doc::{route_views, LayoutDoc, LayoutSyncMeta};
+use crate::layout_sync;
 use crate::link::{Mux, MuxConfig, MuxHandle};
 use crate::ports::{
     Adapters, ClipCaps, ClipboardBackend, MonitorProvider, OsPermissions, PermState, PermStatus,
-    PowerHint, SessionEvent, SinkCaps, SourceCaps, StopReason,
+    PowerHint, SessionEvent, SessionWatch, SinkCaps, SourceCaps, StopReason,
 };
 use crate::proto::{
     ByeReason, Caps, DenyReason, DeviceId, EndReason, FocusView, LeasePurpose, Message,
     MonitorInfo, OfferId, Os, RosterEntry, RouteClass, MAX_LABEL_BYTES, MAX_MONITORS,
-    MAX_NAME_BYTES, MAX_ROSTER,
+    MAX_MONITOR_ID_BYTES, MAX_NAME_BYTES, MAX_ROSTER,
 };
 use crate::routes::{RouteTarget, MAX_MANUAL_TARGETS, REMEMBERED_PREFIX};
 use crate::session::{
@@ -114,7 +115,7 @@ pub(crate) mod notice {
     pub const IDENTIFY: &str = "identify";
     /// Saluran kendali macet (Overflow) sehingga lease diakhiri.
     pub const LINK_STALLED: &str = "tautan_macet";
-    /// Alamat Manual peer sudah penuh (8); alamat baru tidak ditambahkan (WS-53).
+    /// Alamat Manual peer sudah penuh (8); alamat baru tidak ditambahkan.
     pub const MANUAL_FULL: &str = "alamat_manual_penuh";
 }
 
@@ -124,7 +125,7 @@ pub(crate) mod err {
     pub const OFFLINE: &str = "peer_offline";
     /// Pendengar gagal diikat.
     pub const LISTEN: &str = "listen_gagal";
-    /// Alamat Manual ke-9 untuk satu peer ditolak (WS-53; kode K-4).
+    /// Alamat Manual ke-9 untuk satu peer ditolak (kode K-4).
     pub const MANUAL_FULL: &str = super::api::codes::MANUAL_FULL;
 }
 
@@ -175,9 +176,11 @@ impl EngineClock for SystemClock {
 }
 
 /// Epoch jam dinding tiruan untuk `ManualClock` (jam manual tidak punya jam dinding).
+#[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub const MANUAL_CLOCK_EPOCH_MS: u64 = 1_800_000_000_000;
 
+#[cfg(any(test, feature = "testkit"))]
 impl EngineClock for crate::testkit::ManualClock {
     fn now(&self) -> Instant {
         crate::testkit::ManualClock::now(self)
@@ -198,7 +201,7 @@ impl EngineClock for crate::testkit::ManualClock {
 pub struct EngineEnv {
     pub clock: Arc<dyn EngineClock>,
     pub net: NetTuning,
-    /// Ganti kait berbagi (tes merekam panggilan kait; WS-31 mengganti `NoopHooks`).
+    /// Ganti kait berbagi (tes merekam panggilan kait).
     pub hooks: Option<Box<dyn SharingHooks>>,
     /// Jeda grant setelah `TakeOver` (`control::TAKEOVER_PAUSE`).
     pub takeover_pause: Duration,
@@ -215,7 +218,7 @@ impl Default for EngineEnv {
     }
 }
 
-/// Menjalankan engine (K-4). Lihat [`start_with`].
+/// Menjalankan engine. Lihat [`start_with`].
 pub fn start(
     cfg: EngineConfig,
     identity: Identity,
@@ -379,6 +382,7 @@ fn build(
 
     let mut local_monitors = monitors.monitors().unwrap_or_default();
     local_monitors.truncate(MAX_MONITORS);
+    clamp_monitor_ids(&mut local_monitors);
 
     #[cfg(feature = "dev-hooks")]
     let (watchdog, latency) = (
@@ -404,25 +408,23 @@ fn build(
     })?;
 
     let gate = PairAcceptGate::default();
-    let advert_name = if cfg.profile.is_empty() || cfg.profile == "default" {
-        settings.name.clone()
-    } else {
-        format!("{} ({})", settings.name, cfg.profile)
-    };
+    let advert_name = advert_name(&settings.name, &cfg.profile);
     let backoff_cfg = env.net.backoff;
+    let net_tuning = env.net;
     let mut net = Net::new(NetInit {
         identity: identity.clone(),
         trust: trust.clone(),
         gate: gate.clone(),
         advert_name,
         own_id8: crate::discovery::id8_of(&id),
-        tuning: env.net,
+        tuning: net_tuning.clone(),
         ev: ev.clone(),
     });
     if let Some(b) = ble {
         net.attach_ble(b);
     }
-    let pairing = PairingFlow::new(&identity, settings.name.clone(), gate.clone());
+    let mut pairing = PairingFlow::new(&identity, settings.name.clone(), gate.clone());
+    pairing.set_tuning(&net_tuning);
 
     // Entri peer hidup dari trust; alamat tersimpan ke RouteBook.
     let now = clock.now();
@@ -453,7 +455,7 @@ fn build(
 
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let os_status = permissions.status();
-    // T1: produksi memasang kait berbagi WS-31 (tes tetap boleh mengganti lewat env).
+    // T1: produksi memasang kait berbagi (tes tetap boleh mengganti lewat env).
     let sharing = true;
     let hooks = env
         .hooks
@@ -477,6 +479,7 @@ fn build(
         ctl,
         clipboard,
         monitors,
+        _session: session,
         permissions,
         power,
         power_guard: None,
@@ -622,7 +625,7 @@ impl SessionHost for Wiring {
 
 // ------------------------------------------------------------------ snapshot <= 10 Hz
 
-/// Selang minimum antar `EngineEvent::State` (K-4: <= 10 Hz).
+/// Selang minimum antar `EngineEvent::State` (<= 10 Hz).
 pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Penahan laju snapshot: tandai kotor di tiap perubahan, terbitkan paling cepat
@@ -660,14 +663,14 @@ impl SnapshotGate {
 
 // ------------------------------------------------------------------ state aktor
 
-/// Keadaan dial kendali satu peer (hanya bila `settings.controller`, D-06).
+/// Keadaan dial sesi satu peer tepercaya.
 pub(crate) struct DialState {
     pub backoff: Backoff,
     /// Ada pekerja dial berjalan.
     pub inflight: bool,
     /// `Connect` eksplisit menunggu giliran (melewati backoff sekali).
     pub forced: bool,
-    /// `Disconnect` eksplisit: jangan dial otomatis sampai `Connect` berikut.
+    /// `Disconnect` eksplisit: tahan sesi sampai pengguna menyambungkannya kembali.
     pub hold: bool,
 }
 
@@ -689,6 +692,9 @@ pub(crate) struct LiveSession {
     pub pump: Option<JoinHandle<()>>,
     /// `Hello.caps` yang KITA kirim di sesi ini (K30-43: sambung ulang bila berubah).
     pub sent_caps: Caps,
+    pub sent_controller: bool,
+    /// Peringkat `LayoutSync` terakhir yang dikirim pada sesi ini (hindari loop/duplikat).
+    pub layout_sent: Option<layout_sync::LayoutRank>,
 }
 
 /// Satu peer tepercaya (state hidup; data tetap ada di `TrustStore`).
@@ -699,7 +705,7 @@ pub(crate) struct PeerEntry {
     /// `Hello` terakhir (tampilan caps/monitor/label tetap ada saat offline).
     pub last_hello: Option<HelloInfo>,
     pub last_error: Option<String>,
-    /// Sejak kapan entri `pending` (D-08: kedaluwarsa 10 menit, waktu `EngineClock`).
+    /// Sejak kapan entri `pending` (kedaluwarsa 10 menit, waktu `EngineClock`).
     pub pending_since: Option<Instant>,
     /// `Roster` terakhir yang kita kirim ke peer ini (hub; hindari kiriman ganda).
     pub roster_sent: Option<Vec<RosterView>>,
@@ -709,9 +715,10 @@ pub(crate) struct PeerEntry {
 pub(crate) struct BroadcastInfo {
     pub members: Vec<(DeviceId, u16)>,
     pub mode: Mode,
+    pub evicted: Vec<DeviceId>,
 }
 
-/// Kedaluwarsa entri `pending` (D-08).
+/// Kedaluwarsa entri `pending`.
 pub(crate) const PENDING_TTL: Duration = Duration::from_secs(600);
 /// Selang polling `OsPermissions::status` untuk `AppState.os_permissions`.
 pub(crate) const OS_PERM_POLL: Duration = Duration::from_secs(2);
@@ -741,9 +748,10 @@ pub(crate) struct Core {
     pub ctl: Control,
     pub clipboard: Box<dyn ClipboardBackend>,
     pub monitors: Box<dyn MonitorProvider>,
+    pub _session: Box<dyn SessionWatch>,
     pub permissions: Box<dyn OsPermissions>,
     pub power: Box<dyn PowerHint>,
-    /// Penjaga aktivitas OS (D-17): dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
+    /// Penjaga aktivitas OS: dipegang selagi ada sesi terbuka, lease masuk, atau mengendalikan.
     pub power_guard: Option<Box<dyn Send>>,
     pub local_monitors: Vec<crate::proto::MonitorInfo>,
     pub local_addresses: Vec<String>,
@@ -762,7 +770,7 @@ pub(crate) struct Core {
     pub jobs_tx: mpsc::Sender<Box<dyn Any + Send>>,
     pub jobs_rx: mpsc::Receiver<Box<dyn Any + Send>>,
     pub last_os_poll: Option<Instant>,
-    /// Probe Tailscale otomatis berikutnya (C-1); `None` = segera (saat start).
+    /// Probe Tailscale otomatis berikutnya; `None` = segera (saat start).
     pub ts_next: Option<Instant>,
     /// Probe berturut-turut yang tidak `Running` (backoff selang probe otomatis).
     pub ts_misses: u32,
@@ -794,34 +802,7 @@ pub(crate) struct Engine {
     pub rx: Receiver<Ev>,
 }
 
-/// Kait bawaan sampai WS-31: tidak melakukan apa-apa; koneksi data ditutup.
-pub(crate) struct NoopHooks;
-
-impl SharingHooks for NoopHooks {
-    fn on_message(&mut self, _cx: &mut HookCtx<'_>, _peer: DeviceId, _msg: &Message) {}
-    fn on_command(&mut self, _cx: &mut HookCtx<'_>, _cmd: &EngineCommand) {}
-    fn on_focus_changed(&mut self, _cx: &mut HookCtx<'_>, _old: FocusView, _new: FocusView) {}
-    fn on_target_lease_changed(
-        &mut self,
-        _cx: &mut HookCtx<'_>,
-        _active: Option<(DeviceId, LeasePurpose)>,
-    ) {
-    }
-    fn on_peer_gone(&mut self, _cx: &mut HookCtx<'_>, _peer: DeviceId) {}
-    fn on_data_connection(
-        &mut self,
-        _cx: &mut HookCtx<'_>,
-        _peer: DeviceId,
-        _offer: OfferId,
-        _conn: crate::transport::Connection,
-    ) {
-        // Drop menutup koneksi.
-    }
-    fn on_job(&mut self, _cx: &mut HookCtx<'_>, _job: Box<dyn Any + Send>) {}
-    fn tick(&mut self, _cx: &mut HookCtx<'_>, _now: Instant) {}
-}
-
-/// Sisi engine dari `HookCtx` (K-4). Meminjam `Core` selama satu panggilan kait.
+/// Sisi engine dari `HookCtx`. Meminjam `Core` selama satu panggilan kait.
 /// Aturan: `send` -> `LiveSession.mux.send_msg` (hanya sesi `exposed`; selain itu
 /// `Err(Closed)`); `data_dialer` `Some` HANYA bila `dialer_is_local` (predikat arah,
 /// B-1) -> `net.data_dialer`; `binding` = `mux.binding()`; `route_class` =
@@ -929,9 +910,31 @@ impl HookHost for HostView<'_> {
     fn now(&self) -> Instant {
         self.core.clock.now()
     }
+    fn close_peer(&mut self, peer: DeviceId) {
+        if let Some(live) = self.exposed(&peer) {
+            live.mux.close();
+        }
+    }
 }
 
 // ------------------------------------------------------------------ fungsi murni
+
+fn clamp_monitor_ids(list: &mut [MonitorInfo]) {
+    for m in list {
+        m.id = clamp_bytes(&m.id, MAX_MONITOR_ID_BYTES);
+    }
+}
+
+/// Nama iklan mDNS: nama perangkat, ditambah profil bila bukan bawaan, dipotong ke batas
+/// 63 byte nama instans DNS-SD (lebih panjang = iklan ditolak tanpa suara).
+fn advert_name(name: &str, profile: &str) -> String {
+    let full = if profile.is_empty() || profile == "default" {
+        name.to_owned()
+    } else {
+        format!("{name} ({profile})")
+    };
+    clamp_bytes(&full, 63)
+}
 
 /// Potong ke paling banyak `max` byte pada batas karakter.
 pub(crate) fn clamp_bytes(s: &str, max: usize) -> String {
@@ -976,11 +979,15 @@ pub(crate) fn compute_caps(
     if sharing {
         caps |= Caps::FILE_RECEIVE | Caps::FILE_SEND;
     }
+    if sink_usable(sink) || source.pointer_observe || source.barriers {
+        caps |= Caps::LAYOUT_SYNC;
+    }
     caps
 }
 
 /// Sisa umur `pending` (detik) berdasarkan `added_at` (detik epoch) dan jam dinding;
 /// dipakai saat start agar restart tidak memperpanjang 10 menit.
+#[cfg(test)]
 pub(crate) fn pending_age(added_at_secs: u64, now_secs: u64) -> Duration {
     Duration::from_secs(now_secs.saturating_sub(added_at_secs))
 }
@@ -1010,8 +1017,7 @@ pub(crate) fn focus_state(view: &FocusView, bc: Option<&BroadcastInfo>) -> Focus
                     .collect(),
             ),
             broadcast_mode: bc.map(|b| b.mode.into()),
-            // Pengisi evicted: WS-30 lanjutan/WS-40 (G3).
-            evicted: Vec::new(),
+            evicted: bc.map(|b| b.evicted.clone()).unwrap_or_default(),
         },
     }
 }
@@ -1239,7 +1245,7 @@ impl Engine {
                 d = min_opt(d, Some(s + PENDING_TTL));
             }
             any_live |= e.live.is_some();
-            if c.settings.controller && self.dial_candidate(e) {
+            if self.dial_candidate(e) {
                 let at = if e.dial.forced {
                     now
                 } else {
@@ -1260,11 +1266,12 @@ impl Engine {
             return false;
         }
         e.dial.forced
-            || self
-                .core
-                .trust
-                .get(&e.id)
-                .is_some_and(|p| p.options.auto_connect)
+            || self.core.net.has_control_route(e.id)
+                && self
+                    .core
+                    .trust
+                    .get(&e.id)
+                    .is_some_and(|p| p.options.auto_connect)
     }
 
     fn handle_ev(&mut self, ev: Ev) {
@@ -1409,7 +1416,7 @@ impl Engine {
             .peers
             .iter()
             .filter_map(|(id, e)| {
-                let live = e.live.as_ref().filter(|l| l.exposed)?;
+                e.live.as_ref().filter(|l| l.exposed)?;
                 Some((*id, e.last_hello.clone()?))
             })
             .collect()
@@ -1525,6 +1532,102 @@ impl Engine {
         });
     }
 
+    fn is_layout_sync_peer(&self, peer: DeviceId) -> bool {
+        let Some(e) = self.core.peers.get(&peer) else {
+            return false;
+        };
+        let exposed = e.live.as_ref().is_some_and(|l| l.exposed);
+        let Some(h) = e.last_hello.as_ref() else {
+            return false;
+        };
+        let has_cap = h.caps.contains(Caps::LAYOUT_SYNC);
+        let ctrl_perm = self
+            .core
+            .trust
+            .get(&peer)
+            .is_some_and(|tp| tp.perms.control)
+            || h.perms.control;
+        exposed && has_cap && ctrl_perm
+    }
+
+    fn send_layout_sync_to(&mut self, peer: DeviceId) {
+        if !self.is_layout_sync_peer(peer) {
+            return;
+        }
+        let rank = layout_sync::layout_rank(&self.core.layout, self.core.id);
+        if rank.tier == 0 {
+            return;
+        }
+        let already_sent = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .is_some_and(|l| l.layout_sent == Some(rank));
+        if already_sent {
+            return;
+        }
+        let msg = layout_sync::to_wire(&self.core.layout, self.core.id);
+        let sent_ok = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .is_some_and(|l| l.mux.send_msg(msg).is_ok());
+        if sent_ok {
+            if let Some(live) = self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut()) {
+                live.layout_sent = Some(rank);
+            }
+        }
+    }
+
+    fn broadcast_layout_sync(&mut self, exclude: Option<DeviceId>) {
+        let peers: Vec<DeviceId> = self.core.peers.keys().copied().collect();
+        for id in peers {
+            if exclude == Some(id) {
+                continue;
+            }
+            self.send_layout_sync_to(id);
+        }
+    }
+
+    fn reconcile_layout(&mut self, broadcast: bool) -> bool {
+        let (online, detected) = self.layout_inputs();
+        if online.is_empty() && self.core.layout.devices.is_empty() {
+            return false;
+        }
+        let Some(mut next) =
+            layout_sync::smart_reconcile(&self.core.layout, self.core.id, &online, &detected)
+        else {
+            return false;
+        };
+        let now_ms = self.core.clock.unix_ms();
+        let had_manual_devices = !self.core.layout.devices.is_empty()
+            && !self.core.layout.sync.as_ref().is_some_and(|s| s.auto);
+        let next_rev = self
+            .core
+            .layout
+            .sync
+            .as_ref()
+            .map_or(1, |s| s.revision.saturating_add(1).max(1));
+        next.sync = Some(LayoutSyncMeta {
+            revision: next_rev,
+            updated_at_ms: now_ms,
+            origin: self.core.id,
+            auto: !had_manual_devices,
+        });
+        if self.core.store.save_layout(&next).is_err() {
+            self.notice(notice::STORE_FAILED, "tata letak tidak dapat disimpan");
+        }
+        self.core.layout = next;
+        self.push_layout();
+        self.dirty();
+        if broadcast {
+            self.broadcast_layout_sync(None);
+        }
+        true
+    }
+
     fn push_peer_params(&mut self, peer: DeviceId) {
         let Some(e) = self.core.peers.get(&peer) else {
             return;
@@ -1632,7 +1735,7 @@ impl Engine {
         make_controller: bool,
     ) -> Result<Reply, EngineError> {
         let now = self.now();
-        // Alamat Manual ke-9 ditolak, bukan mengusir yang lama (WS-53): pairing
+        // Alamat Manual ke-9 ditolak, bukan mengusir yang lama: pairing
         // dibatalkan lewat jalur penolakan biasa lalu perintah ini gagal.
         let full = accept
             && match (
@@ -1664,7 +1767,6 @@ impl Engine {
     }
 
     fn cmd_connect(&mut self, peer: DeviceId) -> Result<Reply, EngineError> {
-        self.require_controller()?;
         self.require_peer(&peer)?;
         let e = self.entry_mut(peer);
         if e.live.is_none() {
@@ -1717,6 +1819,7 @@ impl Engine {
         self.core.net.forget(peer);
         self.core.peers.remove(&peer);
         self.core.outgoing.remove(&peer);
+        self.maybe_clear_target_roster();
         self.core.peers_dirty = true;
         self.push_layout();
         self.dirty();
@@ -1758,6 +1861,9 @@ impl Engine {
         }
         // T5: kait membaca ulang izin (peer tersambung maupun terputus).
         self.forward_to_hooks(&Cmd::SetPerms { peer, perms });
+        if !old.control && perms.control && !self.reconcile_layout(true) {
+            self.send_layout_sync_to(peer);
+        }
         // Roster tujuan memuat `files_receive` hub dari izin ini.
         self.core.peers_dirty = true;
         self.dirty();
@@ -1782,6 +1888,11 @@ impl Engine {
         if let Err(e) = self.persist_peers() {
             let _ = self.core.trust.update(&peer, |p| p.options = old);
             return Err(storage_err(&e));
+        }
+        if auto_connect && !old.auto_connect {
+            let e = self.entry_mut(peer);
+            e.dial.hold = false;
+            e.dial.backoff.reset();
         }
         self.push_peer_params(peer);
         self.dirty();
@@ -1815,13 +1926,22 @@ impl Engine {
         Ok(Reply::Done)
     }
 
-    fn cmd_apply_layout(&mut self, doc: LayoutDoc) -> Result<Reply, EngineError> {
+    fn cmd_apply_layout(&mut self, mut doc: LayoutDoc) -> Result<Reply, EngineError> {
+        let prev_rev = self.core.layout.sync.as_ref().map_or(0, |s| s.revision);
+        let doc_rev = doc.sync.as_ref().map_or(0, |s| s.revision);
+        doc.sync = Some(LayoutSyncMeta {
+            revision: prev_rev.max(doc_rev).saturating_add(1),
+            updated_at_ms: self.core.clock.unix_ms(),
+            origin: self.core.id,
+            auto: false,
+        });
         self.core
             .store
             .save_layout(&doc)
             .map_err(|e| storage_err(&e))?;
         self.core.layout = doc;
         self.push_layout();
+        self.broadcast_layout_sync(None);
         self.dirty();
         let v = self.layout_view(&self.core.layout);
         Ok(Reply::Layout {
@@ -1868,12 +1988,10 @@ impl Engine {
     }
 
     fn cmd_take_over(&mut self) -> Result<Reply, EngineError> {
-        if self.core.incoming.is_some() {
-            self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
-            self.tgt_cmd(TgtCmd::End {
-                why: EndReason::Takeover,
-            });
-        }
+        self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
+        self.tgt_cmd(TgtCmd::End {
+            why: EndReason::Takeover,
+        });
         Ok(Reply::Done)
     }
 
@@ -1892,6 +2010,7 @@ impl Engine {
         self.core.broadcast = Some(BroadcastInfo {
             members: members.clone(),
             mode,
+            evicted: Vec::new(),
         });
         self.ctl_cmd(CtlCmd::BroadcastStart { members, mode });
         self.dirty();
@@ -1904,7 +2023,9 @@ impl Engine {
     }
 
     fn cmd_browse_lan(&mut self, on: bool) -> Result<Reply, EngineError> {
-        self.core.net.browse_lan(on)?;
+        self.core
+            .net
+            .browse_lan(on || self.core.net.background_lan())?;
         self.dirty();
         Ok(Reply::Done)
     }
@@ -2025,6 +2146,8 @@ impl Engine {
         self.core.settings = new.clone();
         if new.name != old.name {
             self.core.pairing.set_name(new.name.clone());
+            let advert = advert_name(&new.name, &self.core.cfg.profile);
+            self.core.net.set_advert_name(advert);
         }
         let mut result = Ok(());
         if new.listening != old.listening || new.port != old.port {
@@ -2034,6 +2157,8 @@ impl Engine {
             self.ctl_cmd(CtlCmd::SetController(new.controller));
             if new.controller {
                 self.push_layout();
+            } else {
+                self.maybe_clear_target_roster();
             }
         }
         // Roster tujuan memuat nama hub dan label folder terima hub (`sync_rosters`); ia
@@ -2158,14 +2283,14 @@ impl Engine {
         if let Some(o) = &old {
             tp.options = o.options;
             tp.addresses = o.addresses.clone();
-            // C-7: pairing ulang peer yang sudah terkonfirmasi tidak turun ke `pending`
+            // pairing ulang peer yang sudah terkonfirmasi tidak turun ke `pending`
             // (dengan `added_at` lama entri itu langsung kedaluwarsa setelah restart).
             tp.pending &= o.pending;
             if !tp.pending {
                 tp.added_at = o.added_at;
             }
         }
-        // R-5: `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
+        // `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
         let routes_before = self.core.net.checkpoint_routes();
         if let (true, Some(target)) = (p.initiator, &p.dialed) {
             let have = self.core.net.persisted_addresses(id);
@@ -2186,7 +2311,7 @@ impl Engine {
         let pending = tp.pending;
         self.core.trust.insert(tp);
         // D-08 "disimpan atomik bersama entri kepercayaan": bila peran pengendali yang
-        // dipilih di dialog gagal disimpan, entri kepercayaan juga dibatalkan (C-7).
+        // dipilih di dialog gagal disimpan, entri kepercayaan juga dibatalkan.
         let mut peers_saved = false;
         let saved = self
             .persist_peers()
@@ -2220,21 +2345,21 @@ impl Engine {
             self.notice(notice::STORE_FAILED, "pairing tidak dapat disimpan");
             return Err(err);
         }
-        let controller = self.core.settings.controller;
+        self.core
+            .net
+            .refresh_lan_routes(id, &crate::discovery::id8_of(&id));
         let e = self.entry_mut(id);
         e.pending_since = pending.then_some(now);
         e.last_error = None;
         e.dial.hold = false;
-        if controller {
-            e.dial.forced = true;
-            e.dial.backoff.reset();
-        }
+        e.dial.forced = p.initiator && e.live.is_none();
+        e.dial.backoff.reset();
         self.core.peers_dirty = true;
         self.dirty();
         Ok(())
     }
 
-    /// Hapus entri `pending` (D-08): ditolak `unknown_ca` atau kedaluwarsa 10 menit.
+    /// Hapus entri `pending`: ditolak `unknown_ca` atau kedaluwarsa 10 menit.
     fn remove_pending(&mut self, peer: DeviceId, message: &str) {
         let Some(tp) = self.core.trust.get(&peer) else {
             return;
@@ -2291,6 +2416,9 @@ impl Engine {
                     notice::LISTEN_FAILED,
                     format!("pendengar gagal ({error:?}): {detail}"),
                 );
+                // Pendengar sudah berhenti: status harus jujur dan pengaktifan ulang harus
+                // mengikat ulang, bukan menganggap port lama masih hidup.
+                let _ = self.core.net.set_listening(false, 0);
                 self.dirty();
             }
             NetEvent::Incoming { conn, peer, remote } => self.on_incoming(conn, peer, remote),
@@ -2309,10 +2437,25 @@ impl Engine {
             }
             NetEvent::Lan(change) => {
                 let ids = self.trusted_id8();
-                self.core.net.apply_lan_change(change, &ids);
+                let peer = match &change {
+                    crate::discovery::DiscoveryChange::Upsert(found) => {
+                        found.id8.as_ref().and_then(|id| ids.get(id)).copied()
+                    }
+                    crate::discovery::DiscoveryChange::Removed(_) => None,
+                };
+                if self.core.net.apply_lan_change(change, &ids) {
+                    if let Some(e) = peer.and_then(|id| self.core.peers.get_mut(&id)) {
+                        e.dial.backoff.reset();
+                    }
+                    self.dirty();
+                }
+            }
+            NetEvent::LanStopped(_) => {
+                // Langganan mDNS berakhir: bersihkan agar `BrowseLan(true)` berikutnya
+                // memulai ulang alih-alih dianggap masih berjalan.
+                let _ = self.core.net.browse_lan(false);
                 self.dirty();
             }
-            NetEvent::LanStopped(_) => self.dirty(),
             NetEvent::Tailscale(status) => {
                 self.core.ts_misses = if status.state == api::TailscaleState::Running {
                     0
@@ -2347,7 +2490,7 @@ impl Engine {
         }
     }
 
-    /// Putusan duplikat D-06 untuk koneksi baru. `true` = koneksi baru dipertahankan
+    /// Putusan duplikat untuk koneksi baru. `true` = koneksi baru dipertahankan
     /// (yang lama sudah ditutup); `false` = koneksi baru harus ditolak.
     fn resolve_duplicate(&mut self, peer: DeviceId, new_dialer_is_local: bool) -> bool {
         let Some(existing) = self
@@ -2387,7 +2530,10 @@ impl Engine {
             self.core.net.reject_incoming(conn, ByeReason::Revoked);
             return;
         }
-        self.entry_mut(peer);
+        if self.entry_mut(peer).dial.hold {
+            self.core.net.reject_incoming(conn, ByeReason::Shutdown);
+            return;
+        }
         if !self.resolve_duplicate(peer, false) {
             self.core.net.reject_incoming(conn, ByeReason::Duplicate);
             return;
@@ -2403,14 +2549,16 @@ impl Engine {
         first: Message,
         remote: Option<SocketAddr>,
     ) {
-        let now = self.now();
-        {
-            let e = self.entry_mut(peer);
-            e.dial.inflight = false;
-            e.dial.forced = false;
-        }
         if !self.core.trust.contains(&peer) {
             return; // dicabut selama dial: `conn` dijatuhkan.
+        }
+        let now = self.now();
+        let e = self.entry_mut(peer);
+        e.dial.inflight = false;
+        e.dial.forced = false;
+        if e.dial.hold {
+            self.core.net.reject_incoming(conn, ByeReason::Shutdown);
+            return;
         }
         if let Message::Bye { why } = first {
             let note = match why {
@@ -2440,10 +2588,13 @@ impl Engine {
 
     fn on_dial_failed(&mut self, peer: DeviceId, errors: Vec<(RouteTarget, DialError)>) {
         let now = self.now();
-        {
-            let e = self.entry_mut(peer);
-            e.dial.inflight = false;
-            e.dial.forced = false;
+        let Some(e) = self.core.peers.get_mut(&peer) else {
+            return;
+        };
+        e.dial.inflight = false;
+        e.dial.forced = false;
+        if e.dial.hold || e.live.is_some() {
+            return;
         }
         self.core.net.note_dial_failed(peer, &errors);
         if errors.iter().any(|(_, e)| e.unknown_ca) {
@@ -2520,6 +2671,7 @@ impl Engine {
         };
         let hello = self.hello_info(peer);
         let sent_caps = hello.caps;
+        let sent_controller = hello.controller;
         let host = Arc::new(Wiring {
             ev: self.core.ev.clone(),
             ctl: self.core.ctl.handle(),
@@ -2552,6 +2704,8 @@ impl Engine {
             exposed: false,
             pump: Some(pump),
             sent_caps,
+            sent_controller,
+            layout_sent: None,
         });
         self.update_power_guard();
         self.dirty();
@@ -2629,13 +2783,14 @@ impl Engine {
             e.last_error = close_error(&why);
             // Sambung ulang segera bila sesi sempat stabil; selain itu backoff
             // (cegah putaran sambung-putus dengan lawan yang menolak terus).
-            if live.dialer_is_local && lived >= Duration::from_secs(10) {
+            if lived >= Duration::from_secs(10) {
                 e.dial.backoff.reset();
-            } else if live.dialer_is_local {
+            } else {
                 e.dial.backoff.on_failure(now);
             }
             e.roster_sent = None;
         }
+        self.maybe_clear_target_roster();
         self.core.peers_dirty = true;
         self.update_power_guard();
         self.push_layout();
@@ -2666,11 +2821,12 @@ impl Engine {
         }
     }
 
-    fn on_hello(&mut self, peer: DeviceId, gen: u64, info: HelloInfo) {
+    fn on_hello(&mut self, peer: DeviceId, gen: u64, mut info: HelloInfo) {
         if !self.core.trust.contains(&peer) {
             self.end_session(peer, Some(ByeReason::Revoked), CloseWhy::Local);
             return;
         }
+        clamp_monitor_ids(&mut info.monitors);
         let (mux, class) = {
             let Some(e) = self.core.peers.get_mut(&peer) else {
                 return;
@@ -2687,7 +2843,7 @@ impl Engine {
             e.dial.backoff.reset();
             (live.mux.clone(), live.class)
         };
-        // Koneksi kendali berhasil = pairing terkonfirmasi (D-08).
+        // Koneksi kendali berhasil = pairing terkonfirmasi.
         let mut changed = false;
         if self.core.trust.get(&peer).is_some_and(|t| t.pending) {
             let _ = self.core.trust.update(&peer, |p| p.pending = false);
@@ -2736,7 +2892,10 @@ impl Engine {
             self.call_hooks(|h, cx| h.on_message(cx, peer, &msg));
         }
         self.core.peers_dirty = true;
-        self.push_layout();
+        if !self.reconcile_layout(true) {
+            self.push_layout();
+            self.send_layout_sync_to(peer);
+        }
         self.update_power_guard();
         self.dirty();
     }
@@ -2753,7 +2912,13 @@ impl Engine {
                     h.monitors = monitors;
                 }
                 self.push_peer_params(peer);
-                self.push_layout();
+                if self.is_layout_sync_peer(peer) {
+                    // Rekan mendukung LAYOUT_SYNC dan segera mengirim LayoutSync hasil pemulihan
+                    // sendiri; hindari balapan revisi ganda, cukup perbarui router lokal dulu.
+                    self.push_layout();
+                } else if !self.reconcile_layout(true) {
+                    self.push_layout();
+                }
                 self.core.peers_dirty = true;
                 self.dirty();
             }
@@ -2767,6 +2932,10 @@ impl Engine {
                     h.perms = perms;
                 }
                 self.push_peer_params(peer);
+                if perms.control && !self.reconcile_layout(true) {
+                    self.send_layout_sync_to(peer);
+                }
+                self.maybe_clear_target_roster();
                 self.core.peers_dirty = true;
                 self.dirty();
             }
@@ -2794,6 +2963,51 @@ impl Engine {
             Message::Identify { secs, labels } => {
                 if self.core.trust.get(&peer).is_some_and(|t| t.perms.control) {
                     self.notice(notice::IDENTIFY, identify_text(secs, &labels));
+                }
+            }
+            msg @ Message::LayoutSync { .. } => {
+                if !self.is_layout_sync_peer(peer) {
+                    return;
+                }
+                let Some(incoming) = layout_sync::from_wire(&msg, self.core.id) else {
+                    return;
+                };
+                let local_rank = layout_sync::layout_rank(&self.core.layout, self.core.id);
+                let in_rank = layout_sync::layout_rank(&incoming, self.core.id);
+                if in_rank > local_rank {
+                    let (online, detected) = self.layout_inputs();
+                    let merged = layout_sync::smart_merge_incoming(
+                        &self.core.layout,
+                        &incoming,
+                        self.core.id,
+                        &online,
+                        &detected,
+                    );
+                    let new_rank = layout_sync::layout_rank(&merged, self.core.id);
+                    if self.core.store.save_layout(&merged).is_err() {
+                        self.notice(notice::STORE_FAILED, "tata letak tidak dapat disimpan");
+                    }
+                    self.core.layout = merged;
+                    if new_rank == in_rank {
+                        if let Some(live) =
+                            self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut())
+                        {
+                            live.layout_sent = Some(new_rank);
+                        }
+                    }
+                    self.push_layout();
+                    self.broadcast_layout_sync(if new_rank == in_rank {
+                        Some(peer)
+                    } else {
+                        None
+                    });
+                    self.dirty();
+                } else if in_rank < local_rank {
+                    self.send_layout_sync_to(peer);
+                } else if let Some(live) =
+                    self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut())
+                {
+                    live.layout_sent = Some(local_rank);
                 }
             }
             other => {
@@ -2838,8 +3052,26 @@ impl Engine {
         match ev {
             CtlEvent::Focus(view) => {
                 let old = std::mem::replace(&mut self.core.focus, view.clone());
-                if !matches!(view, FocusView::Broadcast { .. }) {
-                    self.core.broadcast = None;
+                match (&old, &view) {
+                    (
+                        FocusView::Broadcast { members: prev },
+                        FocusView::Broadcast { members: next },
+                    ) => {
+                        if let Some(bc) = self.core.broadcast.as_mut() {
+                            for p in prev {
+                                if !next.contains(p)
+                                    && bc.members.iter().any(|(m, _)| m == p)
+                                    && !bc.evicted.contains(p)
+                                {
+                                    bc.evicted.push(*p);
+                                }
+                            }
+                        }
+                    }
+                    (_, FocusView::Broadcast { .. }) => {}
+                    _ => {
+                        self.core.broadcast = None;
+                    }
                 }
                 if old != view {
                     self.call_hooks(|h, cx| h.on_focus_changed(cx, old, view));
@@ -2848,10 +3080,7 @@ impl Engine {
                 self.dirty();
             }
             CtlEvent::LeaseOutcome {
-                peer,
-                gen,
-                req,
-                outcome,
+                peer, gen, outcome, ..
             } => {
                 let current = self
                     .core
@@ -2867,6 +3096,7 @@ impl Engine {
                     }
                     LeaseOutcome::Denied(why) => {
                         self.core.outgoing.remove(&peer);
+                        self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::FOCUS_UNAVAILABLE,
                             format!("perangkat tujuan menolak kendali: {}", deny_text(why)),
@@ -2876,6 +3106,7 @@ impl Engine {
                         if self.core.outgoing.get(&peer) == Some(&gen) {
                             self.core.outgoing.remove(&peer);
                         }
+                        self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::LEASE_ENDED,
                             "kendali berakhir: perangkat tujuan berhenti membalas",
@@ -2886,6 +3117,7 @@ impl Engine {
                             self.core.outgoing.remove(&peer);
                         }
                         if why != EndReason::Released {
+                            self.note_broadcast_evicted(peer);
                             self.notice(
                                 notice::LEASE_ENDED,
                                 format!("kendali berakhir: {}", end_text(why)),
@@ -2915,10 +3147,15 @@ impl Engine {
                     self.dirty();
                 }
                 SourceState::StartFailed(kind) => {
-                    self.notice(
-                        notice::SOURCE_STOPPED,
-                        format!("capture input gagal dimulai ({kind:?})"),
-                    );
+                    if kind == io::ErrorKind::PermissionDenied {
+                        self.core.source_perm_lost = true;
+                    }
+                    let msg = if kind == io::ErrorKind::PermissionDenied {
+                        "izin Pemantauan Input belum aktif; aktifkan di Izin sistem".to_string()
+                    } else {
+                        format!("capture input gagal dimulai ({kind:?})")
+                    };
+                    self.notice(notice::SOURCE_STOPPED, msg);
                     self.dirty();
                 }
                 SourceState::Off => self.dirty(),
@@ -3009,12 +3246,14 @@ impl Engine {
         match ev {
             OsEvent::Session(SessionEvent::Locked) => {
                 self.core.locked = true;
+                self.ctl_cmd(CtlCmd::ReturnLocal);
                 self.tgt_cmd(TgtCmd::End {
                     why: EndReason::Locked,
                 });
             }
             OsEvent::Session(SessionEvent::WillSleep) => {
                 self.core.locked = true;
+                self.ctl_cmd(CtlCmd::ReturnLocal);
                 self.tgt_cmd(TgtCmd::End {
                     why: EndReason::Sleep,
                 });
@@ -3027,18 +3266,21 @@ impl Engine {
                     return;
                 };
                 list.truncate(MAX_MONITORS);
+                clamp_monitor_ids(&mut list);
                 if list == self.core.local_monitors {
                     return;
                 }
                 self.core.local_monitors = list.clone();
                 self.tgt_cmd(TgtCmd::MonitorsChanged(list.clone()));
-                self.push_layout();
                 for e in self.core.peers.values() {
                     if let Some(live) = e.live.as_ref().filter(|l| l.exposed) {
                         let _ = live.mux.send_msg(Message::MonitorsChanged {
                             monitors: list.clone(),
                         });
                     }
+                }
+                if !self.reconcile_layout(true) {
+                    self.push_layout();
                 }
             }
         }
@@ -3072,9 +3314,9 @@ impl Engine {
         }
     }
 
-    /// Dial kendali ke peer yang boleh (hanya pengendali, D-06).
+    /// Sambungkan peer tepercaya yang memiliki rute, tanpa bergantung pada peran input.
     fn maybe_dial(&mut self, now: Instant) {
-        if !self.core.settings.controller {
+        if self.core.shutting_down {
             return;
         }
         let due: Vec<DeviceId> = self
@@ -3089,14 +3331,20 @@ impl Engine {
                 continue;
             }
             if let Some(e) = self.core.peers.get_mut(&id) {
-                e.dial.inflight = true;
                 e.dial.forced = false;
             }
-            self.core.net.dial_control(id);
+            if self.core.net.dial_control(id) {
+                if let Some(e) = self.core.peers.get_mut(&id) {
+                    e.dial.inflight = true;
+                }
+            } else if let Some(e) = self.core.peers.get_mut(&id) {
+                e.dial.inflight = false;
+                e.dial.backoff.on_failure(now);
+            }
         }
     }
 
-    /// Probe Tailscale otomatis (C-1, D-14): saat start lalu tiap `tailscale_auto`; selang
+    /// Probe Tailscale otomatis: saat start lalu tiap `tailscale_auto`; selang
     /// digandakan (maks x16) selama Tailscale tidak `Running` (CLI tidak ada, mati, belum masuk).
     /// Jadwal pasti dihitung saat hasil tiba (`NetEvent::Tailscale`); di sini jadwal sementara
     /// agar probe yang tidak pernah menjawab tidak diulang tiap tick.
@@ -3121,6 +3369,9 @@ impl Engine {
             return;
         }
         self.core.last_os_poll = Some(now);
+        if self.core.net.background_lan() {
+            let _ = self.core.net.browse_lan(true);
+        }
         let st = self.core.permissions.status();
         if st != self.core.os_status {
             self.core.os_status = st;
@@ -3131,16 +3382,18 @@ impl Engine {
                 self.ctl_cmd(CtlCmd::RestartSource);
             }
         }
-        // Kemampuan lokal berubah sejak `Hello` terkirim: sambung ulang agar lawan tahu.
+        // Beri tahu lawan bila kemampuan atau peran lokal berubah sejak `Hello`.
         let caps = self.local_caps();
         let stale: Vec<DeviceId> = self
             .core
             .peers
             .iter()
             .filter(|(_, e)| {
-                e.live
-                    .as_ref()
-                    .is_some_and(|l| l.exposed && l.sent_caps != caps)
+                e.live.as_ref().is_some_and(|l| {
+                    l.exposed
+                        && (l.sent_caps != caps
+                            || l.sent_controller != self.core.settings.controller)
+                })
             })
             .map(|(id, _)| *id)
             .collect();
@@ -3148,6 +3401,30 @@ impl Engine {
             self.end_session(id, None, CloseWhy::Local);
             if let Some(e) = self.core.peers.get_mut(&id) {
                 e.dial.backoff.reset();
+            }
+        }
+    }
+
+    /// Kosongkan roster tujuan bila tidak lagi menjadi controller maupun terhubung ke hub aktif.
+    fn maybe_clear_target_roster(&mut self) {
+        if self.core.settings.controller {
+            return;
+        }
+        let has_hub = self.core.peers.iter().any(|(id, e)| {
+            e.live.as_ref().is_some_and(|l| l.exposed)
+                && e.last_hello.as_ref().is_some_and(|h| h.controller)
+                && self.core.trust.get(id).is_some_and(|t| t.perms.control)
+        });
+        if !has_hub && !self.core.roster.is_empty() {
+            self.core.roster.clear();
+            self.dirty();
+        }
+    }
+
+    fn note_broadcast_evicted(&mut self, peer: DeviceId) {
+        if let Some(bc) = self.core.broadcast.as_mut() {
+            if bc.members.iter().any(|(m, _)| *m == peer) && !bc.evicted.contains(&peer) {
+                bc.evicted.push(peer);
             }
         }
     }
@@ -3275,7 +3552,7 @@ impl Engine {
         self.core.snapshot.emitted(now);
     }
 
-    /// Pasang/lepas power guard menurut keadaan (D-17).
+    /// Pasang/lepas power guard menurut keadaan.
     fn update_power_guard(&mut self) {
         let want = self.core.peers.values().any(|e| e.live.is_some())
             || self.core.incoming.is_some()
@@ -3438,6 +3715,7 @@ mod tests {
             Caps::CLIP_TEXT,
             Caps::FILE_RECEIVE,
             Caps::FILE_SEND,
+            Caps::LAYOUT_SYNC,
         ] {
             assert!(caps.contains(f), "{f:?}");
         }
@@ -3532,6 +3810,7 @@ mod tests {
         let bc = BroadcastInfo {
             members: vec![([1; 32], 2), ([2; 32], 0)],
             mode: Mode::Both,
+            evicted: Vec::new(),
         };
         // Anggota yang sudah dikeluarkan router tidak tampil; monitor dari parameter.
         let s = focus_state(
@@ -3620,7 +3899,7 @@ mod tests {
         assert!(!manual_full(&have, &target), "7 alamat: masih muat");
     }
 
-    /// R-5 (C-6): simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
+    /// simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
     /// baru (old=None) maupun peer yang sudah dipercaya (old=Some).
     #[test]
     fn failed_pairing_save_restores_manual_addresses() {
@@ -3951,7 +4230,7 @@ mod tests {
         let unknown = [7u8; 32];
         assert_eq!(
             h.call(Cmd::Connect { peer: unknown }).unwrap_err().code,
-            api::codes::NOT_CONTROLLER
+            api::codes::UNKNOWN_PEER
         );
         assert_eq!(
             h.call(Cmd::SetPeerOptions {

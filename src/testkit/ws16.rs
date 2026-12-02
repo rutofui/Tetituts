@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-16 (G-1): fixture JSON `tailscale status --json` (data fiktif; hanya
+//! Pembantu tes milik WS-16: fixture JSON `tailscale status --json` (data fiktif; hanya
 //! alamat 100.x dan fd7a:115c:a1e0::, nama fiktif). Hanya konstanta, jadi aman tanpa fitur `net`.
 
 /// Daemon mati: `BackendState` "Stopped", tanpa alamat.

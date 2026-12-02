@@ -1,4 +1,4 @@
-//! Bukti "batas sebelum alokasi" (K-2, F-18): decoder menolak prefiks jumlah/panjang
+//! Bukti "batas sebelum alokasi": decoder menolak prefiks jumlah/panjang
 //! palsu SEBELUM memori dipesan. Diukur dengan pengalokasi penghitung per-thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -186,6 +186,34 @@ fn transfer_done_over_limit_no_alloc() {
     assert_rejected_by_trailing(
         "done 10000",
         &forged(&prefix, MAX_TRANSFER_ENTRIES as u64, PAD),
+    );
+}
+
+#[test]
+fn layout_sync_over_limit_no_alloc() {
+    // LayoutSync = 24: revision(0), updated_at_ms(0), origin(32), auto(0)
+    let mut prefix = vec![24u8, 0, 0];
+    prefix.extend_from_slice(&[0; 32]);
+    prefix.push(0);
+    assert_rejected_by_limit(
+        "layout devices +1",
+        &forged(&prefix, MAX_LAYOUT_DEVICES as u64 + 1, PAD),
+    );
+    assert_rejected_by_trailing(
+        "layout devices max",
+        &forged(&prefix, MAX_LAYOUT_DEVICES as u64, PAD),
+    );
+    // devices=0, unplaced=0, lalu unplaced_monitors
+    let mut p_um = prefix.clone();
+    p_um.push(0);
+    p_um.push(0);
+    assert_rejected_by_limit(
+        "layout unplaced_monitors +1",
+        &forged(&p_um, MAX_LAYOUT_UNPLACED_MONITORS as u64 + 1, PAD),
+    );
+    assert_rejected_by_trailing(
+        "layout unplaced_monitors max",
+        &forged(&p_um, MAX_LAYOUT_UNPLACED_MONITORS as u64, PAD),
     );
 }
 
@@ -451,6 +479,117 @@ fn cases() -> Vec<Case> {
         c(
             "TransferDone.entries.renamed",
             Box::new(|d| done(1, MAX_RENAMED_BYTES + d)),
+        ),
+        c(
+            "LayoutSync.devices",
+            Box::new(|d| Message::LayoutSync {
+                revision: 1,
+                updated_at_ms: 1,
+                origin: [1; 32],
+                auto: false,
+                devices: (0..MAX_LAYOUT_DEVICES + d)
+                    .map(|_| LayoutDeviceWire {
+                        device: [1; 32],
+                        x: 0,
+                        y: 0,
+                        monitors: Vec::new(),
+                    })
+                    .collect(),
+                unplaced: Vec::new(),
+                unplaced_monitors: Vec::new(),
+            }),
+        ),
+        c(
+            "LayoutSync.devices.monitors",
+            Box::new(|d| Message::LayoutSync {
+                revision: 1,
+                updated_at_ms: 1,
+                origin: [1; 32],
+                auto: false,
+                devices: vec![LayoutDeviceWire {
+                    device: [1; 32],
+                    x: 0,
+                    y: 0,
+                    monitors: (0..MAX_MONITORS + d)
+                        .map(|_| LayoutMonitorWire {
+                            id: "m".into(),
+                            x: 0,
+                            y: 0,
+                            w: 1,
+                            h: 1,
+                        })
+                        .collect(),
+                }],
+                unplaced: Vec::new(),
+                unplaced_monitors: Vec::new(),
+            }),
+        ),
+        c(
+            "LayoutSync.devices.monitors.id",
+            Box::new(|d| Message::LayoutSync {
+                revision: 1,
+                updated_at_ms: 1,
+                origin: [1; 32],
+                auto: false,
+                devices: vec![LayoutDeviceWire {
+                    device: [1; 32],
+                    x: 0,
+                    y: 0,
+                    monitors: vec![LayoutMonitorWire {
+                        id: "m".repeat(MAX_MONITOR_ID_BYTES + d),
+                        x: 0,
+                        y: 0,
+                        w: 1,
+                        h: 1,
+                    }],
+                }],
+                unplaced: Vec::new(),
+                unplaced_monitors: Vec::new(),
+            }),
+        ),
+        c(
+            "LayoutSync.unplaced",
+            Box::new(|d| Message::LayoutSync {
+                revision: 1,
+                updated_at_ms: 1,
+                origin: [1; 32],
+                auto: false,
+                devices: Vec::new(),
+                unplaced: vec![[2; 32]; MAX_LAYOUT_DEVICES + d],
+                unplaced_monitors: Vec::new(),
+            }),
+        ),
+        c(
+            "LayoutSync.unplaced_monitors",
+            Box::new(|d| Message::LayoutSync {
+                revision: 1,
+                updated_at_ms: 1,
+                origin: [1; 32],
+                auto: false,
+                devices: Vec::new(),
+                unplaced: Vec::new(),
+                unplaced_monitors: (0..MAX_LAYOUT_UNPLACED_MONITORS + d)
+                    .map(|_| UnplacedMonitorWire {
+                        device: [2; 32],
+                        id: "u".into(),
+                    })
+                    .collect(),
+            }),
+        ),
+        c(
+            "LayoutSync.unplaced_monitors.id",
+            Box::new(|d| Message::LayoutSync {
+                revision: 1,
+                updated_at_ms: 1,
+                origin: [1; 32],
+                auto: false,
+                devices: Vec::new(),
+                unplaced: Vec::new(),
+                unplaced_monitors: vec![UnplacedMonitorWire {
+                    device: [2; 32],
+                    id: "u".repeat(MAX_MONITOR_ID_BYTES + d),
+                }],
+            }),
         ),
     ]
 }

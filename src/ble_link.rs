@@ -1,4 +1,4 @@
-//! Pembagi `ports::MessagePipe` (pipa pesan GATT) menjadi kanal logis `ports::DuplexIo` (K-8, D-18).
+//! Pembagi `ports::MessagePipe` (pipa pesan GATT) menjadi kanal logis `ports::DuplexIo`.
 //!
 //! Satu pipa membawa tiga kanal: kanal 0 (kontrol, dibawa TLS oleh engine) dan
 //! kanal data 1..=2 (transfer). Modul murni (std + `ports` + `ble_fragments`),
@@ -125,7 +125,7 @@ const K_CLOSE: u8 = 3;
 const WAKE_ACCEPT: u8 = 1 << 3;
 const WAKE_ALL: u8 = 0b1111;
 
-/// Peran TLS di kanal 0 (D-13/D-18), BUKAN peran radio. Pihak yang memanggil
+/// Peran TLS di kanal 0, BUKAN peran radio. Pihak yang memanggil
 /// `BleTransport::connect` = `ControlClient`; pihak yang menerima pipa dari `advertise` = `ControlServer`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LinkRole {
@@ -1217,7 +1217,7 @@ mod tests {
         assert_dead_after(ControlServer, &[0x21, 9]); // OPEN dengan isi
         assert_dead_after(ControlClient, &[0x21]); // OPEN ke ControlClient
         assert_dead_after(ControlServer, &[0x31]); // CLOSE kanal tertutup
-                                                   // DATA setelah CLOSE dari lawan (F-5)
+                                                   // DATA setelah CLOSE dari lawan
         let (l, mut raw) = raw_peer(ControlServer);
         let mut c0 = l.control().unwrap();
         let mut b = [0u8; 4];
@@ -1253,7 +1253,7 @@ mod tests {
 
     #[test]
     fn first_fragment_total_beyond_window_kills_link_early() {
-        // satu fragmen pertama valid dengan total 1 MiB: mati tanpa menunggu fragmen lain (F-6)
+        // satu fragmen pertama valid dengan total 1 MiB: mati tanpa menunggu fragmen lain
         let (l, mut raw) = raw_peer(LinkRole::ControlServer);
         let mut c0 = l.control().unwrap();
         let mut m = vec![0x00];

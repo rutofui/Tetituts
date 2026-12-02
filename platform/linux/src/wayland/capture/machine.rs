@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{Barrier, Captured, ChordAction, ChordMods, ForceReason, StopReason};
 
-/// Antrean engine macet selama ini -> turun ke `Observe` + `ForceLocal(Overflow)` (U-2).
+/// Antrean engine macet selama ini -> turun ke `Observe` + `ForceLocal(Overflow)`.
 pub(crate) const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 /// Batas keras panjang backlog (pagar memori; lewat -> perlakuan sama dengan macet).
 pub(crate) const BACKLOG_MAX: usize = 4096;
@@ -613,7 +613,7 @@ impl Core {
 
     // ---- kendali engine
 
-    /// `Suppress` hanya bermakna saat compositor sedang mengaktifkan (T-8, U-3(d)).
+    /// `Suppress` hanya bermakna saat compositor sedang mengaktifkan (U-3(d)).
     pub(crate) fn check_suppress(&self) -> io::Result<()> {
         if self.live() {
             Ok(())
@@ -648,7 +648,7 @@ impl Core {
         }
     }
 
-    /// Terlacak dari event sejak aktivasi (T-9); tak aktif -> `false`.
+    /// Terlacak dari event sejak aktivasi; tak aktif -> `false`.
     pub(crate) fn any_held(&self) -> bool {
         self.live() && !self.held.is_empty()
     }

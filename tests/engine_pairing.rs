@@ -1,4 +1,4 @@
-//! Tes integrasi pairing: dua (atau lebih) engine nyata di loopback (WS-30 F2a).
+//! Tes integrasi pairing: dua (atau lebih) engine nyata di loopback.
 //! Harness: `tetituts::testkit::net` (`TestPeer`, `TcpRelay`, `MitmProxy`, `pair`).
 //! Tanpa sleep tetap: semua sinkronisasi lewat `wait_*`/`expect_*` (tenggat 10 s).
 #![cfg(feature = "net")]
@@ -248,7 +248,7 @@ fn mitm_transcript_shows_different_codes_and_rejection_trusts_nobody() {
 }
 
 /// Pairing yang berhenti sebelum `ConfirmAck` sampai ke pemrakarsa: host selesai,
-/// guest menyimpan entri `pending` (D-08). Mengembalikan peer, penerus (beku arah
+/// guest menyimpan entri `pending`. Mengembalikan peer, penerus (beku arah
 /// host -> guest), dan id.
 fn pending_guest() -> (TestPeer, TestPeer, TcpRelay) {
     let host = TestPeer::new("host");
@@ -384,7 +384,7 @@ fn controller_role_save_failure_rolls_back_the_trust_entry() {
     });
 }
 
-/// C-1 (D-14): probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
+/// probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
 /// tanpa perintah `ProbeTailscale`; selang digandakan selama Tailscale tidak berjalan.
 #[cfg(unix)]
 #[test]
@@ -401,7 +401,7 @@ fn tailscale_is_probed_at_start_and_periodically() {
         &cli,
         format!(
             // Mode dibaca SEBELUM hitungan dicatat: begitu `wait_runs(n)` melihat probe ke-n,
-            // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut (U-2).
+            // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut.
             "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\nif [ \"$m\" = jalan ]; then echo '{json}'; else exit 1; fi\n",
             mode.display(),
             count.display()
@@ -512,7 +512,7 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
     let b = TestPeer::start(PeerOpts::new("B").hooks(probe_b));
     let relay_a = TcpRelay::in_front_of(&a);
     let relay_b = TcpRelay::in_front_of(&b);
-    // Saling tepercaya dan saling tahu alamat (lewat penerus) tanpa ada yang menjadi pengendali.
+    // Saling tepercaya dan saling tahu alamat lewat kedua penerus.
     pair_with(
         &a,
         &b,
@@ -529,6 +529,15 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
             ..PairOpts::default()
         },
     );
+    wait_session(&a, &b);
+    for (local, remote) in [(&a, &b), (&b, &a)] {
+        local.call_ok(Cmd::SetPeerOptions {
+            peer: remote.id,
+            auto_connect: false,
+            swap_ctrl_cmd: false,
+        });
+        local.call_ok(Cmd::Disconnect { peer: remote.id });
+    }
     assert!(poll_until(WAIT, || {
         relay_a.open_connections() + relay_b.open_connections() == 0
     }));
@@ -539,6 +548,8 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
     let (accepted_a, accepted_b) = (relay_a.accepted(), relay_b.accepted());
     a.call_ok(Cmd::SetController(true));
     b.call_ok(Cmd::SetController(true));
+    a.call_ok(Cmd::Connect { peer: b.id });
+    b.call_ok(Cmd::Connect { peer: a.id });
     assert!(poll_until(WAIT, || {
         relay_a.accepted() > accepted_a && relay_b.accepted() > accepted_b
     }));
@@ -556,7 +567,7 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
     );
     wait_session(&a, &b);
 
-    // K-4/D-13: setelah resolusi Duplicate kait melihat satu sesi per peer dan tepat satu
+    // setelah resolusi Duplicate kait melihat satu sesi per peer dan tepat satu
     // sisi (klien TLS koneksi yang dipertahankan) menjadi pembuka kanal data. Sebelum
     // resolusi selesai bisa terlihat dua sesi sementara, jadi tunggu keadaan akhir
     // (satu koneksi tersisa sudah dipastikan di atas), lalu periksa predikatnya.
@@ -610,6 +621,78 @@ fn two_controllers_dialing_each_other_end_up_with_one_connection() {
         assert!(v.online, "{} tetap online", p.name);
         assert_eq!(v.last_error, None, "{}: last_error harus kosong", p.name);
     }
+}
+
+#[test]
+fn remembered_peer_reconnects_after_restart_and_network_loss_without_controller() {
+    use tetituts::engine::api::Persisted;
+    use tetituts::identity::Identity;
+
+    let host = TestPeer::new("host");
+    let relay = TcpRelay::in_front_of(&host);
+    let identity = Identity::generate().unwrap();
+    let record = identity.credential_record();
+    let guest = TestPeer::start(PeerOpts::new("guest").identity(identity));
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            via: Some(relay.endpoint()),
+            ..PairOpts::default()
+        },
+    );
+    wait_session(&host, &guest);
+    let mut records = guest.store.peers();
+    records[0].addresses = vec![format!("last:{}", relay.endpoint())];
+    guest.shutdown();
+
+    relay.refuse(true);
+    let guest = TestPeer::start(
+        PeerOpts::new("guest")
+            .identity(Identity::from_credential_record(&record).unwrap())
+            .persisted(Persisted {
+                peers: records,
+                ..Persisted::default()
+            }),
+    );
+    guest.expect_state("rute tersimpan gagal saat startup", |s| {
+        s.peers.iter().any(|p| !p.online && p.last_error.is_some())
+    });
+    relay.refuse(false);
+    wait_session(&host, &guest);
+    assert!(!guest.state().me.controller);
+
+    relay.refuse(true);
+    relay.cut();
+    guest.expect_state("jaringan terputus", |s| s.peers.iter().any(|p| !p.online));
+    relay.refuse(false);
+    wait_session(&host, &guest);
+}
+
+#[test]
+fn manual_disconnect_holds_off_incoming_reconnect_until_resumed() {
+    let host = TestPeer::new("host");
+    let relay = TcpRelay::in_front_of(&host);
+    let guest = TestPeer::new("guest");
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            via: Some(relay.endpoint()),
+            ..PairOpts::default()
+        },
+    );
+    wait_session(&host, &guest);
+
+    let accepted = relay.accepted();
+    host.call_ok(Cmd::Disconnect { peer: guest.id });
+    host.expect_state("diputus manual", |s| s.peers.iter().all(|p| !p.online));
+    assert!(poll_until(WAIT, || relay.accepted() > accepted));
+    assert!(poll_until(WAIT, || relay.open_connections() == 0));
+    assert!(host.state().peers.iter().all(|p| !p.online));
+
+    host.call_ok(Cmd::Connect { peer: guest.id });
+    wait_session(&host, &guest);
 }
 
 fn lock_log(log: &std::sync::Mutex<DialerLog>) -> std::sync::MutexGuard<'_, DialerLog> {
@@ -897,7 +980,7 @@ fn target_roster_hub_entry_follows_set_perms_on_the_hub() {
     );
 }
 
-/// R-1: `Roster` hanya diterima dari peer yang kita beri izin `control`; klaim
+/// `Roster` hanya diterima dari peer yang kita beri izin `control`; klaim
 /// `Hello.controller` saja tidak cukup. Setelah izin hub dicabut di tujuan, perubahan
 /// izin hub tidak lagi mengubah roster tujuan.
 #[test]

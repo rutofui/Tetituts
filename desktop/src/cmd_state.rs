@@ -1,6 +1,6 @@
-//! Perintah status aplikasi dan izin OS (K-5): app_state, set_listening, set_controller, os_permissions_status, os_permissions_request.
+//! Perintah status aplikasi dan izin OS: app_state, set_listening, set_controller, os_permissions_status, os_permissions_request.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan). Tiap perintah memakai
+//! Perintah. Tiap perintah memakai
 //! `tauri::State<'_, Rt>` (`app_rt.rs`) dan diteruskan ke engine lewat `Rt::call`;
 //! perintah yang memanggil engine memakai `#[tauri::command(async)]` agar tidak
 //! memblokir thread utama. Berkas ini juga memegang pembantu bersama `cmd_*.rs`
@@ -22,11 +22,11 @@ use tetituts::engine::api::{codes, EngineCommand, EngineError, Reply, SupportCel
 use tetituts::ports::{OsPermissions, PermKind};
 use tetituts::proto::Os;
 
-/// Matriks dukungan yang disematkan ke biner (K-7). Diteruskan ke
+/// Matriks dukungan yang disematkan ke biner. Diteruskan ke
 /// `EngineConfig.support` lewat [`support_matrix`] (`runtime.rs`).
 pub const SUPPORT_MATRIX_JSON: &str = include_str!("../support-matrix.json");
 
-/// Nilai `os` yang sah di `support-matrix.json` (KONTRAK WS-02, papan):
+/// Nilai `os` yang sah di `support-matrix.json`:
 /// `macos`, `windows`, `linux` = nama serde `proto::Os` apa adanya (Linux = sesi X11,
 /// backend Linux v1), ditambah `linux_wayland` untuk sesi Wayland (eksperimental).
 #[allow(dead_code)]
@@ -50,7 +50,7 @@ pub const MATRIX_FEATURES: [(&str, &str); 8] = [
 #[allow(dead_code)]
 pub const MATRIX_ROUTES: [&str; 3] = ["lan", "tailscale", "ble"];
 
-/// Kunci `os` matriks untuk sebuah perangkat (KONTRAK WS-02): `Os` apa adanya,
+/// Kunci `os` matriks untuk sebuah perangkat: `Os` apa adanya,
 /// kecuali `Os::Linux` dengan sesi Wayland → `linux_wayland`. Untuk peer yang sesinya
 /// tidak diketahui, panggil dengan `wayland_session = false` (sel `linux`).
 #[allow(dead_code)]
@@ -101,7 +101,7 @@ impl MatrixEntry {
     }
 }
 
-/// `SupportCell.status` untuk sel yang fiturnya tidak dikompilasi di build ini (C-4).
+/// `SupportCell.status` untuk sel yang fiturnya tidak dikompilasi di build ini.
 pub const STATUS_NOT_IN_BUILD: &str = "tidak-ada-di-build";
 
 /// Mengurai [`SUPPORT_MATRIX_JSON`] ke entri dua bidang.
@@ -116,7 +116,7 @@ pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
     Ok(support_entries()?
         .into_iter()
         .map(|e| {
-            // C-4: rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
+            // rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
             // sakelar `experimental.ble` dan menulis "Tidak disertakan di build ini".
             let status = if e.route == "ble" && !cfg!(feature = "ble") {
                 STATUS_NOT_IN_BUILD.to_owned()
@@ -178,9 +178,7 @@ pub(crate) fn check_abs_path(what: &str, path: &str) -> Result<(), EngineError> 
 
 // ---------------------------------------------------------------- perintah
 
-/// `AppState` terakhir (snapshot jembatan event). Notice tertunda sejak start dipancarkan
-/// hanya untuk jendela utama: overlay `indicator` juga memanggil `app_state` dan tidak
-/// boleh menguras Notice sebelum webview utama mendengarkannya.
+/// `AppState` terakhir. Notice sejak start dipancarkan saat jendela utama siap.
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn app_state<R: tauri::Runtime>(
     window: tauri::Window<R>,
@@ -211,7 +209,7 @@ pub fn set_controller(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineEr
 
 /// Status izin OS terkini. Bila berbeda dari `last_state.os_permissions`, state
 /// diubah atomik lalu diterbitkan (`Rt::patch_state`) agar semua panel
-/// konsisten (review WS-50 n-10).
+/// konsisten.
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn os_permissions_status(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     let status = rt.perms.status();
@@ -231,6 +229,88 @@ pub fn os_permissions_request(
     rt.perms
         .request(which)
         .map_err(|e| EngineError::new("izin_os_gagal", format!("permintaan izin OS gagal: {e}")))
+}
+
+/// Kembalikan bundel `.app` bila `exe` berjalan di dalamnya (macOS), atau path executable apa adanya.
+pub(crate) fn resolve_bundle_or_exe(exe: &Path) -> std::path::PathBuf {
+    for anc in exe.ancestors() {
+        if anc
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+        {
+            return anc.to_path_buf();
+        }
+    }
+    exe.to_path_buf()
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn app_reveal_location() -> Result<String, EngineError> {
+    let exe = std::env::current_exe().map_err(|e| {
+        EngineError::new(
+            "buka_lokasi_gagal",
+            format!("gagal membaca lokasi aplikasi: {e}"),
+        )
+    })?;
+    let target = resolve_bundle_or_exe(&exe);
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("open")
+            .arg("-R")
+            .arg(&target)
+            .status()
+            .map_err(|e| {
+                EngineError::new("buka_lokasi_gagal", format!("gagal membuka Finder: {e}"))
+            })?;
+        if !status.success() {
+            return Err(EngineError::new(
+                "buka_lokasi_gagal",
+                format!("Finder gagal menampilkan {}", target.display()),
+            ));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let raw = target.display().to_string();
+        let clean = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            format!(r"\\{unc}")
+        } else {
+            raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_string()
+        };
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{clean}\""))
+            .spawn()
+            .map_err(|e| {
+                EngineError::new("buka_lokasi_gagal", format!("gagal membuka Explorer: {e}"))
+            })?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = target.parent().unwrap_or(&target);
+        std::process::Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| {
+                EngineError::new(
+                    "buka_lokasi_gagal",
+                    format!("gagal membuka pengelola berkas: {e}"),
+                )
+            })?;
+    }
+    Ok(target.display().to_string())
+}
+
+#[tauri::command(async, rename_all = "snake_case")]
+pub fn app_relaunch<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    rt: tauri::State<'_, Rt>,
+) -> Result<(), EngineError> {
+    crate::runtime::shutdown(&rt);
+    app.restart();
+    #[allow(unreachable_code)]
+    Ok(())
 }
 
 /// Perangkat uji bersama semua `cmd_*.rs`: engine tiruan (thread yang menjawab `Call`
@@ -381,7 +461,7 @@ mod tests {
             // "belum terverifikasi" untuk semua sel.
             assert_eq!(e.gate_status, "menunggu-gerbang", "{e:?}");
             // drag_native: WS-75 BERHENTI (Q-9 b), tak ada kode di OS mana pun. Adaptor yang
-            // aplikasinya belum pernah dibangun diteruskan apa adanya (C-2); selain itu
+            // aplikasinya belum pernah dibangun diteruskan apa adanya; selain itu
             // `menunggu-gerbang`.
             let drag = e.feature == "drag_native";
             assert_eq!(e.code_status == "belum dikerjakan", drag, "{e:?}");
@@ -392,18 +472,13 @@ mod tests {
                 _ => "menunggu-gerbang",
             };
             assert_eq!(cell.status, expect, "{cell:?}");
-            if e.os == "windows" && !drag && cell.status != STATUS_NOT_IN_BUILD {
-                assert_eq!(cell.status, "adaptor-terkompilasi", "{cell:?}");
-            }
-            // Tidak ada sel di atas bukti: hanya macOS melampaui `adaptor-terkompilasi`.
-            if e.os != "macos" {
-                assert!(
-                    matches!(
-                        e.code_status.as_str(),
-                        "adaptor-terkompilasi" | "belum dikerjakan"
-                    ),
-                    "{e:?}"
-                );
+            if !drag && e.os != "macos" {
+                let status = if e.os == "windows" && e.route != "ble" {
+                    "aplikasi-terkompilasi"
+                } else {
+                    "adaptor-terkompilasi"
+                };
+                assert_eq!(e.code_status, status, "{e:?}");
             }
         }
         let mut keys: Vec<_> = cells
@@ -480,7 +555,7 @@ mod tests {
             (Os::Windows, "windows"),
             (Os::Linux, "linux"),
         ] {
-            // Nama serde Os (K-4) = kunci matriks, sehingga `me.os`/`peer.os` langsung cocok.
+            // Nama serde Os = kunci matriks, sehingga `me.os`/`peer.os` langsung cocok.
             assert_eq!(serde_json::to_value(os).unwrap(), serde_json::json!(name));
             assert_eq!(matrix_os(os, false), name);
         }
@@ -607,5 +682,21 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn resolve_bundle_or_exe_finds_macos_app_bundle() {
+        let app_exe = Path::new("/Applications/Tetituts.app/Contents/MacOS/tetituts");
+        assert_eq!(
+            resolve_bundle_or_exe(app_exe),
+            Path::new("/Applications/Tetituts.app")
+        );
+        let nested = Path::new("/Users/ahmad/Desktop/Tetituts.APP/Contents/MacOS/tetituts");
+        assert_eq!(
+            resolve_bundle_or_exe(nested),
+            Path::new("/Users/ahmad/Desktop/Tetituts.APP")
+        );
+        let plain = Path::new("/usr/local/bin/tetituts");
+        assert_eq!(resolve_bundle_or_exe(plain), plain);
     }
 }

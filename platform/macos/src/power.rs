@@ -1,9 +1,9 @@
 //! Penjaga aktivitas macOS (`PowerHint`) lewat `NSProcessInfo.beginActivity`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
+//! KONSTRUKTOR BEKU: `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
-//! KEPUTUSAN (D-17, kecocokan-port "keputusan WS-21"): opsi aktivitas =
+//! KEPUTUSAN (kecocokan-port "keputusan WS-21"): opsi aktivitas =
 //! `NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical`.
 //! - Mencegah App Nap dan penundaan/penggabungan timer (aplikasi latar yang sedang dikendalikan
 //!   tetap responsif).

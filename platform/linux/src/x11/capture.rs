@@ -1,10 +1,9 @@
 //! Capture X11 (sisi pengendali): XInput2 raw events + grab pointer/keyboard di root, dibungkus
-//! `InputSource` + `CaptureControl` (K-3, U-3, D-20).
+//! `InputSource` + `CaptureControl`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::capture::Source::new() -> io::Result<Source>`  (impl `InputSource`;
+//! KONSTRUKTOR BEKU: `x11::capture::Source::new() -> io::Result<Source>`  (impl `InputSource`;
 //! `start` -> `Box<capture::Control>`; `Control` impl `CaptureControl` lengkap termasuk
 //! `set_chord`/`set_watchdog`).
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Berkas ini dikompilasi juga di host non-Linux: logika murni (chord, dekoder, pompa antrean,
 //! mesin mode) tidak digerbangi; seluruh pemakaian x11rb ada di `mod xcap` di bawah
@@ -22,7 +21,7 @@
 //! - `Suppress`: `GrabKeyboard` + `GrabPointer` di root (owner_events=false) + kursor disembunyikan
 //!   (`CursorGuard`) dan dikembalikan ke jangkar tiap kelompok gerak. Event dilaporkan sebagai
 //!   `Input`; aplikasi lokal tidak menerimanya. Grab sibuk -> `Err(WouldBlock)`.
-//! - Chord (D-17): `Chord::matches` pada Down tuts non-modifier dengan modifier dari pelacak
+//! - Chord: `Chord::matches` pada Down tuts non-modifier dengan modifier dari pelacak
 //!   tuts mentah. Dalam `Suppress`: turun ke `Observe` (pointer dilepas segera), kirim HANYA
 //!   `Chord(ReturnLocal)`, dan grab keyboard DIPERTAHANKAN sampai `Up` tuts chord (maks
 //!   `CHORD_TAIL`) agar repeat/Up-nya tidak bocor ke aplikasi. Dalam `Observe` hanya
@@ -62,7 +61,7 @@ fn unsupported(what: &str) -> io::Error {
     )
 }
 
-/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (K-3, `Overflow`).
+/// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
 /// Backlog esensial melewati ini -> `Overflow` (antrean tak pernah dikuras).
 const BACKLOG_MAX: usize = 1024;
@@ -284,6 +283,10 @@ impl Decoder {
     /// Ekor chord yang masih butuh grab keyboard.
     pub(crate) fn holds_grab(&self) -> bool {
         self.swallow.is_some_and(|(_, _, grab)| grab)
+    }
+
+    pub(crate) fn reset_rem(&mut self) {
+        self.rem = (0.0, 0.0);
     }
 
     pub(crate) fn end_swallow(&mut self) {
@@ -1238,7 +1241,7 @@ mod xcap {
             }
             let now = Instant::now();
             let mut moved = false;
-            {
+            let suppressing = {
                 let mut g = sh.lock();
                 for raw in raws {
                     let (d, m) = g.on_raw(raw, now);
@@ -1262,8 +1265,9 @@ mod xcap {
                 if let Some(why) = g.tick(now, sh.unresponsive(now)) {
                     demote(&mut g, conn, why, now);
                 }
-            }
-            if moved {
+                g.suppress()
+            };
+            if moved && !suppressing {
                 // Posisi pointer (roundtrip) di luar kunci; hanya dilaporkan dalam Observe.
                 let pos = conn
                     .query_pointer(root)
@@ -1361,6 +1365,7 @@ mod xcap {
                 CaptureMode::Observe => {
                     let mut g = sh.lock();
                     g.machine.set_observe();
+                    g.decoder.reset_rem();
                     release_excess(&mut g, &self.conn);
                     drop(g);
                     sh.cv.notify_all();
@@ -1435,6 +1440,35 @@ mod xcap {
             });
             let held = held_usages(c, &self.codes);
             let mut g = sh.lock();
+            if !grabbed_kb && !g.kb_held && !g.stopped {
+                drop(g);
+                let r = c
+                    .grab_keyboard(
+                        false,
+                        self.root,
+                        CURRENT_TIME,
+                        GrabMode::ASYNC,
+                        GrabMode::ASYNC,
+                    )
+                    .map_err(|e| x_err("GrabKeyboard", e))
+                    .and_then(|k| k.reply().map_err(|e| x_err("GrabKeyboard", e)));
+                match r {
+                    Ok(r) if r.status == GrabStatus::SUCCESS => {
+                        grabbed_kb = true;
+                    }
+                    Ok(r) => {
+                        let _ = c.ungrab_pointer(CURRENT_TIME);
+                        let _ = c.flush();
+                        return Err(grab_err("GrabKeyboard", r.status));
+                    }
+                    Err(e) => {
+                        let _ = c.ungrab_pointer(CURRENT_TIME);
+                        let _ = c.flush();
+                        return Err(e);
+                    }
+                }
+                g = sh.lock();
+            }
             if g.stopped {
                 drop(g);
                 let _ = c.ungrab_pointer(CURRENT_TIME);
@@ -1448,6 +1482,8 @@ mod xcap {
             g.kb_held = true;
             g.ptr_held = true;
             g.cursor = cursor;
+            g.decoder.end_swallow();
+            g.decoder.reset_rem();
             g.decoder.reseed(held);
             g.machine.set_suppress(Instant::now());
             drop(g);
@@ -1947,7 +1983,7 @@ mod tests {
         assert!(p.stalled_for(t).is_none());
     }
 
-    /// K-10: `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
+    /// `spill` membangun ulang Scroll/Pointer gabungan dengan komponen dan urutan benar.
     #[test]
     fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
         let (mut p, rx) = pump(1);
@@ -2853,7 +2889,7 @@ mod tests {
         fn xvfb_capture_stop_and_drop_release_everything() {
             let rig = Rig::new(64);
             // Koneksi capture ditahan terbuka lewat `keep`: grab hanya bisa lepas karena ungrab
-            // eksplisit (`halt`), bukan karena server melepasnya saat koneksi putus (N-3).
+            // eksplisit (`halt`), bukan karena server melepasnya saat koneksi putus.
             for explicit in [true, false] {
                 let (tx, _rx) = sync_channel(8);
                 let ctl = xcap::start(tx).unwrap();
@@ -2897,7 +2933,7 @@ mod tests {
             );
         }
 
-        /// K-44: kabel `timer_loop` -> `timer_done`. Koneksi putus (`lost`) saat antrean engine
+        /// kabel `timer_loop` -> `timer_done`. Koneksi putus (`lost`) saat antrean engine
         /// penuh: utas pengawas sungguhan TIDAK boleh keluar sebelum `Stopped(Fatal)` terkuras.
         #[test]
         #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]

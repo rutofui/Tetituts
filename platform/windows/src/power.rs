@@ -1,6 +1,6 @@
 //! Penjaga aktivitas (power request).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
+//! KONSTRUKTOR BEKU: `power::Guard::new(opts: &AdapterOpts) -> io::Result<Guard>` (impl `PowerHint`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Keputusan (kecocokan-port.md 3.3, kolom win): `PowerCreateRequest` + `PowerSetRequest(

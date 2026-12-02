@@ -1,4 +1,4 @@
-// Tes panel layout (WS-51): segmen digambar hanya dari backend, untuk setiap fixtures/layout/*.json.
+// Tes panel layout: segmen digambar hanya dari backend, untuk setiap fixtures/layout/*.json.
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -257,27 +257,39 @@ test("Tempatkan perangkat: diletakkan di kanan semua monitor, bebas benturan", a
   m.panel.unmount();
 });
 
-test("tata letak kosong dapat menempatkan kedua perangkat yang terdeteksi dan menyimpannya", async () => {
-  const r = twoDevs();
-  const expected = clone(r.doc);
-  r.detected = r.doc.devices.map(({ device, monitors }) => ({ device, monitors }));
-  r.doc.devices = [];
-  r.routes = [];
-  const m = await boot({ reply: r });
-  const trayIds = () => m.root.querySelectorAll("[data-unplaced-device]").map((row) => row.getAttribute("data-unplaced-device"));
-  assert.deepEqual(trayIds(), expected.devices.map(({ device }) => device));
-  for (const { device } of expected.devices) {
-    m.root.querySelector(`[data-unplaced-device="${device}"]`).querySelector("button").click();
-    assert.ok(!trayIds().includes(device));
-  }
+test("tata letak kosong: perangkat terdeteksi bisa ditempatkan dan disimpan", async () => {
+  const state = readRawFixtures().state;
+  delete state.layout;
+  const mini = "c".repeat(64);
+  const monitor = { x: 0, y: 0, w: 100, h: 80, scale_milli: 1000, primary: true };
+  const reply = {
+    doc: { version: 2, devices: [], unplaced: [], unplaced_monitors: [] },
+    detected: [
+      { device: state.me.id, monitors: [{ ...monitor, id: "macbook" }] },
+      { device: mini, monitors: [{ ...monitor, id: "mini" }] },
+      { device: "d".repeat(64), monitors: [] },
+    ],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply, state });
+  const rows = () => m.root.querySelectorAll("[data-unplaced-device]");
+  assert.deepEqual(rows().map((e) => e.getAttribute("data-unplaced-device")), ["self", mini]);
+
+  rows()[0].querySelector("button").click();
+  assert.deepEqual(rows().map((e) => e.getAttribute("data-unplaced-device")), [mini]);
+  rows()[0].querySelector("button").click();
+  assert.equal(rows().length, 0);
+  assert.equal(card(m.root, mini, "mini").getAttribute("data-x"), "100");
+
   button(m.root, "apply").click();
   await tick();
-  assert.deepEqual(m.applies, [{ doc: expected }]);
-  assert.deepEqual(trayIds(), []);
+  assert.deepEqual(m.applies[0].doc.devices.map((d) => d.device), ["self", mini]);
+  assert.equal(rows().length, 0);
   m.panel.unmount();
 });
 
-// --- Perbaikan 1 (review WS-51): balapan pratinjau, susunan aktif, sibuk, fokus ---
+// --- Perbaikan 1: balapan pratinjau, susunan aktif, sibuk, fokus ---
 const B = "b".repeat(64);
 const up = (m) => key(card(m.root, "self", "a"), "ArrowUp");
 const emitPreview = (m, req, routes) => m.ipc.emit(m.ipc.EVENTS.layout_preview, { type: "layout_preview", req, routes, conflicts: [] });
@@ -521,8 +533,8 @@ test("fokus tombol Tempatkan bertahan setelah update(state); baris hilang -> tom
   m.panel.update(st);
   assert.equal(m.doc.activeElement, placeBtn(m.root, "[data-unplaced-device]"), "jatuh ke tombol baki pertama");
   const st2 = clone(st);
-  st2.layout.detected = st2.layout.detected.filter(({ device }) => device !== P);
-  st2.layout.doc.unplaced = []; // baki kosong
+  st2.layout.doc.unplaced = [];
+  st2.layout.detected = []; // peer tidak lagi terdeteksi, baki kosong
   m.panel.update(st2);
   assert.equal(m.doc.activeElement, button(m.root, "apply"), "jatuh ke Terapkan");
   m.panel.unmount();
@@ -586,4 +598,63 @@ test("tanpa akses ke global Tauri dan tanpa fungsi kontak di berkas panel", () =
   assert.ok(!src.includes("__TAURI__"));
   assert.ok(!/contacts/i.test(src));
   assert.ok(!/from\s+["'][^"']*ipc\.js["']/.test(src), "ipc hanya lewat ctx");
+});
+
+test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & mengirim ke layout_apply", async () => {
+  const reply = {
+    doc: {
+      version: 2,
+      devices: [
+        { device: "self", x: 0, y: 0, monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] },
+      ],
+      unplaced: ["peer-b"],
+      unplaced_monitors: [],
+      sync: { revision: 3, updated_at_ms: 1700000000000, origin: "self", auto: true },
+    },
+    detected: [
+      { device: "self", monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] },
+      { device: "peer-b", monitors: [{ id: "m1", x: 0, y: 0, w: 1280, h: 720 }] },
+    ],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
+  const syncEl = m.root.querySelector("[data-sync-status]");
+  assert.equal(syncEl.hasAttribute("hidden"), false);
+  assert.match(syncEl.textContent, /otomatis.*rev 3/);
+
+  button(m.root, "auto-arrange").click();
+  await tick();
+  assert.equal(m.previews.length, 1, "Susun otomatis memicu pratinjau langsung");
+  assert.equal(m.previews[0].doc.devices.length, 2);
+  assert.equal(m.previews[0].doc.devices[0].x, 0);
+  assert.equal(m.previews[0].doc.devices[1].x, 1920);
+  assert.equal(m.previews[0].doc.devices[1].y, 180);
+
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(m.applies.length, 1);
+  assert.equal(m.applies[0].doc.devices.length, 2);
+  m.panel.unmount();
+});
+
+test("autoArrange mempertahankan peer offline yang belum terdeteksi di baki unplaced", async () => {
+  const offlinePeer = "d".repeat(64);
+  const reply = {
+    doc: {
+      version: 2,
+      devices: [{ device: "self", x: 0, y: 0, monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] }],
+      unplaced: [offlinePeer],
+      unplaced_monitors: [],
+    },
+    detected: [{ device: "self", monitors: [{ id: "m0", x: 0, y: 0, w: 1920, h: 1080 }] }],
+    routes: [],
+    conflicts: [],
+  };
+  const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
+  button(m.root, "auto-arrange").click();
+  await tick();
+  assert.deepEqual(m.previews[0].doc.unplaced, [offlinePeer]);
+  assert.equal(m.root.querySelectorAll("[data-unplaced-device]").length, 1);
+  m.panel.unmount();
 });

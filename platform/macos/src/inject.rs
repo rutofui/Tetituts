@@ -1,9 +1,9 @@
 //! Injeksi input macOS (sisi tujuan): `Input` K-1 -> event Quartz (`CGEventPost`).
-//! Disalin dari `desktop/src/macos_input.rs` lalu dibungkus sebagai `InputSink` (K-3); WS-20
+//! Disalin dari `desktop/src/macos_input.rs` lalu dibungkus sebagai `InputSink`; WS-20
 //! menambahkan pointer absolut, kursor virtual, hitungan klik, faktor scroll terukur dan
 //! pengulangan tuts.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `inject::Sink::arm() -> io::Result<Sink>`
+//! KONSTRUKTOR BEKU: `inject::Sink::arm() -> io::Result<Sink>`
 //! (impl `tetituts::ports::InputSink`; `PermissionDenied` bila posting event tidak
 //! diizinkan OS). Tanda tangan tidak boleh berubah.
 //!
@@ -15,10 +15,10 @@
 //! - Semua event (termasuk ulangan tuts) diberi `keymap::TAG` agar `capture` mengabaikan
 //!   event buatan sendiri.
 //! - `MoveTo{monitor,x,y}`: `monitor` = indeks pada daftar `set_monitors`; `MonitorInfo.id` =
-//!   UUID layar (K-8) -> `display::display_for` -> `CGDisplayBounds` (titik global Quartz,
+//!   UUID layar -> `display::display_for` -> `CGDisplayBounds` (titik global Quartz,
 //!   asal kiri-atas layar utama). `layout::denormalize` memetakan 0..=65535 ke 0..=lebar-1,
 //!   jadi 65535 = piksel terakhir DI DALAM layar. Indeks/UUID/layar tak dikenal -> `Ok` +
-//!   `unsupported_count` (T-2). `caps().pointer_absolute = true`.
+//!   `unsupported_count`. `caps().pointer_absolute = true`.
 //! - `Motion`: kursor virtual (posisi internal) + jepit ke GABUNGAN layar (titik terdekat di
 //!   gabungan persegi). Posisi virtual dipercaya selama event terakhir < `TRUST_WINDOW` (posting
 //!   Quartz asinkron: membaca ulang posisi Quartz saat event sebelumnya masih antre membuat
@@ -95,6 +95,7 @@ extern "C" {
         ...
     ) -> Event;
     fn CGEventGetLocation(event: Event) -> Point;
+    fn CGEventGetFlags(event: Event) -> u64;
     fn CGEventGetIntegerValueField(event: Event, field: u32) -> i64;
     fn CGEventSetIntegerValueField(event: Event, field: u32, value: i64);
     fn CGEventSetFlags(event: Event, flags: u64);
@@ -437,10 +438,10 @@ fn move_kind(held: &BTreeSet<Control>) -> (u32, u32) {
         (6, 0) // leftMouseDragged
     } else if held.contains(&Control::Button(2)) {
         (7, 1) // rightMouseDragged
-    } else if held.contains(&Control::Button(3)) {
-        (27, 2) // otherMouseDragged
     } else {
-        (5, 0) // mouseMoved
+        (3..=5)
+            .find(|&button| held.contains(&Control::Button(button)))
+            .map_or((5, 0), |button| (27, u32::from(button - 1)))
     }
 }
 
@@ -529,7 +530,12 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
             return Err(io::Error::other("pembuatan event Quartz gagal"));
         }
         CGEventSetIntegerValueField(event, F_USER_DATA, TAG);
-        CGEventSetFlags(event, flags);
+        let modifier_mask = keymap::MODIFIERS
+            .iter()
+            .fold(0, |mask, (group, bit)| mask | group | bit);
+        // Pertahankan flag bawaan event seperti keypad, tetapi gunakan modifier sesi
+        // jarak jauh untuk bit umum dan sisi fisiknya.
+        CGEventSetFlags(event, (CGEventGetFlags(event) & !modifier_mask) | flags);
         CGEventPost(0, event);
         CFRelease(event);
     }
@@ -573,7 +579,7 @@ pub struct Sink {
 }
 
 impl Sink {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Panggil hanya setelah pengguna lokal mengizinkan
+    /// KONSTRUKTOR BEKU. Panggil hanya setelah pengguna lokal mengizinkan
     /// sesi ini. `PermissionDenied` bila `CGPreflightPostEventAccess` false.
     pub fn arm() -> io::Result<Sink> {
         if !can_post() {
@@ -706,7 +712,7 @@ impl Sink {
             }
             Action::MoveTo { monitor, x, y } => {
                 match move_target(&self.monitors, monitor, x, y, self.os.bounds) {
-                    // T-2: monitor tidak dikenal -> Ok + dihitung.
+                    // monitor tidak dikenal -> Ok + dihitung.
                     None => {
                         self.unsupported += 1;
                         return Ok(());
@@ -807,12 +813,19 @@ impl InputSink for Sink {
                 first_err.get_or_insert(e);
             }
         }
-        // Hitungan klik direset SESUDAH `Up` (yang memakai hitungan `Down`-nya).
+        // Hitungan klik dan cache kursor direset SESUDAH `Up` (yang memakai hitungan `Down`-nya).
         self.clicks = Clicks::default();
+        self.cursor = None;
         match first_err {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let _ = self.finish_cleanup();
     }
 }
 
@@ -949,7 +962,7 @@ mod input_tests {
             Action::Unsupported
         );
         assert_eq!(
-            tr(Input::Down(Control::Button(4)), &[]),
+            tr(Input::Down(Control::Button(6)), &[]),
             Action::Unsupported
         );
         // Up tanpa Down milik kita: tidak ada efek, tidak dihitung.
@@ -1007,7 +1020,7 @@ mod input_tests {
         assert_eq!(sp.len(), 1);
         assert_eq!(at_of(&sp[0]), Point { x: 1499.0, y: 0.0 });
         assert!(matches!(sp[0], Spec::Mouse { kind: 5, .. }));
-        // T-2: monitor tak dikenal -> Ok + hitung, tidak ada event.
+        // monitor tak dikenal -> Ok + hitung, tidak ada event.
         s.dispatch(Input::MoveTo {
             monitor: 9,
             x: 0,
@@ -1282,7 +1295,7 @@ mod input_tests {
 
     #[test]
     fn input_wheel_direction_matches_k1() {
-        // K-1: positif vertikal = atas, positif horizontal = kiri. Konvensi Quartz sama
+        // positif vertikal = atas, positif horizontal = kiri. Konvensi Quartz sama
         // (wheel1 positif = atas, wheel2 positif = kiri): tanda diteruskan tanpa dibalik.
         let mut acc = (0, 0);
         let px = PX_PER_NOTCH as i32;
@@ -1359,7 +1372,7 @@ mod input_tests {
         s.dispatch(Input::Up(Control::Key(0xffff))).unwrap(); // Up tanpa Down: Noop
         s.dispatch(Input::Down(Control::Key(0x32))).unwrap(); // non-US #
         s.dispatch(Input::Down(Control::Key(0x32))).unwrap();
-        s.dispatch(Input::Down(Control::Button(4))).unwrap();
+        s.dispatch(Input::Down(Control::Button(6))).unwrap();
         assert_eq!(s.unmapped_usages(), vec![0x32, 0xffff]);
         assert_eq!(s.unsupported_count(), 4);
         assert!(!s.cleanup_pending());
@@ -1397,7 +1410,7 @@ mod input_tests {
                 down: true,
                 autorepeat: true
             }
-            && *f == keymap::FLAG_SHIFT));
+            && *f == (keymap::FLAG_SHIFT | 0x2)));
         // Setelah Up, tidak ada event lagi (Up adalah event terakhir untuk tuts itu).
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(specs(&log).len(), after_up);

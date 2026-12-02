@@ -1,4 +1,4 @@
-//! Pesan protokol kendali v2 (K-2), tag kawat K-1, dan tipe kontrak murni bersama
+//! Pesan protokol kendali v2, tag kawat K-1, dan tipe kontrak murni bersama
 //! (konfigurasi rute/lease, fokus). Modul murni (tanpa fitur `net`).
 //!
 //! Format kawat koneksi kendali: `[u32 panjang BE][u8 tag][isi]`, panjang ≤ 64 KiB.
@@ -18,7 +18,6 @@
 //! Modul `crate::layout_doc::hexid` (`id32`, `id32_opt`, `id32_vec`, `id32_set`,
 //! `id32_map`) yang dipakai `#[serde(with = ...)]` di sini adalah bagian kontrak
 //! beku K-5/K-6 (tidak dipindah).
-#![allow(dead_code)]
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -32,7 +31,7 @@ pub const ALPN_DATA: &[u8] = b"tetituts/data/1";
 pub const ALPN_PAIR: &[u8] = b"tetituts/pair/1";
 /// Pesan logis terakit (lewat `Part`).
 pub const MAX_MSG_BYTES: usize = 2 * 1024 * 1024;
-/// Potongan `Part` pada rute cepat; rute lambat memakai [`MAX_PART_BYTES_SLOW`] (D-04).
+/// Potongan `Part` pada rute cepat; rute lambat memakai [`MAX_PART_BYTES_SLOW`].
 pub const MAX_PART_BYTES: usize = 16 * 1024;
 pub const MAX_PART_BYTES_SLOW: usize = 2 * 1024;
 /// Satu `Message` dalam frame tag 6.
@@ -50,6 +49,8 @@ pub const MAX_LABEL_BYTES: usize = 63;
 pub const MAX_MONITOR_ID_BYTES: usize = 64;
 pub const MAX_MONITORS: usize = 32;
 pub const MAX_ROSTER: usize = 64;
+pub const MAX_LAYOUT_DEVICES: usize = MAX_ROSTER;
+pub const MAX_LAYOUT_UNPLACED_MONITORS: usize = MAX_LAYOUT_DEVICES * MAX_MONITORS;
 pub const MAX_IDENTIFY_LABELS: usize = MAX_MONITORS;
 /// Teks clipboard (sama dengan `clipboard::MAX_TEXT_BYTES`).
 pub const MAX_CLIP_TEXT_BYTES: usize = 1024 * 1024;
@@ -81,6 +82,7 @@ bitflags::bitflags! {
         const BROADCAST_TARGET = 1 << 7;
         const DRAG_SOURCE      = 1 << 8;
         const DRAG_TARGET      = 1 << 9;
+        const LAYOUT_SYNC      = 1 << 10;
     }
 }
 
@@ -101,7 +103,7 @@ pub enum Priority {
 // ---------------------------------------------------------------- bidang bersama
 
 /// `x, y, w, h`: satu ruang logis yang konsisten antarmonitor satu perangkat,
-/// tanpa tumpang tindih (D-11).
+/// tanpa tumpang tindih.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorInfo {
     /// ≤ [`MAX_MONITOR_ID_BYTES`].
@@ -255,6 +257,35 @@ pub enum CancelReason {
     Error,
 }
 
+/// Bentuk kawat `layout_doc::LayoutMonitor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutMonitorWire {
+    #[serde(deserialize_with = "bounded::monitor_id")]
+    pub id: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: u32,
+    pub h: u32,
+}
+
+/// Bentuk kawat `layout_doc::LayoutDevice`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutDeviceWire {
+    pub device: DeviceId,
+    pub x: i32,
+    pub y: i32,
+    #[serde(deserialize_with = "bounded::monitors")]
+    pub monitors: Vec<LayoutMonitorWire>,
+}
+
+/// Bentuk kawat `layout_doc::UnplacedMonitor`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnplacedMonitorWire {
+    pub device: DeviceId,
+    #[serde(deserialize_with = "bounded::monitor_id")]
+    pub id: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryOutcome {
@@ -403,6 +434,19 @@ pub enum Message {
         offer: OfferId,
         dropped: bool,
     },
+    /// Sinkronisasi tata letak antarsesi kendali (`Caps::LAYOUT_SYNC`).
+    LayoutSync {
+        revision: u64,
+        updated_at_ms: u64,
+        origin: DeviceId,
+        auto: bool,
+        #[serde(deserialize_with = "bounded::layout_devices")]
+        devices: Vec<LayoutDeviceWire>,
+        #[serde(deserialize_with = "bounded::layout_devices")]
+        unplaced: Vec<DeviceId>,
+        #[serde(deserialize_with = "bounded::layout_unplaced_monitors")]
+        unplaced_monitors: Vec<UnplacedMonitorWire>,
+    },
 }
 
 impl Message {
@@ -429,6 +473,7 @@ impl Message {
                 | Message::TransferOffer { .. }
                 | Message::TransferDone { .. }
                 | Message::Roster { .. }
+                | Message::LayoutSync { .. }
         )
     }
 
@@ -509,6 +554,34 @@ impl Message {
                     {
                         check_str("TransferDone.entries.renamed", r, MAX_RENAMED_BYTES)?;
                     }
+                }
+                Ok(())
+            }
+            Message::LayoutSync {
+                devices,
+                unplaced,
+                unplaced_monitors,
+                ..
+            } => {
+                check_len("LayoutSync.devices", devices.len(), MAX_LAYOUT_DEVICES)?;
+                for d in devices {
+                    check_len(
+                        "LayoutSync.devices.monitors",
+                        d.monitors.len(),
+                        MAX_MONITORS,
+                    )?;
+                    for m in &d.monitors {
+                        check_str("LayoutMonitorWire.id", &m.id, MAX_MONITOR_ID_BYTES)?;
+                    }
+                }
+                check_len("LayoutSync.unplaced", unplaced.len(), MAX_LAYOUT_DEVICES)?;
+                check_len(
+                    "LayoutSync.unplaced_monitors",
+                    unplaced_monitors.len(),
+                    MAX_LAYOUT_UNPLACED_MONITORS,
+                )?;
+                for um in unplaced_monitors {
+                    check_str("UnplacedMonitorWire.id", &um.id, MAX_MONITOR_ID_BYTES)?;
                 }
                 Ok(())
             }
@@ -761,6 +834,8 @@ pub mod bounded {
     vec_fns! {
         monitors = MAX_MONITORS,
         roster = MAX_ROSTER,
+        layout_devices = MAX_LAYOUT_DEVICES,
+        layout_unplaced_monitors = MAX_LAYOUT_UNPLACED_MONITORS,
         identify_labels = MAX_IDENTIFY_LABELS,
         entries = MAX_TRANSFER_ENTRIES,
         hashes = MAX_TRANSFER_ENTRIES,
@@ -1041,9 +1116,9 @@ impl PartReader {
     }
 }
 
-// ---------------------------------------------------------------- tipe kontrak beku (C-1)
+// ---------------------------------------------------------------- tipe kontrak beku
 
-/// Kelas rute: parameter lease, ukuran `Part`, batas file (D-04, D-05).
+/// Kelas rute: parameter lease, ukuran `Part`, batas file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteClass {
@@ -1059,7 +1134,7 @@ pub struct Limits {
     pub max_file_bytes_fast: u64,
     /// Ukuran maksimum satu file di rute lambat (Tailscale relay, BLE); awal 5 MiB.
     pub max_file_bytes_slow: u64,
-    /// Transfer bersamaan (D-12): 2.
+    /// Transfer bersamaan: 2.
     pub max_concurrent_transfers: u32,
     /// Kuota cache privat clipboard-file: 2 GiB.
     pub cache_quota_bytes: u64,
@@ -1094,20 +1169,20 @@ impl Limits {
 /// Masa lease, heartbeat, tenggat grant.
 pub type LeaseTiming = (Duration, Duration, Duration);
 
-/// LAN/loopback: 750 ms, 200 ms, 500 ms (D-05).
+/// LAN/loopback: 750 ms, 200 ms, 500 ms.
 pub const LEASE_FAST_DEFAULT: LeaseTiming = (
     Duration::from_millis(750),
     Duration::from_millis(200),
     Duration::from_millis(500),
 );
-/// Rute lambat: 1500 ms, 400 ms, 1500 ms (D-05).
+/// Rute lambat: 1500 ms, 400 ms, 1500 ms.
 pub const LEASE_SLOW_DEFAULT: LeaseTiming = (
     Duration::from_millis(1500),
     Duration::from_millis(400),
     Duration::from_millis(1500),
 );
 
-/// Jenis rute aktif ke peer (penentu [`RouteClass`], D-04). IPC (K-5):
+/// Jenis rute aktif ke peer (penentu [`RouteClass`], D-04). IPC:
 /// `"lan" | "tailscale" | "ble" | "loopback"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1118,9 +1193,9 @@ pub enum RouteKind {
     Loopback,
 }
 
-// ---------------------------------------------------------------- fokus (K-4, N-2)
+// ---------------------------------------------------------------- fokus
 
-/// Status fokus router (WS-13) dan fokus bagi kait (`SharingHooks`). Tidak
+/// Status fokus router dan fokus bagi kait (`SharingHooks`). Tidak
 /// melintasi IPC; tampilan IPC-nya `engine::api::FocusState`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FocusView {
@@ -1139,7 +1214,7 @@ pub enum FocusTarget {
     Peer(#[serde(with = "crate::layout_doc::hexid::id32")] DeviceId),
 }
 
-// ---------------------------------------------------------------- tag kawat (K-1)
+// ---------------------------------------------------------------- tag kawat
 
 /// Tag frame (byte pertama tiap frame koneksi kendali, K-1). Ruang angka 1-7;
 /// BERBEDA dari [`InputKind`] (jenis muatan input, 0-6).
@@ -1366,6 +1441,29 @@ mod tests {
                 offer: [1; 16],
                 dropped: true,
             },
+            Message::LayoutSync {
+                revision: 2,
+                updated_at_ms: 1_700_000_000_000,
+                origin: [1; 32],
+                auto: false,
+                devices: vec![LayoutDeviceWire {
+                    device: [1; 32],
+                    x: 0,
+                    y: 0,
+                    monitors: vec![LayoutMonitorWire {
+                        id: "m0".into(),
+                        x: 0,
+                        y: 0,
+                        w: 1920,
+                        h: 1080,
+                    }],
+                }],
+                unplaced: vec![[2; 32]],
+                unplaced_monitors: vec![UnplacedMonitorWire {
+                    device: [2; 32],
+                    id: "ext".into(),
+                }],
+            },
         ]
     }
 
@@ -1382,7 +1480,7 @@ mod tests {
     fn samples_cover_all_variants() {
         // indeks varian postcard = byte pertama untuk varian < 128
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-        assert_eq!(idx, (0..24).collect::<Vec<u8>>());
+        assert_eq!(idx, (0..25).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1422,7 +1520,7 @@ mod tests {
 
     #[test]
     fn unknown_variant_rejected() {
-        assert!(decode(&[24]).is_err());
+        assert!(decode(&[25]).is_err());
         assert!(decode(&[127]).is_err());
         assert!(decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).is_err());
         assert!(decode(&[]).is_err());
@@ -1674,6 +1772,7 @@ mod tests {
             Normal, Normal, Normal, Normal, Normal, // Clip*
             Normal, Normal, Normal, Normal, Normal, Normal, // Transfer*
             Normal, Normal, // Drag*
+            Normal, // LayoutSync
         ];
         let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
         assert_eq!(got, expect);
@@ -1686,7 +1785,7 @@ mod tests {
             .filter(|m| m.allowed_in_part())
             .map(|m| encode(m)[0])
             .collect();
-        assert_eq!(ok, vec![3, 13, 14, 17, 21]);
+        assert_eq!(ok, vec![3, 13, 14, 17, 21, 24]);
     }
 
     // ------------------------------------------------------------ frame Msg / Part

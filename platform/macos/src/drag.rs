@@ -1,7 +1,6 @@
 //! Drag lintas perangkat macOS. KERANGKA WS-01 (port drag ditambah di batas G-4/G-5) + bahan SPIKE WS-75.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `drag::Drag::new() -> io::Result<Drag>` (kerangka: `Unsupported`).
-//! Pengisi: WS-20/WS-21 pada batas G-4/G-5. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `drag::Drag::new() -> io::Result<Drag>` (kerangka: `Unsupported`).
 //!
 //! SPIKE WS-75 (aditif, BUKAN port produk; dipakai `examples/drag_probe.rs`):
 //! - fungsi murni yang bisa diuji tanpa GUI/izin: [`names_match`], [`verify_delivery`],

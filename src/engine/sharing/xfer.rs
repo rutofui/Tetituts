@@ -1,4 +1,4 @@
-//! Bagian transfer subsistem berbagi (WS-31): `TransferMgr` (D-13) + pekerja kanal
+//! Bagian transfer subsistem berbagi: `TransferMgr` + pekerja kanal
 //! data (dial/bind/parkir/kirim/terima/relay/terbit), batas kelas rute, D-21.
 //!
 //! `TransferMgr` adalah mesin status tanpa I/O; berkas ini mengeksekusi semua
@@ -16,7 +16,7 @@
 //! - ikat-lalu-parkir: bind SEGERA di pekerja (`MAX_BINDS`), lalu parkir koneksi
 //!   TERIKAT (4/peer, 16 total, TTL 5 s) sampai `StartSend`/`StartReceive`/
 //!   `StartRelay` tiba; `set_io_timeout` kelas rute setelah terikat;
-//! - `flags.is_cancelled()` tepat sebelum dial dan sebelum bind (N-2);
+//! - `flags.is_cancelled()` tepat sebelum dial dan sebelum bind;
 //! - `shutdown_handle` diambil SEBELUM koneksi pindah ke pekerja.
 //!
 //! Nilai `why` yang keluar ke UI selalu dari [`WHY_CODES`] (tabel WHY panel
@@ -74,7 +74,7 @@ const META_TTL: Duration = Duration::from_secs(120);
 const META_MAX: usize = 256;
 /// Selang sapuan cache clipboard-file.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
-/// K-32: fase tanpa tenggat di mgr tidak boleh memegang slot selamanya. Prompt konflik
+/// fase tanpa tenggat di mgr tidak boleh memegang slot selamanya. Prompt konflik
 /// penerima (pengguna memilih nama), `Publishing` (pekerja terbit macet), dan
 /// `Verified` pengirim (menunggu `TransferDone`; harus melebihi tenggat konflik).
 const CONFLICT_TIMEOUT: Duration = Duration::from_secs(300);
@@ -84,7 +84,7 @@ const VERIFIED_TIMEOUT: Duration = Duration::from_secs(360);
 /// Kunci proses untuk buku catatan staging (baca-ubah-tulis).
 static LEDGER_LOCK: Mutex<()> = Mutex::new(());
 
-/// K-2/R-1: buku catatan staging di direktori MILIK APLIKASI (`books` =
+/// buku catatan staging di direktori MILIK APLIKASI (`books` =
 /// `cfg.cache_dir/staging-ledger`), tidak pernah di folder terima: folder terima bisa
 /// ditulis pihak lain (symlink tertanam) dan nama buku bisa ditebak dari device id.
 /// Satu buku per (jalur kanonik folder terima, `me`). Nama dir staging
@@ -205,7 +205,7 @@ fn note_new_staging(books: &Path, dir: &Path, me: DeviceId, dest: &Path, before:
     }
 }
 
-/// K-22/K-2: hapus sisa staging yatim yang TERCATAT di buku `me` untuk `dir`
+/// hapus sisa staging yatim yang TERCATAT di buku `me` untuk `dir`
 /// (instans/profil lain di folder yang sama tidak tersentuh, juga berkas pengguna).
 /// Hanya direktori sungguhan (tidak mengikuti symlink, juga subfolder `Tetituts`)
 /// berpola `.tetituts-<32 hex>`. Dipanggil saat start (tak ada transfer hidup) dan
@@ -214,20 +214,52 @@ pub(crate) fn sweep_orphans(books: &Path, dir: &Path, me: DeviceId) -> usize {
     let Some(path) = ledger_path(books, dir, me) else {
         return 0;
     };
+    let sweep_path = path.with_extension("sweeping");
     let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut entries = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        if std::fs::rename(&path, &sweep_path).is_ok() {
+            ledger_read(&sweep_path)
+        } else {
+            ledger_read(&path)
+        }
+    } else if std::fs::symlink_metadata(&sweep_path).is_ok_and(|m| m.is_file()) {
+        ledger_read(&sweep_path)
+    } else {
+        Vec::new()
+    };
+    // Juga gabungkan sisa berkas `.sweeping` sebelumnya jika ada.
     let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
     let sub_ok = real_dir(&dir.join("Tetituts"));
     let mut n = 0;
-    for rel in ledger_read(&path) {
-        if rel.starts_with("Tetituts/") && !sub_ok {
+    let mut keep = Vec::new();
+    for rel in entries.drain(..) {
+        let p = if let Some(name) = rel.strip_prefix("Tetituts/") {
+            if !sub_ok {
+                continue;
+            }
+            dir.join("Tetituts").join(name)
+        } else {
+            dir.join(&rel)
+        };
+        if !real_dir(&p) {
             continue;
         }
-        let p = dir.join(&rel);
-        if real_dir(&p) && std::fs::remove_dir_all(&p).is_ok() {
+        if std::fs::remove_dir_all(&p).is_ok() {
             n += 1;
+        } else {
+            keep.push(rel);
         }
     }
-    let _ = std::fs::remove_file(&path);
+    if keep.is_empty() {
+        let _ = std::fs::remove_file(&sweep_path);
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    } else {
+        let mut text = keep.join("\n");
+        text.push('\n');
+        let _ = ledger_write(&sweep_path, &text);
+    }
     n
 }
 
@@ -414,7 +446,7 @@ fn authorizer(
     }
 }
 
-/// D-21: tidur sebesar `wait` dalam irisan kecil agar pembatalan tetap cepat.
+/// tidur sebesar `wait` dalam irisan kecil agar pembatalan tetap cepat.
 fn pace_sleep(wait: Duration, flags: &JobFlags) -> io::Result<()> {
     let end = Instant::now() + wait;
     loop {
@@ -515,9 +547,7 @@ fn classify_send(e: &io::Error) -> DataFailure {
     }
 }
 
-/// C-7: tolak lebih awal (`no_space`) bila ruang bebas folder penerimaan < ukuran tawaran.
-/// ponytail: hanya Unix (`statvfs`); Windows tanpa cek awal (ENOSPC saat menulis tetap gagal
-/// bersih), tambah `GetDiskFreeSpaceExW` bila perlu.
+/// Tolak lebih awal (`no_space`) bila ruang bebas folder penerimaan < ukuran tawaran.
 fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
     #[cfg(unix)]
     if let Ok(s) = rustix::fs::statvfs(dir) {
@@ -528,7 +558,30 @@ fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
             ));
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail = 0_u64;
+        // SAFETY: `wide` berakhiran NUL; `free_avail` menunjuk u64 yang dapat ditulis.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && free_avail < need {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "ruang disk tidak cukup",
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = (dir, need);
     Ok(())
 }
@@ -537,13 +590,15 @@ fn classify_receive(e: &io::Error) -> DataFailure {
     if e.kind() == io::ErrorKind::InvalidData && e.to_string().contains("SHA-256") {
         return DataFailure::VerifyFailed;
     }
-    if e.kind() == io::ErrorKind::StorageFull {
-        return DataFailure::Fatal("no_space".into());
+    match e.kind() {
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
+            DataFailure::Fatal("no_space".into())
+        }
+        io::ErrorKind::PermissionDenied
+        | io::ErrorKind::FileTooLarge
+        | io::ErrorKind::ReadOnlyFilesystem => DataFailure::Fatal("io".into()),
+        _ => DataFailure::Disconnected,
     }
-    if e.kind() == io::ErrorKind::PermissionDenied {
-        return DataFailure::Fatal("io".into());
-    }
-    DataFailure::Disconnected
 }
 
 // ------------------------------------------------------------------ keadaan
@@ -580,7 +635,7 @@ struct Meta {
     /// Entri tawaran (hanya relay: manifest relay dibangun dari ini).
     entries: Option<Vec<EntryWire>>,
     /// Generasi sesi kendali tiap kaki saat tawaran terakhir dikonfirmasi di sesi itu
-    /// (dibuat/dikirim/diterima ulang); TIDAK disamakan oleh `session` (S-1).
+    /// (dibuat/dikirim/diterima ulang); TIDAK disamakan oleh `session`.
     /// Percobaan yang berjalan memakai `Start.gen`.
     gen: [u64; 2],
     at: Instant,
@@ -608,7 +663,7 @@ struct Start {
     resume: Option<(u32, u64)>,
     route: RouteClass,
     at: Instant,
-    /// S-1: generasi sesi kendali tiap kaki saat PERCOBAAN ini dimulai.
+    /// generasi sesi kendali tiap kaki saat PERCOBAAN ini dimulai.
     gen: [u64; 2],
 }
 
@@ -732,15 +787,16 @@ struct Sess {
 pub(crate) struct XferPart {
     me: Origin,
     mgr: TransferMgr,
+    limits: Limits,
     auto_accept: bool,
     receive_dir: PathBuf,
     cache_dir: PathBuf,
-    /// R-1: direktori buku staging (milik aplikasi); kosong = tanpa buku.
+    /// direktori buku staging (milik aplikasi); kosong = tanpa buku.
     books: PathBuf,
     cache_quota: u64,
     cache: Arc<Mutex<Option<Cache>>>,
     last_sweep: Option<Instant>,
-    /// K-32: (jenis fase, sejak kapan) per tawaran yang sedang dipantau.
+    /// (jenis fase, sejak kapan) per tawaran yang sedang dipantau.
     watch: HashMap<OfferId, (u8, Instant)>,
     sess: HashMap<DeviceId, Sess>,
     /// `PeerEnv` terakhir per peer (tetap ada setelah sesi putus): `SetPerms` untuk
@@ -752,7 +808,7 @@ pub(crate) struct XferPart {
     binds: usize,
     buckets: HashMap<DeviceId, Arc<Mutex<TokenBucket>>>,
     bridges: Vec<Bridge>,
-    /// K-3: tawaran clipboard-file yang referensi cache-nya belum bisa dilepas
+    /// tawaran clipboard-file yang referensi cache-nya belum bisa dilepas
     /// (kunci cache dipegang pekerja); dicoba lagi tiap `tick`.
     pending_release: Vec<OfferId>,
     /// Catatan keputusan (kode pendek); untuk tes dan diagnosis. Dibatasi 256.
@@ -780,7 +836,7 @@ impl XferPart {
             cfg.cache_dir.join("staging-ledger")
         };
         if !receive_dir.as_os_str().is_empty() {
-            // K-22: sapuan staging yatim di luar thread engine (disk).
+            // sapuan staging yatim di luar thread engine (disk).
             let dir = receive_dir.clone();
             let books = books.clone();
             let _ = std::thread::Builder::new()
@@ -795,6 +851,7 @@ impl XferPart {
                 name: settings.name.clone(),
             },
             mgr,
+            limits: cfg.limits.clone(),
             auto_accept: settings.auto_accept_files,
             receive_dir,
             // `Cache::open` mengosongkan direktorinya: pakai subfolder khusus.
@@ -980,7 +1037,7 @@ impl XferPart {
             ..
         } = msg
         {
-            // D-13: jawaban menolak -> koneksi terparkir `(offer, peer)` ditutup.
+            // jawaban menolak -> koneksi terparkir `(offer, peer)` ditutup.
             if let Some(pos) = self
                 .parked
                 .iter()
@@ -997,7 +1054,7 @@ impl XferPart {
         if auto {
             self.mgr.set_auto_accept(self.auto_accept);
         }
-        // K-1: info tawaran dicatat hanya bila mgr benar-benar menyimpannya (tawaran
+        // info tawaran dicatat hanya bila mgr benar-benar menyimpannya (tawaran
         // yang ditolak tidak boleh memenuhi `META_MAX`). Efek baru dijalankan sesudah
         // ini, jadi `start_*` selalu menemukan info-nya.
         if let Some((offer, origin, destination, purpose, entries, relay)) = offered {
@@ -1064,7 +1121,7 @@ impl XferPart {
             m.entries.get_or_insert_with(|| entries.to_vec());
         }
         m.at = cx.now();
-        // S-1: tawaran dikonfirmasi ulang di sesi ini (kaki `peer` = kaki 0).
+        // tawaran dikonfirmasi ulang di sesi ini (kaki `peer` = kaki 0).
         m.gen[0] = gen;
     }
 
@@ -1103,6 +1160,7 @@ impl XferPart {
             EngineCommand::UpdateSettings(s) => {
                 self.auto_accept = s.auto_accept_files;
                 self.mgr.set_auto_accept(s.auto_accept_files);
+                self.mgr.set_name(s.name.clone());
                 if !s.receive_dir.as_os_str().is_empty() && s.receive_dir != self.receive_dir {
                     self.receive_dir = s.receive_dir.clone();
                     // Sapu folder baru hanya bila tak ada penerimaan hidup (staging
@@ -1123,9 +1181,6 @@ impl XferPart {
                         );
                     }
                 }
-                // ponytail: `TransferMgr` tidak punya setter nama; `Origin.name` pada
-                // tawaran keluar tetap nama saat start sampai engine dimulai ulang
-                // (hanya tampilan, bukan otorisasi).
                 return;
             }
             _ => return,
@@ -1237,6 +1292,15 @@ impl XferPart {
     ) {
         if !self.is_controller(hub) || self.meta.contains_key(&offer) {
             self.ev("transfer_request_ignored");
+            if !self.meta.contains_key(&offer) {
+                let _ = cx.send(
+                    hub,
+                    Message::TransferCancel {
+                        offer,
+                        why: crate::proto::CancelReason::Error,
+                    },
+                );
+            }
             return;
         }
         let now = cx.now();
@@ -1259,6 +1323,16 @@ impl XferPart {
             .mgr
             .send_files(now, offer, hub, destination, paths, Purpose::Clipboard);
         self.run(cx, eff);
+        if !self.mgr.views().iter().any(|v| v.offer == offer) {
+            self.meta.remove(&offer);
+            let _ = cx.send(
+                hub,
+                Message::TransferCancel {
+                    offer,
+                    why: crate::proto::CancelReason::Error,
+                },
+            );
+        }
     }
 
     /// `ClipReq::CancelFiles`: batalkan tawaran `offer` ke/dari `peer`.
@@ -1290,7 +1364,7 @@ impl XferPart {
         match eff {
             Effect::Send { peer, msg } => {
                 if let Message::TransferOffer { offer, .. } = &msg {
-                    // S-1: tawaran (dikirim ulang/diteruskan) di sesi sekarang.
+                    // tawaran (dikirim ulang/diteruskan) di sesi sekarang.
                     if let (Some(m), Some(b)) = (self.meta.get_mut(offer), cx.binding(peer)) {
                         if let Some(leg) = m.leg(peer) {
                             m.gen[leg] = b.generation();
@@ -1344,8 +1418,8 @@ impl XferPart {
                 ..
             } => self.cleanup(cx, offer, peer, reason),
             Effect::CloseConnection { peer, why } => {
-                // HookCtx tidak punya penutup koneksi (TIKET papan): minimal beri tahu UI.
                 self.ev("close_connection_requested");
+                cx.close_peer(peer);
                 cx.emit(EngineEvent::Notice {
                     code: "transfer_protocol_violation",
                     message: format!(
@@ -1921,7 +1995,7 @@ impl XferPart {
                     transfer_channel::resume_from_wire(resume),
                     auth,
                     |n| {
-                        // D-21: lease kaki penerima (`to`) menentukan `is_throttled`.
+                        // lease kaki penerima (`to`) menentukan `is_throttled`.
                         let wait = bucket.lock().unwrap_or_else(|e| e.into_inner()).reserve(
                             Instant::now(),
                             n as u64,
@@ -1972,7 +2046,7 @@ impl XferPart {
                 return;
             }
             Some(m) => {
-                // S-1/R-2: generasi saat tawaran terakhir dikonfirmasi di sesi (`m.gen`:
+                // generasi saat tawaran terakhir dikonfirmasi di sesi (`m.gen`:
                 // `remember`, kirim ulang `TransferOffer`, `StartX`; `session` tidak
                 // menyamakannya). Koneksi untuk tawaran yang sudah dikirim ulang di sesi
                 // baru sah walau `StartSend` baru belum ada (ikat-lalu-parkir, D-13).
@@ -2012,7 +2086,7 @@ impl XferPart {
         let gen = binding.generation();
         let io_timeout = crate::routes::params(
             cx.route_class(peer).unwrap_or(RouteClass::Fast),
-            &Limits::default(),
+            &self.limits,
         )
         .data_io_timeout;
         let cancel = self.cancel_flag(offer);
@@ -2029,7 +2103,7 @@ impl XferPart {
                 } else {
                     conn.bind_data_with(&binding, offer)
                         .map_err(|e| io::Error::other(e.to_string()))
-                        // D-13: setelah terikat, tenggat per frame = kelas rute.
+                        // setelah terikat, tenggat per frame = kelas rute.
                         .and_then(|()| conn.set_io_timeout(io_timeout))
                         .map(|()| conn)
                 };
@@ -2120,6 +2194,15 @@ impl XferPart {
                 };
                 let outcome = match res {
                     Ok((manifest, hashes, source)) => {
+                        let skipped = source.skipped().len();
+                        if skipped > 0 {
+                            cx.emit(EngineEvent::Notice {
+                                code: "files_skipped",
+                                message: format!(
+                                    "{skipped} tautan simbolis atau berkas khusus tidak ikut dikirim."
+                                ),
+                            });
+                        }
                         run.manifest = Some(Arc::new(manifest.clone()));
                         run.source = Some(Arc::new(source));
                         ManifestOutcome::Ready { manifest, hashes }
@@ -2213,7 +2296,8 @@ impl XferPart {
                 // Selalu turunkan: sukses, gagal, maupun basi (B-2(b)).
                 self.binds = self.binds.saturating_sub(1);
                 let ok = self.meta.get(&offer).is_some_and(|m| m.involves(peer))
-                    && self.run.contains_key(&offer)
+                    && (self.run.contains_key(&offer)
+                        || self.meta.get(&offer).is_some_and(|m| m.kind == Kind::Relay))
                     && Self::session_ok(cx, peer, gen);
                 let (true, Ok(conn)) = (ok, res) else {
                     self.ev("stale_bound");
@@ -2330,7 +2414,18 @@ impl XferPart {
                     }
                     Err(e) => {
                         self.ev("received_err");
-                        self.fail(cx, offer, attempt, classify_receive(&e));
+                        let mut failure = classify_receive(&e);
+                        // Penerima yang sudah dibatalkan (galat disk) tidak bisa dilanjutkan:
+                        // mengirim ulang hanya akan berputar sampai anggaran coba-ulang habis.
+                        let invalidated = self
+                            .run
+                            .get(&offer)
+                            .and_then(|r| r.receiver.as_ref())
+                            .is_some_and(|r| r.position().is_none() && !r.is_complete());
+                        if invalidated && matches!(failure, DataFailure::Disconnected) {
+                            failure = DataFailure::Fatal("io".into());
+                        }
+                        self.fail(cx, offer, attempt, failure);
                     }
                 }
             }
@@ -2380,10 +2475,20 @@ impl XferPart {
                 let dir = run.cache_dir.clone();
                 match res {
                     Ok(results) => {
-                        if self.meta[&offer].purpose == Purpose::Clipboard {
+                        let clip = self.meta[&offer].purpose == Purpose::Clipboard;
+                        if clip {
                             self.clip_result(cx, offer, peer, &tops, dir, &results);
                         }
-                        let eff = self.mgr.publish_finished(now, offer, results);
+                        let clip_failed = clip
+                            && (results.len() != tops.len()
+                                || results
+                                    .iter()
+                                    .any(|(_, o)| !matches!(o, PublishOutcome::Published { .. })));
+                        let eff = if clip_failed {
+                            self.mgr.publish_failed(now, offer, "io".into())
+                        } else {
+                            self.mgr.publish_finished(now, offer, results)
+                        };
                         self.run(cx, eff);
                     }
                     Err(_) => {
@@ -2432,7 +2537,7 @@ impl XferPart {
             self.bridges.push(Bridge::Ready { from, offer, paths });
             // Referensi clipboard dilepas segera: entri baru tidak terblokir kuota;
             // `Cache::sweep` menegakkan tenggang 10 menit dan batas usia 24 jam.
-            // K-3: kunci dipegang pekerja -> catat, dilepas pada `tick` berikut.
+            // kunci dipegang pekerja -> catat, dilepas pada `tick` berikut.
             match self.cache.try_lock() {
                 Ok(mut g) => {
                     if let Some(c) = g.as_mut() {
@@ -2478,7 +2583,7 @@ impl XferPart {
             self.ev("data_wait_timeout");
             self.fail(cx, offer, attempt, DataFailure::Disconnected);
         }
-        // K-3: lepaskan referensi cache yang tertunda (kunci tadinya dipegang pekerja).
+        // lepaskan referensi cache yang tertunda (kunci tadinya dipegang pekerja).
         if !self.pending_release.is_empty() {
             if let Ok(mut g) = self.cache.try_lock() {
                 if let Some(c) = g.as_mut() {
@@ -2512,7 +2617,7 @@ impl XferPart {
         self.prune(now);
     }
 
-    /// K-32: batalkan fase yang terlalu lama tanpa tenggat di mgr.
+    /// batalkan fase yang terlalu lama tanpa tenggat di mgr.
     fn watch_phases(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
         use crate::engine::api::TransferDirection::{Receive, Send};
         let mut expired: Vec<(OfferId, u8)> = Vec::new();
@@ -2776,7 +2881,7 @@ mod tests {
     const P: DeviceId = [2; 32];
     const Q: DeviceId = [3; 32];
 
-    /// C-7: cek ruang disk sebelum menerima -> `StorageFull` (dipetakan ke `no_space`).
+    /// cek ruang disk sebelum menerima -> `StorageFull` (dipetakan ke `no_space`).
     #[test]
     fn free_space_check_rejects_offers_larger_than_the_disk() {
         let dir = TempDir::new("ruang");
@@ -3287,7 +3392,7 @@ mod tests {
         assert_eq!(x.parked[0].offer, [0x32; 16]);
     }
 
-    /// K-2: hanya staging yang tercatat di buku MILIK instans ini yang disapu.
+    /// hanya staging yang tercatat di buku MILIK instans ini yang disapu.
     #[test]
     fn sapuan_staging_yatim_hanya_yang_tercatat_milik_instans_ini() {
         let tmp = TempDir::new("xfer-k22");
@@ -3351,7 +3456,7 @@ mod tests {
         let new = ".tetituts-4444444444444444444444444444444d";
         std::fs::create_dir(root.join(new)).unwrap();
         note_new_staging(&books, &root, ME, &root, &before);
-        // R-1: tidak ada buku di folder terima; buku ada di direktori aplikasi.
+        // tidak ada buku di folder terima; buku ada di direktori aplikasi.
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
         assert_eq!(std::fs::read_dir(&books).unwrap().count(), 1);
         assert_eq!(sweep_orphans(&books, &root, ME), 1);
@@ -3436,7 +3541,7 @@ mod tests {
         assert!(dest.join(other).exists());
         assert!(palsu.exists() && std::fs::symlink_metadata(&path).is_err());
 
-        // C-1 (review-WS-31-ulang-2): `Tetituts` diganti symlink ke direktori lain yang
+        // `Tetituts` diganti symlink ke direktori lain yang
         // berisi staging bernama sama dengan yang tercatat; sapuan tidak mengikutinya.
         let before = staging_names(&dest);
         let st2 = ".tetituts-7777777777777777777777777777777a";
@@ -3818,7 +3923,7 @@ mod tests {
         assert!(x.meta[&offer].entries.is_none());
     }
 
-    /// S-1/R-2: sesi gen 1, percobaan dimulai, lalu sesi gen 2 SEBELUM tawaran
+    /// sesi gen 1, percobaan dimulai, lalu sesi gen 2 SEBELUM tawaran
     /// dikonfirmasi ulang di sesi itu: koneksi data gen 2 ditolak `reject_stale`.
     /// Koneksi yang diikat di sesi gen 1 dan baru selesai setelah reconnect juga
     /// ditolak (`stale_bound`), tidak dipasang ke percobaan mana pun.
@@ -3910,7 +4015,7 @@ mod tests {
         assert!(x.parked.is_empty());
     }
 
-    /// S-1: tawaran masuk belum dikonfirmasi ulang di sesi gen 2 -> koneksi gen 2
+    /// tawaran masuk belum dikonfirmasi ulang di sesi gen 2 -> koneksi gen 2
     /// ditolak; setelah tawaran dikirim ulang di sesi itu, cek generasi lolos.
     #[test]
     fn koneksi_data_untuk_tawaran_belum_dilanjutkan_di_sesi_baru_ditolak() {
@@ -3971,7 +4076,7 @@ mod tests {
         assert!(x.events.iter().filter(|e| **e == "unparked").count() == 2);
     }
 
-    /// K-1: tawaran yang ditolak mgr (tanpa izin terima) tidak menambah `meta`.
+    /// tawaran yang ditolak mgr (tanpa izin terima) tidak menambah `meta`.
     #[test]
     fn tawaran_ditolak_mgr_tidak_menambah_meta() {
         let tmp = TempDir::new("xfer-k1");
@@ -3999,7 +4104,7 @@ mod tests {
         assert_eq!(x.meta.len(), 1);
     }
 
-    /// K-3: kunci cache dipegang pekerja saat `clip_result`: pelepasan dicatat dan
+    /// kunci cache dipegang pekerja saat `clip_result`: pelepasan dicatat dan
     /// dilakukan pada `tick` berikut.
     #[test]
     fn pelepasan_cache_tertunda_dilakukan_pada_tick_berikut() {

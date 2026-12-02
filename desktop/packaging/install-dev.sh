@@ -1,5 +1,5 @@
 #!/bin/bash
-# Installs Tetituts.app into the fixed dev location (see WS-03 contract).
+# Installs Tetituts.app into the fixed dev location.
 if [ -z "${BASH_VERSION:-}" ] || shopt -oq posix 2>/dev/null; then exec /bin/bash "$0" "$@"; fi
 set -euo pipefail
 

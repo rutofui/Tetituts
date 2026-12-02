@@ -533,8 +533,9 @@ impl ClipboardBackend for Client {
 
     fn clear_if_token(&mut self, token: u64) -> io::Result<bool> {
         let mut g = self.guard()?;
-        // Seleksi sudah kosong: tidak ada yang dihapus (dan tidak akan ada gema).
-        if !g.tokens.is(token) || g.current.is_none() {
+        // Hanya hapus bila token masih sama dan kepemilikan seleksi berasal dari kita.
+        let ours_cur = g.current.as_ref().is_some_and(|c| classify(&c.mimes).ours);
+        if !g.tokens.is(token) || (g.own.is_none() && !ours_cur) {
             return Ok(false);
         }
         self.ctl.clear();

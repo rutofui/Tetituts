@@ -1,6 +1,6 @@
 //! Uji sistem `session::Watch` (WS-21 B). TIDAK mem-post notifikasi terdistribusi (seluruh sistem
 //! akan menerimanya); hanya ke pusat notifikasi NSWorkspace milik proses ini. Kunci layar nyata
-//! diuji WS-60 (H-3).
+//! diuji WS-60.
 #![cfg(target_os = "macos")]
 
 mod system_session {

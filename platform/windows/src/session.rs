@@ -1,6 +1,6 @@
 //! Pantau kunci/buka layar dan tidur/bangun (WTS, daya).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `session::Watch::new() -> io::Result<Watch>` (impl `SessionWatch`).
+//! KONSTRUKTOR BEKU: `session::Watch::new() -> io::Result<Watch>` (impl `SessionWatch`).
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Mekanisme (kecocokan-port.md 3.3, kolom win): `Watch::watch` memulai satu utas yang memiliki
@@ -133,8 +133,14 @@ impl Tracker {
 }
 
 #[cfg(windows)]
+struct SessionEntry {
+    shared: std::sync::Arc<sys::Shared>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
 pub struct Watch {
-    shared: std::sync::Mutex<Vec<std::sync::Arc<sys::Shared>>>,
+    shared: std::sync::Mutex<Vec<SessionEntry>>,
 }
 
 #[cfg(windows)]
@@ -151,15 +157,17 @@ impl SessionWatch for Watch {
     fn watch(&self, events: Sender<SessionEvent>) {
         let shared = std::sync::Arc::new(sys::Shared::default());
         let t = shared.clone();
-        if std::thread::Builder::new()
+        if let Ok(handle) = std::thread::Builder::new()
             .name("session-watch".into())
             .spawn(move || sys::run(events, t))
-            .is_ok()
         {
             self.shared
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(shared);
+                .push(SessionEntry {
+                    shared,
+                    handle: Some(handle),
+                });
         }
     }
 }
@@ -167,8 +175,14 @@ impl SessionWatch for Watch {
 #[cfg(windows)]
 impl Drop for Watch {
     fn drop(&mut self) {
-        for s in self.shared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            s.stop();
+        let mut entries = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        for entry in entries.iter() {
+            entry.shared.stop();
+        }
+        for entry in entries.iter_mut() {
+            if let Some(h) = entry.handle.take() {
+                let _ = h.join();
+            }
         }
     }
 }
@@ -178,7 +192,7 @@ mod sys {
     use super::*;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Once};
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::RemoteDesktop::{
@@ -190,11 +204,12 @@ mod sys {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-        TranslateMessage, UnregisterClassW, GWLP_USERDATA, MSG, WM_CLOSE, WM_DESTROY,
-        WM_POWERBROADCAST, WM_WTSSESSION_CHANGE, WNDCLASSW,
+        TranslateMessage, GWLP_USERDATA, MSG, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST,
+        WM_WTSSESSION_CHANGE, WNDCLASSW,
     };
 
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
+    static REGISTER_CLASS: Once = Once::new();
 
     /// Dibagi antara `Watch` (pemilik) dan utas jendela.
     #[derive(Default)]
@@ -217,6 +232,8 @@ mod sys {
     struct State {
         tx: Sender<SessionEvent>,
         tracker: Tracker,
+        registered: bool,
+        shared: Arc<Shared>,
     }
 
     impl State {
@@ -283,6 +300,15 @@ mod sys {
                 0
             }
             WM_DESTROY => {
+                if !state.is_null() {
+                    let s = &mut *state;
+                    s.shared.hwnd.store(0, Ordering::SeqCst);
+                    if s.registered {
+                        s.registered = false;
+                        WTSUnRegisterSessionNotification(hwnd);
+                    }
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
                 PostQuitMessage(0);
                 0
             }
@@ -294,19 +320,25 @@ mod sys {
         unsafe {
             let hinst = GetModuleHandleW(null());
             let class = wide("TetitutsSessionWatch");
-            let wc = WNDCLASSW {
-                style: 0,
-                lpfnWndProc: Some(wndproc),
-                cbClsExtra: 0,
-                cbWndExtra: 0,
-                hInstance: hinst,
-                hIcon: null_mut(),
-                hCursor: null_mut(),
-                hbrBackground: null_mut(),
-                lpszMenuName: null(),
-                lpszClassName: class.as_ptr(),
-            };
-            if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            let mut reg_ok = true;
+            REGISTER_CLASS.call_once(|| {
+                let wc = WNDCLASSW {
+                    style: 0,
+                    lpfnWndProc: Some(wndproc),
+                    cbClsExtra: 0,
+                    cbWndExtra: 0,
+                    hInstance: hinst,
+                    hIcon: null_mut(),
+                    hCursor: null_mut(),
+                    hbrBackground: null_mut(),
+                    lpszMenuName: null(),
+                    lpszClassName: class.as_ptr(),
+                };
+                if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+                    reg_ok = false;
+                }
+            });
+            if !reg_ok {
                 return;
             }
             // Tingkat-atas tak terlihat (bukan HWND_MESSAGE): hanya ini yang menerima siaran daya.
@@ -325,18 +357,20 @@ mod sys {
                 null(),
             );
             if hwnd.is_null() {
-                UnregisterClassW(class.as_ptr(), hinst);
                 return;
             }
             let locked = input_locked();
             let mut state = Box::new(State {
                 tx,
                 tracker: Tracker::default(),
+                registered: false,
+                shared: Arc::clone(&shared),
             });
             let alive = !locked || state.feed(Signal::Lock);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
             shared.hwnd.store(hwnd as usize, Ordering::SeqCst);
-            let registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            state.registered =
+                WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
             if !alive || shared.stop.load(Ordering::SeqCst) {
                 DestroyWindow(hwnd);
             }
@@ -346,11 +380,6 @@ mod sys {
                 DispatchMessageW(&msg);
             }
             shared.hwnd.store(0, Ordering::SeqCst);
-            if registered {
-                WTSUnRegisterSessionNotification(hwnd);
-            }
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            UnregisterClassW(class.as_ptr(), hinst);
             drop(state);
         }
     }
@@ -384,7 +413,7 @@ mod tests {
         assert_eq!(power_signal(0x0A), None); // PBT_APMPOWERSTATUSCHANGE
     }
 
-    /// T-14: notifikasi display-state (`PBT_POWERSETTINGCHANGE`, 0x8013) bukan sinyal apa pun,
+    /// notifikasi display-state (`PBT_POWERSETTINGCHANGE`, 0x8013) bukan sinyal apa pun,
     /// sehingga tidak pernah menjadi `SessionEvent` (layar mati tanpa kunci bukan event).
     #[test]
     fn display_state_notification_is_not_an_event() {

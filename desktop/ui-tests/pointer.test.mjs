@@ -1,10 +1,10 @@
-// Tes pointer/keyboard panel layout (WS-51). Memetakan SATU PER SATU desktop/ui-tests/legacy/pointer.test.js
+// Tes pointer/keyboard panel layout. Memetakan SATU PER SATU desktop/ui-tests/legacy/pointer.test.js
 // ke panel baru; kasus safeSnap legacy (geometry.test.js) dipetakan ke snap di geometry.test.mjs milik Sonnet-G.
 import test from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { UI_DIR, createDocument, setupFake } from "./harness.mjs";
+import { UI_DIR, Element, createDocument, setupFake } from "./harness.mjs";
 
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const tick = (ms = 0) => new Promise((r) => setTimeout(r, ms));
@@ -169,4 +169,43 @@ test("panah menggeser 10 piksel logis, Shift+panah 100, seluruh perangkat ikut",
   k("self", "a1", "x"); // tombol lain diabaikan
   assert.deepEqual(m.pos("self", "a1"), [0, 90]);
   m.panel.unmount();
+});
+
+test("klik 0px tanpa gerak adalah no-op dan mempertahankan fokus monitor yang diklik", async () => {
+  const proto = Element.prototype;
+  const had = Object.hasOwn(proto, "focus");
+  proto.focus = function () { this.ownerDocument.activeElement = this; };
+  try {
+    const m = await boot();
+    m.down(1, "self", "a2", 50, 50);
+    m.map.dispatch("pointerup", m.ev(1, 50, 50));
+    await tick(140);
+    assert.equal(m.previews.length, 0, "klik 0px tidak memicu pratinjau");
+    assert.equal(m.map.capture, null);
+    assert.equal(m.doc.activeElement, m.card("self", "a2"), "fokus kembali ke monitor yang diklik");
+    m.panel.unmount();
+  } finally {
+    if (!had) delete proto.focus;
+  }
+});
+
+test("Escape selama drag memulihkan rute pra-drag dan fokus drag.monitor", async () => {
+  const proto = Element.prototype;
+  const had = Object.hasOwn(proto, "focus");
+  proto.focus = function () { this.ownerDocument.activeElement = this; };
+  try {
+    const m = await boot();
+    const routes = [{ from: ["self", "a1"], to: [B, "b1"], side: "right", start: 0, end: 100 }];
+    m.panel.update({ layout: { ...reply(), routes } });
+    assert.equal(m.root.querySelectorAll("[data-route]").length, 1);
+    m.down(1, "self", "a2");
+    m.map.dispatch("pointermove", m.ev(1, 30, 0));
+    assert.equal(m.root.querySelectorAll("[data-route]").length, 0);
+    m.esc();
+    assert.equal(m.root.querySelectorAll("[data-route]").length, 1, "rute pra-drag dipulihkan");
+    assert.equal(m.doc.activeElement, m.card("self", "a2"), "fokus kembali ke monitor yang diseret");
+    m.panel.unmount();
+  } finally {
+    if (!had) delete proto.focus;
+  }
 });

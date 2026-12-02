@@ -19,8 +19,10 @@ const utf8Len = (s) => new TextEncoder().encode(s).length;
 /** Validasi Settings (port boleh berupa string dari kontrol). -> { ok, errors: { <bidang>: pesan } } */
 export function validateSettings(s) {
   const errors = {};
-  const name = typeof s?.name === "string" ? s.name.trim() : "";
+  const rawName = typeof s?.name === "string" ? s.name : "";
+  const name = rawName.trim();
   if (!name) errors.name = "Nama perangkat tidak boleh kosong.";
+  else if (/[\x00-\x1f\x7f]/.test(rawName)) errors.name = "Nama tidak boleh mengandung karakter kontrol.";
   else if (utf8Len(name) > MAX_NAME_BYTES) errors.name = `Nama terlalu panjang (maksimal ${MAX_NAME_BYTES} byte).`;
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
@@ -30,6 +32,7 @@ export function validateSettings(s) {
 }
 
 const errText = (e) => e?.message ?? String(e);
+const AUTO_UPDATE_KEY = "tetituts.autoUpdate";
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
@@ -107,14 +110,31 @@ export function mount(root, ctx) {
   const experiments = group("Fitur eksperimental");
   experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Setelah menyimpan, mulai ulang aplikasi untuk menerapkan perubahan ini."));
   for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
+
+  const updates = group("Pembaruan aplikasi");
+  updates.hidden = true;
+  const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
+  const autoUpdate = el("input", { type: "checkbox", id: "settings-auto-update", disabled: "" });
+  const autoUpdateRow = el("div", { class: "settings-row" });
+  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Pasang pembaruan otomatis saat aplikasi dibuka"), autoUpdate);
+  const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Periksa pembaruan");
+  const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
+  updates.append(appVersion, autoUpdateRow, updateButton, updateStatus);
+
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
-  form.append(formErr, save);
+  const footer = el("div", { class: "settings-footer" });
+  footer.append(formErr, save);
+  form.append(footer);
   root.replaceChildren(el("h2", {}, "Pengaturan"), form);
 
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
   let draftDirLabel = "";
+  const syncDirty = () => {
+    if (touched.size > 0) save.setAttribute("data-dirty", "true");
+    else save.removeAttribute("data-dirty");
+  };
   const mine = (f) => !touched.has(f);
   /** Isi ulang kontrol yang belum disunting dari `latest`. */
   function fill() {
@@ -161,7 +181,7 @@ export function mount(root, ctx) {
       node.textContent = labels[k] ?? "";
       node.hidden = !labels[k];
     }
-    // C-4: sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
+    // sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
     // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
     const inert = {
       drag_native: true,
@@ -197,6 +217,7 @@ export function mount(root, ctx) {
       if (!alive) return;
       if (latest === base) latest = s;
       for (const f of sent) touched.delete(f);
+      syncDirty();
       fill();
       ctx.notify("Pengaturan disimpan");
     } catch (e) {
@@ -216,15 +237,78 @@ export function mount(root, ctx) {
     draftDirLabel = r.label ?? "";
     showDir();
     touched.add("receive_dir");
+    syncDirty();
+  }
+
+  let availableVersion = null;
+  async function doUpdate(automatic = false) {
+    if (updateButton.hasAttribute("disabled")) return;
+    let installing = false;
+    let restarting = false;
+    updateButton.setAttribute("disabled", "");
+    try {
+      if (!availableVersion) {
+        updateStatus.textContent = "Memeriksa pembaruan…";
+        availableVersion = await ctx.ipc.invoke("app_update_check");
+        updateStatus.textContent = availableVersion
+          ? `Versi ${availableVersion} tersedia. Tetituts akan dimulai ulang setelah pemasangan.`
+          : "Tetituts sudah menggunakan versi terbaru.";
+        if (!automatic || !autoUpdate.checked || !availableVersion || !alive) return;
+      }
+      if (saving || touched.size) {
+        updateStatus.textContent = "Simpan perubahan pengaturan sebelum memasang pembaruan.";
+        return;
+      }
+      installing = true;
+      updateStatus.textContent = "Mengunduh dan memasang pembaruan…";
+      await ctx.ipc.invoke("app_update_install", { version: availableVersion });
+      restarting = true;
+      updateStatus.textContent = "Memulai ulang Tetituts…";
+    } catch (e) {
+      if (e?.code === "versi_berubah") availableVersion = null;
+      updateStatus.textContent = `${installing ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+    } finally {
+      updateButton.textContent = availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
+      if (!restarting) updateButton.removeAttribute("disabled");
+    }
   }
 
   for (const [f, c] of Object.entries(controls)) {
-    const mark = () => { touched.add(f); };
+    const mark = () => { touched.add(f); syncDirty(); };
     on(c, "input", mark);
     on(c, "change", mark);
   }
+  const onEnter = (e) => { if (e.key === "Enter") { e.preventDefault?.(); void doSave(); } };
+  on(controls.name, "keydown", onEnter);
+  on(controls.port, "keydown", onEnter);
   on(save, "click", () => { void doSave(); });
   on(pick, "click", () => { void doPick(); });
+  on(updateButton, "click", () => { void doUpdate(); });
+  on(autoUpdate, "change", () => {
+    try {
+      doc.defaultView.localStorage.setItem(AUTO_UPDATE_KEY, String(autoUpdate.checked));
+    } catch {
+      autoUpdate.checked = !autoUpdate.checked;
+      ctx.notify("Gagal menyimpan opsi pembaruan otomatis.");
+    }
+  });
+  ctx.ipc.invoke("app_update_info").then((info) => {
+    if (!alive) return;
+    updates.hidden = false;
+    appVersion.textContent = `Versi terpasang ${info.version}`;
+    updateButton.hidden = !info.enabled;
+    if (!info.enabled) {
+      updateStatus.textContent = "Pembaruan tidak tersedia untuk build ini.";
+      return;
+    }
+    try {
+      autoUpdate.checked = doc.defaultView.localStorage.getItem(AUTO_UPDATE_KEY) === "true";
+      autoUpdate.removeAttribute("disabled");
+    } catch {
+      updateStatus.textContent = "Opsi pembaruan otomatis tidak dapat dimuat.";
+    }
+    if (autoUpdate.checked) void doUpdate(true);
+  }).catch(() => {});
 
   // ---- muat awal: settings_get, cadangan state.settings ----
   showSupport();
@@ -234,7 +318,7 @@ export function mount(root, ctx) {
       s = ctx.state?.get?.()?.settings;
       if (!s && alive) formErr.textContent = `Gagal memuat pengaturan: ${errText(e)}`;
     }
-    if (alive && s) { latest = s; fill(); }
+    if (alive && s && !latest) { latest = s; fill(); }
   })();
 
   return {

@@ -2,6 +2,7 @@
 name = "tetituts-platform-macos"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 
 [lib]
@@ -10,7 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-# Kait uji (K-9): pustaka selftest dan biner tetituts-selftest. Bawaan mati.
+# Kait uji: pustaka selftest dan biner tetituts-selftest. Bawaan mati.
 dev-hooks = []
 
 [[bin]]
@@ -23,7 +24,7 @@ tetituts = { path = "../..", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# Dependensi OS (A-4) dideklarasikan sekarang agar manifest jarang berubah (WS-20/WS-21 mengisi
+# Dependensi OS dideklarasikan sekarang agar manifest jarang berubah (WS-20/WS-21 mengisi
 # adaptor tanpa menyentuh Cargo.toml). Fitur dipilih eksplisit supaya build tidak menarik seluruh AppKit.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

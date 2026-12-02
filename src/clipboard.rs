@@ -1,5 +1,5 @@
 //! Admission state for receiving shared clipboard content (text or file offers)
-//! at the destination of a Tetituts link (D-12, F-6, F-14).
+//! at the destination of a Tetituts link.
 //!
 //! The caller supplies authenticated device IDs and performs the actual local
 //! clipboard read/write. This module is pure (no I/O, no clock, no threads) and
@@ -368,6 +368,11 @@ impl Clipboard {
             }
             _ => None,
         }
+    }
+
+    pub fn drop_pending_files(&mut self, offer: OfferId) {
+        self.drop_pending_if(|p| matches!(p.offer.payload, Payload::Files(id) if id == offer));
+        self.dropped_files.retain(|&id| id != offer);
     }
 
     fn drop_pending(&mut self) {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Uji adaptor X11 di Xvfb lewat Docker (WS-71, Q-1). Semua tes paket (murni + ber-`#[ignore]` yang butuh server X)
+# Uji adaptor X11 di Xvfb lewat Docker. Semua tes paket (murni + ber-`#[ignore]` yang butuh server X)
 # dijalankan dengan `--include-ignored` di Linux; DISPLAY menunjuk Xvfb di dalam wadah.
 # Di mesin orchestrator SELALU lewat ~/.claude/skills/orchestrator/jalankan-aman.sh. Bila helper
 # kredensial Docker (credsStore) tidak ada, arahkan DOCKER_CONFIG ke salinan config tanpa credsStore.

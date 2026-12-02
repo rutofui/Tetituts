@@ -1,4 +1,4 @@
-//! Paket platform Windows (K-8, WS-01). Modul murni (`keymap`, `scroll`, `monitor_layout`, `repeat`)
+//! Paket platform Windows. Modul murni (`keymap`, `scroll`, `monitor_layout`, `repeat`)
 //! tidak digerbangi `cfg` agar tesnya berjalan di host mana pun; `chord_state` (keputusan capture)
 //! juga murni. `clipboard`, `permissions`, `power`, `session` digerbangi `cfg(any(windows, test))`:
 //! bagian murninya (logika) dites di host, bagian FFI-nya `cfg(windows)` di dalam berkas. `capture`,
@@ -56,14 +56,89 @@ impl AdapterOpts {
     }
 }
 
+#[cfg(windows)]
+struct LazySink {
+    inner: Option<inject::Sink>,
+    monitors: Vec<tetituts::proto::MonitorInfo>,
+}
+
+#[cfg(windows)]
+impl LazySink {
+    fn ensure(&mut self) -> io::Result<&mut inject::Sink> {
+        if self.inner.is_none() {
+            let mut s = inject::Sink::arm()?;
+            if !self.monitors.is_empty() {
+                tetituts::ports::InputSink::set_monitors(&mut s, &self.monitors);
+            }
+            self.inner = Some(s);
+        }
+        Ok(self.inner.as_mut().expect("sink baru dipasang"))
+    }
+}
+
+#[cfg(windows)]
+impl tetituts::ports::InputSink for LazySink {
+    fn caps(&self) -> tetituts::ports::SinkCaps {
+        tetituts::ports::SinkCaps {
+            pointer_absolute: true,
+            keyboard: true,
+            buttons: true,
+            scroll: true,
+        }
+    }
+
+    fn set_monitors(&mut self, monitors: &[tetituts::proto::MonitorInfo]) {
+        self.monitors = monitors.to_vec();
+        if self.inner.is_none() {
+            if let Ok(mut s) = inject::Sink::arm() {
+                s.set_monitors(&self.monitors);
+                self.inner = Some(s);
+            }
+            return;
+        }
+        if let Some(s) = &mut self.inner {
+            s.set_monitors(monitors);
+        }
+    }
+
+    fn dispatch(&mut self, input: tetituts::lease::Input) -> io::Result<()> {
+        self.ensure()?.dispatch(input)
+    }
+
+    fn unsupported_count(&self) -> u64 {
+        self.inner
+            .as_ref()
+            .map_or(0, tetituts::ports::InputSink::unsupported_count)
+    }
+
+    fn cleanup_pending(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(tetituts::ports::InputSink::cleanup_pending)
+    }
+
+    fn finish_cleanup(&mut self) -> io::Result<()> {
+        if let Some(s) = &mut self.inner {
+            s.finish_cleanup()
+        } else {
+            Ok(())
+        }
+    }
+}
+
 /// Merakit adaptor Windows. Komponen yang konstruktornya `Err` diganti komponen nol; sendiri tidak pernah `Err`.
 #[cfg(windows)]
 pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
+    let sink: Box<dyn tetituts::ports::InputSink> = match inject::Sink::arm() {
+        Ok(s) => Box::new(s),
+        // Mulai saat layar terkunci / UAC: coba kembali secara malas ketika desktop input siap.
+        Err(_) => Box::new(LazySink {
+            inner: None,
+            monitors: Vec::new(),
+        }),
+    };
     Ok(Adapters {
-        sink: match inject::Sink::arm() {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(zero::NullSink::default()),
-        },
+        sink,
         source: match capture::Source::new() {
             Ok(s) => Box::new(s),
             Err(_) => Box::new(zero::NullSource),
@@ -98,7 +173,7 @@ pub fn adapters(_opts: &AdapterOpts) -> io::Result<Adapters> {
     Ok(zero::all())
 }
 
-/// Komponen nol (K-8): kemampuan kosong, tanpa efek. Dipakai `adapters()` sebagai cadangan dan dites.
+/// Komponen nol: kemampuan kosong, tanpa efek. Dipakai `adapters()` sebagai cadangan dan dites.
 mod zero {
     use std::io;
     use std::path::PathBuf;

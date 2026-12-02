@@ -1,3 +1,5 @@
+import { DEFAULT_PORT, localOs, parseManual } from "./connect.js";
+
 const PERMS = [
   ["control", "Terima kendali mouse dan keyboard"],
   ["broadcast", "Terima siaran mouse dan keyboard"],
@@ -17,6 +19,7 @@ const CAPS = {
   broadcast_target: "Menerima siaran",
   drag_source: "Seret dari sini",
   drag_target: "Seret ke sini",
+  layout_sync: "Sinkron tata letak",
 };
 const SOURCES = { lan: "LAN", tailscale: "Tailscale", ble: "Bluetooth" };
 const CLOSED = {
@@ -71,15 +74,21 @@ export function mount(root, ctx) {
   };
 
   const status = el("p", { class: "dev-status", role: "status", "aria-live": "polite" });
+  const permBanner = el("div", { class: "dev-hint dev-perm-banner", "data-role": "macos-perm-banner" });
+  permBanner.hidden = true;
   const hint = el("div", { class: "dev-hint dev-controller" });
   const hintText = el("span", { "data-hint": "controller" });
   hint.append(hintText, btn("settings", "Buka pengaturan", () => ctx.show("settings")));
   const back = el("div", { "data-slot": "back" });
+  const head = el("div", { class: "dev-head" });
+  head.append(el("h2", {}, "Perangkat"), back);
   const peersEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
   const candEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
+  const grid = el("div", { class: "dev-grid" });
+  grid.append(peersEl, candEl);
   const winEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
   const dlgSlot = el("div", { "data-slot": "dialog" });
-  root.replaceChildren(el("h2", {}, "Perangkat"), status, hint, back, peersEl, candEl, winEl, dlgSlot);
+  root.replaceChildren(head, status, permBanner, hint, winEl, grid, dlgSlot);
 
   const say = (t) => { if (!dead) status.textContent = t; };
   async function run(cmd, args, okText) {
@@ -125,7 +134,8 @@ export function mount(root, ctx) {
 
     const acts = el("div", { class: "dev-actions" });
     const disconnect = btn("disconnect", p.online ? "Putuskan" : "Hentikan percobaan koneksi", () => run("peer_disconnect", { peer: p.id }));
-    const focus = btn("focus", "Kendalikan", () => run("focus_set", { target: { type: "peer", peer: p.id } }));
+    const focus = btn("focus", "Kendalikan", () => run("focus_set", { target: { type: "peer", peer: p.id } }),
+      p.online ? {} : { disabled: "", title: "Perangkat sedang terputus" });
     if (p.online) acts.append(focus, disconnect);
     else acts.append(btn("connect", "Sambungkan", () => run("peer_connect", { peer: p.id }, "Menyambungkan…")));
     row.append(info, acts);
@@ -141,6 +151,8 @@ export function mount(root, ctx) {
       manage.append(el("span", { "data-field": "forget-ask" }, `Lupakan ${p.name}? Anda perlu memasangkannya lagi untuk menyambung.`));
       manage.append(btn("forget-confirm", "Ya, lupakan", () => {
         forgetAsk = null;
+        pendingPerms.delete(p.id);
+        pendingOpts.delete(p.id);
         render();
         run("peer_forget", { peer: p.id }, "Perangkat dilupakan.");
       }));
@@ -201,7 +213,10 @@ export function mount(root, ctx) {
     row.append(info);
     let endpoint = null;
     if (c.source === "ble") { if (c.ble_id) endpoint = { type: "ble", value: c.ble_id }; }
-    else if (c.addresses?.length) endpoint = { type: "ip", value: c.addresses[0] };
+    else if (c.addresses?.length) {
+      const parsed = parseManual(c.addresses[0], state?.me?.port || DEFAULT_PORT);
+      endpoint = { type: "ip", value: parsed.ok ? parsed.canonical : c.addresses[0] };
+    }
     const b = btn("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => run("pair_with", { endpoint }, `Memasangkan dengan ${c.name}…`));
     if (!endpoint) { b.disabled = true; b.setAttribute("disabled", ""); }
     row.append(b);
@@ -226,7 +241,9 @@ export function mount(root, ctx) {
     } else {
       info.append(el("p", {}, "Beri perangkat lain waktu 60 detik untuk meminta pemasangan dengan komputer ini."));
       if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
-      kids.push(btn("pairing-open", "Izinkan pemasangan", () => run("pairing_open", undefined, "Pemasangan dibuka.")));
+      const listening = state?.me?.listening !== false;
+      kids.push(btn("pairing-open", "Izinkan pemasangan", () => run("pairing_open", undefined, "Pemasangan dibuka."),
+        listening ? {} : { disabled: "", title: "Aktifkan terima koneksi masuk di Pengaturan" }));
     }
     winEl.replaceChildren(...kids);
     if (winOpen() && !timer) timer = setInterval(tick, 1000);
@@ -241,7 +258,11 @@ export function mount(root, ctx) {
     else renderWindow();
   }
 
-  function closeDialog() { dlg = null; dlgSlot.replaceChildren(); }
+  function closeDialog() {
+    if (dlg?.holdTimer) { clearTimeout(dlg.holdTimer); dlg.holdTimer = null; }
+    dlg = null;
+    dlgSlot.replaceChildren();
+  }
   function renderActs(d) {
     const kids = [];
     const a = btn("pair-accept", "Cocok", () => answer(true));
@@ -287,7 +308,10 @@ export function mount(root, ctx) {
     d.acts = el("div", { class: "dev-actions" });
     box.append(d.acts);
     renderActs(d);
-    dlgSlot.replaceChildren(el("div", { class: "dev-backdrop" }), box);
+    const backdrop = el("div", { class: "dev-backdrop" });
+    backdrop.addEventListener("pointerdown", (e) => { e.preventDefault?.(); d.box?.focus?.(); });
+    backdrop.addEventListener("click", () => { d.box?.focus?.(); });
+    dlgSlot.replaceChildren(backdrop, box);
     // Fokus awal pada dialog mencegah Enter menyetujui kode sebelum diperiksa.
     box.focus?.();
   }
@@ -336,6 +360,7 @@ export function mount(root, ctx) {
     if (ev.type === "pairing_prompt") {
       // Tolak permintaan lama sebelum menampilkan kode pengganti.
       const old = dlg;
+      if (old?.holdTimer) { clearTimeout(old.holdTimer); old.holdTimer = null; }
       if (old && !old.sent && old.attempt !== ev.attempt) {
         try { Promise.resolve(ctx.ipc.invoke("pairing_confirm", rejectArgs(old.attempt))).catch(() => {}); } catch { /* best-effort */ }
       }
@@ -348,11 +373,13 @@ export function mount(root, ctx) {
       if (old && old.attempt !== ev.attempt) {
         dlg.changed = dlg.hold = true;
         const d = dlg;
-        setTimeout(() => {
+        d.holdTimer = setTimeout(() => {
+          d.holdTimer = null;
           if (dead || dlg !== d || !d.hold) return;
           d.hold = false;
           d.acts?.querySelector('[data-action="pair-accept"]')?.removeAttribute("aria-disabled");
         }, HOLD_MS);
+        d.holdTimer?.unref?.();
       }
       renderDialog();
     } else if (ev.type === "pairing_result") {
@@ -384,6 +411,20 @@ export function mount(root, ctx) {
   }
   function render() {
     const fk = focusKey();
+    const isMac = (ctx.os ?? localOs()) === "macos";
+    const osPerm = state?.os_permissions;
+    const needMacPerm = isMac && osPerm && ["accessibility", "listen_events", "post_events"].some(
+      (k) => osPerm[k] === "denied" || osPerm[k] === "not_determined",
+    );
+    permBanner.hidden = !needMacPerm;
+    if (needMacPerm) {
+      permBanner.replaceChildren(
+        el("span", {}, "Sebagian izin macOS belum aktif agar kontrol mouse/keyboard dan sinkronisasi berjalan lancar."),
+        btn("open-onboarding", "Buka panduan izin", () => ctx.show("onboarding")),
+      );
+    } else {
+      permBanner.replaceChildren();
+    }
     hint.hidden = state?.me?.controller !== false;
     hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
     const f = state?.focus;
@@ -423,7 +464,9 @@ export function mount(root, ctx) {
       stopListen();
       doc.removeEventListener("keydown", onKey);
       stopTimer();
-      dlg = null;
+      closeDialog();
+      pendingPerms.clear();
+      pendingOpts.clear();
       root.replaceChildren();
     },
   };

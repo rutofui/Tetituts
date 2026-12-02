@@ -58,7 +58,7 @@ pub const DEFAULT_BURST_BYTES: u64 = 1024 * 1024;
 
 // ------------------------------------------------------------ token bucket
 
-/// Token bucket murni (D-21): membatasi laju pengirim data ke peer yang
+/// Token bucket murni: membatasi laju pengirim data ke peer yang
 /// lease-nya aktif agar input tetap responsif. `now` disuntikkan.
 ///
 /// Model reservasi: `reserve` langsung mengambil `n` token (boleh berutang) dan
@@ -261,7 +261,7 @@ pub enum DataReject {
     Expired,
 }
 
-/// Efek yang harus dieksekusi pemanggil (WS-31). Urutan dalam satu `Vec` bermakna.
+/// Efek yang harus dieksekusi pemanggil. Urutan dalam satu `Vec` bermakna.
 /// `EngineEvent` sengaja tidak di-`Box` (seperti `api.rs`).
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -537,7 +537,7 @@ fn label_of(names: &[String]) -> String {
 }
 
 /// Byte yang sudah dilewati menurut `TransferAnswer.resume`; `None` bila posisi
-/// tak sah (F-17: bukan berkas, berkas kosong, atau offset di luar ukuran).
+/// tak sah (bukan berkas, berkas kosong, atau offset di luar ukuran).
 fn done_from(entries: &[EntryWire], total: u64, resume: Option<(u32, u64)>) -> Option<u64> {
     let Some((idx, off)) = resume else {
         return Some(total);
@@ -626,6 +626,11 @@ impl TransferMgr {
     /// `Settings.auto_accept_files` (masukan pemanggil; berlaku untuk tawaran baru).
     pub fn set_auto_accept(&mut self, on: bool) {
         self.auto_accept = on;
+    }
+
+    /// `Settings.name` berubah (berlaku untuk tawaran keluar baru).
+    pub fn set_name(&mut self, name: String) {
+        self.me.name = name;
     }
 
     // ---------------------------------------------------------- peer/izin
@@ -1095,11 +1100,37 @@ impl TransferMgr {
         }
         let top = top_level(&entries);
         let names: Vec<String> = top.iter().map(|(_, n)| n.clone()).collect();
+        let label = label_of(&names);
+        let preview = {
+            let x = &self.xfers[&offer];
+            Message::TransferOffer {
+                offer,
+                origin: self.me.clone(),
+                destination: x.destination,
+                purpose: x.purpose,
+                entries: entries.clone(),
+                hashes: hashes.clone(),
+            }
+        };
+        if crate::proto::encode(&preview).len() > crate::proto::MAX_MSG_BYTES {
+            self.end(
+                now,
+                offer,
+                TransferState::Failed {
+                    why: "invalid_manifest".into(),
+                },
+                CleanupReason::Failed,
+                None,
+                None,
+                &mut out,
+            );
+            return out;
+        }
         let msg = {
             let x = self.xfers.get_mut(&offer).expect("ada");
             x.total = file_total(&entries);
             x.top = top;
-            x.label = label_of(&names);
+            x.label = label;
             x.entries = entries;
             x.hashes = hashes;
             x.phase = Phase::Offered;
@@ -1190,7 +1221,13 @@ impl TransferMgr {
         if x.flags.attempt != attempt || !matches!(x.phase, Phase::Accepted | Phase::Running) {
             return out;
         }
-        x.done = done.min(x.total);
+        let done = done.min(x.total);
+        if done > x.done {
+            // Anggaran coba-ulang berlaku per macet, bukan seumur transfer: kemajuan baru
+            // melewati titik tertinggi sebelumnya memulihkannya.
+            x.retries = 0;
+        }
+        x.done = done;
         let force = x.phase == Phase::Accepted;
         x.phase = Phase::Running;
         self.emit(now, offer, force, &mut out);
@@ -1820,8 +1857,10 @@ impl TransferMgr {
             Role::Out => p(x.peer).is_some_and(|m| send_allowed(&m, x.purpose)),
             Role::In => p(x.peer).is_some_and(|m| receive_allowed(&m, x.purpose)),
             Role::Relay => {
-                p(x.peer).is_some_and(|m| m.files_receive)
-                    && x.peer2.and_then(p).is_some_and(|m| m.files_send)
+                p(x.peer).is_some_and(|m| receive_allowed(&m, x.purpose))
+                    && x.peer2
+                        .and_then(p)
+                        .is_some_and(|m| send_allowed(&m, x.purpose))
             }
         }
     }
@@ -2247,7 +2286,7 @@ impl TransferMgr {
             reject(out, RejectReason::Unsupported);
             return;
         };
-        if !env.perms.files_receive || !envc.perms.files_send {
+        if !receive_allowed(&env.perms, purpose) || !send_allowed(&envc.perms, purpose) {
             reject(out, RejectReason::NoPermission);
             return;
         }
@@ -3779,7 +3818,7 @@ mod tests {
             Some(Effect::StartSend { resume: None, .. })
         ));
         assert_eq!(view(&m).done, view(&m).total);
-        // Posisi pada direktori/berkas kosong ditolak pengirim (F-17).
+        // Posisi pada direktori/berkas kosong ditolak pengirim.
         let (mut m, now) = mgr_with(&[(B, false)]);
         m.send_files(now, OFFER, B, B, vec!["/d".into()], Purpose::Drop);
         m.manifest_ready(

@@ -403,7 +403,7 @@ test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", a
   } finally { delete Element.prototype.focus; mock.timers.reset(); }
 });
 
-// ---- perbaikan putaran 1 (review-WS-50): M-1/M-2/M-3, m-5/m-6/m-7, n-9/n-11
+// ---- perbaikan putaran 1: M-1/M-2/M-3, m-5/m-6/m-7, n-9/n-11
 // Harness tidak punya closest/focus/Tab: pasang di prototipe selama satu tes.
 async function withDom(fn) {
   const focused = [];
@@ -660,7 +660,7 @@ test("n-11: teks yang terlihat tidak memuat kata 'pairing'", async () => {
   assert.equal(q(w, '[id="dev-h-win"]').textContent, "Pemasangan masuk");
 });
 
-// ---- perbaikan putaran 2 (review-WS-50-ulang-1): M-N1, M-N2, m-N3
+// ---- perbaikan putaran 2: M-N1, M-N2, m-N3
 test("M-N1: section tersembunyi, fokus di panel lain: Escape tidak menolak pemasangan", async () => {
   const m = await open();
   m.ipc.emit(PAIRING, prompt());
@@ -808,4 +808,23 @@ test("n-R2: pergantian ketiga memulai jeda baru; timer lama tidak membuka Cocok 
     assert.ok(q(m, '[data-action="pair-accept"]').getAttribute("aria-disabled") === null);
     m.panel.unmount();
   } finally { mock.timers.reset(); }
+});
+
+test("lencana layout_sync dan banner izin macOS dengan pintasan ke Izin sistem", async () => {
+  const shown = [];
+  const s = base();
+  s.peers[0].caps = ["control_target", "layout_sync"];
+  s.os_permissions.accessibility = "denied";
+  const m = await open(s, { os: "macos", show: (p) => shown.push(p) });
+  assert.match(q(m, `[data-peer="${P3}"] [data-field="caps"]`).textContent, /Sinkron tata letak/);
+  const banner = q(m, '[data-role="macos-perm-banner"]');
+  assert.ok(banner && !banner.hasAttribute("hidden"), "banner macOS tampil saat izin belum aktif");
+  q(m, '[data-action="open-onboarding"]').click();
+  assert.deepEqual(shown, ["onboarding"]);
+
+  const okState = base();
+  for (const k of Object.keys(okState.os_permissions)) okState.os_permissions[k] = "granted";
+  m.panel.update(okState);
+  assert.equal(banner.hasAttribute("hidden"), true, "banner tersembunyi setelah izin lengkap");
+  m.panel.unmount();
 });

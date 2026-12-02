@@ -96,7 +96,7 @@ order=$(awk '{print $1 ($1=="xcrun" ? " " $2 : "")}' "$STUB_LOG" | tr '\n' ',')
 ! grep -q 'sekrit-pw-2' "$work/out" "$work/err" && grep -q -- '--password \*\*\*' "$work/out" \
   && pass "Apple ID run: password masked in output" || fail "Apple ID run leaked the password: $(cat "$work/out" "$work/err")"
 
-# --- dev-hooks bundles are refused BEFORE codesign (M-1), also in --dry-run ---
+# --- dev-hooks bundles are refused BEFORE codesign, also in --dry-run ---
 hooked="$work/hooked/Tetituts.app"; mkdir -p "$hooked/Contents/MacOS"
 printf 'xx\0dev_fixtures\0yy\n' >"$hooked/Contents/MacOS/tetituts-desktop"
 for dry in "" --dry-run; do
@@ -114,7 +114,7 @@ printf 'a\0TETITUTS_CLIPBOARD_SEED\0b\n' >"$envv/Contents/MacOS/tetituts-desktop
 run_clean "APPLE_SIGNING_IDENTITY=$idv" APPLE_API_KEY=KID APPLE_API_ISSUER=ISS "APPLE_API_KEY_PATH=$key" -- "$envv"; rc=$?
 [[ $rc -eq 1 && ! -s "$STUB_LOG" ]] && pass "executable with a TETITUTS_* hook variable refused" || fail "hook env var rc=$rc: $(calls)"
 
-# --- fail closed when strings cannot read the executable (N-1) ---
+# --- fail closed when strings cannot read the executable ---
 # A broken strings (xcrun shim without active CLT/licence) must not look like "no markers".
 bad="$work/badstrings"; mkdir "$bad"
 printf '#!/bin/bash\necho "xcrun: error: invalid active developer path" >&2\nexit 1\n' >"$bad/strings"; chmod +x "$bad/strings"

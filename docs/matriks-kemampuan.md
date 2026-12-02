@@ -12,7 +12,7 @@ Status kode sel (Aturan klaim plan):
 |---|---|
 | `terverifikasi-lokal` | Ada bukti L yang `lulus` di satu Mac. Bukan bukti perangkat nyata lintas OS. |
 | `aplikasi-terkompilasi` | Aplikasi desktop untuk target itu benar-benar dibangun (CI, VM, Docker, atau cek silang dengan alat tambahan). |
-| `adaptor-terkompilasi` | Paket platform lulus `cargo check` lintas target; aplikasi untuk target itu belum pernah dibangun. |
+| `adaptor-terkompilasi` | Bukti untuk sel ini mencakup kompilasi adaptor platform. |
 | `belum dikompilasi` | Kode ada tetapi tidak ada perintah yang mengompilasinya untuk targetnya. |
 | `menunggu-gerbang` | Menunggu GF-xx; selalu menyertai status di atas sampai gerbang lulus. Di matriks ini ditulis di kolom terpisah "Status gerbang" (lihat di bawah). |
 | `belum dikerjakan` | Tidak ada kode. |
@@ -51,11 +51,17 @@ Setiap baris Tabel A dan Tabel B punya dua kolom status yang terpisah:
 5. Bukti lokal (satu Mac) tidak pernah menutup GF. Status `gagal` hanya untuk butir gerbang di lembar hasil; baris matriks (Tabel A dan B) tidak memakai `gagal`, melainkan tetap `menunggu-gerbang` dengan kolom Bukti "GF-xx gagal <tanggal>, lembar hasil". Tidak ada klaim parsial.
 6. Tabel B memakai ID tetap dari konvensi WS-78; ID tidak ditambah tanpa persetujuan. `X-MULTI-3` ditambahkan dengan persetujuan konduktor (Perbaikan 1, 2026-11-30); `X-PERF-WIFI-TS` ditambahkan dengan persetujuan konduktor (Perbaikan 2, 2026-11-30).
 
+## Bukti build Windows x64
+
+Pada 1 Desember 2026, build rilis desktop untuk target `x86_64-pc-windows-msvc` menghasilkan `tetituts-desktop.exe` dan installer NSIS `Tetituts_0.1.1_x64-setup.exe`. Perintah Tauri dari direktori `desktop` adalah `tauri build --bundles nsis -- --locked`. Build menyertakan rute LAN dan Tailscale. Uji adaptor dengan `cargo test --locked --manifest-path platform/windows/Cargo.toml` di Windows menghasilkan 95 tes lulus. Verifikasi antarkomputer untuk setiap rute mengikuti gerbang pada Tabel A.
+
+Pada Windows 11 Pro x64 (build 26300), setelah versi 0.1.0 dicopot, installer 0.1.1 berhasil mendaftarkan aplikasi dan pintasan menu Start. Aplikasi yang terpasang menampilkan nama komputer dari backend di panel Perangkat. Peluncuran dari menu Start juga berhasil dengan profil pengguna bawaan.
+
 ## Tabel A: sel grid (96)
 
 Kolom Sel = `os/role/feature/route`. Urutan identik dengan `desktop/support-matrix.json`; Status kode = `code_status`, Status gerbang = `gate_status`. Kolom Bukti dan Gerbang penutup diturunkan dari sel oleh generator. Tabel ini dibangkitkan mekanis (lihat "Cara membangkitkan ulang"); jangan diedit dengan tangan.
 
-Aturan pengisian Status kode (WS-80): `terverifikasi-lokal` hanya bila butir L berstatus `lulus` di Mac ini benar-benar menjalankan jalur sel itu (satu-satunya: `macos/both/file_transfer/lan`, L-10; bukti WS-60 pada commit 5f8d14d, diulang WS-80 pada pohon akhir). Bukti Docker/Xvfb dan tes adaptor palsu bukan `terverifikasi-lokal`. macOS = `aplikasi-terkompilasi` (bundel ad-hoc dibangun) kecuali rute BLE (`adaptor-terkompilasi`, aplikasi `--features ble` bukan build bawaan) dan `drag_native`. Windows, Linux X11, Linux Wayland = `adaptor-terkompilasi`. `drag_native` = `belum dikerjakan` di semua OS. Bila sel ambigu dipilih status yang lebih rendah.
+Aturan pengisian Status kode (WS-80): `terverifikasi-lokal` hanya bila butir L berstatus `lulus` di Mac ini benar-benar menjalankan jalur sel itu (satu-satunya: `macos/both/file_transfer/lan`, L-10; bukti WS-60 pada commit 5f8d14d, diulang WS-80 pada pohon akhir). Bukti Docker/Xvfb dan tes adaptor palsu bukan `terverifikasi-lokal`. macOS = `aplikasi-terkompilasi` (bundel ad-hoc dibangun) kecuali rute BLE (`adaptor-terkompilasi`, aplikasi `--features ble` bukan build bawaan) dan `drag_native`. Windows x64 memiliki status `aplikasi-terkompilasi` untuk fitur yang disertakan di rute LAN dan Tailscale. Rute BLE Windows, Linux X11, dan Linux Wayland memiliki status `adaptor-terkompilasi`. `drag_native` = `belum dikerjakan` di semua OS. Bila sel ambigu dipilih status yang lebih rendah.
 
 | Sel | Status kode | Status gerbang | Bukti | Gerbang penutup |
 |---|---|---|---|---|
@@ -77,24 +83,24 @@ Aturan pengisian Status kode (WS-80): `terverifikasi-lokal` hanya bila butir L b
 | `macos/controller/broadcast/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel ad-hoc WS-80 V2 dibangun (exe sha256 `e404f3b5…`, `docs/laporan-akhir.md`; selftest ui 26/0/0 hanya WS-60, build lama); jalur sel belum dijalankan nyata di Mac ini: L-02 lulus hanya dengan adaptor palsu | GF-MAC2 + GF-LAN |
 | `macos/controller/broadcast/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel ad-hoc WS-80 V2 dibangun (exe sha256 `e404f3b5…`, `docs/laporan-akhir.md`; selftest ui 26/0/0 hanya WS-60, build lama); jalur sel belum dijalankan nyata di Mac ini: L-02 lulus hanya dengan adaptor palsu; L-13 hanya penguraian dan bind, lalu lintas tidak lewat tailnet | GF-MAC2 + GF-TS |
 | `macos/controller/broadcast/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `platform/ble` macOS terkompilasi; aplikasi `--features ble` terbangun (bukan build bawaan), uji asap H-2 belum dijalankan; lapisan inti dengan tautan tiruan = catatan, bukan status sel | GF-MAC2 + GF-BLE |
-| `windows/controller/capture/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/controller/capture/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/controller/capture/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
-| `windows/target/inject/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/target/inject/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/target/inject/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
-| `windows/both/clipboard_text/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/both/clipboard_text/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/both/clipboard_text/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
-| `windows/both/clipboard_files/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/both/clipboard_files/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/both/clipboard_files/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
-| `windows/both/file_transfer/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/both/file_transfer/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/both/file_transfer/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
-| `windows/controller/broadcast/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/controller/broadcast/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/controller/broadcast/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
+| `windows/controller/capture/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/controller/capture/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/controller/capture/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
+| `windows/target/inject/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/target/inject/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/target/inject/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
+| `windows/both/clipboard_text/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/both/clipboard_text/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/both/clipboard_text/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
+| `windows/both/clipboard_files/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/both/clipboard_files/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/both/clipboard_files/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
+| `windows/both/file_transfer/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/both/file_transfer/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/both/file_transfer/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
+| `windows/controller/broadcast/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/controller/broadcast/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/controller/broadcast/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
 | `linux/controller/capture/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun | GF-X11 + GF-LAN |
 | `linux/controller/capture/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun | GF-X11 + GF-TS |
 | `linux/controller/capture/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun | GF-X11 + GF-BLE |
@@ -146,9 +152,9 @@ Aturan pengisian Status kode (WS-80): `terverifikasi-lokal` hanya bila butir L b
 | `macos/both/drop_zone/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel ad-hoc WS-80 V2 dibangun (exe sha256 `e404f3b5…`, `docs/laporan-akhir.md`; selftest ui 26/0/0 hanya WS-60, build lama); jalur sel belum dijalankan nyata di Mac ini: zona drop: L-10 lewat tes engine, jalur UI L-15 terblokir-manusia (H-3) | GF-MAC2 + GF-LAN |
 | `macos/both/drop_zone/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel ad-hoc WS-80 V2 dibangun (exe sha256 `e404f3b5…`, `docs/laporan-akhir.md`; selftest ui 26/0/0 hanya WS-60, build lama); jalur sel belum dijalankan nyata di Mac ini: zona drop: L-10 lewat tes engine, jalur UI L-15 terblokir-manusia (H-3); L-13 hanya penguraian dan bind, lalu lintas tidak lewat tailnet | GF-MAC2 + GF-TS |
 | `macos/both/drop_zone/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `platform/ble` macOS terkompilasi; aplikasi `--features ble` terbangun (bukan build bawaan), uji asap H-2 belum dijalankan; lapisan inti dengan tautan tiruan = catatan, bukan status sel | GF-MAC2 + GF-BLE |
-| `windows/both/drop_zone/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-LAN |
-| `windows/both/drop_zone/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-TS |
-| `windows/both/drop_zone/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan | GF-WIN + GF-BLE |
+| `windows/both/drop_zone/lan` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-LAN |
+| `windows/both/drop_zone/tailscale` | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64) | GF-WIN + GF-TS |
+| `windows/both/drop_zone/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`. | GF-WIN + GF-BLE |
 | `linux/both/drop_zone/lan` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun | GF-X11 + GF-LAN |
 | `linux/both/drop_zone/tailscale` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun | GF-X11 + GF-TS |
 | `linux/both/drop_zone/ble` | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun | GF-X11 + GF-BLE |
@@ -164,12 +170,12 @@ Status gerbang semua `menunggu-gerbang` (tidak ada gerbang yang lulus). Status k
 |---|---|---|---|---|---|
 | `X-MAC-MULTIMON` | multi-monitor dan Retina campuran macOS | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel macOS ad-hoc WS-80 V2 dibangun (exe `e404f3b5…`; selftest ui 26/0/0 hanya WS-60, build lama); monitor nyata L-08 terblokir-manusia (H-3, H-1b) | GF-MAC2 |
 | `X-SLEEPLOCK-macos` | sleep, lock, layar terkunci macOS: pelepasan input dan pulih | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel macOS ad-hoc WS-80 V2 dibangun (exe `e404f3b5…`; selftest ui 26/0/0 hanya WS-60, build lama); sleep/lock nyata belum dijalankan | GF-MAC2 |
-| `X-SLEEPLOCK-windows` | sleep, lock, layar terkunci Windows (termasuk Modern Standby): pelepasan input dan pulih | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-pc-windows-gnu bersih; belum pernah dijalankan | GF-WIN |
+| `X-SLEEPLOCK-windows` | sleep, lock, layar terkunci Windows (termasuk Modern Standby): pelepasan input dan pulih | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64). Pengujian fisik menunggu GF-WIN. | GF-WIN |
 | `X-SLEEPLOCK-linux` | sleep, lock, layar terkunci Linux X11: pelepasan input dan pulih | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check` x86_64-unknown-linux-gnu bersih; Xvfb tanpa logind, jalur logind hanya terkompilasi | GF-X11 |
 | `X-SLEEPLOCK-linux_wayland` | sleep, lock, layar terkunci Linux Wayland: pelepasan input dan pulih | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check --features wayland` bersih; belum ada compositor | GF-WL |
-| `X-WIN-DPI` | DPI campuran Windows | `adaptor-terkompilasi` | `menunggu-gerbang` | cek silang Windows bersih; belum dijalankan | GF-WIN |
-| `X-WIN-UIPI` | UIPI (jendela admin) Windows: penolakan terlapor, tanpa tuts tersangkut (input ke jendela admin sendiri tidak diklaim) | `adaptor-terkompilasi` | `menunggu-gerbang` | cek silang Windows bersih; belum dijalankan | GF-WIN |
-| `X-WIN-RECEIVER` | penerima file Windows (nama/path/ACL) | `adaptor-terkompilasi` | `menunggu-gerbang` | penerima transfer Windows lulus `cargo check --no-default-features --target x86_64-pc-windows-gnu`; belum dijalankan di Windows | GF-WIN |
+| `X-WIN-DPI` | DPI campuran Windows | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64). Pengujian fisik menunggu GF-WIN. | GF-WIN |
+| `X-WIN-UIPI` | UIPI (jendela admin) Windows: penolakan terlapor, tanpa tuts tersangkut (input ke jendela admin sendiri tidak diklaim) | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64). Pengujian fisik menunggu GF-WIN. | GF-WIN |
+| `X-WIN-RECEIVER` | penerima file Windows (nama/path/ACL) | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Build rilis Windows x64](#bukti-build-windows-x64). Pengujian fisik menunggu GF-WIN. | GF-WIN |
 | `X-WL-GNOME` | Wayland GNOME kedua peran | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check --features wayland` bersih; 135 tes lib Docker tanpa compositor; clipboard GNOME diharapkan mati (C3, portal C2 belum dikerjakan) | GF-WL |
 | `X-WL-KDE` | Wayland KDE kedua peran | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check --features wayland` bersih; 135 tes lib Docker tanpa compositor | GF-WL |
 | `X-WL-CLIPCAPS` | pelaporan kemampuan clipboard compositor (dilaporkan tidak melebihi terbukti) | `adaptor-terkompilasi` | `menunggu-gerbang` | `cargo check --features wayland` bersih; hanya jalur data-control (C1), portal C2 belum dikerjakan | GF-WL |
@@ -191,7 +197,7 @@ Status gerbang semua `menunggu-gerbang` (tidak ada gerbang yang lulus). Status k
 | `X-PERF-RELEASE-CABLE` | pelepasan ≤ 2 s saat kabel dicabut atau paket dijatuhkan (dua arah dan satu arah) | `aplikasi-terkompilasi` | `menunggu-gerbang` | catatan: L-07 lulus dengan SIGSTOP, `freeze.sh` sekali (WS-80 V2): lepas 468,3 ms, kembali lokal 894,2 ms (batas 2000 ms); bukan kabel dicabut atau paket dijatuhkan | GF-PERF |
 | `X-PERF-SLOW-ROUTE` | latensi input di rute lambat saat pesan besar mengalir | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel macOS ad-hoc WS-80 V2 dibangun (exe `e404f3b5…`; selftest ui 26/0/0 hanya WS-60, build lama); rute lambat hanya disimulasikan (L-02, tautan BLE tiruan di WS-74), tanpa jalur nyata | GF-PERF |
 | `X-PERF-WIFI-TS` | latensi input di Wi-Fi (satu AP) dan Tailscale direct: ambang p95 tertulis pemilik produk sebelum run, p95 + ε ≤ ambang pada kedua jalur, nol `seq` hilang/ganda, nol `expired` | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel macOS ad-hoc WS-80 V2 dibangun (exe `e404f3b5…`; selftest ui 26/0/0 hanya WS-60, build lama); L-14 hanya loopback, tanpa Wi-Fi atau Tailscale direct | GF-PERF (GF-PERF.6) |
-| `X-KEY-LAYOUT` | karakter mengikuti layout tujuan, layout berbeda | `adaptor-terkompilasi` | `menunggu-gerbang` | lintas OS: dikompilasi hanya sebagai adaptor Windows/Linux; tidak ada uji layout berbeda | GF-KEY |
+| `X-KEY-LAYOUT` | karakter mengikuti layout tujuan, layout berbeda | `adaptor-terkompilasi` | `menunggu-gerbang` | Aplikasi Windows x64 dan adaptor Linux terkompilasi. Pengujian tata letak lintas OS menunggu GF-KEY. | GF-KEY |
 | `X-KEY-IME` | IME | `adaptor-terkompilasi` | `menunggu-gerbang` | lintas OS: tidak ada uji IME | GF-KEY |
 | `X-KEY-DEADKEY` | dead key | `adaptor-terkompilasi` | `menunggu-gerbang` | lintas OS: tidak ada uji dead key | GF-KEY |
 | `X-KEY-ALTGR` | AltGr | `adaptor-terkompilasi` | `menunggu-gerbang` | lintas OS: tidak ada uji AltGr | GF-KEY |
@@ -205,7 +211,7 @@ Status gerbang semua `menunggu-gerbang` (tidak ada gerbang yang lulus). Status k
 | `X-DRAG-linux-macos` | drag native linux → macos | `belum dikerjakan` | `menunggu-gerbang` | WS-75 BERHENTI (Q-9 b); tidak ada kode drag asal linux | GF-DRAG |
 | `X-DRAG-linux-windows` | drag native linux → windows | `belum dikerjakan` | `menunggu-gerbang` | WS-75 BERHENTI (Q-9 b); tidak ada kode drag asal linux | GF-DRAG |
 | `X-DRAG-linux-linux` | drag native linux → linux | `belum dikerjakan` | `menunggu-gerbang` | WS-75 BERHENTI (Q-9 b); tidak ada kode drag asal linux | GF-DRAG |
-| `X-DIST-WIN` | installer Windows bertanda tangan | `belum dikompilasi` | `menunggu-gerbang` | konfigurasi bundler Tauri tertulis, belum pernah dijalankan; aplikasi Windows belum dibangun; penandatanganan H-DIST belum | GF-DIST |
+| `X-DIST-WIN` | installer Windows bertanda tangan | `aplikasi-terkompilasi` | `menunggu-gerbang` | [Installer NSIS x64](#bukti-build-windows-x64) tersedia untuk pemasangan per pengguna. Penandatanganan Authenticode menunggu H-DIST. | GF-DIST |
 | `X-DIST-MAC` | macOS Developer ID + notarization | `aplikasi-terkompilasi` | `menunggu-gerbang` | bundel ad-hoc `desktop/packaging/build-macos-app.sh`; `sign-notarize.sh` dan `tests/test-sign-notarize.sh` ALL PASS (tanpa Developer ID); notarisasi H-DIST belum | GF-DIST |
 | `X-DIST-LINUX` | paket Linux | `belum dikompilasi` | `menunggu-gerbang` | konfigurasi bundler Tauri tertulis, belum pernah dijalankan; aplikasi Linux belum dibangun; CI (`.github/workflows/ci.yml`) hanya workflow_dispatch, belum pernah dijalankan | GF-DIST |
 | `X-DIST-UPGRADE` | upgrade mempertahankan pairing | `belum dikompilasi` | `menunggu-gerbang` | tidak ada artefak dua versi bertanda tangan; hanya `install-dev.sh --replace` (dev) | GF-DIST |
@@ -235,7 +241,8 @@ def bukti:
   elif .code_status=="terverifikasi-lokal" then "L-10 lulus: `engine_sharing` dan `one_gib` (SHA-256 sumber = tujuan), loopback di Mac ini (`docs/uji-lokal.md` L-10); diulang WS-80 V2 2026-12-01 (`big-transfer.sh` lulus)"
   elif .os=="macos" and .route=="ble" then "`platform/ble` macOS terkompilasi; aplikasi `--features ble` terbangun (bukan build bawaan), uji asap H-2 belum dijalankan; lapisan inti dengan tautan tiruan = catatan, bukan status sel"
   elif .os=="macos" then "bundel ad-hoc WS-80 V2 dibangun (exe sha256 `e404f3b5…`, `docs/laporan-akhir.md`; selftest ui 26/0/0 hanya WS-60, build lama); jalur sel belum dijalankan nyata di Mac ini: " + macfeat + (if .route=="tailscale" then "; L-13 hanya penguraian dan bind, lalu lintas tidak lewat tailnet" else "" end)
-  elif .os=="windows" then "`cargo check` x86_64-pc-windows-gnu bersih; aplikasi Windows belum dibangun, tidak ada kode Windows yang pernah dijalankan"
+  elif .os=="windows" and .route=="ble" then "Cek silang adaptor Windows untuk `x86_64-pc-windows-gnu` lulus. BLE memerlukan build dengan fitur `ble`."
+  elif .os=="windows" then "[Build rilis Windows x64](#bukti-build-windows-x64)"
   elif .os=="linux" then "`cargo check` x86_64-unknown-linux-gnu bersih; uji Xvfb di Docker lulus (132 tes, 0 gagal, WS-80 2026-12-01; bukan bukti L di Mac ini); aplikasi Linux belum dibangun"
   else "`cargo check --features wayland` bersih; 135 tes lib di Docker tanpa compositor; aplikasi Linux belum dibangun" + (if .feature|startswith("clipboard") then "; clipboard hanya jalur data-control (C1), portal C2 belum dikerjakan, GNOME diharapkan mati (C3), UI melabelinya" else "" end) end;
 def gate: (if .os=="macos" then "GF-MAC2" elif .os=="windows" then "GF-WIN" elif .os=="linux" then "GF-X11" else "GF-WL" end) as $f

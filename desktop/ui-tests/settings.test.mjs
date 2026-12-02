@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mountPanel, readRawFixtures, UI_DIR } from "./harness.mjs";
+import { createDocument, mountPanel, readRawFixtures, UI_DIR } from "./harness.mjs";
 import { pathToFileURL } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
@@ -40,6 +40,87 @@ test("memuat dari settings_get", async () => {
   assert.equal(field(m, "exp_ble").checked, true);
   assert.match(field(m, "receive_dir").textContent, /\/Users\/ahmad\/Tetituts/);
   assert.ok(m.ipc.calls().some((c) => c.cmd === "settings_get"));
+});
+
+test("pembaruan memeriksa versi, meminta klik pemasangan, dan memulihkan tombol saat rilis berubah", async () => {
+  const attempts = [];
+  const m = await open({ ctx: { os: "macos", ipc: { async invoke(cmd, args) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "0.1.4", enabled: true };
+    if (cmd === "app_update_check") return "0.1.5";
+    if (cmd === "app_update_install") {
+      attempts.push(args.version);
+      throw { code: "versi_berubah", message: "Periksa pembaruan kembali." };
+    }
+  } } } });
+  const button = q(m, '[data-action="app-update"]');
+  assert.equal(q(m, '[data-role="app-version"]').textContent, "Versi terpasang 0.1.4");
+  assert.equal(button.hidden, false);
+  button.click();
+  await tick();
+  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.deepEqual(attempts, []);
+  button.click();
+  await tick();
+  assert.deepEqual(attempts, ["0.1.5"]);
+  assert.equal(button.textContent, "Periksa pembaruan");
+  assert.equal(button.hasAttribute("disabled"), false);
+});
+
+test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka kembali", async () => {
+  const storage = new Map();
+  const attempts = [];
+  let checks = 0;
+  let releaseCheck;
+  const checkedVersion = new Promise((resolve) => { releaseCheck = resolve; });
+  function startSettings(enabled = true) {
+    const doc = createDocument(["settings"]);
+    doc.defaultView = { localStorage: {
+      getItem: (key) => storage.get(key),
+      setItem: (key, value) => storage.set(key, value),
+    } };
+    const root = doc.querySelector('[data-panel="settings"]');
+    const panel = mod.mount(root, { os: "macos", ipc: { async invoke(cmd, args) {
+      if (cmd === "settings_get") return rawSettings();
+      if (cmd === "app_update_info") return { version: "0.1.4", enabled };
+      if (cmd === "app_update_check") {
+        checks += 1;
+        return checkedVersion;
+      }
+      if (cmd === "app_update_install") attempts.push(args.version);
+    } } });
+    return { root, panel, toggle: root.querySelector('[id="settings-auto-update"]') };
+  }
+
+  const first = startSettings();
+  await tick();
+  assert.equal(first.toggle.checked, false);
+  assert.equal(checks, 0);
+  first.toggle.checked = true;
+  first.toggle.dispatch("change");
+  first.panel.unmount();
+
+  const disabled = startSettings(false);
+  await tick();
+  assert.ok(disabled.toggle.hasAttribute("disabled"));
+  assert.equal(checks, 0);
+  disabled.panel.unmount();
+
+  const next = startSettings();
+  await tick();
+  assert.equal(next.toggle.checked, true);
+  assert.equal(checks, 1);
+  edit(next, "name", "Belum disimpan");
+  releaseCheck("0.1.5");
+  await tick();
+  assert.deepEqual(attempts, []);
+  assert.match(q(next, '[data-role="app-update-status"]').textContent, /Simpan perubahan/);
+  next.panel.unmount();
+
+  const clean = startSettings();
+  await tick();
+  assert.deepEqual(attempts, ["0.1.5"]);
+  assert.match(q(clean, '[data-role="app-update-status"]').textContent, /Memulai ulang/);
 });
 
 test("cadangan state.settings bila settings_get gagal", async () => {
@@ -304,7 +385,7 @@ test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () =>
   assert.equal(field(m, "name").value, "Sedang Mengetik");
 });
 
-// ---- WS-40/S3 (K-26): sakelar eksperimental + keterangan mulai ulang
+// ---- WS-40/S3: sakelar eksperimental + keterangan mulai ulang
 test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang; tersimpan lewat settings_set", async () => {
   const m = await open();
   for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);
@@ -364,4 +445,16 @@ test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Tidak disertakan 
     }
     assert.equal(q(m, '[data-support="ble"]').textContent, "Tidak disertakan di build ini", os);
   }
+});
+
+test("validasi menolak karakter kontrol dan Enter mengirim settings_set", async () => {
+  const ok = { name: "a", port: 24832, chord: { ctrl: true, alt: false, shift: false, meta: false, key: "Escape" } };
+  assert.ok(validateSettings({ ...ok, name: "Bad\u0007Name" }).errors.name);
+  assert.ok(validateSettings({ ...ok, name: "A\nB" }).errors.name);
+  const m = await open();
+  edit(m, "name", "Nama Enter");
+  field(m, "name").dispatch("keydown", { key: "Enter", preventDefault() {} });
+  await tick();
+  assert.equal(setCalls(m).length, 1);
+  assert.equal(setCalls(m)[0].args.settings.name, "Nama Enter");
 });

@@ -1,6 +1,6 @@
 //! Core components for the Tetituts desktop application.
 //!
-//! Registri modul (D-02, beku setelah G-0b). Modul murni selalu dikompilasi;
+//! Registri modul (beku setelah G-0b). Modul murni selalu dikompilasi;
 //! modul yang butuh `ring`/`rustls`/`mdns-sd`/`mio`, atau yang memakai modul
 //! ber-`net`, digerbangi fitur `net` (bawaan aktif).
 
@@ -12,11 +12,13 @@ pub mod clip_sync;
 pub mod clipboard;
 pub mod layout;
 pub mod layout_doc;
+pub mod layout_sync;
 pub mod lease;
 pub mod ports;
 pub mod proto;
 pub mod router;
 pub mod routes;
+#[cfg(any(test, feature = "testkit"))]
 pub mod testkit;
 pub mod transfer_manifest;
 pub mod transfer_storage;

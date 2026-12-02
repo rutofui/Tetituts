@@ -1,7 +1,7 @@
 //! Semua yang bergantung pada rute (WS-30 sub-tugas 2, 3, 4): pendengar dan
 //! pekerja jabat tangan, dial, `RouteBook`, penemuan, Tailscale, diagnosis, dan
 //! alur pairing ujung ke ujung. `mod.rs` memanggil berkas ini SECARA GENERIK
-//! (tanpa mengetahui TCP/IP/BLE) sehingga rute BLE (WS-74) hidup di sini; mod.rs hanya
+//! (tanpa mengetahui TCP/IP/BLE) sehingga rute BLE hidup di sini; mod.rs hanya
 //! meneruskan `Adapters.ble` (`Net::attach_ble`) dan dua event `BleFound`/`BleStopped`.
 //!
 //! # Model
@@ -37,7 +37,7 @@
 //! alamat soket lawan (loopback -> `Loopback`; `routes::is_tailscale_addr` ->
 //! `Tailscale`; selain itu `Lan`) lalu `routes::route_class`. `MuxConfig::for_route
 //! (class)` memilih batas mux sesuai kelas rute.
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code)] // bidang payload yang hanya dibaca lewat Debug
 
 use super::api::{
     codes, CandidateSource, CandidateView, DataDialer, DiagStep, Endpoint, EngineError,
@@ -47,15 +47,19 @@ use super::EvTx;
 use crate::ble_link::{BleLink, LinkOpts, LinkRole};
 use crate::discovery::{DiscoveryChange, LanAdvertisement, LanBrowser, LanCandidates};
 use crate::identity::Identity;
-use crate::link::{ControlBinding, MuxConfig};
+use crate::link::ControlBinding;
+#[cfg(test)]
+use crate::link::MuxConfig;
 use crate::netdiag::{self, DiagOptions};
 use crate::pair_sas::{decode_pair, encode_pair, Abort, OsNonces, PairMsg, EXPORTER_PAIR};
 use crate::pairing::{
     self, CloseReason, InboundId, OutboundPairing, Paired, PairingWindow, WindowState,
 };
 use crate::ports::{BleCandidate, BleTransport, DuplexIo, MessagePipe};
+#[cfg(test)]
+use crate::proto::RouteKind;
 use crate::proto::{
-    self, ByeReason, DeviceId, FrameTag, Limits, Message, OfferId, Perms, RouteClass, RouteKind,
+    self, ByeReason, DeviceId, FrameTag, Limits, Message, OfferId, Perms, RouteClass,
     MAX_PAIR_MSG_BYTES,
 };
 use crate::routes::{self, RouteBook, RouteSource, RouteTarget};
@@ -88,7 +92,7 @@ pub enum BindMode {
     Loopback,
 }
 
-/// Backoff dial kendali (D-06: 5 detik sampai 60 detik). Tes memakai nilai kecil.
+/// Backoff dial kendali (5 detik sampai 60 detik). Tes memakai nilai kecil.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BackoffCfg {
     pub min: Duration,
@@ -111,9 +115,11 @@ pub struct NetTuning {
     pub bind: BindMode,
     /// Iklan mDNS (`LanAdvertisement::start_wildcard`). Tes: `false`.
     pub advertise: bool,
-    /// Tenggat jabat tangan masuk/keluar termasuk pembuka data (D-06): 2 detik.
+    /// Pertahankan pencarian LAN selama runtime desktop aktif.
+    pub background_lan: bool,
+    /// Tenggat jabat tangan masuk/keluar termasuk pembuka data: 2 detik.
     pub handshake_timeout: Duration,
-    /// Jabat tangan masuk serentak (D-06): 8.
+    /// Jabat tangan masuk serentak: 8.
     pub max_handshakes: usize,
     /// Batas laju per alamat sumber: paling banyak `rate_burst` koneksi per `rate_window`.
     pub rate_burst: u32,
@@ -121,15 +127,15 @@ pub struct NetTuning {
     pub backoff: BackoffCfg,
     /// Selang `LanBrowser::poll`.
     pub lan_poll: Duration,
-    /// Tenggat dialog pairing (SAS) sampai keputusan pengguna (WS-11: pemanggil
+    /// Tenggat dialog pairing (SAS) sampai keputusan pengguna (pemanggil
     /// wajib menegakkan; PairingWindow/OutboundPairing tidak bertenggat di fase itu).
     pub pair_dialog_timeout: Duration,
     /// Tenggat `Confirm`/`ConfirmAck` setelah keputusan lokal.
     pub pair_confirm_timeout: Duration,
-    /// Tenggat jabat tangan TLS (dan pembuka data) di atas pipa BLE (WS-74): rute
+    /// Tenggat jabat tangan TLS (dan pembuka data) di atas pipa BLE: rute
     /// lambat, jadi jauh lebih longgar daripada `handshake_timeout` (D-06 berlaku untuk IP).
     pub ble_handshake_timeout: Duration,
-    /// Probe Tailscale otomatis (C-1, D-14): saat start lalu tiap selang ini (backoff bila
+    /// Probe Tailscale otomatis: saat start lalu tiap selang ini (backoff bila
     /// Tailscale tidak berjalan). `None` = hanya atas permintaan (`ProbeTailscale`). Tes: `None`.
     pub tailscale_auto: Option<Duration>,
     /// Jalur CLI `tailscale` pengganti (tes: skrip tiruan); `None` = cari di PATH/lokasi baku.
@@ -141,6 +147,7 @@ impl Default for NetTuning {
         NetTuning {
             bind: BindMode::Wildcard,
             advertise: true,
+            background_lan: false,
             handshake_timeout: Duration::from_secs(2),
             max_handshakes: 8,
             rate_burst: 16,
@@ -219,7 +226,7 @@ pub(crate) enum PairIo {
     /// Baca/tulis/dekode gagal atau tenggat habis (koneksi sudah ditutup pekerja).
     Failed(io::ErrorKind),
     /// Lawan menolak sertifikat kita dengan alert `unknown_ca`: di `pair/1` artinya
-    /// jendela pemasangan lawan tertutup (D-07). Hanya memengaruhi pesan ke pengguna.
+    /// jendela pemasangan lawan tertutup. Hanya memengaruhi pesan ke pengguna.
     TargetClosed,
 }
 
@@ -390,6 +397,7 @@ impl Backoff {
         self.next_at = None;
     }
 
+    #[cfg(test)]
     pub fn failures(&self) -> u32 {
         self.failures
     }
@@ -407,6 +415,7 @@ impl Backoff {
 // ------------------------------------------------------------------ rute masuk (murni)
 
 /// Jenis dan kelas rute untuk koneksi MASUK menurut alamat soket lawan.
+#[cfg(test)]
 pub(crate) fn classify_inbound(remote: SocketAddr) -> PeerRoute {
     let kind = if remote.ip().is_loopback() {
         RouteKind::Loopback
@@ -468,7 +477,7 @@ fn dial_error_io(e: &io::Error) -> DialError {
 /// Galat jabat tangan kendali/data (`connect_trusted`): alert `unknown_ca` di sini
 /// belum datang dari server terverifikasi (penyerang di rute dapat mengirimnya
 /// polos), jadi TIDAK ditandai `unknown_ca`. Penolakan sah sertifikat kita baru
-/// dipercaya dari bacaan pertama (`read_first_msg`) setelah server lolos pin (C-3).
+/// dipercaya dari bacaan pertama (`read_first_msg`) setelah server lolos pin.
 fn dial_error_unverified(e: BoxErr) -> DialError {
     DialError {
         unknown_ca: false,
@@ -623,7 +632,7 @@ impl RateLimiter {
     }
 }
 
-/// Kuota jabat tangan serentak (D-06: 8).
+/// Kuota jabat tangan serentak (8).
 #[derive(Clone)]
 struct Slots {
     used: Arc<AtomicUsize>,
@@ -864,7 +873,7 @@ fn pair_worker(
     };
     let mut watching = false;
     // Frame non-Abort yang ditahan sampai `Read` (keputusan lokal). Pengamatan
-    // berlanjut agar EOF/galat tetap tertangkap (N-1); antrean dibatasi.
+    // berlanjut agar EOF/galat tetap tertangkap; antrean dibatasi.
     let mut held: VecDeque<PairMsg> = VecDeque::new();
     loop {
         let cmd = if watching {
@@ -963,7 +972,7 @@ fn dial_control_once(
     Ok((conn, first, addr))
 }
 
-// ---- BLE (WS-74)
+// ---- BLE
 //
 // Pipa GATT dari `Adapters.ble` -> `BleLink` (kanal logis, D-18) -> `DuplexIo` ->
 // TLS/pairing yang SAMA dengan jalur TCP (`accept_any`/`connect_trusted`/
@@ -1216,7 +1225,7 @@ fn serve_ble(pipe: Box<dyn MessagePipe>, ble: &Arc<BleShared>, cx: &Arc<ListenCx
 }
 
 /// Kanal data masuk (dibuka klien TLS kendali) -> jabat tangan TLS data -> `DataConn`,
-/// dalam tenggat BLE yang sama. TANPA slot `BleShared.slots` (review-WS-74-ulang-1 N-1): link ini
+/// dalam tenggat BLE yang sama. TANPA slot `BleShared.slots`: link ini
 /// sudah tepercaya dan jumlah kanalnya dibatasi protokol (`DATA_CHANNELS` per link), jadi lawan
 /// tak terautentikasi yang memegang slot jabat tangan tidak bisa menggagalkannya.
 fn ble_accept_loop(link: BleLink, cx: Arc<ListenCx>) {
@@ -1497,13 +1506,11 @@ impl Net {
             ble_timeout: self.init_tuning.ble_handshake_timeout,
         });
         if let Some(ble) = &self.ble {
-            // Iklan BLE berpasangan dengan pendengar TCP; gagal = `BleStopped`, TCP tetap jalan.
+            // Iklan BLE berpasangan dengan pendengar TCP; gagal (adaptor tanpa peran periferal)
+            // tidak menyentuh pencarian BLE yang sedang berjalan, TCP tetap jalan.
             let (tx, rx) = mpsc::channel::<Box<dyn MessagePipe>>();
-            let ev = self.ev.clone();
             ble.host.post(move |t| {
-                if let Err(e) = t.advertise(true, tx) {
-                    ev.net(NetEvent::BleStopped(e.kind()));
-                }
+                let _ = t.advertise(true, tx);
             });
             let (ble, cx) = (ble.clone(), cx.clone());
             self.threads
@@ -1542,6 +1549,19 @@ impl Net {
         }
     }
 
+    /// Mengganti nama iklan LAN; iklan yang sedang aktif dipasang ulang dengan nama baru.
+    pub fn set_advert_name(&mut self, name: String) {
+        if name == self.advert_name {
+            return;
+        }
+        self.advert_name = name;
+        if let (Some(_), Some(port)) = (&self.advert, self.port) {
+            self.drop_advert();
+            self.advert =
+                LanAdvertisement::start_wildcard(port, &self.advert_name, &self.own_id8).ok();
+        }
+    }
+
     /// `Drop` iklan menunggu daemon mDNS; kerjakan di thread lain agar aktor tak terblokir.
     fn drop_advert(&mut self) {
         if let Some(advert) = self.advert.take() {
@@ -1569,6 +1589,10 @@ impl Net {
 
     // ---- dial kendali ----
 
+    pub fn has_control_route(&self, peer: DeviceId) -> bool {
+        self.routes.has_targets(peer) || (self.ble.is_some() && !self.ble_cands.is_empty())
+    }
+
     /// Dial kendali ke `peer` menurut `RouteBook::attempt_order(peer)` (snapshot saat
     /// dipanggil). Pekerja: resolve (`Host`) -> `TcpStream::connect_timeout` ->
     /// `transport::connect_trusted(.., Channel::Control, handshake_timeout)` ->
@@ -1578,25 +1602,25 @@ impl Net {
     /// Satu pekerja per peer sekaligus; aktor menegakkan lewat `DialState.inflight`.
     /// ponytail: gagal membuat thread pekerja tak dilaporkan (aktor tak boleh mengirim
     /// ke kanalnya sendiri secara blocking); `DialState.inflight` aktor perlu tenggat sendiri.
-    pub fn dial_control(&mut self, peer: DeviceId) {
+    pub fn dial_control(&mut self, peer: DeviceId) -> bool {
         let mut order = self.routes.attempt_order(peer);
-        if order.is_empty() && self.ble.is_some() {
-            // Peer tepercaya tanpa alamat (mis. pengendali yang MENERIMA pairing lewat BLE):
-            // coba kandidat BLE hasil browse. Aman: dial dipaku ke sertifikat `peer`
-            // (`connect_trusted`), perangkat lain menolak. Maks `MAX_BLE_TARGETS` per percobaan.
-            // ponytail: tiap percobaan menyambung ke kandidat yang mungkin perangkat lain;
-            // ganti dengan petunjuk id8 di iklan BLE bila platform menyediakannya.
-            order = self
+        if self.ble.is_some() {
+            // Coba kandidat BLE yang belum tercatat sesudah rute IP. Sertifikat
+            // tetap dipaku ke peer, termasuk saat pengenal BLE berubah.
+            let candidates = self
                 .ble_cands
                 .iter()
+                .map(|c| RouteTarget::Ble(c.id.clone()))
+                .filter(|candidate| !order.iter().any(|(t, _)| t == candidate))
                 .take(routes::MAX_BLE_TARGETS)
-                .map(|c| (RouteTarget::Ble(c.id.clone()), RouteSource::Ble))
-                .collect();
+                .map(|target| (target, RouteSource::Ble))
+                .collect::<Vec<_>>();
+            order.extend(candidates);
         }
         ble_last(&mut order);
         let cx = self.dial_cx();
         let ble = self.ble.clone();
-        let _ = spawn_named("tetituts-dial", move || {
+        spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
             for (target, _source) in order {
                 let dialed = match (&target, &ble) {
@@ -1624,7 +1648,8 @@ impl Net {
                 }
             }
             cx.ev.net(NetEvent::DialFailed { peer, errors });
-        });
+        })
+        .is_ok()
     }
 
     /// Tolak koneksi masuk yang belum non-blocking (duplikat/dicabut/versi): pekerja
@@ -1805,6 +1830,7 @@ impl Net {
 
     /// `MuxConfig` untuk koneksi kendali `peer` menurut kelas rutenya
     /// (`MuxConfig::for_route`, BUKAN `default()`; K30-28). Rute belum tercatat -> cepat.
+    #[cfg(test)]
     pub fn mux_config(&self, peer: DeviceId) -> MuxConfig {
         MuxConfig::for_route(self.route_class(peer).unwrap_or(RouteClass::Fast))
     }
@@ -1929,6 +1955,10 @@ impl Net {
     }
 
     // ---- penemuan ----
+
+    pub fn background_lan(&self) -> bool {
+        self.init_tuning.background_lan
+    }
 
     /// `BrowseLan(on)`: mulai/hentikan `LanBrowser` + thread poll (`lan_poll`) ->
     /// `NetEvent::Lan`. Berhenti membuang kandidat LAN.
@@ -2126,20 +2156,27 @@ impl Net {
         let changed = self.lan.apply(change);
         if let Some(id8) = seen_id8 {
             if let Some(&peer) = trusted_id8.get(&id8) {
-                let targets = self
-                    .lan
-                    .iter()
-                    .filter(|found| found.id8.as_deref() == Some(id8.as_str()))
-                    .flat_map(|found| found.addresses.iter().map(|a| RouteTarget::Ip(*a)))
-                    .collect();
-                self.routes.replace_source(peer, RouteSource::Lan, targets);
+                self.refresh_lan_routes(peer, &id8);
             }
         }
         changed
     }
 
+    /// Tautkan rute LAN yang sudah ditemukan ketika peer baru dipercaya.
+    pub fn refresh_lan_routes(&mut self, peer: DeviceId, id8: &str) {
+        let targets: Vec<_> = self
+            .lan
+            .iter()
+            .filter(|found| found.id8.as_deref() == Some(id8))
+            .flat_map(|found| found.addresses.iter().map(|a| RouteTarget::Ip(*a)))
+            .collect();
+        if !targets.is_empty() {
+            self.routes.replace_source(peer, RouteSource::Lan, targets);
+        }
+    }
+
     /// Simpan status Tailscale lalu (hanya bila `Running`) isi rute `Tailscale` tiap peer
-    /// tepercaya (C-1, D-14: urutan coba LAN -> manual -> Tailscale -> BLE dari `RouteBook`).
+    /// tepercaya (urutan coba LAN -> manual -> Tailscale -> BLE dari `RouteBook`).
     ///
     /// Pencocokan node tailnet dengan peer TIDAK dipercaya dari keluaran CLI (nama node
     /// dikendalikan pihak lain). Node "terikat" ke peer hanya bila IP tailnet-nya adalah rute
@@ -2373,7 +2410,7 @@ pub(crate) struct PairedPeer {
 /// Keluaran `PairingFlow` yang diterapkan aktor secara berurutan.
 #[derive(Clone, Debug)]
 pub(crate) enum PairingOut {
-    /// `EngineEvent::PairingPrompt`. SAS tidak boleh masuk log (WS-11).
+    /// `EngineEvent::PairingPrompt`. SAS tidak boleh masuk log.
     Prompt {
         attempt: u64,
         name: String,
@@ -2383,7 +2420,7 @@ pub(crate) enum PairingOut {
     },
     /// Simpan atomik: `TrustStore::insert` + `Store::save_peers` (peers dulu), lalu
     /// bila `make_controller` `Store::save_settings`. `paired.pending = true` ->
-    /// entri bertanda `pending` (D-08).
+    /// entri bertanda `pending`.
     Paired(PairedPeer),
     /// `EngineEvent::PairingResult`.
     Result {
@@ -3417,6 +3454,11 @@ mod tests {
             started.elapsed() >= Duration::from_millis(500),
             "ditutup sebelum tenggat"
         );
+        // Utas pekerja melepas SlotGuard sesaat setelah menutup soket; beri waktu singkat agar deterministik di Windows.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while s.net.slots.used.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 0, "slot dilepas");
         assert!(next_net(&s.rx, Duration::from_millis(50)).is_none());
     }
@@ -3524,7 +3566,7 @@ mod tests {
         }
     }
 
-    /// C-3: alert `unknown_ca` polos sebelum server terverifikasi (penyerang di rute)
+    /// alert `unknown_ca` polos sebelum server terverifikasi (penyerang di rute)
     /// tidak boleh ditandai `unknown_ca` (yang akan menghapus entri `pending`).
     #[test]
     fn plaintext_unknown_ca_before_server_auth_is_not_trusted() {
@@ -3581,7 +3623,7 @@ mod tests {
             .collect()
     }
 
-    /// C-1 (D-14): peer dipasangkan lewat LAN/manual; alamat itu gagal; probe Tailscale
+    /// peer dipasangkan lewat LAN/manual; alamat itu gagal; probe Tailscale
     /// (tiruan) memberi node tailnet -> dial berikutnya berhasil lewat tailnet, dengan
     /// sertifikat ter-pin, lalu node itu terikat ke peer (rute tunggal + `paired_hint`).
     #[test]
@@ -3661,7 +3703,7 @@ mod tests {
         assert_eq!(ts_targets(&b.net, a.device()), vec![target]);
     }
 
-    /// C-1: node yang terikat ke peer lain tidak ditawarkan ke peer belum terikat; node
+    /// node yang terikat ke peer lain tidak ditawarkan ke peer belum terikat; node
     /// bernama sama dengan peer didahulukan.
     #[test]
     fn unbound_peers_skip_nodes_bound_to_other_peers_and_prefer_matching_names() {
@@ -4049,9 +4091,23 @@ mod tests {
         let other = fake.transport("lain");
         s.net.attach_ble(fake.transport("sisi"));
         let addr = s.listen();
+        // `set_listening` mem-post `advertise(true)` secara asinkron; beri waktu singkat agar siap.
         let mut pipes = Vec::new();
         for _ in 0..(BLE_HANDSHAKE_SLOTS + 6) {
-            pipes.push(other.connect("fake-ble-1").expect("pipa BLE diam"));
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let pipe = loop {
+                match other.connect("fake-ble-1") {
+                    Ok(p) => break p,
+                    Err(e)
+                        if e.kind() == io::ErrorKind::ConnectionRefused
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("pipa BLE diam: {e:?}"),
+                }
+            };
+            pipes.push(pipe);
         }
         thread::sleep(Duration::from_millis(300));
         let ble_used = s
@@ -4334,7 +4390,7 @@ mod tests {
         p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
     }
 
-    /// C-5: jendela pemasangan tujuan belum dibuka -> pemrakarsa mendapat alasan
+    /// jendela pemasangan tujuan belum dibuka -> pemrakarsa mendapat alasan
     /// khusus, bukan "failed".
     #[test]
     fn pairing_to_a_closed_window_reports_target_window_closed() {

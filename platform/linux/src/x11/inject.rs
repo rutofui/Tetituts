@@ -7,16 +7,15 @@
 //! `set_monitors`) -> `layout::denormalize` ke ruang logis `MonitorInfo` -> piksel root
 //! (`x * scale_milli / 1000`; di X11 skala lazimnya 1000) -> XTEST `MotionNotify` absolut pada
 //! jendela root; monitor/indeks tak dikenal (termasuk daftar kosong) -> `Ok(())` + `unsupported_count`
-//! (T-2, sama dengan macOS). Pelepasan tuts/tombol tertahan (cleanup DAN `Drop`) SELALU lewat
+//! (sama dengan macOS). Pelepasan tuts/tombol tertahan (cleanup DAN `Drop`) SELALU lewat
 //! `held::release_all` (K71-01).
-//! Pengulangan tuts (R2, KT-7, T-6): server X mengulang sendiri tuts yang ditahan lewat XTEST (dibuktikan
+//! Pengulangan tuts: server X mengulang sendiri tuts yang ditahan lewat XTEST (dibuktikan
 //! `xvfb_inject_r2_server_repeats_held_key`), jadi `Sink` TIDAK memasang `repeat::Repeater` (akan ganda).
 //! Kontrol/tuts tak terpetakan -> `Ok(())` + hitung (BUKAN `Err`); scroll 1/120 takik lewat
 //! `scroll::ScrollAccum`. Penolakan XWayland / display non-lokal / sesi bukan X11 asli dipertahankan
 //! (`arm` -> `Unsupported`).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::inject::Sink::arm() -> io::Result<Sink>`  (impl `InputSink`)
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `x11::inject::Sink::arm() -> io::Result<Sink>`  (impl `InputSink`)
 
 use super::held::{cleanup_pending, release_all};
 use super::keymap::{key_name, logical_button};
@@ -50,7 +49,7 @@ use x11rb::rust_connection::RustConnection;
 /// ganti ke penghitung per `Sink` bila perlu. Arah sebaliknya juga mungkin: penanda dinilai saat
 /// capture MEMPROSES event, jadi bila utas capture tertinggal > ekor (beban berat/swap), injeksi
 /// terakhir sendiri bisa tercapture ulang (uji di Xorg nyata dengan beban: GF-X11.2).
-/// Penanda SENGAJA tidak ditahan selama tuts tertahan (review-WS-71-ulang-1 R-1): raw XI2 tidak
+/// Penanda SENGAJA tidak ditahan selama tuts tertahan: raw XI2 tidak
 /// membawa autorepeat server, dan tiap Down/Up sendiri sudah ditandai sebelum dikirim.
 static OWN_INJECTION_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// Perpanjangan sesudah injeksi terakhir (pengiriman event X ke klien capture tidak serentak).
@@ -105,10 +104,7 @@ fn invalid(message: &str) -> io::Error {
 impl Sink {
     /// Panggil setelah mendapat otorisasi lokal eksplisit untuk sesi ini.
     pub fn arm() -> io::Result<Sink> {
-        if env::var("XDG_SESSION_TYPE").as_deref() != Ok("x11")
-            || env::var_os("WAYLAND_DISPLAY").is_some()
-            || env::var_os("WAYLAND_SOCKET").is_some()
-        {
+        if crate::detect_backend_from_env() != crate::Backend::X11 {
             return Err(refuse("X11 input requires a native X11 session"));
         }
         let display = env::var("DISPLAY").map_err(|_| refuse("Missing local X11 display"))?;
@@ -774,7 +770,7 @@ mod xvfb {
         assert!(t.delay >= t.interval);
     }
 
-    /// R2 (KT-7, T-6): server X mengulang tuts yang ditahan lewat XTEST (tanpa detectable autorepeat
+    /// R2: server X mengulang tuts yang ditahan lewat XTEST (tanpa detectable autorepeat
     /// tiap pengulangan = pasangan KeyRelease+KeyPress). Tahan 1,5 detik pada jendela berfokus.
     #[test]
     #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]

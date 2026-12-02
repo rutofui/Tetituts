@@ -347,7 +347,7 @@ impl Connection {
     }
 
     /// `DeviceId` (sidik jari sertifikat) peer koneksi ini. Dipakai pendengar
-    /// (WS-30) untuk memilih `ControlBinding` koneksi data yang baru diterima.
+    /// untuk memilih `ControlBinding` koneksi data yang baru diterima.
     pub fn peer_device(&self) -> io::Result<DeviceId> {
         self.tls
             .peer_certificates()
@@ -356,7 +356,7 @@ impl Connection {
             .ok_or_else(|| invalid_data("missing peer certificate"))
     }
 
-    /// Ganti tenggat I/O per frame untuk operasi berikutnya (D-13: setelah
+    /// Ganti tenggat I/O per frame untuk operasi berikutnya (setelah
     /// koneksi data terikat, anggaran penyiapan 2 detik diganti nilai kelas
     /// rute, cepat 30 detik, lambat 120 detik). Nol ditolak `InvalidInput`.
     /// Sejak panggilan ini sukses, tenggat berlaku per frame: dihitung ulang di
@@ -367,7 +367,7 @@ impl Connection {
     ///
     /// Koneksi data yang BELUM terikat ditolak `InvalidInput`: sebelum
     /// `bind_data_with` sukses berlaku anggaran penyiapan D-06 (2 detik), dan
-    /// pemanggil tidak boleh memperpanjangnya (review WS-04 ulang-1 B-2).
+    /// pemanggil tidak boleh memperpanjangnya.
     /// Koneksi yang sudah gagal ditolak `BrokenPipe`. Pada koneksi kendali
     /// nilai diterima (tidak dipakai jalur kait; mux WS-12 memakai
     /// `into_nonblocking` dan tenggatnya sendiri).
@@ -518,7 +518,7 @@ impl Connection {
     fn close_failed(&mut self) {
         self.failed = true;
         self.control_lifetime = None;
-        self.io.shutdown();
+        self.io.shutdown_write();
     }
 
     fn read_raw(&mut self) -> io::Result<Vec<u8>> {
@@ -622,6 +622,16 @@ impl Io {
         match &self.kind {
             IoKind::Tcp(socket) => {
                 let _ = socket.shutdown(Shutdown::Both);
+            }
+            IoKind::Duplex(duplex) => duplex.shutdown_handle().shutdown(),
+        }
+    }
+
+    fn shutdown_write(&self) {
+        match &self.kind {
+            IoKind::Tcp(socket) => {
+                // Tutup hanya sisi tulis agar frame keluar yang sudah terkirim tidak dibatalkan RST di Windows.
+                let _ = socket.shutdown(Shutdown::Write);
             }
             IoKind::Duplex(duplex) => duplex.shutdown_handle().shutdown(),
         }

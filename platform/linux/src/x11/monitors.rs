@@ -1,12 +1,11 @@
 //! Daftar monitor x11 lewat RandR (`MonitorProvider`).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `x11::monitors::Provider::new() -> io::Result<Provider>`  (impl `MonitorProvider`)
-//! Pengisi: WS-71. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `x11::monitors::Provider::new() -> io::Result<Provider>`  (impl `MonitorProvider`)
 //!
 //! `monitors()`: RandR >= 1.5 `GetMonitors(active)`; `id` = nama monitor (atom; untuk monitor otomatis
 //! sama dengan nama keluaran, mis. "HDMI-1"). RandR lebih lama: keluaran terhubung dengan CRTC aktif.
 //! Tanpa RandR: satu monitor sebesar layar akar ("X11"). Koordinat = piksel X (X11 tidak punya skala
-//! logis, `scale_milli` = 1000). Penyusunan/urutan resmi (K-8, provider satu-satunya sumber urutan)
+//! logis, `scale_milli` = 1000). Penyusunan/urutan resmi (provider satu-satunya sumber urutan)
 //! ada di [`arrange`] (murni, dites di host): klon (geometri sama) digabung, utama dulu, lalu `(x, y, id)`.
 //!
 //! `watch`: thread latar dengan koneksi sendiri memilih `ScreenChange/CrtcChange/OutputChange`; setelah
@@ -37,7 +36,7 @@ fn clip_id(name: &str) -> String {
     name[..end].to_string()
 }
 
-/// Urutan resmi (K-8): buang yang kosong, gabung klon dan id ganda (yang utama menang, lalu nama
+/// Urutan resmi: buang yang kosong, gabung klon dan id ganda (yang utama menang, lalu nama
 /// terkecil), pastikan tepat satu utama (tanpa utama: yang paling kiri-atas), lalu utama dulu dan
 /// `(x, y, id)`. Murni dan deterministik.
 pub fn arrange(raw: Vec<RawMonitor>) -> Vec<MonitorInfo> {

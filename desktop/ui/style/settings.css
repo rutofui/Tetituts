@@ -1,42 +1,58 @@
 .settings-form {
   display: grid;
-  gap: 22px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
 }
 
 .settings-form section {
-  border-top: 1px solid var(--line);
-  padding-top: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--rim);
+  border-radius: 14px;
+  background: var(--card);
 }
-.settings-form h3 { margin: 0 0 10px; }
+.settings-form h3 { margin: 0 0 8px; }
 .settings-hint, .settings-support, .settings-dir { color: var(--muted); }
-.settings-hint { margin: 0 0 10px; }
+.settings-hint { margin: 0 0 6px; font-size: .88em; }
+.settings-update-status { margin: 8px 0 0; color: var(--muted); font-size: .88em; }
+.settings-update-status:empty { display: none; }
 .settings-row {
   display: grid;
-  grid-template-columns: minmax(130px, 2fr) minmax(0, 3fr);
-  gap: 2px 20px;
+  grid-template-columns: minmax(110px, 1.4fr) minmax(0, 2fr);
+  gap: 2px 14px;
   align-items: center;
-  padding: 7px 0;
+  padding: 5px 0;
 }
 .settings-row > label { cursor: pointer; }
 .settings-row > input { justify-self: start; max-width: 100%; }
-.settings-row input[type="number"] { width: 8em; }
-.settings-support, .settings-error { font-size: 0.88em; }
-.settings-support { grid-row: 2; }
+.settings-row input[type="number"] { width: 7.5em; }
+.settings-support, .settings-error { font-size: 0.84em; }
+.settings-support { grid-column: 1 / -1; }
 .settings-error { grid-column: 1 / -1; color: var(--danger); }
 .settings-error:empty { display: none; }
 .settings-folder, .settings-chord, .settings-chord label {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
   flex-wrap: wrap;
 }
-.settings-dir { overflow-wrap: anywhere; }
+.settings-dir { overflow-wrap: anywhere; font-size: .88em; }
 .settings-chord label { gap: 4px; cursor: pointer; }
-.settings-chord select { max-width: 10em; }
-.settings-form [data-action="save"] { justify-self: start; }
+.settings-chord select { max-width: 9.5em; }
+.settings-footer {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+}
+.settings-footer .settings-error { flex: 1; }
+.settings-form [data-action="save"][data-dirty="true"]::after {
+  content: " •";
+}
 
-@media (max-width: 660px) {
+@media (max-width: 820px) {
+  .settings-form { grid-template-columns: minmax(0, 1fr); }
   .settings-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
   .settings-row > :is(.settings-chord, .settings-folder, input:not([type="checkbox"])) { grid-column: 1 / -1; }
-  .settings-support { grid-column: 1 / -1; }
 }

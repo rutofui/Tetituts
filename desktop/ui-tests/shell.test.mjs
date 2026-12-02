@@ -152,10 +152,10 @@ test("hanya lib/ipc.js menyentuh __TAURI__; tidak ada import keluar desktop/ui/"
     if (!/\.(js|mjs|html|css)$/.test(f)) continue;
     const text = fs.readFileSync(f, "utf8");
     const rel = path.relative(UI_DIR, f);
-    if (rel !== path.join("lib", "ipc.js") && !/^(identify|indicator)\./.test(rel)) {
+    if (rel !== path.join("lib", "ipc.js") && !/^identify\./.test(rel)) {
       assert.ok(!text.includes("__TAURI__"), `${rel} memuat __TAURI__`);
     }
-    if (/^(identify|indicator)\./.test(rel) || !/\.(js|mjs)$/.test(f)) continue;
+    if (/^identify\./.test(rel) || !/\.(js|mjs)$/.test(f)) continue;
     const specs = [...text.matchAll(/(?:import|export)\s[^'"`;]*?from\s*['"]([^'"]+)['"]|import\s*['"]([^'"]+)['"]|import\(\s*['"`]([^'"`]+)['"`]/g)].map((m) => m[1] ?? m[2] ?? m[3]);
     for (const s of specs) {
       if (s.startsWith("node:")) continue;
@@ -371,4 +371,66 @@ test("K-09: satu event state = tepat satu update per panel (tanpa push ganda); s
   assert.deepEqual(seen, ["Satu"]);
   shell.stop();
   env.state.reset();
+});
+
+test("notice capture_berhenti menampilkan tombol Buka menuju panel Izin sistem", async () => {
+  const { env, doc, shell } = await boot();
+  env.ipc.emit("tetituts://notice", {
+    type: "notice",
+    code: "capture_berhenti",
+    message: "izin Pemantauan Input belum aktif",
+  });
+  const btn = doc.querySelector("[data-notice]").querySelector('[data-action="notice-open"]');
+  assert.ok(btn !== null, "tombol Buka tersedia");
+  btn.click();
+  assert.equal(doc.querySelector('[data-panel="onboarding"]').hasAttribute("hidden"), false, "pindah ke panel onboarding");
+  shell.stop();
+  env.state.reset();
+});
+
+test("notice code identify diabaikan; tombol tutup membersihkan toast", async () => {
+  const { env, shell, doc } = await boot();
+  env.ipc.emit("tetituts://notice", { type: "notice", code: "identify", message: "3;0=1,1=2" });
+  const notice = doc.querySelector("[data-notice]");
+  assert.equal(notice.textContent, "");
+  shell.ctx.notify("Info sementara");
+  assert.equal(notice.textContent, "Info sementara");
+  const dismiss = notice.querySelector('[data-action="notice-dismiss"]');
+  assert.ok(dismiss, "tombol tutup toast ada");
+  dismiss.click();
+  assert.equal(notice.textContent, "");
+  shell.stop();
+  env.state.reset();
+});
+
+test("state.start menunggu listen.ready sebelum memanggil app_state", async () => {
+  const ipc = await lib("ipc");
+  const state = await lib("state");
+  ipc.useReal();
+  const order = [];
+  const rawState = readRawFixtures().state;
+  globalThis.__TAURI__ = {
+    core: {
+      invoke: async (c) => {
+        order.push(`invoke:${c}`);
+        if (c === "app_state") return rawState;
+        throw { code: "belum_tersedia", message: c };
+      },
+    },
+    event: {
+      listen: (ev) => new Promise((r) => setTimeout(() => {
+        order.push(`ready:${ev}`);
+        r(() => {});
+      }, 5)),
+    },
+  };
+  try {
+    await state.start();
+    assert.deepEqual(order, ["ready:tetituts://state", "invoke:app_state"]);
+    assert.deepEqual(state.get(), rawState);
+  } finally {
+    state.reset();
+    delete globalThis.__TAURI__;
+    ipc.useReal();
+  }
 });

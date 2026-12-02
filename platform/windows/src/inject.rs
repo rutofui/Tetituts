@@ -1,17 +1,16 @@
-//! Injeksi input Windows (`SendInput`) sebagai `InputSink` (K-3). Disalin dari `WinInput`
+//! Injeksi input Windows (`SendInput`) sebagai `InputSink`. Disalin dari `WinInput`
 //! (`desktop/src/windows_input.rs`) dan disesuaikan dengan K-1/K-3/D-10: `MoveTo` absolut pada
 //! desktop virtual (`MOUSEEVENTF_ABSOLUTE | VIRTUALDESK`; koordinat dihitung murni oleh
 //! `scroll::absolute_on_virtual_desktop` dari `set_monitors` + `monitors::physical()`; id/indeks tak
 //! dikenal = `Ok(())` + hitung), scroll 1/120 takik langsung, kontrol/tuts yang tidak ada di peta
-//! `Ok(())` + hitung (F-5; JANGAN `Err`), pengulangan tuts oleh `repeat::Driver` (D-10), galat
-//! `SendInput`/UIPI dilaporkan sebagai `Err` dispatch (T-5), `TAG` mengenali event hasil injeksi
+//! `Ok(())` + hitung (JANGAN `Err`), pengulangan tuts oleh `repeat::Driver`, galat
+//! `SendInput`/UIPI dilaporkan sebagai `Err` dispatch, `TAG` mengenali event hasil injeksi
 //! sendiri (dipakai capture). Modul ini hanya dikompilasi di Windows; terjemahan murninya diuji di
 //! `keymap`/`scroll`/`repeat`. Pemanggil mempersenjatai adaptor ini setelah otorisasi
 //! lokal, memvalidasi tiap input terhadap lease, dan mengulang pelepasan yang gagal sebelum lease baru.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `inject::Sink::arm() -> io::Result<Sink>`
+//! KONSTRUKTOR BEKU: `inject::Sink::arm() -> io::Result<Sink>`
 //! (impl `InputSink`; `PermissionDenied` bila desktop input tidak tersedia).
-//! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 use crate::keymap;
 use crate::monitor_layout::PhysicalMonitor;
@@ -21,6 +20,7 @@ use std::collections::BTreeSet;
 use std::io;
 use std::mem::size_of;
 use std::ptr::null_mut;
+use std::time::{Duration, Instant};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{InputSink, SinkCaps};
 use tetituts::proto::MonitorInfo;
@@ -29,42 +29,52 @@ use windows_sys::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, UOI_IO, UOI_NAME,
 };
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+use windows_sys::Win32::UI::HiDpi::{
+    SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
     MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
-    MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 
 /// Penanda `dwExtraInfo` pada event hasil injeksi sendiri; capture mengenalinya lewat nilai ini.
 pub const TAG: usize = 0x5465_7469;
-const DEFAULT_DESKTOP: [u16; 8] = [68, 101, 102, 97, 117, 108, 116, 0];
+const PHYSICAL_REFRESH: Duration = Duration::from_secs(1);
+const CAN_POST_CACHE: Duration = Duration::from_millis(50);
 
-/// Hanya memeriksa desktop. Windows tetap bisa menolak injeksi ke target tertentu (UIPI).
+/// Hanya memeriksa desktop (case-insensitive "Default"). Windows tetap bisa menolak injeksi ke target tertentu (UIPI).
 fn can_post() -> bool {
     unsafe {
         let desktop = GetThreadDesktop(GetCurrentThreadId());
         if desktop.is_null() {
             return false;
         }
-        let mut name = [0_u16; DEFAULT_DESKTOP.len()];
+        let mut name = [0_u16; 32];
         let mut is_input = 0_i32;
-        GetUserObjectInformationW(
+        if GetUserObjectInformationW(
             desktop,
             UOI_NAME,
             name.as_mut_ptr().cast(),
-            size_of::<[u16; DEFAULT_DESKTOP.len()]>() as u32,
+            size_of::<[u16; 32]>() as u32,
+            null_mut(),
+        ) == 0
+        {
+            return false;
+        }
+        let end = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+        if !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default") {
+            return false;
+        }
+        GetUserObjectInformationW(
+            desktop,
+            UOI_IO,
+            (&mut is_input as *mut i32).cast(),
+            size_of::<i32>() as u32,
             null_mut(),
         ) != 0
-            && name == DEFAULT_DESKTOP
-            && GetUserObjectInformationW(
-                desktop,
-                UOI_IO,
-                (&mut is_input as *mut i32).cast(),
-                size_of::<i32>() as u32,
-                null_mut(),
-            ) != 0
             && is_input != 0
     }
 }
@@ -79,8 +89,10 @@ fn desktop_unavailable() -> io::Error {
 pub struct Sink {
     held: BTreeSet<Control>,
     monitors: Vec<MonitorInfo>,
-    /// Cache `monitors::physical()`; disegarkan di `set_monitors` dan sekali saat id tak ketemu.
+    /// Cache `monitors::physical()`; disegarkan berkala dan saat id tak ketemu.
     physical: Vec<PhysicalMonitor>,
+    physical_at: Option<Instant>,
+    can_post_ok_at: Option<Instant>,
     unsupported: u64,
     repeat_timing: RepeatTiming,
     driver: Option<Driver>,
@@ -100,6 +112,8 @@ impl Sink {
             held: BTreeSet::new(),
             monitors: Vec::new(),
             physical: Vec::new(),
+            physical_at: None,
+            can_post_ok_at: None,
             unsupported: 0,
             repeat_timing: repeat::system_timing().unwrap_or_default(),
             driver: None,
@@ -110,6 +124,9 @@ impl Sink {
     fn driver(&mut self) -> Option<&Driver> {
         if self.driver.is_none() {
             self.driver = Driver::spawn(self.repeat_timing, |usage| {
+                if !can_post() {
+                    return Err(desktop_unavailable());
+                }
                 let event = control_event(Control::Key(usage), false)
                     .ok_or_else(|| io::Error::other("ulangan tuts tak terpetakan"))?;
                 post(&[event])
@@ -119,18 +136,33 @@ impl Sink {
         self.driver.as_ref()
     }
 
-    /// Koordinat absolut untuk `MoveTo`; segarkan cache fisik sekali bila id tak ketemu.
+    /// Koordinat absolut untuk `MoveTo`; segarkan cache fisik bila basi (> 1 detik) atau id tak ketemu.
     fn resolve_absolute(&mut self, id: &str, x: u16, y: u16) -> Option<(i32, i32)> {
-        if let Some(at) = absolute_on_virtual_desktop(&self.physical, id, x, y) {
-            return Some(at);
+        let now = Instant::now();
+        let stale = self
+            .physical_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= PHYSICAL_REFRESH);
+        if !stale {
+            if let Some(at) = absolute_on_virtual_desktop(&self.physical, id, x, y) {
+                return Some(at);
+            }
         }
-        self.physical = crate::monitors::physical().unwrap_or_default();
+        if let Ok(phys) = crate::monitors::physical() {
+            self.physical = phys;
+            self.physical_at = Some(now);
+        }
         absolute_on_virtual_desktop(&self.physical, id, x, y)
     }
 
     /// Daftar monitor terakhir dari `set_monitors` (indeks `MoveTo.monitor` merujuk daftar ini).
     pub fn monitors(&self) -> &[MonitorInfo] {
         &self.monitors
+    }
+}
+
+impl Drop for Sink {
+    fn drop(&mut self) {
+        let _ = self.finish_cleanup();
     }
 }
 
@@ -146,19 +178,36 @@ impl InputSink for Sink {
 
     fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
         self.monitors = monitors.to_vec();
-        self.physical = crate::monitors::physical().unwrap_or_default();
+        if let Ok(phys) = crate::monitors::physical() {
+            self.physical = phys;
+            self.physical_at = Some(Instant::now());
+        }
     }
 
     fn dispatch(&mut self, input: Input) -> io::Result<()> {
-        // Galat posting ulangan (mis. UIPI) dilaporkan sekali; ulangan sudah berhenti.
-        if let Some(e) = self.driver.as_ref().and_then(Driver::take_failure) {
-            return Err(e);
-        }
+        let driver_err = self.driver.as_ref().and_then(Driver::take_failure);
         if matches!(input, Input::Up(control) if !self.held.contains(&control)) {
-            return Ok(());
+            return driver_err.map_or(Ok(()), Err);
+        }
+        if let Input::Up(control) = input {
+            // Lepas tuts/tombol meski ulangan melaporkan galat agar tidak ada yang tersangkut.
+            if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
+                d.release(usage);
+            }
+            if let Some(event) = control_event(control, true) {
+                self.post_checked(&[event])?;
+            }
+            self.held.remove(&control);
+            return driver_err.map_or(Ok(()), Err);
+        }
+        if let Some(e) = driver_err {
+            return Err(e);
         }
         match input {
             Input::Down(control) => {
+                if self.held.contains(&control) {
+                    return Ok(());
+                }
                 let Some(event) = control_event(control, false) else {
                     self.unsupported += 1;
                     return Ok(());
@@ -173,17 +222,7 @@ impl InputSink for Sink {
                     }
                 }
             }
-            Input::Up(control) => {
-                // Hentikan ulangan SEBELUM `Up` diposting (tidak ada keyDown sesudah `Up`).
-                if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
-                    d.release(usage);
-                }
-                // `held` memuat hanya kontrol terpetakan, jadi `control_event` selalu `Some`.
-                if let Some(event) = control_event(control, true) {
-                    self.post_checked(&[event])?;
-                }
-                self.held.remove(&control);
-            }
+            Input::Up(_) => unreachable!(),
             Input::Motion { dx, dy } => self.post_checked(&[mouse(dx, dy, 0, MOUSEEVENTF_MOVE)])?,
             Input::Scroll { dx, dy } => {
                 let events = scroll_events(dx, dy);
@@ -191,7 +230,7 @@ impl InputSink for Sink {
                     self.post_checked(&events)?;
                 }
             }
-            // `monitor` = indeks ke daftar `set_monitors`; indeks/id tak dikenal bukan galat (F-5).
+            // `monitor` = indeks ke daftar `set_monitors`; indeks/id tak dikenal bukan galat.
             Input::MoveTo { monitor, x, y } => {
                 let id = self
                     .monitors
@@ -219,30 +258,52 @@ impl InputSink for Sink {
         !self.held.is_empty()
     }
 
-    /// Lepas semua kontrol yang masih tertahan. Gagal di tengah: sisanya tetap tertahan dan
-    /// `cleanup_pending()` tetap `true` (pemanggil mengulang sebelum lease baru).
+    /// Lepas semua kontrol yang masih tertahan; coba lepas SEMUANYA meski ada yang gagal agar
+    /// tidak ada kontrol tersisa tertahan, lalu kembalikan galat pertama bila ada.
     fn finish_cleanup(&mut self) -> io::Result<()> {
         if let Some(d) = &self.driver {
             d.cancel_all();
-            let _ = d.take_failure(); // pelepasan di bawah melaporkan galat OS yang sama
+            let _ = d.take_failure();
         }
         let pending: Vec<Control> = self.held.iter().copied().collect();
+        let mut first_err = None;
         for control in pending {
             if let Some(event) = control_event(control, true) {
-                self.post_checked(&[event])?;
+                match self.post_checked(&[event]) {
+                    Ok(()) => {
+                        self.held.remove(&control);
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            } else {
+                self.held.remove(&control);
             }
-            self.held.remove(&control);
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 }
 
 impl Sink {
-    fn post_checked(&self, events: &[INPUT]) -> io::Result<()> {
-        if !can_post() {
-            return Err(desktop_unavailable());
+    fn post_checked(&mut self, events: &[INPUT]) -> io::Result<()> {
+        let now = Instant::now();
+        let fresh = self
+            .can_post_ok_at
+            .is_some_and(|t| now.saturating_duration_since(t) < CAN_POST_CACHE);
+        if !fresh {
+            if !can_post() {
+                return Err(desktop_unavailable());
+            }
+            self.can_post_ok_at = Some(now);
         }
-        post(events)
+        let r = post(events);
+        if r.is_err() {
+            self.can_post_ok_at = None;
+        }
+        r
     }
 }
 
@@ -250,13 +311,17 @@ impl Sink {
 fn post(events: &[INPUT]) -> io::Result<()> {
     let expected = events.len() as u32;
     unsafe {
+        let prev_dpi = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         SetLastError(0);
         let inserted = SendInput(expected, events.as_ptr(), size_of::<INPUT>() as i32);
+        let code = GetLastError();
+        if !prev_dpi.is_null() {
+            SetThreadDpiAwarenessContext(prev_dpi);
+        }
         if inserted == expected {
             return Ok(());
         }
         // Kegagalan UIPI dapat meninggalkan kode nol.
-        let code = GetLastError();
         let kind = if code == 0 || code == ERROR_ACCESS_DENIED {
             io::ErrorKind::PermissionDenied
         } else {
@@ -286,11 +351,13 @@ fn scroll_events(dx: i32, dy: i32) -> Vec<INPUT> {
 fn control_event(control: Control, release: bool) -> Option<INPUT> {
     match control {
         Control::Key(usage) => {
-            let (scan, extended) = keymap::split(keymap::scan_code(usage)?);
-            let mut flags = KEYEVENTF_SCANCODE;
-            if extended {
-                flags |= KEYEVENTF_EXTENDEDKEY;
-            }
+            let (vk, scan, mut flags) = if let Some(vk) = keymap::virtual_key(usage) {
+                (vk, 0, 0)
+            } else {
+                let (scan, extended) = keymap::split(keymap::scan_code(usage)?);
+                let flags = KEYEVENTF_SCANCODE | if extended { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                (0, scan, flags)
+            };
             if release {
                 flags |= KEYEVENTF_KEYUP;
             }
@@ -298,7 +365,7 @@ fn control_event(control: Control, release: bool) -> Option<INPUT> {
                 r#type: INPUT_KEYBOARD,
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
-                        wVk: 0,
+                        wVk: vk,
                         wScan: scan,
                         dwFlags: flags,
                         time: 0,
@@ -308,13 +375,14 @@ fn control_event(control: Control, release: bool) -> Option<INPUT> {
             })
         }
         Control::Button(button) => {
-            let (down, up) = match button {
-                1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                2 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                3 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            let (down, up, data) = match button {
+                1 => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
+                2 => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
+                3 => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, 0),
+                4 | 5 => (MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, u32::from(button - 3)),
                 _ => return None,
             };
-            Some(mouse(0, 0, 0, if release { up } else { down }))
+            Some(mouse(0, 0, data, if release { up } else { down }))
         }
     }
 }
@@ -354,7 +422,14 @@ mod tests {
             KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP | KEYEVENTF_SCANCODE
         );
         assert_eq!(key.dwExtraInfo, TAG);
-        assert!(control_event(Control::Key(0x46), false).is_none());
+        let snapshot = control_event(Control::Key(0x46), true).unwrap();
+        let snapshot = unsafe { snapshot.Anonymous.ki };
+        assert_eq!(snapshot.wVk, 0x2c);
+        assert_eq!(snapshot.dwFlags, KEYEVENTF_KEYUP);
+        let xbutton = control_event(Control::Button(4), false).unwrap();
+        let xbutton = unsafe { xbutton.Anonymous.mi };
+        assert_eq!(xbutton.dwFlags, MOUSEEVENTF_XDOWN);
+        assert_eq!(xbutton.mouseData, 1);
         assert!(control_event(Control::Button(9), false).is_none());
         // Up tanpa Down tidak mengirim apa pun dan tidak galat
         assert!(sink().dispatch(Input::Up(Control::Key(0xe4))).is_ok());
@@ -363,7 +438,7 @@ mod tests {
     #[test]
     fn unmapped_controls_and_moveto_are_ok_and_counted() {
         let mut s = sink();
-        assert!(s.dispatch(Input::Down(Control::Key(0x46))).is_ok());
+        assert!(s.dispatch(Input::Down(Control::Key(0xffff))).is_ok());
         assert!(s.dispatch(Input::Down(Control::Button(9))).is_ok());
         assert!(s
             .dispatch(Input::MoveTo {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# L-13: pairing dua headless_peer lewat alamat tailnet Mac ini (bila Tailscale aktif).
+# pairing dua headless_peer lewat alamat tailnet Mac ini (bila Tailscale aktif).
 usage() {
   cat <<'U'
 Pemakaian: tailscale-local.sh [--report [BERKAS]] [--release]

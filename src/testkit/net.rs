@@ -1,9 +1,9 @@
-//! Testkit bagian `net` (K-3, fitur `net`): jam uji engine, pasangan
+//! Testkit bagian `net` (fitur `net`): jam uji engine, pasangan
 //! `Connection` lewat TCP loopback, pasangan `NbConnection` TLS dalam memori,
 //! `MemoryStore` (impl `engine::api::Store`).
 //! Diisi WS-00/S4.
 //!
-//! # Rig engine (WS-30 F2a)
+//! # Rig engine
 //!
 //! Harness tes integrasi engine nyata di loopback. Dipakai `tests/engine_pairing.rs`
 //! dan (berikutnya) `tests/engine_control.rs`, `tests/engine_broadcast.rs`.
@@ -467,7 +467,7 @@ impl StoreHandle {
     }
 }
 
-// ===================================================================== rig engine (WS-30 F2a): dokumentasi di awal berkas.
+// ===================================================================== rig engine: dokumentasi di awal berkas.
 
 use crate::engine::api::{
     AppState, ClipboardView, Endpoint, EngineCommand, EngineConfig, EngineError, EngineEvent,
@@ -1113,13 +1113,13 @@ impl PeerOpts {
         }
     }
 
-    /// Pasang transport BLE (`FakeBle::transport`) sebagai `Adapters.ble` (WS-74).
+    /// Pasang transport BLE (`FakeBle::transport`) sebagai `Adapters.ble`.
     pub fn ble(mut self, transport: Box<dyn BleTransport>) -> Self {
         self.ble = Some(transport);
         self
     }
 
-    /// Pasang kait berbagi produksi `Sharing::new(id, &cfg, &settings)` (WS-31).
+    /// Pasang kait berbagi produksi `Sharing::new(id, &cfg, &settings)`.
     /// Sampai engine memasangnya sendiri (TIKET T1), tes berbagi memakai ini; sesudah
     /// itu bendera ini tak berpengaruh buruk (kait eksplisit tetap menang).
     pub fn sharing(mut self) -> Self {

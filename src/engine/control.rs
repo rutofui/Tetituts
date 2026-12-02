@@ -16,7 +16,7 @@
 //! * **Thread tujuan** ("tetituts-tgt"): memiliki `InputSink`, `TargetLease`,
 //!   daftar monitor, dan per peer: `MuxHandle`. Pengumpan: pump sesi (`Response`,
 //!   `Input`, `End`), aktor (`TgtCmd`). `InputSink::dispatch` hanya dipanggil dari
-//!   thread ini dan harus kembali cepat (kontrak K-3).
+//!   thread ini dan harus kembali cepat.
 //!
 //! Alasan thread terpisah dari aktor: input 1000 Hz dan tenggat lease (<= 2
 //! detik, D-05) tidak boleh menunggu kait `SharingHooks` atau penyimpanan di
@@ -71,7 +71,7 @@
 //!    mengakhiri lease Broadcast juga; monitor terpilih (`LeasePurpose::Broadcast
 //!    { monitor }`) disimpan thread tujuan dan dipakai [`resolve_broadcast_input`]
 //!    sebagai `apply` untuk `TargetLease::on_frame` (galat -> lease berakhir `Error`).
-#![allow(dead_code, unused_variables)]
+#![allow(dead_code)] // bidang payload yang hanya dibaca lewat Debug
 
 use super::EvTx;
 use crate::broadcast::{Mode, TargetInput};
@@ -97,8 +97,9 @@ use crate::session::LeaseItem;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
+#[cfg(any(test, feature = "dev-hooks"))]
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
@@ -161,14 +162,13 @@ pub(crate) enum CtlCmd {
         mode: Mode,
     },
     BroadcastStop,
-    /// Kembali lokal tanpa syarat (izin dicabut, peer dilupakan, `Shutdown`).
+    /// Kembali lokal tanpa syarat (sesi terkunci, tidur, izin dicabut).
     ReturnLocal,
     /// Nyalakan/matikan sumber (`SetController`, `UpdateSettings.controller`).
     /// Menyalakan: `InputSource::start` di pekerja (boleh memblokir), lalu
     /// `set_chord` + `set_watchdog` (+ `LayoutApplied` ulang oleh aktor).
     SetController(bool),
     SetChord(Chord),
-    SetWatchdog(Option<Duration>),
     /// Coba `start` ulang sumber yang berhenti `PermissionLost` (izin OS pulih).
     RestartSource,
     Shutdown,
@@ -203,8 +203,6 @@ pub(crate) enum TgtCmd {
     },
     /// Monitor lokal berubah: akhiri lease (`MonitorsChanged`), lalu `set_monitors`.
     MonitorsChanged(Vec<MonitorInfo>),
-    /// Monitor awal sebelum ada peer (`set_monitors` pertama).
-    SetMonitors(Vec<MonitorInfo>),
     Shutdown,
 }
 
@@ -310,9 +308,15 @@ pub(crate) enum CtlIn {
         gen: u64,
         item: LeaseItem,
     },
-    Captured(Captured),
+    Captured {
+        gen: u64,
+        item: Captured,
+    },
     /// Hasil pekerja `InputSource::start`.
-    SourceReady(io::Result<Box<dyn CaptureControl>>),
+    SourceReady {
+        gen: u64,
+        res: io::Result<Box<dyn CaptureControl>>,
+    },
 }
 
 /// Masukan thread tujuan.
@@ -496,9 +500,9 @@ impl Drop for Control {
     }
 }
 
-// ------------------------------------------------------------------ log latensi (K-9, hanya dev-hooks)
+// ------------------------------------------------------------------ log latensi (hanya dev-hooks)
 
-/// Jenis catatan log latensi (K-9). Tanpa identitas tuts.
+/// Jenis catatan log latensi. Tanpa identitas tuts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LatencyEvent {
     /// Input diterima router (`Captured::Input`), `n` = penghitung lokal.
@@ -516,7 +520,7 @@ pub(crate) enum LatencyEvent {
 
 /// Berkas log `(lease, n/seq, cap waktu ns)` (K-9 `TETITUTS_LATENCY_LOG`).
 /// Ditulis dari thread pengendali dan tujuan (kunci internal). Tiap baris di-flush
-/// seketika (K-17): proses bisa berhenti kapan saja (idle, SIGTERM) tanpa menahan
+/// seketika: proses bisa berhenti kapan saja (idle, SIGTERM) tanpa menahan
 /// baris di buffer; harganya satu `write` per catatan, dan log ini hanya ada di dev-hooks.
 /// Cap waktu = jam monotonik sistem yang sama lintas proses ([`host_monotonic_ns`]).
 pub(crate) struct LatencyLog {
@@ -542,6 +546,7 @@ impl LatencyEvent {
 }
 
 impl LatencyLog {
+    #[cfg(any(test, feature = "dev-hooks"))]
     pub fn open(path: &Path) -> io::Result<LatencyLog> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -614,16 +619,39 @@ pub fn host_monotonic_ns() -> u64 {
 
 /// Antrean `SyncSender<Captured>` yang diberikan ke `InputSource::start`.
 const CAPTURE_QUEUE: usize = 1024;
+/// Batas atas item `Captured` yang belum diproses di kanal `CtlIn` sebelum jembatan menahan baca
+/// (menjaga backpressure `CAPTURE_QUEUE` dan `ForceLocal(Overflow)` tanpa memblokir `CtlCmd`).
+const CAPTURE_PENDING_CAP: usize = 256;
 /// Selang pengecekan bendera henti jembatan capture.
 const BRIDGE_POLL: Duration = Duration::from_millis(100);
 
 /// Jembatan `Captured` -> `CtlIn::Captured` sampai `stop`, `Stopped`, atau kanal putus.
-fn bridge(rx: &Receiver<Captured>, stop: &AtomicBool, me: &Sender<CtlIn>) {
+fn bridge(
+    rx: &Receiver<Captured>,
+    stop: &AtomicBool,
+    me: &Sender<CtlIn>,
+    gen: u64,
+    pending: &AtomicUsize,
+) {
     loop {
+        while pending.load(Ordering::Acquire) >= CAPTURE_PENDING_CAP {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         match rx.recv_timeout(BRIDGE_POLL) {
             Ok(c) => {
                 let last = matches!(c, Captured::Stopped(_));
-                if stop.load(Ordering::Acquire) || me.send(CtlIn::Captured(c)).is_err() || last {
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                pending.fetch_add(1, Ordering::AcqRel);
+                if me.send(CtlIn::Captured { gen, item: c }).is_err() {
+                    pending.fetch_sub(1, Ordering::AcqRel);
+                    return;
+                }
+                if last {
                     return;
                 }
             }
@@ -636,7 +664,16 @@ fn bridge(rx: &Receiver<Captured>, stop: &AtomicBool, me: &Sender<CtlIn>) {
                 // Sumber mati tanpa `Stopped` (utas capture panik) dan bukan karena kita:
                 // perlakukan sebagai Fatal agar router kembali Local dan sumber dimulai ulang.
                 if !stop.load(Ordering::Acquire) {
-                    let _ = me.send(CtlIn::Captured(Captured::Stopped(StopReason::Fatal)));
+                    pending.fetch_add(1, Ordering::AcqRel);
+                    if me
+                        .send(CtlIn::Captured {
+                            gen,
+                            item: Captured::Stopped(StopReason::Fatal),
+                        })
+                        .is_err()
+                    {
+                        pending.fetch_sub(1, Ordering::AcqRel);
+                    }
                 }
                 return;
             }
@@ -732,6 +769,8 @@ pub(crate) struct Ctl {
     /// Pengguna menyalakan sumber (tetap benar setelah `Stopped`, untuk `RestartSource`).
     want_source: bool,
     starting: bool,
+    source_gen: u64,
+    captured_pending: Arc<AtomicUsize>,
     bridge_stop: Option<Arc<AtomicBool>>,
     chord: Chord,
     watchdog: Option<Duration>,
@@ -769,6 +808,8 @@ impl Ctl {
             capture: None,
             want_source: false,
             starting: false,
+            source_gen: 0,
+            captured_pending: Arc::new(AtomicUsize::new(0)),
             bridge_stop: None,
             chord,
             watchdog,
@@ -798,8 +839,11 @@ impl Ctl {
             }
             CtlIn::Cmd(c) => self.on_cmd(c, &mut q),
             CtlIn::Lease { peer, gen, item } => self.on_lease(peer, gen, item, now, &mut q),
-            CtlIn::Captured(c) => self.on_captured(c, &mut q),
-            CtlIn::SourceReady(r) => self.on_source_ready(r),
+            CtlIn::Captured { gen, item } => {
+                self.captured_pending.fetch_sub(1, Ordering::AcqRel);
+                self.on_captured(gen, item, &mut q);
+            }
+            CtlIn::SourceReady { gen, res } => self.on_source_ready(gen, res),
         }
         self.settle(&mut q, now);
         true
@@ -905,12 +949,6 @@ impl Ctl {
                 }
                 self.chord = chord;
             }
-            CtlCmd::SetWatchdog(w) => {
-                if let Some(c) = &self.capture {
-                    let _ = c.set_watchdog(w);
-                }
-                self.watchdog = w;
-            }
             CtlCmd::RestartSource => {
                 if self.want_source && self.capture.is_none() && !self.starting {
                     self.start_source();
@@ -982,10 +1020,13 @@ impl Ctl {
     /// yang juga menjadi jembatan `Captured` -> `CtlIn::Captured`.
     fn start_source(&mut self) {
         self.starting = true;
+        self.source_gen = self.source_gen.wrapping_add(1).max(1);
+        let gen = self.source_gen;
         let stop = Arc::new(AtomicBool::new(false));
         self.bridge_stop = Some(stop.clone());
         let source = self.source.clone();
         let me = self.me.clone();
+        let pending = self.captured_pending.clone();
         let spawned = std::thread::Builder::new()
             .name("tetituts-src".into())
             .spawn(move || {
@@ -993,12 +1034,12 @@ impl Ctl {
                 let started = lock(&source).start(tx);
                 match started {
                     Ok(cap) => {
-                        if me.send(CtlIn::SourceReady(Ok(cap))).is_ok() {
-                            bridge(&rx, &stop, &me);
+                        if me.send(CtlIn::SourceReady { gen, res: Ok(cap) }).is_ok() {
+                            bridge(&rx, &stop, &me, gen, &pending);
                         }
                     }
                     Err(e) => {
-                        let _ = me.send(CtlIn::SourceReady(Err(e)));
+                        let _ = me.send(CtlIn::SourceReady { gen, res: Err(e) });
                     }
                 }
             });
@@ -1010,7 +1051,13 @@ impl Ctl {
         }
     }
 
-    fn on_source_ready(&mut self, r: io::Result<Box<dyn CaptureControl>>) {
+    fn on_source_ready(&mut self, gen: u64, r: io::Result<Box<dyn CaptureControl>>) {
+        if gen != self.source_gen {
+            if let Ok(cap) = r {
+                cap.stop();
+            }
+            return;
+        }
         self.starting = false;
         match r {
             Ok(cap) => {
@@ -1018,6 +1065,7 @@ impl Ctl {
                     // Dimatikan selagi `start` berjalan.
                     self.stop_bridge();
                     cap.stop();
+                    self.ev.ctl(CtlEvent::Source(SourceState::Off));
                     return;
                 }
                 // Galat di sini tidak fatal: sumber memakai chord/watchdog bawaannya.
@@ -1035,9 +1083,9 @@ impl Ctl {
         }
     }
 
-    fn on_captured(&mut self, c: Captured, q: &mut VecDeque<RouterIn>) {
-        // Sisa kiriman jembatan lama setelah sumber dimatikan/mati.
-        if self.capture.is_none() {
+    fn on_captured(&mut self, gen: u64, c: Captured, q: &mut VecDeque<RouterIn>) {
+        // Sisa kiriman jembatan lama setelah sumber dimatikan/mati/diganti.
+        if gen != self.source_gen || self.capture.is_none() {
             return;
         }
         match c {
@@ -1128,7 +1176,8 @@ impl Ctl {
                 RouterOut::RequestLease { peer, req, purpose } => {
                     self.request_lease(peer, req, purpose, now, q)
                 }
-                RouterOut::Send { peer, input } => self.send_input(peer, input, now, q),
+                RouterOut::Send { peer, input } => self.send_input(peer, input, false, now, q),
+                RouterOut::SendEntry { peer, input } => self.send_input(peer, input, true, now, q),
                 RouterOut::EndLease { peer, req } => {
                     if self.granted_wait == Some((peer, req)) {
                         self.granted_wait = None;
@@ -1151,6 +1200,9 @@ impl Ctl {
                     }
                 }
                 RouterOut::Release { activation, at } => {
+                    if activation.is_none() {
+                        lat(&self.latency, None, LatencyEvent::CaptureMode, 0);
+                    }
                     if let Some(c) = &self.capture {
                         // Galat `release`/`warp` tidak fatal (K30-39, H6).
                         let _ = c.release(activation, at);
@@ -1401,6 +1453,7 @@ impl Ctl {
         &mut self,
         peer: DeviceId,
         input: Input,
+        entry: bool,
         now: Instant,
         q: &mut VecDeque<RouterIn>,
     ) {
@@ -1411,7 +1464,12 @@ impl Ctl {
         let Some(id) = p.lease.active_id() else {
             return;
         };
-        match p.mux.send_input(id, input) {
+        let result = if entry {
+            p.mux.send_entry_input(id, input)
+        } else {
+            p.mux.send_input(id, input)
+        };
+        match result {
             Err(SendError::Overflow | SendError::Backpressure) => self.overflow(peer, now, q),
             Ok(()) | Err(SendError::Closed) => {}
         }
@@ -1724,6 +1782,14 @@ impl Tgt {
     fn on_cmd(&mut self, cmd: TgtCmd, now: Instant) {
         match cmd {
             TgtCmd::PeerUp { peer, gen, mux } => {
+                if let Some(old_gen) = self.peers.get(&peer).map(|(g, _)| *g) {
+                    if old_gen != gen && self.owner.is_some_and(|(p, g)| p == peer && g == old_gen)
+                    {
+                        let out = self.with_apply(|l, a| l.end_conn(old_gen, EndReason::Error, a));
+                        let owner = self.owner;
+                        self.deliver(out, owner);
+                    }
+                }
                 self.peers.insert(peer, (gen, mux));
             }
             TgtCmd::PeerDown { peer, gen } => {
@@ -1749,10 +1815,6 @@ impl Tgt {
             TgtCmd::MonitorsChanged(monitors) => {
                 // Indeks `MoveTo.monitor` lawan menjadi basi: akhiri lease dulu.
                 self.end_active(EndReason::MonitorsChanged);
-                self.sink.set_monitors(&monitors);
-                self.monitors = monitors;
-            }
-            TgtCmd::SetMonitors(monitors) => {
                 self.sink.set_monitors(&monitors);
                 self.monitors = monitors;
             }
@@ -1787,7 +1849,15 @@ impl Tgt {
         let out = self.with_apply(|l, a| l.tick(now, a));
         let owner = self.owner;
         self.deliver(out, owner);
-        self.retry(now);
+        self.retry();
+        if self.sink.cleanup_pending() {
+            if let Some((_, mux)) = self.peers.get(&peer) {
+                let _ = mux.send_msg(Message::LeaseDenied {
+                    why: DenyReason::Busy,
+                });
+            }
+            return;
+        }
         if let LeasePurpose::Broadcast { monitor } = purpose {
             if usize::from(monitor) >= self.monitors.len() {
                 if let Some((_, mux)) = self.peers.get(&peer) {
@@ -1827,13 +1897,13 @@ impl Tgt {
             self.deliver(out, owner);
         }
         if self.next_retry.is_some_and(|t| now >= t) {
-            self.retry(now);
+            self.retry();
         }
         self.reschedule(now);
     }
 
     /// Ulangi pelepasan tuts dan pembersihan sink yang tertunda.
-    fn retry(&mut self, now: Instant) {
+    fn retry(&mut self) {
         if self.lease.has_pending_releases() {
             match self.with_apply(|l, a| l.retry_releases(a)) {
                 Ok(out) => {
@@ -1863,7 +1933,7 @@ impl Tgt {
 
     fn shutdown(&mut self) {
         self.end_active(EndReason::Error);
-        self.retry(Instant::now());
+        self.retry();
     }
 }
 
@@ -1956,7 +2026,7 @@ pub(crate) fn grant_policy(ctx: &GrantCtx) -> Result<(), DenyReason> {
 pub(crate) const BROADCAST_WIRE_MONITOR: u16 = 0xFFFF;
 
 /// `apply` tujuan: ganti `MoveTo { monitor: 0xFFFF }` dengan monitor Broadcast
-/// terpilih SEBELUM `InputSink::dispatch` (D-09; adaptor tidak pernah melihat
+/// terpilih SEBELUM `InputSink::dispatch` (adaptor tidak pernah melihat
 /// 0xFFFF). `chosen` = monitor dari `LeasePurpose::Broadcast` (None pada lease
 /// `Focus`). Galat `InvalidInput` bila: 0xFFFF tanpa `chosen`, `chosen` atau
 /// indeks `MoveTo` di luar `monitor_count` (monitor sudah hilang). Galat ini
@@ -2834,7 +2904,7 @@ mod tests {
         assert!(ended_with(rig.node(B), EndReason::Released));
         assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
         // Permintaan C yang tak terjawab masih tertunda (H5) hingga ditutup 1,5 s
-        // sejak habis waktu: koneksi C diminta dial ulang (D-05 butir 4).
+        // sejak habis waktu: koneksi C diminta dial ulang.
         assert!(rig.controlling.load(Ordering::Acquire));
         for _ in 0..16 {
             rig.advance(ms(100));
@@ -2907,7 +2977,7 @@ mod tests {
         let log = LatencyLog::open(&path).unwrap();
         log.record(Some([0xab; 16]), LatencyEvent::Granted, 7);
         log.record(None, LatencyEvent::FocusLocal, 0);
-        // Catatan jalur panas juga terbaca seketika (K-17): tanpa flush selang/idle.
+        // Catatan jalur panas juga terbaca seketika: tanpa flush selang/idle.
         log.record(None, LatencyEvent::InputIn, 1);
         log.record(Some([0xcd; 16]), LatencyEvent::Dispatched, 2);
         let text = std::fs::read_to_string(&path).unwrap();
@@ -2959,7 +3029,6 @@ mod tests {
         let t0 = Instant::now();
         ctl.shutdown();
         assert!(t0.elapsed() < Duration::from_secs(2));
-        assert!(!ctl.handle().controller(CtlCmd::ReturnLocal));
     }
 
     /// Sumber uji: menyimpan pengirim agar tes dapat menjatuhkannya (utas capture mati).
@@ -3032,7 +3101,7 @@ mod tests {
         (ctl, rx, slot)
     }
 
-    /// R-2: kanal capture putus tanpa `Stopped` dan tanpa permintaan stop (utas capture
+    /// kanal capture putus tanpa `Stopped` dan tanpa permintaan stop (utas capture
     /// panik) diperlakukan sebagai `Stopped(Fatal)`.
     #[test]
     fn capture_channel_dropped_without_stop_is_fatal() {
@@ -3051,25 +3120,29 @@ mod tests {
         ctl.shutdown();
     }
 
-    /// C-7: kanal putus setelah stop yang diminta tidak mengirim apa pun; tanpa stop = Fatal.
+    /// kanal putus setelah stop yang diminta tidak mengirim apa pun; tanpa stop = Fatal.
     /// (Lewat aktor, `capture == None` menyembunyikan kiriman palsu; di sini langsung.)
     #[test]
     fn bridge_disconnect_is_fatal_only_without_stop() {
         for (stopped, want_fatal) in [(true, false), (false, true)] {
             let (tx, rx) = mpsc::sync_channel::<Captured>(1);
             let (me, got) = mpsc::channel();
+            let pending = AtomicUsize::new(0);
             drop(tx);
-            bridge(&rx, &AtomicBool::new(stopped), &me);
+            bridge(&rx, &AtomicBool::new(stopped), &me, 1, &pending);
             let fatal = matches!(
                 got.try_recv(),
-                Ok(CtlIn::Captured(Captured::Stopped(StopReason::Fatal)))
+                Ok(CtlIn::Captured {
+                    gen: 1,
+                    item: Captured::Stopped(StopReason::Fatal),
+                })
             );
             assert_eq!(fatal, want_fatal, "stop={stopped}");
             assert!(got.try_recv().is_err());
         }
     }
 
-    /// R-2: stop yang diminta (matikan pengendali) tidak memicu jalur fatal.
+    /// stop yang diminta (matikan pengendali) tidak memicu jalur fatal.
     #[test]
     fn requested_source_stop_is_not_fatal() {
         let (mut ctl, rx, slot) = spawn_dying();

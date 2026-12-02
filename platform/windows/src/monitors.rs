@@ -1,9 +1,8 @@
-//! Monitor dan DPI per monitor (EnumDisplayMonitors, pola prototypes/windows). `monitors()` =
+//! Monitor dan DPI per monitor (EnumDisplayMonitors). `monitors()` =
 //! `monitor_layout::arrange(&physical())` (ruang logis, D-11); `physical()` = piksel fisik dengan id
 //! stabil, dipakai `inject`, `capture`, `cursor`; `watch` = polling 2 detik.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
-//! Pengisi: WS-70. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
+//! KONSTRUKTOR BEKU: `monitors::Provider::new() -> io::Result<Provider>` (impl `MonitorProvider`).
 
 use std::io;
 use std::ptr::{from_mut, null, null_mut};
@@ -46,7 +45,7 @@ struct DpiScope(DPI_AWARENESS_CONTEXT);
 
 impl DpiScope {
     /// Thread ini sementara Per-Monitor-V2 agar rect/DPI yang dibaca adalah piksel fisik sebenarnya
-    /// (pola prototypes/windows/src/windows.rs). `None` bila OS menolak (Windows < 10 1703).
+    ///. `None` bila OS menolak (Windows < 10 1703).
     fn per_monitor_v2() -> Option<DpiScope> {
         // Panggilan tanpa prasyarat; mengembalikan konteks lama atau NULL bila gagal.
         let previous =
@@ -80,21 +79,37 @@ fn utf16(units: &[u16]) -> String {
 /// Path antarmuka perangkat monitor fisik (`\\?\DISPLAY#<produk>#<instans>#{guid}`) untuk adaptor
 /// `device_name` (`\\.\DISPLAYn`); `None` bila OS tidak memberi monitor (mis. adaptor tanpa layar).
 fn interface_path(device_name: &[u16; 32]) -> Option<String> {
-    let mut dd = DISPLAY_DEVICEW {
-        cb: size_of::<DISPLAY_DEVICEW>() as u32,
-        ..Default::default()
-    };
-    // device_name berakhir NUL (dari MONITORINFOEXW); dd diinisialisasi dengan cb benar.
-    let ok = unsafe {
-        EnumDisplayDevicesW(
-            device_name.as_ptr(),
-            0,
-            &mut dd,
-            EDD_GET_DEVICE_INTERFACE_NAME,
-        )
-    };
-    let id = utf16(&dd.DeviceID);
-    (ok != 0 && !id.is_empty()).then_some(id)
+    const DISPLAY_DEVICE_ACTIVE: u32 = 0x0000_0001;
+    let mut fallback: Option<String> = None;
+    for dev_num in 0..32u32 {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // device_name berakhir NUL (dari MONITORINFOEXW); dd diinisialisasi dengan cb benar.
+        let ok = unsafe {
+            EnumDisplayDevicesW(
+                device_name.as_ptr(),
+                dev_num,
+                &mut dd,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        if ok == 0 {
+            break;
+        }
+        let id = utf16(&dd.DeviceID);
+        if id.is_empty() {
+            continue;
+        }
+        if (dd.StateFlags & DISPLAY_DEVICE_ACTIVE) != 0 {
+            return Some(id);
+        }
+        if fallback.is_none() {
+            fallback = Some(id);
+        }
+    }
+    fallback
 }
 
 /// Monitor aktif dalam piksel fisik desktop virtual (Per-Monitor-V2). ID dan
@@ -106,7 +121,8 @@ fn interface_path(device_name: &[u16; 32]) -> Option<String> {
 /// dianggap monitor baru). Bila `EnumDisplayDevicesW` gagal dipakai `szDevice` (`\\.\DISPLAYn`),
 /// yang TIDAK stabil antar urutan colok.
 pub fn physical() -> io::Result<Vec<PhysicalMonitor>> {
-    let _scope = DpiScope::per_monitor_v2();
+    let scope = DpiScope::per_monitor_v2();
+    let per_monitor = scope.is_some();
     let mut handles = Vec::<HMONITOR>::new();
     // Enumerasi sinkron; callback hanya meminjam `handles` selama panggilan ini.
     let ok = unsafe {
@@ -130,7 +146,11 @@ pub fn physical() -> io::Result<Vec<PhysicalMonitor>> {
         }
         let rect = info.monitorInfo.rcMonitor;
         let (mut dpi_x, mut dpi_y) = (0u32, 0u32);
-        let hr = unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        let hr = if per_monitor {
+            unsafe { GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }
+        } else {
+            -1
+        };
         let id = match interface_path(&info.szDevice) {
             Some(path) => monitor_layout::stable_device_id(&path),
             None => utf16(&info.szDevice),
@@ -162,11 +182,11 @@ impl MonitorProvider for Provider {
     /// Polling tiap 2 detik yang membandingkan `physical()` dengan pembacaan sebelumnya, bukan
     /// jendela pesan tersembunyi (`WM_DISPLAYCHANGE`/`WM_DPICHANGED`): tanpa kelas jendela, loop
     /// pesan, dan siklus hidup HWND yang tak bisa diuji tanpa mesin Windows; EnumDisplayMonitors
-    /// murah, dan jeda 2 detik sekaligus menjadi debounce (K-3). Perubahan antar pembacaan ke-n dan
+    /// murah, dan jeda 2 detik sekaligus menjadi debounce. Perubahan antar pembacaan ke-n dan
     /// ke-n+1 digabung menjadi satu `()`. Thread berhenti saat `send` gagal (penerima di-drop).
     ///
     /// BATAS (n-2): `std::sync::mpsc::Sender` tidak bisa memberi tahu bahwa penerima sudah di-drop
-    /// tanpa mengirim; kontrak `watch(Sender<()>)` (K-8) tidak membawa pegangan `Watch`/flag. Jadi
+    /// tanpa mengirim; kontrak `watch(Sender<()>)` tidak membawa pegangan `Watch`/flag. Jadi
     /// bila penerima di-drop dan tampilan tidak pernah berubah lagi, thread polling (satu per
     /// pemanggilan `watch`, bangun tiap 2 detik, murah) hidup sampai proses keluar; ia berhenti pada
     /// perubahan monitor berikutnya. Pemanggil cukup memanggil `watch` sekali per proses.

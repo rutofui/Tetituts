@@ -159,11 +159,18 @@ impl Broadcast {
     /// Queue an event for the selected targets and return any detached peers.
     /// Overflow ends only the affected session, including its queued input.
     pub fn dispatch(&mut self, input: Input) -> Vec<Peer> {
-        let includes = self.mode.includes(input);
+        self.dispatch_mapped(|_| input)
+    }
+
+    /// Queue a per-peer mapped event (e.g. swapped Ctrl/Cmd) for active targets.
+    pub fn dispatch_mapped(&mut self, mut map: impl FnMut(&Peer) -> Input) -> Vec<Peer> {
         let mut detached = Vec::new();
+        let mode = self.mode;
         self.members.retain(|peer, member| {
+            let mapped = map(peer);
+            let includes = mode.includes(mapped);
             let active = !member.cancelled.load(Ordering::Acquire)
-                && (!includes || member.input.try_send(input).is_ok());
+                && (!includes || member.input.try_send(mapped).is_ok());
             if !active {
                 detached.push(*peer);
             }

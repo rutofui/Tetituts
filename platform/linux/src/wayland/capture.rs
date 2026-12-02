@@ -1,24 +1,23 @@
 //! Capture Wayland (portal InputCapture + libei sebagai receiver). WS-72 S-CAP.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::capture::Source::new() -> io::Result<Source>`  (impl `InputSource`;
+//! KONSTRUKTOR BEKU: `wayland::capture::Source::new() -> io::Result<Source>`  (impl `InputSource`;
 //! `start` -> `Box<capture::Control>`; `Control` impl `CaptureControl` lengkap termasuk
 //! `set_chord`/`set_watchdog`).
-//! Pengisi: WS-72. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 //!
 //! Struktur: inti MURNI di `capture/machine.rs` (tanpa cfg; dites di host dengan event tiruan):
 //! aktivasi/rev, penghalang, event libei -> `Captured`, chord, watchdog, any_held, antrean penuh.
 //! Sesi portal + soket ei ada di `capture/os.rs` (hanya Linux; di non-Linux rintisan `Unsupported`).
 //!
-//! Perilaku (U-3, kecocokan-port kolom wl):
+//! Perilaku (kecocokan-port kolom wl):
 //! - `caps()` = `{pointer_observe: false, barriers: true}` HANYA bila antarmuka portal InputCapture
 //!   ada dan mengiklankan Keyboard+Pointer (probe di utas latar sejak `new`, tunggu ≤1 s per panggilan;
 //!   hanya jawaban probe yang di-cache, tenggat habis tidak, agar portal yang lambat bangun saat
 //!   startup dingin masih terdeteksi pada panggilan berikutnya; KT-8 I1); selain itu
 //!   `{false,false}` dan `start` -> `Unsupported`.
 //! - `start` memblokir sampai dialog portal selesai (U-3(h)); ditolak -> `PermissionDenied`.
-//! - `set_mode(Suppress)` tanpa aktivasi compositor -> `Unsupported` (T-8); `Observe` saat aktif =
+//! - `set_mode(Suppress)` tanpa aktivasi compositor -> `Unsupported`; `Observe` saat aktif =
 //!   `release(aktivasi sekarang, None)`. `warp` selalu `Unsupported` (pakai `release(.., at)`).
-//! - Hanya aktivasi compositor (penghalang) yang memulai capture; `any_held` terlacak (T-9).
+//! - Hanya aktivasi compositor (penghalang) yang memulai capture; `any_held` terlacak.
 //! - Keputusan `rev`/ZonesChanged/penghalang tertolak: lihat kepala `capture/machine.rs`.
 
 use std::io;
@@ -341,7 +340,7 @@ mod tests {
     #[test]
     fn detached_control_modes_and_ops() {
         let c = Control::new();
-        // Observe tanpa aktivasi: Ok; Suppress tanpa aktivasi compositor: Unsupported (T-8)
+        // Observe tanpa aktivasi: Ok; Suppress tanpa aktivasi compositor: Unsupported
         c.set_mode(CaptureMode::Observe).unwrap();
         assert_eq!(
             c.set_mode(CaptureMode::Suppress).unwrap_err().kind(),

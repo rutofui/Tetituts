@@ -1,4 +1,4 @@
-//! Pembantu tes milik WS-13 (G-1): harness `Router` yang dipakai ulang (juga oleh
+//! Pembantu tes milik WS-13: harness `Router` yang dipakai ulang (juga oleh
 //! WS-30) dan matriks skenario deterministik di modul `router`.
 //!
 //! Modul MURNI (tanpa fitur `net`, tanpa `engine`/transport, tanpa jam atau
@@ -220,7 +220,9 @@ impl Outs {
         self.out
             .iter()
             .filter_map(|o| match o {
-                RouterOut::Send { peer, input } => Some((*peer, *input)),
+                RouterOut::Send { peer, input } | RouterOut::SendEntry { peer, input } => {
+                    Some((*peer, *input))
+                }
                 _ => None,
             })
             .collect()
@@ -296,7 +298,7 @@ impl Outs {
             .iter()
             .map(|o| match o {
                 RouterOut::RequestLease { .. } => "req",
-                RouterOut::Send { .. } => "send",
+                RouterOut::Send { .. } | RouterOut::SendEntry { .. } => "send",
                 RouterOut::EndLease { .. } => "end",
                 RouterOut::SetCapture(_) => "cap",
                 RouterOut::SetBarriers { .. } => "bar",
@@ -468,7 +470,7 @@ impl Invariants {
                 );
                 self.stats.requests += 1;
             }
-            RouterOut::Send { peer, input } => {
+            RouterOut::Send { peer, input } | RouterOut::SendEntry { peer, input } => {
                 if !self.online.contains(peer) {
                     return Err(format!("Send ke peer offline {peer:?}"));
                 }
@@ -564,7 +566,12 @@ impl Invariants {
                 self.queued_down.remove(peer);
                 self.stats.joined += 1;
             }
-            RouterOut::Release { .. } => self.stats.releases += 1,
+            RouterOut::Release { activation, .. } => {
+                if activation.is_none() {
+                    self.suppress = false;
+                }
+                self.stats.releases += 1;
+            }
             // Tiap masuk Remote (juga A -> B tanpa perubahan capture): yang
             // tertahan fisik saat itu tidak boleh menghasilkan `Down` baru.
             RouterOut::FocusChanged(FocusView::Peer(_)) => self.entry_held = held.clone(),
@@ -1492,20 +1499,18 @@ mod router {
             assert_eq!(rig.router.focus(), FocusView::Peer(DEV_B));
             assert_eq!(rig.router.next_deadline(), None);
 
-            // Remote -> Local: Send Up, EndLease, SetCapture/Release, FocusChanged.
+            // Remote -> Local: Send Up, EndLease, Release, FocusChanged.
             rig.press(KEY_A);
             let out = rig.motion(-3, 0);
             assert_eq!(out.sends(), [(DEV_B, Input::Up(KEY_A))]);
             assert_eq!(out.ends(), [(DEV_B, req[0].1)]);
             assert_eq!(out.focus_changes(), [FocusView::Local]);
-            let kinds = out.kinds();
+            assert_eq!(out.kinds(), ["send", "end", "rel", "focus"]);
             match detect {
                 Detect::Observe => {
-                    assert_eq!(kinds, ["send", "end", "cap", "rel", "focus"]);
                     assert_eq!(out.releases(), [(None, Some((OS_X + 1919, OS_Y + 500)))]);
                 }
                 Detect::Barriers => {
-                    assert_eq!(kinds, ["send", "end", "rel", "focus"]);
                     assert_eq!(out.releases(), [(Some(1), Some((OS_X + 1919, OS_Y + 500)))]);
                 }
             }
@@ -1600,9 +1605,7 @@ mod router {
                 assert!(out.sends().is_empty(), "{event:?}");
                 assert!(out.ends().is_empty(), "{event:?}");
                 assert_eq!(out.focus_changes(), [FocusView::Local]);
-                if detect == Detect::Observe {
-                    assert_eq!(out.captures(), [CaptureMode::Observe]);
-                }
+                assert_eq!(out.releases().len(), 1);
                 assert_local(&rig, "lease berakhir");
                 // Histeresis: menekan tepi lagi tidak langsung meminta.
                 if detect == Detect::Observe {
@@ -2007,7 +2010,7 @@ mod router {
                 .requests();
             let out = rig.deny(DEV_C, DenyReason::Busy);
             assert!(out.sends().is_empty());
-            assert_eq!(out.captures().len(), usize::from(detect == Detect::Observe));
+            assert!(out.captures().is_empty());
             assert_eq!(out.releases().len(), 1, "{detect:?}");
             assert_local(&rig, "C menolak");
             assert_eq!(
@@ -2093,7 +2096,7 @@ mod router {
         rig.press(LCTRL);
         let out = rig.force_local(ForceReason::Overflow);
         assert_eq!(out.ends().len(), 2);
-        assert_eq!(out.captures(), [CaptureMode::Observe]);
+        assert_eq!(out.releases().len(), 1);
         assert_local(&rig, "Overflow Broadcast");
         let queued = rig.take_queued(DEV_B);
         assert_eq!(queued, [Input::Down(LCTRL), Input::Up(LCTRL)]);
@@ -2137,10 +2140,7 @@ mod router {
             assert_eq!(out.focus_changes(), [FocusView::Local]);
             let at = (OS_X + 1919, OS_Y + 500);
             match detect {
-                Detect::Observe => {
-                    assert_eq!(out.captures(), [CaptureMode::Observe]);
-                    assert_eq!(out.releases(), [(None, Some(at))]);
-                }
+                Detect::Observe => assert_eq!(out.releases(), [(None, Some(at))]),
                 Detect::Barriers => assert_eq!(out.releases(), [(Some(1), Some(at))]),
             }
             assert!(rig.release(LCTRL).sends().is_empty());
@@ -2685,7 +2685,7 @@ mod router {
         let e = out.ends();
         assert_eq!(e.len(), 2);
         assert!(e.contains(&(DEV_B, rb)) && e.contains(&(DEV_C, rc)));
-        assert_eq!(out.captures(), [CaptureMode::Observe]);
+        assert_eq!(out.releases().len(), 1);
         assert_eq!(out.focus_changes(), [FocusView::Local]);
         // Up sampai ke antrean (pekerja menguras), lalu antrean tertutup.
         assert_eq!(rig.take_queued(DEV_B), [Input::Up(LCTRL)]);

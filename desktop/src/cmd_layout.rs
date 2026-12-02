@@ -1,10 +1,10 @@
-//! Perintah tata letak (K-5): layout_get, layout_preview, layout_apply.
+//! Perintah tata letak: layout_get, layout_preview, layout_apply.
 //!
-//! Perintah K-5 (WS-02 kerangka, WS-40 S2 badan): diteruskan ke engine lewat
+//! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
-//! - `doc`: `LayoutDoc` (K-6); `req`: `u64` (penghitung, angka JSON).
+//! - `doc`: `LayoutDoc`; `req`: `u64` (penghitung, angka JSON).
 //! - Hasil: `Reply::Layout` -> `{ doc, detected, routes, conflicts }` (`layout_get`) /
 //!   `{ doc, routes, conflicts }` (`layout_apply`); `layout_preview` -> `()`, hasilnya lewat event.
 

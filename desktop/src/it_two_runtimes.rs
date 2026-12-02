@@ -123,7 +123,7 @@ impl Node {
         self.app.state::<Rt>()
     }
 
-    /// Panggil perintah K-5 lewat IPC tiruan.
+    /// Panggil perintah lewat IPC tiruan.
     fn invoke(&self, cmd: &str, args: Value) -> Result<Value, Value> {
         get_ipc_response::<WebviewWindow<MockRuntime>>(
             &self.window,
@@ -131,7 +131,7 @@ impl Node {
                 cmd: cmd.into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().unwrap(),
+                url: self.window.url().unwrap(),
                 body: tauri::ipc::InvokeBody::Json(args),
                 headers: Default::default(),
                 invoke_key: tauri::test::INVOKE_KEY.to_string(),
@@ -230,7 +230,7 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     wait_for("a dan b saling online", || {
         (sees(&a, &id_b, true) && sees(&b, &id_a, true)).then_some(())
     });
-    // Tes penjaga (review ulang-1 N-4, ERATA T1 di papan): caps berbagi yang diiklankan engine
+    // Tes penjaga: caps berbagi yang diiklankan engine
     // lewat Hello harus sama dengan penanda desktop `Rt::sharing`. Gagal bila engine memasang
     // kait berbaginya sendiri (T1) tanpa titik pasang WS-31 di `runtime::start`, atau bila
     // desktop salah menurunkan penandanya.
@@ -281,7 +281,7 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     b.stop();
 }
 
-/// C-2 (review-WS-40-ulang-2): `runtime::saved_receive_dir` menyalin aturan privat
+/// `runtime::saved_receive_dir` menyalin aturan privat
 /// `effective_settings` engine. Tripwire: folder yang dipakai engine (dari settings.json
 /// tersimpan) == aturan desktop, untuk folder terisi dan string kosong.
 #[test]

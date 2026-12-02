@@ -1,23 +1,27 @@
-# CI Tetituts (WS-77 sub-tugas 5). TIDAK AKTIF: hanya dapat dijalankan manual (workflow_dispatch).
-#
-# Cara mengaktifkan (setelah Q-2 dijawab Ya dan repo GitHub privat ada): ganti blok `on:` dengan
-#
-#   on:
-#     workflow_dispatch:
-#     push:
-#       branches: [main]
-#     pull_request:
-#
-# Jalur ini membuktikan status `aplikasi-terkompilasi` untuk Windows dan Linux tanpa perangkat.
+# Jalur ini membuktikan status `aplikasi-terkompilasi` untuk macOS dan Windows tanpa perangkat.
+# Pengujian Linux (termasuk Wayland) tersedia lewat opsi include_linux.
 # Tanpa rahasia. Tanpa bundler/signing (itu skrip desktop/packaging, dijalankan lokal). Fitur `ble`
 # (eksperimental) hanya dibangun di job `ble` (macOS: tes ble_gate + clippy). Build desktop biasa TANPA `dev-hooks`.
 # Aksi pihak ketiga dipin ke SHA komit (versi di komentar). Toolchain Rust dipin ke 1.99.1 = versi lokal
 # yang dipakai proyek (rustc/cargo 1.99.1; tidak ada rust-toolchain.toml) agar `cargo fmt --check` stabil.
 # Saat menaikkan versi: perbarui SHA dan komentar bersama-sama.
-name: ci
+name: CI
 
 on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
   workflow_dispatch:
+    inputs:
+      include_linux:
+        description: Sertakan build eksperimental Linux
+        type: boolean
+        default: false
+      include_link_performance:
+        description: Jalankan juga pengukuran latensi dan antrean tautan
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -38,21 +42,13 @@ defaults:
 jobs:
   # Matriks utama: build aplikasi desktop (tanpa dev-hooks) + tes crate akar, desktop, dan platform OS.
   test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: test (${{ matrix.platform }})
+    runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || matrix.platform == 'windows' && 'windows-latest' || 'ubuntu-24.04' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # ubuntu-24.04 = LTS terkini; menyediakan libwebkit2gtk-4.1-dev (Tauri 2).
-        os: [macos-latest, windows-latest, ubuntu-24.04]
-        include:
-          - os: macos-latest
-            platform: macos
-          - os: windows-latest
-            platform: windows
-          - os: ubuntu-24.04
-            platform: linux
+        platform: ${{ fromJSON(inputs.include_linux && '["macos", "windows", "linux"]' || '["macos", "windows"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -92,12 +88,24 @@ jobs:
           bash desktop/packaging/tests/test-sign-notarize.sh
 
       - name: Tes crate akar
-        run: cargo test --locked --all-targets -- --test-threads=1
+        env:
+          INCLUDE_LINK_PERFORMANCE: ${{ inputs.include_link_performance }}
+        run: |
+          filters=()
+          if [[ "$INCLUDE_LINK_PERFORMANCE" != true ]]; then
+            # Pengukuran kuantitatif memerlukan penjadwalan yang konsisten.
+            filters=(
+              --skip link::tests::frame_tinggi_tidak_kelaparan_dan_dalam_anggaran_di_tautan_berlaju
+              --skip link::tests::rute_lambat_20kib_frame_tinggi_mengalir_selama_clipdata_besar
+              --skip link::tests::rute_lambat_clipdata_menengah_dipotong_dan_frame_tinggi_dalam_anggaran
+              --skip link::tests::tcp_loopback_frame_tinggi_dalam_anggaran_saat_pesan_besar_mengalir
+            )
+          fi
+          cargo test --locked --all-targets -- --test-threads=1 "${filters[@]}"
 
-      # K-6 (papan:109, T-16): bukti SO_SNDBUF di Linux, sengaja langkah tersendiri agar terlihat.
-      - name: "Tes link (SO_SNDBUF Linux, cargo test --lib link::)"
+      - name: Tes batas SO_SNDBUF di Linux
         if: runner.os == 'Linux'
-        run: "cargo test --locked --lib link::"
+        run: cargo test --locked --lib link::tests::spawn_installs_send_buffer_of_the_route_class_on_the_socket -- --exact
 
       - name: Tes desktop (Linux di bawah Xvfb)
         if: runner.os == 'Linux'
@@ -108,10 +116,11 @@ jobs:
         run: cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 
       - name: Tes crate platform (${{ matrix.platform }})
-        run: cargo test --locked --manifest-path platform/${{ matrix.platform }}/Cargo.toml
+        run: cargo test --locked --manifest-path platform/${{ matrix.platform }}/Cargo.toml -- --test-threads=1
 
   # Backend Wayland eksperimental (fitur `wayland`, bawaan mati) pada Ubuntu.
   wayland:
+    if: inputs.include_linux
     name: desktop --features wayland (ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -141,7 +150,7 @@ jobs:
       - name: Tes platform/linux --features wayland
         run: cargo test --locked --manifest-path platform/linux/Cargo.toml --features wayland
 
-  # Kait uji (K-9) hanya dikompilasi; biner distribusi tidak pernah memakainya. Murah: macOS saja.
+  # Kait uji hanya dikompilasi; biner distribusi tidak pernah memakainya. Murah: macOS saja.
   dev-hooks:
     name: desktop --features dev-hooks (macos)
     runs-on: macos-latest

@@ -1,12 +1,12 @@
-//! Paket platform macOS (K-8): adaptor port K-3 (`tetituts::ports`) untuk macOS.
+//! Paket platform macOS: adaptor port K-3 (`tetituts::ports`) untuk macOS.
 //!
-//! Isi per modul (desain: `rincian/WS-01-desain.md`):
+//! Isi per modul:
 //! - murni (dikompilasi di host mana pun): `keymap`, `repeat`;
 //! - adaptor OS (`cfg(target_os = "macos")`): `inject`, `capture`, `cursor`, `monitors`, `session`,
 //!   `permissions`, `power`, `clipboard`, `drag`, `display`;
-//! - `selftest` (fitur `dev-hooks`, bawaan mati): pustaka biner `tetituts-selftest` (K-9, K-LAPORAN).
+//! - `selftest` (fitur `dev-hooks`, bawaan mati): pustaka biner `tetituts-selftest` (K-LAPORAN).
 //!
-//! `adapters(opts)` (K-8) merangkai semua komponen. Untuk tiap komponen dicoba konstruktor nyata;
+//! `adapters(opts)` merangkai semua komponen. Untuk tiap komponen dicoba konstruktor nyata;
 //! bila gagal dipakai komponen nol (`zero`), sehingga hasilnya selalu `Ok` selama tidak ada galat fatal.
 
 pub mod keymap;
@@ -35,7 +35,7 @@ pub mod selftest;
 #[cfg(target_os = "macos")]
 pub mod session;
 
-/// Opsi adaptor (K-8; sama di macOS, Windows, Linux). Bukan kait uji.
+/// Opsi adaptor (sama di macOS, Windows, Linux). Bukan kait uji.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct AdapterOpts {
@@ -52,8 +52,8 @@ impl AdapterOpts {
     }
 }
 
-/// Merangkai semua adaptor macOS (K-8). Komponen yang konstruktornya gagal diganti komponen nol.
-/// `ble` selalu `None`: desktop yang mengisinya dari `platform/ble` (WS-74).
+/// Merangkai semua adaptor macOS. Komponen yang konstruktornya gagal diganti komponen nol.
+/// `ble` selalu `None`: desktop yang mengisinya dari `platform/ble`.
 #[cfg(target_os = "macos")]
 pub fn adapters(opts: &AdapterOpts) -> std::io::Result<tetituts::ports::Adapters> {
     use tetituts::ports::{
@@ -290,7 +290,7 @@ mod tests {
     fn adapters_always_ok_without_ble() {
         let a = adapters(&AdapterOpts::new("uji")).expect("adapters harus Ok");
         assert!(a.ble.is_none());
-        // Clipboard nyata (WS-21): teks dan berkas. `caps()` statis, tidak menyentuh pasteboard.
+        // Clipboard nyata: teks dan berkas. `caps()` statis, tidak menyentuh pasteboard.
         assert_eq!(
             a.clipboard.caps(),
             tetituts::ports::ClipCaps {

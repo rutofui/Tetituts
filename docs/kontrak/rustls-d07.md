@@ -1,7 +1,7 @@
 # API rustls untuk D-07 (WS-04 sub-tugas 6, A-5)
 
 Versi: rustls 0.23.46 (Cargo.lock), fitur `std` + `ring`, TLS 1.3 saja (seperti `src/transport.rs`).
-Bukti: `tests/contract_slice.rs`, modul `d07` (12 tes, semua di memori lewat `duplex_pair`).
+Bukti awal (modul `d07` di tes kontrak, kini dihapus): 12 tes di memori lewat `duplex_pair`; perilaku produksinya diuji di `src/transport`.
 Kesimpulan A-5: SEMUA API yang dibutuhkan ada dan bekerja; D-07 dapat dijalankan, dengan penyesuaian
 di bagian "Tinjauan".
 

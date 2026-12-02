@@ -7,9 +7,8 @@
 //! Catatan: merakit adaptor di Linux memulai sesi portal RemoteDesktop di latar (dialog izin),
 //! jadi pemilih backend (`lib.rs`, WS-71) memanggil `adapters` hanya bila `experimental.wayland`.
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01): `wayland::available() -> bool`,
+//! KONSTRUKTOR BEKU: `wayland::available() -> bool`,
 //! `wayland::adapters(opts: &AdapterOpts) -> io::Result<Adapters>`.
-//! Pengisi: WS-72. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 pub mod capture;
 pub mod clipboard;

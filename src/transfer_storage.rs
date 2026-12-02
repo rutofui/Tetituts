@@ -16,8 +16,8 @@
 //! Bagian WS-15 (semua murni, tanpa `net`):
 //! - `Receiver::publish_entries` menerbitkan per entri tingkat atas (rename tanpa
 //!   menimpa), dengan hasil akhir per entri dan entri konflik tetap di staging;
-//! - `prepare_receive_dir` menyiapkan folder penerimaan yang aman (F-10);
-//! - `Cache` adalah cache privat berkuota untuk copy/paste file (D-13).
+//! - `prepare_receive_dir` menyiapkan folder penerimaan yang aman;
+//! - `Cache` adalah cache privat berkuota untuk copy/paste file.
 
 use std::{
     collections::HashMap,
@@ -35,7 +35,7 @@ pub struct ReceivePosition {
 
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Keputusan untuk satu entri tingkat atas saat `Receiver::publish_entries` (WS-15).
+/// Keputusan untuk satu entri tingkat atas saat `Receiver::publish_entries`.
 /// `Keep` = terbitkan dengan nama aslinya (juga dipakai untuk `EntryAction::Retry`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishAction {
@@ -44,7 +44,7 @@ pub enum PublishAction {
     Skip,
 }
 
-/// Hasil satu entri tingkat atas dari `Receiver::publish_entries` (WS-15).
+/// Hasil satu entri tingkat atas dari `Receiver::publish_entries`.
 /// `Conflict` bukan status akhir: entri tetap di staging sampai diputuskan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
@@ -60,7 +60,12 @@ pub enum PublishOutcome {
 pub fn validate_publish_name(name: &str) -> io::Result<()> {
     use crate::transfer_manifest::{validate, EntryKind, ManifestEntry};
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid publication name");
-    if name.contains('/') || matches!(name, "." | "..") || name.starts_with(".tetituts-") {
+    if name.contains('/')
+        || matches!(name, "." | "..")
+        || name
+            .get(..10)
+            .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
+    {
         return Err(invalid());
     }
     validate(vec![ManifestEntry {
@@ -72,7 +77,7 @@ pub fn validate_publish_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Menyiapkan folder penerimaan (F-10). Jalur dikanonikalisasi dan harus berupa
+/// Menyiapkan folder penerimaan. Jalur dikanonikalisasi dan harus berupa
 /// direktori yang ada. Bila direktori itu milik pengguna saat ini dan tidak dapat
 /// ditulis grup/lainnya (`mode & 0o022 == 0`), jalur kanoniknya dikembalikan apa
 /// adanya. Bila tidak, dipakai (atau dibuat) subfolder `Tetituts` bermode 0700:
@@ -188,15 +193,8 @@ mod private {
     /// Membuat (bila belum ada) direktori privat. Yang sudah ada harus direktori
     /// sungguhan, bukan symlink/junction (reparse point name-surrogate; placeholder
     /// awan/dedup diterima).
-    /// Batas (WS-70): ACL tidak diperketat. Bukan karena fitur windows-sys kurang:
-    /// `Win32_Security` (sudah dideklarasikan) memuat InitializeAcl,
-    /// AddAccessAllowedAceEx, InitializeSecurityDescriptor, SetSecurityDescriptorDacl,
-    /// SetSecurityDescriptorControl, CreateWellKnownSid, sehingga DACL privat
-    /// (OWNER RIGHTS + SYSTEM, dilindungi) lewat `CreateDirectoryW` +
-    /// `SECURITY_ATTRIBUTES` layak ditulis. Belum dikerjakan: tak ada Windows nyata
-    /// untuk mengujinya (DACL salah bisa mengunci pemilik), dan folder terima
-    /// Windows tidak melewati `ensure_private_dir` (cabang lintas-OS di
-    /// `prepare_receive_dir`). Privasi bergantung pada ACL warisan induknya.
+    /// Batas: ACL tidak diperketat (belum diuji di Windows nyata; DACL salah bisa
+    /// mengunci pemilik). Privasi bergantung pada ACL warisan induknya.
     pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
         match fs::create_dir(path) {
             Ok(()) => {}
@@ -235,7 +233,7 @@ struct CacheEntry {
     released: Option<Instant>,
 }
 
-/// Cache privat untuk copy/paste file (D-13), berkuota. Aturan:
+/// Cache privat untuk copy/paste file, berkuota. Aturan:
 /// - `open` membuat direktori privat 0700 milik pengguna (bukan symlink; mode
 ///   longgar milik sendiri di-chmod ke 0700) dan menghapus seluruh sisa isinya dari
 ///   proses sebelumnya; tidak ada resume lintas proses.
@@ -275,10 +273,16 @@ impl Cache {
         let dir = dir.canonicalize()?;
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
+            let path = entry.path();
             if entry.file_type()?.is_dir() {
-                std::fs::remove_dir_all(entry.path())?;
-            } else {
-                std::fs::remove_file(entry.path())?;
+                std::fs::remove_dir_all(path)?;
+            } else if let Err(e) = std::fs::remove_file(&path) {
+                // Di Windows, tautan direktori/junction melaporkan is_dir() == false tetapi harus dihapus dengan remove_dir.
+                #[cfg(windows)]
+                if std::fs::remove_dir(&path).is_ok() {
+                    continue;
+                }
+                return Err(e);
             }
         }
         Ok(Cache {
@@ -300,9 +304,9 @@ impl Cache {
             return Err(exceeded());
         }
         if self.usage().saturating_add(bytes) > self.quota {
-            self.evict(now, bytes)?;
+            let evict_err = self.evict(now, bytes).err();
             if self.usage().saturating_add(bytes) > self.quota {
-                return Err(exceeded());
+                return Err(evict_err.unwrap_or_else(exceeded));
             }
         }
         let path = self.dir.join(format!("{:032x}", u128::from_be_bytes(key)));
@@ -424,8 +428,8 @@ mod unix {
     use rustix::{
         fd::OwnedFd,
         fs::{
-            fstat, mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode, OFlags,
-            RenameFlags, Stat, CWD,
+            fstat, mkdirat, openat, renameat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode,
+            OFlags, RenameFlags, Stat, CWD,
         },
         io::Errno,
         process::geteuid,
@@ -590,7 +594,7 @@ mod unix {
         operation(directory.as_ref().unwrap_or(root), name)
     }
 
-    /// macOS: tandai berkas dari peer dengan xattr `com.apple.quarantine` (C-7) agar
+    /// macOS: tandai berkas dari peer dengan xattr `com.apple.quarantine` agar
     /// Gatekeeper memeriksa pembukaan pertamanya seperti berkas unduhan. Format
     /// `flag;waktu-hex;agen;`. Gagal diabaikan (sistem berkas tanpa xattr).
     #[cfg(target_os = "macos")]
@@ -927,7 +931,11 @@ mod unix {
                             PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
                             _ => (name.as_str(), None),
                         };
-                        if renamed.is_none() && target.starts_with(".tetituts-") {
+                        if renamed.is_none()
+                            && target
+                                .get(..10)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
+                        {
                             PublishOutcome::Conflict
                         } else {
                             authorize()?;
@@ -940,6 +948,32 @@ mod unix {
                             ) {
                                 Ok(()) => PublishOutcome::Published { renamed },
                                 Err(Errno::EXIST | Errno::NOTEMPTY) => PublishOutcome::Conflict,
+                                // Volume tanpa rename eksklusif (NFS, sshfs, share jaringan):
+                                // jangan buang data yang sudah terverifikasi; periksa nama lalu
+                                // pindahkan biasa.
+                                Err(e)
+                                    if e == Errno::INVAL
+                                        || e == Errno::NOTSUP
+                                        || e == Errno::OPNOTSUPP =>
+                                {
+                                    match statat(
+                                        &self.stage.destination,
+                                        target,
+                                        AtFlags::SYMLINK_NOFOLLOW,
+                                    ) {
+                                        Ok(_) => PublishOutcome::Conflict,
+                                        Err(Errno::NOENT) => match renameat(
+                                            &self.stage.directory,
+                                            name.as_str(),
+                                            &self.stage.destination,
+                                            target,
+                                        ) {
+                                            Ok(()) => PublishOutcome::Published { renamed },
+                                            Err(_) => PublishOutcome::Conflict,
+                                        },
+                                        Err(_) => PublishOutcome::Conflict,
+                                    }
+                                }
                                 Err(_) => {
                                     let _ = remove_entry(&self.stage.directory, name);
                                     PublishOutcome::Failed
@@ -980,7 +1014,7 @@ mod unix {
     }
 }
 
-/// Logika Windows yang murni (tanpa FFI): dites di host (WS-70).
+/// Logika Windows yang murni (tanpa FFI): dites di host.
 #[cfg(any(windows, test))]
 mod winpure {
     use std::path::{Path, PathBuf};
@@ -993,7 +1027,7 @@ mod winpure {
     /// Jeda (ms) antar percobaan ulang pindah satu entri: total 1550 ms, 5 percobaan ulang.
     pub const MOVE_RETRY_DELAYS_MS: [u64; 5] = [50, 100, 200, 400, 800];
 
-    /// Anggaran total jeda coba ulang per panggilan `publish`, untuk SEMUA entri bersama (U-4):
+    /// Anggaran total jeda coba ulang per panggilan `publish`, untuk SEMUA entri bersama:
     /// banyak entri yang terkunci tidak menahan utas `xfer-publish` N × 1,55 s.
     pub const MOVE_RETRY_BUDGET_MS: u64 = 2000;
 
@@ -1087,7 +1121,7 @@ mod win {
         FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
     };
 
-    // Batas yang tersisa (WS-70), belum terbukti di Windows nyata (GF-WIN.9):
+    // Batas yang tersisa, belum terbukti di Windows nyata (GF-WIN.9):
     // - Windows tidak punya `openat`: operasi bernama lewat jalur penuh. TOCTOU
     //   dikurangi dengan menahan handle direktori tujuan dan staging TANPA
     //   `FILE_SHARE_DELETE`, sehingga keduanya (dan induknya) tak bisa diganti nama
@@ -1095,8 +1129,7 @@ mod win {
     //   handle ditahan. Isi staging (subdirektori) tidak dikunci: proses lokal
     //   berhak sama dipercaya (asumsi modul ini), seperti di Unix.
     // - Saat `publish` (pindah seluruh staging) handle staging dilepas sebentar.
-    // - ACL tujuan tidak diperiksa/diperketat (lihat `private::ensure_private_dir`:
-    //   fitur `Win32_Security` yang sudah ada cukup; belum dikerjakan, bukan terhalang).
+    // - ACL tujuan tidak diperiksa/diperketat (lihat `private::ensure_private_dir`).
     // - Yang ditolak hanya symlink/junction (`file_type().is_symlink()`: reparse
     //   point name-surrogate); placeholder OneDrive/dedup diterima.
 
@@ -1216,6 +1249,23 @@ mod win {
         cleaned: bool,
     }
 
+    fn remove_with_retry(path: &Path) -> io::Result<()> {
+        let mut budget = MOVE_RETRY_BUDGET_MS;
+        let mut attempt = 0;
+        loop {
+            match remove_entry(path) {
+                Err(error) if error.raw_os_error().is_some_and(is_transient_code) => {
+                    match take_retry_delay(attempt, &mut budget) {
+                        Some(ms) => std::thread::sleep(std::time::Duration::from_millis(ms)),
+                        None => return Err(error),
+                    }
+                    attempt += 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
     impl Stage {
         fn create(destination: &Path) -> io::Result<Self> {
             if !destination.is_absolute() {
@@ -1254,7 +1304,7 @@ mod win {
                 return Ok(());
             }
             self.pin = None;
-            remove_entry(&self.dir)?;
+            remove_with_retry(&self.dir)?;
             self.cleaned = true;
             Ok(())
         }
@@ -1273,7 +1323,8 @@ mod win {
             }
             // Memindahkan direktori yang handlenya ditahan gagal: lepas dulu.
             self.pin = None;
-            let result = move_no_replace(&self.dir, &self.destination.join(name));
+            let mut budget = MOVE_RETRY_BUDGET_MS;
+            let result = move_with_retry(&self.dir, &self.destination.join(name), &mut budget);
             match result {
                 Ok(()) => {
                     self.published = true;
@@ -1593,7 +1644,11 @@ mod win {
                             PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
                             _ => (name.as_str(), None),
                         };
-                        if renamed.is_none() && target.starts_with(".tetituts-") {
+                        if renamed.is_none()
+                            && target
+                                .get(..10)
+                                .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
+                        {
                             PublishOutcome::Conflict
                         } else {
                             authorize()?;
@@ -1895,7 +1950,7 @@ mod tests {
         assert_eq!(fs::read_dir(path).unwrap().count(), 3);
     }
 
-    /// C-7: berkas yang diterima di macOS membawa xattr `com.apple.quarantine`.
+    /// berkas yang diterima di macOS membawa xattr `com.apple.quarantine`.
     #[cfg(target_os = "macos")]
     #[test]
     fn received_files_are_quarantined_on_macos() {

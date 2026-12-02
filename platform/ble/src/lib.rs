@@ -1,11 +1,10 @@
 //! Paket BLE (crate `platform_ble`): `BleTransport` untuk central dan peripheral.
 //! Kerangka WS-01; pengisi: WS-74. Satu layanan GATT dengan dua karakteristik (TX, RX).
 //!
-//! KONSTRUKTOR BEKU (K-8, WS-01):
+//! KONSTRUKTOR BEKU:
 //!   `BleCentral::new() -> io::Result<BleCentral>`
 //!   `BlePeripheral::new() -> io::Result<BlePeripheral>`
 //!   `transport() -> io::Result<Box<dyn tetituts::ports::BleTransport>>`
-//! Pengisi: WS-74. Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
 
 use std::io;
 use std::sync::mpsc::Sender;
@@ -22,7 +21,7 @@ mod pipe;
 #[cfg(target_os = "windows")]
 mod windows;
 
-// Antarmuka backend yang diharapkan lib.rs dari tiap modul OS (kontrak WS-74 bagian 3):
+// Antarmuka backend yang diharapkan lib.rs dari tiap modul OS:
 //   pub(crate) struct Central;    Send
 //     fn new() -> io::Result<Central>
 //     fn browse(&self, on: bool, found: Sender<BleCandidate>) -> io::Result<()>
@@ -100,7 +99,7 @@ pub struct BlePeripheral {
 }
 
 impl BleCentral {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Membuat manager OS (macOS: memicu dialog izin Bluetooth).
+    /// KONSTRUKTOR BEKU. Membuat manager OS (macOS: memicu dialog izin Bluetooth).
     pub fn new() -> io::Result<BleCentral> {
         Ok(BleCentral {
             inner: backend::Central::new()?,
@@ -115,7 +114,7 @@ impl BleCentral {
 }
 
 impl BlePeripheral {
-    /// KONSTRUKTOR BEKU (K-8, WS-01). Membuat manager OS (macOS: memicu dialog izin Bluetooth).
+    /// KONSTRUKTOR BEKU. Membuat manager OS (macOS: memicu dialog izin Bluetooth).
     pub fn new() -> io::Result<BlePeripheral> {
         Ok(BlePeripheral {
             inner: backend::Peripheral::new()?,
@@ -171,7 +170,7 @@ impl BleTransport for Combined {
     }
 }
 
-/// KONSTRUKTOR BEKU (K-8, WS-01). Pengisi: WS-74. Dipakai desktop untuk `Adapters::ble`.
+/// KONSTRUKTOR BEKU. Pengisi: WS-74. Dipakai desktop untuk `Adapters::ble`.
 pub fn transport() -> io::Result<Box<dyn BleTransport>> {
     Ok(Box::new(Combined {
         central: BleCentral::new()?,
@@ -204,7 +203,7 @@ mod tests {
     }
 
     // Tes TIDAK membuat CBCentralManager/CBPeripheralManager: tanpa Info.plist, TCC dapat mematikan
-    // biner tes atau memunculkan dialog izin Bluetooth. Konstruktor OS diuji manual (H-2).
+    // biner tes atau memunculkan dialog izin Bluetooth. Konstruktor OS diuji manual.
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     #[test]

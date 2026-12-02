@@ -1,6 +1,8 @@
-//! Aplikasi desktop Tetituts (WS-40): runtime engine + adaptor OS + perintah K-5 +
+//! Aplikasi desktop Tetituts: runtime engine + adaptor OS + perintah +
 //! tray. `runtime.rs` merakit engine, `store.rs` menyimpan konfigurasi dan identitas,
 //! `cmd_*.rs` adalah perintah IPC (`tauri::State<'_, Rt>`), `tray.rs` menu bar/tray.
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 use tauri::Manager;
 
@@ -13,6 +15,7 @@ mod cmd_peers;
 mod cmd_settings;
 mod cmd_sharing;
 mod cmd_state;
+mod cmd_update;
 #[cfg(feature = "dev-hooks")]
 mod dev_hooks;
 mod hex_arg;
@@ -26,7 +29,7 @@ mod selftest_ui;
 mod store;
 mod tray;
 
-/// Seluruh perintah K-5 ditambah `$extra` (`identify_monitors` yang terikat ke runtime
+/// Seluruh perintah ditambah `$extra` (`identify_monitors` yang terikat ke runtime
 /// Wry, dan `dev_fixtures` pada build `dev-hooks`). Satu daftar K-5 untuk
 /// aplikasi nyata dan tes runtime tiruan.
 macro_rules! app_handler {
@@ -37,6 +40,11 @@ macro_rules! app_handler {
             cmd_state::set_controller,
             cmd_state::os_permissions_status,
             cmd_state::os_permissions_request,
+            cmd_state::app_reveal_location,
+            cmd_state::app_relaunch,
+            cmd_update::app_update_info,
+            cmd_update::app_update_check,
+            cmd_update::app_update_install,
             cmd_pairing::pairing_open,
             cmd_pairing::pairing_close,
             cmd_pairing::pair_with,
@@ -82,10 +90,12 @@ fn with_plugins<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
         ))
 }
 
-/// Plugin dan invoke handler aplikasi nyata: perintah K-5, `identify_monitors`, dan
+/// Plugin dan invoke handler aplikasi nyata: perintah, `identify_monitors`, dan
 /// `dev_fixtures` (hanya build `dev-hooks`).
 fn register(builder: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     let builder = with_plugins(builder);
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
     #[cfg(feature = "dev-hooks")]
     let builder = builder.invoke_handler(app_handler![
         identify::identify_monitors,
@@ -108,7 +118,7 @@ fn register_for_test<R: tauri::Runtime>(builder: tauri::Builder<R>) -> tauri::Bu
     builder
 }
 
-/// `--self-test <mode> [--report <berkas>]` (K-9). Mengembalikan kode keluar bila argumen
+/// `--self-test <mode> [--report <berkas>]`. Mengembalikan kode keluar bila argumen
 /// itu ada (proses harus langsung keluar, tanpa membuka aplikasi); `None` bila tidak ada.
 /// Tanpa fitur `dev-hooks`, `--self-test` DITOLAK (kode 2) dan tidak menjalankan apa pun.
 fn self_test(args: &[String]) -> Option<i32> {
@@ -246,9 +256,7 @@ fn main() {
                 fail_start(app.handle(), &detail);
                 return Ok(());
             }
-            // Tray gagal tidak fatal: tanpa tray, tombol tutup jendela keluar dari aplikasi
-            // (lihat on_window_event). Batasan: di Linux tray-icon memuat libappindicator
-            // secara dinamis dan panik sendiri bila pustakanya tidak ada (WS-71/WS-77).
+            // Tray gagal tidak fatal. Dock atau taskbar dapat memulihkan jendela.
             if let Err(e) = tray::install(app.handle()) {
                 eprintln!("Tetituts: ikon tray tidak tersedia: {e}");
                 if let Some(rt) = app.try_state::<app_rt::Rt>() {
@@ -261,18 +269,23 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Menutup jendela utama = sembunyikan; keluar lewat menu tray. Tanpa tray tidak ada
-            // cara memunculkannya lagi, jadi tutup = keluar.
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == tray::MAIN_LABEL {
-                    let handle = window.app_handle();
-                    if handle.tray_by_id(tray::TRAY_ID).is_some() {
-                        api.prevent_close();
-                        let _ = window.hide();
-                    } else {
-                        handle.exit(0);
-                    }
+            let tauri::WindowEvent::CloseRequested { api, .. } = event else {
+                return;
+            };
+            let app = window.app_handle();
+            if window.label() != tray::MAIN_LABEL || app.try_state::<app_rt::Rt>().is_none() {
+                return;
+            }
+            api.prevent_close();
+            if app.tray_by_id(tray::TRAY_ID).is_some() {
+                if let Err(err) = window.hide() {
+                    eprintln!("Tetituts: jendela tidak dapat disembunyikan: {err}");
+                } else {
+                    #[cfg(target_os = "macos")]
+                    let _ = app.set_dock_visibility(false);
                 }
+            } else {
+                let _ = window.minimize();
             }
         });
     // Galat setup (mis. jendela config gagal dibuat): pesan + kode keluar 1, tanpa panik.
@@ -301,13 +314,30 @@ fn main() {
 /// Kode dan pesan Notice bila ikon tray gagal dipasang (khusus desktop).
 const NOTICE_NO_TRAY: &str = "tray";
 const NO_TRAY_MESSAGE: &str =
-    "Ikon tray tidak tersedia; menutup jendela akan keluar dari Tetituts.";
+    "Ikon tray tidak tersedia. Buka kembali Tetituts dari Dock atau taskbar.";
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::{json, Value};
     use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime};
+
+    #[cfg(not(feature = "dev-hooks"))]
+    #[test]
+    fn packaged_ui_contains_main_assets_and_excludes_selftest() {
+        let context = context();
+        let assets = context.assets();
+        for path in ["index.html", "app.js", "style/base.css"] {
+            assert!(
+                assets
+                    .get(&path.into())
+                    .is_some_and(|data| !data.is_empty()),
+                "aset UI kosong atau hilang: {path}"
+            );
+        }
+        assert!(assets.iter().all(|(key, _)| !key.starts_with("/selftest.")));
+        assert!(assets.get(&"indicator.html".into()).is_none());
+    }
 
     /// Runtime tanpa engine: semua `Rt::call` menghasilkan `belum_tersedia`.
     fn idle_rt() -> app_rt::Rt {
@@ -344,7 +374,7 @@ mod tests {
                 cmd: cmd.into(),
                 callback: tauri::ipc::CallbackFn(0),
                 error: tauri::ipc::CallbackFn(1),
-                url: "tauri://localhost".parse().unwrap(),
+                url: webview.url().unwrap(),
                 body: tauri::ipc::InvokeBody::Json(args),
                 headers: Default::default(),
                 invoke_key: tauri::test::INVOKE_KEY.to_string(),
@@ -383,10 +413,10 @@ mod tests {
                 .build()
                 .expect("jendela tiruan")
         };
-        let (overlay, main) = (window(tray::INDICATOR_LABEL), window(tray::MAIN_LABEL));
         let notices = || events.lock().unwrap().clone();
-        let _ = invoke(&overlay, "app_state", json!({}));
-        assert!(notices().is_empty(), "overlay tidak boleh menguras Notice");
+        let _ = invoke(&window("auxiliary"), "app_state", json!({}));
+        assert!(notices().is_empty());
+        let main = window(tray::MAIN_LABEL);
         let _ = invoke(&main, "app_state", json!({}));
         let _ = invoke(&main, "app_state", json!({}));
         let got = notices();
@@ -394,7 +424,7 @@ mod tests {
         assert_eq!(got[0].0, app_rt::EV_NOTICE);
         assert_eq!(got[0].1["type"], "notice");
         assert_eq!(got[0].1["code"], "tray");
-        assert!(got[0].1["message"].as_str().unwrap().contains("keluar"));
+        assert_eq!(got[0].1["message"], NO_TRAY_MESSAGE);
     }
 
     fn not_available() -> Value {
@@ -515,6 +545,8 @@ mod tests {
                 "os_permissions_request",
                 json!({ "which": "accessibility" }),
             ),
+            ("app_reveal_location", json!({})),
+            ("app_relaunch", json!({})),
             ("pairing_open", json!({})),
             ("pairing_close", json!({})),
             ("pair_with", json!({ "endpoint": ip })),
@@ -548,7 +580,10 @@ mod tests {
             ("broadcast_stop", json!({})),
             ("clipboard_send", json!({ "peer": peer })),
             ("clipboard_pause", json!({ "on": true })),
-            ("files_send", json!({ "peer": peer, "paths": ["/tmp/a"] })),
+            (
+                "files_send",
+                json!({ "peer": peer, "paths": [std::env::temp_dir().join("a")] }),
+            ),
             (
                 "transfer_answer",
                 json!({ "offer": "22".repeat(16), "accept": true }),
@@ -565,17 +600,20 @@ mod tests {
             ("settings_get", json!({})),
             (
                 "settings_set",
-                json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::secure_defaults("Uji", 24832, "/tmp/r".into())).unwrap() }),
+                json!({ "settings": serde_json::to_value(tetituts::engine::api::Settings::secure_defaults("Uji", 24832, std::env::temp_dir().join("r"))).unwrap() }),
             ),
             ("pick_receive_dir", json!({})),
         ];
-        assert_eq!(cases.len(), 34);
+        assert_eq!(cases.len(), 36);
         for (cmd, args) in cases {
             if cmd.starts_with("os_permissions_") {
                 continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine
             }
-            if cmd == "pick_receive_dir" {
-                continue; // memanggil dialog native (plugin tidak dipasang di runtime tiruan)
+            if matches!(
+                cmd,
+                "pick_receive_dir" | "app_reveal_location" | "app_relaunch"
+            ) {
+                continue; // memanggil dialog/aksi OS atau AppHandle di luar runtime tiruan
             }
             assert_eq!(call(cmd, args).unwrap_err(), not_available(), "{cmd}");
         }

@@ -2,6 +2,7 @@
 name = "tetituts-platform-ble"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 publish = false
 
 # Paket mandiri (bukan workspace), D-02: inti TANPA fitur `net`.
@@ -12,7 +13,7 @@ path = "src/lib.rs"
 [dependencies]
 tetituts = { path = "../..", default-features = false }
 
-# Dependensi BLE per OS (A-4), dideklarasikan sejak kerangka agar WS-74 tidak mengubah manifest.
+# Dependensi BLE per OS, dideklarasikan sejak kerangka agar WS-74 tidak mengubah manifest.
 # Tambahan setelahnya hanya lewat prosedur perubahan kontrak. Semua Rust murni (tanpa kompiler C).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
