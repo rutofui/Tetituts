@@ -1353,8 +1353,13 @@ impl XferPart {
         known
     }
 
-    pub fn other_active(&self) -> usize {
-        self.mgr.active_non_clipboard()
+    pub fn reserve_clipboard_slot(&mut self, offer: OfferId) -> bool {
+        self.mgr.reserve_clipboard_slot(offer)
+    }
+
+    pub fn release_clipboard_slot(&mut self, cx: &mut HookCtx<'_>, offer: OfferId) {
+        let effects = self.mgr.release_clipboard_slot(cx.now(), offer);
+        self.run(cx, effects);
     }
 
     pub fn available(&self, offer: OfferId) -> bool {

@@ -19,7 +19,7 @@
 //!
 //! Otorisasi selalu terhadap peer koneksi; `origin` hanya tampilan.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -603,6 +603,7 @@ pub struct TransferMgr {
     auto_accept: bool,
     peers: HashMap<DeviceId, PeerEnv>,
     xfers: HashMap<OfferId, Xfer>,
+    clipboard_slots: HashSet<OfferId>,
     terminals: HashMap<(DeviceId, OfferId), (TerminalRecord, Instant)>,
     next_seq: u64,
 }
@@ -617,6 +618,7 @@ impl TransferMgr {
             auto_accept: false,
             peers: HashMap::new(),
             xfers: HashMap::new(),
+            clipboard_slots: HashSet::new(),
             terminals: HashMap::new(),
             next_seq: 0,
         }
@@ -734,7 +736,7 @@ impl TransferMgr {
             .values()
             .filter(|x| x.phase == Phase::Queued)
             .count();
-        let slot = self.active_count() < self.limits.max_concurrent_transfers as usize;
+        let slot = self.has_slot((purpose == Purpose::Clipboard).then_some(offer));
         if !slot && queued >= MAX_QUEUED {
             out.push(notice("transfer_queue_full", "Antrean transfer penuh."));
             return out;
@@ -821,7 +823,7 @@ impl TransferMgr {
             );
             return out;
         }
-        if self.active_count() >= self.limits.max_concurrent_transfers as usize {
+        if !self.has_slot((x.purpose == Purpose::Clipboard).then_some(offer)) {
             self.decline_in(
                 now,
                 offer,
@@ -1610,14 +1612,33 @@ impl TransferMgr {
             .collect()
     }
 
-    /// Jumlah transfer yang menempati slot (batas `max_concurrent_transfers`).
-    pub(crate) fn active_non_clipboard(&self) -> usize {
-        self.xfers
-            .values()
-            .filter(|x| x.counted() && x.purpose != Purpose::Clipboard)
-            .count()
+    pub(crate) fn reserve_clipboard_slot(&mut self, offer: OfferId) -> bool {
+        self.has_slot(None) && self.clipboard_slots.insert(offer)
     }
 
+    pub(crate) fn release_clipboard_slot(&mut self, now: Instant, offer: OfferId) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if self.clipboard_slots.remove(&offer) {
+            self.drain_queue(now, &mut out);
+        }
+        out
+    }
+
+    fn has_slot(&self, own_reservation: Option<OfferId>) -> bool {
+        if own_reservation.is_some_and(|offer| self.clipboard_slots.contains(&offer)) {
+            return true;
+        }
+        // Reservasi sebelum manifest dan selama retry publikasi ikut menempati slot.
+        // Transfer aktif yang sudah memiliki reservasi hanya dihitung sekali.
+        let reserved_only = self
+            .clipboard_slots
+            .iter()
+            .filter(|offer| self.xfers.get(*offer).is_none_or(|x| !x.counted()))
+            .count();
+        self.active_count() + reserved_only < self.limits.max_concurrent_transfers as usize
+    }
+
+    /// Jumlah transfer aktif yang tercatat oleh manajer.
     pub fn active_count(&self) -> usize {
         self.xfers.values().filter(|x| x.counted()).count()
     }
@@ -1709,7 +1730,7 @@ impl TransferMgr {
 
     fn drain_queue(&mut self, now: Instant, out: &mut Vec<Effect>) {
         loop {
-            if self.active_count() >= self.limits.max_concurrent_transfers as usize {
+            if !self.has_slot(None) {
                 return;
             }
             let next = self
@@ -2171,7 +2192,7 @@ impl TransferMgr {
             .values()
             .filter(|x| x.phase == Phase::AwaitUser)
             .count();
-        let full = self.active_count() >= self.limits.max_concurrent_transfers as usize;
+        let full = !self.has_slot((purpose == Purpose::Clipboard).then_some(offer));
         if full
             || (!self.auto_accept && prompts >= MAX_PENDING_PROMPTS)
             || !self.make_room(peer, offer)
@@ -2342,7 +2363,7 @@ impl TransferMgr {
             reject(out, why);
             return;
         }
-        if self.active_count() >= self.limits.max_concurrent_transfers as usize
+        if !self.has_slot((purpose == Purpose::Clipboard).then_some(offer))
             || !self.make_room(peer, offer)
         {
             reject(out, RejectReason::Busy);

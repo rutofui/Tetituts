@@ -110,7 +110,6 @@ pub struct Sharing {
     me: DeviceId,
     files: HashMap<OfferId, Reservation>,
     retired: HashMap<Leg, VecDeque<OfferId>>,
-    slots: usize,
     quota: u64,
     clip: clip::ClipPart,
     xfer: xfer::XferPart,
@@ -130,7 +129,6 @@ impl Sharing {
             me,
             files: HashMap::new(),
             retired: HashMap::new(),
-            slots: cfg.limits.max_concurrent_transfers as usize,
             quota: cfg
                 .limits
                 .cache_quota_bytes
@@ -365,7 +363,7 @@ impl Sharing {
         }
     }
 
-    fn retire(&mut self, offer: OfferId) -> Option<Reservation> {
+    fn retire(&mut self, cx: &mut HookCtx<'_>, offer: OfferId) -> Option<Reservation> {
         let r = self.files.remove(&offer)?;
         for leg in [r.source, r.target].into_iter().flatten() {
             self.remember_terminal(leg, offer);
@@ -373,6 +371,7 @@ impl Sharing {
         if let Owner::Request { key, .. } = r.owner {
             self.clip.cancel_request(key);
         }
+        self.xfer.release_clipboard_slot(cx, offer);
         Some(r)
     }
 
@@ -382,7 +381,7 @@ impl Sharing {
         offer: OfferId,
         reason: &'static str,
     ) -> Vec<ClipReqK2> {
-        let Some(r) = self.retire(offer) else {
+        let Some(r) = self.retire(cx, offer) else {
             return vec![];
         };
         self.xfer.cancel_clip(cx, offer);
@@ -408,10 +407,6 @@ impl Sharing {
         })
     }
 
-    fn has_slot(&self) -> bool {
-        self.files.len() + self.xfer.other_active() < self.slots
-    }
-
     fn reserve_job(
         &mut self,
         cx: &mut HookCtx<'_>,
@@ -430,13 +425,16 @@ impl Sharing {
         ) else {
             return self.clip.fail_start(cx, job.id, "sesi telah berubah");
         };
-        if !self.has_slot() || self.files.contains_key(&offer) || !self.xfer.available(offer) {
+        if self.files.contains_key(&offer)
+            || !self.xfer.available(offer)
+            || !self.xfer.reserve_clipboard_slot(offer)
+        {
             return self.clip.fail_start(cx, job.id, "slot transfer penuh");
         }
         self.files
             .insert(offer, Reservation::new(Owner::Job(job), src, dst, cx.now()));
         let Some(reqs) = self.clip.reserve(cx, job.id, offer) else {
-            self.retire(offer);
+            self.retire(cx, offer);
             return vec![];
         };
         if let Some((p, _)) = dst {
@@ -507,10 +505,10 @@ impl Sharing {
         let allowed = destination != self.me
             && !self.files.contains_key(&offer)
             && !self.was_retired(leg, offer)
-            && self.xfer.available(offer)
-            && self.has_slot();
+            && self.xfer.available(offer);
         if allowed {
-            if let Ok(token) = self.clip.request_token(cx, key, version) {
+            let token = self.clip.request_token(cx, key, version).ok();
+            if let Some(token) = token.filter(|_| self.xfer.reserve_clipboard_slot(offer)) {
                 self.files.insert(
                     offer,
                     Reservation::new(
@@ -726,7 +724,7 @@ impl Sharing {
             .map(|(o, _)| *o)
             .collect();
         for offer in finished {
-            self.retire(offer);
+            self.retire(cx, offer);
         }
         let now = cx.now();
         let mut token = None;
@@ -815,7 +813,7 @@ impl SharingHooks for Sharing {
                     }
                     Some((_, false)) => return,
                     Some((offer, true)) => {
-                        self.retire(offer);
+                        self.retire(cx, offer);
                         reqs.extend(self.clip.on_message_k2(cx, peer, msg));
                     }
                     None => reqs.extend(self.clip.on_message_k2(cx, peer, msg)),
@@ -850,7 +848,7 @@ impl SharingHooks for Sharing {
                     reqs.extend(self.clip.on_message_k2(cx, peer, msg));
                     self.pump(cx, std::mem::take(&mut reqs));
                     if let Some(key) = self.clip.staging_key(peer, leg.1, *offer) {
-                        if !self.has_slot() {
+                        if !self.xfer.reserve_clipboard_slot(*offer) {
                             self.remember_terminal(leg, *offer);
                             let denied = self.clip.file_terminal(
                                 cx,
@@ -1096,6 +1094,109 @@ mod tests {
         let s = Settings::secure_defaults("saya", 1, dir.to_path_buf());
         let cfg = EngineConfig::new("saya", 1, "uji", dir.to_path_buf(), dir.join("cache"));
         Sharing::new([1; 32], &cfg, &s)
+    }
+
+    #[test]
+    fn ws4_k2_clipboard_slot_blocks_drop_until_release() {
+        use crate::proto::{EntryKindWire, EntryWire, Origin};
+
+        let dir = TempDir::new("k2-mixed-slot");
+        let path = dir.path().join("drop.txt");
+        std::fs::write(&path, b"drop").unwrap();
+        let settings = Settings::secure_defaults("saya", 1, dir.path().to_path_buf());
+        let mut cfg = EngineConfig::new(
+            "saya",
+            1,
+            "uji",
+            dir.path().to_path_buf(),
+            dir.path().join("cache"),
+        );
+        cfg.limits.max_concurrent_transfers = 1;
+        let mut s = Sharing::new([1; 32], &cfg, &settings);
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        h.peers.get_mut(&P).unwrap().perms.control = true;
+        let offer = [41; 16];
+        let origin = Origin {
+            id: P,
+            name: "Hub".into(),
+        };
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::ClipOffer {
+                version: 1,
+                origin: origin.clone(),
+                explicit: true,
+                payload: ClipPayload::Files { offer },
+            },
+        );
+        assert!(s.files.contains_key(&offer));
+        s.on_command(
+            &mut HookCtx::new(&mut h),
+            &EngineCommand::SendFiles {
+                peer: P,
+                paths: vec![path],
+            },
+        );
+        let destination = s.me;
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::TransferOffer {
+                offer,
+                origin,
+                destination,
+                purpose: Purpose::Clipboard,
+                entries: vec![EntryWire {
+                    path: "clip.txt".into(),
+                    kind: EntryKindWire::File,
+                    size: 1,
+                }],
+                hashes: vec![[0; 32]],
+            },
+        );
+        for job in h.drain_jobs() {
+            s.on_job(&mut HookCtx::new(&mut h), job);
+        }
+        assert!(
+            h.sent.iter().any(|(_, msg)| matches!(msg,
+                Message::TransferAnswer { offer: id, accept: true, .. } if *id == offer
+            )),
+            "clipboard keeps its reserved slot"
+        );
+        assert!(
+            !h.sent.iter().any(|(_, msg)| matches!(
+                msg,
+                Message::TransferOffer {
+                    purpose: Purpose::Drop,
+                    ..
+                }
+            )),
+            "Drop waits in the existing queue"
+        );
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::TransferCancel {
+                offer,
+                why: CancelReason::User,
+            },
+        );
+        assert!(!s.files.contains_key(&offer));
+        for job in h.drain_jobs() {
+            s.on_job(&mut HookCtx::new(&mut h), job);
+        }
+        assert!(
+            h.sent.iter().any(|(_, msg)| matches!(
+                msg,
+                Message::TransferOffer {
+                    purpose: Purpose::Drop,
+                    ..
+                }
+            )),
+            "queued Drop resumes after the clipboard is cancelled"
+        );
     }
 
     #[test]
