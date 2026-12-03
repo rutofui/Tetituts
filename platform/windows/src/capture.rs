@@ -15,7 +15,7 @@
 //! - `Suppress`: event non-`TAG` ditelan (nilai kembali 1). Kursor dijangkarkan di pusat monitor di
 //!   bawah kursor (`SetCursorPos`) dan disembunyikan; delta = `pt` hook - jangkar, karena event gerak
 //!   ditelan. Raw Input memberi delta fisik bila tersedia, dengan delta hook sebagai cadangan.
-//!   Posisi kursor diperiksa dan dikembalikan ke jangkar pada setiap tick (25 ms).
+//!   Tiap tick (25 ms) memeriksa posisi. Galat baca atau drift mengakhiri Suppress.
 //! - Event hasil injeksi sendiri (`dwExtraInfo == inject::TAG`) selalu lolos dan tak dilaporkan.
 //!   Event injeksi proses lain (`LLKHF_INJECTED`/`LLMHF_INJECTED`) diperlakukan sebagai input biasa
 //!   (kecocokan-port.md hanya menetapkan pengecualian `TAG`).
@@ -89,7 +89,7 @@ const TICK_MS: u32 = 25;
 const SLOW_CHECK: Duration = Duration::from_millis(250);
 const MONITOR_REFRESH: Duration = Duration::from_secs(1);
 /// Batas tunggu jawaban utas capture untuk `set_mode`.
-const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const ACK_TIMEOUT: Duration = Duration::from_millis(1800);
 /// VK modifier menurut urutan HID `0xe0..=0xe7`: LCtrl, LShift, LAlt, LWin, RCtrl, RShift, RAlt, RWin.
 const MOD_VKS: [i32; 8] = [0xa2, 0xa0, 0xa4, 0x5b, 0xa3, 0xa1, 0xa5, 0x5c];
 
@@ -415,24 +415,80 @@ struct Engine {
     last_slow: Instant,
 }
 
+/// `GetAsyncKeyState` untuk tombol mouse & tuts keyboard standar yang valid (hindari VK IME/OEM/VK_PACKET palsu).
+fn physical_held() -> bool {
+    let held = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
+    let mouse_held = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().any(held);
+    let key_held = (0x08..=0xDF_i32)
+        .filter(|&vk| {
+            matches!(
+                vk,
+                0x08 | 0x09
+                    | 0x0D
+                    | 0x10..=0x13
+                    | 0x1B
+                    | 0x20..=0x2F
+                    | 0x30..=0x39
+                    | 0x41..=0x5D
+                    | 0x60..=0x87
+                    | 0xA0..=0xA5
+                    | 0xBA..=0xC0
+                    | 0xDB..=0xDF
+            )
+        })
+        .any(held);
+    mouse_held || key_held || held(0xE2)
+}
+
 impl Engine {
     fn enter_suppress(&mut self) -> io::Result<()> {
-        if ctx(|c| c.core.mode())? == CaptureMode::Suppress {
-            return Ok(());
+        if let Some(anchor) = ctx(|c| c.core.suppress_anchor())? {
+            if cursor::position_physical().ok() == Some(anchor) {
+                return Ok(());
+            }
+            ctx(|c| c.core.demote(Demote::Watchdog, Instant::now()))?;
+            self.enter_observe(None)?;
+            return Err(io::Error::other("jangkar fisik hilang"));
         }
-        let monitors = ctx(|c| c.core.monitors().to_vec()).unwrap_or_default();
+        let held = physical_held();
+        if !ctx(|c| c.core.can_suppress(held))? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "input masih tertahan",
+            ));
+        }
+        let monitors = ctx(|c| c.core.monitors().to_vec())?;
         let pos = cursor::position_physical()?;
         let desired = center_of(&monitors, pos).unwrap_or(pos);
         let mut guard = CursorGuard::freeze()?;
         let _ = guard.hide(); // kosmetik (R-8): kegagalan menyembunyikan tidak fatal
-        let anchor = cursor::warp_physical_verified(desired.0, desired.1).unwrap_or(pos);
+        let anchor = match cursor::warp_physical_verified(desired.0, desired.1) {
+            Ok(anchor) => anchor,
+            Err(e) => {
+                let _ = cursor::warp_physical(pos.0, pos.1);
+                return Err(e);
+            }
+        };
         let mask = held_mods_mask();
-        ctx(|c| {
+        let held = physical_held();
+        let entered = ctx(|c| {
             c.core.seed_mods(mask);
+            if !c.core.can_suppress(held) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "input masih tertahan",
+                ));
+            }
             c.core.enter_suppress(Instant::now(), anchor);
             c.core.set_entry_origin(pos);
             c.cursor = Some(guard);
+            Ok(())
         })
+        .and_then(|result| result);
+        if entered.is_err() {
+            let _ = cursor::warp_physical(pos.0, pos.1);
+        }
+        entered
     }
 
     fn enter_observe(&mut self, at: Option<(i32, i32)>) -> io::Result<()> {
@@ -482,11 +538,9 @@ impl Engine {
                 }
             }
         }
-        let _ = ctx(|c| {
-            if c.core.take_restore() {
-                c.cursor.take();
-            }
-        });
+        if ctx(|c| c.core.take_restore()).unwrap_or(false) {
+            let _ = self.enter_observe(None);
+        }
     }
 
     /// `WM_TIMER`. `false` = sumber berhenti (konsumen hilang atau hook tak bisa dipasang ulang).
@@ -498,9 +552,6 @@ impl Engine {
         let now = Instant::now();
         let Ok((gone, anchor)) = ctx(|c| {
             c.core.tick(now);
-            if c.core.take_restore() {
-                c.cursor.take();
-            }
             (c.core.consumer_gone(), c.core.suppress_anchor())
         }) else {
             return true;
@@ -508,10 +559,13 @@ impl Engine {
         if gone {
             return false;
         }
-        if let Some((x, y)) = anchor {
-            if cursor::position_physical().is_ok_and(|p| p != (x, y)) {
-                let _ = cursor::warp_physical(x, y); // atur ulang hanya bila kursor benar-benar bergeser
+        if let Some(at) = anchor {
+            if cursor::position_physical().ok() != Some(at) {
+                let _ = ctx(|c| c.core.demote(Demote::Watchdog, now));
             }
+        }
+        if ctx(|c| c.core.take_restore()).unwrap_or(false) {
+            let _ = self.enter_observe(None);
         }
         if now.saturating_duration_since(self.last_slow) >= SLOW_CHECK {
             self.last_slow = now;
@@ -540,15 +594,13 @@ impl Engine {
         if !stalled {
             return true;
         }
+        if ctx(|c| c.core.demote(Demote::TapTimeout, now)).unwrap_or(false) {
+            let _ = self.enter_observe(None);
+        }
         if Self::foreground_is_elevated() {
             let _ = ctx(|c| c.last_hook = input);
             return true;
         }
-        let _ = ctx(|c| {
-            c.core.demote(Demote::TapTimeout, now);
-            c.core.take_restore();
-            c.cursor.take();
-        });
         self.hooks = None; // lepas yang lama (jika masih ada) sebelum memasang ulang
         match Hooks::install() {
             Ok(h) => {
@@ -663,8 +715,8 @@ fn run(
     drop(_raw);
     drop(mon_watcher);
     // Input lokal kembali SEBELUM apa pun: hook dilepas, kursor dipulihkan.
+    let _ = engine.enter_observe(None);
     engine.hooks = None;
-    let _ = ctx(|c| c.cursor.take());
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if lost {
         for _ in 0..20 {
@@ -836,6 +888,15 @@ impl Drop for Control {
 }
 
 impl CaptureControl for Control {
+    fn suppress_started_at(&self) -> Option<Instant> {
+        let start = lock(&self.state).suppress_since;
+        if self.finished.load(Ordering::Acquire) {
+            None
+        } else {
+            start
+        }
+    }
+
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
         self.command(mode, None)
     }
@@ -855,29 +916,8 @@ impl CaptureControl for Control {
         self.warp_cmd(x, y)
     }
 
-    /// `GetAsyncKeyState` untuk tombol mouse & tuts keyboard standar yang valid (hindari VK IME/OEM/VK_PACKET palsu).
     fn any_held(&self) -> io::Result<bool> {
-        let held = |vk: i32| unsafe { GetAsyncKeyState(vk) } < 0;
-        let mouse_held = [0x01, 0x02, 0x04, 0x05, 0x06].into_iter().any(held);
-        let key_held = (0x08..=0xDF_i32)
-            .filter(|&vk| {
-                matches!(
-                    vk,
-                    0x08 | 0x09
-                        | 0x0D
-                        | 0x10..=0x13
-                        | 0x1B
-                        | 0x20..=0x2F
-                        | 0x30..=0x39
-                        | 0x41..=0x5D
-                        | 0x60..=0x87
-                        | 0xA0..=0xA5
-                        | 0xBA..=0xC0
-                        | 0xDB..=0xDF
-                )
-            })
-            .any(held);
-        Ok(mouse_held || key_held || held(0xE2))
+        Ok(physical_held())
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {

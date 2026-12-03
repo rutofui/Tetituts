@@ -263,19 +263,13 @@ fn apply(state: &Mutex<State>, conn: &Connection, event: EiEvent) -> bool {
     let mut g = lock(state);
     match event {
         EiEvent::SeatAdded(e) => {
-            let caps: Vec<DeviceCapability> = [
+            e.seat.bind_capabilities(&[
                 DeviceCapability::Pointer,
                 DeviceCapability::PointerAbsolute,
                 DeviceCapability::Button,
                 DeviceCapability::Scroll,
                 DeviceCapability::Keyboard,
-            ]
-            .into_iter()
-            .filter(|c| e.seat.has_capability(*c))
-            .collect();
-            if !caps.is_empty() {
-                e.seat.bind_capabilities(&caps);
-            }
+            ]);
         }
         EiEvent::DeviceAdded(e) => {
             g.descs.push(describe(&e.device));

@@ -42,7 +42,7 @@
 use crate::cursor::{self, CursorGuard};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +81,6 @@ extern "C" {
     fn CGEventGetLocation(event: Ref) -> Point;
     fn CGEventTapEnable(tap: Ref, enable: bool);
     fn CGEventTapIsEnabled(tap: Ref) -> bool;
-    fn CGWarpMouseCursorPosition(point: Point) -> i32;
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
@@ -170,9 +169,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 // ------------------------------------------------------------ mesin mode (murni)
-
-/// Lama maksimum penelanan auto-repeat/Up tuts chord sesudah chord terdeteksi.
-const CHORD_TAIL: Duration = Duration::from_secs(3);
 
 /// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
 const OVERFLOW_AFTER: Duration = Duration::from_millis(250);
@@ -420,8 +416,6 @@ fn clamp_i32(v: i64) -> i32 {
 struct Decoder {
     /// Tuts chord yang sedang ditelan sampai `Up`-nya.
     swallow: Option<u16>,
-    /// Batas waktu penelanan sesudah chord (hanya saat tap ekor); `None` dalam `Suppress`.
-    swallow_until: Option<Instant>,
     /// Sisa scroll kontinu (sumbu x, y) yang belum menjadi 1/120 takik utuh.
     scroll_rem: (i64, i64),
     /// Sisa pecahan delta gerak (sumbu x, y) yang belum menjadi satu titik utuh.
@@ -452,45 +446,14 @@ impl Decoder {
         )
     }
 
-    fn end_swallow(&mut self) {
-        self.swallow = None;
-        self.swallow_until = None;
-    }
-
-    /// Mulai penelanan ekor chord sampai `Up` tuts atau `until`. Perlu `swallow` terisi.
-    fn begin_tail(&mut self, until: Instant) {
-        self.swallow_until = self.swallow.map(|_| until);
-    }
-
-    /// Ekor chord masih berlaku pada `now`.
-    fn tail_active(&self, now: Instant) -> bool {
-        self.swallow.is_some() && self.swallow_until.is_some_and(|d| now < d)
-    }
-
-    /// Keputusan tap ekor untuk event tuts (kind 10/11) di luar `Suppress`: telan auto-repeat
-    /// dan `Up` tuts chord (Up mengakhiri penelanan); tuts lain dan sesudah batas lewat.
-    fn tail_swallows(&mut self, kind: u32, keycode: i64, now: Instant) -> bool {
-        let Some(chord_key) = self.swallow else {
-            return false;
-        };
-        if self.swallow_until.is_some_and(|d| now >= d) {
-            self.end_swallow();
-            return false;
-        }
-        if keymap::usage_for(keycode) != Some(chord_key) {
-            return false;
-        }
-        if kind == 11 {
-            self.end_swallow();
-        }
-        true
-    }
-
     /// `suppress`: tap aktif. Tuts biasa hanya dilihat dalam `Suppress`; `Pointer` hanya
     /// dalam `Observe` (kursor beku dalam `Suppress`, posisinya tak bermakna).
     fn decode(&mut self, chord: &Chord, suppress: bool, raw: &Raw, out: &mut dyn FnMut(Out)) {
         match raw.kind {
             10 | 11 if !suppress => {}
+            10 | 11 if keymap::usage_for(raw.keycode).is_some_and(keymap::is_modifier) => {
+                self.flags_changed(raw, out);
+            }
             10 => {
                 // Auto-repeat tidak diteruskan: pengulangan di tujuan dikelola sisi sana.
                 let Some(usage) = keymap::usage_for(raw.keycode) else {
@@ -512,7 +475,7 @@ impl Decoder {
                     return;
                 };
                 if self.swallow == Some(usage) {
-                    self.end_swallow();
+                    self.swallow = None;
                     return;
                 }
                 out(Out::Input(Input::Up(Ctl::Key(usage))));
@@ -577,7 +540,29 @@ impl Decoder {
     /// Tuts yang menjadi sebab event dilaporkan lebih dulu. CapsLock/Fn tak dipetakan.
     fn flags_changed(&mut self, raw: &Raw, out: &mut dyn FnMut(Out)) {
         let mods = keymap::MODIFIERS;
-        let first = if raw.kind == 12 {
+        let (first, reported) = self.modifier_bits(raw);
+        let order = first
+            .into_iter()
+            .chain((0..mods.len()).filter(|&i| Some(i) != first));
+        for i in order {
+            let (_, bit) = mods[i];
+            let now_down = reported & bit != 0;
+            if now_down == (self.held_mods & bit != 0) {
+                continue;
+            }
+            self.held_mods ^= bit;
+            let usage = 0xe0 + i as u16;
+            out(Out::Input(if now_down {
+                Input::Down(Ctl::Key(usage))
+            } else {
+                Input::Up(Ctl::Key(usage))
+            }));
+        }
+    }
+
+    fn modifier_bits(&self, raw: &Raw) -> (Option<usize>, u64) {
+        let mods = keymap::MODIFIERS;
+        let first = if matches!(raw.kind, 10..=12) {
             keymap::usage_for(raw.keycode)
                 .filter(|&usage| keymap::is_modifier(usage))
                 .map(|usage| usize::from(usage - 0xe0))
@@ -602,23 +587,24 @@ impl Decoder {
                 reported |= inferred;
             }
         }
-        let order = first
-            .into_iter()
-            .chain((0..mods.len()).filter(|&i| Some(i) != first));
-        for i in order {
-            let (_, bit) = mods[i];
-            let now_down = reported & bit != 0;
-            if now_down == (self.held_mods & bit != 0) {
-                continue;
+        if let Some(i) = first {
+            let (group, bit) = mods[i];
+            if matches!(raw.kind, 10 | 11) {
+                let sides = bit | mods[i ^ 4].1;
+                if raw.flags & sides == 0 {
+                    reported &= !sides;
+                    if raw.flags & group != 0 {
+                        reported |= self.held_mods & sides;
+                    }
+                }
+                if raw.kind == 10 {
+                    reported |= bit;
+                } else {
+                    reported &= !bit;
+                }
             }
-            self.held_mods ^= bit;
-            let usage = 0xe0 + i as u16;
-            out(Out::Input(if now_down {
-                Input::Down(Ctl::Key(usage))
-            } else {
-                Input::Up(Ctl::Key(usage))
-            }));
         }
+        (first, reported)
     }
 }
 
@@ -788,7 +774,7 @@ impl Pump {
 struct Shared {
     state: Mutex<ChordState>,
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
-    mode: Mutex<CaptureMode>,
+    suppress_since: Mutex<Option<Instant>>,
     cancel: AtomicBool,
     /// CFRunLoop milik utas capture agar `shutdown`/`set_mode` bisa membangunkannya seketika.
     runloop: Mutex<Option<usize>>,
@@ -798,7 +784,7 @@ impl Shared {
     fn new() -> Arc<Shared> {
         Arc::new(Shared {
             state: Mutex::new(ChordState::new()),
-            mode: Mutex::new(CaptureMode::Observe),
+            suppress_since: Mutex::new(None),
             cancel: AtomicBool::new(false),
             runloop: Mutex::new(None),
         })
@@ -811,12 +797,178 @@ impl Shared {
     }
 }
 
+/// Kode tuts dan nomor tombol Quartz memakai ruang penomoran berbeda.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Physical {
+    Key(i64),
+    Button(i64),
+}
+
+impl Physical {
+    fn held(&self) -> bool {
+        const HID_SYSTEM_STATE: i32 = 1;
+        match *self {
+            Self::Key(k) => u16::try_from(k)
+                .is_ok_and(|k| unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, k) }),
+            Self::Button(b) => u32::try_from(b)
+                .is_ok_and(|b| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, b) }),
+        }
+    }
+}
+
+fn edge(raw: &Raw, decoder: &Decoder) -> Option<(Physical, bool)> {
+    match raw.kind {
+        10 | 11 => Some((Physical::Key(raw.keycode), raw.kind == 10)),
+        12 => {
+            let (side, bits) = decoder.modifier_bits(raw);
+            Some((
+                Physical::Key(raw.keycode),
+                bits & keymap::MODIFIERS[side?].1 != 0,
+            ))
+        }
+        1..=4 | 25 | 26 => {
+            let button = match raw.kind {
+                1 | 2 => 0,
+                3 | 4 => 1,
+                _ => raw.button_number,
+            };
+            Some((Physical::Button(button), matches!(raw.kind, 1 | 3 | 25)))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+struct Owners {
+    local: BTreeSet<Physical>,
+    remote: BTreeSet<Physical>,
+}
+
+impl Owners {
+    // Saat Observe, snapshot HID mencakup tuts biasa dan input sebelum tap dipasang.
+    fn remote_event(&mut self, raw: &Raw, decoder: &Decoder, suppress: bool) -> bool {
+        let Some((control, down)) = edge(raw, decoder) else {
+            return suppress;
+        };
+        if !down {
+            self.local.remove(&control);
+            return self.remote.remove(&control);
+        }
+        // Down fisik baru (bukan repeat) juga memulihkan ekor yang kehilangan
+        // Up ketika OS sempat mematikan tap.
+        if !suppress && (raw.kind == 10 && raw.autorepeat == 0 || matches!(raw.kind, 1 | 3 | 25)) {
+            self.remote.remove(&control);
+        }
+        if self.remote.contains(&control) {
+            return true;
+        }
+        if self.local.contains(&control) || raw.autorepeat != 0 && raw.kind == 10 {
+            return false;
+        }
+        if suppress {
+            self.remote.insert(control);
+        } else if OBSERVE_KINDS.contains(&raw.kind) {
+            self.local.insert(control);
+        }
+        suppress
+    }
+
+    /// Keputusan yang sama dipakai untuk filter tap dan pengiriman ke pump.
+    fn route(
+        &mut self,
+        raw: &Raw,
+        decoder: &mut Decoder,
+        chord: &Chord,
+        suppress: bool,
+        mut emit: impl FnMut(Out),
+    ) -> bool {
+        let remote = self.remote_event(raw, decoder, suppress);
+        if suppress != remote {
+            if remote
+                && matches!(raw.kind, 10..=12)
+                && keymap::usage_for(raw.keycode).is_some_and(keymap::is_modifier)
+            {
+                decoder.flags_changed(raw, &mut |_| {});
+            }
+            return remote;
+        }
+        let before = decoder.held_mods;
+        decoder.decode(chord, suppress, raw, &mut emit);
+        // Flags pada huruf dapat mengungkap modifier yang flagsChanged-nya terlewat.
+        if suppress && before != decoder.held_mods {
+            for (i, (_, bit)) in keymap::MODIFIERS.iter().enumerate() {
+                if (before ^ decoder.held_mods) & bit == 0 {
+                    continue;
+                }
+                let key = Physical::Key(i64::from(keymap::keycode(0xe0 + i as u16).unwrap()));
+                if decoder.held_mods & bit != 0 {
+                    self.remote.insert(key);
+                } else {
+                    self.remote.remove(&key);
+                }
+            }
+        }
+        remote
+    }
+
+    fn allow_suppress(&self, physical_held: bool) -> io::Result<()> {
+        if physical_held || !self.local.is_empty() || !self.remote.is_empty() {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "input fisik masih tertahan",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn physical_held() -> bool {
+    (0..=127)
+        .filter(|&k| k != 57)
+        .any(|k| Physical::Key(k).held())
+        || (0..32).any(|b| Physical::Button(b).held())
+}
+
+fn check_anchor(anchor: (f64, f64), actual: io::Result<(f64, f64)>) -> io::Result<()> {
+    let actual = actual?;
+    if anchor.0.is_finite() && anchor.1.is_finite() && actual == anchor {
+        Ok(())
+    } else {
+        Err(io::Error::other("kursor meninggalkan jangkar"))
+    }
+}
+
+fn warp_without_pause(x: f64, y: f64) -> io::Result<()> {
+    unsafe { CGSetLocalEventsSuppressionInterval(0.0) };
+    cursor::warp_cursor(x, y)
+}
+
+fn park_at(
+    anchor: (f64, f64),
+    warp: impl FnOnce(f64, f64) -> io::Result<()>,
+    read: impl FnOnce() -> io::Result<(f64, f64)>,
+) -> io::Result<()> {
+    warp(anchor.0, anchor.1)?;
+    check_anchor(anchor, read())
+}
+
+fn verify_anchor(anchor: (f64, f64)) -> io::Result<()> {
+    check_anchor(anchor, cursor::position())
+}
+
+fn foreground() -> bool {
+    objc2_app_kit::NSRunningApplication::currentApplication().isActive()
+}
+
 /// Keadaan callback; dimiliki pointer mentah oleh `Engine` dan hanya disentuh utas capture
 /// (callback berjalan di dalam `CFRunLoopRunInMode` utas yang sama).
 struct Cb {
     shared: Arc<Shared>,
     pump: Pump,
     decoder: Decoder,
+    owners: Owners,
+    anchor: Option<(f64, f64)>,
     /// Tap yang sedang berlaku (untuk mengaktifkan ulang dalam `Observe`).
     tap: Ref,
     /// Tap yang berlaku adalah tap aktif.
@@ -835,8 +987,13 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
         // Tap dimatikan sistem (timeout/input pengguna). Dalam Suppress: jangan nyalakan
         // lagi, minta turun ke Observe. Dalam Observe: nyalakan lagi.
         match tap_disabled_action(cb.suppress) {
-            TapAction::Reenable => unsafe { CGEventTapEnable(cb.tap, true) },
+            TapAction::Reenable => {
+                cb.owners.local.retain(Physical::held);
+                cb.owners.remote.retain(Physical::held);
+                unsafe { CGEventTapEnable(cb.tap, true) };
+            }
             TapAction::Demote => {
+                *lock(&cb.shared.suppress_since) = None;
                 cb.pending.get_or_insert(Demote::TapTimeout);
                 unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
             }
@@ -859,34 +1016,32 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     ) else {
         return event;
     };
-    if !cb.suppress && matches!(kind, 10 | 11) {
-        // Tap ekor chord: hanya auto-repeat/Up tuts chord ditelan, sisanya lewat.
-        return if cb.decoder.tail_swallows(kind, raw.keycode, at) {
-            std::ptr::null_mut()
-        } else {
-            event
-        };
+    if let Some(anchor) = cb.anchor {
+        if cb.pending.is_none() && (!foreground() || verify_anchor(anchor).is_err()) {
+            *lock(&cb.shared.suppress_since) = None;
+            cb.pending = Some(Demote::Watchdog);
+            unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+        }
     }
-    let Cb {
-        shared,
-        pump,
-        decoder,
-        suppress,
-        pending,
-        ..
-    } = cb;
-    let suppress = *suppress;
-    {
-        let state = lock(&shared.state);
-        decoder.decode(&state.chord, suppress, &raw, &mut |o| match o {
-            Out::Chord => {
-                pending.get_or_insert(Demote::Chord);
-                unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+    let pending_before = cb.pending.is_some();
+    let suppress = cb.suppress && !pending_before;
+    let chord = lock(&cb.shared.state);
+    let remote = cb
+        .owners
+        .route(&raw, &mut cb.decoder, &chord.chord, suppress, |o| {
+            if pending_before {
+                return;
             }
-            o => pump.out(o, at),
+            match o {
+                Out::Chord => {
+                    *lock(&cb.shared.suppress_since) = None;
+                    cb.pending.get_or_insert(Demote::Chord);
+                    unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+                }
+                o => cb.pump.out(o, at),
+            }
         });
-    }
-    if suppress {
+    if remote {
         std::ptr::null_mut() // event lokal dijatuhkan
     } else {
         event
@@ -899,12 +1054,13 @@ struct Tap {
     port: Ref,
     source: Ref,
     runloop: Ref,
+    location: u32,
 }
 
 impl Tap {
     /// `active`: tap aktif (menjatuhkan event) + keyboard penuh; selain itu listen-only
     /// tanpa keyboard. Tap ekor chord juga `active` tetapi dengan `Cb.suppress` salah,
-    /// sehingga hanya `Decoder::tail_swallows` yang menjatuhkan event. Belum mengubah `Cb` (lihat `Engine::swap`).
+    /// sehingga hanya ekor input milik remote yang ditelan. Belum mengubah `Cb` (lihat `Engine::swap`).
     fn install(cb: *mut Cb, active: bool) -> io::Result<Tap> {
         let kinds: &[u32] = if active {
             &SUPPRESS_KINDS
@@ -920,13 +1076,15 @@ impl Tap {
             let create = |location| {
                 CGEventTapCreate(location, 0, u32::from(!active), mask, callback, cb.cast())
             };
+            let mut location = HID_TAP;
             let mut port = if active {
                 create(HID_TAP)
             } else {
                 std::ptr::null_mut()
             };
             if port.is_null() {
-                port = create(SESSION_TAP);
+                location = SESSION_TAP;
+                port = create(location);
             }
             if port.is_null() {
                 return Err(io::Error::new(
@@ -947,6 +1105,7 @@ impl Tap {
                 port,
                 source,
                 runloop,
+                location,
             })
         }
     }
@@ -971,7 +1130,8 @@ impl Drop for Tap {
 /// Perintah ke utas capture untuk mengganti mode atau posisi parkir.
 enum Cmd {
     Mode(CaptureMode, mpsc::Sender<io::Result<()>>),
-    Park(i32, i32),
+    Park(i32, i32, mpsc::Sender<io::Result<()>>),
+    Release((f64, f64), mpsc::Sender<io::Result<()>>),
 }
 
 enum Outcome {
@@ -988,9 +1148,9 @@ struct Engine {
     cb: *mut Cb,
     tap: Option<Tap>,
     cursor: Option<CursorGuard>,
-    cursor_anchor: Option<(f64, f64)>,
+    origin: Option<(f64, f64)>,
     machine: Machine,
-    /// Tap yang berlaku adalah tap ekor chord (aktif, menelan tuts chord saja).
+    /// Tap aktif yang masih menunggu Up milik remote di Observe.
     tail: bool,
 }
 
@@ -1009,75 +1169,116 @@ impl Engine {
     }
 
     fn sync_mode(&self) {
-        *lock(&self.shared.mode) = self.machine.mode();
+        *lock(&self.shared.suppress_since) = self.machine.since;
+    }
+
+    fn restore_cursor(&mut self) -> io::Result<()> {
+        *lock(&self.shared.suppress_since) = None;
+        self.cursor.take();
+        self.cb().anchor = None;
+        if let Some(at) = self.origin.take() {
+            // Saat park belum menggeser posisi, lepas asosiasi saja sudah cukup.
+            if verify_anchor(at).is_err() {
+                park_at(at, warp_without_pause, cursor::position)?;
+            }
+        }
+        Ok(())
     }
 
     /// Input lokal kembali: kursor diasosiasikan DULU (H6), lalu tap aktif dilepas.
     /// Tidak memasang tap pengganti.
-    fn restore_local(&mut self) {
-        self.cursor.take();
-        self.cursor_anchor = None;
+    fn restore_local(&mut self) -> io::Result<()> {
+        let restored = self.restore_cursor();
         self.tap.take();
         self.tail = false;
         let cb = self.cb();
         cb.suppress = false;
-        cb.decoder.end_swallow();
+        cb.decoder.swallow = None;
         cb.decoder.scroll_rem = (0, 0);
+        restored
     }
 
-    /// Sesudah chord: pertahankan penelanan auto-repeat/Up tuts chord lewat tap ekor
-    /// sampai `Up` terlihat atau `CHORD_TAIL` lewat. Gagal-terbuka: bila tap ekor tak bisa
-    /// dipasang, jatuh ke `Observe` biasa.
-    fn restore_tail(&mut self, now: Instant) -> io::Result<()> {
-        let key = self.cb().decoder.swallow;
-        self.restore_local();
-        let Some(key) = key else {
-            return self.restore_observe();
-        };
-        match Tap::install(self.cb, true) {
-            Ok(tap) => {
-                let cb = self.cb();
-                cb.decoder.swallow = Some(key);
-                cb.decoder.begin_tail(now + CHORD_TAIL);
-                self.swap(tap, false);
-                self.tail = true;
-                Ok(())
-            }
-            Err(_) => self.restore_observe(),
-        }
-    }
-
-    /// `restore_local` + tap `Observe`. Galat = tap tak bisa dipasang (izin hilang).
     fn restore_observe(&mut self) -> io::Result<()> {
-        self.restore_local();
+        // Pertahankan tap aktif sampai semua Up remote tertelan, tanpa celah antar-tap.
+        if !self.cb().owners.remote.is_empty() {
+            let restored = self.restore_cursor();
+            let cb = self.cb();
+            cb.suppress = false;
+            cb.decoder.swallow = None;
+            cb.decoder.scroll_rem = (0, 0);
+            if !self.tap.as_ref().is_some_and(Tap::enabled) {
+                // Tap OS putus. Hanya tunggu tombol yang secara fisik masih tertahan.
+                self.cb().owners.remote.retain(|key| key.held());
+                if !self.cb().owners.remote.is_empty() {
+                    let tap = Tap::install(self.cb, true)?;
+                    self.swap(tap, false);
+                }
+            }
+            self.tail = true;
+            return restored;
+        }
+        let restored = self.restore_local();
+        self.cb().owners.local.retain(Physical::held);
         let tap = Tap::install(self.cb, false)?;
         self.swap(tap, false);
+        restored
+    }
+
+    fn verify_hold(&mut self) -> io::Result<()> {
+        if !foreground() || !self.tap.as_ref().is_some_and(Tap::enabled) {
+            return Err(io::Error::other("tap atau disosiasi kursor tidak tersedia"));
+        }
+        verify_anchor(
+            self.cb()
+                .anchor
+                .ok_or_else(|| io::Error::other("jangkar tidak aktif"))?,
+        )
+    }
+
+    fn park(&mut self, x: i32, y: i32) -> io::Result<()> {
+        self.verify_hold()?;
+        let anchor = (f64::from(x), f64::from(y));
+        park_at(anchor, warp_without_pause, cursor::position)?;
+        self.cb().anchor = Some(anchor);
         Ok(())
     }
 
-    fn enter_suppress(&mut self, now: Instant) -> io::Result<()> {
+    fn enter_suppress(&mut self) -> io::Result<()> {
         if self.machine.mode() == CaptureMode::Suppress {
-            return Ok(());
+            return self.verify_hold();
         }
         check_suppress(
             secure_input_enabled(),
             accessibility_trusted(),
             can_listen(),
         )?;
-        let anchor = cursor::position()?;
+        if !foreground() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "disosiasi latar belum terverifikasi",
+            ));
+        }
         let tap = Tap::install(self.cb, true)?;
-        let cursor = CursorGuard::freeze().ok();
-        // Quartz bisa mengabaikan disosiasi kursor aplikasi latar. Jaga posisi aslinya
-        // lewat warp tanpa membuat event baru, dengan delta fisik tetap mengalir ke tujuan.
-        unsafe { CGSetLocalEventsSuppressionInterval(0.0) };
+        if !tap.enabled() {
+            return Err(io::Error::other("tap aktif tidak menyala"));
+        }
+        let anchor = cursor::position()?;
+        let cursor = CursorGuard::freeze().map_err(|e| {
+            io::Error::new(e.kind(), format!("tap {} di {anchor:?}: {e}", tap.location))
+        })?;
+        verify_anchor(anchor)?;
+        self.cb().owners.allow_suppress(physical_held())?;
+        eprintln!(
+            "capture macOS: tap={}, disosiasi aktif, jangkar={anchor:?}",
+            tap.location
+        );
         self.swap(tap, true);
         self.tail = false;
-        self.cursor = cursor;
-        self.cursor_anchor = Some(anchor);
-        let cb = self.cb();
-        cb.decoder.end_swallow();
-        cb.decoder.scroll_rem = (0, 0);
-        self.machine.set_suppress(now);
+        self.cursor = Some(cursor);
+        self.origin = Some(anchor);
+        self.cb().anchor = Some(anchor);
+        self.cb().decoder = Decoder::default();
+        self.machine.set_suppress(Instant::now());
         self.sync_mode();
         Ok(())
     }
@@ -1097,11 +1298,7 @@ impl Engine {
         let Some(event) = self.machine.demote(why) else {
             return true;
         };
-        let restored = if why == Demote::Chord {
-            self.restore_tail(Instant::now())
-        } else {
-            self.restore_observe()
-        };
+        let restored = self.restore_observe();
         self.sync_mode();
         self.cb().pump.essential(event);
         if restored.is_err() {
@@ -1119,7 +1316,7 @@ impl Engine {
         let accessibility = mode == CaptureMode::Observe || accessibility_trusted();
         if permission_lost(mode, can_listen(), accessibility) {
             self.machine.set_observe();
-            self.restore_local();
+            let _ = self.restore_local();
             self.sync_mode();
             self.cb()
                 .pump
@@ -1151,8 +1348,8 @@ impl Engine {
                     return Outcome::Lost;
                 }
             }
-            if self.tail && !self.cb().decoder.tail_active(now) {
-                // Up tuts chord terlihat atau batas waktu lewat: kembali ke listen-only.
+            if self.tail && self.cb().owners.remote.is_empty() {
+                // Semua Up remote diterima: kembali ke listen-only.
                 if self.restore_observe().is_err() {
                     self.cb()
                         .pump
@@ -1163,17 +1360,48 @@ impl Engine {
             while let Ok(cmd) = cmds.try_recv() {
                 let (mode, ack) = match cmd {
                     Cmd::Mode(mode, ack) => (mode, ack),
-                    Cmd::Park(x, y) => {
-                        if let Some(anchor) = &mut self.cursor_anchor {
-                            *anchor = (f64::from(x), f64::from(y));
+                    Cmd::Release(at, ack) => {
+                        self.origin = Some(at);
+                        let result = if self.machine.mode() == CaptureMode::Suppress {
+                            self.enter_observe()
+                        } else {
+                            self.restore_cursor()
+                        };
+                        let fatal =
+                            result.is_err() && self.tap.as_ref().is_none_or(|tap| !tap.enabled());
+                        let _ = ack.send(result);
+                        if fatal {
+                            self.cb()
+                                .pump
+                                .essential(Captured::Stopped(StopReason::Fatal));
+                            return Outcome::Lost;
+                        }
+                        continue;
+                    }
+                    Cmd::Park(x, y, ack) => {
+                        let result = self.park(x, y);
+                        let restored = result.is_ok() || self.demote(Demote::Watchdog);
+                        let lost_ack = ack.send(result).is_err();
+                        if !restored || lost_ack && !self.demote(Demote::Watchdog) {
+                            return Outcome::Lost;
                         }
                         continue;
                     }
                 };
+                let mut lost = false;
                 let fatal = apply_cmd(mode, &ack, |m| match m {
-                    CaptureMode::Suppress => self.enter_suppress(now),
+                    CaptureMode::Suppress => {
+                        let result = self.enter_suppress();
+                        if result.is_err() && self.machine.mode() == CaptureMode::Suppress {
+                            lost = !self.demote(Demote::Watchdog);
+                        }
+                        result
+                    }
                     CaptureMode::Observe => self.enter_observe(),
                 });
+                if lost {
+                    return Outcome::Lost;
+                }
                 if fatal {
                     self.cb()
                         .pump
@@ -1191,12 +1419,11 @@ impl Engine {
                     return Outcome::Lost;
                 }
             }
-            if let Some((x, y)) = self.cursor_anchor {
-                if cursor::position()
-                    .is_ok_and(|(px, py)| (px - x).abs() >= 1.0 || (py - y).abs() >= 1.0)
-                {
-                    let _ = cursor::warp_cursor(x, y);
-                }
+            if self.machine.mode() == CaptureMode::Suppress
+                && self.verify_hold().is_err()
+                && !self.demote(Demote::Watchdog)
+            {
+                return Outcome::Lost;
             }
             if now.saturating_duration_since(last_slow) >= Duration::from_millis(250) {
                 last_slow = now;
@@ -1210,7 +1437,7 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        self.cursor.take();
+        let _ = self.restore_cursor();
         self.tap.take();
         // Tap sudah dilepas dan di-invalidate: callback tak akan dipanggil lagi.
         unsafe { drop(Box::from_raw(self.cb)) };
@@ -1256,6 +1483,8 @@ fn run(
         shared: Arc::clone(&shared),
         pump: Pump::new(tx),
         decoder: Decoder::default(),
+        owners: Owners::default(),
+        anchor: None,
         tap: std::ptr::null_mut(),
         suppress: false,
         pending: None,
@@ -1265,7 +1494,8 @@ fn run(
         cb,
         tap: None,
         cursor: None,
-        cursor_anchor: None,
+        origin: None,
+
         machine: Machine::new(),
         tail: false,
     };
@@ -1280,7 +1510,7 @@ fn run(
     *lock(&engine.shared.runloop) = Some(unsafe { CFRunLoopGetCurrent() } as usize);
     let outcome = engine.serve(&cmds);
     *lock(&engine.shared.runloop) = None;
-    engine.restore_local();
+    let _ = engine.restore_local();
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if matches!(outcome, Outcome::Lost) {
         for _ in 0..20 {
@@ -1354,12 +1584,16 @@ pub struct Control {
 }
 
 /// Batas tunggu jawaban utas capture untuk `set_mode`.
-const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+const ACK_TIMEOUT: Duration = Duration::from_millis(1800);
 
 impl Control {
     /// Mode aktual (setelah penurunan otomatis juga), untuk uji-diri dan diagnosis.
     pub fn mode(&self) -> CaptureMode {
-        *lock(&self.shared.mode)
+        if self.suppress_started_at().is_some() {
+            CaptureMode::Suppress
+        } else {
+            CaptureMode::Observe
+        }
     }
 
     fn shutdown(&self) {
@@ -1387,7 +1621,22 @@ impl Drop for Control {
     }
 }
 
+fn wait_cursor_ack(rx: Receiver<io::Result<()>>) -> io::Result<()> {
+    rx.recv_timeout(ACK_TIMEOUT).map_err(|e| match e {
+        RecvTimeoutError::Timeout => {
+            io::Error::new(io::ErrorKind::TimedOut, "perintah kursor tidak dijawab")
+        }
+        RecvTimeoutError::Disconnected => {
+            io::Error::new(io::ErrorKind::BrokenPipe, "capture sudah berhenti")
+        }
+    })?
+}
+
 impl CaptureControl for Control {
+    fn suppress_started_at(&self) -> Option<Instant> {
+        *lock(&self.shared.suppress_since)
+    }
+
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
         // Utas sudah berhenti: input lokal sudah dipulihkan, jadi `Observe` idempoten `Ok`;
         // `Suppress` tak mungkin.
@@ -1431,46 +1680,33 @@ impl CaptureControl for Control {
         if activation.is_some() {
             return Ok(()); // tanpa aktivasi di backend ini: pelepasan lama diabaikan
         }
-        // H6: asosiasi ulang dulu (set_mode(Observe) menunggu pemulihan selesai), baru warp.
-        // Galat warp tidak fatal (kursor mendarat di tepi keluar; kosmetik).
-        self.set_mode(CaptureMode::Observe)?;
         if let Some((x, y)) = at {
-            let _ = self.warp(x, y);
+            let (tx, rx) = mpsc::channel();
+            let at = (f64::from(x), f64::from(y));
+            if lock(&self.cmds).send(Cmd::Release(at, tx)).is_err() {
+                return self.warp(x, y);
+            }
+            self.shared.wake();
+            return wait_cursor_ack(rx);
         }
-        Ok(())
+        self.set_mode(CaptureMode::Observe)
     }
 
     fn warp(&self, x: i32, y: i32) -> io::Result<()> {
-        let err = unsafe {
-            CGSetLocalEventsSuppressionInterval(0.0); // tanpa jeda penelanan setelah warp
-            CGWarpMouseCursorPosition(Point {
-                x: f64::from(x),
-                y: f64::from(y),
-            })
-        };
-        if err == 0 {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "CGWarpMouseCursorPosition gagal ({err})"
-            )))
-        }
+        warp_without_pause(f64::from(x), f64::from(y))
     }
 
     fn park_cursor(&self, x: i32, y: i32) -> io::Result<()> {
+        let (tx, rx) = mpsc::channel();
         lock(&self.cmds)
-            .send(Cmd::Park(x, y))
+            .send(Cmd::Park(x, y, tx))
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "capture sudah berhenti"))?;
         self.shared.wake();
-        Ok(())
+        wait_cursor_ack(rx)
     }
 
     fn any_held(&self) -> io::Result<bool> {
-        const HID_SYSTEM_STATE: i32 = 1;
-        let key = (0u16..=127)
-            .filter(|&k| k != 57) // CapsLock: status kunci, bukan tahanan
-            .any(|k| unsafe { CGEventSourceKeyState(HID_SYSTEM_STATE, k) });
-        Ok(key || (0u32..=4).any(|b| unsafe { CGEventSourceButtonState(HID_SYSTEM_STATE, b) }))
+        Ok(physical_held())
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {
@@ -1509,6 +1745,7 @@ pub(crate) fn simulate(mode: CaptureMode, chord: &Chord, events: &[FakeEvent]) -
         &OBSERVE_KINDS
     };
     let mut dec = Decoder::default();
+    let mut owners = Owners::default();
     let (tx, rx) = mpsc::sync_channel(1024);
     let mut pump = Pump::new(tx);
     let at = Instant::now();
@@ -1526,7 +1763,7 @@ pub(crate) fn simulate(mode: CaptureMode, chord: &Chord, events: &[FakeEvent]) -
         let Some(raw) = raw_from(ev.kind, field, (0.0, 0.0), ev.flags, ev.x, ev.y) else {
             continue;
         };
-        dec.decode(chord, suppress, &raw, &mut |o| match o {
+        owners.route(&raw, &mut dec, chord, suppress, |o| match o {
             Out::Chord => pump.essential(Demote::Chord.captured()),
             o => pump.out(o, at),
         });
@@ -2346,6 +2583,42 @@ mod input_tests {
     }
 
     #[test]
+    fn k1_modifier_as_keyboard_event_is_reported_once() {
+        let mut dec = Decoder::default();
+        let mut actual = Vec::new();
+        for raw in [
+            key(10, 59, keymap::FLAG_CTRL),
+            key(10, 8, keymap::FLAG_CTRL),
+            key(11, 8, keymap::FLAG_CTRL),
+            key(11, 59, 0),
+            key(10, 9, 0),
+        ] {
+            actual.extend(run_decode(raw, &Chord::default(), true, &mut dec));
+        }
+        assert_eq!(
+            actual,
+            [
+                Input::Down(Ctl::Key(0xe0)),
+                Input::Down(Ctl::Key(6)),
+                Input::Up(Ctl::Key(6)),
+                Input::Up(Ctl::Key(0xe0)),
+                Input::Down(Ctl::Key(0x19))
+            ]
+            .map(Out::Input)
+        );
+    }
+
+    #[test]
+    fn k1_park_requires_backend_ack() {
+        let ctl = Control::detached();
+        let (tx, rx) = mpsc::channel::<Cmd>();
+        *lock(&ctl.cmds) = tx;
+        let worker = std::thread::spawn(move || drop(rx.recv().unwrap()));
+        assert!(ctl.park_cursor(9, 11).is_err());
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn input_set_mode_suppress_timeout_queues_observe() {
         // Kanal tak dijawab (ACK_TIMEOUT 2 s): perintah kedua harus Observe kompensasi.
         let ctl = Control::detached();
@@ -2421,67 +2694,108 @@ mod input_tests {
         );
     }
 
-    fn tail_decoder(now: Instant) -> Decoder {
-        // Keadaan tepat setelah chord Escape terdeteksi di Suppress, lalu turun.
-        let mut dec = Decoder::default();
-        let c = Chord::default();
-        assert_eq!(
-            run_decode(key(10, 53, CHORD_FLAGS), &c, true, &mut dec),
-            vec![Out::Chord]
-        );
-        dec.begin_tail(now + CHORD_TAIL);
-        dec
-    }
-
     #[test]
-    fn input_chord_tail_swallows_autorepeat_then_up_then_ends() {
-        let t0 = Instant::now();
-        let mut dec = tail_decoder(t0);
-        assert!(dec.tail_active(t0));
-        // Auto-repeat tuts chord ditelan, penelanan berlanjut.
-        assert!(dec.tail_swallows(10, 53, t0 + Duration::from_millis(500)));
-        assert!(dec.tail_swallows(10, 53, t0 + Duration::from_millis(900)));
-        assert!(dec.tail_active(t0 + Duration::from_secs(1)));
-        // Up tuts chord ditelan lalu penelanan berakhir.
-        assert!(dec.tail_swallows(11, 53, t0 + Duration::from_secs(1)));
-        assert!(!dec.tail_active(t0 + Duration::from_secs(1)));
-        // Sesudahnya Escape biasa lewat.
-        assert!(!dec.tail_swallows(10, 53, t0 + Duration::from_secs(2)));
-        assert!(!dec.tail_swallows(11, 53, t0 + Duration::from_secs(2)));
-    }
-
-    #[test]
-    fn input_chord_tail_lets_other_keys_through() {
-        let t0 = Instant::now();
-        let mut dec = tail_decoder(t0);
-        for kind in [10, 11] {
-            assert!(!dec.tail_swallows(kind, 0, t0), "tuts A");
-            assert!(!dec.tail_swallows(kind, 9999, t0), "kode tak dikenal");
+    fn k1_local_down_between_probe_and_ack_owns_up_and_remote_tail_owns_its_up() {
+        for (down, up, control) in [
+            (
+                key(12, 59, keymap::FLAG_CTRL),
+                key(12, 59, 0),
+                Ctl::Key(0xe0),
+            ),
+            (key(1, 0, 0), key(2, 0, 0), Ctl::Button(1)),
+        ] {
+            let mut owners = Owners::default();
+            let mut dec = Decoder::default();
+            let chord = Chord::default();
+            let mut seen = Vec::new();
+            assert!(owners.allow_suppress(false).is_ok());
+            assert!(!owners.route(&down, &mut dec, &chord, false, |o| seen.push(o)));
+            assert!(owners.allow_suppress(false).is_err());
+            assert!(!owners.route(&up, &mut dec, &chord, false, |o| seen.push(o)));
+            assert_eq!(
+                seen,
+                [
+                    Out::Input(Input::Down(control)),
+                    Out::Input(Input::Up(control))
+                ]
+            );
+            seen.clear();
+            assert!(owners.allow_suppress(true).is_err());
+            assert!(owners.allow_suppress(false).is_ok());
+            assert!(owners.route(&down, &mut dec, &chord, true, |o| seen.push(o)));
+            assert!(owners.route(&up, &mut dec, &chord, false, |o| seen.push(o)));
+            assert_eq!(seen, [Out::Input(Input::Down(control))]);
+            assert!(owners.allow_suppress(false).is_ok());
         }
-        assert!(dec.tail_active(t0), "tuts lain tidak mengakhiri penelanan");
-        assert!(dec.tail_swallows(11, 53, t0));
     }
 
     #[test]
-    fn input_chord_tail_expires_at_deadline() {
-        let t0 = Instant::now();
-        let mut dec = tail_decoder(t0);
-        let end = t0 + CHORD_TAIL;
-        assert!(dec.tail_active(end - Duration::from_millis(1)));
-        assert!(!dec.tail_active(end));
-        // Sesudah batas, Up chord yang telat pun tidak ditelan dan keadaan dibersihkan.
-        assert!(!dec.tail_swallows(11, 53, end));
-        assert_eq!(dec.swallow, None);
-        assert_eq!(dec.swallow_until, None);
-    }
-
-    #[test]
-    fn input_chord_tail_not_started_without_swallowed_key() {
+    fn k1_fresh_local_down_recovers_after_a_missed_remote_up() {
+        let mut owners = Owners::default();
         let mut dec = Decoder::default();
-        dec.begin_tail(Instant::now() + CHORD_TAIL);
-        assert_eq!(dec.swallow_until, None);
-        assert!(!dec.tail_active(Instant::now()));
-        assert!(!dec.tail_swallows(10, 53, Instant::now()));
+        let chord = Chord::default();
+        assert!(owners.route(&key(10, 8, 0), &mut dec, &chord, true, |_| {}));
+        assert!(!owners.route(&key(10, 8, 0), &mut dec, &chord, false, |_| {}));
+        assert!(!owners.route(&key(11, 8, 0), &mut dec, &chord, false, |_| {}));
+        assert!(owners.allow_suppress(false).is_ok());
+    }
+
+    #[test]
+    fn k1_chord_tail_keeps_only_remote_controls_until_their_physical_up() {
+        let mut owners = Owners::default();
+        let mut dec = Decoder::default();
+        let mut output = Vec::new();
+        let mut route = |raw, suppress| {
+            owners.route(&raw, &mut dec, &Chord::default(), suppress, |o| {
+                output.push(o)
+            })
+        };
+        assert!(route(key(10, 53, CHORD_FLAGS), true));
+        assert!(route(
+            Raw {
+                autorepeat: 1,
+                ..key(10, 53, CHORD_FLAGS)
+            },
+            false
+        ));
+        assert!(!route(key(10, 8, 0), false));
+        assert!(!route(key(11, 8, 0), false));
+        assert!(route(key(11, 53, 0), false));
+        assert!(!route(key(10, 53, 0), false));
+        assert_eq!(output, [Out::Chord]);
+        assert!(owners.allow_suppress(false).is_ok());
+    }
+
+    #[test]
+    fn k1_park_checks_warp_and_new_position_before_acceptance() {
+        let anchor = (-4., 23.);
+        assert!(park_at(
+            anchor,
+            |_, _| Err(io::Error::other("warp")),
+            || panic!("warp gagal")
+        )
+        .is_err());
+        assert!(park_at(anchor, |_, _| Ok(()), || Ok((0., 23.))).is_err());
+        assert!(park_at(anchor, |_, _| Ok(()), || Err(io::Error::other("read"))).is_err());
+        park_at(
+            anchor,
+            |x, y| {
+                assert_eq!((x, y), anchor);
+                Ok(())
+            },
+            || Ok(anchor),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn k1_anchor_requires_positive_readback() {
+        let at = (-22.0, 65.0);
+        assert!(check_anchor(at, Ok(at)).is_ok());
+        assert!(check_anchor(at, Ok((-21.75, 65.0))).is_err());
+        assert!(check_anchor(at, Ok((f64::NAN, 65.0))).is_err());
+        assert!(check_anchor((f64::INFINITY, 65.0), Ok((f64::INFINITY, 65.0))).is_err());
+        assert!(check_anchor(at, Err(io::Error::other("Quartz"))).is_err());
     }
 
     #[test]

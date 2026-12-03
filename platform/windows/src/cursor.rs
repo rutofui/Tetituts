@@ -27,8 +27,8 @@ use windows_sys::Win32::UI::HiDpi::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateCursor, DestroyCursor, GetCursorPos, GetSystemMetrics, SetCursorPos, SetSystemCursor,
     SystemParametersInfoW, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL,
-    OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT,
-    SM_CXCURSOR, SM_CYCURSOR, SPI_SETCURSORS,
+    OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXCURSOR,
+    SM_CYCURSOR, SPI_SETCURSORS,
 };
 
 const OCR_HELP: u32 = 32651;
@@ -79,16 +79,19 @@ pub(crate) fn position_physical() -> io::Result<(i32, i32)> {
 /// bug DPI campuran lintas-monitor Windows); mengembalikan posisi pendaratan aktual.
 pub(crate) fn warp_physical_verified(x: i32, y: i32) -> io::Result<(i32, i32)> {
     per_monitor_v2(|| {
-        // SAFETY: tanpa penunjuk.
-        if unsafe { SetCursorPos(x, y) } == 0 {
-            return Err(io::Error::last_os_error());
+        for _ in 0..2 {
+            if unsafe { SetCursorPos(x, y) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut actual = POINT { x: 0, y: 0 };
+            if unsafe { GetCursorPos(&mut actual) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if (actual.x, actual.y) == (x, y) {
+                return Ok((x, y));
+            }
         }
-        let mut p = POINT { x, y };
-        if unsafe { GetCursorPos(&mut p) } != 0 && (p.x, p.y) != (x, y) {
-            unsafe { SetCursorPos(x, y) };
-            let _ = unsafe { GetCursorPos(&mut p) };
-        }
-        Ok((p.x, p.y))
+        Err(io::Error::other("kursor tidak mencapai jangkar fisik"))
     })
 }
 

@@ -332,7 +332,6 @@ impl Core {
         self.unmapped
     }
 
-    #[cfg(test)]
     pub(crate) fn active(&self) -> Option<Active> {
         self.active
     }

@@ -23,7 +23,7 @@
 use std::io;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tetituts::ports::{
     Barrier, CaptureControl, CaptureMode, Captured, Chord, InputSource, SourceCaps,
 };
@@ -227,6 +227,10 @@ impl Default for Control {
 }
 
 impl CaptureControl for Control {
+    fn suppress_started_at(&self) -> Option<Instant> {
+        self.core().active().map(|activation| activation.since)
+    }
+
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
         match mode {
             CaptureMode::Observe => self.release_active(None, None),
@@ -337,6 +341,29 @@ mod tests {
     }
 
     /// Kendali tanpa portal (inti saja): perilaku U-3 untuk mode/lepas/warp/any_held.
+    #[test]
+    fn k1_marker_reads_compositor_activation_and_clears_on_release() {
+        let c = Control::new();
+        let now = Instant::now();
+        assert_eq!(c.suppress_started_at(), None);
+        c.set_barriers(
+            1,
+            &[Barrier {
+                id: 2,
+                x1: 1,
+                y1: 2,
+                x2: 1,
+                y2: 9,
+            }],
+        )
+        .unwrap();
+        c.core().activated(now, Some(4), None, Some(2));
+        c.set_mode(CaptureMode::Suppress).unwrap();
+        assert_eq!(c.suppress_started_at(), Some(now));
+        c.release(Some(4), None).unwrap();
+        assert_eq!(c.suppress_started_at(), None);
+    }
+
     #[test]
     fn detached_control_modes_and_ops() {
         let c = Control::new();

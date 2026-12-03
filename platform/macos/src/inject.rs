@@ -911,6 +911,57 @@ mod input_tests {
     }
 
     #[test]
+    fn k1_native_shortcuts_reach_sink_with_side_flags() {
+        use crate::capture::{simulate, FakeEvent};
+        use tetituts::ports::{CaptureMode, Captured, Chord};
+        for (modifier, letter, flags, side) in [
+            (59, 8, keymap::FLAG_CTRL, 0x1),
+            (55, 9, keymap::FLAG_META, 0x8),
+            (54, 9, keymap::FLAG_META, 0x10),
+        ] {
+            let event = |kind, code, flags| FakeEvent {
+                kind,
+                fields: vec![(9, code)],
+                flags,
+                x: 0.,
+                y: 0.,
+            };
+            let events = [
+                event(12, modifier, flags),
+                event(10, letter, flags),
+                event(11, letter, flags),
+                event(12, modifier, 0),
+            ];
+            let (mut sink, log) = fake_sink();
+            sink.repeat_timing.delay = Duration::from_secs(60);
+            for captured in simulate(CaptureMode::Suppress, &Chord::default(), &events) {
+                let Captured::Input { input, .. } = captured else {
+                    panic!("input diharapkan")
+                };
+                sink.dispatch(input).unwrap();
+            }
+            let expected = [
+                (modifier, true, flags | side),
+                (letter, true, flags | side),
+                (letter, false, flags | side),
+                (modifier, false, 0),
+            ]
+            .map(|(code, down, flags)| {
+                (
+                    Spec::Key {
+                        code: code as u16,
+                        down,
+                        autorepeat: false,
+                    },
+                    flags,
+                )
+            });
+            assert_eq!(&*log.lock().unwrap(), &expected);
+            assert!(!sink.cleanup_pending());
+        }
+    }
+
+    #[test]
     fn translation_follows_k1() {
         assert_eq!(
             tr(Input::Down(Control::Key(0x04)), &[]),

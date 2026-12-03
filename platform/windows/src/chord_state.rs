@@ -22,6 +22,7 @@ use tetituts::proto::MonitorInfo;
 pub(crate) struct ChordState {
     chord: Chord,
     watchdog: Option<Duration>,
+    pub(crate) suppress_since: Option<Instant>,
 }
 
 impl Default for ChordState {
@@ -30,6 +31,7 @@ impl Default for ChordState {
         Self {
             chord: Chord::default(),
             watchdog: None,
+            suppress_since: None,
         }
     }
 }
@@ -442,7 +444,6 @@ pub(crate) struct Core {
     pump: Pump,
     state: Arc<Mutex<ChordState>>,
     mode: CaptureMode,
-    since: Option<Instant>,
     keys: [Held; 256],
     buttons: [Held; 6],
     anchor: (i32, i32),
@@ -455,7 +456,7 @@ pub(crate) struct Core {
     logical: Vec<MonitorInfo>,
     /// Sisa skala `Motion` per sumbu (lihat `scale_axis`).
     motion_rem: (i32, i32),
-    tail_until: Option<Instant>,
+    emergency_tail: Option<(u16, Instant)>,
     restore: bool,
 }
 
@@ -469,7 +470,6 @@ impl Core {
             pump: Pump::new(tx, now),
             state,
             mode: CaptureMode::Observe,
-            since: None,
             keys: [Held::None; 256],
             buttons: [Held::None; 6],
             anchor: (0, 0),
@@ -480,7 +480,7 @@ impl Core {
             monitors: Vec::new(),
             logical: Vec::new(),
             motion_rem: (0, 0),
-            tail_until: None,
+            emergency_tail: None,
             restore: false,
         }
     }
@@ -578,30 +578,22 @@ impl Core {
         }
     }
 
-    fn expire_tail(&mut self, now: Instant) {
-        if self.tail_until.is_some_and(|d| now >= d) {
-            for h in self.keys.iter_mut().chain(self.buttons.iter_mut()) {
-                if *h == Held::Captured {
-                    *h = Held::None;
-                }
-            }
-            self.tail_until = None;
-        }
+    pub(crate) fn can_suppress(&self, physical_held: bool) -> bool {
+        !physical_held
+            && self
+                .keys
+                .iter()
+                .chain(&self.buttons)
+                .all(|h| *h == Held::None)
     }
 
-    fn leave_suppress(&mut self, now: Instant) {
+    fn leave_suppress(&mut self) {
         self.mode = CaptureMode::Observe;
-        self.since = None;
+        lock(&self.state).suppress_since = None;
         self.last_pt = None;
         self.suppress_from = None;
         self.motion_rem = (0, 0);
         self.restore = true;
-        let any = self
-            .keys
-            .iter()
-            .chain(self.buttons.iter())
-            .any(|h| *h == Held::Captured);
-        self.tail_until = any.then(|| now + CHORD_TAIL);
     }
 
     /// Idempoten: periode yang sudah berjalan tidak dimulai ulang (watchdog).
@@ -610,12 +602,12 @@ impl Core {
             return;
         }
         self.mode = CaptureMode::Suppress;
-        self.since = Some(now);
+        lock(&self.state).suppress_since = Some(now);
         self.anchor = anchor;
         self.suppress_from = None;
         self.motion_rem = (0, 0);
         self.last_pt = None;
-        self.tail_until = None;
+        self.emergency_tail = None;
         for h in self.keys.iter_mut().chain(self.buttons.iter_mut()) {
             if *h == Held::Captured {
                 *h = Held::None;
@@ -623,9 +615,9 @@ impl Core {
         }
     }
 
-    pub(crate) fn enter_observe(&mut self, now: Instant) {
+    pub(crate) fn enter_observe(&mut self, _now: Instant) {
         if self.mode == CaptureMode::Suppress {
-            self.leave_suppress(now);
+            self.leave_suppress();
         } else {
             self.reset_pointer();
         }
@@ -636,13 +628,14 @@ impl Core {
         if self.mode != CaptureMode::Suppress {
             return false;
         }
-        self.leave_suppress(now);
+        self.leave_suppress();
         self.pump.essential(why.captured(), now);
         true
     }
 
     /// Laporkan sumber mati (`Stopped`); tidak boleh dibuang.
     pub(crate) fn stopped(&mut self, why: tetituts::ports::StopReason, now: Instant) {
+        lock(&self.state).suppress_since = None;
         self.pump.essential(Captured::Stopped(why), now);
     }
 
@@ -655,13 +648,22 @@ impl Core {
         if ev.tagged {
             return false;
         }
-        self.expire_tail(now);
         let suppress = self.mode == CaptureMode::Suppress;
         let Some(usage) = ev.usage else {
             return suppress;
         };
         let i = usize::from(usage);
         if ev.down {
+            // Pertahankan pemulihan Down baru tuts darurat bila Up chord hilang.
+            // Batas ini tidak menghapus pemilik tuts/tombol lain atau Up tertunda.
+            if !suppress
+                && self
+                    .emergency_tail
+                    .is_some_and(|(key, until)| key == usage && now >= until)
+            {
+                self.keys[i] = Held::None;
+                self.emergency_tail = None;
+            }
             match self.keys[i] {
                 Held::Captured => return true,  // auto-repeat tuts yang ditelan
                 Held::Local => return suppress, // auto-repeat tuts yang sudah lolos lokal
@@ -677,6 +679,7 @@ impl Core {
                 lock(&self.state).matches(m, usage)
             };
             if chord {
+                self.emergency_tail = Some((usage, now + CHORD_TAIL));
                 self.demote(Demote::Chord, now);
             } else {
                 self.pump.essential(
@@ -689,6 +692,9 @@ impl Core {
             }
             true
         } else {
+            if self.emergency_tail.is_some_and(|(key, _)| key == usage) {
+                self.emergency_tail = None;
+            }
             match std::mem::replace(&mut self.keys[i], Held::None) {
                 Held::Captured => {
                     if suppress {
@@ -716,7 +722,6 @@ impl Core {
 
     /// Delta relatif mentah dari `WM_INPUT` (`RIM_TYPEMOUSE` non-absolut).
     pub(crate) fn raw_motion(&mut self, dx: i32, dy: i32, now: Instant) {
-        self.expire_tail(now);
         self.last_raw_at = Some(now);
         if (dx, dy) == (0, 0) {
             return;
@@ -737,7 +742,6 @@ impl Core {
         if ev.tagged {
             return false;
         }
-        self.expire_tail(now);
         let suppress = self.mode == CaptureMode::Suppress;
         match ev.kind {
             MouseKind::Move(x, y) => {
@@ -751,9 +755,9 @@ impl Core {
                             || (from.1.saturating_sub(self.anchor.1)).abs() > 64;
                         let near_from = (x.saturating_sub(from.0)).abs() <= 32
                             && (y.saturating_sub(from.1)).abs() <= 32;
-                        let recent = self
-                            .since
-                            .is_some_and(|s| now.saturating_duration_since(s) < Duration::from_millis(35));
+                        let recent = lock(&self.state).suppress_since.is_some_and(|s| {
+                            now.saturating_duration_since(s) < Duration::from_millis(35)
+                        });
                         if far && near_from && recent {
                             return true;
                         }
@@ -850,9 +854,11 @@ impl Core {
         if self.mode != CaptureMode::Suppress {
             return None;
         }
-        let expired = match self.since {
-            Some(since) => lock(&self.state).watchdog_expired(since, now),
-            None => false,
+        let expired = {
+            let state = lock(&self.state);
+            state
+                .suppress_since
+                .is_some_and(|since| state.watchdog_expired(since, now))
         };
         let why = if expired {
             Demote::Watchdog
@@ -1177,6 +1183,41 @@ mod tests {
         }
         assert!(!c.key(kev(ESC, true), t));
         assert!(drain(&rx).is_empty());
+    }
+
+    #[test]
+    fn k1_local_ctrl_or_click_between_probe_and_ack_blocks_grant() {
+        let (mut c, _rx, _, t) = core(16);
+        assert!(!c.can_suppress(true));
+        assert!(c.can_suppress(false));
+        assert!(!c.key(kev(CTRL, true), t));
+        assert!(!c.can_suppress(false));
+        assert!(!c.mouse(mev(MouseKind::Button(1, true)), t));
+        assert!(!c.key(kev(CTRL, false), t));
+        assert!(!c.can_suppress(false));
+        assert!(!c.mouse(mev(MouseKind::Button(1, false)), t));
+        assert!(c.can_suppress(false));
+    }
+
+    #[test]
+    fn k1_windows_remote_up_after_long_hold_stays_remote() {
+        let (mut c, rx, _, t) = core(8);
+        c.enter_suppress(t, (1, 1));
+        assert!(c.key(kev(KEY_A, true), t));
+        c.enter_observe(t);
+        assert!(c.key(kev(KEY_A, false), t + Duration::from_secs(10)));
+        assert_eq!(inputs(&drain(&rx)), [Input::Down(Control::Key(KEY_A))]);
+    }
+
+    #[test]
+    fn k1_marker_keeps_first_boundary_and_clears_on_demotion() {
+        let (mut c, _rx, state, t) = core(8);
+        assert_eq!(lock(&state).suppress_since, None);
+        c.enter_suppress(t, (1, 1));
+        c.enter_suppress(t + Duration::from_secs(1), (2, 2));
+        assert_eq!(lock(&state).suppress_since, Some(t));
+        c.demote(Demote::Watchdog, t + Duration::from_secs(2));
+        assert_eq!(lock(&state).suppress_since, None);
     }
 
     #[test]

@@ -847,6 +847,10 @@ impl Drop for Control {
 }
 
 impl CaptureControl for Control {
+    fn suppress_started_at(&self) -> Option<Instant> {
+        self.shared.lock().machine.since
+    }
+
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(x) = &self.x {
@@ -1239,10 +1243,10 @@ mod xcap {
             if sh.stop.load(Ordering::SeqCst) {
                 return;
             }
-            let now = Instant::now();
             let mut moved = false;
             let suppressing = {
                 let mut g = sh.lock();
+                let now = Instant::now();
                 for raw in raws {
                     let (d, m) = g.on_raw(raw, now);
                     moved |= m;
@@ -1628,6 +1632,17 @@ mod tests {
                 barriers: false
             }
         );
+    }
+
+    #[test]
+    fn k1_marker_reads_callback_clock_and_clears_on_loss() {
+        let c = Control::new();
+        let now = Instant::now();
+        assert_eq!(c.suppress_started_at(), None);
+        c.shared.lock().machine.set_suppress(now);
+        assert_eq!(c.suppress_started_at(), Some(now));
+        c.shared.lost();
+        assert_eq!(c.suppress_started_at(), None);
     }
 
     #[test]
