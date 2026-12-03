@@ -19,7 +19,9 @@
 use std::io;
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::ConnectionExt as _;
-use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::protocol::xproto::{
+    ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, Window, WindowClass,
+};
 use x11rb::rust_connection::RustConnection;
 
 fn x_err(what: &str, e: impl std::fmt::Display) -> io::Error {
@@ -75,10 +77,6 @@ impl CursorGuard {
     pub fn freeze() -> io::Result<CursorGuard> {
         let (conn, screen) = connect_local()?;
         let root = conn.setup().roots[screen].root;
-        conn.xfixes_query_version(4, 0)
-            .map_err(|e| x_err("XFixes", e))?
-            .reply()
-            .map_err(|e| x_err("XFixes tidak tersedia", e))?;
         let anchor = query(&conn, root)?;
         Ok(CursorGuard {
             conn,
@@ -88,10 +86,44 @@ impl CursorGuard {
         })
     }
 
+    /// Server confines the core pointer to this pixel for the lifetime of the grab.
+    /// The guard's private connection owns the window and destroys it on drop.
+    pub(super) fn confinement_window(&self) -> io::Result<Window> {
+        let window = self.conn.generate_id().map_err(|e| x_err("ID", e))?;
+        self.conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window,
+                self.root,
+                self.anchor.0 as i16,
+                self.anchor.1 as i16,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new().override_redirect(1),
+            )
+            .map_err(|e| x_err("CreateWindow", e))?
+            .check()
+            .map_err(|e| x_err("CreateWindow", e))?;
+        self.conn
+            .map_window(window)
+            .map_err(|e| x_err("MapWindow", e))?
+            .check()
+            .map_err(|e| x_err("MapWindow", e))?;
+        Ok(window)
+    }
+
     pub fn hide(&mut self) -> io::Result<()> {
         if self.hidden {
             return Ok(());
         }
+        self.conn
+            .xfixes_query_version(4, 0)
+            .map_err(|e| x_err("XFixes", e))?
+            .reply()
+            .map_err(|e| x_err("XFixes tidak tersedia", e))?;
         self.conn
             .xfixes_hide_cursor(self.root)
             .map_err(|e| x_err("HideCursor", e))?
@@ -113,8 +145,9 @@ impl CursorGuard {
                 clamp_i16(x),
                 clamp_i16(y),
             )
-            .map_err(|e| x_err("WarpPointer", e))?;
-        self.conn.flush().map_err(|e| x_err("flush", e))
+            .map_err(|e| x_err("WarpPointer", e))?
+            .check()
+            .map_err(|e| x_err("WarpPointer", e))
     }
 
     /// Posisi saat `freeze` (piksel root).
@@ -124,7 +157,8 @@ impl CursorGuard {
 
     /// Kembalikan kursor ke jangkar.
     pub fn reanchor(&self) -> io::Result<()> {
-        self.warp(f64::from(self.anchor.0), f64::from(self.anchor.1))
+        self.warp(f64::from(self.anchor.0), f64::from(self.anchor.1))?;
+        super::capture::verify_anchor(self.anchor, query(&self.conn, self.root))
     }
 }
 
@@ -138,12 +172,37 @@ impl Drop for CursorGuard {
     }
 }
 
-fn query(conn: &RustConnection, root: Window) -> io::Result<(i32, i32)> {
+/// A competing GrabPointer can clear Xvfb's sprite bounds even when rejected.
+/// Resizing the grab's confine_to window makes the server recompute its bounds;
+/// if the grab is gone, neither resize moves the pointer and verification fails.
+pub(super) fn confined_position(
+    conn: &RustConnection,
+    root: Window,
+    window: Window,
+    anchor: (i32, i32),
+) -> io::Result<(i32, i32)> {
+    let actual = query(conn, root)?;
+    if actual == anchor {
+        return Ok(actual);
+    }
+    for height in [2u32, 1] {
+        conn.configure_window(window, &ConfigureWindowAux::new().height(height))
+            .map_err(|e| x_err("ConfigureWindow", e))?
+            .check()
+            .map_err(|e| x_err("ConfigureWindow", e))?;
+    }
+    query(conn, root)
+}
+
+pub(super) fn query(conn: &RustConnection, root: Window) -> io::Result<(i32, i32)> {
     let r = conn
         .query_pointer(root)
         .map_err(|e| x_err("QueryPointer", e))?
         .reply()
         .map_err(|e| x_err("QueryPointer", e))?;
+    if !r.same_screen {
+        return Err(x_err("QueryPointer", "pointer pada layar lain"));
+    }
     Ok((i32::from(r.root_x), i32::from(r.root_y)))
 }
 

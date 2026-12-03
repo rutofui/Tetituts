@@ -19,7 +19,7 @@
 //!   pointer (`QueryPointer`, piksel root = ruang logis `MonitorInfo` X11, skala 1:1) dikirim
 //!   sebagai `Captured::Pointer`. Auto-repeat tuts tidak diteruskan (pengulangan dikelola tujuan).
 //! - `Suppress`: `GrabKeyboard` + `GrabPointer` di root (owner_events=false) + kursor disembunyikan
-//!   (`CursorGuard`) dan dikembalikan ke jangkar tiap kelompok gerak. Event dilaporkan sebagai
+//!   (`CursorGuard`) dan dibatasi server ke satu piksel jangkar. Event dilaporkan sebagai
 //!   `Input`; aplikasi lokal tidak menerimanya. Grab sibuk -> `Err(WouldBlock)`.
 //! - Chord: `Chord::matches` pada Down tuts non-modifier dengan modifier dari pelacak
 //!   tuts mentah. Dalam `Suppress`: turun ke `Observe` (pointer dilepas segera), kirim HANYA
@@ -59,6 +59,23 @@ fn unsupported(what: &str) -> io::Error {
         io::ErrorKind::Unsupported,
         format!("x11::capture: {what} tidak didukung di platform ini"),
     )
+}
+
+fn require_released(held: io::Result<bool>) -> io::Result<()> {
+    if held? {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "input lokal masih tertahan",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_anchor(anchor: (i32, i32), actual: io::Result<(i32, i32)>) -> io::Result<()> {
+    if actual? != anchor {
+        return Err(io::Error::other("jangkar pointer X11 bergeser"));
+    }
+    Ok(())
 }
 
 /// Batas antrean macet dalam `Suppress` sebelum turun ke `Observe` (`Overflow`).
@@ -588,12 +605,14 @@ pub(crate) struct Core {
     /// Grab keyboard/pointer yang sedang dipegang koneksi kita.
     pub(crate) kb_held: bool,
     pub(crate) ptr_held: bool,
+    // Extended X request sequence of the last successful synchronous grab.
+    first_grab_sequence: u64,
     /// Sumber sudah berhenti (stop, koneksi putus, konsumen hilang).
     pub(crate) stopped: bool,
     /// Berhenti karena koneksi putus: `Stopped(Fatal)` harus sampai, jadi utas pengawas menguras dulu.
     pub(crate) lost: bool,
     #[cfg(target_os = "linux")]
-    pub(crate) cursor: Option<super::cursor::CursorGuard>,
+    pub(crate) cursor: Option<(super::cursor::CursorGuard, u32)>,
 }
 
 impl Core {
@@ -605,6 +624,7 @@ impl Core {
             pump: Pump::new(tx),
             kb_held: false,
             ptr_held: false,
+            first_grab_sequence: 0,
             stopped: false,
             lost: false,
             #[cfg(target_os = "linux")]
@@ -623,6 +643,13 @@ impl Core {
 
     pub(crate) fn want_ptr(&self) -> bool {
         self.suppress()
+    }
+
+    fn on_x_raw(&mut self, sequence: u64, raw: Raw, now: Instant) -> (Option<Demote>, bool) {
+        if sequence < self.first_grab_sequence {
+            return (None, false);
+        }
+        self.on_raw(raw, now)
     }
 
     /// Terjemahkan satu event mentah. Mengembalikan (penurunan yang diminta, ada gerak).
@@ -647,6 +674,15 @@ impl Core {
             self.pump.out(Out::Chord, now);
             (None, moved)
         }
+    }
+
+    fn anchor_failure(
+        &mut self,
+        anchor: (i32, i32),
+        actual: io::Result<(i32, i32)>,
+    ) -> Option<Captured> {
+        verify_anchor(anchor, actual).err()?;
+        self.begin_demote(Demote::Watchdog)
     }
 
     /// Mulai turun (`Observe`); `Some(laporan)` bila memang turun. Pemanggil melepas grab LALU
@@ -692,6 +728,8 @@ impl Core {
 pub(crate) struct Shared {
     pub(crate) core: Mutex<Core>,
     pub(crate) cv: Condvar,
+    #[cfg(target_os = "linux")]
+    transition: Mutex<()>,
     pub(crate) stop: AtomicBool,
     /// Awal ping `GetInputFocus` yang belum dijawab (server macet bila terlalu lama).
     pub(crate) ping_since: Mutex<Option<Instant>>,
@@ -702,6 +740,8 @@ impl Shared {
         Shared {
             core: Mutex::new(Core::new(tx)),
             cv: Condvar::new(),
+            #[cfg(target_os = "linux")]
+            transition: Mutex::new(()),
             stop: AtomicBool::new(false),
             ping_since: Mutex::new(None),
         }
@@ -926,8 +966,8 @@ mod xcap {
     };
     use x11rb::protocol::xkb::{ConnectionExt as _, NameDetail, ID};
     use x11rb::protocol::xproto::{
-        ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus,
-        KeyButMask, Window, WindowClass,
+        Allow, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode,
+        GrabStatus, Window, WindowClass,
     };
     use x11rb::protocol::Event;
     use x11rb::rust_connection::RustConnection;
@@ -948,7 +988,6 @@ mod xcap {
         pub(super) conn: Arc<RustConnection>,
         root: Window,
         wake: Window,
-        codes: Arc<BTreeMap<u8, u16>>,
         threads: Mutex<Vec<JoinHandle<()>>>,
         done: AtomicBool,
     }
@@ -1040,13 +1079,12 @@ mod xcap {
             conn: conn.clone(),
             root,
             wake,
-            codes: codes.clone(),
             threads: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
         };
         {
             let mut g = shared.lock();
-            g.decoder.reseed(held_usages(&conn, &codes));
+            g.decoder.reseed(held_usages(&conn, &codes)?);
         }
         let spawn = |name: &str, f: Box<dyn FnOnce() + Send>| {
             std::thread::Builder::new()
@@ -1096,14 +1134,12 @@ mod xcap {
     }
 
     /// Tuts yang sedang tertahan (HID) dari `QueryKeymap`.
-    fn held_usages(conn: &RustConnection, codes: &BTreeMap<u8, u16>) -> Vec<u16> {
-        let Ok(reply) = conn
+    fn held_usages(conn: &RustConnection, codes: &BTreeMap<u8, u16>) -> io::Result<Vec<u16>> {
+        let reply = conn
             .query_keymap()
-            .map_err(drop)
-            .and_then(|c| c.reply().map_err(drop))
-        else {
-            return Vec::new();
-        };
+            .map_err(|e| x_err("QueryKeymap", e))?
+            .reply()
+            .map_err(|e| x_err("QueryKeymap", e))?;
         let mut out = Vec::new();
         for (byte, bits) in reply.keys.iter().enumerate() {
             for bit in 0..8 {
@@ -1114,7 +1150,7 @@ mod xcap {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn fp(v: &x11rb::protocol::xinput::Fp3232) -> f64 {
@@ -1227,15 +1263,15 @@ mod xcap {
         xtest: &[u16],
     ) {
         loop {
-            let first = match conn.wait_for_event() {
+            let first = match conn.wait_for_event_with_sequence() {
                 Ok(e) => e,
                 Err(_) => return sh.lost(),
             };
             let mut raws = Vec::new();
             let mut ev = Some(first);
-            while let Some(e) = ev.take() {
-                raws.extend(raw_of(&e, codes, xtest));
-                ev = match conn.poll_for_event() {
+            while let Some((e, sequence)) = ev.take() {
+                raws.extend(raw_of(&e, codes, xtest).map(|raw| (sequence, raw)));
+                ev = match conn.poll_for_event_with_sequence() {
                     Ok(next) => next,
                     Err(_) => return sh.lost(),
                 };
@@ -1243,24 +1279,40 @@ mod xcap {
             if sh.stop.load(Ordering::SeqCst) {
                 return;
             }
+            let _transition = sh.transition.lock().unwrap_or_else(|e| e.into_inner());
+            // Verify before forwarding this batch. The timer may still demote during the query.
+            let anchor = {
+                let g = sh.lock();
+                g.cursor
+                    .as_ref()
+                    .filter(|_| {
+                        raws.iter().any(|(seq, raw)| {
+                            *seq >= g.first_grab_sequence && matches!(raw, Raw::Motion { .. })
+                        })
+                    })
+                    .map(|(cursor, window)| (cursor.anchor(), *window))
+            };
+            if let Some((anchor, window)) = anchor {
+                let actual = cursor::confined_position(conn, root, window, anchor);
+                let mut g = sh.lock();
+                if let Some(report) = g.anchor_failure(anchor, actual) {
+                    release_excess(&mut g, conn);
+                    g.report(report, Instant::now());
+                    continue;
+                }
+            }
             let mut moved = false;
             let suppressing = {
                 let mut g = sh.lock();
                 let now = Instant::now();
-                for raw in raws {
-                    let (d, m) = g.on_raw(raw, now);
+                for (sequence, raw) in raws {
+                    let (d, m) = g.on_x_raw(sequence, raw, now);
                     moved |= m;
                     if let Some(why) = d {
                         demote(&mut g, conn, why, now);
                     }
                     // Up tuts chord / batas ekor: lepas grab keyboard yang tak diperlukan lagi.
                     release_excess(&mut g, conn);
-                }
-                if moved && g.suppress() {
-                    // Kursor beku: kembali ke jangkar (event mentah tak terpengaruh).
-                    if let Some(c) = &g.cursor {
-                        let _ = c.reanchor();
-                    }
                 }
                 if g.pump.gone {
                     halt(sh, &mut g, conn, wake);
@@ -1364,6 +1416,7 @@ mod xcap {
         }
 
         pub(super) fn set_mode(&self, sh: &Shared, mode: CaptureMode) -> io::Result<()> {
+            let _transition = sh.transition.lock().unwrap_or_else(|e| e.into_inner());
             self.alive(sh)?;
             match mode {
                 CaptureMode::Observe => {
@@ -1380,115 +1433,85 @@ mod xcap {
         }
 
         fn suppress(&self, sh: &Shared) -> io::Result<()> {
-            let kb_before = {
+            {
                 let g = sh.lock();
                 if g.suppress() {
                     return Ok(());
                 }
-                g.kb_held
-            };
+                require_released(Ok(g.kb_held))?;
+            }
             let c = &*self.conn;
-            let mut grabbed_kb = if kb_before {
-                false // ekor chord masih memegangnya
-            } else {
-                let r = c
-                    .grab_keyboard(
-                        false,
-                        self.root,
-                        CURRENT_TIME,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    )
-                    .map_err(|e| x_err("GrabKeyboard", e))?
-                    .reply()
-                    .map_err(|e| x_err("GrabKeyboard", e))?;
-                if r.status != GrabStatus::SUCCESS {
-                    return Err(grab_err("GrabKeyboard", r.status));
-                }
-                true
-            };
-            let undo_kb = |grabbed_here| {
-                if grabbed_here {
-                    let _ = c.ungrab_keyboard(CURRENT_TIME);
-                    let _ = c.flush();
-                }
-            };
-            let r = c
-                .grab_pointer(
+            // Freeze both devices in one server request. The logical state remains that
+            // delivered locally until either rollback or AllowEvents(AsyncBoth).
+            let grab = c
+                .grab_keyboard(
                     false,
                     self.root,
-                    EventMask::NO_EVENT,
-                    GrabMode::ASYNC,
-                    GrabMode::ASYNC,
-                    x11rb::NONE,
-                    x11rb::NONE,
                     CURRENT_TIME,
+                    GrabMode::SYNC,
+                    GrabMode::SYNC,
                 )
-                .map_err(|e| x_err("GrabPointer", e))
-                .and_then(|k| k.reply().map_err(|e| x_err("GrabPointer", e)));
-            match r {
-                Ok(r) if r.status == GrabStatus::SUCCESS => {}
-                Ok(r) => {
-                    undo_kb(grabbed_kb);
-                    return Err(grab_err("GrabPointer", r.status));
-                }
-                Err(e) => {
-                    undo_kb(grabbed_kb);
-                    return Err(e);
-                }
+                .map_err(|e| x_err("GrabKeyboard", e))?;
+            let first = grab.sequence_number();
+            let status = grab.reply().map_err(|e| x_err("GrabKeyboard", e))?.status;
+            if status != GrabStatus::SUCCESS {
+                return Err(grab_err("GrabKeyboard", status));
             }
-            // Kursor: kegagalan menyembunyikan hanya kosmetik, grab tetap berlaku.
-            let cursor = CursorGuard::freeze().ok().map(|mut c| {
-                let _ = c.hide();
-                c
-            });
-            let held = held_usages(c, &self.codes);
-            let mut g = sh.lock();
-            if !grabbed_kb && !g.kb_held && !g.stopped {
-                drop(g);
-                let r = c
-                    .grab_keyboard(
+            let mut grabbed_pointer = false;
+            let setup = (|| {
+                require_released(self.any_held(sh))?;
+                let mut cursor = CursorGuard::freeze()?;
+                let window = cursor.confinement_window()?;
+                let status = c
+                    .grab_pointer(
                         false,
                         self.root,
+                        EventMask::NO_EVENT,
+                        GrabMode::SYNC,
+                        GrabMode::SYNC,
+                        window,
+                        x11rb::NONE,
                         CURRENT_TIME,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
                     )
-                    .map_err(|e| x_err("GrabKeyboard", e))
-                    .and_then(|k| k.reply().map_err(|e| x_err("GrabKeyboard", e)));
-                match r {
-                    Ok(r) if r.status == GrabStatus::SUCCESS => {
-                        grabbed_kb = true;
-                    }
-                    Ok(r) => {
-                        let _ = c.ungrab_pointer(CURRENT_TIME);
-                        let _ = c.flush();
-                        return Err(grab_err("GrabKeyboard", r.status));
-                    }
-                    Err(e) => {
-                        let _ = c.ungrab_pointer(CURRENT_TIME);
-                        let _ = c.flush();
-                        return Err(e);
-                    }
+                    .map_err(|e| x_err("GrabPointer", e))?
+                    .reply()
+                    .map_err(|e| x_err("GrabPointer", e))?
+                    .status;
+                if status != GrabStatus::SUCCESS {
+                    return Err(grab_err("GrabPointer", status));
                 }
-                g = sh.lock();
-            }
-            if g.stopped {
-                drop(g);
-                let _ = c.ungrab_pointer(CURRENT_TIME);
-                undo_kb(grabbed_kb);
-                let _ = c.flush();
-                return Err(io::Error::new(
-                    io::ErrorKind::NotConnected,
-                    "x11::capture: sumber sudah berhenti",
-                ));
-            }
+                grabbed_pointer = true;
+                let _ = cursor.hide();
+                cursor.reanchor()?;
+                c.allow_events(Allow::ASYNC_BOTH, CURRENT_TIME)
+                    .map_err(|e| x_err("AllowEvents", e))?
+                    .check()
+                    .map_err(|e| x_err("AllowEvents", e))?;
+                Ok((cursor, window))
+            })();
+            let mut g = sh.lock();
+            let cursor = match setup {
+                Ok(cursor) if !g.stopped => cursor,
+                other => {
+                    if grabbed_pointer {
+                        let _ = c.ungrab_pointer(CURRENT_TIME);
+                    }
+                    let _ = c.ungrab_keyboard(CURRENT_TIME);
+                    let _ = c.flush();
+                    return Err(other.err().unwrap_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotConnected,
+                            "x11::capture: sumber sudah berhenti",
+                        )
+                    }));
+                }
+            };
             g.kb_held = true;
             g.ptr_held = true;
-            g.cursor = cursor;
-            g.decoder.end_swallow();
-            g.decoder.reset_rem();
-            g.decoder.reseed(held);
+            g.cursor = Some(cursor);
+            g.decoder = Decoder::default();
+            g.pump.spill();
+            g.first_grab_sequence = first;
             g.machine.set_suppress(Instant::now());
             drop(g);
             sh.cv.notify_all();
@@ -1516,18 +1539,30 @@ mod xcap {
             if keys.keys.iter().any(|&b| b != 0) {
                 return Ok(true);
             }
+            // XI2 exposes the full button mask, including side buttons absent from QueryPointer.
+            let masters = self
+                .conn
+                .xinput_xi_query_device(Device::ALL_MASTER)
+                .map_err(|e| x_err("XIQueryDevice", e))?
+                .reply()
+                .map_err(|e| x_err("XIQueryDevice", e))?;
+            let mut pointers = masters
+                .infos
+                .iter()
+                .filter(|d| d.type_ == DeviceType::MASTER_POINTER);
+            let pointer = pointers
+                .next()
+                .ok_or_else(|| x_err("XIQueryDevice", "tanpa master pointer"))?;
+            if pointers.next().is_some() {
+                return Err(unsupported("multiple master pointers"));
+            }
             let p = self
                 .conn
-                .query_pointer(self.root)
-                .map_err(|e| x_err("QueryPointer", e))?
+                .xinput_xi_query_pointer(self.root, pointer.deviceid)
+                .map_err(|e| x_err("XIQueryPointer", e))?
                 .reply()
-                .map_err(|e| x_err("QueryPointer", e))?;
-            let buttons = u16::from(KeyButMask::BUTTON1)
-                | u16::from(KeyButMask::BUTTON2)
-                | u16::from(KeyButMask::BUTTON3)
-                | u16::from(KeyButMask::BUTTON4)
-                | u16::from(KeyButMask::BUTTON5);
-            Ok(u16::from(p.mask) & buttons != 0)
+                .map_err(|e| x_err("XIQueryPointer", e))?;
+            Ok(p.buttons.iter().any(|&word| word != 0))
         }
 
         pub(super) fn shutdown(&self, sh: &Shared) {
@@ -1558,6 +1593,89 @@ mod xcap {
                 }
             }
         }
+    }
+    #[test]
+    #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
+    fn xvfb_capture_lost_pointer_grab_demotes_before_motion() {
+        use x11rb::protocol::xproto::MOTION_NOTIFY_EVENT;
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (client, screen) = cursor::connect_local().unwrap();
+        let root = client.setup().roots[screen].root;
+        client
+            .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 500, 500)
+            .unwrap()
+            .check()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let control = start(tx).unwrap();
+        control.set_mode(CaptureMode::Suppress).unwrap();
+        control
+            .x
+            .as_ref()
+            .unwrap()
+            .conn
+            .ungrab_pointer(CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        client
+            .xtest_fake_input(MOTION_NOTIFY_EVENT, 1, 0, root, 12, -5, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            Captured::ForceLocal(ForceReason::Watchdog)
+        );
+        assert!(control.suppress_started_at().is_none());
+        assert_eq!(cursor::query(&client, root).unwrap(), (512, 495));
+    }
+
+    #[test]
+    #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
+    fn xvfb_capture_k1_x11_review_backlogged_click_at_grab() {
+        use x11rb::protocol::xproto::{BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT};
+        use x11rb::protocol::xtest::ConnectionExt as _;
+        let (client, screen) = cursor::connect_local().unwrap();
+        let root = client.setup().roots[screen].root;
+        let click = |button| {
+            for ty in [BUTTON_PRESS_EVENT, BUTTON_RELEASE_EVENT] {
+                client
+                    .xtest_fake_input(ty, button, 0, root, 0, 0, 0)
+                    .unwrap()
+                    .check()
+                    .unwrap();
+            }
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let control = start(tx).unwrap();
+        {
+            // Prevent dispatch, including the case where the reader already owns a raw batch.
+            let _transition = control.shared.transition.lock().unwrap();
+            click(1);
+            control
+                .x
+                .as_ref()
+                .unwrap()
+                .suppress(&control.shared)
+                .unwrap();
+        }
+        click(2);
+        let mut inputs = Vec::new();
+        loop {
+            if let Captured::Input { input, .. } = rx.recv_timeout(Duration::from_secs(2)).unwrap()
+            {
+                inputs.push(input);
+                if matches!(input, Input::Up(_)) {
+                    break;
+                }
+            }
+        }
+        // X11 button 2 maps to the middle button (K-1 button 3).
+        assert_eq!(
+            inputs,
+            [Input::Down(Ctl::Button(3)), Input::Up(Ctl::Button(3))]
+        );
     }
 }
 
@@ -1643,6 +1761,55 @@ mod tests {
         assert_eq!(c.suppress_started_at(), Some(now));
         c.shared.lost();
         assert_eq!(c.suppress_started_at(), None);
+    }
+
+    #[test]
+    fn k1_x11_review_delayed_local_click_never_enters_new_grab() {
+        let (mut g, rx) = core(16);
+        let click = |down| Raw::Button { button: 1, down };
+        // The reader has already drained both local events before set_mode wins the lock.
+        let local = [(65535, click(true)), (65535, click(false))];
+        let now = Instant::now();
+        g.first_grab_sequence = 65536;
+        g.machine.set_suppress(now);
+        for (sequence, raw) in local {
+            g.on_x_raw(sequence, raw, now + Duration::from_millis(5));
+        }
+        assert!(inputs(&rx).is_empty());
+        for down in [true, false] {
+            g.on_x_raw(65536, click(down), now + Duration::from_millis(6));
+        }
+        assert_eq!(
+            inputs(&rx),
+            vec![Input::Down(Ctl::Button(1)), Input::Up(Ctl::Button(1))]
+        );
+    }
+
+    #[test]
+    fn k1_x11_review_physical_query_and_anchor_must_succeed() {
+        assert!(require_released(Ok(false)).is_ok());
+        assert_eq!(
+            require_released(Ok(true)).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            require_released(Err(io::ErrorKind::BrokenPipe.into()))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        let (mut g, _) = core(1);
+        let anchor = (120, 80);
+        for failed in [Ok((121, 80)), Err(io::ErrorKind::BrokenPipe.into())] {
+            g.machine.set_suppress(Instant::now());
+            assert!(g.anchor_failure(anchor, Ok(anchor)).is_none());
+            assert_eq!(
+                g.anchor_failure(anchor, failed),
+                Some(Captured::ForceLocal(ForceReason::Watchdog))
+            );
+            assert!(g.machine.since.is_none());
+            assert!(!g.want_ptr() && !g.want_kb());
+        }
     }
 
     #[test]
@@ -2678,33 +2845,67 @@ mod tests {
                 )
             });
             let i = Rig::inputs(&got);
-            for want in [
-                Input::Down(Ctl::Key(A)),
-                Input::Up(Ctl::Key(A)),
-                Input::Down(Ctl::Button(1)),
-                Input::Up(Ctl::Button(1)),
-                Input::Scroll { dx: 0, dy: 120 },
-                Input::Motion { dx: 12, dy: -5 },
-            ] {
-                assert!(i.contains(&want), "{want:?} tidak ada di {i:?}");
-            }
+            assert_eq!(
+                i,
+                [
+                    Input::Down(Ctl::Key(A)),
+                    Input::Up(Ctl::Key(A)),
+                    Input::Down(Ctl::Button(1)),
+                    Input::Up(Ctl::Button(1)),
+                    Input::Scroll { dx: 0, dy: 120 },
+                    Input::Motion { dx: 12, dy: -5 },
+                ]
+            );
             // Suppress tidak mengirim Pointer (kursor beku, posisinya tak bermakna)
             assert!(
                 !got.iter().any(|c| matches!(c, Captured::Pointer { .. })),
                 "{got:?}"
             );
-            // Kursor kembali ke jangkar setelah gerak
-            for _ in 0..50 {
-                if rig.pos() == (500, 500) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
+            // The cursor is held again before remote motion is delivered.
             assert_eq!(rig.pos(), (500, 500), "kursor beku di jangkar");
+            rig.warp(1, 1);
+            assert_eq!(rig.pos(), (500, 500), "confinement restored after motion");
             // Kembali ke Observe memulihkan grab
             rig.ctl().set_mode(CaptureMode::Observe).unwrap();
             assert!(rig.wait_free(true), "grab keyboard harus bebas");
             assert!(rig.wait_free(false), "grab pointer harus bebas");
+        }
+
+        #[test]
+        #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
+        fn xvfb_capture_k1_x11_review_local_down_rejects_grab_and_anchor_confines() {
+            let mut rig = Rig::new(64);
+            rig.key(K_CTRL, true);
+            rig.sync();
+            assert_eq!(
+                rig.ctl()
+                    .set_mode(CaptureMode::Suppress)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(rig.ctl().suppress_started_at().is_none());
+            assert!(rig.wait_free(true) && rig.wait_free(false));
+            rig.key(K_CTRL, false);
+            rig.button(8, true);
+            rig.sync();
+            assert_eq!(
+                rig.ctl()
+                    .set_mode(CaptureMode::Suppress)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::WouldBlock
+            );
+            rig.button(8, false);
+            rig.sync();
+            rig.ctl().set_mode(CaptureMode::Suppress).unwrap();
+            let anchor = rig.pos();
+            // WarpPointer produces no raw motion: only server confinement can hold here.
+            rig.warp(1, 1);
+            assert_eq!(rig.pos(), anchor);
+            rig.ctl().set_mode(CaptureMode::Observe).unwrap();
+            rig.warp(1, 1);
+            assert_eq!(rig.pos(), (1, 1));
         }
 
         #[test]
