@@ -104,7 +104,7 @@ Kode keluar probe: 0 semua lulus; 1 ada fail; 2 argumen/prasyarat salah; 3 lapor
 
 ### Perhitungan 9 dari 10
 
-Probe sendiri tidak menerapkan ambang; ia hanya melapor per percobaan. Ambang diterapkan skrip H-4 (konvensi skrip, selaras kriteria plan): pass dihitung dari aksi selain `preflight`; ambang = ceil(0,9 x N) untuk `read`, `promise`, `inject`, `inject-finder` (9 dari 10 bila N=10) dan tanpa skip; `cancel` dan `inject-cancel` = SEMUA percobaan; `abort-mid` = informasi (tidak memengaruhi kode keluar skrip), KECUALI aksi `release-final` yang gagal (tombol tersangkut) menggagalkan ringkasan di SEMUA mode. Adanya aksi `preflight` = mode itu tidak lulus.
+Probe sendiri tidak menerapkan ambang; ia hanya melapor per percobaan. Ambang diterapkan skrip H-4 (konvensi skrip, selaras kriteria plan): nomor percobaan harus lengkap dan unik sesuai `--trials`; pass dihitung hanya dari aksi percobaan; ambang = ceil(0,9 x N) untuk `read`, `promise`, `inject`, `inject-finder` (9 dari 10 bila N=10) dan tanpa skip; `cancel` dan `inject-cancel` = SEMUA percobaan; `abort-mid` = informasi (tidak memengaruhi kode keluar skrip), KECUALI aksi `release-final` yang gagal (tombol tersangkut) menggagalkan ringkasan di SEMUA mode. Adanya aksi `preflight` = mode itu tidak lulus.
 
 ### Pengaman tombol (injektor)
 
@@ -233,7 +233,7 @@ platform/macos/examples/drag_probe_h4.sh [--replace] [--identity <nama>] [--tria
 
 | Mode (laporan) | Yang dilakukan |
 |---|---|
-| `read` (`read.json`) | Finder membuka `<out>/read-files` (a.txt, b.txt, c.txt) dan `<out>/dest-root`. Tiap percobaan: pilih ketiga berkas, TAHAN klik kiri, seret ke subfolder percobaan itu (`dest-root/read-01` untuk percobaan 1, `read-02` untuk percobaan 2, dst; sudah disiapkan skrip, agar Finder tidak memunculkan dialog "ganti berkas"), lepas. Probe dijalankan dengan `--expect a.txt,b.txt,c.txt`. Setelah 10 percobaan skrip bertanya apakah semua drag Finder tetap normal (berkas tersalin); jawaban ditulis ke `<out>/manual.txt`. |
+| `read` (`read.json`) | Finder membuka `<out>/read-files` (a.txt, b.txt, c.txt) dan `<out>/dest-root`. Tiap percobaan: pilih ketiga berkas, tahan Option dan klik kiri agar Finder menyalin, seret ke subfolder percobaan itu (`dest-root/read-01` untuk percobaan 1, `read-02` untuk percobaan 2, dst; sudah disiapkan skrip, agar Finder tidak memunculkan dialog "ganti berkas"), lepas klik lalu Option. Probe dijalankan dengan `--expect a.txt,b.txt,c.txt`. Setelah 10 percobaan skrip bertanya apakah semua drag Finder tetap normal (berkas tersalin); jawaban ditulis ke `<out>/manual.txt`. |
 | `promise` (`promise.json`) | Jendela biru muncul. Tiap percobaan seret jendela biru ke subfolder (`sub-a` atau `sub-b`) di Finder `dest-root`. Dijalankan dengan `--dest-root <out>/dest-root`. |
 | `inject` (`inject.json`) | Jangan sentuh mouse. Injektor menekan, menyeret ke zona hijau (`--drop self`), melepas. |
 | `inject-finder` (`inject-finder.json`) | Letakkan jendela Finder `dest-root` di sisi kanan layar dengan `sub-a` terlihat. Setelah Enter ada hitung mundur 8 detik: taruh kursor DI ATAS `sub-a`, lalu lepas mouse. Jangan geser jendela selama 10 percobaan. Dijalankan dengan `inject --name-prefix inject-finder --drop cursor --dest-root <out>/dest-root`; aksi bernama `inject-finder-NN`. |

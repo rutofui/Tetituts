@@ -136,7 +136,7 @@ for m in "${mode_list[@]}"; do
     read)
       echo "=== LANGKAH 1 (read): baca daftar berkas dari pasteboard drag ==="
       echo "Finder akan membuka $src_dir. Pada tiap percobaan (judul jendela probe menunjukkan nomor):"
-      echo "  pilih a.txt b.txt c.txt, TAHAN klik kiri, seret ke subfolder PERCOBAAN ITU di $dest, lepas, lalu ulangi."
+      echo "  pilih a.txt b.txt c.txt, tahan Option dan klik kiri untuk menyalin, seret ke subfolder PERCOBAAN ITU di $dest, lepas klik lalu Option, kemudian ulangi."
       echo "  Percobaan 1 -> read-01, percobaan 2 -> read-02, dst (subfolder sudah disiapkan; jangan pakai ulang"
       echo "  satu subfolder, agar Finder tidak menanyakan 'ganti berkas')."
       open "$src_dir"; open "$dest"
@@ -188,9 +188,9 @@ done
 echo
 echo "=== RINGKASAN ($out) ==="
 rc=0
-/usr/bin/python3 - "$out" "${mode_list[@]}" <<'PY' || rc=$?
+/usr/bin/python3 - "$out" "$trials" "${mode_list[@]}" <<'PY' || rc=$?
 import json, os, sys
-out, modes = sys.argv[1], sys.argv[2:]
+out, expected, modes = sys.argv[1], int(sys.argv[2]), sys.argv[3:]
 man = os.path.join(out, "manual.txt")
 # Jawaban "batal sebelum lepas" per mode (cancel <-> cancel, inject-cancel <-> inject-cancel).
 manual = {}
@@ -213,14 +213,20 @@ for m in modes:
         print(f"{m:14s} laporan rusak: {e}"); ok_all = False; continue
     acts = [a for a in r["actions"] if a["name"] != "preflight"]
     # release-final fail (tombol tersangkut) menggagalkan ringkasan di SEMUA mode, termasuk abort-mid.
-    if any(a["name"] == "release-final" and a["status"] == "fail" for a in acts):
+    release_failed = any(a["name"] == "release-final" and a["status"] == "fail" for a in acts)
+    if release_failed:
         ok_all = False
     pre = [a for a in r["actions"] if a["name"] == "preflight"]
-    c = {s: sum(1 for a in acts if a["status"] == s) for s in ("pass", "fail", "skip")}
-    n = len(acts)
     if pre:
         print(f"{m:14s} PREFLIGHT {pre[0]['status']}: {pre[0]['detail']}"); ok_all = False; continue
-    ok = n > 0 and c["pass"] >= need(m, n) and c["skip"] == 0
+    trials = [a for a in acts if a["name"] != "release-final"]
+    if sorted(a["name"] for a in trials) != sorted(f"{m}-{i:02}" for i in range(1, expected + 1)):
+        print(f"{m:14s} nomor percobaan tidak lengkap atau ganda (diminta {expected})")
+        ok_all = False
+        continue
+    c = {s: sum(1 for a in trials if a["status"] == s) for s in ("pass", "fail", "skip")}
+    n = len(trials)
+    ok = not release_failed and c["pass"] >= need(m, n) and c["skip"] == 0
     if m != "abort-mid":
         ok_all &= ok
     print(f"{m:14s} pass={c['pass']}/{n} fail={c['fail']} skip={c['skip']} ambang>={need(m, n)} -> {'LULUS' if ok else 'TIDAK'}")
@@ -228,7 +234,6 @@ for m in modes:
         if a["status"] != "pass":
             print(f"   {a['name']}: {a['status']} {a['detail']}")
     # Dokumen 7.8: gagal seragam "tombol kiri sudah dilepas" bisa artefak waktu callback AppKit.
-    trials = [a for a in acts if a["name"] != "release-final"]
     # Hanya jawaban manual milik mode itu sendiri yang dipakai (bukan jawaban cancel untuk inject-cancel).
     if m in ("cancel", "inject-cancel") and trials and all(
         a["status"] == "fail" and "sudah dilepas" in a["detail"] for a in trials
