@@ -411,6 +411,7 @@ impl Staging {
 }
 
 struct Inflight {
+    file_key: Option<FileKey>,
     publication: Publication,
     reply: Option<DeviceId>,
     local_gen: u64,
@@ -1155,7 +1156,7 @@ impl ClipSync {
             explicit,
             payload: p_payload,
         };
-        let prepared = match self.clip.prepare(offer, env.token) {
+        let prepared = match self.prepare(offer, env.token, out) {
             Ok(p) => p,
             Err(_) => {
                 self.drain(out);
@@ -1166,7 +1167,7 @@ impl ClipSync {
         self.drain(out);
         match payload {
             ClipPayload::Text(_) => {
-                self.apply_prepared(prepared, Some(peer), version, out);
+                self.apply_prepared(prepared, Some(peer), version, None, out);
             }
             ClipPayload::Files { offer } => {
                 self.pending_result = None;
@@ -1212,18 +1213,42 @@ impl ClipSync {
         }
     }
 
+    fn prepare(
+        &mut self,
+        offer: Offer,
+        token: u64,
+        out: &mut Vec<Output>,
+    ) -> Result<Prepared, crate::clipboard::Reject> {
+        let prepared = self.clip.prepare(offer, token)?;
+        // Retry Busy tidak lagi berada di staging. Tawaran baru yang diterima
+        // mengambil alih sebelum tick dapat menulis berkas lama ke clipboard.
+        while let Some(pos) = self
+            .inflight
+            .iter()
+            .position(|i| i.retry && i.file_key.is_some())
+        {
+            let old = self.inflight.remove(pos);
+            if self.inflight_live(&old.publication) {
+                self.fail_inflight(old, false, out);
+            }
+        }
+        Ok(prepared)
+    }
+
     /// `Clipboard::apply` lalu `Publish`; gagal -> `ClipResult` false bila `reply`.
     fn apply_prepared(
         &mut self,
         prepared: Prepared,
         reply: Option<DeviceId>,
         version: u64,
+        file_key: Option<FileKey>,
         out: &mut Vec<Output>,
     ) {
         match self.clip.apply(prepared) {
             Some(publication) => {
                 self.pending_result = None;
                 self.inflight.push(Inflight {
+                    file_key,
                     publication: publication.clone(),
                     reply,
                     local_gen: self.local_gen,
@@ -1434,6 +1459,21 @@ impl ClipSync {
             });
             return out;
         }
+        if let Some(pos) = self.inflight.iter().position(|i| {
+            i.retry
+                && i.file_key == Some(key)
+                && leg == Endpoint::Peer(i.publication.source)
+                && generation == i.publication.session
+        }) {
+            let inf = self.inflight.remove(pos);
+            let mut out = Vec::new();
+            if self.inflight_live(&inf.publication) {
+                let current =
+                    inf.publication.expect_token == env.token && inf.local_gen == self.local_gen;
+                self.fail_inflight(inf, current, &mut out);
+            }
+            return out;
+        }
         vec![]
     }
 
@@ -1569,7 +1609,7 @@ impl ClipSync {
                     explicit: job.explicit,
                     payload: Payload::Files(offer),
                 };
-                match self.clip.prepare(o, env.token) {
+                match self.prepare(o, env.token, &mut out) {
                     Ok(prepared) => {
                         self.drain(&mut out);
                         self.staging.push(Staging {
@@ -1612,7 +1652,7 @@ impl ClipSync {
             return out;
         }
         let reply = s.reply.then_some(from);
-        self.apply_prepared(s.prepared, reply, s.version, &mut out);
+        self.apply_prepared(s.prepared, reply, s.version, Some(s.key), &mut out);
         out
     }
 
@@ -1722,7 +1762,7 @@ impl ClipSync {
                 inf.busy += 1;
                 if inf.busy >= MAX_BUSY_RETRIES {
                     let inf = self.inflight.remove(pos);
-                    self.fail_inflight(inf, &mut out);
+                    self.fail_inflight(inf, true, &mut out);
                 } else {
                     inf.retry = true;
                 }
@@ -1730,7 +1770,7 @@ impl ClipSync {
             Err(_) => {
                 let inf = self.inflight.remove(pos);
                 if live {
-                    self.fail_inflight(inf, &mut out);
+                    self.fail_inflight(inf, true, &mut out);
                 }
             }
         }
@@ -1751,7 +1791,7 @@ impl ClipSync {
                 let live = self.inflight_live(p);
                 let inf = self.inflight.remove(i);
                 if live {
-                    self.fail_inflight(inf, out);
+                    self.fail_inflight(inf, true, out);
                 }
             } else {
                 self.inflight[i].withdrawn = true;
@@ -1760,7 +1800,7 @@ impl ClipSync {
         }
     }
 
-    fn fail_inflight(&mut self, inf: Inflight, out: &mut Vec<Output>) {
+    fn fail_inflight(&mut self, inf: Inflight, visible: bool, out: &mut Vec<Output>) {
         if let Some(p) = inf.reply {
             self.send(
                 out,
@@ -1771,7 +1811,9 @@ impl ClipSync {
                 },
             );
         }
-        out.push(Output::Status(ClipboardStatus::Failed));
+        if visible {
+            out.push(Output::Status(ClipboardStatus::Failed));
+        }
     }
 
     pub fn tick(&mut self, env: Env) -> Vec<Output> {
@@ -1803,7 +1845,7 @@ impl ClipSync {
             } else {
                 let inf = self.inflight.remove(i);
                 if self.inflight_live(&inf.publication) {
-                    self.fail_inflight(inf, &mut out);
+                    self.fail_inflight(inf, true, &mut out);
                 }
             }
         }
@@ -2161,10 +2203,10 @@ impl ClipSync {
                         explicit: job.explicit,
                         payload: Payload::Text(text.clone()),
                     };
-                    match self.clip.prepare(o, env.token) {
+                    match self.prepare(o, env.token, out) {
                         Ok(prepared) => {
                             self.drain(out);
-                            self.apply_prepared(prepared, None, l.version, out);
+                            self.apply_prepared(prepared, None, l.version, None, out);
                         }
                         Err(_) => self.drain(out),
                     }

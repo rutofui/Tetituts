@@ -1153,6 +1153,9 @@ pub trait HookHost {
     fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError>;
     fn data_dialer(&self, peer: DeviceId) -> Option<DataDialer>;
     fn binding(&self, peer: DeviceId) -> Option<ControlBinding>;
+    fn negotiated_caps(&self, _peer: DeviceId) -> Caps {
+        Caps::empty()
+    }
     fn route_class(&self, peer: DeviceId) -> Option<RouteClass>;
     fn emit(&mut self, ev: EngineEvent);
     fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)>;
@@ -1170,15 +1173,37 @@ pub trait HookHost {
 /// Konteks yang diberikan engine ke tiap kait. Hanya valid selama panggilan kait.
 pub struct HookCtx<'a> {
     host: &'a mut dyn HookHost,
+    sent_file_offer: Option<(DeviceId, OfferId, u64)>,
 }
 
 impl<'a> HookCtx<'a> {
     pub fn new(host: &'a mut dyn HookHost) -> Self {
-        HookCtx { host }
+        HookCtx {
+            host,
+            sent_file_offer: None,
+        }
     }
 
     pub fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError> {
-        self.host.send(peer, msg)
+        let sent = match &msg {
+            Message::ClipOffer {
+                version,
+                payload: crate::proto::ClipPayload::Files { offer },
+                ..
+            } => Some((peer, *offer, *version)),
+            _ => None,
+        };
+        self.host.send(peer, msg)?;
+        if sent.is_some() {
+            self.sent_file_offer = sent;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn file_offer_version(&self, peer: DeviceId, offer: OfferId) -> Option<u64> {
+        self.sent_file_offer
+            .filter(|(p, o, _)| *p == peer && *o == offer)
+            .map(|(_, _, v)| v)
     }
     /// Rute dipilih `engine/net.rs`. `Some` JIKA DAN HANYA JIKA perangkat ini
     /// klien TLS koneksi kendali yang hidup untuk `peer` (pembuka `data/1`,
@@ -1193,6 +1218,9 @@ impl<'a> HookCtx<'a> {
     /// Untuk mengikat koneksi data yang masuk, di pekerja.
     pub fn binding(&self, peer: DeviceId) -> Option<ControlBinding> {
         self.host.binding(peer)
+    }
+    pub fn negotiated_caps(&self, peer: DeviceId) -> Caps {
+        self.host.negotiated_caps(peer)
     }
     pub fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
         self.host.route_class(peer)

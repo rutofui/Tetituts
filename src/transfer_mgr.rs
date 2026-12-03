@@ -437,6 +437,10 @@ struct Xfer {
 }
 
 impl Xfer {
+    fn clipboard_deadline(&self, now: Instant) -> Option<Instant> {
+        (self.purpose == Purpose::Clipboard).then(|| now + crate::clip_sync::FILE_IDLE)
+    }
+
     fn is_terminal(&self) -> bool {
         self.phase == Phase::Terminal
     }
@@ -1194,6 +1198,7 @@ impl TransferMgr {
                 let x = self.xfers.get_mut(&offer).expect("ada");
                 x.done = done_from(&x.entries, x.total, pos).unwrap_or(0);
                 x.phase = Phase::Accepted;
+                x.deadline = x.clipboard_deadline(now);
                 out.push(Effect::Send {
                     peer,
                     msg: answer(offer, true, pos, None),
@@ -1221,8 +1226,15 @@ impl TransferMgr {
         if x.flags.attempt != attempt || !matches!(x.phase, Phase::Accepted | Phase::Running) {
             return out;
         }
+        if x.deadline.is_some_and(|d| now >= d) {
+            return self.tick(now);
+        }
         let done = done.min(x.total);
+        if x.purpose == Purpose::Clipboard && done < x.done {
+            return out;
+        }
         if done > x.done {
+            x.deadline = x.clipboard_deadline(now);
             // Anggaran coba-ulang berlaku per macet, bukan seumur transfer: kemajuan baru
             // melewati titik tertinggi sebelumnya memulihkannya.
             x.retries = 0;
@@ -1250,6 +1262,7 @@ impl TransferMgr {
         }
         x.done = x.total;
         x.phase = Phase::Verified;
+        x.deadline = x.clipboard_deadline(now);
         let peer = x.peer;
         out.push(Effect::Send {
             peer,
@@ -1484,7 +1497,15 @@ impl TransferMgr {
         expired.sort_by_key(|(o, _, _)| self.xfers[o].seq);
         for (offer, phase, role) in expired {
             match (role, phase) {
-                (_, Phase::Suspended) => self.end(
+                (
+                    _,
+                    Phase::Accepted
+                    | Phase::Running
+                    | Phase::Preparing
+                    | Phase::Verified
+                    | Phase::Publishing
+                    | Phase::Suspended,
+                ) => self.end(
                     now,
                     offer,
                     TransferState::Failed {
@@ -1590,6 +1611,13 @@ impl TransferMgr {
     }
 
     /// Jumlah transfer yang menempati slot (batas `max_concurrent_transfers`).
+    pub(crate) fn active_non_clipboard(&self) -> usize {
+        self.xfers
+            .values()
+            .filter(|x| x.counted() && x.purpose != Purpose::Clipboard)
+            .count()
+    }
+
     pub fn active_count(&self) -> usize {
         self.xfers.values().filter(|x| x.counted()).count()
     }
@@ -1914,7 +1942,7 @@ impl TransferMgr {
             return;
         };
         x.phase = Phase::Preparing;
-        x.deadline = None;
+        x.deadline = x.clipboard_deadline(now);
         out.push(Effect::StartReceive {
             offer,
             peer: x.peer,
@@ -1945,6 +1973,7 @@ impl TransferMgr {
             return;
         };
         x.phase = Phase::Publishing;
+        x.deadline = x.clipboard_deadline(now);
         out.push(Effect::Publish {
             offer,
             peer: x.peer,
@@ -2253,7 +2282,7 @@ impl TransferMgr {
             return;
         };
         x.phase = Phase::Preparing;
-        x.deadline = None;
+        x.deadline = x.clipboard_deadline(now);
         out.push(Effect::StartReceive {
             offer,
             peer,
@@ -2434,7 +2463,7 @@ impl TransferMgr {
         let x = self.xfers.get_mut(&offer).expect("ada");
         x.done = done;
         x.phase = Phase::Accepted;
-        x.deadline = None;
+        x.deadline = x.clipboard_deadline(now);
         let flags = x.flags.clone();
         match role {
             Role::Out => {
@@ -2527,7 +2556,7 @@ impl TransferMgr {
             _ => return,
         }
         x.phase = Phase::Verified;
-        x.deadline = None;
+        x.deadline = x.clipboard_deadline(now);
         x.done = x.total;
         self.emit(now, offer, true, out);
     }
@@ -2547,13 +2576,45 @@ impl TransferMgr {
         if x.is_terminal() || x.phase == Phase::Queued || x.phase == Phase::Manifesting {
             return;
         }
-        match x.role {
-            Role::Out if x.peer == peer => {}
-            Role::Relay if x.peer2 == Some(peer) => out.push(Effect::Send {
+        let sender_ok = match x.role {
+            Role::Out => x.peer == peer,
+            Role::Relay => x.peer2 == Some(peer),
+            Role::In => false,
+        };
+        if !sender_ok {
+            return;
+        }
+        if x.purpose == Purpose::Clipboard {
+            if x.phase != Phase::Verified {
+                return;
+            }
+            if entries.len() != x.top.len()
+                || !entries
+                    .iter()
+                    .zip(&x.top)
+                    .all(|((id, outcome), (expected, _))| {
+                        id == expected && matches!(outcome, EntryOutcome::Published { .. })
+                    })
+            {
+                self.end(
+                    now,
+                    offer,
+                    TransferState::Failed {
+                        why: "verify_failed".into(),
+                    },
+                    CleanupReason::Failed,
+                    Some(CancelReason::VerifyFailed),
+                    None,
+                    out,
+                );
+                return;
+            }
+        }
+        if x.role == Role::Relay {
+            out.push(Effect::Send {
                 peer: x.peer,
                 msg: raw.clone(),
-            }),
-            _ => return,
+            });
         }
         let results: Vec<EntryResult> = entries
             .iter()
@@ -2960,6 +3021,82 @@ mod tests {
     }
 
     // ------------------------------------------------------------ alur masuk
+
+    #[test]
+    fn ws4_k2_data_idle_only_advancing_bytes_refresh_deadline() {
+        let (mut m, now) = mgr_with(&[(B, true)]);
+        m.set_auto_accept(true);
+        let mut manifest = offer_to(ME, B, vec![fw("a.txt", 100)]);
+        if let Message::TransferOffer { purpose, .. } = &mut manifest {
+            *purpose = Purpose::Clipboard;
+        }
+        let effects = m.on_message(now, B, &manifest);
+        let flags = start_receive(&effects).unwrap().1;
+        m.receiver_ready(now, OFFER, flags.attempt, Ok(Some((0, 0))));
+        let at = |s| now + Duration::from_secs(s);
+        m.progress(at(40), OFFER, flags.attempt, 20);
+        m.tick(at(65));
+        assert_eq!(state_of(&m, OFFER), TransferState::Running);
+        m.progress(at(75), OFFER, flags.attempt, 10);
+        m.progress(at(90), OFFER, flags.attempt, 20);
+        m.tick(at(100));
+        assert!(matches!(state_of(&m, OFFER), TransferState::Failed { .. }));
+        assert_eq!(m.active_count(), 0);
+    }
+
+    #[test]
+    fn ws4_k2_verified_or_publishing_clipboard_releases_slot_at_deadline() {
+        for outgoing in [false, true] {
+            let (mut m, now) = mgr_with(&[(B, true)]);
+            m.limits.max_concurrent_transfers = 1;
+            let path = PathBuf::from("/x/a.txt");
+            if outgoing {
+                m.send_files(now, OFFER, B, B, vec![path.clone()], Purpose::Clipboard);
+                m.manifest_ready(
+                    now,
+                    OFFER,
+                    ManifestOutcome::Ready {
+                        manifest: validated(&[("a.txt", EntryKind::File, 100)]),
+                        hashes: vec![[9; 32]],
+                    },
+                );
+                m.on_message(
+                    now,
+                    B,
+                    &Message::TransferAnswer {
+                        offer: OFFER,
+                        accept: true,
+                        resume: Some((0, 0)),
+                        why: None,
+                    },
+                );
+                m.on_message(now, B, &Message::TransferVerified { offer: OFFER });
+            } else {
+                m.set_auto_accept(true);
+                let mut manifest = offer_to(ME, B, vec![fw("a.txt", 100)]);
+                if let Message::TransferOffer { purpose, .. } = &mut manifest {
+                    *purpose = Purpose::Clipboard;
+                }
+                m.on_message(now, B, &manifest);
+                m.receiver_ready(now, OFFER, cur(&m), Ok(Some((0, 0))));
+                assert!(publish_of(&m.receive_complete(now, OFFER, cur(&m))).is_some());
+            }
+            m.tick(now + Duration::from_secs(59));
+            assert_eq!(state_of(&m, OFFER), TransferState::Verified);
+            let expired_at = now + crate::clip_sync::FILE_IDLE;
+            let expired = m.tick(expired_at);
+            assert_eq!(count(&expired, is_cleanup), 1);
+            assert!(msgs(&expired, B).contains(&Message::TransferCancel {
+                offer: OFFER,
+                why: CancelReason::Timeout,
+            }));
+            assert_eq!(m.active_count(), 0);
+            assert!(m
+                .send_files(expired_at, [8; 16], B, B, vec![path], Purpose::Clipboard)
+                .iter()
+                .any(|effect| matches!(effect, Effect::BuildManifest { .. })));
+        }
+    }
 
     #[test]
     fn alur_masuk_manual_lengkap_sampai_done() {

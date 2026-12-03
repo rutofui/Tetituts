@@ -858,6 +858,18 @@ impl HookHost for HostView<'_> {
     fn binding(&self, peer: DeviceId) -> Option<crate::link::ControlBinding> {
         self.exposed(&peer).map(|l| l.mux.binding())
     }
+    fn negotiated_caps(&self, peer: DeviceId) -> Caps {
+        self.exposed(&peer)
+            .and_then(|l| {
+                self.core
+                    .peers
+                    .get(&peer)?
+                    .last_hello
+                    .as_ref()
+                    .map(|h| l.sent_caps & h.caps)
+            })
+            .unwrap_or_default()
+    }
     fn route_class(&self, peer: DeviceId) -> Option<RouteClass> {
         let live = self.exposed(&peer)?;
         Some(self.core.net.route_class(peer).unwrap_or(live.class))
@@ -987,7 +999,7 @@ pub(crate) fn compute_caps(
         caps |= Caps::CLIP_FILES;
     }
     if sharing {
-        caps |= Caps::FILE_RECEIVE | Caps::FILE_SEND;
+        caps |= Caps::FILE_RECEIVE | Caps::FILE_SEND | Caps::CLIP_PREPARE_PROGRESS;
     }
     if sink_usable(sink) || source.pointer_observe || source.barriers {
         caps |= Caps::LAYOUT_SYNC;

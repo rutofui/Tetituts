@@ -38,44 +38,11 @@ const FOREIGN_OURS_QUIET: Duration = Duration::from_secs(3);
 
 /// Permintaan bagian clipboard ke koordinator (jembatan clipboard-file, D-12).
 #[derive(Debug)]
-pub(crate) enum ClipReq {
-    /// Hub: `clip_sync::Output::NeedFiles` diteruskan. Koordinator memulai transfer
-    /// `Purpose::Clipboard` (`source == Local`: kirim `paths`; `source == Peer(b)`:
-    /// lewat B) lalu memanggil `ClipPart::files_offered`.
-    NeedFiles {
-        source: Endpoint,
-        version: u64,
-        dst: Endpoint,
-        /// Jalur berkas lokal bila `source == Local` (dari `ClipRead`), selain itu kosong.
-        paths: Vec<PathBuf>,
-    },
-    /// `clip_sync::Output::CancelFiles`: hub mengirim `TransferCancel` ke tujuan;
-    /// tujuan membuang staging tawaran itu.
-    CancelFiles { peer: Endpoint, offer: OfferId },
-}
-
-#[derive(Debug)]
 pub(crate) enum ClipReqK2 {
     NeedFiles { job: FileJob, paths: Vec<PathBuf> },
     CancelFiles { peer: Endpoint, offer: OfferId },
     RequestFilesReady(RequestKey, Vec<PathBuf>),
     RequestFilesFailed(RequestKey, &'static str),
-}
-
-fn legacy(requests: Vec<ClipReqK2>) -> Vec<ClipReq> {
-    requests
-        .into_iter()
-        .filter_map(|request| match request {
-            ClipReqK2::NeedFiles { job, paths } => Some(ClipReq::NeedFiles {
-                source: job.source,
-                version: job.version,
-                dst: job.dst,
-                paths,
-            }),
-            ClipReqK2::CancelFiles { peer, offer } => Some(ClipReq::CancelFiles { peer, offer }),
-            ClipReqK2::RequestFilesReady(..) | ClipReqK2::RequestFilesFailed(..) => None,
-        })
-        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -149,6 +116,7 @@ pub(crate) struct ClipPart {
     local_token: Option<u64>,
     /// Token hasil tulisan terakhir kita.
     write_token: Option<u64>,
+    written_offer: Option<OfferId>,
     quiet_until: Option<Instant>,
     status: ClipboardStatus,
     origin: Option<PeerName>,
@@ -157,7 +125,7 @@ pub(crate) struct ClipPart {
     files: BTreeMap<OfferId, Vec<PathBuf>>,
     last_denial: BTreeMap<Endpoint, PermissionIssue>,
     /// (versi `ClipAnnounce`, token salinan lokal) terakhir yang kita umumkan: dasar
-    /// pencocokan `TransferRequest` hub (`files_for_request`).
+    /// pencocokan `TransferRequest` hub.
     announced: BTreeMap<DeviceId, (u64, u64)>,
     pending_requests: BTreeMap<RequestKey, (u64, DeviceId, Retry)>,
     pending_local: BTreeMap<u64, Retry>,
@@ -183,6 +151,7 @@ impl ClipPart {
             pending_requests: BTreeMap::new(),
             pending_local: BTreeMap::new(),
             write_token: None,
+            written_offer: None,
             quiet_until: None,
             status: ClipboardStatus::Idle,
             origin: None,
@@ -200,13 +169,8 @@ impl ClipPart {
         }
         let caps = cx.clipboard().caps();
         let mut s = ClipSync::new(self.me, self.name.clone(), caps);
-        if let Ok(meta) = cx.clipboard().peek() {
-            self.initial_token = Some(meta.token);
-        }
-        let env = Env {
-            now: cx.now(),
-            token: cx.clipboard().change_token(),
-        };
+        let env = Self::env(cx);
+        self.initial_token = Some(env.token);
         if self.paused {
             let _ = s.set_paused(true, env);
         }
@@ -347,6 +311,10 @@ impl ClipPart {
                     let result = self.write(cx, &p.payload, p.expect_token);
                     if let Ok(t) = result {
                         self.write_token = Some(t);
+                        self.written_offer = match p.payload {
+                            crate::clipboard::Payload::Files(offer) => Some(offer),
+                            crate::clipboard::Payload::Text(_) => None,
+                        };
                         self.quiet_until = Some(cx.now() + FOREIGN_OURS_QUIET);
                     }
                     if !matches!(result, Err(PublishFailure::Busy)) {
@@ -507,7 +475,9 @@ impl ClipPart {
         offer: OfferId,
     ) -> Option<Vec<ClipReqK2>> {
         let job = self.sync().waiting_id(id)?;
-        Some(self.files_offered_k2(cx, job.dst, job.source, job.version, offer))
+        Some(self.drive(cx, |s, env| {
+            s.files_offered(job.dst, job.source, job.version, offer, env)
+        }))
     }
 
     pub fn fail_start(&mut self, cx: &mut HookCtx<'_>, id: u64, reason: &str) -> Vec<ClipReqK2> {
@@ -531,6 +501,17 @@ impl ClipPart {
             .file_progress(key, leg, generation, progress, cx.now())
     }
 
+    pub fn publication_pending(&self, offer: OfferId) -> bool {
+        self.sync
+            .as_ref()
+            .is_some_and(|s| s.has_inflight_files(offer))
+    }
+
+    pub fn cache_in_use(&self, offer: OfferId, os_token: u64) -> bool {
+        self.publication_pending(offer)
+            || (self.written_offer == Some(offer) && self.write_token == Some(os_token))
+    }
+
     pub fn staging_key(&self, peer: DeviceId, generation: u64, offer: OfferId) -> Option<FileKey> {
         self.sync.as_ref()?.staging_key(peer, generation, offer)
     }
@@ -550,7 +531,10 @@ impl ClipPart {
                     return vec![];
                 };
                 let mut reqs = self.refresh_perms(cx);
-                reqs.extend(self.files_ready_k2(cx, peer, offer, paths));
+                if self.sync().staging_offer(key, leg, generation).is_some() {
+                    self.files.insert(offer, paths);
+                    reqs.extend(self.drive(cx, |s, env| s.files_ready(peer, offer, env)));
+                }
                 return reqs;
             }
             Err(reason) => reason,
@@ -767,31 +751,20 @@ impl ClipPart {
     // ------------------------------------------------------------ pemantau
 
     pub fn tick_k2(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReqK2> {
-        self.tick_inner(cx, now, true)
-    }
-
-    fn tick_inner(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        now: Instant,
-        deadlines: bool,
-    ) -> Vec<ClipReqK2> {
         let mut reqs = self.refresh_perms(cx);
         self.ensure(cx);
         let env = Env {
             now,
             token: cx.clipboard().change_token(),
         };
-        if deadlines {
-            let expired = self.sync().expire_files(env);
-            if expired.contains(&Output::Status(SyncStatus::Failed)) {
-                file_notice(
-                    cx,
-                    "kemajuan berkas atau hasil publikasi clipboard tidak teramati",
-                );
-            }
-            reqs.extend(self.run(cx, expired));
+        let expired = self.sync().expire_files(env);
+        if expired.contains(&Output::Status(SyncStatus::Failed)) {
+            file_notice(
+                cx,
+                "kemajuan berkas atau hasil publikasi clipboard tidak teramati",
+            );
         }
+        reqs.extend(self.run(cx, expired));
         reqs.extend(self.retry_reads(cx, now));
         let outs = self.sync().tick(env);
         reqs.extend(self.run(cx, outs));
@@ -855,158 +828,6 @@ impl ClipPart {
 
     // ------------------------------------------------------------ berkas
 
-    /// Hub: transfer untuk `NeedFiles` sudah ditawarkan dengan `offer`.
-    pub fn files_offered_k2(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        dst: Endpoint,
-        source: Endpoint,
-        version: u64,
-        offer: OfferId,
-    ) -> Vec<ClipReqK2> {
-        self.drive(cx, |s, env| {
-            s.files_offered(dst, source, version, offer, env)
-        })
-    }
-
-    /// Berkas clipboard dari `from` untuk `offer` sudah ada di `Cache` (`paths`).
-    pub fn files_ready_k2(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        from: DeviceId,
-        offer: OfferId,
-        paths: Vec<PathBuf>,
-    ) -> Vec<ClipReqK2> {
-        if !self.expects_files(from, offer) {
-            return Vec::new();
-        }
-        self.files.insert(offer, paths);
-        let reqs = self.drive(cx, |s, env| s.files_ready(from, offer, env));
-        // Simpan jalur jika tulisan tertunda retry `Busy`; selain itu buang agar tak bocor.
-        if !self.sync().has_inflight_files(offer) {
-            self.files.remove(&offer);
-        }
-        reqs
-    }
-
-    /// Transfer berkas clipboard gagal/batal.
-    pub fn files_failed_k2(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        from: DeviceId,
-        offer: OfferId,
-    ) -> Vec<ClipReqK2> {
-        if !self.expects_files(from, offer) {
-            return Vec::new();
-        }
-        self.files.remove(&offer);
-        let reqs = self.drive(cx, |s, env| s.files_failed(from, offer, env));
-        self.status = ClipboardStatus::Failed;
-        reqs
-    }
-
-    /// Sumber (bukan hub): hub meminta berkas untuk pengumuman `version`. Hanya bila
-    /// versi itu pengumuman kita yang terakhir DAN isi clipboard OS masih salinan
-    /// lokal yang sama (token cocok, bukan rahasia, bukan tulisan kita); selain itu
-    /// `None` (berkas yang salah tidak boleh terkirim).
-    pub fn files_for_request(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        version: u64,
-    ) -> Option<Vec<PathBuf>> {
-        let (_, token) = self
-            .announced
-            .values()
-            .find(|(v, t)| *v == version && Some(*t) == self.local_token)?;
-        match Self::read_files(cx, *token) {
-            ReadState::Ready(p) => Some(p),
-            _ => None,
-        }
-    }
-
-    pub fn session_up(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        peer: DeviceId,
-        s: ClipSession,
-    ) -> Vec<ClipReq> {
-        legacy(self.session_up_k2(cx, peer, s))
-    }
-
-    pub fn session_down(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReq> {
-        legacy(self.session_down_k2(cx, peer))
-    }
-
-    pub fn revoke(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReq> {
-        legacy(self.revoke_k2(cx, peer))
-    }
-
-    pub fn on_message(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        peer: DeviceId,
-        msg: &Message,
-    ) -> Vec<ClipReq> {
-        legacy(self.on_message_k2(cx, peer, msg))
-    }
-
-    pub fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) -> Vec<ClipReq> {
-        legacy(self.on_command_k2(cx, cmd))
-    }
-
-    pub fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, new: FocusView) -> Vec<ClipReq> {
-        legacy(self.on_focus_changed_k2(cx, new))
-    }
-
-    pub fn on_target_lease_changed(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        active: Option<(DeviceId, LeasePurpose)>,
-    ) -> Vec<ClipReq> {
-        legacy(self.on_target_lease_changed_k2(cx, active))
-    }
-
-    pub fn on_job(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        job: Box<dyn Any + Send>,
-    ) -> Result<Vec<ClipReq>, Box<dyn Any + Send>> {
-        self.on_job_k2(cx, job).map(legacy)
-    }
-
-    pub fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReq> {
-        legacy(self.tick_inner(cx, now, false))
-    }
-
-    pub fn files_offered(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        dst: Endpoint,
-        source: Endpoint,
-        version: u64,
-        offer: OfferId,
-    ) -> Vec<ClipReq> {
-        legacy(self.files_offered_k2(cx, dst, source, version, offer))
-    }
-
-    pub fn files_ready(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        from: DeviceId,
-        offer: OfferId,
-        paths: Vec<PathBuf>,
-    ) -> Vec<ClipReq> {
-        legacy(self.files_ready_k2(cx, from, offer, paths))
-    }
-
-    pub fn files_failed(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        from: DeviceId,
-        offer: OfferId,
-    ) -> Vec<ClipReq> {
-        legacy(self.files_failed_k2(cx, from, offer))
-    }
     pub fn request_token(
         &self,
         cx: &mut HookCtx<'_>,
@@ -1142,12 +963,6 @@ impl ClipPart {
         out
     }
 
-    pub fn expects_files(&self, peer: DeviceId, offer: OfferId) -> bool {
-        self.sync
-            .as_ref()
-            .is_some_and(|s| s.expects_files(peer, offer))
-    }
-
     pub fn view(&self) -> ClipboardView {
         ClipboardView {
             paused: self.paused,
@@ -1209,7 +1024,9 @@ mod tests {
 
     struct TestClipboard {
         inner: MemoryClipboard,
+        first_peek_busy: std::cell::Cell<bool>,
         read_error: Option<io::ErrorKind>,
+        write_busy: bool,
     }
 
     impl ClipboardBackend for TestClipboard {
@@ -1220,6 +1037,9 @@ mod tests {
             self.inner.change_token()
         }
         fn peek(&self) -> io::Result<crate::ports::ClipMeta> {
+            if self.first_peek_busy.replace(false) {
+                return Err(io::ErrorKind::WouldBlock.into());
+            }
             self.inner.peek()
         }
         fn read(&self) -> io::Result<crate::ports::ClipRead> {
@@ -1232,6 +1052,9 @@ mod tests {
             self.inner.write_text(text, expect)
         }
         fn write_files(&mut self, paths: &[PathBuf], expect: u64) -> Result<u64, ClipWriteError> {
+            if self.write_busy {
+                return Err(ClipWriteError::Io(io::ErrorKind::WouldBlock.into()));
+            }
             self.inner.write_files(paths, expect)
         }
         fn clear_if_token(&mut self, token: u64) -> io::Result<bool> {
@@ -1318,6 +1141,15 @@ mod tests {
     }
 
     fn rig_with_clipboard(hub_peer: bool, focus: FocusView, clip: MemoryClipboard) -> Rig {
+        rig_with_startup_peek(hub_peer, focus, clip, false)
+    }
+
+    fn rig_with_startup_peek(
+        hub_peer: bool,
+        focus: FocusView,
+        clip: MemoryClipboard,
+        first_peek_busy: bool,
+    ) -> Rig {
         let h = clip.handle();
         let peer = if hub_peer { HUB } else { T1 };
         let mut perms = BTreeMap::new();
@@ -1326,7 +1158,9 @@ mod tests {
             host: Host {
                 clip: TestClipboard {
                     inner: clip,
+                    first_peek_busy: std::cell::Cell::new(first_peek_busy),
                     read_error: None,
+                    write_busy: false,
                 },
                 sent: vec![],
                 events: vec![],
@@ -1342,7 +1176,7 @@ mod tests {
             peer_is_controller: hub_peer,
             generation: 1,
         };
-        r.part.session_up(cx!(r), peer, s);
+        r.part.session_up_k2(cx!(r), peer, s);
         r
     }
 
@@ -1350,12 +1184,12 @@ mod tests {
         fn at(&self, ms: u64) -> Instant {
             self.host.t0 + Duration::from_millis(ms)
         }
-        fn tick(&mut self, ms: u64) -> Vec<ClipReq> {
+        fn tick(&mut self, ms: u64) -> Vec<ClipReqK2> {
             let now = self.at(ms);
-            self.part.tick(cx!(self), now)
+            self.part.tick_k2(cx!(self), now)
         }
-        fn msg(&mut self, from: DeviceId, m: Message) -> Vec<ClipReq> {
-            self.part.on_message(cx!(self), from, &m)
+        fn msg(&mut self, from: DeviceId, m: Message) -> Vec<ClipReqK2> {
+            self.part.on_message_k2(cx!(self), from, &m)
         }
         fn sent_kinds(&self) -> Vec<&Message> {
             self.host.sent.iter().map(|(_, m)| m).collect()
@@ -1420,7 +1254,7 @@ mod tests {
         let v = format!("{:?}", r.part.view());
         assert!(!v.contains(SECRET));
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: [7; 32] });
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: [7; 32] });
         assert!(!format!("{:?}", r.host.events).contains(SECRET));
     }
 
@@ -1453,7 +1287,7 @@ mod tests {
             Message::ClipResult { applied: false, .. }
         ));
         r.part
-            .on_target_lease_changed(cx!(r), Some((HUB, LeasePurpose::Focus)));
+            .on_target_lease_changed_k2(cx!(r), Some((HUB, LeasePurpose::Focus)));
         r.msg(HUB, offer_text(2, false, "terima"));
         assert_eq!(r.h.content(), ClipContent::Text("terima".into()));
     }
@@ -1462,13 +1296,13 @@ mod tests {
     fn pause_blocks_triggers_and_updates_view() {
         let mut r = rig(true, FocusView::Local);
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardPause(true));
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(true));
         assert!(r.part.view().paused);
         r.h.external_set_text("x");
         r.tick(300);
         assert!(r.sent_kinds().is_empty());
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardPause(false));
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(false));
         assert!(!r.part.view().paused);
         r.h.external_set_text("y");
         r.tick(600);
@@ -1483,7 +1317,7 @@ mod tests {
         assert!(r.sent_kinds().is_empty());
         assert_eq!(r.h.read_count(), 0);
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
         assert!(matches!(
             r.host.sent.last().unwrap(),
             (T1, Message::ClipOffer { explicit: true, .. })
@@ -1525,16 +1359,37 @@ mod tests {
     #[test]
     fn startup_clipboard_is_only_sent_when_requested() {
         let mut r = rig_with_clipboard(false, FocusView::Local, MemoryClipboard::with_text("awal"));
-        r.part.on_focus_changed(cx!(r), FocusView::Peer(T1));
+        r.part.on_focus_changed_k2(cx!(r), FocusView::Peer(T1));
         r.tick(300);
         assert!(r.host.sent.is_empty());
         assert_eq!(r.h.read_count(), 0);
 
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
         assert!(matches!(
             r.sent_kinds().as_slice(),
             [Message::ClipOffer { explicit: true, payload: ClipPayload::Text(text), .. }] if text == "awal"
+        ));
+    }
+
+    #[test]
+    fn startup_busy_peek_does_not_share_old_clipboard() {
+        let mut r = rig_with_startup_peek(
+            false,
+            FocusView::Local,
+            MemoryClipboard::with_text("awal"),
+            true,
+        );
+        r.part.on_focus_changed_k2(cx!(r), FocusView::Peer(T1));
+        r.tick(300);
+        assert!(r.host.sent.is_empty());
+        assert_eq!(r.h.read_count(), 0);
+
+        r.h.external_set_text("baru");
+        r.tick(600);
+        assert!(matches!(
+            r.sent_kinds().as_slice(),
+            [Message::ClipOffer { explicit: false, payload: ClipPayload::Text(text), .. }] if text == "baru"
         ));
     }
 
@@ -1544,11 +1399,11 @@ mod tests {
         r.h.external_set_text("lama");
         r.tick(300);
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
         r.host.sent.clear();
 
         r.h.external_set_text("baru");
-        r.part.on_focus_changed(cx!(r), FocusView::Peer(T1));
+        r.part.on_focus_changed_k2(cx!(r), FocusView::Peer(T1));
         assert!(matches!(
             r.sent_kinds().as_slice(),
             [Message::ClipOffer { explicit: false, payload: ClipPayload::Text(text), .. }] if text == "baru"
@@ -1559,7 +1414,7 @@ mod tests {
     fn hub_send_error_is_a_notice_with_known_code() {
         let mut r = rig(false, FocusView::Local);
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
         assert!(matches!(
             r.host.events[..],
             [EngineEvent::Notice {
@@ -1575,7 +1430,7 @@ mod tests {
         r.h.external_set_text("pertama");
         r.tick(300);
         r.part
-            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
         let Some((T1, Message::ClipOffer { version, .. })) = r.host.sent.last() else {
             panic!("tawaran ke T1");
         };
@@ -1608,7 +1463,7 @@ mod tests {
 
     fn announce_text_from_t2(r: &mut Rig) {
         r.host.perms.insert(T2, (all(), all()));
-        r.part.session_up(
+        r.part.session_up_k2(
             cx!(r),
             T2,
             ClipSession {
@@ -1632,7 +1487,7 @@ mod tests {
             let mut r = rig(false, FocusView::Local);
             announce_text_from_t2(&mut r);
             r.part
-                .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+                .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
             r.h.set_fail_io(local_write_fails);
             r.msg(
                 T2,
@@ -1674,7 +1529,7 @@ mod tests {
             for after_publish in [false, true] {
                 let (mut r, version) = waiting_for_t1();
                 announce_text_from_t2(&mut r);
-                r.part.on_focus_changed(cx!(r), FocusView::Local);
+                r.part.on_focus_changed_k2(cx!(r), FocusView::Local);
                 if after_publish {
                     r.msg(
                         T2,
@@ -1707,17 +1562,17 @@ mod tests {
             let (mut r, version) = waiting_for_t1();
             match how {
                 "disconnect" => {
-                    r.part.session_down(cx!(r), T1);
+                    r.part.session_down_k2(cx!(r), T1);
                 }
                 "revoke" => {
-                    r.part.revoke(cx!(r), T1);
+                    r.part.revoke_k2(cx!(r), T1);
                 }
                 "permission" => {
                     r.host.perms.get_mut(&T1).unwrap().1.clip_write = false;
                     r.tick(600);
                 }
                 _ => {
-                    r.part.session_down(cx!(r), [4; 32]);
+                    r.part.session_down_k2(cx!(r), [4; 32]);
                 }
             }
             let expected = if how == "unrelated" {
@@ -1782,12 +1637,18 @@ mod tests {
         let mut r = rig(true, FocusView::Local);
         let offer = [5; 16];
         r.msg(HUB, offer_files(1, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
         assert_eq!(r.part.view().status, ClipboardStatus::Receiving);
-        assert!(r.part.expects_files(HUB, offer));
+        assert!(r.part.staging_key(HUB, 1, offer).is_some());
         // salinan lokal baru, polling belum jalan: tulis ber-token harapan usang gagal
         r.h.external_set_text("lokal");
-        r.part
-            .files_ready(cx!(r), HUB, offer, vec![PathBuf::from("/tmp/a")]);
+        r.part.file_terminal(
+            cx!(r),
+            key,
+            Endpoint::Peer(HUB),
+            1,
+            Ok(vec![PathBuf::from("/tmp/a")]),
+        );
         assert_eq!(r.h.content(), ClipContent::Text("lokal".into()));
         assert!(r.h.writes().is_empty());
         assert!(matches!(
@@ -1801,14 +1662,20 @@ mod tests {
         let mut r = rig(true, FocusView::Local);
         let offer = [5; 16];
         r.msg(HUB, offer_files(1, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
         r.h.external_set_text("lokal");
         let reqs = r.tick(300);
         assert!(reqs
             .iter()
-            .any(|q| matches!(q, ClipReq::CancelFiles { offer: o, .. } if *o == offer)));
-        assert!(!r.part.expects_files(HUB, offer));
-        r.part
-            .files_ready(cx!(r), HUB, offer, vec![PathBuf::from("/tmp/a")]);
+            .any(|q| matches!(q, ClipReqK2::CancelFiles { offer: o, .. } if *o == offer)));
+        assert!(r.part.staging_key(HUB, 1, offer).is_none());
+        r.part.file_terminal(
+            cx!(r),
+            key,
+            Endpoint::Peer(HUB),
+            1,
+            Ok(vec![PathBuf::from("/tmp/a")]),
+        );
         assert!(r.h.writes().is_empty());
     }
 
@@ -1817,9 +1684,11 @@ mod tests {
         let mut r = rig(true, FocusView::Local);
         let offer = [6; 16];
         r.msg(HUB, offer_files(4, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
         assert_eq!(r.part.view().status, ClipboardStatus::Receiving);
         let paths = vec![PathBuf::from("/tmp/x"), PathBuf::from("/tmp/y")];
-        r.part.files_ready(cx!(r), HUB, offer, paths.clone());
+        r.part
+            .file_terminal(cx!(r), key, Endpoint::Peer(HUB), 1, Ok(paths.clone()));
         assert_eq!(r.h.writes(), vec![ClipContent::Files(paths)]);
         assert_eq!(r.part.view().status, ClipboardStatus::Applied);
         assert!(matches!(
@@ -1836,15 +1705,15 @@ mod tests {
     fn lease_end_cancels_implicit_file_offer() {
         let mut r = rig(true, FocusView::Local);
         r.part
-            .on_target_lease_changed(cx!(r), Some((HUB, LeasePurpose::Focus)));
+            .on_target_lease_changed_k2(cx!(r), Some((HUB, LeasePurpose::Focus)));
         let offer = [8; 16];
         r.msg(HUB, offer_files(1, false, offer));
-        assert!(r.part.expects_files(HUB, offer));
-        let reqs = r.part.on_target_lease_changed(cx!(r), None);
+        assert!(r.part.staging_key(HUB, 1, offer).is_some());
+        let reqs = r.part.on_target_lease_changed_k2(cx!(r), None);
         assert!(reqs
             .iter()
-            .any(|q| matches!(q, ClipReq::CancelFiles { offer: o, .. } if *o == offer)));
-        assert!(!r.part.expects_files(HUB, offer));
+            .any(|q| matches!(q, ClipReqK2::CancelFiles { offer: o, .. } if *o == offer)));
+        assert!(r.part.staging_key(HUB, 1, offer).is_none());
     }
 
     #[test]
@@ -1958,7 +1827,7 @@ mod tests {
             |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("files_send"))
         ));
         r.host.perms.insert(T1, (all(), all()));
-        assert!(matches!(&r.tick(600)[..], [ClipReq::NeedFiles { .. }]));
+        assert!(matches!(&r.tick(600)[..], [ClipReqK2::NeedFiles { .. }]));
     }
 
     #[test]
@@ -2001,7 +1870,7 @@ mod tests {
         r.host.t0 += Duration::from_secs(59);
         let now = r.host.t0;
         r.part.tick_k2(cx!(r), now);
-        assert!(r.part.expects_files(HUB, offer));
+        assert!(r.part.staging_key(HUB, 1, offer).is_some());
         assert!(!r.part.file_progress(
             cx!(r),
             key,
@@ -2055,15 +1924,93 @@ mod tests {
     }
 
     #[test]
+    fn k2_busy_publication_matches_key_and_os_owner() {
+        let mut r = rig(true, FocusView::Local);
+        let offer = [4; 16];
+        let leg = Endpoint::Peer(HUB);
+        let paths = vec![PathBuf::from("/tmp/verified")];
+        r.msg(HUB, offer_files(1, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
+        r.host.clip.write_busy = true;
+        r.part.file_terminal(cx!(r), key, leg, 1, Ok(paths.clone()));
+        assert!(r.part.publication_pending(offer));
+        assert!(r.part.cache_in_use(offer, r.h.token()));
+        assert!(!r.part.cache_in_use([8; 16], r.h.token()));
+        r.part.file_terminal(cx!(r), key, leg, 2, Err("lama"));
+        assert!(r.part.publication_pending(offer));
+        r.host.clip.write_busy = false;
+        let now = r.at(300);
+        r.part.tick_k2(cx!(r), now);
+        assert!(!r.part.publication_pending(offer));
+        assert!(r.part.cache_in_use(offer, r.h.token()));
+        r.msg(HUB, offer_text(2, true, "teks"));
+        assert!(!r.part.cache_in_use(offer, r.h.token()));
+        r.msg(HUB, offer_files(3, true, offer));
+        let newer = r.part.staging_key(HUB, 1, offer).unwrap();
+        r.host.clip.write_busy = true;
+        r.part.file_terminal(cx!(r), newer, leg, 1, Ok(paths));
+        r.part.file_terminal(cx!(r), key, leg, 1, Err("lama"));
+        assert!(r.part.publication_pending(offer));
+        r.h.external_set_text("salinan baru");
+        for _ in 0..2 {
+            r.part.file_terminal(cx!(r), newer, leg, 1, Err("batal"));
+        }
+        assert!(!r.part.cache_in_use(offer, r.h.token()));
+        r.host.clip.write_busy = false;
+        let now = r.at(600);
+        r.part.tick_k2(cx!(r), now);
+        assert_eq!(r.h.content(), ClipContent::Text("salinan baru".into()));
+        assert_eq!(
+            r.host
+                .sent
+                .iter()
+                .filter(|(_, m)| matches!(
+                    m,
+                    Message::ClipResult {
+                        version: 3,
+                        applied: false
+                    }
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn k2_new_text_supersedes_busy_file_before_late_cancel() {
+        let mut r = rig(true, FocusView::Local);
+        let offer = [7; 16];
+        r.msg(HUB, offer_files(1, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
+        r.host.clip.write_busy = true;
+        r.part.file_terminal(
+            cx!(r),
+            key,
+            Endpoint::Peer(HUB),
+            1,
+            Ok(vec!["/verified".into()]),
+        );
+        r.msg(HUB, offer_text(2, true, "baru"));
+        assert!(!r.part.publication_pending(offer));
+        let token = r.h.token();
+        r.part
+            .file_terminal(cx!(r), key, Endpoint::Peer(HUB), 1, Err("lama"));
+        r.tick(600);
+        assert_eq!(r.h.token(), token);
+        assert_eq!(r.part.status, ClipboardStatus::Applied);
+        assert_eq!(r.h.content(), ClipContent::Text("baru".into()));
+    }
+
+    #[test]
     fn k2_idle_file_offer_fails_once() {
         let mut r = rig(true, FocusView::Local);
         let offer = [7; 16];
         r.msg(HUB, offer_files(1, true, offer));
-        assert!(r.part.expects_files(HUB, offer));
+        assert!(r.part.staging_key(HUB, 1, offer).is_some());
         let now = r.at(60_000);
         r.part.tick_k2(cx!(r), now);
         r.part.tick_k2(cx!(r), now);
-        assert!(!r.part.expects_files(HUB, offer));
+        assert!(r.part.staging_key(HUB, 1, offer).is_none());
         assert_eq!(
             r.host
                 .sent
@@ -2085,8 +2032,10 @@ mod tests {
         let mut r = rig(true, FocusView::Local);
         let offer = [3; 16];
         r.msg(HUB, offer_files(2, true, offer));
-        r.part.files_failed(cx!(r), HUB, offer);
-        assert!(!r.part.expects_files(HUB, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
+        r.part
+            .file_terminal(cx!(r), key, Endpoint::Peer(HUB), 1, Err("gagal"));
+        assert!(r.part.staging_key(HUB, 1, offer).is_none());
         assert_eq!(r.part.view().status, ClipboardStatus::Failed);
         assert!(matches!(
             r.host.sent.last().unwrap().1,
@@ -2095,8 +2044,13 @@ mod tests {
                 applied: false
             }
         ));
-        r.part
-            .files_ready(cx!(r), HUB, offer, vec![PathBuf::from("/tmp/a")]);
+        r.part.file_terminal(
+            cx!(r),
+            key,
+            Endpoint::Peer(HUB),
+            1,
+            Ok(vec![PathBuf::from("/tmp/a")]),
+        );
         assert!(r.h.writes().is_empty());
     }
 
@@ -2107,9 +2061,13 @@ mod tests {
         r.h.external_set_files(paths.clone());
         let reqs = r.tick(300);
         match &reqs[..] {
-            [ClipReq::NeedFiles {
-                source: Endpoint::Local,
-                dst: Endpoint::Peer(T1),
+            [ClipReqK2::NeedFiles {
+                job:
+                    FileJob {
+                        source: Endpoint::Local,
+                        dst: Endpoint::Peer(T1),
+                        ..
+                    },
                 paths: p,
                 ..
             }] => assert_eq!(p, &paths),
@@ -2143,11 +2101,25 @@ mod tests {
                 _ => None,
             })
             .expect("pengumuman berkas");
-        assert_eq!(r.part.files_for_request(cx!(r), version), Some(paths));
-        assert_eq!(r.part.files_for_request(cx!(r), version + 1), None);
+        let key = RequestKey {
+            hub: HUB,
+            generation: 1,
+            offer: [1; 16],
+        };
+        assert_eq!(
+            r.part.begin_request(cx!(r), key, version, T1),
+            ReadState::Ready(paths)
+        );
+        assert!(matches!(
+            r.part.begin_request(cx!(r), key, version + 1, T1),
+            ReadState::Failed(_)
+        ));
         // Salinan lokal baru: versi lama tidak lagi dilayani.
         r.h.external_set_text("lain");
         r.tick(600);
-        assert_eq!(r.part.files_for_request(cx!(r), version), None);
+        assert!(matches!(
+            r.part.begin_request(cx!(r), key, version, T1),
+            ReadState::Failed(_)
+        ));
     }
 }

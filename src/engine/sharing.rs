@@ -17,7 +17,7 @@ mod clip;
 mod xfer;
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::engine::api::{
@@ -28,8 +28,71 @@ use crate::ports::{PermState, PermStatus};
 use crate::proto::{DeviceId, FocusView, LeasePurpose, Message, OfferId};
 use crate::transport::Connection;
 
-use clip::{ClipReq, ClipSession};
+use crate::clip_sync::{Endpoint, FileJob, FileKey, FileProgress, FILE_IDLE};
+use crate::proto::{CancelReason, Caps, ClipPayload, Purpose, RejectReason};
+use clip::{ClipReqK2, ClipSession, ReadState, RequestKey};
+use std::path::PathBuf;
+
 use xfer::Bridge;
+
+type Leg = (DeviceId, u64);
+
+#[derive(Clone, Copy)]
+enum Owner {
+    Job(FileJob),
+    Received(FileKey),
+    Request {
+        key: RequestKey,
+        version: u64,
+        destination: DeviceId,
+        token: u64,
+    },
+}
+
+struct Reservation {
+    owner: Owner,
+    source: Option<Leg>,
+    target: Option<Leg>,
+    started: Instant,
+    advanced: Instant,
+    counters: (u32, u64),
+    sent: Option<((u32, u64), Instant)>,
+    manifest: bool,
+    outgoing_version: Option<u64>,
+    transfer_done: bool,
+    source_notified: bool,
+}
+impl Reservation {
+    fn new(owner: Owner, source: Option<Leg>, target: Option<Leg>, now: Instant) -> Self {
+        Self {
+            owner,
+            source,
+            target,
+            started: now,
+            advanced: now,
+            counters: (0, 0),
+            sent: None,
+            manifest: false,
+            outgoing_version: None,
+            transfer_done: false,
+            source_notified: !matches!(owner, Owner::Job(_)),
+        }
+    }
+    fn preparing_expired(&self, now: Instant) -> bool {
+        !self.manifest
+            && (now.saturating_duration_since(self.advanced) >= FILE_IDLE
+                || now.saturating_duration_since(self.started) >= Duration::from_secs(86400))
+    }
+
+    fn callback(&self, offer: OfferId) -> Option<(FileKey, Endpoint, u64)> {
+        let (key, leg) = match self.owner {
+            Owner::Job(job) => (FileKey::Job(job.id, offer), self.target.or(self.source)?),
+            Owner::Received(key) => (key, self.source?),
+            Owner::Request { .. } => return None,
+        };
+        Some((key, Endpoint::Peer(leg.0), leg.1))
+    }
+}
 
 /// Laju terbit tampilan untuk perubahan progres semata (4 Hz).
 const STATE_EVERY: Duration = Duration::from_millis(250);
@@ -44,6 +107,11 @@ struct Sess {
 
 /// Kait berbagi clipboard dan berkas untuk sesi kendali aktif.
 pub struct Sharing {
+    me: DeviceId,
+    files: HashMap<OfferId, Reservation>,
+    retired: HashMap<Leg, VecDeque<OfferId>>,
+    slots: usize,
+    quota: u64,
     clip: clip::ClipPart,
     xfer: xfer::XferPart,
     sessions: HashMap<DeviceId, Sess>,
@@ -59,6 +127,14 @@ impl Sharing {
     /// `clipboard_paused`. Perubahan berikutnya lewat `on_command(UpdateSettings)`.
     pub fn new(me: DeviceId, cfg: &EngineConfig, settings: &Settings) -> Self {
         Sharing {
+            me,
+            files: HashMap::new(),
+            retired: HashMap::new(),
+            slots: cfg.limits.max_concurrent_transfers as usize,
+            quota: cfg
+                .limits
+                .cache_quota_bytes
+                .min(crate::transfer_manifest::MAX_TOTAL_BYTES),
             clip: clip::ClipPart::new(me, settings.name.clone(), settings.clipboard_paused),
             xfer: xfer::XferPart::new(me, cfg, settings),
             sessions: HashMap::new(),
@@ -78,6 +154,16 @@ impl Sharing {
         mine.control && hello.is_none_or(|(_, c)| *c) && !cx.is_controller()
     }
 
+    fn end_session(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
+        if self.sessions.remove(&peer).is_some() {
+            let down = self.clip.session_down_k2(cx, peer);
+            self.pump(cx, down);
+            self.cancel_for(cx, Some(peer));
+            self.xfer.peer_gone(cx, peer);
+            self.retired.retain(|(p, _), _| *p != peer);
+        }
+    }
+
     /// Rekonsiliasi `cx.peers()` + generasi sesi + izin/rute/lease ke clip dan xfer.
     fn reconcile(&mut self, cx: &mut HookCtx<'_>) {
         let live: Vec<(DeviceId, u64)> = cx
@@ -89,26 +175,74 @@ impl Sharing {
                     .map(|b| (p, b.generation()))
             })
             .collect();
-        let gone: Vec<DeviceId> = self
+        let gone: Vec<_> = self
             .sessions
-            .keys()
-            .filter(|p| !live.iter().any(|(l, _)| l == *p))
-            .copied()
+            .iter()
+            .filter(|(p, s)| !live.contains(&(**p, s.gen)))
+            .map(|(p, _)| *p)
             .collect();
-        let mut reqs = Vec::new();
         for p in gone {
-            self.sessions.remove(&p);
-            reqs.extend(self.clip.session_down(cx, p));
-            self.xfer.peer_gone(cx, p);
+            self.end_session(cx, p);
         }
+        // Close old bindings before any manager effects can reach a replacement session.
+        let stale: Vec<_> = self
+            .files
+            .iter()
+            .filter_map(|(&offer, r)| {
+                let valid = [r.source, r.target]
+                    .into_iter()
+                    .enumerate()
+                    .all(|(n, leg)| {
+                        leg.is_none_or(|(peer, gen)| {
+                            Self::leg(cx, peer) == Some((peer, gen))
+                                && cx.perms(peer).is_some_and(|(m, t)| {
+                                    if n == 0 {
+                                        m.files_receive
+                                            && m.clip_write
+                                            && t.files_send
+                                            && t.clip_read
+                                    } else {
+                                        m.files_send
+                                            && m.clip_read
+                                            && t.files_receive
+                                            && t.clip_write
+                                    }
+                                })
+                        })
+                    });
+                let copy_changed = !r.manifest
+                    && match r.owner {
+                        Owner::Request {
+                            key,
+                            version,
+                            token,
+                            ..
+                        } => self.clip.request_token(cx, key, version) != Ok(token),
+                        Owner::Job(job) => job
+                            .token
+                            .is_some_and(|t| cx.clipboard().change_token() != t),
+                        Owner::Received(_) => false,
+                    };
+                if copy_changed {
+                    Some((offer, "salinan sumber berubah"))
+                } else if !valid {
+                    Some((offer, "sesi atau izin berkas berubah"))
+                } else if r.preparing_expired(cx.now()) {
+                    Some((offer, "persiapan berkas tak teramati hingga batas waktu"))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (offer, reason) in stale {
+            let reqs = self.abort(cx, offer, reason);
+            self.pump(cx, reqs);
+        }
+        let mut reqs = Vec::new();
         for (p, gen) in live {
-            if self.sessions.get(&p).is_some_and(|s| s.gen != gen) {
-                self.sessions.remove(&p);
-                reqs.extend(self.clip.session_down(cx, p));
-            }
             if !self.sessions.contains_key(&p) {
                 let given = (String::new(), Self::controller_of(cx, p, None));
-                reqs.extend(self.clip.session_up(
+                reqs.extend(self.clip.session_up_k2(
                     cx,
                     p,
                     ClipSession {
@@ -137,13 +271,15 @@ impl Sharing {
                 changed
             };
             if role_changed {
-                let s = &self.sessions[&p];
-                reqs.extend(self.clip.session_down(cx, p));
-                reqs.extend(self.clip.session_up(
+                self.cancel_for(cx, Some(p));
+                let name = self.sessions[&p].given.0.clone();
+                let down = self.clip.session_down_k2(cx, p);
+                self.pump(cx, down);
+                reqs.extend(self.clip.session_up_k2(
                     cx,
                     p,
                     ClipSession {
-                        name: s.given.0.clone(),
+                        name,
                         peer_is_controller: ctrl,
                         generation: gen,
                     },
@@ -170,8 +306,10 @@ impl Sharing {
         }
         s.given = want.clone();
         let gen = s.gen;
-        let mut reqs = self.clip.session_down(cx, peer);
-        reqs.extend(self.clip.session_up(
+        self.cancel_for(cx, Some(peer));
+        let down = self.clip.session_down_k2(cx, peer);
+        self.pump(cx, down);
+        let reqs = self.clip.session_up_k2(
             cx,
             peer,
             ClipSession {
@@ -179,57 +317,425 @@ impl Sharing {
                 peer_is_controller: want.1,
                 generation: gen,
             },
-        ));
+        );
         self.pump(cx, reqs);
     }
 
     // ------------------------------------------------------------ jembatan
 
-    /// Proses permintaan clipboard dan jembatan berkas sampai habis.
-    fn pump(&mut self, cx: &mut HookCtx<'_>, reqs: Vec<ClipReq>) {
-        let mut reqs = reqs;
-        for _ in 0..16 {
-            let mut next = Vec::new();
-            for r in std::mem::take(&mut reqs) {
-                match r {
-                    ClipReq::NeedFiles {
-                        source,
-                        version,
-                        dst,
-                        paths,
-                    } => {
-                        // `files_offered` SEBELUM manifest selesai: `ClipOffer` harus
-                        // sampai ke tujuan lebih dulu daripada `TransferOffer`.
-                        if let Some(offer) =
-                            self.xfer.clip_need_files(cx, source, version, dst, paths)
-                        {
-                            next.extend(self.clip.files_offered(cx, dst, source, version, offer));
+    fn leg(cx: &HookCtx<'_>, peer: DeviceId) -> Option<Leg> {
+        cx.binding(peer)
+            .filter(|b| b.is_alive())
+            .map(|b| (peer, b.generation()))
+    }
+
+    fn remember_terminal(&mut self, leg: Leg, offer: OfferId) {
+        let ids = self.retired.entry(leg).or_default();
+        if !ids.contains(&offer) {
+            if ids.len() == 256 {
+                ids.pop_front();
+            }
+            ids.push_back(offer);
+        }
+    }
+
+    fn was_retired(&self, leg: Leg, offer: OfferId) -> bool {
+        self.retired
+            .get(&leg)
+            .is_some_and(|ids| ids.contains(&offer))
+    }
+
+    fn cancel_for(&mut self, cx: &mut HookCtx<'_>, peer: Option<DeviceId>) {
+        let offers: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(_, r)| {
+                peer.is_none_or(|p| {
+                    [r.source, r.target]
+                        .into_iter()
+                        .flatten()
+                        .any(|leg| leg.0 == p)
+                })
+            })
+            .map(|(o, _)| *o)
+            .collect();
+        for o in offers {
+            let reqs = self.abort(cx, o, "sesi clipboard dibatalkan");
+            self.pump(cx, reqs);
+        }
+    }
+
+    fn retire(&mut self, offer: OfferId) -> Option<Reservation> {
+        let r = self.files.remove(&offer)?;
+        for leg in [r.source, r.target].into_iter().flatten() {
+            self.remember_terminal(leg, offer);
+        }
+        if let Owner::Request { key, .. } = r.owner {
+            self.clip.cancel_request(key);
+        }
+        Some(r)
+    }
+
+    fn abort(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        reason: &'static str,
+    ) -> Vec<ClipReqK2> {
+        let Some(r) = self.retire(offer) else {
+            return vec![];
+        };
+        self.xfer.cancel_clip(cx, offer);
+        let target = r
+            .target
+            .filter(|_| !matches!(r.owner, Owner::Job(_)) || r.outgoing_version.is_some());
+        for leg in [r.source.filter(|_| r.source_notified), target]
+            .into_iter()
+            .flatten()
+        {
+            if Self::leg(cx, leg.0) == Some(leg) {
+                let _ = cx.send(
+                    leg.0,
+                    Message::TransferCancel {
+                        offer,
+                        why: CancelReason::Error,
+                    },
+                );
+            }
+        }
+        r.callback(offer).map_or_else(Vec::new, |(key, leg, gen)| {
+            self.clip.file_terminal(cx, key, leg, gen, Err(reason))
+        })
+    }
+
+    fn has_slot(&self) -> bool {
+        self.files.len() + self.xfer.other_active() < self.slots
+    }
+
+    fn reserve_job(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        job: FileJob,
+        paths: Vec<PathBuf>,
+    ) -> Vec<ClipReqK2> {
+        let endpoint = |ep, gen| match ep {
+            Endpoint::Local => Ok(None),
+            Endpoint::Peer(p) if Self::leg(cx, p) == Some((p, gen)) => Ok(Some((p, gen))),
+            _ => Err(()),
+        };
+        let offer = xfer::fresh_offer();
+        let (Ok(src), Ok(dst)) = (
+            endpoint(job.source, job.source_generation),
+            endpoint(job.dst, job.dst_generation),
+        ) else {
+            return self.clip.fail_start(cx, job.id, "sesi telah berubah");
+        };
+        if !self.has_slot() || self.files.contains_key(&offer) || !self.xfer.available(offer) {
+            return self.clip.fail_start(cx, job.id, "slot transfer penuh");
+        }
+        self.files
+            .insert(offer, Reservation::new(Owner::Job(job), src, dst, cx.now()));
+        let Some(reqs) = self.clip.reserve(cx, job.id, offer) else {
+            self.retire(offer);
+            return vec![];
+        };
+        if let Some((p, _)) = dst {
+            self.files.get_mut(&offer).unwrap().outgoing_version = cx.file_offer_version(p, offer);
+        }
+        self.pump(cx, reqs);
+        let Some(r) = self.files.get(&offer) else {
+            return vec![];
+        };
+        if dst.is_some() && r.outgoing_version.is_none() {
+            return self.abort(cx, offer, "tawaran clipboard gagal dikirim");
+        }
+        let dest = dst.map_or(self.me, |l| l.0);
+        let ok = if let Some((source, _)) = src {
+            cx.send(
+                source,
+                Message::TransferRequest {
+                    offer,
+                    version: job.version,
+                    destination: dest,
+                },
+            )
+            .is_ok()
+        } else {
+            self.xfer
+                .send_via(cx, dest, offer, dest, paths, Purpose::Clipboard)
+        };
+        if ok {
+            self.files.get_mut(&offer).unwrap().source_notified = true;
+            vec![]
+        } else {
+            self.abort(cx, offer, "gagal memulai transfer")
+        }
+    }
+
+    fn request(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        hub: DeviceId,
+        offer: OfferId,
+        version: u64,
+        destination: DeviceId,
+    ) -> Vec<ClipReqK2> {
+        let Some(leg) = Self::leg(cx, hub) else {
+            return vec![];
+        };
+        let key = RequestKey {
+            hub,
+            generation: leg.1,
+            offer,
+        };
+        if let Some(r) = self.files.get(&offer) {
+            if let Owner::Request {
+                key: k,
+                version: v,
+                destination: d,
+                ..
+            } = r.owner
+            {
+                if k == key {
+                    if v == version && d == destination {
+                        return vec![];
+                    }
+                    return self.abort(cx, offer, "permintaan bertentangan");
+                }
+            }
+        }
+        let allowed = destination != self.me
+            && !self.files.contains_key(&offer)
+            && !self.was_retired(leg, offer)
+            && self.xfer.available(offer)
+            && self.has_slot();
+        if allowed {
+            if let Ok(token) = self.clip.request_token(cx, key, version) {
+                self.files.insert(
+                    offer,
+                    Reservation::new(
+                        Owner::Request {
+                            key,
+                            version,
+                            destination,
+                            token,
+                        },
+                        None,
+                        Some(leg),
+                        cx.now(),
+                    ),
+                );
+                return match self.clip.begin_request(cx, key, version, destination) {
+                    ReadState::Ready(paths) => vec![ClipReqK2::RequestFilesReady(key, paths)],
+                    ReadState::PendingRetry => vec![],
+                    ReadState::Failed(reason) => self.abort(cx, offer, reason),
+                };
+            }
+        }
+        self.remember_terminal(leg, offer);
+        let _ = cx.send(
+            hub,
+            Message::TransferCancel {
+                offer,
+                why: CancelReason::Error,
+            },
+        );
+        vec![]
+    }
+
+    fn pump(&mut self, cx: &mut HookCtx<'_>, reqs: Vec<ClipReqK2>) {
+        let mut queue: VecDeque<_> = reqs.into();
+        loop {
+            while let Some(req) = queue.pop_front() {
+                match req {
+                    ClipReqK2::NeedFiles { job, paths } => {
+                        queue.extend(self.reserve_job(cx, job, paths))
+                    }
+                    ClipReqK2::CancelFiles { offer, peer } => {
+                        if self.files.get(&offer).is_some_and(|r| {
+                            [r.source, r.target]
+                                .into_iter()
+                                .flatten()
+                                .any(|l| peer == Endpoint::Peer(l.0))
+                        }) {
+                            queue.extend(self.abort(cx, offer, "transfer clipboard dibatalkan"));
                         }
                     }
-                    ClipReq::CancelFiles { peer, offer } => self.xfer.clip_cancel(cx, peer, offer),
+                    ClipReqK2::RequestFilesReady(key, paths) => {
+                        if let Some(Owner::Request {
+                            key: k,
+                            version,
+                            destination,
+                            token,
+                        }) = self.files.get(&key.offer).map(|r| r.owner)
+                        {
+                            if k == key
+                                && (self.clip.request_token(cx, key, version) != Ok(token)
+                                    || !self.xfer.send_via(
+                                        cx,
+                                        key.hub,
+                                        key.offer,
+                                        destination,
+                                        paths,
+                                        Purpose::Clipboard,
+                                    ))
+                            {
+                                queue.extend(self.abort(cx, key.offer, "gagal memulai transfer"));
+                            }
+                        }
+                    }
+                    ClipReqK2::RequestFilesFailed(key, reason) => {
+                        if matches!(self.files.get(&key.offer).map(|r|r.owner),Some(Owner::Request {key:k,..}) if k==key)
+                        {
+                            queue.extend(self.abort(cx, key.offer, reason));
+                        }
+                    }
                 }
             }
-            for b in self.xfer.take_bridges() {
+            let bridges = self.xfer.take_bridges();
+            if bridges.is_empty() {
+                break;
+            }
+            for b in bridges {
                 match b {
+                    Bridge::Manifest(offer) => {
+                        if let Some(r) = self.files.get_mut(&offer) {
+                            r.manifest = true;
+                            if let Some((key, leg, gen)) = r.callback(offer) {
+                                self.clip
+                                    .file_progress(cx, key, leg, gen, FileProgress::Manifest);
+                            }
+                        }
+                    }
+                    Bridge::Done(offer) => {
+                        if let Some(r) = self.files.get_mut(&offer) {
+                            r.transfer_done = true;
+                            if let Some((key, leg, gen)) = r.callback(offer) {
+                                self.clip.file_progress(
+                                    cx,
+                                    key,
+                                    leg,
+                                    gen,
+                                    FileProgress::TransferDone,
+                                );
+                            }
+                        }
+                    }
                     Bridge::Ready { from, offer, paths } => {
-                        next.extend(self.clip.files_ready(cx, from, offer, paths))
+                        if let Some(r) = self.files.get(&offer) {
+                            if r.source == Self::leg(cx, from) {
+                                if let Some((key, leg, gen)) = r.callback(offer) {
+                                    queue.extend(self.clip.file_terminal(
+                                        cx,
+                                        key,
+                                        leg,
+                                        gen,
+                                        Ok(paths),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     Bridge::Failed { from, offer } => {
-                        next.extend(self.clip.files_failed(cx, from, offer))
+                        if self.files.get(&offer).is_some_and(|r| {
+                            [r.source, r.target]
+                                .into_iter()
+                                .flatten()
+                                .any(|l| l.0 == from)
+                        }) {
+                            queue.extend(self.abort(cx, offer, "transfer berkas gagal"));
+                        }
                     }
                 }
             }
-            if next.is_empty() {
-                return;
+        }
+    }
+
+    fn preparing(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, counts: (u32, u64)) {
+        let Some(r) = self.files.get_mut(&offer) else {
+            return;
+        };
+        if r.manifest
+            || counts.0 as usize > crate::transfer_manifest::MAX_ENTRIES
+            || counts.1 > self.quota
+            || counts.1
+                > u64::from(counts.0).saturating_mul(crate::transfer_manifest::MAX_FILE_BYTES)
+            || counts.0 < r.counters.0
+            || counts.1 < r.counters.1
+        {
+            return;
+        }
+        let now = cx.now();
+        if r.preparing_expired(now) {
+            return;
+        }
+        if counts != r.counters {
+            r.counters = counts;
+            r.advanced = now;
+            if let Some((key, leg, gen)) = r.callback(offer) {
+                self.clip.file_progress(
+                    cx,
+                    key,
+                    leg,
+                    gen,
+                    FileProgress::Preparing {
+                        entries: counts.0,
+                        bytes: counts.1,
+                    },
+                );
             }
-            reqs = next;
+        }
+        if let Some((peer, gen)) = r.target {
+            if counts != (0, 0)
+                && Self::leg(cx, peer) == Some((peer, gen))
+                && cx
+                    .negotiated_caps(peer)
+                    .contains(Caps::CLIP_PREPARE_PROGRESS)
+                && r.sent.is_none_or(|(prev, t)| {
+                    prev != counts && now.saturating_duration_since(t) >= Duration::from_secs(1)
+                })
+            {
+                let sent = cx.send(
+                    peer,
+                    Message::ClipPrepareProgress {
+                        offer,
+                        entries_seen: counts.0,
+                        bytes_hashed: counts.1,
+                    },
+                );
+                r.sent = Some((counts, now));
+                if sent.is_err() {
+                    let reqs = self.abort(cx, offer, "gagal mengirim progres persiapan");
+                    self.pump(cx, reqs);
+                }
+            }
         }
     }
 
     // ------------------------------------------------------------ tampilan
 
     fn publish(&mut self, cx: &mut HookCtx<'_>) {
+        let finished: Vec<_> = self
+            .files
+            .iter()
+            .filter(|(o, r)| {
+                r.transfer_done
+                    && r.outgoing_version.is_none()
+                    && !self.clip.publication_pending(**o)
+            })
+            .map(|(o, _)| *o)
+            .collect();
+        for offer in finished {
+            self.retire(offer);
+        }
         let now = cx.now();
+        let mut token = None;
+        self.xfer.release_unused_cache(now, |offer| {
+            self.clip.cache_in_use(
+                offer,
+                *token.get_or_insert_with(|| cx.clipboard().change_token()),
+            )
+        });
         let views = self.xfer.views();
         let cv = self.clip.view();
         let cur = (views, cv);
@@ -292,40 +798,169 @@ impl SharingHooks for Sharing {
             Message::Hello {
                 name, controller, ..
             } => self.on_hello(cx, peer, name, *controller),
-            Message::ClipAnnounce { .. }
-            | Message::ClipFetch { .. }
-            | Message::ClipData { .. }
-            | Message::ClipOffer { .. }
-            | Message::ClipResult { .. } => reqs.extend(self.clip.on_message(cx, peer, msg)),
+            Message::ClipAnnounce { .. } | Message::ClipFetch { .. } | Message::ClipData { .. } => {
+                reqs.extend(self.clip.on_message_k2(cx, peer, msg))
+            }
+            Message::ClipResult { version, applied } => {
+                let offer = self
+                    .files
+                    .iter()
+                    .find(|(_, r)| {
+                        r.target == Self::leg(cx, peer) && r.outgoing_version == Some(*version)
+                    })
+                    .map(|(o, r)| (*o, r.transfer_done));
+                match offer {
+                    Some((offer, _)) if !applied => {
+                        reqs.extend(self.abort(cx, offer, "tujuan menolak tawaran clipboard"))
+                    }
+                    Some((_, false)) => return,
+                    Some((offer, true)) => {
+                        self.retire(offer);
+                        reqs.extend(self.clip.on_message_k2(cx, peer, msg));
+                    }
+                    None => reqs.extend(self.clip.on_message_k2(cx, peer, msg)),
+                }
+            }
+            Message::ClipOffer {
+                payload, version, ..
+            } => {
+                if let ClipPayload::Files { offer } = payload {
+                    let Some(leg) = Self::leg(cx, peer) else {
+                        return;
+                    };
+                    if matches!(self.files.get(offer).map(|r|r.owner),Some(Owner::Received(FileKey::Received {peer:p,generation:g,version:v,..})) if (p,g,v)==(peer,leg.1,*version))
+                    {
+                        return;
+                    }
+                    if self.was_retired(leg, *offer)
+                        || self.files.contains_key(offer)
+                        || !self.xfer.available(*offer)
+                    {
+                        if let Message::ClipOffer { version, .. } = msg {
+                            let _ = cx.send(
+                                peer,
+                                Message::ClipResult {
+                                    version: *version,
+                                    applied: false,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    reqs.extend(self.clip.on_message_k2(cx, peer, msg));
+                    self.pump(cx, std::mem::take(&mut reqs));
+                    if let Some(key) = self.clip.staging_key(peer, leg.1, *offer) {
+                        if !self.has_slot() {
+                            self.remember_terminal(leg, *offer);
+                            let denied = self.clip.file_terminal(
+                                cx,
+                                key,
+                                Endpoint::Peer(peer),
+                                leg.1,
+                                Err("slot transfer penuh"),
+                            );
+                            self.pump(cx, denied);
+                            self.publish(cx);
+                            return;
+                        }
+                        self.files.insert(
+                            *offer,
+                            Reservation::new(Owner::Received(key), Some(leg), None, cx.now()),
+                        );
+                    }
+                } else {
+                    reqs.extend(self.clip.on_message_k2(cx, peer, msg));
+                }
+            }
             Message::TransferRequest {
                 offer,
                 version,
                 destination,
+            } => reqs.extend(self.request(cx, peer, *offer, *version, *destination)),
+            Message::ClipPrepareProgress {
+                offer,
+                entries_seen,
+                bytes_hashed,
             } => {
-                if let Some(paths) = self.clip.files_for_request(cx, *version) {
-                    self.xfer
-                        .on_transfer_request(cx, peer, *offer, *destination, paths);
-                } else {
-                    let _ = cx.send(
-                        peer,
-                        Message::TransferCancel {
-                            offer: *offer,
-                            why: crate::proto::CancelReason::Error,
-                        },
-                    );
+                if cx
+                    .negotiated_caps(peer)
+                    .contains(Caps::CLIP_PREPARE_PROGRESS)
+                    && self
+                        .files
+                        .get(offer)
+                        .is_some_and(|r| r.source.is_some() && r.source == Self::leg(cx, peer))
+                {
+                    self.preparing(cx, *offer, (*entries_seen, *bytes_hashed));
                 }
             }
             Message::TransferOffer {
-                offer, destination, ..
+                offer,
+                destination,
+                purpose,
+                entries,
+                ..
             } => {
-                let expects = self.clip.expects_files(peer, *offer);
-                let _ = destination;
-                self.xfer.on_message(cx, peer, msg, expects);
+                let bound = self.files.get(offer).is_some_and(|r| {
+                    r.source == Self::leg(cx, peer)
+                        && r.source.is_some()
+                        && *destination == r.target.map_or(self.me, |l| l.0)
+                });
+                let reject = if (*purpose == Purpose::Clipboard && !bound)
+                    || (*purpose != Purpose::Clipboard && self.files.contains_key(offer))
+                {
+                    Some(RejectReason::Declined)
+                } else if *purpose == Purpose::Clipboard
+                    && entries
+                        .iter()
+                        .fold(0u64, |sum, e| sum.saturating_add(e.size))
+                        > self.quota
+                {
+                    Some(RejectReason::NoSpace)
+                } else {
+                    None
+                };
+                if let Some(why) = reject {
+                    let _ = cx.send(
+                        peer,
+                        Message::TransferAnswer {
+                            offer: *offer,
+                            accept: false,
+                            resume: None,
+                            why: Some(why),
+                        },
+                    );
+                    if self
+                        .files
+                        .get(offer)
+                        .is_some_and(|r| r.source == Self::leg(cx, peer) && r.source.is_some())
+                    {
+                        reqs.extend(self.abort(cx, *offer, "manifest tidak cocok"));
+                    }
+                } else {
+                    self.xfer.on_message(cx, peer, msg, bound);
+                }
+            }
+            Message::TransferCancel { offer, .. }
+            | Message::TransferAnswer {
+                offer,
+                accept: false,
+                ..
+            } if self.files.contains_key(offer) => {
+                if let Some(leg) = Self::leg(cx, peer) {
+                    if [self.files[offer].source, self.files[offer].target].contains(&Some(leg)) {
+                        reqs.extend(self.abort(cx, *offer, "peer membatalkan transfer"));
+                    }
+                }
             }
             Message::TransferAnswer { .. }
-            | Message::TransferCancel { .. }
             | Message::TransferVerified { .. }
             | Message::TransferDone { .. } => self.xfer.on_message(cx, peer, msg, false),
+            Message::TransferCancel { offer, .. } => {
+                if let Some(leg) = Self::leg(cx, peer) {
+                    self.remember_terminal(leg, *offer);
+                }
+                self.xfer.on_message(cx, peer, msg, false);
+            }
             _ => {}
         }
         self.pump(cx, reqs);
@@ -337,11 +972,17 @@ impl SharingHooks for Sharing {
         let mut reqs = Vec::new();
         match cmd {
             EngineCommand::ClipboardSend { .. } | EngineCommand::ClipboardPause(_) => {
-                reqs.extend(self.clip.on_command(cx, cmd));
+                if matches!(cmd, EngineCommand::ClipboardPause(true)) {
+                    self.cancel_for(cx, None);
+                }
+                reqs.extend(self.clip.on_command_k2(cx, cmd));
             }
             EngineCommand::UpdateSettings(s) => {
+                if s.clipboard_paused {
+                    self.cancel_for(cx, None);
+                }
                 self.settings = s.clone();
-                reqs.extend(self.clip.on_command(cx, cmd));
+                reqs.extend(self.clip.on_command_k2(cx, cmd));
                 self.xfer.on_command(cx, cmd);
             }
             EngineCommand::Forget { peer } => {
@@ -350,20 +991,24 @@ impl SharingHooks for Sharing {
                 // clipboard milik peer dilepas dan semua tawaran yang melibatkannya
                 // dibatalkan (staging bersih, bukan `Suspended`); `on_peer_gone`
                 // menyusul dan tinggal membersihkan sisa sesi.
-                reqs.extend(self.clip.revoke(cx, *peer));
+                self.cancel_for(cx, Some(*peer));
+                reqs.extend(self.clip.revoke_k2(cx, *peer));
                 self.xfer.on_command(cx, cmd);
             }
             EngineCommand::SetPerms { .. } => {
                 // Izin dibaca ulang seketika: `reconcile` (awal fungsi) memberi izin baru
                 // ke mgr transfer (pencabutan membatalkan), clip membacanya di sini.
                 // Peer terputus tidak terlihat `reconcile`: xfer menerapkannya ke mgr.
-                reqs.extend(self.clip.on_command(cx, cmd));
+                reqs.extend(self.clip.on_command_k2(cx, cmd));
                 self.xfer.on_command(cx, cmd);
             }
             EngineCommand::SendFiles { .. }
             | EngineCommand::AnswerTransfer { .. }
-            | EngineCommand::ResolveTransfer { .. }
-            | EngineCommand::CancelTransfer { .. } => self.xfer.on_command(cx, cmd),
+            | EngineCommand::ResolveTransfer { .. } => self.xfer.on_command(cx, cmd),
+            EngineCommand::CancelTransfer { offer } if self.files.contains_key(offer) => {
+                reqs.extend(self.abort(cx, *offer, "transfer dibatalkan"))
+            }
+            EngineCommand::CancelTransfer { .. } => self.xfer.on_command(cx, cmd),
             _ => {}
         }
         self.pump(cx, reqs);
@@ -372,7 +1017,7 @@ impl SharingHooks for Sharing {
 
     fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, _old: FocusView, new: FocusView) {
         self.reconcile(cx);
-        let reqs = self.clip.on_focus_changed(cx, new);
+        let reqs = self.clip.on_focus_changed_k2(cx, new);
         self.pump(cx, reqs);
         self.publish(cx);
     }
@@ -383,7 +1028,7 @@ impl SharingHooks for Sharing {
         active: Option<(DeviceId, LeasePurpose)>,
     ) {
         self.reconcile(cx);
-        let reqs = self.clip.on_target_lease_changed(cx, active);
+        let reqs = self.clip.on_target_lease_changed_k2(cx, active);
         self.pump(cx, reqs);
         self.publish(cx);
     }
@@ -391,11 +1036,7 @@ impl SharingHooks for Sharing {
     fn on_peer_gone(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
         // Sesi lama berakhir; bila peer sudah tersambung ulang, `reconcile` melihat
         // generasi baru.
-        if self.sessions.remove(&peer).is_some() {
-            let reqs = self.clip.session_down(cx, peer);
-            self.xfer.peer_gone(cx, peer);
-            self.pump(cx, reqs);
-        }
+        self.end_session(cx, peer);
         self.reconcile(cx);
         self.publish(cx);
     }
@@ -413,7 +1054,7 @@ impl SharingHooks for Sharing {
 
     fn on_job(&mut self, cx: &mut HookCtx<'_>, job: Box<dyn Any + Send>) {
         self.reconcile(cx);
-        let reqs = match self.clip.on_job(cx, job) {
+        let reqs = match self.clip.on_job_k2(cx, job) {
             Ok(r) => r,
             Err(job) => {
                 let _ = self.xfer.on_job(cx, job);
@@ -426,8 +1067,18 @@ impl SharingHooks for Sharing {
 
     fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
         self.reconcile(cx);
+        let offers: Vec<_> = self.files.keys().copied().collect();
+        for offer in offers {
+            let Some(r) = self.files.get(&offer) else {
+                continue;
+            };
+            if !r.manifest {
+                let counts = self.xfer.local_progress(offer).unwrap_or(r.counters);
+                self.preparing(cx, offer, counts);
+            }
+        }
         self.xfer.tick(cx, now);
-        let reqs = self.clip.tick(cx, now);
+        let reqs = self.clip.tick_k2(cx, now);
         self.pump(cx, reqs);
         self.publish(cx);
     }
@@ -445,6 +1096,288 @@ mod tests {
         let s = Settings::secure_defaults("saya", 1, dir.to_path_buf());
         let cfg = EngineConfig::new("saya", 1, "uji", dir.to_path_buf(), dir.join("cache"));
         Sharing::new([1; 32], &cfg, &s)
+    }
+
+    #[test]
+    fn ws4_k2_hub_holds_outgoing_version_through_transfer_done() {
+        let dir = TempDir::new("k2-hub-result");
+        let file = dir.path().join("item");
+        std::fs::write(&file, b"item").unwrap();
+        let mut h = MockHost::new();
+        h.controller = true;
+        h.inline = false;
+        h.add_peer(P, 7, false);
+        h.peers.get_mut(&P).unwrap().caps = Caps::CLIP_PREPARE_PROGRESS;
+        let mut s = sharing(dir.path());
+        s.reconcile(&mut HookCtx::new(&mut h));
+        h.clip.handle().external_set_files(vec![file]);
+        s.on_command(
+            &mut HookCtx::new(&mut h),
+            &EngineCommand::ClipboardSend { peer: P },
+        );
+        let (offer, version) = h
+            .sent
+            .iter()
+            .find_map(|(_, m)| match m {
+                Message::ClipOffer {
+                    version,
+                    payload: ClipPayload::Files { offer },
+                    ..
+                } => Some((*offer, *version)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(s.files.contains_key(&offer));
+        assert!(!h
+            .sent
+            .iter()
+            .any(|(_, m)| matches!(m, Message::TransferOffer { .. })));
+        for n in 1..=2 {
+            h.now += Duration::from_secs(40);
+            s.preparing(&mut HookCtx::new(&mut h), offer, (1, n));
+            let now = h.now;
+            s.tick(&mut HookCtx::new(&mut h), now);
+        }
+        let (_, manifest) = h.held.remove(0);
+        manifest(crate::engine::api::JobTx::new(
+            h.jobs_tx.clone(),
+            std::sync::Arc::new(|| {}),
+        ));
+        for job in h.drain_jobs() {
+            s.on_job(&mut HookCtx::new(&mut h), job);
+        }
+        assert!(s.files[&offer].manifest);
+        let result = Message::ClipResult {
+            version,
+            applied: true,
+        };
+        s.on_message(&mut HookCtx::new(&mut h), P, &result);
+        assert!(
+            s.files.contains_key(&offer),
+            "premature result cannot acknowledge a job"
+        );
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::TransferAnswer {
+                offer,
+                accept: true,
+                resume: None,
+                why: None,
+            },
+        );
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::TransferVerified { offer },
+        );
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::TransferDone {
+                offer,
+                entries: vec![(0, crate::proto::EntryOutcome::Published { renamed: None })],
+            },
+        );
+        assert!(s.files[&offer].transfer_done);
+        s.on_message(&mut HookCtx::new(&mut h), P, &result);
+        assert!(s.files.is_empty());
+        assert_eq!(
+            s.clip.view().status,
+            crate::engine::api::ClipboardStatus::Applied
+        );
+    }
+
+    #[test]
+    fn ws4_k2_busy_request_cancel_and_duplicate_never_schedule_old_manifest() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let dir = TempDir::new("k2-busy");
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"content").unwrap();
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        h.peers.get_mut(&P).unwrap().perms.control = true;
+        let (clip, handle) = crate::testkit::MemoryClipboard::pair();
+        let busy = Arc::new(AtomicBool::new(false));
+        h.clip_override = Some(Box::new(BusyClipboard(clip, busy.clone())));
+        let mut s = sharing(dir.path());
+        let now = h.now;
+        s.tick(&mut HookCtx::new(&mut h), now);
+        handle.external_set_files(vec![file]);
+        h.now += Duration::from_secs(1);
+        let now = h.now;
+        s.tick(&mut HookCtx::new(&mut h), now);
+        let version = h
+            .sent
+            .iter()
+            .find_map(|(_, m)| {
+                if let Message::ClipAnnounce { version, .. } = m {
+                    Some(*version)
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let request = |n| Message::TransferRequest {
+            offer: [n; 16],
+            destination: P,
+            version,
+        };
+        busy.store(true, Ordering::Relaxed);
+        s.on_message(&mut HookCtx::new(&mut h), P, &request(1));
+        s.on_message(&mut HookCtx::new(&mut h), P, &request(1));
+        assert_eq!(s.files.len(), 1);
+        s.on_message(
+            &mut HookCtx::new(&mut h),
+            P,
+            &Message::TransferCancel {
+                offer: [1; 16],
+                why: CancelReason::User,
+            },
+        );
+        busy.store(false, Ordering::Relaxed);
+        h.now += Duration::from_secs(1);
+        let now = h.now;
+        s.tick(&mut HookCtx::new(&mut h), now);
+        s.on_message(&mut HookCtx::new(&mut h), P, &request(1));
+        assert!(s.xfer.views().is_empty());
+        s.on_message(&mut HookCtx::new(&mut h), P, &request(2));
+        s.on_message(&mut HookCtx::new(&mut h), P, &request(2));
+        for j in h.drain_jobs() {
+            s.on_job(&mut HookCtx::new(&mut h), j);
+        }
+        assert_eq!(
+            h.sent
+                .iter()
+                .filter(|(_, m)| matches!(m,Message::TransferOffer {offer,..} if *offer==[2;16]))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn ws4_k2_relay_negotiates_each_leg_and_rebind_cancels_only_live_leg() {
+        let dir = TempDir::new("k2-mixed");
+        let target = [3; 32];
+        for source_new in [false, true] {
+            for target_new in [false, true] {
+                let mut h = MockHost::new();
+                h.controller = true;
+                h.add_peer(P, 1, false);
+                h.add_peer(target, 4, false);
+                if source_new {
+                    h.peers.get_mut(&P).unwrap().caps = Caps::CLIP_PREPARE_PROGRESS;
+                }
+                if target_new {
+                    h.peers.get_mut(&target).unwrap().caps = Caps::CLIP_PREPARE_PROGRESS;
+                }
+                let mut s = sharing(dir.path());
+                s.reconcile(&mut HookCtx::new(&mut h));
+                let offer = [42; 16];
+                let job = FileJob {
+                    id: 1,
+                    source: Endpoint::Peer(P),
+                    source_generation: 1,
+                    token: None,
+                    version: 3,
+                    dst: Endpoint::Peer(target),
+                    dst_generation: 4,
+                    explicit: true,
+                };
+                let mut r =
+                    Reservation::new(Owner::Job(job), Some((P, 1)), Some((target, 4)), h.now);
+                r.source_notified = true;
+                r.outgoing_version = Some(17);
+                s.files.insert(offer, r);
+                let report = |bytes_hashed| Message::ClipPrepareProgress {
+                    offer,
+                    entries_seen: 1,
+                    bytes_hashed,
+                };
+                s.on_message(&mut HookCtx::new(&mut h), P, &report(20));
+                s.on_message(&mut HookCtx::new(&mut h), P, &report(21));
+                assert_eq!(
+                    h.sent
+                        .iter()
+                        .filter(|(_, m)| matches!(m, Message::ClipPrepareProgress { .. }))
+                        .count(),
+                    usize::from(source_new && target_new)
+                );
+                h.now += Duration::from_secs(40);
+                s.on_message(&mut HookCtx::new(&mut h), target, &report(100));
+                s.on_message(&mut HookCtx::new(&mut h), P, &report(19));
+                s.on_message(&mut HookCtx::new(&mut h), P, &report(u64::MAX));
+                assert_eq!(s.files[&offer].counters.1, if source_new { 21 } else { 0 });
+                s.on_message(&mut HookCtx::new(&mut h), P, &report(22));
+                h.now += Duration::from_secs(25);
+                let now = h.now;
+                s.tick(&mut HookCtx::new(&mut h), now);
+                assert_eq!(s.files.contains_key(&offer), source_new);
+                if source_new {
+                    h.sent.clear();
+                    h.reconnect(P, 2);
+                    s.reconcile(&mut HookCtx::new(&mut h));
+                    assert!(!s.files.contains_key(&offer));
+                    assert!(h
+                        .sent
+                        .iter()
+                        .any(|(p, m)| *p == target && matches!(m, Message::TransferCancel { .. })));
+                    assert!(!h
+                        .sent
+                        .iter()
+                        .any(|(p, m)| *p == P && matches!(m, Message::TransferCancel { .. })));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ws4_k2_cancel_and_decline_before_manager_leave_next_offer_usable() {
+        let dir = TempDir::new("k2-cancel");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        h.peers.get_mut(&P).unwrap().perms.control = true;
+        let mut s = sharing(dir.path());
+        for (n, cancel) in [(1, true), (2, false)] {
+            let offer = [n; 16];
+            let origin = crate::proto::Origin {
+                id: P,
+                name: "Hub".into(),
+            };
+            let clip = Message::ClipOffer {
+                version: n.into(),
+                origin: origin.clone(),
+                explicit: true,
+                payload: ClipPayload::Files { offer },
+            };
+            let manifest = Message::TransferOffer {
+                offer,
+                origin,
+                destination: s.me,
+                purpose: Purpose::Clipboard,
+                entries: vec![],
+                hashes: vec![],
+            };
+            s.on_message(&mut HookCtx::new(&mut h), P, &clip);
+            assert!(s.files.contains_key(&offer));
+            if cancel {
+                s.on_message(
+                    &mut HookCtx::new(&mut h),
+                    P,
+                    &Message::TransferCancel {
+                        offer,
+                        why: CancelReason::User,
+                    },
+                );
+            }
+            s.on_message(&mut HookCtx::new(&mut h), P, &manifest);
+            assert!(!s.files.contains_key(&offer));
+            assert!(s.xfer.views().is_empty());
+            assert!(h.sent.iter().any(|(_,m)|matches!(m, Message::ClipResult {version,applied:false} if *version==u64::from(n))));
+        }
     }
 
     #[test]

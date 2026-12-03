@@ -97,7 +97,7 @@ impl Rig {
     }
 
     /// `tweak(nama, opts)` mengubah `PeerOpts` tiap peer ("hub", "tujuan-b", "tujuan-c").
-    fn with(tweak: impl Fn(&str, PeerOpts) -> PeerOpts) -> Rig {
+    fn with(mut tweak: impl FnMut(&str, PeerOpts) -> PeerOpts) -> Rig {
         let hub_id = Identity::generate().expect("identitas hub");
         let hub_identity = hub_id.credential_record().to_vec();
         let a = TestPeer::start(tweak(
@@ -1035,6 +1035,411 @@ fn clipboard_file_copied_on_hub_reaches_target_cache_and_becomes_ready_to_paste(
     r.b.expect_sharing("Siap ditempel", |v| {
         v.clipboard.status == ClipboardStatus::Applied
     });
+}
+
+#[test]
+fn clipboard_file_manifest_failure_then_next_copy_on_all_routes() {
+    for (source_is_hub, relay) in [(true, false), (false, false), (false, true)] {
+        let r = Rig::new();
+        let (source, target) = if source_is_hub {
+            r.focus(&r.b);
+            (&r.a, &r.b)
+        } else if relay {
+            r.focus(&r.c);
+            (&r.b, &r.c)
+        } else {
+            (&r.b, &r.a)
+        };
+        source
+            .clipboard
+            .external_set_files(vec![r.scratch.path().join("hilang")]);
+        target.expect_sharing("manifest gagal", |v| {
+            v.clipboard.status == ClipboardStatus::Failed
+        });
+        assert!(!wrote_files(target));
+        let src = write_file(r.scratch.path(), "pulih.bin", 24_000, 7);
+        source.clipboard.external_set_files(vec![src.clone()]);
+        target.expect_sharing("publikasi berikutnya berhasil", |v| {
+            v.clipboard.status == ClipboardStatus::Applied
+        });
+        let ClipContent::Files(paths) = target.clipboard.content() else {
+            panic!("referensi cache belum terbit")
+        };
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].starts_with(target.dir.path().join("cache").canonicalize().unwrap()));
+        assert_same_file(&src, &paths[0]);
+        assert_clean(target);
+    }
+}
+
+// Jam hanya digeser di Sharing supaya heartbeat TLS dan lease input tetap nyata.
+// Hasil worker asli ditahan sampai sesudah deadline awal.
+mod preparation {
+    use super::*;
+    use std::any::Any;
+    use std::sync::{
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
+        Arc,
+    };
+    use tetituts::{
+        engine::{
+            api::{DataDialer, EngineConfig, HookHost, JobTx, SharingHooks},
+            sharing::Sharing,
+        },
+        link::{ControlBinding, SendError},
+        ports::ClipboardBackend,
+        proto::{Caps, RouteClass},
+    };
+
+    #[derive(Default)]
+    struct Gate {
+        seconds: AtomicU64,
+        scheduled: AtomicBool,
+        snapshots: AtomicUsize,
+        legacy: bool,
+        cut_data: AtomicBool,
+        held_result: AtomicBool,
+    }
+    // Satu kegagalan baca per injeksi. Salinan pengganti terjadi sebelum retry.
+    #[derive(Default)]
+    struct BusyRead {
+        inject: AtomicBool,
+        replacement: std::sync::Mutex<Option<PathBuf>>,
+    }
+    struct SourceClipboard {
+        inner: tetituts::testkit::MemoryClipboard,
+        fault: Arc<BusyRead>,
+    }
+    use tetituts::ports::{ClipCaps, ClipMeta, ClipRead, ClipWriteError};
+    impl ClipboardBackend for SourceClipboard {
+        fn caps(&self) -> ClipCaps {
+            self.inner.caps()
+        }
+        fn change_token(&self) -> u64 {
+            self.inner.change_token()
+        }
+        fn peek(&self) -> std::io::Result<ClipMeta> {
+            self.inner.peek()
+        }
+        fn read(&self) -> std::io::Result<ClipRead> {
+            if self.fault.inject.swap(false, SeqCst) {
+                if let Some(next) = self.fault.replacement.lock().unwrap().take() {
+                    self.inner.handle().external_set_files(vec![next]);
+                }
+                return Err(std::io::ErrorKind::WouldBlock.into());
+            }
+            self.inner.read()
+        }
+        fn write_text(&mut self, text: &str, token: u64) -> Result<u64, ClipWriteError> {
+            self.inner.write_text(text, token)
+        }
+        fn write_files(&mut self, paths: &[PathBuf], token: u64) -> Result<u64, ClipWriteError> {
+            self.inner.write_files(paths, token)
+        }
+        fn clear_if_token(&mut self, token: u64) -> std::io::Result<bool> {
+            self.inner.clear_if_token(token)
+        }
+    }
+    type Worker = Box<dyn FnOnce(JobTx) + Send>;
+
+    struct Host<'a, 'b> {
+        real: &'a mut HookCtx<'b>,
+        gate: &'a Gate,
+        clipboard: Option<&'a mut SourceClipboard>,
+        manifest: &'a mut Option<Worker>,
+    }
+    impl HookHost for Host<'_, '_> {
+        fn now(&self) -> Instant {
+            self.real.now() + Duration::from_secs(self.gate.seconds.load(SeqCst))
+        }
+        fn negotiated_caps(&self, p: DeviceId) -> Caps {
+            let caps = self.real.negotiated_caps(p);
+            if self.gate.legacy {
+                caps - Caps::CLIP_PREPARE_PROGRESS
+            } else {
+                caps
+            }
+        }
+        fn spawn(&mut self, name: &str, job: Worker) {
+            if name == "xfer-manifest" && self.gate.seconds.load(SeqCst) == 0 {
+                *self.manifest = Some(job);
+                self.gate.scheduled.store(true, SeqCst);
+            } else {
+                self.real.spawn(name, job);
+            }
+        }
+        fn send(&mut self, p: DeviceId, m: Message) -> Result<(), SendError> {
+            // Peer lama tetap tersambung dan diam. Tujuan wajib mengakhiri
+            // persiapan dengan jam lokal walaupun tidak menerima terminal.
+            if self.gate.legacy
+                && (60..80).contains(&self.gate.seconds.load(SeqCst))
+                && matches!(
+                    m,
+                    Message::TransferCancel { .. } | Message::ClipResult { applied: false, .. }
+                )
+            {
+                return Ok(());
+            }
+            self.real.send(p, m)
+        }
+        fn data_dialer(&self, p: DeviceId) -> Option<DataDialer> {
+            self.real.data_dialer(p)
+        }
+        fn binding(&self, p: DeviceId) -> Option<ControlBinding> {
+            self.real.binding(p)
+        }
+        fn route_class(&self, p: DeviceId) -> Option<RouteClass> {
+            self.real.route_class(p)
+        }
+        fn perms(&self, p: DeviceId) -> Option<(Perms, Perms)> {
+            self.real.perms(p)
+        }
+        fn peers(&self) -> Vec<DeviceId> {
+            self.real.peers()
+        }
+        fn focus(&self) -> FocusView {
+            self.real.focus()
+        }
+        fn lease_active(&self, p: DeviceId) -> bool {
+            self.real.lease_active(p)
+        }
+        fn is_controller(&self) -> bool {
+            self.real.is_controller()
+        }
+        fn emit(&mut self, e: EngineEvent) {
+            self.real.emit(e);
+        }
+        fn clipboard(&mut self) -> &mut dyn ClipboardBackend {
+            match &mut self.clipboard {
+                Some(clip) => *clip,
+                None => self.real.clipboard(),
+            }
+        }
+        fn close_peer(&mut self, p: DeviceId) {
+            self.real.close_peer(p);
+        }
+    }
+
+    struct Hooks {
+        sharing: Sharing,
+        clipboard: Option<SourceClipboard>,
+        gate: Arc<Gate>,
+        manifest: Option<Worker>,
+        jobs: Vec<Box<dyn Any + Send>>,
+    }
+
+    impl Hooks {
+        fn call(&mut self, real: &mut HookCtx<'_>, f: impl FnOnce(&mut Sharing, &mut HookCtx<'_>)) {
+            let mut host = Host {
+                real,
+                gate: &self.gate,
+                clipboard: self.clipboard.as_mut(),
+                manifest: &mut self.manifest,
+            };
+            f(&mut self.sharing, &mut HookCtx::new(&mut host))
+        }
+    }
+
+    impl SharingHooks for Hooks {
+        fn on_message(&mut self, cx: &mut HookCtx<'_>, p: DeviceId, m: &Message) {
+            self.call(cx, |s, c| s.on_message(c, p, m));
+            if matches!(m, Message::ClipPrepareProgress { .. }) {
+                self.gate.snapshots.fetch_add(1, SeqCst);
+            }
+        }
+        fn on_command(&mut self, cx: &mut HookCtx<'_>, m: &Cmd) {
+            self.call(cx, |s, c| s.on_command(c, m));
+        }
+        fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, a: FocusView, b: FocusView) {
+            self.call(cx, |s, c| s.on_focus_changed(c, a, b));
+        }
+        fn on_target_lease_changed(
+            &mut self,
+            cx: &mut HookCtx<'_>,
+            l: Option<(DeviceId, LeasePurpose)>,
+        ) {
+            self.call(cx, |s, c| s.on_target_lease_changed(c, l));
+        }
+        fn on_peer_gone(&mut self, cx: &mut HookCtx<'_>, p: DeviceId) {
+            self.call(cx, |s, c| s.on_peer_gone(c, p));
+        }
+        fn on_data_connection(
+            &mut self,
+            cx: &mut HookCtx<'_>,
+            p: DeviceId,
+            o: OfferId,
+            n: Connection,
+        ) {
+            if !self.gate.cut_data.swap(false, SeqCst) {
+                self.call(cx, |s, c| s.on_data_connection(c, p, o, n));
+            }
+        }
+        fn on_job(&mut self, cx: &mut HookCtx<'_>, j: Box<dyn Any + Send>) {
+            if self.gate.seconds.load(SeqCst) < 80 {
+                self.jobs.push(j);
+                self.gate.held_result.store(true, SeqCst);
+            } else {
+                self.call(cx, |s, c| s.on_job(c, j));
+            }
+        }
+        fn tick(&mut self, cx: &mut HookCtx<'_>, _: Instant) {
+            let seconds = self.gate.seconds.load(SeqCst);
+            if seconds >= 40 {
+                if let Some(j) = self.manifest.take() {
+                    cx.spawn("xfer-manifest", j);
+                }
+            }
+            self.call(cx, |s, c| {
+                let now = c.now();
+                s.tick(c, now);
+            });
+            if seconds >= 80 {
+                for j in std::mem::take(&mut self.jobs) {
+                    self.call(cx, |s, c| s.on_job(c, j));
+                }
+            }
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Scenario {
+        Progress,
+        Legacy,
+        HashMismatch,
+        BrokenChannel,
+    }
+
+    #[test]
+    fn clipboard_file_preparation_progress_all_routes() {
+        all_routes(Scenario::Progress, false);
+    }
+    #[test]
+    fn clipboard_file_legacy_timeout_all_routes() {
+        all_routes(Scenario::Legacy, false);
+    }
+    #[test]
+    fn clipboard_file_hash_mismatch_all_routes() {
+        all_routes(Scenario::HashMismatch, false);
+    }
+    #[test]
+    fn clipboard_file_broken_channel_all_routes() {
+        all_routes(Scenario::BrokenChannel, false);
+    }
+
+    #[test]
+    fn clipboard_file_recovery_replaces_a_busy_copy_all_routes() {
+        all_routes(Scenario::HashMismatch, true);
+    }
+
+    fn all_routes(scenario: Scenario, replace_during_retry: bool) {
+        use Scenario::*;
+        let legacy = scenario == Legacy;
+        for (local, relay) in [(true, false), (false, false), (false, true)] {
+            let scratch = TempDir::new("fase-persiapan");
+            let gate = Arc::new(Gate {
+                legacy,
+                cut_data: AtomicBool::new(scenario == BrokenChannel),
+                ..Gate::default()
+            });
+            let (mem, source) = tetituts::testkit::MemoryClipboard::pair();
+            let fault = Arc::new(BusyRead::default());
+            let mut injected = Some(SourceClipboard {
+                inner: mem,
+                fault: fault.clone(),
+            });
+            let source_name = if local { "hub" } else { "tujuan-b" };
+            let r = Rig::with(|name, mut opts| {
+                let id = opts
+                    .identity
+                    .take()
+                    .unwrap_or_else(|| Identity::generate().unwrap());
+                let dir = scratch.path().join(name);
+                let cfg = EngineConfig::new(name, 1, "uji", dir.join("terima"), dir.join("cache"));
+                let settings = Settings::secure_defaults(name, 1, cfg.receive_dir.clone());
+                let sharing = Sharing::new(id.fingerprint(), &cfg, &settings);
+                opts.identity(id).hooks(Hooks {
+                    sharing,
+                    clipboard: if name == source_name {
+                        injected.take()
+                    } else {
+                        None
+                    },
+                    gate: gate.clone(),
+                    manifest: None,
+                    jobs: Vec::new(),
+                })
+            });
+            let target = if local {
+                r.focus(&r.b);
+                &r.b
+            } else if relay {
+                r.focus(&r.c);
+                &r.c
+            } else {
+                &r.a
+            };
+            let src = write_file(scratch.path(), "lambat", 6000, 53);
+            fault.inject.store(true, SeqCst);
+            source.external_set_files(vec![src.clone()]);
+            assert!(poll_until(WAIT, || gate.scheduled.load(SeqCst)));
+            target.expect_sharing("tujuan menunggu manifest", |v| {
+                v.clipboard.status == ClipboardStatus::Receiving
+            });
+            gate.seconds.store(40, SeqCst);
+            if !legacy {
+                let legs = if relay { 2 } else { 1 };
+                assert!(poll_until(WAIT, || gate.snapshots.load(SeqCst) >= legs));
+            }
+            gate.seconds.store(70, SeqCst);
+            if legacy {
+                target.expect_sharing("persiapan tak teramati", |v| {
+                    v.clipboard.status == ClipboardStatus::Failed
+                });
+                assert_eq!(gate.snapshots.load(SeqCst), 0);
+            }
+            if scenario == HashMismatch {
+                assert!(poll_until(WAIT, || gate.held_result.load(SeqCst)));
+                fs::write(&src, vec![0u8; 6000]).unwrap();
+            }
+            gate.seconds.store(80, SeqCst);
+            if scenario == BrokenChannel {
+                assert!(poll_until(WAIT, || !gate.cut_data.load(SeqCst)));
+                gate.seconds.store(260, SeqCst);
+            }
+            if matches!(scenario, HashMismatch | BrokenChannel) {
+                target.expect_sharing("kegagalan data sampai ke clipboard", |v| {
+                    v.clipboard.status == ClipboardStatus::Failed
+                });
+            }
+            if scenario != Progress {
+                let next = write_file(scratch.path(), "baru", 7000, 54);
+                if replace_during_retry {
+                    *fault.replacement.lock().unwrap() = Some(next.clone());
+                    fault.inject.store(true, SeqCst);
+                    source.external_set_files(vec![src.clone()]);
+                } else {
+                    source.external_set_files(vec![next.clone()]);
+                }
+                target.expect_sharing("slot kembali tersedia", |v| {
+                    v.clipboard.status == ClipboardStatus::Applied
+                });
+                let ClipContent::Files(paths) = target.clipboard.content() else {
+                    panic!("cache berikut")
+                };
+                assert_same_file(&next, &paths[0]);
+            } else {
+                target.expect_sharing("progres memperpanjang persiapan", |v| {
+                    v.clipboard.status == ClipboardStatus::Applied
+                });
+                let ClipContent::Files(paths) = target.clipboard.content() else {
+                    panic!("cache")
+                };
+                assert_same_file(&src, &paths[0]);
+            }
+            assert!(!fault.inject.load(SeqCst));
+            assert_eq!(target.clipboard.writes().len(), 1);
+        }
+    }
 }
 
 /// Mulai unduhan clipboard-file lambat ke B dan tunggu sampai berjalan.

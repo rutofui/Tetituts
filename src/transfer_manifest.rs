@@ -394,14 +394,15 @@ fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
 }
 
 /// Batas yang ditegakkan selama penjelajahan.
-struct Walker {
+struct Walker<'a> {
+    check: &'a mut dyn FnMut(u32, u64) -> io::Result<()>,
     entries: Vec<ManifestEntry>,
     items: Vec<SourceItem>,
     skipped: Vec<PathBuf>,
     path_bytes: usize,
 }
 
-impl Walker {
+impl Walker<'_> {
     fn push(
         &mut self,
         rel: &str,
@@ -450,7 +451,9 @@ impl Walker {
 
     /// Memproses satu jalur (tanpa mengikuti tautan). `rel` adalah jalur manifest.
     fn visit(&mut self, abs: PathBuf, rel: String, depth: usize) -> io::Result<()> {
+        (self.check)(0, 0)?;
         let md = fs::symlink_metadata(&abs)?;
+        (self.check)(u32::from(depth == 1), 0)?;
         let ft = md.file_type();
         if ft.is_file() {
             self.push(
@@ -464,8 +467,13 @@ impl Walker {
         } else if ft.is_dir() {
             self.push(&rel, depth, EntryKind::Directory, 0, abs.clone(), None)?;
             let mut names = Vec::new();
-            for child in fs::read_dir(&abs)? {
-                names.push(child?.file_name());
+            let mut children = fs::read_dir(&abs)?;
+            loop {
+                (self.check)(0, 0)?;
+                let Some(child) = children.next() else { break };
+                let child = child?;
+                (self.check)(1, 0)?;
+                names.push(child.file_name());
             }
             names.sort_by_cached_key(|n| os_bytes(n));
             for name in names {
@@ -525,7 +533,15 @@ fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
 pub fn build_manifest(
     paths: &[PathBuf],
 ) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
+    build_manifest_checked(paths, &mut |_, _| Ok(()))
+}
+
+pub(crate) fn build_manifest_checked(
+    paths: &[PathBuf],
+    check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
     let mut walker = Walker {
+        check,
         entries: Vec::new(),
         items: Vec::new(),
         skipped: Vec::new(),
@@ -533,6 +549,7 @@ pub fn build_manifest(
     };
     let mut seen = HashSet::<String>::new();
     for input in paths {
+        (walker.check)(0, 0)?;
         let abs = std::path::absolute(input)?;
         let name = match abs.file_name() {
             Some(name) => name,
@@ -579,36 +596,58 @@ pub fn build_manifest(
         if entry.kind != EntryKind::File {
             continue;
         }
-        hashes.push(hash_source(&set, index, &mut buffer)?);
+        hashes.push(hash_source(&set, index, &mut buffer, check)?);
     }
     Ok((manifest, hashes, set))
 }
 
-fn hash_source(set: &SourceSet, index: usize, buffer: &mut [u8]) -> io::Result<[u8; 32]> {
-    use std::io::Read;
+fn hash_source(
+    set: &SourceSet,
+    index: usize,
+    buffer: &mut [u8],
+    check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+) -> io::Result<[u8; 32]> {
     let item = &set.items[index];
     let expected = item
         .identity
         .as_ref()
         .ok_or_else(|| invalid_input("entri bukan berkas".to_owned()))?;
+    check(0, 0)?;
     let mut file = open_checked(&item.path, expected)?;
+    let digest = hash_blocks(&mut file, expected.size, &item.path, buffer, check)?;
+    check(0, 0)?;
+    if &Identity::of(&file.metadata()?) != expected {
+        return Err(source_changed(&item.path));
+    }
+    Ok(digest)
+}
+
+fn hash_blocks(
+    reader: &mut impl io::Read,
+    size: u64,
+    path: &Path,
+    buffer: &mut [u8],
+    check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+) -> io::Result<[u8; 32]> {
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     loop {
-        let n = match file.read(buffer) {
+        check(0, 0)?;
+        let n = match reader.read(buffer) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
+        check(0, n as u64)?;
         total += n as u64;
-        if total > expected.size {
-            return Err(source_changed(&item.path));
+        if total > size {
+            return Err(source_changed(path));
         }
         hasher.update(&buffer[..n]);
     }
-    if total != expected.size || &Identity::of(&file.metadata()?) != expected {
-        return Err(source_changed(&item.path));
+    if total != size {
+        return Err(source_changed(path));
     }
     Ok(hasher.finalize().into())
 }
@@ -631,6 +670,70 @@ mod tests {
         }
     }
 
+    #[test]
+    fn ws4_k2_cancel_after_first_hash_block() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+        struct Blocked<'a> {
+            started: mpsc::Sender<()>,
+            release: mpsc::Receiver<()>,
+            reads: &'a mut usize,
+            interrupt: bool,
+        }
+        impl io::Read for Blocked<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                *self.reads += 1;
+                assert_eq!(*self.reads, 1, "cancelled worker issued another read");
+                self.started.send(()).unwrap();
+                self.release.recv().unwrap();
+                if self.interrupt {
+                    Err(io::ErrorKind::Interrupted.into())
+                } else {
+                    Ok(buf.len())
+                }
+            }
+        }
+        for interrupt in [false, true] {
+            let (started, wait) = mpsc::channel();
+            let (release, blocked) = mpsc::channel();
+            let cancel = AtomicBool::new(false);
+            let mut reads = 0;
+            std::thread::scope(|scope| {
+                let flag = &cancel;
+                let mut reader = Blocked {
+                    started,
+                    release: blocked,
+                    reads: &mut reads,
+                    interrupt,
+                };
+                let worker = scope.spawn(move || {
+                    hash_blocks(
+                        &mut reader,
+                        100,
+                        Path::new("source"),
+                        &mut [0; 10],
+                        &mut |_, _| {
+                            if flag.load(Ordering::Acquire) {
+                                Err(io::ErrorKind::Interrupted.into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                });
+                wait.recv().unwrap();
+                cancel.store(true, Ordering::Release);
+                release.send(()).unwrap();
+                assert_eq!(
+                    worker.join().unwrap().unwrap_err().kind(),
+                    io::ErrorKind::Interrupted
+                );
+            });
+            assert_eq!(reads, 1);
+        }
+    }
     #[test]
     fn accepts_empty_nested_unicode_and_explicit_directories() {
         let m = validate(vec![
@@ -1148,7 +1251,7 @@ mod tests {
         fs::remove_file(&f).unwrap();
         std::os::unix::fs::symlink(tmp.path(), &f).unwrap();
         let mut buffer = vec![0u8; 16];
-        let err = hash_source(&set, 0, &mut buffer).unwrap_err();
+        let err = hash_source(&set, 0, &mut buffer, &mut |_, _| Ok(())).unwrap_err();
         assert!(is_source_changed(&err));
     }
 
@@ -1158,7 +1261,7 @@ mod tests {
         fs::write(&f, b"abcd").unwrap();
         let mut buffer = vec![0u8; 16];
         assert!(is_source_changed(
-            &hash_source(&set, 0, &mut buffer).unwrap_err()
+            &hash_source(&set, 0, &mut buffer, &mut |_, _| Ok(())).unwrap_err()
         ));
     }
 

@@ -408,3 +408,23 @@ koneksi". Perilaku yang dikirim (dan yang mengikat sampai kontrak `HookCtx` diub
   (mis. `HookCtx::close(peer, why)`) yang diputuskan konduktor di luar G-6.
 - Dampak: peer tepercaya yang nakal tidak diputus, tetapi tidak bisa menulis clipboard
   atau memulai transfer atas nama pihak lain. Tercatat di `docs/laporan-akhir.md` bagian 7.
+
+## Konfirmasi perpindahan kendali dan progres clipboard berkas
+
+- **K-3.** `CaptureControl::set_mode(Suppress)` mengonfirmasi bahwa backend
+  sudah menahan input lokal dan pointer. `park_cursor` menunggu hasil backend
+  bila perlu penjangkaran tambahan. `suppress_started_at` menandai pengalihan
+  kepemilikan dalam domain jam `Captured::Input.at`. Implementasi dengan nilai
+  bawaan `None` memakai waktu ACK aktor sebagai batas. Engine menerbitkan fokus
+  dan posisi masuk setelah konfirmasi. Kegagalan mengakhiri lease serta
+  memulihkan input lokal.
+- **K-2.** `Caps::CLIP_PREPARE_PROGRESS` memakai bit 11. Pesan Normal
+  `ClipPrepareProgress { offer, entries_seen, bytes_hashed }` ditambahkan pada
+  indeks 25. Engine mengirimnya hanya pada koneksi yang menegosiasikan bit itu.
+  Progres harus maju pada reservasi, kaki, dan generasi yang cocok. Kaki lama
+  tetap menerima format yang sama dan dapat mencapai tenggat persiapan bila
+  manifest belum muncul.
+- **Bukti kompatibilitas.** `ws4_k2_wire_legacy_and_progress` mengunci byte
+  pesan lama serta prioritas progres. Pengujian Sharing/Xfer mencakup relay
+  dengan kombinasi kemampuan peer lama dan baru. `engine_sharing` menguji
+  ketiga topologi dengan retry, timeout, dan penerbitan cache terverifikasi.

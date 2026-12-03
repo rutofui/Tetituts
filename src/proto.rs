@@ -83,6 +83,7 @@ bitflags::bitflags! {
         const DRAG_SOURCE      = 1 << 8;
         const DRAG_TARGET      = 1 << 9;
         const LAYOUT_SYNC      = 1 << 10;
+        const CLIP_PREPARE_PROGRESS = 1 << 11;
     }
 }
 
@@ -447,6 +448,11 @@ pub enum Message {
         #[serde(deserialize_with = "bounded::layout_unplaced_monitors")]
         unplaced_monitors: Vec<UnplacedMonitorWire>,
     },
+    ClipPrepareProgress {
+        offer: OfferId,
+        entries_seen: u32,
+        bytes_hashed: u64,
+    },
 }
 
 impl Message {
@@ -602,6 +608,7 @@ impl Message {
             | Message::TransferCancel { .. }
             | Message::TransferVerified { .. }
             | Message::DragBegin { .. }
+            | Message::ClipPrepareProgress { .. }
             | Message::DragEnd { .. } => Ok(()),
         }
     }
@@ -1315,7 +1322,7 @@ mod tests {
         }
     }
 
-    /// Satu contoh untuk SETIAP varian `Message` (24), urut sesuai deklarasi.
+    /// Satu contoh untuk SETIAP varian `Message` (26), urut sesuai deklarasi.
     pub(crate) fn samples() -> Vec<Message> {
         vec![
             Message::Hello {
@@ -1464,6 +1471,11 @@ mod tests {
                     id: "ext".into(),
                 }],
             },
+            Message::ClipPrepareProgress {
+                offer: [1; 16],
+                entries_seen: 1,
+                bytes_hashed: 100,
+            },
         ]
     }
 
@@ -1477,10 +1489,79 @@ mod tests {
     }
 
     #[test]
+    fn ws4_k2_wire_legacy_and_progress() {
+        let offer = [7; 16];
+        let request = Message::TransferRequest {
+            offer,
+            version: 3,
+            destination: [8; 32],
+        };
+        let old = [vec![16], offer.to_vec(), vec![3], vec![8; 32]].concat();
+        assert_eq!(postcard::to_stdvec(&request).unwrap(), old);
+        assert_eq!(postcard::from_bytes::<Message>(&old).unwrap(), request);
+        let clip = Message::ClipOffer {
+            version: 9,
+            origin: Origin {
+                id: [3; 32],
+                name: "a".into(),
+            },
+            explicit: true,
+            payload: ClipPayload::Files { offer },
+        };
+        let old_clip = [
+            vec![14, 9],
+            vec![3; 32],
+            vec![1, b'a', 1, 1],
+            offer.to_vec(),
+        ]
+        .concat();
+        assert_eq!(encode(&clip), old_clip);
+        assert_eq!(decode(&old_clip).unwrap(), clip);
+        let old_hello = [0, 2, 1, b'a', 2, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let hello = Message::Hello {
+            version: 2,
+            name: "a".into(),
+            os: Os::Linux,
+            caps: Caps::CLIP_FILES,
+            controller: false,
+            monitors: vec![],
+            perms: Perms::default(),
+            receive_label: String::new(),
+        };
+        assert_eq!(encode(&hello), old_hello);
+        assert_eq!(decode(&old_hello).unwrap(), hello);
+        // The legacy decoder reads Caps as a u32 and retains unknown bits.
+        let mut hello = samples().remove(0);
+        if let Message::Hello { caps, .. } = &mut hello {
+            *caps = Caps::from_bits_retain((1 << 31) | Caps::CLIP_FILES.bits());
+        }
+        assert_eq!(decode(&encode(&hello)).unwrap(), hello);
+        let result = Message::ClipResult {
+            version: 3,
+            applied: false,
+        };
+        assert_eq!(encode(&result), [15, 3, 0]);
+        let cancel = Message::TransferCancel {
+            offer,
+            why: CancelReason::User,
+        };
+        assert_eq!(
+            encode(&cancel),
+            [vec![19], offer.to_vec(), vec![0]].concat()
+        );
+        let progress = Message::ClipPrepareProgress {
+            offer,
+            entries_seen: 1,
+            bytes_hashed: 10,
+        };
+        assert_eq!(progress.priority(), Priority::Normal);
+    }
+
+    #[test]
     fn samples_cover_all_variants() {
         // indeks varian postcard = byte pertama untuk varian < 128
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-        assert_eq!(idx, (0..25).collect::<Vec<u8>>());
+        assert_eq!(idx, (0..26).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1773,6 +1854,7 @@ mod tests {
             Normal, Normal, Normal, Normal, Normal, Normal, // Transfer*
             Normal, Normal, // Drag*
             Normal, // LayoutSync
+            Normal, // ClipPrepareProgress
         ];
         let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
         assert_eq!(got, expect);
