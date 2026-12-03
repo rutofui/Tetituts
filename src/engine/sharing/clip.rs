@@ -13,20 +13,20 @@
 //! - Teks clipboard tidak pernah masuk log/Notice/galat.
 
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::clip_sync::{
-    ClipSync, ClipboardStatus as SyncStatus, Endpoint, Env, Output, PeerInfo, PublishFailure, Role,
-    SendError,
+    ClipSync, ClipboardStatus as SyncStatus, Endpoint, Env, FileJob, FileKey, FileProgress, Output,
+    PeerInfo, PermissionIssue, PublishFailure, Role, SendError, FILE_IDLE,
 };
 use crate::engine::api::{
     codes, ClipboardStatus, ClipboardView, EngineCommand, EngineEvent, HookCtx, PeerName,
 };
 use crate::ports::{ClipContent, ClipWriteError};
-use crate::proto::{Caps, ClipPayload, DeviceId, FocusView, LeasePurpose, Message, OfferId, Perms};
+use crate::proto::{Caps, DeviceId, FocusView, LeasePurpose, Message, OfferId, Perms};
 
 /// Jarak minimum antarpolling `peek`.
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
@@ -54,6 +54,61 @@ pub(crate) enum ClipReq {
     CancelFiles { peer: Endpoint, offer: OfferId },
 }
 
+#[derive(Debug)]
+pub(crate) enum ClipReqK2 {
+    NeedFiles { job: FileJob, paths: Vec<PathBuf> },
+    CancelFiles { peer: Endpoint, offer: OfferId },
+    RequestFilesReady(RequestKey, Vec<PathBuf>),
+    RequestFilesFailed(RequestKey, &'static str),
+}
+
+fn legacy(requests: Vec<ClipReqK2>) -> Vec<ClipReq> {
+    requests
+        .into_iter()
+        .filter_map(|request| match request {
+            ClipReqK2::NeedFiles { job, paths } => Some(ClipReq::NeedFiles {
+                source: job.source,
+                version: job.version,
+                dst: job.dst,
+                paths,
+            }),
+            ClipReqK2::CancelFiles { peer, offer } => Some(ClipReq::CancelFiles { peer, offer }),
+            ClipReqK2::RequestFilesReady(..) | ClipReqK2::RequestFilesFailed(..) => None,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct RequestKey {
+    pub hub: DeviceId,
+    pub generation: u64,
+    pub offer: OfferId,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReadState {
+    Ready(Vec<PathBuf>),
+    PendingRetry,
+    Failed(&'static str),
+}
+
+#[derive(Clone, Copy)]
+struct Retry {
+    token: u64,
+    remaining: u8,
+    since: Instant,
+}
+
+impl Retry {
+    fn new(token: u64, since: Instant) -> Self {
+        Self {
+            token,
+            since,
+            remaining: 3,
+        }
+    }
+}
+
 /// Info sesi kendali peer yang dikumpulkan koordinator.
 #[derive(Clone, Debug)]
 pub(crate) struct ClipSession {
@@ -65,6 +120,7 @@ pub(crate) struct ClipSession {
 }
 
 struct PeerRec {
+    generation: u64,
     name: String,
     role: Role,
     mine: Perms,
@@ -99,12 +155,12 @@ pub(crate) struct ClipPart {
     recipient: Option<PeerName>,
     /// Jalur berkas siap tulis per tawaran (dari `files_ready`).
     files: BTreeMap<OfferId, Vec<PathBuf>>,
-    /// Versi `ClipOffer` berkas yang sedang disiapkan, untuk `ClipResult` saat gagal.
-    offer_versions: BTreeMap<(DeviceId, OfferId), u64>,
-    failed: BTreeSet<(DeviceId, OfferId)>,
+    last_denial: BTreeMap<Endpoint, PermissionIssue>,
     /// (versi `ClipAnnounce`, token salinan lokal) terakhir yang kita umumkan: dasar
     /// pencocokan `TransferRequest` hub (`files_for_request`).
-    announced: Option<(u64, u64)>,
+    announced: BTreeMap<DeviceId, (u64, u64)>,
+    pending_requests: BTreeMap<RequestKey, (u64, DeviceId, Retry)>,
+    pending_local: BTreeMap<u64, Retry>,
 }
 
 fn sync_caps() -> Caps {
@@ -123,15 +179,16 @@ impl ClipPart {
             initial_token: None,
             seen_token: None,
             local_token: None,
-            announced: None,
+            announced: BTreeMap::new(),
+            pending_requests: BTreeMap::new(),
+            pending_local: BTreeMap::new(),
             write_token: None,
             quiet_until: None,
             status: ClipboardStatus::Idle,
             origin: None,
             recipient: None,
             files: BTreeMap::new(),
-            offer_versions: BTreeMap::new(),
-            failed: BTreeSet::new(),
+            last_denial: BTreeMap::new(),
         }
     }
 
@@ -173,7 +230,7 @@ impl ClipPart {
         &mut self,
         cx: &mut HookCtx<'_>,
         f: impl FnOnce(&mut ClipSync, Env) -> Vec<Output>,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         self.ensure(cx);
         let env = Self::env(cx);
         let outs = f(self.sync(), env);
@@ -203,7 +260,7 @@ impl ClipPart {
     }
 
     /// Baca ulang izin peer; teruskan perubahan ke `ClipSync`.
-    fn refresh_perms(&mut self, cx: &mut HookCtx<'_>) -> Vec<ClipReq> {
+    fn refresh_perms(&mut self, cx: &mut HookCtx<'_>) -> Vec<ClipReqK2> {
         let mut changed = Vec::new();
         for (p, rec) in self.peers.iter_mut() {
             if let Some((m, t)) = cx.perms(*p) {
@@ -222,7 +279,7 @@ impl ClipPart {
     }
 
     /// Jalankan keluaran `ClipSync` sampai habis (hasil tulis/baca menghasilkan keluaran baru).
-    fn run(&mut self, cx: &mut HookCtx<'_>, outs: Vec<Output>) -> Vec<ClipReq> {
+    fn run(&mut self, cx: &mut HookCtx<'_>, outs: Vec<Output>) -> Vec<ClipReqK2> {
         let mut q: VecDeque<Output> = outs.into();
         let mut reqs = Vec::new();
         while let Some(o) = q.pop_front() {
@@ -235,12 +292,42 @@ impl ClipPart {
                         });
                         self.recipient = Some(self.peer_name(to));
                     }
-                    if let (Message::ClipAnnounce { version, .. }, Some(t)) =
-                        (&msg, self.local_token)
-                    {
-                        self.announced = Some((*version, t));
+                    let announcement = match (&msg, self.local_token) {
+                        (Message::ClipAnnounce { version, .. }, Some(token)) => {
+                            Some((*version, token))
+                        }
+                        _ => None,
+                    };
+                    let files = match &msg {
+                        Message::ClipOffer {
+                            payload: crate::proto::ClipPayload::Files { offer },
+                            version,
+                            ..
+                        } => Some((*offer, *version)),
+                        _ => None,
+                    };
+                    match cx.send(to, msg) {
+                        Ok(()) => {
+                            if let Some(a) = announcement {
+                                self.announced.insert(to, a);
+                            }
+                        }
+                        Err(_) => {
+                            if let Some((offer, version)) = files {
+                                let result = Message::ClipResult {
+                                    version,
+                                    applied: false,
+                                };
+                                let env = Self::env(cx);
+                                q.extend(self.sync().on_message(to, &result, env));
+                                reqs.push(ClipReqK2::CancelFiles {
+                                    peer: Endpoint::Peer(to),
+                                    offer,
+                                });
+                                file_notice(cx, "tawaran clipboard gagal dikirim ke tujuan");
+                            }
+                        }
                     }
-                    let _ = cx.send(to, msg);
                 }
                 Output::ReadLocal { version } => {
                     let env = Self::env(cx);
@@ -283,31 +370,33 @@ impl ClipPart {
                     version,
                     dst,
                 } => {
-                    let paths = if source == Endpoint::Local {
-                        match self.read_local_files(cx) {
-                            Some(p) => p,
-                            None => {
-                                self.status = ClipboardStatus::Failed;
-                                continue;
+                    let Some(job) = self
+                        .sync()
+                        .waiting_file(dst)
+                        .filter(|j| j.source == source && j.version == version)
+                    else {
+                        continue;
+                    };
+                    if let Some(token) = job.token {
+                        match Self::read_files(cx, token) {
+                            ReadState::Ready(paths) => {
+                                reqs.push(ClipReqK2::NeedFiles { job, paths })
+                            }
+                            ReadState::PendingRetry => {
+                                self.pending_local
+                                    .insert(job.id, Retry::new(token, cx.now()));
+                            }
+                            ReadState::Failed(reason) => {
+                                reqs.extend(self.fail_start(cx, job.id, reason))
                             }
                         }
                     } else {
-                        Vec::new()
-                    };
-                    reqs.push(ClipReq::NeedFiles {
-                        source,
-                        version,
-                        dst,
-                        paths,
-                    });
+                        reqs.push(ClipReqK2::NeedFiles { job, paths: vec![] });
+                    }
                 }
                 Output::CancelFiles { peer, offer } => {
                     self.files.remove(&offer);
-                    if let Endpoint::Peer(p) = peer {
-                        self.offer_versions.remove(&(p, offer));
-                        self.failed.remove(&(p, offer));
-                    }
-                    reqs.push(ClipReq::CancelFiles { peer, offer });
+                    reqs.push(ClipReqK2::CancelFiles { peer, offer });
                 }
                 Output::Release { token } => {
                     if matches!(cx.clipboard().clear_if_token(token), Ok(true)) {
@@ -333,7 +422,35 @@ impl ClipPart {
                 }
             }
         }
+        self.report_permission(cx, false);
+        if let Some(sync) = &self.sync {
+            self.files
+                .retain(|offer, _| sync.has_inflight_files(*offer));
+        }
         reqs
+    }
+
+    fn report_permission(&mut self, cx: &mut HookCtx<'_>, explicit: bool) -> bool {
+        let Some(issue) = self.sync().permission_issue.take() else {
+            return false;
+        };
+        let name = |e| match e {
+            Endpoint::Local => self.me_name(),
+            Endpoint::Peer(p) => self.peer_name(p),
+        };
+        (self.origin, self.recipient) = (Some(name(issue.source)), Some(name(issue.dest)));
+        self.status = ClipboardStatus::Failed;
+        if self.last_denial.insert(issue.dest, issue) != Some(issue) || explicit {
+            let kind = if issue.files { "berkas" } else { "teks" };
+            cx.emit(EngineEvent::Notice {
+                code: codes::NOT_PERMITTED,
+                message: format!(
+                    "Clipboard {kind}: {}. Periksa izin pada panel Perangkat.",
+                    issue.reason
+                ),
+            });
+        }
+        true
     }
 
     fn write(
@@ -359,25 +476,102 @@ impl ClipPart {
         }
     }
 
-    fn read_local_files(&mut self, cx: &mut HookCtx<'_>) -> Option<Vec<PathBuf>> {
-        let r = cx.clipboard().read().ok()?;
-        if r.sensitive || Some(r.token) != self.local_token {
-            return None;
+    fn read_files(cx: &mut HookCtx<'_>, token: u64) -> ReadState {
+        if cx.clipboard().change_token() != token {
+            return ReadState::Failed("salinan sumber berubah");
+        }
+        let r = match cx.clipboard().read() {
+            Ok(r) => r,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ReadState::PendingRetry,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return ReadState::Failed("sistem operasi menolak akses baca clipboard sumber")
+            }
+            Err(_) => return ReadState::Failed("gagal membaca berkas dari clipboard sumber"),
+        };
+        if r.token != token || cx.clipboard().change_token() != token {
+            return ReadState::Failed("salinan sumber berubah");
+        }
+        if r.sensitive {
+            return ReadState::Failed("isi clipboard sumber sensitif");
         }
         match r.content {
-            ClipContent::Files(p) if !p.is_empty() => Some(p),
-            _ => None,
+            ClipContent::Files(paths) if !paths.is_empty() => ReadState::Ready(paths),
+            _ => ReadState::Failed("clipboard sumber tidak berisi berkas"),
         }
+    }
+
+    pub fn reserve(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        id: u64,
+        offer: OfferId,
+    ) -> Option<Vec<ClipReqK2>> {
+        let job = self.sync().waiting_id(id)?;
+        Some(self.files_offered_k2(cx, job.dst, job.source, job.version, offer))
+    }
+
+    pub fn fail_start(&mut self, cx: &mut HookCtx<'_>, id: u64, reason: &str) -> Vec<ClipReqK2> {
+        let outs = self.sync().fail_start(id);
+        if !outs.is_empty() {
+            file_notice(cx, reason);
+        }
+        self.pending_local.remove(&id);
+        self.run(cx, outs)
+    }
+
+    pub fn file_progress(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        key: FileKey,
+        leg: Endpoint,
+        generation: u64,
+        progress: FileProgress,
+    ) -> bool {
+        self.sync()
+            .file_progress(key, leg, generation, progress, cx.now())
+    }
+
+    pub fn staging_key(&self, peer: DeviceId, generation: u64, offer: OfferId) -> Option<FileKey> {
+        self.sync.as_ref()?.staging_key(peer, generation, offer)
+    }
+
+    /// Ok(paths) hanya untuk jalur cache yang sudah diverifikasi Xfer.
+    pub fn file_terminal(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        key: FileKey,
+        leg: Endpoint,
+        generation: u64,
+        result: Result<Vec<PathBuf>, &str>,
+    ) -> Vec<ClipReqK2> {
+        let reason = match result {
+            Ok(paths) => {
+                let Some((peer, offer)) = self.sync().staging_offer(key, leg, generation) else {
+                    return vec![];
+                };
+                let mut reqs = self.refresh_perms(cx);
+                reqs.extend(self.files_ready_k2(cx, peer, offer, paths));
+                return reqs;
+            }
+            Err(reason) => reason,
+        };
+        let outs = self
+            .sync()
+            .file_terminal(key, leg, generation, Self::env(cx));
+        if outs.contains(&Output::Status(SyncStatus::Failed)) {
+            file_notice(cx, reason);
+        }
+        self.run(cx, outs)
     }
 
     // ------------------------------------------------------------ sesi
 
-    pub fn session_up(
+    pub fn session_up_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         peer: DeviceId,
         s: ClipSession,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         let (mine, theirs) = cx.perms(peer).unwrap_or_default();
         let role = if s.peer_is_controller {
             Role::Controller
@@ -387,6 +581,7 @@ impl ClipPart {
         self.peers.insert(
             peer,
             PeerRec {
+                generation: s.generation,
                 name: s.name.clone(),
                 role,
                 mine,
@@ -405,33 +600,36 @@ impl ClipPart {
         self.drive(cx, |c, env| c.peer_up(peer, info, env))
     }
 
-    pub fn session_down(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReq> {
+    pub fn session_down_k2(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReqK2> {
         self.peers.remove(&peer);
         self.forget_files(peer);
         self.drive(cx, |c, env| c.peer_down(peer, env))
     }
 
     /// Izin/kepercayaan dicabut (perms berubah menjadi tanpa izin clipboard).
-    pub fn revoke(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReq> {
+    pub fn revoke_k2(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReqK2> {
         self.peers.remove(&peer);
         self.forget_files(peer);
         self.drive(cx, |c, env| c.revoke(peer, env))
     }
 
     fn forget_files(&mut self, peer: DeviceId) {
-        self.offer_versions.retain(|(p, _), _| *p != peer);
-        self.failed.retain(|(p, _)| *p != peer);
+        self.announced.remove(&peer);
+        self.pending_requests.retain(|key, _| key.hub != peer);
+        self.last_denial.retain(|_, issue| {
+            issue.source != Endpoint::Peer(peer) && issue.dest != Endpoint::Peer(peer)
+        });
     }
 
     // ------------------------------------------------------------ pesan dan perintah
 
     /// Hanya pesan `Clip*`.
-    pub fn on_message(
+    pub fn on_message_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         peer: DeviceId,
         msg: &Message,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         let mut reqs = self.refresh_perms(cx);
         if !matches!(
             msg,
@@ -452,30 +650,30 @@ impl ClipPart {
                 Output::Publish(_) | Output::Status(SyncStatus::Receiving)
             )
         });
-        reqs.extend(self.run(cx, outs));
-        if let Message::ClipOffer {
-            version,
-            origin,
-            payload,
-            ..
-        } = msg
+        if matches!(msg, Message::ClipResult { applied: false, .. })
+            && outs.contains(&Output::Status(SyncStatus::Failed))
         {
+            cx.emit(EngineEvent::Notice {
+                code: codes::NOT_AVAILABLE,
+                message: "Peer gagal menerapkan clipboard. Periksa izin peer pada panel Perangkat."
+                    .into(),
+            });
+        }
+        reqs.extend(self.run(cx, outs));
+        if let Message::ClipOffer { origin, .. } = msg {
             if accepted {
                 self.origin = Some(PeerName {
                     device: origin.id,
                     name: origin.name.clone(),
                 });
                 self.recipient = Some(self.me_name());
-                if let ClipPayload::Files { offer } = payload {
-                    self.offer_versions.insert((peer, *offer), *version);
-                }
             }
         }
         reqs
     }
 
     /// `ClipboardSend`, `ClipboardPause`, `UpdateSettings`.
-    pub fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) -> Vec<ClipReq> {
+    pub fn on_command_k2(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) -> Vec<ClipReqK2> {
         let mut reqs = self.refresh_perms(cx);
         match cmd {
             EngineCommand::ClipboardSend { peer } => {
@@ -502,7 +700,9 @@ impl ClipPart {
                     Ok(outs) => reqs.extend(self.run(cx, outs)),
                     Err(e) => {
                         self.status = ClipboardStatus::Failed;
-                        cx.emit(send_notice(e));
+                        if !self.report_permission(cx, true) {
+                            cx.emit(send_notice(e));
+                        }
                     }
                 }
             }
@@ -524,12 +724,15 @@ impl ClipPart {
         reqs
     }
 
-    fn set_paused(&mut self, cx: &mut HookCtx<'_>, on: bool) -> Vec<ClipReq> {
+    fn set_paused(&mut self, cx: &mut HookCtx<'_>, on: bool) -> Vec<ClipReqK2> {
         self.paused = on;
+        if on {
+            self.announced.clear();
+        }
         self.drive(cx, |s, env| s.set_paused(on, env))
     }
 
-    pub fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, new: FocusView) -> Vec<ClipReq> {
+    pub fn on_focus_changed_k2(&mut self, cx: &mut HookCtx<'_>, new: FocusView) -> Vec<ClipReqK2> {
         let mut reqs = self.refresh_perms(cx);
         self.ensure(cx);
         let now = cx.now();
@@ -541,35 +744,55 @@ impl ClipPart {
         reqs
     }
 
-    pub fn on_target_lease_changed(
+    pub fn on_target_lease_changed_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         active: Option<(DeviceId, LeasePurpose)>,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         let mut reqs = self.refresh_perms(cx);
         reqs.extend(self.drive(cx, |s, env| s.on_target_lease_changed(active, env)));
         reqs
     }
 
     /// `Err(job)` bila bukan job milik bagian clipboard.
-    pub fn on_job(
+    pub fn on_job_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         job: Box<dyn Any + Send>,
-    ) -> Result<Vec<ClipReq>, Box<dyn Any + Send>> {
+    ) -> Result<Vec<ClipReqK2>, Box<dyn Any + Send>> {
         let _ = cx;
         Err(job)
     }
 
     // ------------------------------------------------------------ pemantau
 
-    pub fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReq> {
+    pub fn tick_k2(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReqK2> {
+        self.tick_inner(cx, now, true)
+    }
+
+    fn tick_inner(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        now: Instant,
+        deadlines: bool,
+    ) -> Vec<ClipReqK2> {
         let mut reqs = self.refresh_perms(cx);
         self.ensure(cx);
         let env = Env {
             now,
             token: cx.clipboard().change_token(),
         };
+        if deadlines {
+            let expired = self.sync().expire_files(env);
+            if expired.contains(&Output::Status(SyncStatus::Failed)) {
+                file_notice(
+                    cx,
+                    "kemajuan berkas atau hasil publikasi clipboard tidak teramati",
+                );
+            }
+            reqs.extend(self.run(cx, expired));
+        }
+        reqs.extend(self.retry_reads(cx, now));
         let outs = self.sync().tick(env);
         reqs.extend(self.run(cx, outs));
         if self
@@ -591,7 +814,7 @@ impl ClipPart {
         cx: &mut HookCtx<'_>,
         now: Instant,
         observation: ClipboardObservation,
-    ) -> io::Result<Vec<ClipReq>> {
+    ) -> io::Result<Vec<ClipReqK2>> {
         let mut meta = cx.clipboard().peek()?;
         if self.seen_token == Some(meta.token)
             || (self.initial_token == Some(meta.token)
@@ -633,31 +856,30 @@ impl ClipPart {
     // ------------------------------------------------------------ berkas
 
     /// Hub: transfer untuk `NeedFiles` sudah ditawarkan dengan `offer`.
-    pub fn files_offered(
+    pub fn files_offered_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         dst: Endpoint,
         source: Endpoint,
         version: u64,
         offer: OfferId,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         self.drive(cx, |s, env| {
             s.files_offered(dst, source, version, offer, env)
         })
     }
 
     /// Berkas clipboard dari `from` untuk `offer` sudah ada di `Cache` (`paths`).
-    pub fn files_ready(
+    pub fn files_ready_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         from: DeviceId,
         offer: OfferId,
         paths: Vec<PathBuf>,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         if !self.expects_files(from, offer) {
             return Vec::new();
         }
-        self.offer_versions.remove(&(from, offer));
         self.files.insert(offer, paths);
         let reqs = self.drive(cx, |s, env| s.files_ready(from, offer, env));
         // Simpan jalur jika tulisan tertunda retry `Busy`; selain itu buang agar tak bocor.
@@ -668,18 +890,16 @@ impl ClipPart {
     }
 
     /// Transfer berkas clipboard gagal/batal.
-    pub fn files_failed(
+    pub fn files_failed_k2(
         &mut self,
         cx: &mut HookCtx<'_>,
         from: DeviceId,
         offer: OfferId,
-    ) -> Vec<ClipReq> {
+    ) -> Vec<ClipReqK2> {
         if !self.expects_files(from, offer) {
             return Vec::new();
         }
-        self.failed.insert((from, offer));
         self.files.remove(&offer);
-        self.offer_versions.remove(&(from, offer));
         let reqs = self.drive(cx, |s, env| s.files_failed(from, offer, env));
         self.status = ClipboardStatus::Failed;
         reqs
@@ -694,20 +914,238 @@ impl ClipPart {
         cx: &mut HookCtx<'_>,
         version: u64,
     ) -> Option<Vec<PathBuf>> {
-        match self.announced {
-            Some((v, t)) if v == version && Some(t) == self.local_token => {
-                self.read_local_files(cx)
-            }
+        let (_, token) = self
+            .announced
+            .values()
+            .find(|(v, t)| *v == version && Some(*t) == self.local_token)?;
+        match Self::read_files(cx, *token) {
+            ReadState::Ready(p) => Some(p),
             _ => None,
         }
     }
 
+    pub fn session_up(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        s: ClipSession,
+    ) -> Vec<ClipReq> {
+        legacy(self.session_up_k2(cx, peer, s))
+    }
+
+    pub fn session_down(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReq> {
+        legacy(self.session_down_k2(cx, peer))
+    }
+
+    pub fn revoke(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) -> Vec<ClipReq> {
+        legacy(self.revoke_k2(cx, peer))
+    }
+
+    pub fn on_message(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        msg: &Message,
+    ) -> Vec<ClipReq> {
+        legacy(self.on_message_k2(cx, peer, msg))
+    }
+
+    pub fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) -> Vec<ClipReq> {
+        legacy(self.on_command_k2(cx, cmd))
+    }
+
+    pub fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, new: FocusView) -> Vec<ClipReq> {
+        legacy(self.on_focus_changed_k2(cx, new))
+    }
+
+    pub fn on_target_lease_changed(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        active: Option<(DeviceId, LeasePurpose)>,
+    ) -> Vec<ClipReq> {
+        legacy(self.on_target_lease_changed_k2(cx, active))
+    }
+
+    pub fn on_job(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        job: Box<dyn Any + Send>,
+    ) -> Result<Vec<ClipReq>, Box<dyn Any + Send>> {
+        self.on_job_k2(cx, job).map(legacy)
+    }
+
+    pub fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReq> {
+        legacy(self.tick_inner(cx, now, false))
+    }
+
+    pub fn files_offered(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        dst: Endpoint,
+        source: Endpoint,
+        version: u64,
+        offer: OfferId,
+    ) -> Vec<ClipReq> {
+        legacy(self.files_offered_k2(cx, dst, source, version, offer))
+    }
+
+    pub fn files_ready(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        from: DeviceId,
+        offer: OfferId,
+        paths: Vec<PathBuf>,
+    ) -> Vec<ClipReq> {
+        legacy(self.files_ready_k2(cx, from, offer, paths))
+    }
+
+    pub fn files_failed(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        from: DeviceId,
+        offer: OfferId,
+    ) -> Vec<ClipReq> {
+        legacy(self.files_failed_k2(cx, from, offer))
+    }
+    pub fn request_token(
+        &self,
+        cx: &mut HookCtx<'_>,
+        key: RequestKey,
+        version: u64,
+    ) -> Result<u64, &'static str> {
+        self.peers
+            .get(&key.hub)
+            .filter(|p| p.role == Role::Controller && p.generation == key.generation)
+            .ok_or("sesi pengendali telah berubah")?;
+        if self.paused {
+            return Err("clipboard dijeda");
+        }
+        let (mine, theirs) = cx.perms(key.hub).ok_or("izin peer tidak tersedia")?;
+        if !mine.clip_read {
+            return Err("sumber memerlukan clip_read");
+        }
+        if !mine.files_send {
+            return Err("sumber memerlukan files_send");
+        }
+        if !theirs.clip_write {
+            return Err("pengendali memerlukan clip_write");
+        }
+        if !theirs.files_receive {
+            return Err("pengendali memerlukan files_receive");
+        }
+        self.announced
+            .get(&key.hub)
+            .filter(|(v, t)| {
+                *v == version && Some(*t) == self.local_token && cx.clipboard().change_token() == *t
+            })
+            .map(|(_, t)| *t)
+            .ok_or("versi clipboard sumber berubah")
+    }
+
+    pub fn begin_request(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        key: RequestKey,
+        version: u64,
+        dst: DeviceId,
+    ) -> ReadState {
+        if let Some((v, d, _)) = self.pending_requests.get(&key) {
+            return if (*v, *d) == (version, dst) {
+                ReadState::PendingRetry
+            } else {
+                ReadState::Failed("reservasi berkas bertentangan")
+            };
+        }
+        let result = match self.request_token(cx, key, version) {
+            Ok(token) => {
+                let result = Self::read_files(cx, token);
+                if result == ReadState::PendingRetry {
+                    self.pending_requests
+                        .insert(key, (version, dst, Retry::new(token, cx.now())));
+                }
+                result
+            }
+            Err(reason) => ReadState::Failed(reason),
+        };
+        if let ReadState::Failed(reason) = &result {
+            self.request_failure(cx, key, version, dst, reason);
+        }
+        result
+    }
+
+    fn request_failure(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        key: RequestKey,
+        version: u64,
+        dst: DeviceId,
+        reason: &str,
+    ) {
+        if self.announced.get(&key.hub).is_some_and(|(v, t)| {
+            *v == version && Some(*t) == self.local_token && cx.clipboard().change_token() == *t
+        }) {
+            self.status = ClipboardStatus::Failed;
+            self.origin = Some(self.me_name());
+            self.recipient = Some(self.peer_name(dst));
+            file_notice(cx, reason);
+        }
+    }
+
+    pub fn cancel_request(&mut self, key: RequestKey) {
+        self.pending_requests.remove(&key);
+    }
+
+    fn retry(cx: &mut HookCtx<'_>, now: Instant, retry: &mut Retry) -> ReadState {
+        if now.saturating_duration_since(retry.since) >= FILE_IDLE {
+            return ReadState::Failed("waktu baca clipboard sumber habis");
+        }
+        retry.remaining -= 1;
+        match Self::read_files(cx, retry.token) {
+            ReadState::PendingRetry if retry.remaining == 0 => {
+                ReadState::Failed("clipboard sumber masih sibuk setelah tiga percobaan ulang")
+            }
+            result => result,
+        }
+    }
+
+    fn retry_reads(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReqK2> {
+        let mut out = Vec::new();
+        for (id, mut retry) in std::mem::take(&mut self.pending_local) {
+            let Some(job) = self.sync().waiting_id(id) else {
+                continue;
+            };
+            match Self::retry(cx, now, &mut retry) {
+                ReadState::Ready(paths) => out.push(ClipReqK2::NeedFiles { job, paths }),
+                ReadState::Failed(reason) => out.extend(self.fail_start(cx, id, reason)),
+                ReadState::PendingRetry => {
+                    self.pending_local.insert(id, retry);
+                }
+            }
+        }
+        for (key, (version, dst, mut retry)) in std::mem::take(&mut self.pending_requests) {
+            let result = match self.request_token(cx, key, version) {
+                Ok(t) if t == retry.token => Self::retry(cx, now, &mut retry),
+                Ok(_) => ReadState::Failed("salinan sumber berubah"),
+                Err(reason) => ReadState::Failed(reason),
+            };
+            match result {
+                ReadState::Ready(paths) => out.push(ClipReqK2::RequestFilesReady(key, paths)),
+                ReadState::Failed(reason) => {
+                    self.request_failure(cx, key, version, dst, reason);
+                    out.push(ClipReqK2::RequestFilesFailed(key, reason));
+                }
+                ReadState::PendingRetry => {
+                    self.pending_requests.insert(key, (version, dst, retry));
+                }
+            }
+        }
+        out
+    }
+
     pub fn expects_files(&self, peer: DeviceId, offer: OfferId) -> bool {
-        !self.failed.contains(&(peer, offer))
-            && self
-                .sync
-                .as_ref()
-                .is_some_and(|s| s.expects_files(peer, offer))
+        self.sync
+            .as_ref()
+            .is_some_and(|s| s.expects_files(peer, offer))
     }
 
     pub fn view(&self) -> ClipboardView {
@@ -718,6 +1156,13 @@ impl ClipPart {
             recipient: self.recipient.clone(),
         }
     }
+}
+
+fn file_notice(cx: &mut HookCtx<'_>, reason: &str) {
+    cx.emit(EngineEvent::Notice {
+        code: codes::NOT_AVAILABLE,
+        message: format!("Berkas clipboard: {reason}"),
+    });
 }
 
 fn send_notice(e: SendError) -> EngineEvent {
@@ -752,8 +1197,8 @@ mod tests {
     use crate::engine::api::JobTx;
     use crate::link::{ControlBinding, SendError as LinkSendError};
     use crate::ports::ClipboardBackend;
-    use crate::proto::Origin;
     use crate::proto::RouteClass;
+    use crate::proto::{ClipPayload, Origin};
     use crate::testkit::{ClipHandle, MemoryClipboard};
 
     const ME: DeviceId = [1; 32];
@@ -762,8 +1207,40 @@ mod tests {
     const T2: DeviceId = [4; 32];
     const SECRET: &str = "kata-sandi-rahasia-12345";
 
+    struct TestClipboard {
+        inner: MemoryClipboard,
+        read_error: Option<io::ErrorKind>,
+    }
+
+    impl ClipboardBackend for TestClipboard {
+        fn caps(&self) -> crate::ports::ClipCaps {
+            self.inner.caps()
+        }
+        fn change_token(&self) -> u64 {
+            self.inner.change_token()
+        }
+        fn peek(&self) -> io::Result<crate::ports::ClipMeta> {
+            self.inner.peek()
+        }
+        fn read(&self) -> io::Result<crate::ports::ClipRead> {
+            if let Some(kind) = self.read_error {
+                return Err(kind.into());
+            }
+            self.inner.read()
+        }
+        fn write_text(&mut self, text: &str, expect: u64) -> Result<u64, ClipWriteError> {
+            self.inner.write_text(text, expect)
+        }
+        fn write_files(&mut self, paths: &[PathBuf], expect: u64) -> Result<u64, ClipWriteError> {
+            self.inner.write_files(paths, expect)
+        }
+        fn clear_if_token(&mut self, token: u64) -> io::Result<bool> {
+            self.inner.clear_if_token(token)
+        }
+    }
+
     struct Host {
-        clip: MemoryClipboard,
+        clip: TestClipboard,
         sent: Vec<(DeviceId, Message)>,
         events: Vec<EngineEvent>,
         perms: BTreeMap<DeviceId, (Perms, Perms)>,
@@ -847,7 +1324,10 @@ mod tests {
         perms.insert(peer, (all(), all()));
         let mut r = Rig {
             host: Host {
-                clip,
+                clip: TestClipboard {
+                    inner: clip,
+                    read_error: None,
+                },
                 sent: vec![],
                 events: vec![],
                 perms,
@@ -1365,6 +1845,239 @@ mod tests {
             .iter()
             .any(|q| matches!(q, ClipReq::CancelFiles { offer: o, .. } if *o == offer)));
         assert!(!r.part.expects_files(HUB, offer));
+    }
+
+    #[test]
+    fn k2_request_retries_only_live_key() {
+        let mut r = rig(true, FocusView::Local);
+        let paths = vec![PathBuf::from("/tmp/item")];
+        r.h.external_set_files(paths.clone());
+        r.tick(300);
+        let key = RequestKey {
+            hub: HUB,
+            generation: 1,
+            offer: [1; 16],
+        };
+        r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+        for _ in 0..2 {
+            assert_eq!(
+                r.part.begin_request(cx!(r), key, 1, T1),
+                ReadState::PendingRetry
+            );
+        }
+        assert!(matches!(
+            r.part.begin_request(cx!(r), key, 1, T2),
+            ReadState::Failed(_)
+        ));
+        r.part.cancel_request(key);
+        r.host.clip.read_error = None;
+        let now = r.at(301);
+        assert!(r.part.tick_k2(cx!(r), now).is_empty());
+        let key = RequestKey {
+            offer: [2; 16],
+            ..key
+        };
+        r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+        assert_eq!(
+            r.part.begin_request(cx!(r), key, 1, T1),
+            ReadState::PendingRetry
+        );
+        r.host.clip.read_error = None;
+        assert!(
+            matches!(&r.part.tick_k2(cx!(r),now)[..],[ClipReqK2::RequestFilesReady(k,p)] if *k==key && *p==paths)
+        );
+        assert!(r.part.tick_k2(cx!(r), now).is_empty());
+    }
+
+    #[test]
+    fn k2_local_busy_exhausts_then_explicit_retry_succeeds() {
+        let mut r = rig(false, FocusView::Peer(T1));
+        r.h.external_set_files(vec![PathBuf::from("/tmp/item")]);
+        r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+        let now = r.at(300);
+        for _ in 0..3 {
+            assert!(r.part.tick_k2(cx!(r), now).is_empty());
+            assert_eq!(r.part.status, ClipboardStatus::Receiving);
+        }
+        assert!(r.part.tick_k2(cx!(r), now).is_empty());
+        assert_eq!(r.part.status, ClipboardStatus::Failed);
+        r.host.clip.read_error = None;
+        let reqs = r
+            .part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        let [ClipReqK2::NeedFiles { job, .. }] = reqs.as_slice() else {
+            panic!()
+        };
+        assert!(job.explicit && job.id > 1);
+        assert!(r.part.reserve(cx!(r), job.id - 1, [5; 16]).is_none());
+        r.part.fail_start(cx!(r), job.id - 1, "job lama");
+        assert_eq!(r.part.status, ClipboardStatus::Receiving);
+        let offer = [6; 16];
+        r.part.reserve(cx!(r), job.id, offer).unwrap();
+        let key = FileKey::Job(job.id, offer);
+        let prog = FileProgress::Preparing {
+            entries: 1,
+            bytes: 4,
+        };
+        assert!(!r
+            .part
+            .file_progress(cx!(r), key, Endpoint::Peer(T1), 2, prog));
+        assert!(r
+            .part
+            .file_progress(cx!(r), key, Endpoint::Peer(T1), 1, prog));
+        assert!(!r
+            .part
+            .file_progress(cx!(r), key, Endpoint::Peer(T1), 1, prog));
+        for phase in [FileProgress::Manifest, FileProgress::TransferDone] {
+            assert!(r
+                .part
+                .file_progress(cx!(r), key, Endpoint::Peer(T1), 1, phase));
+        }
+        assert_eq!(
+            r.part
+                .file_terminal(cx!(r), key, Endpoint::Peer(T1), 1, Err("gagal"))
+                .len(),
+            1
+        );
+        assert!(r
+            .part
+            .file_terminal(cx!(r), key, Endpoint::Peer(T1), 1, Err("gagal"))
+            .is_empty());
+    }
+
+    #[test]
+    fn k3_missing_file_permission_explains_and_recovers() {
+        let mut r = rig(false, FocusView::Peer(T1));
+        let mut mine = all();
+        mine.files_send = false;
+        r.host.perms.insert(T1, (mine, all()));
+        r.h.external_set_files(vec![PathBuf::from("/tmp/item")]);
+        assert!(r.tick(300).is_empty());
+        assert_eq!(r.part.status, ClipboardStatus::Failed);
+        assert!(r.host.events.iter().any(
+            |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("files_send"))
+        ));
+        r.host.perms.insert(T1, (all(), all()));
+        assert!(matches!(&r.tick(600)[..], [ClipReq::NeedFiles { .. }]));
+    }
+
+    #[test]
+    fn k2_read_failure_supersedes_receiving_and_focus_cancels_busy_read() {
+        let mut r = rig(false, FocusView::Peer(T1));
+        r.host.clip.read_error = Some(io::ErrorKind::Other);
+        r.h.external_set_files(vec!["/tmp/item".into()]);
+        let now = r.at(300);
+        assert!(r.part.tick_k2(cx!(r), now).is_empty());
+        assert_eq!(r.part.status, ClipboardStatus::Failed);
+        r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+        r.h.external_set_files(vec!["/tmp/new".into()]);
+        let now = r.at(600);
+        assert!(r.part.tick_k2(cx!(r), now).is_empty());
+        assert_eq!(r.part.status, ClipboardStatus::Receiving);
+        r.part.on_focus_changed_k2(cx!(r), FocusView::Local);
+        r.host.clip.read_error = None;
+        assert!(r.part.tick_k2(cx!(r), now).is_empty());
+        assert_eq!(r.part.status, ClipboardStatus::Idle);
+    }
+
+    #[test]
+    fn k2_progress_extends_only_current_phase_until_clip_result() {
+        let mut r = rig(true, FocusView::Local);
+        let offer = [1; 16];
+        r.msg(HUB, offer_files(4, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
+        let leg = Endpoint::Peer(HUB);
+        r.host.t0 += Duration::from_secs(59);
+        assert!(r.part.file_progress(
+            cx!(r),
+            key,
+            leg,
+            1,
+            FileProgress::Preparing {
+                entries: 2,
+                bytes: 1
+            }
+        ));
+        r.host.t0 += Duration::from_secs(59);
+        let now = r.host.t0;
+        r.part.tick_k2(cx!(r), now);
+        assert!(r.part.expects_files(HUB, offer));
+        assert!(!r.part.file_progress(
+            cx!(r),
+            key,
+            leg,
+            1,
+            FileProgress::Preparing {
+                entries: 1,
+                bytes: 10
+            }
+        ));
+        assert!(r
+            .part
+            .file_progress(cx!(r), key, leg, 1, FileProgress::Manifest));
+        r.host.t0 += Duration::from_secs(120);
+        let now = r.host.t0;
+        r.part.tick_k2(cx!(r), now);
+        assert!(r
+            .part
+            .file_progress(cx!(r), key, leg, 1, FileProgress::TransferDone));
+        r.part
+            .file_terminal(cx!(r), key, leg, 2, Ok(vec!["/tmp/stale".into()]));
+        assert!(r.h.writes().is_empty());
+        r.part
+            .file_terminal(cx!(r), key, leg, 1, Ok(vec!["/tmp/verified".into()]));
+        assert_eq!(r.h.writes().len(), 1);
+        assert_eq!(r.part.status, ClipboardStatus::Applied);
+    }
+
+    #[test]
+    fn k2_revoked_file_permission_prevents_verified_publication() {
+        let mut r = rig(true, FocusView::Local);
+        let offer = [4; 16];
+        r.msg(HUB, offer_files(1, true, offer));
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
+        let mut mine = all();
+        mine.files_receive = false;
+        r.host.perms.insert(HUB, (mine, all()));
+        let reqs = r.part.file_terminal(
+            cx!(r),
+            key,
+            Endpoint::Peer(HUB),
+            1,
+            Ok(vec!["/tmp/item".into()]),
+        );
+        assert!(matches!(&reqs[..], [ClipReqK2::CancelFiles { .. }]));
+        assert!(r.h.writes().is_empty());
+        assert_eq!(r.part.status, ClipboardStatus::Failed);
+        assert!(r.host.events.iter().any(
+            |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("files_receive"))
+        ));
+    }
+
+    #[test]
+    fn k2_idle_file_offer_fails_once() {
+        let mut r = rig(true, FocusView::Local);
+        let offer = [7; 16];
+        r.msg(HUB, offer_files(1, true, offer));
+        assert!(r.part.expects_files(HUB, offer));
+        let now = r.at(60_000);
+        r.part.tick_k2(cx!(r), now);
+        r.part.tick_k2(cx!(r), now);
+        assert!(!r.part.expects_files(HUB, offer));
+        assert_eq!(
+            r.host
+                .sent
+                .iter()
+                .filter(|(_, m)| matches!(
+                    m,
+                    Message::ClipResult {
+                        version: 1,
+                        applied: false
+                    }
+                ))
+                .count(),
+            1
+        );
     }
 
     #[test]

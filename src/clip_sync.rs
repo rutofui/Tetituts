@@ -59,7 +59,9 @@ use crate::proto::{
     Perms, MAX_CLIP_TEXT_BYTES, MAX_NAME_BYTES,
 };
 
-/// Fetch tak berbalas lebih lama dari ini dibuang (`tick`).
+/// Batas diam persiapan berkas dan penantian hasil publikasi.
+pub const FILE_IDLE: Duration = Duration::from_secs(60);
+/// Fetch teks tak berbalas lebih lama dari ini dibuang (`tick`).
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Jumlah maksimum percobaan tulis (tulis awal + ulang) saat clipboard OS sibuk.
 pub const MAX_BUSY_RETRIES: u8 = 8;
@@ -272,8 +274,101 @@ enum Stage {
     WaitFiles,
 }
 
+/// Identitas lokal. Versi ini milik sumber, bukan versi ClipOffer tujuan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileJob {
+    pub id: u64,
+    pub source: Endpoint,
+    pub source_generation: u64,
+    pub version: u64,
+    pub token: Option<u64>,
+    pub dst: Endpoint,
+    pub dst_generation: u64,
+    pub explicit: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileKey {
+    Job(u64, OfferId),
+    Received {
+        peer: DeviceId,
+        generation: u64,
+        version: u64,
+        offer: OfferId,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileProgress {
+    Preparing { entries: u32, bytes: u64 },
+    Manifest,
+    TransferDone,
+}
+
+#[derive(Clone, Copy)]
+struct FileClock {
+    start: Instant,
+    last: Instant,
+    phase: FileProgress,
+}
+
+impl FileClock {
+    fn new(now: Instant) -> Self {
+        Self {
+            start: now,
+            last: now,
+            phase: FileProgress::Preparing {
+                entries: 0,
+                bytes: 0,
+            },
+        }
+    }
+
+    fn expired(&self, now: Instant) -> bool {
+        match self.phase {
+            FileProgress::Manifest => false, // TransferManager owns the data timer.
+            phase => {
+                now.saturating_duration_since(self.last) >= FILE_IDLE
+                    || (matches!(phase, FileProgress::Preparing { .. })
+                        && now.saturating_duration_since(self.start)
+                            >= Duration::from_secs(24 * 3600))
+            }
+        }
+    }
+
+    fn advance(&mut self, next: FileProgress, now: Instant) -> bool {
+        if self.expired(now) {
+            return false;
+        }
+        let valid = match (self.phase, next) {
+            (
+                FileProgress::Preparing {
+                    entries: a,
+                    bytes: b,
+                },
+                FileProgress::Preparing { entries, bytes },
+            ) => {
+                bytes <= crate::transfer_manifest::MAX_TOTAL_BYTES
+                    && entries as usize <= crate::proto::MAX_TRANSFER_ENTRIES
+                    && entries >= a
+                    && bytes >= b
+                    && (entries > a || bytes > b)
+            }
+            (FileProgress::Preparing { .. }, FileProgress::Manifest)
+            | (FileProgress::Manifest, FileProgress::TransferDone) => true,
+            _ => false,
+        };
+        if valid {
+            self.phase = next;
+            self.last = now;
+        }
+        valid
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Job {
+    file: Option<(FileJob, FileClock)>,
     dest: Endpoint,
     explicit: bool,
     stage: Stage,
@@ -281,6 +376,8 @@ struct Job {
 
 /// Tawaran berkas ke tujuan yang `ClipResult`-nya belum tiba.
 struct Outstanding {
+    file: FileJob,
+    clock: FileClock,
     dest: DeviceId,
     out_version: u64,
     offer: OfferId,
@@ -289,12 +386,28 @@ struct Outstanding {
 
 /// Berkas diterima (staging) menunggu `files_ready`.
 struct Staging {
+    key: FileKey,
+    clock: FileClock,
     prepared: Prepared,
     peer: DeviceId,
     offer: OfferId,
     version: u64,
     /// Kirim `ClipResult` ke `peer` (jalur tujuan); hub lokal tidak.
     reply: bool,
+}
+
+impl Staging {
+    fn peer_endpoint_matches(
+        &self,
+        leg: Endpoint,
+        generation: u64,
+        peers: &BTreeMap<DeviceId, PeerState>,
+    ) -> bool {
+        leg == Endpoint::Peer(self.peer)
+            && peers
+                .get(&self.peer)
+                .is_some_and(|p| p.info.session == generation)
+    }
 }
 
 struct Inflight {
@@ -305,6 +418,31 @@ struct Inflight {
     retry: bool,
     /// Ditarik (jeda, kepercayaan/izin dicabut); hasil `Ok` dilepas, bukan diterapkan.
     withdrawn: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PermissionIssue {
+    pub source: Endpoint,
+    pub generation: u64,
+    pub version: u64,
+    pub dest: Endpoint,
+    pub dest_generation: u64,
+    pub files: bool,
+    pub reason: &'static str,
+}
+
+fn missing_permission(sender: Perms, receiver: Perms, files: bool) -> Option<&'static str> {
+    if !sender.clip_read {
+        Some("sisi pengirim memerlukan clip_read")
+    } else if !receiver.clip_write {
+        Some("sisi penerima memerlukan clip_write")
+    } else if files && !sender.files_send {
+        Some("sisi pengirim memerlukan files_send")
+    } else if files && !receiver.files_receive {
+        Some("sisi penerima memerlukan files_receive")
+    } else {
+        None
+    }
 }
 
 type Handled = (Endpoint, Endpoint, u64, u64);
@@ -329,7 +467,10 @@ pub struct ClipSync {
     cache: Option<Cache>,
     fetch: Option<Fetch>,
     jobs: Vec<Job>,
+    next_job: u64,
+    visible_file_job: Option<u64>,
     handled: Option<Handled>,
+    pub(crate) permission_issue: Option<PermissionIssue>,
     outstanding: Vec<Outstanding>,
     /// Jalur yang ditampilkan di UI. Hanya jawaban tawaran ini boleh mengubah status kirim.
     pending_result: Option<(DeviceId, u64)>,
@@ -394,7 +535,10 @@ impl ClipSync {
             cache: None,
             fetch: None,
             jobs: Vec::new(),
+            next_job: 0,
+            visible_file_job: None,
             handled: None,
+            permission_issue: None,
             outstanding: Vec::new(),
             pending_result: None,
             lease: None,
@@ -472,7 +616,6 @@ impl ClipSync {
         theirs: Perms,
         env: Env,
     ) -> Vec<Output> {
-        let _ = env;
         let mut out = Vec::new();
         let Some(ps) = self.peers.get_mut(&peer) else {
             // Peer terputus: pencabutan izin tetap melepas isi miliknya sekarang.
@@ -484,6 +627,8 @@ impl ClipSync {
             }
             return out;
         };
+        let old_perms = (ps.info.mine, ps.info.theirs);
+        let role = ps.info.role;
         let old = ps.info.mine.clip_write;
         ps.info.mine = mine;
         ps.info.theirs = theirs;
@@ -500,6 +645,7 @@ impl ClipSync {
                 .latest
                 .is_some_and(|l| l.source == Endpoint::Peer(peer))
         {
+            self.cancel_outstanding(|o| o.file.source == Endpoint::Peer(peer), &mut out);
             self.clear_latest();
         }
         if !(mine.clip_read && theirs.clip_write) {
@@ -509,6 +655,60 @@ impl ClipSync {
         }
         if !mine.clip_read {
             self.waiters.retain(|(_, w)| *w != Waiter::Peer(peer));
+        }
+        if let Some(reason) = missing_permission(theirs, mine, true) {
+            let staged: Vec<_> = self
+                .staging
+                .iter()
+                .filter(|s| s.peer == peer)
+                .map(|s| (s.offer, s.version))
+                .collect();
+            for (offer, version) in staged {
+                self.permission_issue = Some(PermissionIssue {
+                    source: Endpoint::Peer(peer),
+                    generation: self.generation(Endpoint::Peer(peer)),
+                    version,
+                    dest: Endpoint::Local,
+                    dest_generation: 0,
+                    files: true,
+                    reason,
+                });
+                out.extend(self.files_failed(peer, offer, env));
+                out.push(Output::CancelFiles {
+                    peer: Endpoint::Peer(peer),
+                    offer,
+                });
+            }
+        }
+        if old_perms != (mine, theirs) {
+            if let Some(l) = self.latest {
+                if role == Role::Controller
+                    && l.source == Endpoint::Local
+                    && self.announced.is_some_and(|a| a.token == env.token)
+                    && (!old_perms.0.clip_read
+                        || (matches!(l.kind, ClipKind::Files { .. }) && !old_perms.0.files_send))
+                {
+                    self.announce_local(peer, l.kind, l.version, &mut out);
+                }
+                if matches!(l.kind, ClipKind::Files { .. }) {
+                    let e = Endpoint::Peer(peer);
+                    if missing_permission(mine, theirs, true).is_some() {
+                        self.cancel_outstanding_to(peer, |_| true, &mut out);
+                        self.jobs.retain(|j| j.dest != e);
+                    }
+                    if l.source == e && missing_permission(theirs, mine, true).is_some() {
+                        self.cancel_outstanding(|o| o.file.source == e, &mut out);
+                        self.jobs.clear();
+                    }
+                    if self.handled.is_some_and(|k| {
+                        (k.0 == e && missing_permission(mine, theirs, true).is_some())
+                            || (k.1 == e && missing_permission(theirs, mine, true).is_some())
+                    }) {
+                        self.handled = None;
+                    }
+                }
+                self.evaluate(env, &mut out);
+            }
         }
         self.drain(&mut out);
         self.refresh_focus(&mut out);
@@ -609,6 +809,7 @@ impl ClipSync {
         let Some(kind) = announce_kind else {
             if !meta.ours {
                 // Isi baru yang tidak boleh dibagikan: isi lama bukan lagi isi clipboard.
+                self.cancel_outstanding(|_| true, &mut out);
                 self.clear_latest();
             }
             return out;
@@ -626,19 +827,16 @@ impl ClipSync {
             version,
             token: meta.token,
         });
-        let targets: Vec<DeviceId> = self
+        let controllers: Vec<_> = self
             .peers
             .iter()
-            .filter(|(_, p)| {
-                p.info.role == Role::Controller
-                    && p.info.mine.clip_read
-                    && kind_matches(kind, p.info.caps)
-            })
-            .map(|(id, _)| *id)
+            .filter(|(_, p)| p.info.role == Role::Controller)
+            .map(|(&id, _)| id)
             .collect();
-        for t in targets {
-            self.send(&mut out, t, Message::ClipAnnounce { version, kind });
+        for peer in controllers {
+            self.announce_local(peer, kind, version, &mut out);
         }
+        self.cancel_outstanding(|_| true, &mut out);
         self.set_latest(Latest {
             source: Endpoint::Local,
             session: 0,
@@ -649,6 +847,39 @@ impl ClipSync {
             self.evaluate(env, &mut out);
         }
         out
+    }
+
+    fn announce_local(
+        &mut self,
+        peer: DeviceId,
+        kind: ClipKind,
+        version: u64,
+        out: &mut Vec<Output>,
+    ) {
+        let info = &self.peers[&peer].info;
+        if !kind_matches(kind, info.caps) {
+            return;
+        }
+        let files = matches!(kind, ClipKind::Files { .. });
+        if !info.mine.clip_read || (files && !info.mine.files_send) {
+            let reason = if !info.mine.clip_read {
+                "sumber lokal memerlukan clip_read"
+            } else {
+                "sumber lokal memerlukan files_send"
+            };
+            self.permission_issue = Some(PermissionIssue {
+                source: Endpoint::Local,
+                generation: 0,
+                version,
+                dest: Endpoint::Peer(peer),
+                dest_generation: info.session,
+                files,
+                reason,
+            });
+            out.push(Output::Status(ClipboardStatus::Failed));
+        } else {
+            self.send(out, peer, Message::ClipAnnounce { version, kind });
+        }
     }
 
     pub fn on_local_read(&mut self, version: u64, read: ClipRead, env: Env) -> Vec<Output> {
@@ -771,19 +1002,32 @@ impl ClipSync {
         let Some(ps) = self.peers.get_mut(&peer) else {
             return;
         };
-        if !(ps.info.mine.clip_write && ps.info.theirs.clip_read)
-            || !kind_matches(kind, ps.info.caps)
-        {
+        if !kind_matches(kind, ps.info.caps) || ps.announce_limit.is_some_and(|v| version <= v) {
+            return;
+        }
+        if !(ps.info.mine.clip_write && ps.info.theirs.clip_read) {
+            self.permission_issue = Some(PermissionIssue {
+                source: Endpoint::Peer(peer),
+                generation: ps.info.session,
+                version,
+                dest: Endpoint::Local,
+                dest_generation: 0,
+                files: matches!(kind, ClipKind::Files { .. }),
+                reason: if ps.info.mine.clip_write {
+                    "sumber peer memerlukan clip_read"
+                } else {
+                    "hub memerlukan clip_write"
+                },
+            });
+            out.push(Output::Status(ClipboardStatus::Failed));
             return;
         }
         if matches!(kind, ClipKind::Text { bytes } if bytes as usize > MAX_CLIP_TEXT_BYTES) {
             return;
         }
-        if ps.announce_limit.is_some_and(|l| version <= l) {
-            return;
-        }
         ps.announce_limit = Some(version);
         let session = ps.info.session;
+        self.cancel_outstanding(|_| true, out);
         self.set_latest(Latest {
             source: Endpoint::Peer(peer),
             session,
@@ -885,6 +1129,21 @@ impl ClipSync {
             self.reject_offer(peer, version, payload, out);
             return;
         }
+        let files = matches!(payload, ClipPayload::Files { .. });
+        if let Some(reason) = missing_permission(ps.info.theirs, ps.info.mine, files) {
+            self.permission_issue = Some(PermissionIssue {
+                source: Endpoint::Peer(peer),
+                generation: session,
+                version,
+                dest: Endpoint::Local,
+                dest_generation: 0,
+                files,
+                reason,
+            });
+            self.reject_offer(peer, version, payload, out);
+            out.push(Output::Status(ClipboardStatus::Failed));
+            return;
+        }
         let p_payload = match payload {
             ClipPayload::Text(t) => Payload::Text(t.clone()),
             ClipPayload::Files { offer } => Payload::Files(*offer),
@@ -912,6 +1171,13 @@ impl ClipSync {
             ClipPayload::Files { offer } => {
                 self.pending_result = None;
                 self.staging.push(Staging {
+                    key: FileKey::Received {
+                        peer,
+                        generation: self.peers[&peer].info.session,
+                        version,
+                        offer: *offer,
+                    },
+                    clock: FileClock::new(env.now),
                     prepared,
                     peer,
                     offer: *offer,
@@ -994,6 +1260,15 @@ impl ClipSync {
         self.focus = new;
         self.refresh_focus(&mut out);
         let nd = self.focus_dest();
+        if self.jobs.iter().any(|j| {
+            !j.explicit
+                && Some(j.dest) != nd
+                && j.file
+                    .is_some_and(|(f, _)| Some(f.id) == self.visible_file_job)
+        }) {
+            self.visible_file_job = None;
+            out.push(Output::Status(ClipboardStatus::Idle));
+        }
         self.jobs.retain(|j| j.explicit || Some(j.dest) == nd);
         self.cancel_outstanding(
             |o| !o.explicit && Some(Endpoint::Peer(o.dest)) != nd,
@@ -1035,6 +1310,174 @@ impl ClipSync {
 
     // ------------------------------------------------------------ berkas
 
+    fn generation(&self, endpoint: Endpoint) -> u64 {
+        match endpoint {
+            Endpoint::Local => 0,
+            Endpoint::Peer(p) => self.peers[&p].info.session,
+        }
+    }
+
+    pub(crate) fn waiting_file(&self, dst: Endpoint) -> Option<FileJob> {
+        self.jobs
+            .iter()
+            .find(|j| j.dest == dst)?
+            .file
+            .map(|(job, _)| job)
+    }
+
+    pub(crate) fn waiting_id(&self, id: u64) -> Option<FileJob> {
+        self.jobs
+            .iter()
+            .filter_map(|j| j.file)
+            .map(|(job, _)| job)
+            .find(|job| job.id == id)
+    }
+
+    pub(crate) fn fail_start(&mut self, id: u64) -> Vec<Output> {
+        let Some(pos) = self
+            .jobs
+            .iter()
+            .position(|j| j.file.is_some_and(|(f, _)| f.id == id))
+        else {
+            return vec![];
+        };
+        self.jobs.remove(pos);
+        if self.visible_file_job == Some(id) {
+            self.visible_file_job = None;
+            vec![Output::Status(ClipboardStatus::Failed)]
+        } else {
+            vec![]
+        }
+    }
+
+    pub(crate) fn file_progress(
+        &mut self,
+        key: FileKey,
+        leg: Endpoint,
+        generation: u64,
+        next: FileProgress,
+        now: Instant,
+    ) -> bool {
+        if let Some(o) = self.outstanding.iter_mut().find(|o| {
+            key == FileKey::Job(o.file.id, o.offer)
+                && leg == Endpoint::Peer(o.dest)
+                && generation == o.file.dst_generation
+        }) {
+            return o.clock.advance(next, now);
+        }
+        self.staging
+            .iter_mut()
+            .find(|s| s.key == key && s.peer_endpoint_matches(leg, generation, &self.peers))
+            .is_some_and(|s| s.clock.advance(next, now))
+    }
+
+    pub(crate) fn staging_key(
+        &self,
+        peer: DeviceId,
+        generation: u64,
+        offer: OfferId,
+    ) -> Option<FileKey> {
+        self.staging
+            .iter()
+            .find(|s| {
+                s.offer == offer
+                    && s.peer_endpoint_matches(Endpoint::Peer(peer), generation, &self.peers)
+            })
+            .map(|s| s.key)
+    }
+
+    pub(crate) fn staging_offer(
+        &self,
+        key: FileKey,
+        leg: Endpoint,
+        generation: u64,
+    ) -> Option<(DeviceId, OfferId)> {
+        self.staging
+            .iter()
+            .find(|s| s.key == key && s.peer_endpoint_matches(leg, generation, &self.peers))
+            .map(|s| (s.peer, s.offer))
+    }
+
+    pub(crate) fn file_terminal(
+        &mut self,
+        key: FileKey,
+        leg: Endpoint,
+        generation: u64,
+        env: Env,
+    ) -> Vec<Output> {
+        if let Some(pos) = self.outstanding.iter().position(|o| {
+            key == FileKey::Job(o.file.id, o.offer)
+                && ((o.file.source == leg && o.file.source_generation == generation)
+                    || (o.file.dst == leg && o.file.dst_generation == generation))
+        }) {
+            let o = self.outstanding.remove(pos);
+            let mut out = vec![Output::CancelFiles {
+                peer: Endpoint::Peer(o.dest),
+                offer: o.offer,
+            }];
+            if self.pending_result == Some((o.dest, o.out_version)) {
+                self.pending_result = None;
+                out.push(Output::Status(ClipboardStatus::Failed));
+            }
+            return out;
+        }
+        if let Some(s) = self
+            .staging
+            .iter()
+            .find(|s| s.key == key && s.peer_endpoint_matches(leg, generation, &self.peers))
+        {
+            let (peer, offer) = (s.peer, s.offer);
+            let mut out = self.files_failed(peer, offer, env);
+            out.push(Output::CancelFiles {
+                peer: Endpoint::Peer(peer),
+                offer,
+            });
+            return out;
+        }
+        vec![]
+    }
+
+    pub(crate) fn expire_files(&mut self, env: Env) -> Vec<Output> {
+        let waiting: Vec<_> = self
+            .jobs
+            .iter()
+            .filter_map(|j| j.file)
+            .filter(|(_, c)| c.expired(env.now))
+            .collect();
+        let mut out = Vec::new();
+        for (job, _) in waiting {
+            out.extend(self.fail_start(job.id));
+        }
+        let mut expired: Vec<_> = self
+            .outstanding
+            .iter()
+            .filter(|o| o.clock.expired(env.now))
+            .map(|o| {
+                (
+                    FileKey::Job(o.file.id, o.offer),
+                    Endpoint::Peer(o.dest),
+                    o.file.dst_generation,
+                )
+            })
+            .collect();
+        expired.extend(
+            self.staging
+                .iter()
+                .filter(|s| s.clock.expired(env.now))
+                .filter_map(|s| {
+                    Some((
+                        s.key,
+                        Endpoint::Peer(s.peer),
+                        self.peers.get(&s.peer)?.info.session,
+                    ))
+                }),
+        );
+        for (key, leg, generation) in expired {
+            out.extend(self.file_terminal(key, leg, generation, env));
+        }
+        out
+    }
+
     /// Hub: transfer berkas siap ditawarkan (`NeedFiles` terpenuhi).
     pub fn files_offered(
         &mut self,
@@ -1064,7 +1507,15 @@ impl ClipSync {
             return out;
         };
         let job = self.jobs.remove(pos);
-        if !self.job_valid(&job, &l) {
+        let (file, clock) = job.file.expect("WaitFiles");
+        if !self.job_valid(&job, &l)
+            || clock.expired(env.now)
+            || file.token.is_some_and(|t| t != env.token)
+        {
+            if self.visible_file_job == Some(file.id) {
+                self.visible_file_job = None;
+                out.push(Output::Status(ClipboardStatus::Failed));
+            }
             out.push(Output::CancelFiles {
                 peer: cancel_peer,
                 offer,
@@ -1082,13 +1533,19 @@ impl ClipSync {
                 };
                 self.send(&mut out, d, msg);
                 self.outstanding.push(Outstanding {
+                    file,
+                    clock,
                     dest: d,
                     out_version: v,
                     offer,
                     explicit: job.explicit,
                 });
                 if self.outstanding.len() > MAX_OUTSTANDING {
-                    self.outstanding.remove(0);
+                    let old = self.outstanding.remove(0);
+                    out.push(Output::CancelFiles {
+                        peer: Endpoint::Peer(old.dest),
+                        offer: old.offer,
+                    });
                 }
                 out.push(Output::Status(ClipboardStatus::Sending));
             }
@@ -1116,6 +1573,8 @@ impl ClipSync {
                     Ok(prepared) => {
                         self.drain(&mut out);
                         self.staging.push(Staging {
+                            key: FileKey::Job(file.id, offer),
+                            clock,
                             prepared,
                             peer: s,
                             offer,
@@ -1367,6 +1826,8 @@ impl ClipSync {
         if self.paused
             || ps.info.session != p.session
             || !ps.info.mine.clip_write
+            || (matches!(p.payload, Payload::Files(_))
+                && missing_permission(ps.info.theirs, ps.info.mine, true).is_some())
             || self.local_gen != inf.local_gen
         {
             return false;
@@ -1490,9 +1951,38 @@ impl ClipSync {
         if self.handled == Some(key) {
             return;
         }
-        if self.start_job(dest, false, env, out).is_ok() {
-            self.handled = Some(key);
+        match self.start_job(dest, false, env, out) {
+            Ok(()) => self.handled = Some(key),
+            Err(SendError::Permission) => out.push(Output::Status(ClipboardStatus::Failed)),
+            Err(_) => {}
         }
+    }
+
+    fn check_route(&mut self, latest: Latest, dest: Endpoint) -> Result<(), SendError> {
+        let files = matches!(latest.kind, ClipKind::Files { .. });
+        for (leg, send) in [(latest.source, false), (dest, true)] {
+            if let Endpoint::Peer(peer) = leg {
+                let p = &self.peers.get(&peer).ok_or(SendError::UnknownPeer)?.info;
+                let (a, b) = if send {
+                    (p.mine, p.theirs)
+                } else {
+                    (p.theirs, p.mine)
+                };
+                if let Some(reason) = missing_permission(a, b, files) {
+                    self.permission_issue = Some(PermissionIssue {
+                        source: latest.source,
+                        generation: latest.session,
+                        version: latest.version,
+                        dest,
+                        dest_generation: self.generation(dest),
+                        files,
+                        reason,
+                    });
+                    return Err(SendError::Permission);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn start_job(
@@ -1511,6 +2001,10 @@ impl ClipSync {
         if l.source == dest {
             return Err(SendError::NothingToSend);
         }
+        if !self.dest_supports(l.kind, dest) {
+            return Err(SendError::Unsupported);
+        }
+        self.check_route(l, dest)?;
         if let Endpoint::Peer(s) = l.source {
             if !self.source_leg_ok(s) {
                 return Err(SendError::Permission);
@@ -1519,16 +2013,18 @@ impl ClipSync {
         if !self.dest_leg_ok(dest) {
             return Err(SendError::Permission);
         }
-        if !self.dest_supports(l.kind, dest) {
-            return Err(SendError::Unsupported);
-        }
         // Begitu mulai mengambil atau menerapkan isi untuk tujuan baru, jawaban
         // kiriman terdahulu sudah tidak menjelaskan pekerjaan yang terlihat.
+        self.visible_file_job = None;
         self.pending_result = None;
         self.jobs.retain(|j| j.dest != dest);
+        if let Endpoint::Peer(d) = dest {
+            self.cancel_outstanding_to(d, |_| true, out);
+        }
         match l.kind {
             ClipKind::Text { .. } => {
                 self.jobs.push(Job {
+                    file: None,
                     dest,
                     explicit,
                     stage: Stage::WaitText,
@@ -1540,17 +2036,30 @@ impl ClipSync {
                 }
             }
             ClipKind::Files { .. } => {
+                self.next_job += 1;
+                let file = FileJob {
+                    id: self.next_job,
+                    source: l.source,
+                    source_generation: l.session,
+                    version: l.version,
+                    token: (l.source == Endpoint::Local).then_some(env.token),
+                    dst: dest,
+                    dst_generation: self.generation(dest),
+                    explicit,
+                };
+                self.visible_file_job = Some(file.id);
                 self.jobs.push(Job {
+                    file: Some((file, FileClock::new(env.now))),
                     dest,
                     explicit,
                     stage: Stage::WaitFiles,
                 });
+                out.push(Output::Status(ClipboardStatus::Receiving));
                 out.push(Output::NeedFiles {
                     source: l.source,
                     version: l.version,
                     dst: dest,
                 });
-                out.push(Output::Status(ClipboardStatus::Receiving));
             }
         }
         Ok(())
@@ -1715,9 +2224,17 @@ impl ClipSync {
 
     /// Buang pekerjaan hub dan sumber yang melibatkan `peer`.
     fn drop_peer_work(&mut self, peer: DeviceId, cancel: bool, out: &mut Vec<Output>) {
+        if self.jobs.iter().filter_map(|j| j.file).any(|(f, _)| {
+            Some(f.id) == self.visible_file_job
+                && (f.source == Endpoint::Peer(peer) || f.dst == Endpoint::Peer(peer))
+        }) {
+            self.visible_file_job = None;
+            out.push(Output::Status(ClipboardStatus::Failed));
+        }
         self.fail_pending_result(peer, out);
         let e = Endpoint::Peer(peer);
         if self.latest.is_some_and(|l| l.source == e) {
+            self.cancel_outstanding(|o| o.file.source == e, out);
             self.clear_latest();
         }
         self.jobs.retain(|j| j.dest != e);
@@ -1802,6 +2319,19 @@ mod tests {
             s.link(h, t);
         }
         (s, h, ts)
+    }
+
+    fn file_star(n: usize) -> (Sim, NodeId, Vec<NodeId>) {
+        let (mut s, h, peers) = star(n);
+        let perms = Perms {
+            files_send: true,
+            files_receive: true,
+            ..full_perms()
+        };
+        for &peer in &peers {
+            s.set_perms(h, peer, perms, perms);
+        }
+        (s, h, peers)
     }
 
     /// Hub berfokus ke `t` dan `t` memegang lease Focus dari hub.
@@ -1948,7 +2478,7 @@ mod tests {
 
     #[test]
     fn local_copy_while_staging_files_cancels_without_publish() {
-        let (mut s, h, t) = star(1);
+        let (mut s, h, t) = file_star(1);
         let b = t[0];
         s.hold_files = true;
         focus_on(&mut s, h, b);
@@ -2263,7 +2793,7 @@ mod tests {
 
     #[test]
     fn explicit_files_during_broadcast_only_that_peer() {
-        let (mut s, h, t) = star(2);
+        let (mut s, h, t) = file_star(2);
         let (b, c) = (t[0], t[1]);
         let (bid, cid) = (s.id(b), s.id(c));
         s.focus(
@@ -2374,7 +2904,7 @@ mod tests {
 
     #[test]
     fn late_files_ready_of_old_session_is_ignored() {
-        let (mut s, h, t) = star(1);
+        let (mut s, h, t) = file_star(1);
         let b = t[0];
         s.hold_files = true;
         focus_on(&mut s, h, b);
@@ -2812,7 +3342,7 @@ mod tests {
 
     #[test]
     fn files_flow_peer_to_peer_and_to_hub() {
-        let (mut s, h, t) = star(2);
+        let (mut s, h, t) = file_star(2);
         let (a, b) = (t[0], t[1]);
         focus_on(&mut s, h, b);
         s.copy_files(a, vec!["/tmp/ws14-1".into(), "/tmp/ws14-2".into()]);
@@ -2827,7 +3357,7 @@ mod tests {
 
     #[test]
     fn focus_away_cancels_unfinished_nonexplicit_file_offer() {
-        let (mut s, h, t) = star(2);
+        let (mut s, h, t) = file_star(2);
         let (b, c) = (t[0], t[1]);
         s.hold_files = true;
         focus_on(&mut s, h, b);
@@ -3353,6 +3883,12 @@ mod tests {
     #[test]
     fn new_session_without_peer_down_drops_staged_files_silently() {
         let (mut c, env, _) = wd_setup();
+        let perms = Perms {
+            files_send: true,
+            files_receive: true,
+            ..wd_perms(true)
+        };
+        c.peer_updated(HUB_ID, perms, perms, env);
         let offer = Message::ClipOffer {
             version: 2,
             origin: Origin {
