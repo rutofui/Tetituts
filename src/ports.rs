@@ -306,12 +306,22 @@ pub trait InputSource: Send {
 }
 
 pub trait CaptureControl: Send {
+    /// ACK Suppress menjamin callback sudah menahan input dan pointer lokal.
+    /// Tolak bila Down milik lokal belum memperoleh Up pasangannya. Saat
+    /// kembali Observe, tahan Up fisik susulan untuk Down milik remote.
     /// `Suppress` dapat ditolak (mis. SecureInput: `PermissionDenied`/`WouldBlock`;
     /// grab X sibuk: `WouldBlock`). Backend `barriers` (Wayland): `Suppress` tanpa
     /// aktivasi aktif → `Err(Unsupported)`, dengan aktivasi aktif → `Ok`;
     /// `Observe` saat aktivasi aktif ≡ `release(aktivasi sekarang, None)`.
     /// Backend `pointer_observe`: kembali ke lokal = `set_mode(Observe)` lalu `warp(at)`.
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()>;
+    /// Timestamp efektif perubahan mode, dari jam yang sama dengan Captured::Input.at.
+    /// Backend yang dapat menerima input remote sebelum jawaban set_mode sampai
+    /// ke engine menyediakan batas ini agar Down pertama tetap dapat diteruskan.
+    /// Tanpa timestamp, engine hanya menerima input sejak ACK lokal.
+    fn suppress_started_at(&self) -> Option<Instant> {
+        None
+    }
     /// Tanpa efek bila `!barriers`. Semua-atau-tidak: bila sebagian segmen gagal
     /// di compositor → `Err(InvalidInput)` (pesan memuat id) dan himpunan lama
     /// tidak berlaku. `Barrier.id >= 1`, segmen sejajar sumbu.
@@ -324,7 +334,9 @@ pub trait CaptureControl: Send {
     /// `barriers` → `Err(Unsupported)`.
     fn warp(&self, x: i32, y: i32) -> io::Result<()>;
     /// Tahan kursor yang terlihat pada tepi asal saat capture aktif, bila
-    /// backend dapat memisahkan posisi kursor dari gerakan mouse.
+    /// backend dapat memisahkan posisi kursor dari gerakan mouse. Backend
+    /// yang memerlukan park mengembalikan hasil aktual dari utas capture.
+    /// Default berlaku bila set_mode(Suppress) sudah menahan pointer langsung.
     fn park_cursor(&self, _x: i32, _y: i32) -> io::Result<()> {
         Ok(())
     }

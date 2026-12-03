@@ -781,34 +781,30 @@ impl RouterRig {
         }
     }
 
-    fn apply_to_source(&self, out: &RouterOut, pending: &mut VecDeque<Step>) {
-        let Probe::Source(s) = &self.probe else {
-            return;
-        };
-        match out {
-            RouterOut::SetCapture(mode) => {
-                if s.control.set_mode(*mode).is_err() {
-                    // Kewajiban engine (rincian WS-13-router, butir 10).
-                    pending.push_back(Step::In(RouterIn::Captured(Captured::ForceLocal(
-                        ForceReason::SecureInput,
-                    ))));
-                }
-            }
-            RouterOut::SetBarriers { rev, barriers } => {
+    fn apply_to_source(&mut self, out: &RouterOut) -> std::io::Result<()> {
+        match (&self.probe, out) {
+            (Probe::Source(s), RouterOut::SetCapture(mode)) => s.control.set_mode(*mode)?,
+            (Probe::Source(s), RouterOut::SetBarriers { rev, barriers }) => {
                 let _ = s.control.set_barriers(*rev, barriers);
             }
-            RouterOut::Release { activation, at } => {
+            (Probe::Source(s), RouterOut::Release { activation, at }) => {
                 let _ = s.control.release(*activation, *at);
             }
-            RouterOut::WarpLocal { x, y } => {
-                let _ = s.control.park_cursor(*x, *y);
-            }
+            (Probe::Source(s), RouterOut::WarpLocal { x, y }) => s.control.park_cursor(*x, *y)?,
             _ => {}
         }
+        if matches!(out, RouterOut::SetCapture(CaptureMode::Suppress)) {
+            self.router.capture_confirmed(self.clock.now());
+        }
+        Ok(())
     }
 
     fn absorb(&mut self, outs: Vec<RouterOut>, all: &mut Outs, pending: &mut VecDeque<Step>) {
+        let mut failed = false;
         for o in outs {
+            if failed && o.requires_capture() {
+                continue;
+            }
             self.note(format!("out {}", trunc(format!("{o:?}"))));
             let held = self.held_set();
             if let Err(msg) = self.inv.check_out(&o, &held) {
@@ -817,7 +813,12 @@ impl RouterRig {
             if let RouterOut::SetBarriers { rev, .. } = &o {
                 self.rev = *rev;
             }
-            self.apply_to_source(&o, pending);
+            if self.apply_to_source(&o).is_err() && o.requires_capture() {
+                failed = true;
+                pending.push_front(Step::In(RouterIn::Captured(Captured::ForceLocal(
+                    ForceReason::SecureInput,
+                ))));
+            }
             match o {
                 RouterOut::BroadcastJoined {
                     peer,
@@ -2108,15 +2109,7 @@ mod router {
             rig.source().reject_suppress(true);
             let req = rig.cross_right(500).requests()[0].1;
             let out = rig.grant(DEV_B);
-            // Hanya penempatan kursor saat masuk (lease sudah Granted) dan Up penutup;
-            // tak ada Down/Motion/Scroll ke B.
-            assert!(
-                out.sends()
-                    .iter()
-                    .all(|(_, i)| matches!(i, Input::Up(_) | Input::MoveTo { .. })),
-                "{:?}",
-                out.sends()
-            );
+            assert!(out.sends().is_empty());
             assert!(out.ends().contains(&(DEV_B, req)), "{detect:?}");
             assert_local(&rig, "Suppress ditolak");
             rig.source().reject_suppress(false);
@@ -2226,6 +2219,68 @@ mod router {
     }
 
     // ------------------------------------------------------------ Ctrl/Cmd
+
+    #[test]
+    fn ws4_focus_freezes_swap_until_last_modifier_up() {
+        let mut rig = RouterRig::observe();
+        rig.enter_b(300);
+        let cmd = Control::Key(0xe3);
+        rig.press(LCTRL);
+        let mut p = peer_params(1);
+        p.swap_ctrl_cmd = true;
+        rig.online(DEV_B, p);
+        assert_eq!(rig.press(cmd).sends(), [(DEV_B, Input::Down(cmd))]);
+        assert_eq!(rig.release(LCTRL).sends(), [(DEV_B, Input::Up(LCTRL))]);
+        assert_eq!(rig.press(KEY_A).sends(), [(DEV_B, Input::Down(KEY_A))]);
+        rig.release(KEY_A);
+        assert_eq!(rig.release(cmd).sends(), [(DEV_B, Input::Up(cmd))]);
+        assert_eq!(rig.press(cmd).sends(), [(DEV_B, Input::Down(LCTRL))]);
+    }
+
+    #[test]
+    fn ws4_broadcast_chords_belong_to_each_member() {
+        let mut rig = RouterRig::observe();
+        let mut p = peer_params(2);
+        p.swap_ctrl_cmd = true;
+        rig.online(DEV_C, p);
+        bcast(&mut rig);
+        rig.grant(DEV_B);
+        rig.press(LCTRL);
+        rig.grant(DEV_C);
+        let cmd = Control::Key(0xe3);
+        p.swap_ctrl_cmd = false;
+        rig.online(DEV_C, p);
+        rig.repeat(LCTRL);
+        assert_eq!(rig.take_queued(DEV_C), []);
+        rig.press(cmd);
+        rig.release(LCTRL);
+        rig.press(KEY_A);
+        rig.release(KEY_A);
+        rig.release(cmd);
+        assert_eq!(
+            rig.take_queued(DEV_B),
+            [
+                Input::Down(LCTRL),
+                Input::Down(LCTRL),
+                Input::Down(cmd),
+                Input::Up(LCTRL),
+                Input::Down(KEY_A),
+                Input::Up(KEY_A),
+                Input::Up(cmd)
+            ]
+        );
+        assert_eq!(
+            rig.take_queued(DEV_C),
+            [
+                Input::Down(LCTRL),
+                Input::Down(KEY_A),
+                Input::Up(KEY_A),
+                Input::Up(LCTRL)
+            ]
+        );
+        rig.press(cmd);
+        assert_eq!(rig.take_queued(DEV_C), [Input::Down(cmd)]);
+    }
 
     #[test]
     fn swap_ctrl_cmd_is_per_destination_and_up_matches_down() {

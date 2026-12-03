@@ -164,13 +164,19 @@ impl Broadcast {
 
     /// Queue a per-peer mapped event (e.g. swapped Ctrl/Cmd) for active targets.
     pub fn dispatch_mapped(&mut self, mut map: impl FnMut(&Peer) -> Input) -> Vec<Peer> {
+        self.dispatch_selected(|peer| Some(map(peer)))
+    }
+
+    pub(crate) fn dispatch_selected(
+        &mut self,
+        mut map: impl FnMut(&Peer) -> Option<Input>,
+    ) -> Vec<Peer> {
         let mut detached = Vec::new();
         let mode = self.mode;
         self.members.retain(|peer, member| {
             let mapped = map(peer);
-            let includes = mode.includes(mapped);
             let active = !member.cancelled.load(Ordering::Acquire)
-                && (!includes || member.input.try_send(mapped).is_ok());
+                && mapped.is_none_or(|i| !mode.includes(i) || member.input.try_send(i).is_ok());
             if !active {
                 detached.push(*peer);
             }

@@ -20,6 +20,7 @@
 //! dikirim diabaikan dan dicatat di `ignored_releases`.
 
 use super::lock;
+use crate::lease::Input;
 use crate::ports::{
     Barrier, CaptureControl, CaptureMode, Captured, Chord, InputSource, SourceCaps,
 };
@@ -27,7 +28,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// `(activation, at)` argumen `release`.
 pub type Release = (Option<u64>, Option<(i32, i32)>);
@@ -41,6 +42,10 @@ struct State {
     stopped: bool,
     modes: Vec<CaptureMode>,
     reject_suppress: bool,
+    reject_park: bool,
+    down_before_ack: Option<crate::lease::Control>,
+    inputs_at_switch: Option<crate::lease::Control>,
+    suppress_started_at: Option<Instant>,
     barriers: Vec<(u32, Vec<Barrier>)>,
     ignored_barrier_calls: u32,
     armed: Vec<(u32, Captured)>,
@@ -131,6 +136,10 @@ impl ScriptedSource {
                 stopped: false,
                 modes: Vec::new(),
                 reject_suppress: false,
+                reject_park: false,
+                down_before_ack: None,
+                inputs_at_switch: None,
+                suppress_started_at: None,
                 barriers: Vec::new(),
                 ignored_barrier_calls: 0,
                 armed: Vec::new(),
@@ -203,15 +212,47 @@ impl InputSource for ScriptedSource {
 impl CaptureControl for Control {
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
         let mut s = lock(&self.shared);
-        if mode == CaptureMode::Suppress && s.reject_suppress {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "suppress rejected",
-            ));
+        if mode == CaptureMode::Suppress {
+            if s.reject_suppress {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "suppress rejected",
+                ));
+            }
+            if let Some(control) = s.down_before_ack.take() {
+                s.outbox.push_back(Captured::Input {
+                    input: Input::Down(control),
+                    at: Instant::now(),
+                });
+                s.flush();
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "local Down before ACK",
+                ));
+            }
+            let boundary = Instant::now();
+            s.suppress_started_at = Some(boundary);
+            if let Some(c) = s.inputs_at_switch.take() {
+                // Klik lokal selesai, lalu Down milik remote sebelum pemanggil menerima ACK.
+                for input in [Input::Down(c), Input::Up(c)] {
+                    s.outbox.push_back(Captured::Input {
+                        input,
+                        at: boundary - Duration::from_nanos(1),
+                    });
+                }
+                s.outbox.push_back(Captured::Input {
+                    input: Input::Down(c),
+                    at: boundary,
+                });
+            }
         }
         s.modes.push(mode);
         s.flush();
         Ok(())
+    }
+
+    fn suppress_started_at(&self) -> Option<Instant> {
+        lock(&self.shared).suppress_started_at
     }
 
     fn set_barriers(&self, rev: u32, barriers: &[Barrier]) -> io::Result<()> {
@@ -245,6 +286,14 @@ impl CaptureControl for Control {
     fn warp(&self, x: i32, y: i32) -> io::Result<()> {
         lock(&self.shared).warps.push((x, y));
         Ok(())
+    }
+
+    fn park_cursor(&self, _x: i32, _y: i32) -> io::Result<()> {
+        if lock(&self.shared).reject_park {
+            Err(io::Error::other("park failed"))
+        } else {
+            Ok(())
+        }
     }
 
     fn any_held(&self) -> io::Result<bool> {
@@ -321,6 +370,19 @@ impl SourceHandle {
     /// `set_mode(Suppress)` mengembalikan Err (mis. SecureInput).
     pub fn reject_suppress(&self, reject: bool) {
         lock(&self.shared).reject_suppress = reject;
+    }
+
+    /// Aksi callback sintetis di sela probe dan ACK, saat input masih lokal.
+    pub fn down_before_ack(&self, control: crate::lease::Control) {
+        lock(&self.shared).down_before_ack = Some(control);
+    }
+
+    pub fn inputs_at_switch(&self, control: crate::lease::Control) {
+        lock(&self.shared).inputs_at_switch = Some(control);
+    }
+
+    pub fn reject_park(&self, reject: bool) {
+        lock(&self.shared).reject_park = reject;
     }
 
     pub fn start_count(&self) -> u32 {

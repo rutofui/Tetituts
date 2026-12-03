@@ -1024,6 +1024,19 @@ impl XferPart {
             ..
         } = msg
         {
+            // Drag memerlukan binding gesture tersendiri, termasuk di kaki relay.
+            if *purpose == Purpose::Drag {
+                let _ = cx.send(
+                    peer,
+                    Message::TransferAnswer {
+                        offer: *offer,
+                        accept: false,
+                        resume: None,
+                        why: Some(RejectReason::Declined),
+                    },
+                );
+                return;
+            }
             let relay = *destination != self.me.id;
             if !relay && *purpose == Purpose::Clipboard {
                 if !clip_expects {
@@ -3323,6 +3336,52 @@ mod tests {
                 size: 10,
             }],
             hashes: vec![[3; 32]],
+        }
+    }
+
+    #[test]
+    fn ws4_generic_drag_declined_before_storage_and_relay() {
+        for auto in [false, true] {
+            let tmp = TempDir::new("xfer-drag");
+            let mut h = MockHost::new();
+            h.controller = true;
+            let mut x = part(tmp.path());
+            for peer in [P, Q] {
+                h.add_peer(peer, 1, false);
+                up(&mut x, &mut h, peer);
+            }
+            x.auto_accept = auto;
+            x.mgr.set_auto_accept(auto);
+            for dst in [ME, Q] {
+                let offer = [0x44; 16];
+                let mut msg = inbound_offer(offer);
+                if let Message::TransferOffer {
+                    destination,
+                    purpose,
+                    hashes,
+                    ..
+                } = &mut msg
+                {
+                    *destination = dst;
+                    *purpose = Purpose::Drag;
+                    hashes[0] = Sha256::digest(b"0123456789").into();
+                }
+                msg.validate().unwrap();
+                h.sent.clear();
+                x.on_message(&mut HookCtx::new(&mut h), P, &msg, true);
+                assert!(matches!(h.sent.as_slice(), [(P, Message::TransferAnswer {
+                    offer: o, accept: false, .. })] if *o == offer));
+                assert!(x.views().is_empty() && x.meta.is_empty() && x.run.is_empty());
+                assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+            }
+            for (id, kind) in [(1, Purpose::Drop), (2, Purpose::Clipboard)] {
+                let mut msg = inbound_offer([id; 16]);
+                if let Message::TransferOffer { purpose, .. } = &mut msg {
+                    *purpose = kind;
+                }
+                x.on_message(&mut HookCtx::new(&mut h), P, &msg, true);
+                assert!(x.meta.contains_key(&[id; 16]));
+            }
         }
     }
 

@@ -21,7 +21,8 @@
 //!   `Send` maupun `EndLease` untuknya (lease sudah mati).
 //! - Bila `CaptureControl::set_mode(Suppress)` gagal setelah `SetCapture`,
 //!   engine melaporkan `Captured::ForceLocal(reason)` (mis. `SecureInput`).
-//! - Galat `warp`/`release` tidak fatal (H6); router tidak bergantung padanya.
+//! - Galat park saat masuk membatalkan batch seperti kegagalan Suppress. Galat
+//!   warp saat kembali lokal tidak menghalangi cleanup lease.
 //! - Engine menolak lease tujuan saat host sedang `Suppress` (H5) memakai
 //!   [`Router::capture_mode`]/[`Router::focus`].
 //! - Setelah `Captured::Stopped` dan `start` ulang, kirim `LayoutApplied` lagi
@@ -203,6 +204,27 @@ pub enum RouterOut {
     },
 }
 
+impl RouterOut {
+    /// Efek yang hanya sah bila penahanan sumber pada batch grant berhasil.
+    pub(crate) fn requires_capture(&self) -> bool {
+        matches!(
+            self,
+            Self::SetCapture(CaptureMode::Suppress)
+                | Self::WarpLocal { .. }
+                | Self::SendEntry { .. }
+                | Self::Send {
+                    input: Input::Down(_)
+                        | Input::Motion { .. }
+                        | Input::MoveTo { .. }
+                        | Input::Scroll { .. },
+                    ..
+                }
+                | Self::BroadcastJoined { .. }
+                | Self::FocusChanged(FocusView::Peer(_) | FocusView::Broadcast { .. })
+        )
+    }
+}
+
 /// Pembaca keadaan fisik "ada tuts atau tombol tertahan" (`CaptureControl::any_held`).
 pub trait HeldProbe {
     /// `Err` dianggap tertahan (perpindahan ditunda).
@@ -377,13 +399,15 @@ struct BMember {
     monitor: u16,
     deadline: Instant,
     state: MemberState,
+    chord_swap: bool,
+    sent: BTreeMap<Control, Control>,
 }
 
 struct Bcast {
     group: Broadcast,
     members: BTreeMap<DeviceId, BMember>,
-    suppressing: bool,
-    /// Kontrol yang Down-nya sudah di-dispatch tanpa Up.
+    entered_at: Option<Instant>,
+    /// Kontrol yang masih Down pada sumber, termasuk yang disaring mode.
     held: BTreeSet<Control>,
     /// Monitor lokal tempat Broadcast dimulai (koordinat OS: x, y, w, h).
     mon: MonRect,
@@ -449,6 +473,26 @@ fn swap_control(c: Control) -> Control {
         Control::Key(0xE4) => Control::Key(0xE7),
         Control::Key(0xE7) => Control::Key(0xE4),
         other => other,
+    }
+}
+
+/// Selama salah satu Ctrl/GUI masih Down, pasangannya merekam opsi chord ini.
+fn mapped_down(sent: &BTreeMap<Control, Control>, c: Control, swap: bool) -> Control {
+    let other = swap_control(c);
+    if other == c {
+        return c;
+    }
+    let swap = [0xe0, 0xe3, 0xe4, 0xe7]
+        .into_iter()
+        .find_map(|key| {
+            let key = Control::Key(key);
+            sent.get(&key).map(|mapped| *mapped != key)
+        })
+        .unwrap_or(swap);
+    if swap {
+        other
+    } else {
+        c
     }
 }
 
@@ -560,6 +604,16 @@ impl Router {
     /// Mode capture yang diminta router terakhir (syarat H5 di engine).
     pub fn capture_mode(&self) -> CaptureMode {
         self.capture
+    }
+
+    /// Dipanggil sinkron oleh pemilik capture sesudah ACK untuk batch grant ini.
+    pub(crate) fn capture_confirmed(&mut self, at: Instant) {
+        self.visible_held.clear();
+        match &mut self.state {
+            State::Remote(r) => r.entered_at = r.entered_at.max(at),
+            State::Broadcast(b) => b.entered_at = Some(b.entered_at.unwrap_or(at).max(at)),
+            _ => {}
+        }
     }
 
     /// Pengecualian drag: bila aktif dan satu-satunya yang tertahan
@@ -970,8 +1024,12 @@ impl Router {
         match c {
             // Input saat menunggu lease bukan bagian dari sesi tujuan; bila terlambat keluar
             // dari antrean, jangan terapkan lagi di layar tujuan (hindari gerak/tombol nyasar).
-            Captured::Input { at, .. } if matches!(&self.state, State::Remote(remote) if at < remote.entered_at) =>
-                {}
+            Captured::Input { at, .. }
+                if match &self.state {
+                    State::Remote(remote) => at < remote.entered_at,
+                    State::Broadcast(b) => b.entered_at.is_some_and(|start| at < start),
+                    _ => false,
+                } => {}
             Captured::Input { input, .. } => self.on_input(input, now, held, out),
             Captured::Pointer { x, y, .. } => self.on_pointer(x, y, now, held, out),
             Captured::Activated {
@@ -1199,7 +1257,7 @@ impl Router {
                 }
             },
             State::Broadcast(mut b) => {
-                if !b.suppressing {
+                if b.entered_at.is_none() {
                     self.track_visible(input);
                 } else {
                     self.bcast_dispatch(&mut b, input, out);
@@ -1247,8 +1305,8 @@ impl Router {
         let swap = params.is_some_and(|p| p.swap_ctrl_cmd);
         match input {
             Input::Down(c) => {
+                let sent = mapped_down(&r.sent, c, swap);
                 if let std::collections::btree_map::Entry::Vacant(v) = r.sent.entry(c) {
-                    let sent = if swap { swap_control(c) } else { c };
                     v.insert(sent);
                     out.push(RouterOut::Send {
                         peer: r.peer,
@@ -1554,7 +1612,6 @@ impl Router {
         self.state = State::Local;
         self.home = None;
         self.armed = false;
-        self.visible_held.clear();
         self.stale.clear();
         self.motion_acc = (0, 0);
         if let Some(p) = at {
@@ -1584,7 +1641,6 @@ impl Router {
             }
         }
         self.set_focus(FocusView::Peer(to), out);
-        self.visible_held.clear();
         self.motion_acc = (0, 0);
         if self.peers.get(&to).is_none_or(|p| p.pointer_absolute) {
             if let Some(s) = surfaces.iter().find(|s| contains(&s.rect, cursor)) {
@@ -1817,7 +1873,7 @@ impl Router {
             State::Broadcast(mut b) => {
                 let matched = b.members.get(&peer).is_some_and(|m| m.req == req);
                 if matched {
-                    self.bcast_lease(&mut b, peer, event, held, out);
+                    self.bcast_lease(&mut b, peer, event, held, out, now);
                 } else {
                     self.stray(peer, req, event, out);
                 }
@@ -2220,7 +2276,7 @@ impl Router {
         let mut b = Bcast {
             group,
             members: BTreeMap::new(),
-            suppressing: false,
+            entered_at: None,
             held: BTreeSet::new(),
             mon,
             cursor,
@@ -2258,6 +2314,8 @@ impl Router {
                 monitor,
                 deadline: add(now, params.grant_timeout),
                 state: MemberState::Requested,
+                chord_swap: params.swap_ctrl_cmd,
+                sent: BTreeMap::new(),
             },
         );
     }
@@ -2279,12 +2337,9 @@ impl Router {
             .filter(|c| !mode.includes(Input::Up(*c)))
             .collect();
         for c in dropped {
-            b.held.remove(&c);
-            for peer in b.group.dispatch(Input::Up(c)) {
-                if let Some(m) = b.members.remove(&peer) {
-                    out.push(RouterOut::EndLease { peer, req: m.req });
-                }
-            }
+            self.bcast_dispatch(&mut b, Input::Up(c), out);
+            // Pengulangan fisik tetap milik tekanan lama hingga Up asli.
+            b.held.insert(c);
         }
         b.group.set_mode(mode);
         let wanted: BTreeMap<DeviceId, u16> = members.into_iter().collect();
@@ -2332,7 +2387,7 @@ impl Router {
                 }
             }
         }
-        if !matches!(m.state, MemberState::Requested) && b.suppressing {
+        if !matches!(m.state, MemberState::Requested) && b.entered_at.is_some() {
             let members = joined(b);
             self.set_focus(FocusView::Broadcast { members }, out);
         }
@@ -2345,6 +2400,7 @@ impl Router {
         event: LeaseEvent,
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
+        now: Instant,
     ) {
         match event {
             LeaseEvent::Granted => {
@@ -2353,7 +2409,7 @@ impl Router {
                         m.state = MemberState::Granted;
                     }
                 }
-                self.bcast_activate(b, held, out);
+                self.bcast_activate(b, held, out, now);
             }
             LeaseEvent::Denied(_) | LeaseEvent::Ended(_) | LeaseEvent::Expired => {
                 self.bcast_remove(b, peer, false, out);
@@ -2363,7 +2419,13 @@ impl Router {
 
     /// Anggota yang sudah `Granted` masuk lewat `Broadcast::select`; `Suppress`
     /// setelah `Granted` pertama dan bila tidak ada yang tertahan.
-    fn bcast_activate(&mut self, b: &mut Bcast, held: &dyn HeldProbe, out: &mut Vec<RouterOut>) {
+    fn bcast_activate(
+        &mut self,
+        b: &mut Bcast,
+        held: &dyn HeldProbe,
+        out: &mut Vec<RouterOut>,
+        now: Instant,
+    ) {
         let waiting: Vec<DeviceId> = b
             .members
             .iter()
@@ -2386,14 +2448,13 @@ impl Router {
         if waiting.is_empty() {
             return;
         }
-        if !b.suppressing {
+        if b.entered_at.is_none() {
             if self.blocked_visible(held) {
                 return;
             }
             out.push(RouterOut::SetCapture(CaptureMode::Suppress));
             self.capture = CaptureMode::Suppress;
-            self.visible_held.clear();
-            b.suppressing = true;
+            b.entered_at = Some(now);
         }
         for peer in waiting {
             let Some(params) = self.peers.get(&peer).copied() else {
@@ -2411,6 +2472,7 @@ impl Router {
                 Some(queue) => {
                     if let Some(m) = b.members.get_mut(&peer) {
                         m.state = MemberState::Joined(session);
+                        m.chord_swap = params.swap_ctrl_cmd;
                     }
                     out.push(RouterOut::BroadcastJoined {
                         peer,
@@ -2444,7 +2506,7 @@ impl Router {
             .filter(|(_, m)| !matches!(m.state, MemberState::Joined(_)) && now >= m.deadline)
             .map(|(p, _)| *p)
             .collect();
-        self.bcast_activate(&mut b, held, out);
+        self.bcast_activate(&mut b, held, out, now);
         for p in expired {
             // Yang sudah masuk lewat `bcast_activate` tidak kedaluwarsa lagi.
             if b.members
@@ -2458,7 +2520,6 @@ impl Router {
     }
 
     fn bcast_dispatch(&mut self, b: &mut Bcast, input: Input, out: &mut Vec<RouterOut>) {
-        let any_joined = !joined(b).is_empty();
         let input = match input {
             Input::Motion { dx, dy } => {
                 let (x, y, w, h) = b.mon;
@@ -2481,34 +2542,34 @@ impl Router {
             Input::MoveTo { .. } => return,
             other => other,
         };
-        if !any_joined {
-            return;
-        }
-        match input {
-            Input::Up(c) => {
-                if !b.held.remove(&c) {
+        let detached = match input {
+            Input::Down(c) => {
+                if swap_control(c) != c && !b.held.iter().any(|k| swap_control(*k) != *k) {
+                    for (peer, m) in &mut b.members {
+                        m.chord_swap = self.peers.get(peer).is_some_and(|p| p.swap_ctrl_cmd);
+                    }
+                }
+                let first = b.held.insert(c);
+                if !b.group.mode().includes(input) {
                     return;
                 }
-            }
-            Input::Down(c) if b.group.mode().includes(input) => {
-                b.held.insert(c);
-            }
-            _ => {}
-        }
-        let detached = match input {
-            Input::Down(c) | Input::Up(c) => {
-                let swapped = swap_control(c);
-                let map = &self.peers;
-                b.group.dispatch_mapped(|peer| {
-                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd) {
-                        swapped
-                    } else {
-                        c
-                    };
-                    match input {
-                        Input::Down(_) => Input::Down(chosen),
-                        _ => Input::Up(chosen),
+                b.group.dispatch_selected(|peer| {
+                    let member = b.members.get_mut(peer)?;
+                    if first {
+                        let mapped = if member.chord_swap {
+                            swap_control(c)
+                        } else {
+                            c
+                        };
+                        member.sent.insert(c, mapped);
                     }
+                    member.sent.get(&c).copied().map(Input::Down)
+                })
+            }
+            Input::Up(c) => {
+                b.held.remove(&c);
+                b.group.dispatch_selected(|peer| {
+                    b.members.get_mut(peer)?.sent.remove(&c).map(Input::Up)
                 })
             }
             other => b.group.dispatch(other),
@@ -2521,7 +2582,7 @@ impl Router {
             }
         }
         let members = joined(b);
-        if b.suppressing && (!members.is_empty() || evicted) {
+        if b.entered_at.is_some() && (!members.is_empty() || evicted) {
             self.set_focus(FocusView::Broadcast { members }, out);
         }
     }
@@ -2546,16 +2607,9 @@ impl Router {
 
     fn leave_bcast(&mut self, mut b: Bcast, how: Leave, out: &mut Vec<RouterOut>) {
         if how.lease_alive {
-            let map = &self.peers;
             for c in std::mem::take(&mut b.held) {
-                let swapped = swap_control(c);
-                b.group.dispatch_mapped(|peer| {
-                    let chosen = if swapped != c && map.get(peer).is_some_and(|p| p.swap_ctrl_cmd) {
-                        swapped
-                    } else {
-                        c
-                    };
-                    Input::Up(chosen)
+                b.group.dispatch_selected(|peer| {
+                    b.members.get_mut(peer)?.sent.remove(&c).map(Input::Up)
                 });
             }
             b.group.finish();

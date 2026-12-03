@@ -1106,20 +1106,13 @@ impl Ctl {
         q.push_back(RouterIn::Captured(c));
     }
 
-    fn set_capture(&mut self, mode: CaptureMode, q: &mut VecDeque<RouterIn>) {
+    fn set_capture(&mut self, mode: CaptureMode) -> io::Result<()> {
         let n = u64::from(mode == CaptureMode::Suppress);
         lat(&self.latency, None, LatencyEvent::CaptureMode, n);
-        let failure = match &self.capture {
-            Some(c) => c.set_mode(mode).err().map(|e| e.kind()),
-            None => Some(io::ErrorKind::Other),
-        };
-        // `Suppress` gagal (Secure Input, grab sibuk): router dipaksa lokal (aturan 7).
-        // Galat `Observe` tidak fatal.
-        if let (Some(kind), CaptureMode::Suppress) = (failure, mode) {
-            q.push_back(RouterIn::Captured(Captured::ForceLocal(
-                force_reason_for_suppress_error(kind),
-            )));
-        }
+        self.capture
+            .as_ref()
+            .ok_or_else(|| io::Error::other("capture stopped"))?
+            .set_mode(mode)
     }
 
     // ------------------------------------------------------------ router
@@ -1171,7 +1164,12 @@ impl Ctl {
         q: &mut VecDeque<RouterIn>,
         now: Instant,
     ) {
+        let mut capture_failure = None;
         for out in outs {
+            // Pertahankan efek cleanup dari batch yang sama, termasuk EndLease.
+            if capture_failure.is_some() && out.requires_capture() {
+                continue;
+            }
             match out {
                 RouterOut::RequestLease { peer, req, purpose } => {
                     self.request_lease(peer, req, purpose, now, q)
@@ -1192,7 +1190,22 @@ impl Ctl {
                     }
                     self.end_lease(peer, req, now);
                 }
-                RouterOut::SetCapture(mode) => self.set_capture(mode, q),
+                RouterOut::SetCapture(mode) => {
+                    let result = self.set_capture(mode);
+                    if mode == CaptureMode::Suppress {
+                        match result {
+                            Ok(()) => {
+                                let at = self
+                                    .capture
+                                    .as_ref()
+                                    .and_then(|c| c.suppress_started_at())
+                                    .unwrap_or_else(Instant::now);
+                                self.router.capture_confirmed(at);
+                            }
+                            Err(e) => capture_failure = Some(e.kind()),
+                        }
+                    }
+                }
                 RouterOut::SetBarriers { rev, barriers } => {
                     if let Some(c) = &self.capture {
                         // Tidak fatal: tanpa penghalang hanya tidak ada `Activated`.
@@ -1211,7 +1224,7 @@ impl Ctl {
                 RouterOut::WarpLocal { x, y } => {
                     if self.source_caps.pointer_observe {
                         if let Some(c) = &self.capture {
-                            let _ = c.park_cursor(x, y);
+                            capture_failure = c.park_cursor(x, y).err().map(|e| e.kind());
                         }
                     }
                 }
@@ -1238,6 +1251,11 @@ impl Ctl {
                     self.ev.ctl(CtlEvent::Unavailable { action, reason });
                 }
             }
+        }
+        if let Some(kind) = capture_failure {
+            q.push_front(RouterIn::Captured(Captured::ForceLocal(
+                force_reason_for_suppress_error(kind),
+            )));
         }
     }
 
@@ -2917,15 +2935,104 @@ mod tests {
     }
 
     #[test]
-    fn rejected_suppress_forces_local_and_ends_the_lease() {
+    fn ws4_rejected_suppress_forces_local_and_ends_the_lease() {
         let mut rig = Rig::new(&[B]);
         rig.src.reject_suppress(true);
         rig.focus(B);
+        assert!(!rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Focus(FocusView::Peer(_)))));
+        assert!(rig.node(B).sink.inputs().is_empty());
         assert_eq!(rig.focus_now(), FocusView::Local);
         assert!(ended_with(rig.node(B), EndReason::Released));
         rig.emit(KEY);
         assert!(got(&rig.node(B).sink).is_empty());
         assert!(!rig.controlling.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ws4_local_down_during_handoff_and_remote_up_after_release() {
+        for control in [Btn::Key(0xe0), Btn::Button(1)] {
+            let mut rig = Rig::new(&[B]);
+            rig.src.down_before_ack(control);
+            rig.focus(B);
+            assert!(ended_with(rig.node(B), EndReason::Released));
+            rig.emit(Input::Up(control));
+            assert!(rig.node(B).sink.inputs().is_empty());
+            rig.focus(B);
+            rig.emit(Input::Down(control));
+            rig.cmd(CtlCmd::Focus(FocusTarget::Local));
+            rig.emit(Input::Up(control));
+            assert_eq!(
+                got(&rig.node(B).sink),
+                [Input::Down(control), Input::Up(control)]
+            );
+        }
+    }
+
+    #[test]
+    fn ws4_queued_local_pair_and_first_remote_down_share_one_ack() {
+        for broadcast in [false, true] {
+            let mut rig = Rig::new(&[B]);
+            let key = Btn::Button(1);
+            rig.src.inputs_at_switch(key);
+            if broadcast {
+                rig.cmd(CtlCmd::BroadcastStart {
+                    members: vec![(B, 0)],
+                    mode: Mode::Both,
+                });
+                rig.pump();
+            } else {
+                rig.focus(B);
+            }
+            assert_eq!(got(&rig.node(B).sink), [Input::Down(key)]);
+            rig.emit(Input::Up(key));
+            assert_eq!(got(&rig.node(B).sink), [Input::Down(key), Input::Up(key)]);
+        }
+    }
+
+    #[test]
+    fn ws4_park_failure_after_suppress_aborts_entry_and_releases() {
+        let mut rig = Rig::new(&[B]);
+        rig.src.reject_park(true);
+        for x in [1900, 2018, 2019] {
+            rig.src.emit(Captured::Pointer {
+                x,
+                y: 450,
+                at: Instant::now(),
+            });
+        }
+        rig.emit(Input::Motion { dx: 5, dy: 0 });
+        assert!(rig.src.modes().contains(&CaptureMode::Suppress));
+        assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
+        assert!(rig.node(B).sink.inputs().is_empty());
+        assert!(ended_with(rig.node(B), EndReason::Released));
+        assert!(!rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Focus(FocusView::Peer(_)))));
+    }
+
+    #[test]
+    fn ws4_broadcast_failed_capture_keeps_all_cleanup() {
+        let mut rig = Rig::new(&[B, C]);
+        rig.src.reject_suppress(true);
+        rig.cmd(CtlCmd::BroadcastStart {
+            members: vec![(B, 0), (C, 0)],
+            mode: Mode::Both,
+        });
+        rig.pump();
+        assert_eq!(rig.focus_now(), FocusView::Local);
+        assert!(rig.ctl.members.is_empty());
+        assert!(!rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Focus(FocusView::Broadcast { .. }))));
+        for peer in [B, C] {
+            assert!(ended_with(rig.node(peer), EndReason::Released));
+            assert!(rig.node(peer).sink.inputs().is_empty());
+        }
     }
 
     #[test]
