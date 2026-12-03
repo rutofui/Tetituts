@@ -471,6 +471,30 @@ fn explicit_clipboard_send_during_broadcast_reaches_only_the_chosen_peer() {
 }
 
 #[test]
+fn explicit_clipboard_send_uses_copy_made_before_next_poll() {
+    let r = Rig::with(|name, opts| {
+        if name == "hub" {
+            opts.manual_clock()
+        } else {
+            opts
+        }
+    });
+    let before = r.a.clipboard.peek_count();
+    r.a.clipboard.external_set_text("salinan lama");
+    r.a.advance(Duration::from_millis(250));
+    assert!(poll_until(WAIT, || r.a.clipboard.peek_count() > before));
+    r.a.call_ok(Cmd::ClipboardSend { peer: r.b.id });
+    wait_clip(&r.b, text("salinan lama"));
+
+    // Jam hub tidak maju, sehingga pemantau belum melihat salinan baru.
+    let writes = r.b.clipboard.writes().len();
+    r.a.clipboard.external_set_text("salinan baru");
+    r.a.call_ok(Cmd::ClipboardSend { peer: r.b.id });
+    assert!(poll_until(WAIT, || r.b.clipboard.writes().len() > writes));
+    assert_eq!(r.b.clipboard.content(), text("salinan baru"));
+}
+
+#[test]
 fn announcement_from_target_during_broadcast_is_not_offered_automatically() {
     let r = Rig::new();
     r.broadcast_b_and_c();

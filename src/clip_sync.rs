@@ -420,6 +420,11 @@ impl ClipSync {
         self.last_token = Some(meta.token);
     }
 
+    #[cfg(feature = "net")]
+    pub(crate) fn has_latest(&self) -> bool {
+        self.latest.is_some()
+    }
+
     /// `Settings.name` berubah (berlaku untuk pengumuman/tawaran keluar berikutnya).
     pub fn set_name(&mut self, name: String) {
         self.self_name = name;
@@ -568,6 +573,15 @@ impl ClipSync {
     // ------------------------------------------------------------ sumber
 
     pub fn on_local_change(&mut self, meta: ClipMeta, env: Env) -> Vec<Output> {
+        self.record_local_change(meta, Some(env))
+    }
+
+    /// Tanpa `focus_env`, pemanggil memilih tujuan setelah salinan tercatat.
+    pub(crate) fn record_local_change(
+        &mut self,
+        meta: ClipMeta,
+        focus_env: Option<Env>,
+    ) -> Vec<Output> {
         let mut out = Vec::new();
         if self.last_token == Some(meta.token) {
             return out;
@@ -631,7 +645,9 @@ impl ClipSync {
             version,
             kind,
         });
-        self.evaluate(env, &mut out);
+        if let Some(env) = focus_env {
+            self.evaluate(env, &mut out);
+        }
         out
     }
 
@@ -1489,6 +1505,9 @@ impl ClipSync {
         let Some(l) = self.latest else {
             return Err(SendError::NothingToSend);
         };
+        if l.source == Endpoint::Local && self.announced.is_none_or(|a| a.token != env.token) {
+            return Err(SendError::NothingToSend);
+        }
         if l.source == dest {
             return Err(SendError::NothingToSend);
         }

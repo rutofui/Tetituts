@@ -71,6 +71,13 @@ struct PeerRec {
     theirs: Perms,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardObservation {
+    Poll,
+    Focus,
+    Send,
+}
+
 pub(crate) struct ClipPart {
     me: DeviceId,
     name: String,
@@ -78,9 +85,11 @@ pub(crate) struct ClipPart {
     sync: Option<ClipSync>,
     peers: BTreeMap<DeviceId, PeerRec>,
     last_poll: Option<Instant>,
+    /// Isi saat aplikasi mulai hanya boleh diambil lewat perintah Kirim.
+    initial_token: Option<u64>,
     /// Token terakhir yang dilihat pemantau.
     seen_token: Option<u64>,
-    /// Token salinan lokal terakhir yang bukan `ours` (untuk membaca jalur berkas).
+    /// Token terakhir yang diterima pemantau sebagai salinan pengguna.
     local_token: Option<u64>,
     /// Token hasil tulisan terakhir kita.
     write_token: Option<u64>,
@@ -111,6 +120,7 @@ impl ClipPart {
             sync: None,
             peers: BTreeMap::new(),
             last_poll: None,
+            initial_token: None,
             seen_token: None,
             local_token: None,
             announced: None,
@@ -134,8 +144,7 @@ impl ClipPart {
         let caps = cx.clipboard().caps();
         let mut s = ClipSync::new(self.me, self.name.clone(), caps);
         if let Ok(meta) = cx.clipboard().peek() {
-            s.prime(meta);
-            self.seen_token = Some(meta.token);
+            self.initial_token = Some(meta.token);
         }
         let env = Env {
             now: cx.now(),
@@ -236,7 +245,13 @@ impl ClipPart {
                 Output::ReadLocal { version } => {
                     let env = Self::env(cx);
                     let outs = match cx.clipboard().read() {
-                        Ok(read) => self.sync().on_local_read(version, read, env),
+                        Ok(mut read) => {
+                            if Some(read.token) == self.local_token {
+                                // Pemantau sudah menerima token ini sebagai salinan pengguna.
+                                read.ours = false;
+                            }
+                            self.sync().on_local_read(version, read, env)
+                        }
                         Err(_) => self.sync().on_local_read_failed(version, env),
                     };
                     q.extend(outs);
@@ -298,6 +313,7 @@ impl ClipPart {
                     if matches!(cx.clipboard().clear_if_token(token), Ok(true)) {
                         // Pengosongan oleh kita bukan salinan pengguna.
                         if let Ok(meta) = cx.clipboard().peek() {
+                            self.initial_token = None;
                             self.seen_token = Some(meta.token);
                             self.sync().prime(meta);
                         }
@@ -464,6 +480,21 @@ impl ClipPart {
         match cmd {
             EngineCommand::ClipboardSend { peer } => {
                 self.ensure(cx);
+                if !self.paused {
+                    let now = cx.now();
+                    let observed = self.observe_local(cx, now, ClipboardObservation::Send);
+                    let Ok(observed) = observed else {
+                        self.status = ClipboardStatus::Failed;
+                        self.origin = None;
+                        self.recipient = Some(self.peer_name(*peer));
+                        cx.emit(EngineEvent::Notice {
+                            code: codes::NOT_AVAILABLE,
+                            message: "papan klip lokal tidak dapat dibaca".to_owned(),
+                        });
+                        return reqs;
+                    };
+                    reqs.extend(observed);
+                }
                 let env = Self::env(cx);
                 self.origin = None;
                 self.recipient = Some(self.peer_name(*peer));
@@ -500,6 +531,12 @@ impl ClipPart {
 
     pub fn on_focus_changed(&mut self, cx: &mut HookCtx<'_>, new: FocusView) -> Vec<ClipReq> {
         let mut reqs = self.refresh_perms(cx);
+        self.ensure(cx);
+        let now = cx.now();
+        reqs.extend(
+            self.observe_local(cx, now, ClipboardObservation::Focus)
+                .unwrap_or_default(),
+        );
         reqs.extend(self.drive(cx, |s, env| s.on_focus_changed(new, env)));
         reqs
     }
@@ -542,19 +579,36 @@ impl ClipPart {
             return reqs;
         }
         self.last_poll = Some(now);
-        let Ok(mut meta) = cx.clipboard().peek() else {
-            return reqs;
-        };
-        if self.seen_token == Some(meta.token) {
-            return reqs;
+        reqs.extend(
+            self.observe_local(cx, now, ClipboardObservation::Poll)
+                .unwrap_or_default(),
+        );
+        reqs
+    }
+
+    fn observe_local(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        now: Instant,
+        observation: ClipboardObservation,
+    ) -> io::Result<Vec<ClipReq>> {
+        let mut meta = cx.clipboard().peek()?;
+        if self.seen_token == Some(meta.token)
+            || (self.initial_token == Some(meta.token)
+                && (observation != ClipboardObservation::Send
+                    || meta.ours
+                    || self.sync().has_latest()))
+        {
+            return Ok(Vec::new());
         }
+        self.initial_token = None;
         self.seen_token = Some(meta.token);
         if Some(meta.token) != self.write_token {
             // TIKET WS-21 C-2: `ours` hanya dipercaya untuk tulisan terakhir kita.
             if meta.ours {
                 if self.quiet_until.is_some_and(|q| now < q) {
                     // gema instans lain / salinan ulang dalam jeda: abaikan tanpa memanggil on_local_change.
-                    return reqs;
+                    return Ok(Vec::new());
                 } else {
                     meta.ours = false;
                 }
@@ -571,9 +625,9 @@ impl ClipPart {
             now,
             token: meta.token,
         };
-        let outs = self.sync().on_local_change(meta, env);
-        reqs.extend(self.run(cx, outs));
-        reqs
+        let focus_env = (observation == ClipboardObservation::Poll).then_some(env);
+        let outs = self.sync().record_local_change(meta, focus_env);
+        Ok(self.run(cx, outs))
     }
 
     // ------------------------------------------------------------ berkas
@@ -783,7 +837,11 @@ mod tests {
 
     /// `hub_peer`: peer adalah hub saya (saya tujuan/sumber). Selain itu saya hub.
     fn rig(hub_peer: bool, focus: FocusView) -> Rig {
-        let (clip, h) = MemoryClipboard::pair();
+        rig_with_clipboard(hub_peer, focus, MemoryClipboard::new())
+    }
+
+    fn rig_with_clipboard(hub_peer: bool, focus: FocusView, clip: MemoryClipboard) -> Rig {
+        let h = clip.handle();
         let peer = if hub_peer { HUB } else { T1 };
         let mut perms = BTreeMap::new();
         perms.insert(peer, (all(), all()));
@@ -982,6 +1040,39 @@ mod tests {
             },
         );
         assert_eq!(r.part.view().status, ClipboardStatus::Applied);
+    }
+
+    #[test]
+    fn startup_clipboard_is_only_sent_when_requested() {
+        let mut r = rig_with_clipboard(false, FocusView::Local, MemoryClipboard::with_text("awal"));
+        r.part.on_focus_changed(cx!(r), FocusView::Peer(T1));
+        r.tick(300);
+        assert!(r.host.sent.is_empty());
+        assert_eq!(r.h.read_count(), 0);
+
+        r.part
+            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        assert!(matches!(
+            r.sent_kinds().as_slice(),
+            [Message::ClipOffer { explicit: true, payload: ClipPayload::Text(text), .. }] if text == "awal"
+        ));
+    }
+
+    #[test]
+    fn focus_change_sends_the_copy_made_before_next_poll() {
+        let mut r = rig(false, FocusView::Local);
+        r.h.external_set_text("lama");
+        r.tick(300);
+        r.part
+            .on_command(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        r.host.sent.clear();
+
+        r.h.external_set_text("baru");
+        r.part.on_focus_changed(cx!(r), FocusView::Peer(T1));
+        assert!(matches!(
+            r.sent_kinds().as_slice(),
+            [Message::ClipOffer { explicit: false, payload: ClipPayload::Text(text), .. }] if text == "baru"
+        ));
     }
 
     #[test]
@@ -1195,10 +1286,15 @@ mod tests {
         r.h.external_set_text("dari-riwayat");
         r.h.set_ours(true);
         r.tick(10_000);
-        assert!(r
-            .sent_kinds()
-            .iter()
-            .any(|m| matches!(m, Message::ClipAnnounce { .. })));
+        let Some((HUB, Message::ClipAnnounce { version, .. })) = r.host.sent.last() else {
+            panic!("salinan riwayat harus diumumkan");
+        };
+        let version = *version;
+        r.msg(HUB, Message::ClipFetch { version });
+        assert!(matches!(
+            r.host.sent.last(),
+            Some((HUB, Message::ClipData { version: sent, text })) if *sent == version && text == "dari-riwayat"
+        ));
     }
 
     #[test]

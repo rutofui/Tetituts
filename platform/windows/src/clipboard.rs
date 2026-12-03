@@ -177,14 +177,42 @@ pub(crate) mod logic {
         Some(files)
     }
 
+    fn absolute_drive(w: &[u16]) -> bool {
+        let c = |i: usize| w.get(i).copied();
+        c(0).is_some_and(|u| (u as u8 as char).is_ascii_alphabetic() && u < 128)
+            && c(1) == Some(b':' as u16)
+            && matches!(c(2), Some(0x5C) | Some(0x2F))
+    }
+
     /// Path boleh ditulis: tak kosong, tanpa NUL, dan absolut (`C:\...`, `\\server\...`, `\\?\...`).
     pub fn valid_path(w: &[u16]) -> bool {
-        let c = |i: usize| w.get(i).copied();
-        let drive = c(0).is_some_and(|u| (u as u8 as char).is_ascii_alphabetic() && u < 128)
-            && c(1) == Some(b':' as u16)
-            && matches!(c(2), Some(0x5C) | Some(0x2F));
-        let unc = c(0) == Some(0x5C) && c(1) == Some(0x5C);
-        !w.contains(&0) && (drive || unc)
+        !w.contains(&0) && (absolute_drive(w) || w.starts_with(&[0x5C, 0x5C]))
+    }
+
+    /// Cache paths are canonicalized. Explorer can consume ordinary DOS and UNC paths in CF_HDROP.
+    pub fn strip_shell_path_prefix(path: &mut Vec<u16>) {
+        const BACKSLASH: u16 = b'\\' as u16;
+        const VERBATIM: &[u16] = &[BACKSLASH, BACKSLASH, b'?' as u16, BACKSLASH];
+        const UNC: &[u16] = &[b'U' as u16, b'N' as u16, b'C' as u16, BACKSLASH];
+        const MAX_PATH: usize = 260;
+        let Some(rest) = path.strip_prefix(VERBATIM) else {
+            return;
+        };
+        let (prefix_len, replacement): (_, &[u16]) = if rest.starts_with(UNC) {
+            (VERBATIM.len() + UNC.len(), &[BACKSLASH, BACKSLASH])
+        } else if absolute_drive(rest) {
+            (VERBATIM.len(), &[])
+        } else {
+            return;
+        };
+        if path.len() - prefix_len + replacement.len() >= MAX_PATH
+            || path[prefix_len..]
+                .split(|&unit| unit == BACKSLASH)
+                .any(|part| matches!(part.last(), Some(0x20 | 0x2E)))
+        {
+            return;
+        }
+        path.splice(..prefix_len, replacement.iter().copied());
     }
 
     #[cfg(test)]
@@ -325,6 +353,33 @@ pub(crate) mod logic {
             assert!(valid_path(&w(r"\\?\C:\a")));
             assert!(!valid_path(&w("")) && !valid_path(&w("rel\\a")) && !valid_path(&w("C:a")));
             assert!(!valid_path(&[0x43, 0x3A, 0x5C, 0, 0x41]));
+        }
+
+        #[test]
+        fn shell_clipboard_paths_use_conventional_prefixes_when_possible() {
+            for (source, expected) in [
+                (r"\\?\C:\cache\日本 😀.txt", r"C:\cache\日本 😀.txt"),
+                (
+                    r"\\?\UNC\server\share\cache.txt",
+                    r"\\server\share\cache.txt",
+                ),
+                (r"C:\cache\item.txt", r"C:\cache\item.txt"),
+                (r"\\?\Volume{guid}\item.txt", r"\\?\Volume{guid}\item.txt"),
+                (r"\\?\C:\exact.\item.txt", r"\\?\C:\exact.\item.txt"),
+            ] {
+                let mut path = w(source);
+                strip_shell_path_prefix(&mut path);
+                assert_eq!(path, w(expected));
+            }
+            let mut long = w(&format!(r"\\?\C:\{}\item.txt", "a".repeat(248)));
+            let expected = long.clone();
+            strip_shell_path_prefix(&mut long);
+            assert_eq!(long, expected);
+
+            let mut path = w(r"\\?\C:\cache\");
+            path.push(0xD800);
+            strip_shell_path_prefix(&mut path);
+            assert_eq!(path, [w(r"C:\cache\"), vec![0xD800]].concat());
         }
     }
 }
@@ -679,6 +734,7 @@ mod sys {
                         *u = b'\\' as u16;
                     }
                 }
+                logic::strip_shell_path_prefix(&mut w);
                 files.push(w);
             }
             let bytes = logic::encode_dropfiles(&files);
