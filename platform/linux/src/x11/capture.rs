@@ -680,9 +680,21 @@ impl Core {
         &mut self,
         anchor: (i32, i32),
         actual: io::Result<(i32, i32)>,
+        raws: &[(u64, Raw)],
+        now: Instant,
     ) -> Option<Captured> {
         verify_anchor(anchor, actual).err()?;
-        self.begin_demote(Demote::Watchdog)
+        let report = self.begin_demote(Demote::Watchdog)?;
+        // Batch gagal tidak boleh diteruskan, tetapi Observe perlu modifier yang aktual.
+        for &(sequence, raw) in raws {
+            if sequence >= self.first_grab_sequence
+                && matches!(raw, Raw::Key { usage, .. } if is_modifier(usage))
+            {
+                self.decoder
+                    .decode(self.ctl.chord(), false, raw, now, &mut |_| {});
+            }
+        }
+        Some(report)
     }
 
     /// Mulai turun (`Observe`); `Some(laporan)` bila memang turun. Pemanggil melepas grab LALU
@@ -1295,9 +1307,10 @@ mod xcap {
             if let Some((anchor, window)) = anchor {
                 let actual = cursor::confined_position(conn, root, window, anchor);
                 let mut g = sh.lock();
-                if let Some(report) = g.anchor_failure(anchor, actual) {
+                let now = Instant::now();
+                if let Some(report) = g.anchor_failure(anchor, actual, &raws, now) {
                     release_excess(&mut g, conn);
-                    g.report(report, Instant::now());
+                    g.report(report, now);
                     continue;
                 }
             }
@@ -1801,15 +1814,53 @@ mod tests {
         let (mut g, _) = core(1);
         let anchor = (120, 80);
         for failed in [Ok((121, 80)), Err(io::ErrorKind::BrokenPipe.into())] {
-            g.machine.set_suppress(Instant::now());
-            assert!(g.anchor_failure(anchor, Ok(anchor)).is_none());
+            let now = Instant::now();
+            g.machine.set_suppress(now);
+            assert!(g.anchor_failure(anchor, Ok(anchor), &[], now).is_none());
             assert_eq!(
-                g.anchor_failure(anchor, failed),
+                g.anchor_failure(anchor, failed, &[], now),
                 Some(Captured::ForceLocal(ForceReason::Watchdog))
             );
             assert!(g.machine.since.is_none());
             assert!(!g.want_ptr() && !g.want_kb());
         }
+    }
+
+    #[test]
+    fn k1_x11_lost_anchor_keeps_modifier_releases_from_discarded_batch() {
+        let (mut g, rx) = core(16);
+        let now = Instant::now();
+        g.ctl
+            .set_chord(&Chord {
+                ctrl: true,
+                alt: false,
+                shift: false,
+                meta: false,
+                key: "KeyQ".into(),
+            })
+            .unwrap();
+        g.first_grab_sequence = 40;
+        g.machine.set_suppress(now);
+        g.on_x_raw(40, key(CTRL, true), now);
+        assert_eq!(inputs(&rx), [Input::Down(Ctl::Key(CTRL))]);
+
+        let raws = [
+            (41, Raw::Motion { dx: 3.0, dy: 0.0 }),
+            (41, key(CTRL, false)),
+            (41, key(0x14, true)),
+        ];
+        let report = g
+            .anchor_failure((120, 80), Ok((123, 80)), &raws, now)
+            .unwrap();
+        g.report(report, now);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Captured::ForceLocal(ForceReason::Watchdog)
+        );
+        assert!(rx.try_recv().is_err());
+
+        g.on_x_raw(42, key(0x14, true), now);
+        assert_eq!(inputs(&rx), [Input::Down(Ctl::Key(0x14))]);
     }
 
     #[test]
