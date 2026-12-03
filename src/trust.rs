@@ -78,6 +78,9 @@ impl TrustedPeer {
     /// Dari entri `peers.json`. Menolak (`InvalidData`) Base64 rusak, ukuran sertifikat
     /// di luar `1..=MAX_CERTIFICATE_BYTES`, atau `id` yang tidak sama dengan sidik jari.
     pub fn from_record(record: &PeerRecord) -> io::Result<Self> {
+        if record.cert_b64.len() > MAX_CERTIFICATE_BYTES.div_ceil(3) * 4 {
+            return Err(bad_data("ukuran base64 sertifikat melebihi batas"));
+        }
         let der = b64_decode(&record.cert_b64)?;
         check_cert_len(der.len(), io::ErrorKind::InvalidData)?;
         let cert = CertificateDer::from(der);

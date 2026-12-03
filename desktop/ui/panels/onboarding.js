@@ -1,5 +1,5 @@
 // Panel "onboarding": status izin OS, panduan macOS terarah, dan tombol minta izin. Semua lewat ctx.ipc.
-import { localOs } from "./connect.js";
+import { localOs } from "../lib/support.js";
 
 const PERMS = [
   ["post_events", "Kontrol mouse dan keyboard", "Meneruskan gerakan mouse dan ketikan dari perangkat lain ke komputer ini."],

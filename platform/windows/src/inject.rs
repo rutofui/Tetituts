@@ -186,18 +186,14 @@ impl InputSink for Sink {
 
     fn dispatch(&mut self, input: Input) -> io::Result<()> {
         let driver_err = self.driver.as_ref().and_then(Driver::take_failure);
-        if matches!(input, Input::Up(control) if !self.held.contains(&control)) {
-            return driver_err.map_or(Ok(()), Err);
-        }
         if let Input::Up(control) = input {
             // Lepas tuts/tombol meski ulangan melaporkan galat agar tidak ada yang tersangkut.
-            if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
-                d.release(usage);
+            if self.held.contains(&control) {
+                if let (Control::Key(usage), Some(d)) = (control, &self.driver) {
+                    d.release(usage);
+                }
+                self.release_held(control)?;
             }
-            if let Some(event) = control_event(control, true) {
-                self.post_checked(&[event])?;
-            }
-            self.held.remove(&control);
             return driver_err.map_or(Ok(()), Err);
         }
         if let Some(e) = driver_err {
@@ -268,19 +264,8 @@ impl InputSink for Sink {
         let pending: Vec<Control> = self.held.iter().copied().collect();
         let mut first_err = None;
         for control in pending {
-            if let Some(event) = control_event(control, true) {
-                match self.post_checked(&[event]) {
-                    Ok(()) => {
-                        self.held.remove(&control);
-                    }
-                    Err(e) => {
-                        if first_err.is_none() {
-                            first_err = Some(e);
-                        }
-                    }
-                }
-            } else {
-                self.held.remove(&control);
+            if let Err(e) = self.release_held(control) {
+                first_err.get_or_insert(e);
             }
         }
         first_err.map_or(Ok(()), Err)
@@ -288,6 +273,14 @@ impl InputSink for Sink {
 }
 
 impl Sink {
+    fn release_held(&mut self, control: Control) -> io::Result<()> {
+        if let Some(event) = control_event(control, true) {
+            self.post_checked(&[event])?;
+        }
+        self.held.remove(&control);
+        Ok(())
+    }
+
     fn post_checked(&mut self, events: &[INPUT]) -> io::Result<()> {
         let now = Instant::now();
         let fresh = self

@@ -1579,6 +1579,11 @@ impl TransferMgr {
         best
     }
 
+    /// Peer pemilik tawaran dan apakah transfernya masih hidup, termasuk sebelum manifest.
+    pub(crate) fn offer_record(&self, offer: &OfferId) -> Option<(DeviceId, bool)> {
+        self.xfers.get(offer).map(|x| (x.peer, !x.is_terminal()))
+    }
+
     // ---------------------------------------------------------- tampilan
 
     /// Snapshot untuk `AppState.transfers`, urut kedatangan.

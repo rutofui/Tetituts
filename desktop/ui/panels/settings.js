@@ -1,6 +1,7 @@
 import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { EVENTS } from "../lib/ipc.js";
-import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "./connect.js";
+import { element } from "../lib/dom.js";
+import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "../lib/support.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 const MODS = ["ctrl", "alt", "shift", "meta"];
@@ -43,12 +44,7 @@ const AUTO_UPDATE_KEY = "tetituts.autoUpdate";
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
-  const el = (tag, attrs = {}, text) => {
-    const n = doc.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-    if (text !== undefined) n.textContent = text;
-    return n;
-  };
+  const el = element.bind(null, doc);
   const cleanups = [];
   const on = (node, ev, fn) => { node.addEventListener(ev, fn); cleanups.push(() => node.removeEventListener(ev, fn)); };
 
@@ -165,12 +161,8 @@ export function mount(root, ctx) {
     if (field.startsWith("exp_")) return !!s.experimental?.[field.slice(4)];
     return !!s[field];
   }
-  // Nilai yang dikonfirmasi Simpan, per kontrol (bentuk savedValue). Nilai ini menjadi dasar
-  // pembanding dan isi formulir sampai snapshot dengan `settings_rev` LEBIH TINGGI dari revisi
-  // saat Simpan dikirim tiba: snapshot yang sudah mengantre sebelum engine menerapkan Simpan
-  // membawa revisi lama dan tidak boleh membuat suntingan terbaru tampak tersimpan. Snapshot
-  // berevisi lebih tinggi memuat hasil Simpan atau perubahan luar yang lebih baru (W-1).
-  // Engine lama tanpa settings_rev: dilepas pada snapshot pertama sesudah Simpan.
+  // Pertahankan nilai hasil Simpan per kontrol sampai snapshot mengonfirmasinya.
+  // Engine tanpa revisi memakai snapshot pertama sesudah Simpan.
   const pinned = new Map();
   let latestRev = null; // settings_rev snapshot terakhir (null bila engine tidak mengirimnya)
   // Revisi yang harus dicapai snapshot agar `pinned` dilepas: revisi efektif dari balasan
@@ -242,16 +234,13 @@ export function mount(root, ctx) {
 
   /** Objek Settings LENGKAP: dasar `latest`, hanya bidang `touched` ditimpa dari kontrol. */
   function collect() {
-    const eff = effective();
-    const out = { ...eff, experimental: { ...(eff.experimental ?? {}) } };
-    const chord = { ...(eff.chord ?? {}) };
+    const out = effective();
     if (touched.has("name")) out.name = controls.name.value.trim();
     if (touched.has("port")) out.port = controls.port.value;
     for (const f of ["listening", "controller", "auto_accept_files", "autostart"]) if (touched.has(f)) out[f] = !!controls[f].checked;
     if (touched.has("receive_dir")) out.receive_dir = draftDir;
-    for (const m of MODS) if (touched.has(`chord_${m}`)) chord[m] = !!controls[`chord_${m}`].checked;
-    if (touched.has("chord_key")) chord.key = controls.chord_key.value.trim();
-    out.chord = chord;
+    for (const m of MODS) if (touched.has(`chord_${m}`)) out.chord[m] = !!controls[`chord_${m}`].checked;
+    if (touched.has("chord_key")) out.chord.key = controls.chord_key.value.trim();
     for (const [k] of EXPERIMENTAL) if (touched.has(`exp_${k}`)) out.experimental[k] = !!controls[`exp_${k}`].checked;
     return out;
   }
@@ -305,14 +294,22 @@ export function mount(root, ctx) {
     try {
       const res = await ctx.ipc.invoke("settings_set", { settings: s });
       if (!alive) return;
-      if (latest === base) latest = s;
-      // Bidang yang dikirim: nilai yang dikonfirmasi menjadi dasar sampai snapshot memuatnya.
-      // Bidang lain tetap mengikuti snapshot (R-1).
-      for (const f of sentFields) pinned.set(f, savedValue(f, s));
-      if (Number.isFinite(res?.settings_rev)) { pinnedRev = res.settings_rev; pinnedExact = true; }
-      else { pinnedRev = sendRev; pinnedExact = false; }
-      // Lepas suntingan yang sama dengan dasar itu; suntingan selama IPC yang berbeda tetap.
-      for (const field of [...touched]) if (draftValue(field) === baseValue(field)) touched.delete(field);
+      const appliedRev = Number.isFinite(res?.settings_rev) ? res.settings_rev : null;
+      const observed = appliedRev !== null && latestRev !== null && latestRev >= appliedRev;
+      if (observed) {
+        pinned.clear();
+      } else {
+        if (latest === base) latest = s;
+        for (const f of sentFields) pinned.set(f, savedValue(f, s));
+        pinnedRev = appliedRev ?? sendRev;
+        pinnedExact = appliedRev !== null;
+      }
+      // Lepas suntingan yang sudah tersimpan dan pertahankan perubahan selama IPC.
+      for (const field of touched) {
+        const draft = draftValue(field);
+        const submitted = observed && sentFields.has(field) && draft === savedValue(field, s);
+        if (draft === baseValue(field) || submitted) touched.delete(field);
+      }
       syncDirty();
       fill();
       ctx.notify(hasChanges() ? "Pengaturan disimpan. Perubahan terbaru masih perlu disimpan." : "Pengaturan disimpan");
@@ -509,9 +506,10 @@ export function mount(root, ctx) {
       showSupport();
       // Pengaturan berubah dari luar panel: ikuti, kecuali kontrol yang sedang disunting.
       if (state?.settings) {
-        latest = state.settings;
         const rev = Number.isFinite(state.settings_rev) ? state.settings_rev : null;
-        if (rev !== null) latestRev = Math.max(latestRev ?? 0, rev);
+        if (latestRev !== null && (rev === null || rev < latestRev)) return;
+        latest = state.settings;
+        latestRev = rev;
         // Nilai hasil Simpan digantikan snapshot yang lebih baru dari Simpan itu.
         const reached = rev === null || pinnedRev === null || (pinnedExact ? rev >= pinnedRev : rev > pinnedRev);
         if (!saving && pinned.size && reached) pinned.clear();

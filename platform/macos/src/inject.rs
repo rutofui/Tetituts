@@ -445,15 +445,6 @@ fn move_kind(held: &BTreeSet<Control>) -> (u32, u32) {
     }
 }
 
-fn held_keys(held: &BTreeSet<Control>) -> BTreeSet<u16> {
-    held.iter()
-        .filter_map(|c| match c {
-            Control::Key(k) => Some(*k),
-            Control::Button(_) => None,
-        })
-        .collect()
-}
-
 // ------------------------------------------------------------------ posting
 
 /// Event siap posting.
@@ -657,17 +648,12 @@ impl Sink {
             }
             _ => {}
         }
-        let mut next = self.held.clone();
-        match input {
-            Input::Down(c) => {
-                next.insert(c);
-            }
-            Input::Up(c) => {
-                next.remove(&c);
-            }
-            _ => {}
-        }
-        let flags = keymap::modifier_flags(&held_keys(&next));
+        // Hitung flag event yang akan dikirim. Kepemilikan baru dicatat setelah posting berhasil.
+        let flags = keymap::modifier_flags_for(|usage| match input {
+            Input::Down(Control::Key(key)) if key == usage => true,
+            Input::Up(Control::Key(key)) if key == usage => false,
+            _ => self.held.contains(&Control::Key(usage)),
+        });
         let mut cursor = self.cursor;
         let mut clicks = self.clicks;
         let spec = match action {
@@ -701,7 +687,7 @@ impl Sink {
                     &(self.os.rects)(),
                 );
                 cursor = Some(VirtualCursor { pos: at, at: now });
-                let (kind, button) = move_kind(&next);
+                let (kind, button) = move_kind(&self.held);
                 Spec::Mouse {
                     kind,
                     button,
@@ -719,7 +705,7 @@ impl Sink {
                     }
                     Some(at) => {
                         cursor = Some(VirtualCursor { pos: at, at: now });
-                        let (kind, button) = move_kind(&next);
+                        let (kind, button) = move_kind(&self.held);
                         Spec::Mouse {
                             kind,
                             button,
@@ -749,7 +735,15 @@ impl Sink {
             }
         }
         (self.os.post)(&spec, flags)?;
-        self.held = next;
+        match input {
+            Input::Down(control) => {
+                self.held.insert(control);
+            }
+            Input::Up(control) => {
+                self.held.remove(&control);
+            }
+            _ => {}
+        }
         self.scroll_acc = acc;
         self.cursor = cursor;
         self.clicks = clicks;

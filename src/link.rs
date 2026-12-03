@@ -31,8 +31,8 @@
 //! `DuplexIo`). Jadi di depan sebuah frame tinggi paling banyak ada: satu frame
 //! (satu `Part` + kepala, paling banyak dua record TLS) yang sudah di buffer TLS,
 //! ditambah byte yang sudah diterima lapisan bawah. Lapisan bawah dibatasi: soket
-//! TCP kendali memakai `SO_SNDBUF` <= 64 KiB (`MuxConfig::send_buffer_bytes`;
-//! rute lambat 8 KiB, lihat di bawah);
+//! TCP kendali meminta `SO_SNDBUF` sesuai `MuxConfig::send_buffer_bytes`
+//! (maksimum 64 KiB, rute lambat 8 KiB);
 //! untuk `NbIo::Generic` anggarannya adalah satu frame yang belum diserahkan ke
 //! bawah (kapasitas penyangga `DuplexIo` adalah anggaran lapisan itu sendiri).
 //! Penulisan SELALU diteruskan sampai `WouldBlock` atau habis; minat WRITABLE
@@ -40,9 +40,9 @@
 //!
 //! `SO_SNDBUF` (hanya `NbIo::Tcp`): Linux menggandakan nilai `setsockopt` dan
 //! `getsockopt` mengembalikan nilai ganda, jadi di Linux mux meminta
-//! `send_buffer_bytes / 2`. Setelah memasang, mux membaca balik; bila > 64 KiB
-//! dipasang ulang sekali dengan separuhnya, dan bila masih > 64 KiB `spawn` gagal
-//! `InvalidInput`. Rute lambat (`MuxConfig::for_route(Slow)`) memakai 8 KiB (~0.4 s
+//! `send_buffer_bytes / 2`. Bila hasil pembacaan balik > 64 KiB, mux meminta
+//! separuhnya sekali lagi. Kernel yang menetapkan minimum lebih besar tetap
+//! dapat dipakai. Rute lambat (`MuxConfig::for_route(Slow)`) memakai 8 KiB (~0.4 s
 //! pada 20 KiB/s): penyangga 64 KiB = ~3.2 s di depan frame tinggi, dan lease lambat
 //! (K-WS12-6) hanya bertahan bila RTT < 750 ms. Harga: throughput TCP lambat
 //! ~ 8 KiB / RTT (angka akhir ditetapkan GF-PERF).
@@ -118,7 +118,8 @@ use crate::lease::Input;
 use crate::ports::DuplexIo;
 use crate::proto::{
     decode_msg_frame, encode_msg_frame, DeviceId, FrameTag, Message, PartReader, PartWriter,
-    Priority, RouteClass, MAX_FRAME_BYTES, MAX_PART_BYTES, MAX_PART_BYTES_SLOW,
+    Priority, RouteClass, MAX_FRAME_BYTES, MAX_INLINE_MSG_BYTES, MAX_PART_BYTES,
+    MAX_PART_BYTES_SLOW,
 };
 use mio::{Events, Interest, Poll, Token, Waker};
 use std::collections::VecDeque;
@@ -476,8 +477,8 @@ fn wire_payload(payload: &[u8]) -> Vec<u8> {
 
 // ------------------------------------------------------------------ API publik
 
-/// Pasang `SO_SNDBUF` <= 64 KiB nyata (Linux menggandakan: minta setengahnya), baca balik,
-/// pasang ulang sekali dengan separuhnya bila masih terlalu besar, selebihnya `InvalidInput`.
+/// Minta `SO_SNDBUF` menurut kelas rute. Jika nilai aktual melebihi 64 KiB,
+/// coba separuhnya sekali. Sebagian kernel tetap menjepit nilai lebih tinggi.
 fn set_send_buffer(s: &mio::net::TcpStream, want: usize) -> io::Result<()> {
     let sock = socket2::SockRef::from(s);
     let mut ask = if cfg!(target_os = "linux") {
@@ -494,9 +495,6 @@ fn set_send_buffer(s: &mio::net::TcpStream, want: usize) -> io::Result<()> {
             ask /= 2;
         }
     }
-    // Best-effort pada SO_SNDBUF: kernel/OS tertentu (mis. Windows atau net.core.wmem_max)
-    // dapat menjepit buffer lebih besar daripada MAX_SEND_BUFFER_BYTES tanpa galat fatal.
-    let _ = sock.send_buffer_size();
     Ok(())
 }
 
@@ -618,30 +616,27 @@ impl MuxHandle {
     /// Kelas dari `Message::priority()`.
     pub fn send_msg(&self, m: Message) -> Result<(), SendError> {
         let sh = self.shared();
-        let inline = encode_msg_frame(&m).map(|b| wire_tagged(FrameTag::Msg.as_u8(), &b));
-        match m.priority() {
-            Priority::High => match inline {
-                Ok(w) => sh.push_high_wire(w),
+        if m.validate().is_err() {
+            return self.reject();
+        }
+        let data = crate::proto::encode(&m);
+        let priority = m.priority();
+        // Pada rute lambat, pesan yang masih muat inline dapat perlu dipotong.
+        let part_limit = sh.cfg.part_bytes.min(MAX_INLINE_MSG_BYTES);
+        if priority == Priority::Normal && data.len() > part_limit && m.allowed_in_part() {
+            let stream = sh.next_stream.fetch_add(1, Ordering::Relaxed);
+            return match PartWriter::from_validated(stream, data, sh.cfg.part_bytes) {
+                Ok(writer) => sh.push_normal(Normal::Parts(writer)),
                 Err(_) => self.reject(),
-            },
-            Priority::Normal => {
-                // Lebih besar dari satu potongan (rute lambat: > 2 KiB walau muat inline)
-                // dan boleh ber-Part: potong, supaya frame tinggi tak menunggu frame besar.
-                let want_parts = match &inline {
-                    Ok(w) => w.len() - 5 > sh.cfg.part_bytes && m.allowed_in_part(),
-                    Err(_) => true,
-                };
-                if want_parts {
-                    let stream = sh.next_stream.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(w) = PartWriter::with_chunk(stream, &m, sh.cfg.part_bytes) {
-                        return sh.push_normal(Normal::Parts(w));
-                    }
-                }
-                match inline {
-                    Ok(w) => sh.push_normal(Normal::Inline(w)),
-                    Err(_) => self.reject(),
-                }
-            }
+            };
+        }
+        if data.len() > MAX_INLINE_MSG_BYTES {
+            return self.reject();
+        }
+        let wire = wire_tagged(FrameTag::Msg.as_u8(), &data);
+        match priority {
+            Priority::High => sh.push_high_wire(wire),
+            Priority::Normal => sh.push_normal(Normal::Inline(wire)),
         }
     }
 

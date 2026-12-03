@@ -1,6 +1,6 @@
 import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
-import { localOs } from "./panels/connect.js";
+import { localOs } from "./lib/support.js";
 
 export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
 

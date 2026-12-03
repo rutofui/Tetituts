@@ -984,18 +984,7 @@ impl XferPart {
     /// menangguhkan (langsung) atau menggagalkan (relay).
     pub fn peer_gone(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
         self.sess.remove(&peer);
-        self.parked.retain(|p| p.peer != peer);
-        let offers: Vec<OfferId> = self
-            .meta
-            .iter()
-            .filter(|(_, m)| m.involves(peer))
-            .map(|(o, _)| *o)
-            .collect();
-        for o in offers {
-            if let Some(r) = self.run.get_mut(&o) {
-                r.reset_attempt();
-            }
-        }
+        self.reset_peer_attempts(peer);
         let eff = self.mgr.peer_gone(cx.now(), peer);
         self.run(cx, eff);
     }
@@ -1009,14 +998,18 @@ impl XferPart {
     /// tersisa tidak dapat membuka tawaran baru.
     fn forget(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
         self.envs.remove(&peer);
+        self.reset_peer_attempts(peer);
+        let eff = self.mgr.peer_revoked(cx.now(), peer);
+        self.run(cx, eff);
+    }
+
+    fn reset_peer_attempts(&mut self, peer: DeviceId) {
         self.parked.retain(|p| p.peer != peer);
         for (o, _) in self.meta.iter().filter(|(_, m)| m.involves(peer)) {
             if let Some(r) = self.run.get_mut(o) {
                 r.reset_attempt();
             }
         }
-        let eff = self.mgr.peer_revoked(cx.now(), peer);
-        self.run(cx, eff);
     }
 
     // ------------------------------------------------------------ pesan
@@ -1094,17 +1087,10 @@ impl XferPart {
         // ID dipakai ulang setelah transfer sebelumnya berakhir (atau catatannya sudah
         // dibuang): mgr memulai transfer baru, jadi metadata lama (purpose, asal, folder
         // terbit) tidak boleh terbawa. Kelanjutan transfer yang belum berakhir tetap memakainya.
-        let reused = offered.as_ref().is_some_and(|(o, ..)| {
-            !self.mgr.views().iter().any(|v| {
-                v.offer == *o
-                    && !matches!(
-                        v.state,
-                        TransferState::Done { .. }
-                            | TransferState::Failed { .. }
-                            | TransferState::Cancelled
-                    )
-            })
-        });
+        let had_live_offer = offered
+            .as_ref()
+            .and_then(|(offer, ..)| self.mgr.offer_record(offer))
+            .is_some_and(|(_, live)| live);
         if auto {
             self.mgr.set_auto_accept(true);
         }
@@ -1116,24 +1102,12 @@ impl XferPart {
         // yang ditolak tidak boleh memenuhi `META_MAX`). Efek baru dijalankan sesudah
         // ini, jadi `start_*` selalu menemukan info-nya.
         if let Some((offer, origin, destination, purpose, entries, relay)) = offered {
-            let views = self.mgr.views();
-            if views.iter().any(|v| v.offer == offer && v.peer == peer) {
+            if let Some((_, live)) = self.mgr.offer_record(&offer).filter(|(p, _)| *p == peer) {
                 // Pergantian metadata hanya bila mgr benar-benar MEMBUAT transfer baru
                 // (sebelumnya berakhir/tidak ada, kini aktif untuk peer ini). Pengiriman
                 // ulang hasil berakhir (mis. `Done` setelah reconnect) mempertahankan
                 // metadata lama, termasuk folder terbit; metadata peer lain diganti.
-                let created = reused
-                    && views.iter().any(|v| {
-                        v.offer == offer
-                            && v.peer == peer
-                            && !matches!(
-                                v.state,
-                                TransferState::Done { .. }
-                                    | TransferState::Failed { .. }
-                                    | TransferState::Cancelled
-                            )
-                    });
-                if created {
+                if !had_live_offer && live {
                     self.meta.remove(&offer);
                 }
                 self.remember(
@@ -1346,7 +1320,7 @@ impl XferPart {
             .mgr
             .send_files(now, offer, hop, destination, paths, purpose);
         self.run(cx, eff);
-        let known = self.mgr.views().iter().any(|v| v.offer == offer);
+        let known = self.mgr.offer_record(&offer).is_some();
         if !known {
             self.meta.remove(&offer);
         }
@@ -1365,7 +1339,7 @@ impl XferPart {
     pub fn available(&self, offer: OfferId) -> bool {
         !self.meta.contains_key(&offer)
             && !self.workers.contains_key(&offer)
-            && !self.mgr.views().iter().any(|v| v.offer == offer)
+            && self.mgr.offer_record(&offer).is_none()
     }
 
     pub fn local_progress(&self, offer: OfferId) -> Option<(u32, u64)> {
@@ -2772,14 +2746,9 @@ impl XferPart {
 
     /// Buang info tawaran yang tak lagi tampil, tak aktif, dan sudah lama.
     fn prune(&mut self, now: Instant) {
-        if self.meta.is_empty() {
-            return;
-        }
-        let shown: Vec<OfferId> = self.mgr.views().iter().map(|v| v.offer).collect();
-        let run = &self.run;
         self.meta.retain(|o, m| {
-            shown.contains(o)
-                || run.contains_key(o)
+            self.mgr.offer_record(o).is_some()
+                || self.run.contains_key(o)
                 || now.saturating_duration_since(m.at) < META_TTL
         });
     }

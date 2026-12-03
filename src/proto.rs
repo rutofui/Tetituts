@@ -494,7 +494,7 @@ impl Message {
     /// Galat: `ErrorKind::InvalidInput` (kesalahan pengirim, bukan data masuk).
     /// [`encode_msg_frame`] dan [`PartWriter::with_chunk`] memanggilnya;
     /// [`encode`] generik TIDAK (infallible, dipakai juga untuk uji/pesan
-    /// sengaja berlebih), jadi jalur kirim wajib lewat dua fungsi itu.
+    /// sengaja berlebih). Mux juga memvalidasi sebelum memilih frame.
     pub fn validate(&self) -> io::Result<()> {
         match self {
             Message::Hello {
@@ -877,8 +877,7 @@ pub(crate) fn decode_limited<T: serde::de::DeserializeOwned>(
 }
 
 /// Encode postcard. Tidak memeriksa batas bidang maupun ukuran (infallible);
-/// pemanggil yang mengirim memakai [`encode_msg_frame`] / [`PartWriter`] yang
-/// memanggil [`Message::validate`] dan memeriksa ukuran.
+/// jalur kirim wajib memanggil [`Message::validate`] dan memeriksa ukuran.
 pub fn encode(msg: &Message) -> Vec<u8> {
     postcard::to_stdvec(msg).expect("Message serialization is infallible")
 }
@@ -992,7 +991,13 @@ impl PartWriter {
             return Err(invalid("message kind is not allowed in Part"));
         }
         msg.validate()?;
-        let data = encode(msg);
+        Self::from_validated(stream, encode(msg), chunk)
+    }
+
+    /// Payload yang sudah divalidasi dan boleh dikirim sebagai `Part`.
+    /// Pemanggil sudah memeriksa ukuran potongan.
+    pub(crate) fn from_validated(stream: u32, data: Vec<u8>, chunk: usize) -> io::Result<Self> {
+        debug_assert!((1..=MAX_PART_BYTES).contains(&chunk));
         if data.is_empty() || data.len() > MAX_MSG_BYTES {
             return Err(invalid(format!(
                 "message {} bytes exceeds MAX_MSG_BYTES {MAX_MSG_BYTES}",

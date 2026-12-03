@@ -73,7 +73,7 @@ impl Pairing {
         if !self.is_open(now) || self.pending.is_some() {
             return None;
         }
-        if cert.is_empty() || cert.len() > MAX_CERTIFICATE_BYTES {
+        if !check_cert_size(&cert) {
             self.cancel();
             return None;
         }
@@ -204,18 +204,6 @@ fn check_cert_size(cert: &CertificateDer<'_>) -> bool {
     !cert.is_empty() && cert.len() <= MAX_CERTIFICATE_BYTES
 }
 
-/// Nama lokal dipotong ke <= 63 byte pada batas karakter (batas protokol).
-fn clamp_name(mut name: String) -> String {
-    if name.len() > crate::proto::MAX_NAME_BYTES {
-        let mut n = crate::proto::MAX_NAME_BYTES;
-        while !name.is_char_boundary(n) {
-            n -= 1;
-        }
-        name.truncate(n);
-    }
-    name
-}
-
 struct Session {
     sas: SasResponder,
     cert: CertificateDer<'static>,
@@ -277,10 +265,11 @@ pub struct PairingWindow {
 }
 
 impl PairingWindow {
-    pub fn new(fp_self: [u8; 32], name: String) -> Self {
+    pub fn new(fp_self: [u8; 32], mut name: String) -> Self {
+        name.truncate(name.floor_char_boundary(crate::proto::MAX_NAME_BYTES));
         PairingWindow {
             fp_self,
-            name: clamp_name(name),
+            name,
             slot: Pairing::default(),
             state: WindowState::Closed(None),
             opened_at: None,

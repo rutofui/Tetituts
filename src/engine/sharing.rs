@@ -4,7 +4,7 @@
 //! Susunan:
 //! - `sharing.rs` (berkas ini): [`Sharing`] = koordinator. Melacak sesi per peer
 //!   (generasi `cx.binding(peer).generation()`), meneruskan kait ke bagian clipboard
-//!   (`clip`) dan transfer (`xfer`), menjembatani clipboard-file (`ClipReq`), dan
+//!   (`clip`) dan transfer (`xfer`), menjembatani pekerjaan clipboard berkas, dan
 //!   menerbitkan tampilan parsial `AppState.transfers`/`clipboard`.
 //! - `sharing/clip.rs`: `ClipSync` + pemantau clipboard + tulis clipboard OS.
 //! - `sharing/xfer.rs`: `TransferMgr` + pekerja kanal data, parkir, relay.
@@ -98,11 +98,9 @@ impl Reservation {
 const STATE_EVERY: Duration = Duration::from_millis(250);
 
 struct Sess {
-    gen: u64,
-    /// `(nama, controller)` dari `Hello` bila sudah tiba.
-    hello: Option<(String, bool)>,
-    /// Nilai yang diberikan ke `clip.session_up`.
-    given: (String, bool),
+    /// Klaim peran dari `Hello`, bila sudah tiba.
+    reported_controller: Option<bool>,
+    clip_session: ClipSession,
 }
 
 /// Kait berbagi clipboard dan berkas untuk sesi kendali aktif.
@@ -117,7 +115,6 @@ pub struct Sharing {
     settings: Settings,
     last: Option<(Vec<TransferView>, crate::engine::api::ClipboardView)>,
     last_emit: Option<Instant>,
-    dirty: bool,
 }
 
 impl Sharing {
@@ -139,17 +136,16 @@ impl Sharing {
             settings: settings.clone(),
             last: None,
             last_emit: None,
-            dirty: false,
         }
     }
 
     // ------------------------------------------------------------ sesi
 
-    fn controller_of(cx: &HookCtx<'_>, peer: DeviceId, hello: Option<&(String, bool)>) -> bool {
+    fn controller_of(cx: &HookCtx<'_>, peer: DeviceId, reported: Option<bool>) -> bool {
         let mine = cx.perms(peer).map(|(m, _)| m).unwrap_or_default();
         // Klaim `Hello.controller` tak terautentikasi: hanya boleh MEMPERSEMPIT
         // izin lokal (`mine.control`), tak pernah memberi pengendali.
-        mine.control && hello.is_none_or(|(_, c)| *c) && !cx.is_controller()
+        mine.control && reported.unwrap_or(true) && !cx.is_controller()
     }
 
     fn end_session(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
@@ -167,16 +163,12 @@ impl Sharing {
         let live: Vec<(DeviceId, u64)> = cx
             .peers()
             .into_iter()
-            .filter_map(|p| {
-                cx.binding(p)
-                    .filter(|b| b.is_alive())
-                    .map(|b| (p, b.generation()))
-            })
+            .filter_map(|p| Self::leg(cx, p))
             .collect();
         let gone: Vec<_> = self
             .sessions
             .iter()
-            .filter(|(p, s)| !live.contains(&(**p, s.gen)))
+            .filter(|(p, s)| !live.contains(&(**p, s.clip_session.generation)))
             .map(|(p, _)| *p)
             .collect();
         for p in gone {
@@ -238,50 +230,23 @@ impl Sharing {
         }
         let mut reqs = Vec::new();
         for (p, gen) in live {
-            if !self.sessions.contains_key(&p) {
-                let given = (String::new(), Self::controller_of(cx, p, None));
-                reqs.extend(self.clip.session_up_k2(
-                    cx,
-                    p,
-                    ClipSession {
-                        name: given.0.clone(),
-                        peer_is_controller: given.1,
-                        generation: gen,
-                    },
-                ));
-                self.sessions.insert(
-                    p,
-                    Sess {
-                        gen,
-                        hello: None,
-                        given,
-                    },
-                );
-            }
-            let hello = self.sessions[&p].hello.clone();
-            let ctrl = Self::controller_of(cx, p, hello.as_ref());
-            let role_changed = {
-                let s = self.sessions.get_mut(&p).expect("sess ada");
-                let changed = s.given.1 != ctrl;
-                if changed {
-                    s.given.1 = ctrl;
+            let session = self.sessions.entry(p).or_insert_with(|| {
+                let clip_session = ClipSession {
+                    name: String::new(),
+                    peer_is_controller: Self::controller_of(cx, p, None),
+                    generation: gen,
+                };
+                reqs.extend(self.clip.session_up_k2(cx, p, clip_session.clone()));
+                Sess {
+                    reported_controller: None,
+                    clip_session,
                 }
-                changed
-            };
-            if role_changed {
-                self.cancel_for(cx, Some(p));
-                let name = self.sessions[&p].given.0.clone();
-                let down = self.clip.session_down_k2(cx, p);
-                self.pump(cx, down);
-                reqs.extend(self.clip.session_up_k2(
-                    cx,
-                    p,
-                    ClipSession {
-                        name,
-                        peer_is_controller: ctrl,
-                        generation: gen,
-                    },
-                ));
+            });
+            let ctrl = Self::controller_of(cx, p, session.reported_controller);
+            if session.clip_session.peer_is_controller != ctrl {
+                session.clip_session.peer_is_controller = ctrl;
+                let clip_session = session.clip_session.clone();
+                reqs.extend(self.refresh_clip_session(cx, p, clip_session));
             }
             let mine = cx.perms(p).map(|(m, _)| m).unwrap_or_default();
             self.xfer.session(cx, p, gen, mine, ctrl);
@@ -294,29 +259,28 @@ impl Sharing {
         let Some(s) = self.sessions.get_mut(&peer) else {
             return;
         };
-        s.hello = Some((name.to_owned(), controller));
-        let want = (
-            name.to_owned(),
-            Self::controller_of(cx, peer, s.hello.as_ref()),
-        );
-        if s.given == want {
+        s.reported_controller = Some(controller);
+        let ctrl = Self::controller_of(cx, peer, s.reported_controller);
+        if s.clip_session.name == name && s.clip_session.peer_is_controller == ctrl {
             return;
         }
-        s.given = want.clone();
-        let gen = s.gen;
+        s.clip_session.name = name.to_owned();
+        s.clip_session.peer_is_controller = ctrl;
+        let clip_session = s.clip_session.clone();
+        let reqs = self.refresh_clip_session(cx, peer, clip_session);
+        self.pump(cx, reqs);
+    }
+
+    fn refresh_clip_session(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        peer: DeviceId,
+        clip_session: ClipSession,
+    ) -> Vec<ClipReqK2> {
         self.cancel_for(cx, Some(peer));
         let down = self.clip.session_down_k2(cx, peer);
         self.pump(cx, down);
-        let reqs = self.clip.session_up_k2(
-            cx,
-            peer,
-            ClipSession {
-                name: want.0,
-                peer_is_controller: want.1,
-                generation: gen,
-            },
-        );
-        self.pump(cx, reqs);
+        self.clip.session_up_k2(cx, peer, clip_session)
     }
 
     // ------------------------------------------------------------ jembatan
@@ -738,7 +702,6 @@ impl Sharing {
         let cv = self.clip.view();
         let cur = (views, cv);
         if self.last.as_ref() == Some(&cur) {
-            self.dirty = false;
             return;
         }
         let strip = |v: &[TransferView]| -> Vec<TransferView> {
@@ -758,7 +721,6 @@ impl Sharing {
             .last_emit
             .is_none_or(|t| now.saturating_duration_since(t) >= STATE_EVERY);
         if !(structural || due) {
-            self.dirty = true;
             return;
         }
         let me = MeView {
@@ -783,7 +745,6 @@ impl Sharing {
         st.clipboard = cur.1.clone();
         self.last = Some(cur);
         self.last_emit = Some(now);
-        self.dirty = false;
         cx.emit(EngineEvent::State(st));
     }
 }
@@ -1052,14 +1013,8 @@ impl SharingHooks for Sharing {
 
     fn on_job(&mut self, cx: &mut HookCtx<'_>, job: Box<dyn Any + Send>) {
         self.reconcile(cx);
-        let reqs = match self.clip.on_job_k2(cx, job) {
-            Ok(r) => r,
-            Err(job) => {
-                let _ = self.xfer.on_job(cx, job);
-                Vec::new()
-            }
-        };
-        self.pump(cx, reqs);
+        let _ = self.xfer.on_job(cx, job);
+        self.pump(cx, Vec::new());
         self.publish(cx);
     }
 
@@ -1491,13 +1446,13 @@ mod tests {
             let mut cx = HookCtx::new(&mut h);
             s.tick(&mut cx, Instant::now());
         }
-        assert_eq!(s.sessions[&P].gen, 1);
+        assert_eq!(s.sessions[&P].clip_session.generation, 1);
         h.reconnect(P, 2);
         {
             let mut cx = HookCtx::new(&mut h);
             s.tick(&mut cx, Instant::now());
         }
-        assert_eq!(s.sessions[&P].gen, 2);
+        assert_eq!(s.sessions[&P].clip_session.generation, 2);
         // State parsial pertama diterbitkan sekali dan hanya transfers/clipboard bermakna.
         let states: Vec<_> = h
             .emitted
@@ -1713,19 +1668,11 @@ mod tests {
         let mut h = MockHost::new();
         h.add_peer(P, 1, false);
         let cx = HookCtx::new(&mut h);
-        assert!(!Sharing::controller_of(
-            &cx,
-            P,
-            Some(&(String::new(), true))
-        ));
+        assert!(!Sharing::controller_of(&cx, P, Some(true)));
         h.peers.get_mut(&P).unwrap().perms.control = true;
         let cx = HookCtx::new(&mut h);
         assert!(Sharing::controller_of(&cx, P, None));
-        assert!(Sharing::controller_of(&cx, P, Some(&(String::new(), true))));
-        assert!(!Sharing::controller_of(
-            &cx,
-            P,
-            Some(&(String::new(), false))
-        ));
+        assert!(Sharing::controller_of(&cx, P, Some(true)));
+        assert!(!Sharing::controller_of(&cx, P, Some(false)));
     }
 }

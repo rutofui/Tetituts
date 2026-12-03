@@ -754,6 +754,27 @@ test("snapshot pra-Simpan dengan revisi lebih tinggi dari yang terlihat tidak me
   assert.equal(field(m, "name").value, a);
 });
 
+test("balasan Simpan yang terlambat tidak menimpa snapshot yang lebih baru", async () => {
+  let release;
+  const hold = { settings: new Promise((resolve) => { release = resolve; }) };
+  const m = await open({ ctx: { os: "macos", ipc: updateIpc([], hold) } });
+  m.panel.update({ ...m.raw.state, settings: rawSettings(), settings_rev: 5 });
+  edit(m, "controller", false);
+  edit(m, "name", "Nama disimpan");
+  q(m, '[data-action="save"]').click();
+  edit(m, "name", "Suntingan berikutnya");
+  m.panel.update({
+    ...m.raw.state,
+    settings: { ...rawSettings(), controller: true, name: "Nama disimpan" },
+    settings_rev: 7,
+  });
+  release({ settings_rev: 6 });
+  await tick();
+  assert.equal(field(m, "controller").checked, true);
+  assert.equal(field(m, "name").value, "Suntingan berikutnya");
+  assert.equal(q(m, '[data-role="dirty-note"]').hidden, false);
+});
+
 test("spasi yang sedang diketik di nama tidak dihapus oleh snapshot lain", async () => {
   const m = await open();
   const base = rawSettings().name;

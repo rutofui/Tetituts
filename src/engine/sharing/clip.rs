@@ -12,7 +12,6 @@
 //!   (lihat `FOREIGN_OURS_QUIET`).
 //! - Teks clipboard tidak pernah masuk log/Notice/galat.
 
-use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::PathBuf;
@@ -294,16 +293,17 @@ impl ClipPart {
                     }
                 }
                 Output::ReadLocal { version } => {
+                    let read = cx.clipboard().read();
                     let env = Self::env(cx);
-                    let outs = match cx.clipboard().read() {
-                        Ok(mut read) => {
+                    let outs = match read {
+                        Ok(mut read) if read.token == env.token => {
                             if Some(read.token) == self.local_token {
                                 // Pemantau sudah menerima token ini sebagai salinan pengguna.
                                 read.ours = false;
                             }
                             self.sync().on_local_read(version, read, env)
                         }
-                        Err(_) => self.sync().on_local_read_failed(version, env),
+                        _ => self.sync().on_local_read_failed(version, env),
                     };
                     q.extend(outs);
                 }
@@ -738,16 +738,6 @@ impl ClipPart {
         reqs
     }
 
-    /// `Err(job)` bila bukan job milik bagian clipboard.
-    pub fn on_job_k2(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        job: Box<dyn Any + Send>,
-    ) -> Result<Vec<ClipReqK2>, Box<dyn Any + Send>> {
-        let _ = cx;
-        Err(job)
-    }
-
     // ------------------------------------------------------------ pemantau
 
     pub fn tick_k2(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReqK2> {
@@ -1025,6 +1015,7 @@ mod tests {
     struct TestClipboard {
         inner: MemoryClipboard,
         first_peek_busy: std::cell::Cell<bool>,
+        replace_during_read: std::cell::Cell<bool>,
         read_error: Option<io::ErrorKind>,
         write_busy: bool,
     }
@@ -1046,7 +1037,15 @@ mod tests {
             if let Some(kind) = self.read_error {
                 return Err(kind.into());
             }
-            self.inner.read()
+            let mut read = self.inner.read()?;
+            if self.replace_during_read.replace(false) {
+                let handle = self.inner.handle();
+                handle.external_set_text(SECRET);
+                handle.set_sensitive(true);
+                // Simulasikan isi baru dengan token dan tipe lama dari awal pembacaan.
+                read.content = ClipContent::Text(SECRET.into());
+            }
+            Ok(read)
         }
         fn write_text(&mut self, text: &str, expect: u64) -> Result<u64, ClipWriteError> {
             self.inner.write_text(text, expect)
@@ -1159,6 +1158,7 @@ mod tests {
                 clip: TestClipboard {
                     inner: clip,
                     first_peek_busy: std::cell::Cell::new(first_peek_busy),
+                    replace_during_read: std::cell::Cell::new(false),
                     read_error: None,
                     write_busy: false,
                 },
@@ -1241,6 +1241,28 @@ mod tests {
             .sent_kinds()
             .iter()
             .any(|m| matches!(m, Message::ClipData { text, .. } if text == SECRET)));
+    }
+
+    #[test]
+    fn text_changed_during_read_is_not_sent_under_previous_token() {
+        let mut r = rig(true, FocusView::Local);
+        r.h.external_set_text("salinan awal");
+        r.tick(300);
+        r.host.clip.replace_during_read.set(true);
+        r.msg(HUB, Message::ClipFetch { version: 1 });
+        assert!(!r
+            .sent_kinds()
+            .iter()
+            .any(|m| matches!(m, Message::ClipData { .. })));
+
+        r.h.external_set_text("salinan berikutnya");
+        r.h.set_sensitive(false);
+        r.tick(600);
+        r.msg(HUB, Message::ClipFetch { version: 2 });
+        assert!(matches!(
+            r.sent_kinds().last(),
+            Some(Message::ClipData { version: 2, text }) if text == "salinan berikutnya"
+        ));
     }
 
     #[test]

@@ -3,10 +3,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { UI_DIR, Element, createDocument, mountPanel, setupFake } from "./harness.mjs";
+import { UI_DIR, Element, createDocument, lib, mountPanel, setupFake } from "./harness.mjs";
 
 const connect = await import(pathToFileURL(path.join(UI_DIR, "panels", "connect.js")).href);
-const { parseManual, manualLimitReached, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE, LABEL_UNVERIFIED, LABEL_NOT_BUILT, LABEL_NOT_DONE } = connect;
+const { parseManual, manualLimitReached, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE } = connect;
+const { LABEL_UNVERIFIED, LABEL_NOT_BUILT, LABEL_NOT_DONE, supportFor } = await lib("support");
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const sec = (m, name) => m.root.querySelector(`[data-section="${name}"]`);
@@ -405,9 +406,9 @@ test("matriks nyata: rute IP Windows dan macOS menunggu verifikasi perangkat", a
     assert.equal(txt(sec(m, "tailscale").querySelector('[data-role="support"]')), want, os);
   }
   // Label settings.js (supportFor): drag_native belum dikerjakan tidak menular ke label rute/OS.
-  assert.equal(connect.supportFor(support, { os: "macos", route: "ble" }), LABEL_NOT_BUILT);
-  assert.equal(connect.supportFor(support, { os: "linux_wayland" }), LABEL_NOT_BUILT);
-  assert.equal(connect.supportFor(support, { os: "macos", feature: "drag_native" }), LABEL_NOT_DONE);
+  assert.equal(supportFor(support, { os: "macos", route: "ble" }), LABEL_NOT_BUILT);
+  assert.equal(supportFor(support, { os: "linux_wayland" }), LABEL_NOT_BUILT);
+  assert.equal(supportFor(support, { os: "macos", feature: "drag_native" }), LABEL_NOT_DONE);
 });
 
 // ---- BLE ----

@@ -1,5 +1,7 @@
-import { DEFAULT_PORT, lanDiscovery, localAddressList, localOs, parseManual, sortAddresses } from "./connect.js";
+import { DEFAULT_PORT, lanDiscovery, localAddressList, parseManual, sortAddresses } from "./connect.js";
+import { element } from "../lib/dom.js";
 import { formatChord } from "../lib/keyboard.js";
+import { localOs } from "../lib/support.js";
 
 // Izin yang SAYA berikan (proto::Perms). Setiap label menyebut siapa melakukan apa ke siapa,
 // supaya arah izin tidak tertukar. `n` = nama perangkat lain.
@@ -61,12 +63,7 @@ export function mount(root, ctx) {
   const settle = (map, id, now) => { if (map.has(id) && same(map.get(id), now)) map.delete(id); return map.get(id) ?? now; };
   const drop = (map, id, v) => () => { if (map.get(id) === v) map.delete(id); };
 
-  const el = (tag, attrs = {}, text) => {
-    const e = doc.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
-    if (text !== undefined) e.textContent = text;
-    return e;
-  };
+  const el = element.bind(null, doc);
   const btn = (action, text, onClick, extra = {}) => {
     const b = el("button", { type: "button", "data-action": action, ...extra }, text);
     b.addEventListener("click", onClick);

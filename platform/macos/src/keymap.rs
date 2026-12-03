@@ -103,10 +103,14 @@ pub fn is_modifier(usage: u16) -> bool {
 
 /// Bit modifier `CGEventFlags` untuk himpunan tuts modifier yang tertahan.
 pub fn modifier_flags(held: &BTreeSet<u16>) -> u64 {
+    modifier_flags_for(|usage| held.contains(&usage))
+}
+
+pub(crate) fn modifier_flags_for(is_held: impl Fn(u16) -> bool) -> u64 {
     MODIFIERS
         .into_iter()
         .enumerate()
-        .filter(|(i, _)| held.contains(&(0xe0 + *i as u16)))
+        .filter(|(i, _)| is_held(0xe0 + *i as u16))
         .fold(0, |flags, (_, (group, bit))| flags | group | bit)
 }
 

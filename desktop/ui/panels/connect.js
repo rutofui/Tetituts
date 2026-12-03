@@ -1,55 +1,5 @@
-// ---- Label status dukungan (AppState.support, K-7). Dipakai juga oleh settings.js. ----
-// Taksonomi "Aturan klaim" plan: tidak ada yang diklaim didukung sebelum gerbangnya lulus.
-export const LABEL_UNVERIFIED = "Belum terverifikasi pada perangkat nyata";
-export const LABEL_NOT_BUILT = "Belum pernah dibangun untuk OS ini";
-export const LABEL_NOT_DONE = "Belum tersedia untuk OS ini";
-export const LABEL_NOT_IN_BUILD = "Tidak disertakan di build ini";
-/** Status sel yang ditulis desktop bila fitur Cargo-nya tidak ikut dikompilasi. */
-export const STATUS_NOT_IN_BUILD = "tidak-ada-di-build";
-const STATUS_LABEL = {
-  [STATUS_NOT_IN_BUILD]: LABEL_NOT_IN_BUILD,
-  "belum dikerjakan": LABEL_NOT_DONE,
-  "belum dikompilasi": LABEL_NOT_BUILT,
-  "adaptor-terkompilasi": LABEL_NOT_BUILT,
-};
-const RANK = { [LABEL_UNVERIFIED]: 1, [LABEL_NOT_BUILT]: 2, [LABEL_NOT_DONE]: 3, [LABEL_NOT_IN_BUILD]: 4 };
-
-/** Label satu status sel; null hanya bila gerbangnya lulus ("lulus"). Status tak dikenal = belum terverifikasi. */
-export function supportLabel(status) {
-  if (status === "lulus") return null;
-  return STATUS_LABEL[status] ?? LABEL_UNVERIFIED;
-}
-
-/** Label terburuk di antara sel yang cocok dengan semua kunci `match` ({os, role, feature, route});
- *  tanpa sel cocok = belum terverifikasi. Tanpa `match.feature`, sel `drag_native` (fitur
- *  eksperimental berlabel sendiri, belum dikerjakan di OS mana pun) tidak ikut menentukan label
- *  rute/OS. Sel `tidak-ada-di-build` (rute BLE di build tanpa fitur `ble`) hanya dihitung bila
- *  yang ditanya rute `ble`; fitur lain tetap ada di build lewat rute lain. */
-export function supportFor(support, match) {
-  const cells = (support ?? []).filter(
-    (c) =>
-      Object.entries(match).every(([k, v]) => v == null || c[k] === v) &&
-      (match.feature != null || c.feature !== "drag_native") &&
-      (c.status !== STATUS_NOT_IN_BUILD || match.route === "ble"),
-  );
-  if (cells.length === 0) return LABEL_UNVERIFIED;
-  let worst = null;
-  for (const c of cells) {
-    const l = supportLabel(c.status);
-    if (l && (!worst || RANK[l] > RANK[worst])) worst = l;
-  }
-  return worst;
-}
-
-/** OS lokal dalam kosakata matriks (macos | windows | linux); MeView tidak membawa OS. */
-export function localOs(nav = globalThis.navigator) {
-  const p = `${nav?.userAgentData?.platform ?? ""} ${nav?.platform ?? ""} ${nav?.userAgent ?? ""}`.toLowerCase();
-  if (p.includes("mac")) return "macos";
-  if (p.includes("win")) return "windows";
-  if (p.includes("linux")) return "linux";
-  return null;
-}
-
+import { element } from "../lib/dom.js";
+import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, localOs, supportFor } from "../lib/support.js";
 
 // ---- Validasi alamat: port JS setia dari src/routes.rs (valid_host, RouteTarget::parse_input). ----
 export const DEFAULT_PORT = 24832;
@@ -370,12 +320,7 @@ export function mount(root, ctx) {
   let tsSig = null;
   let bleSig = null;
 
-  function h(tag, attrs = {}, text) {
-    const el = doc.createElement(tag);
-    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
-    if (text !== undefined) el.textContent = text;
-    return el;
-  }
+  const h = element.bind(null, doc);
   const on = (el, type, fn) => { el.addEventListener(type, fn); bound.push([el, type, fn]); };
   const setText = (el, text) => { el.textContent = text ?? ""; el.hidden = !text; };
 
