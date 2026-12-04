@@ -28,7 +28,7 @@ use tetituts::engine::api::{
 
 const MAX_PATHS: usize = 10_000;
 const MAX_ACTIONS: usize = 10_000;
-const NOT_INSTALLED: &str = "Berbagi clipboard/berkas belum tersedia di versi ini.";
+const NOT_INSTALLED: &str = "Clipboard and file sharing are unavailable in this build.";
 
 /// Penjaga keenam perintah berbagi: tanpa kait WS-31, Notice + `belum_tersedia`.
 pub(crate) fn require_sharing(rt: &Rt) -> Result<(), EngineError> {
@@ -55,10 +55,10 @@ pub fn pick_send_files<R: tauri::Runtime>(
         .map(|file| {
             let path = file
                 .into_path()
-                .map_err(|e| invalid(format!("Jalur berkas tidak sah: {e}")))?;
+                .map_err(|e| invalid(format!("Invalid file path: {e}")))?;
             path.into_os_string()
                 .into_string()
-                .map_err(|_| invalid("Nama berkas bukan UTF-8"))
+                .map_err(|_| invalid("The file name must be valid UTF-8."))
         })
         .collect()
 }
@@ -88,7 +88,7 @@ pub fn files_send(
 ) -> Result<Value, EngineError> {
     require_sharing(&rt)?;
     if paths.is_empty() || paths.len() > MAX_PATHS {
-        return Err(invalid(format!("paths: harus 1..={MAX_PATHS} jalur")));
+        return Err(invalid(format!("Select between 1 and {MAX_PATHS} paths.")));
     }
     for p in &paths {
         check_abs_path("paths", p)?;
@@ -126,7 +126,7 @@ fn check_entry(entry: &str) -> Result<(), EngineError> {
         || entry.split(['/', '\\']).any(|c| c == "..");
     if bad {
         return Err(invalid(
-            "actions.entry: kosong, terlalu panjang, atau memuat '..'/NUL",
+            "The entry path is empty, too long, or contains '..' or a NUL character.",
         ));
     }
     Ok(())
@@ -140,7 +140,7 @@ fn check_rename(name: &str) -> Result<(), EngineError> {
         || name.contains(['/', '\\', '\0']);
     if bad {
         return Err(invalid(
-            "actions.name: harus satu nama berkas tanpa pemisah jalur, '.', '..', atau NUL",
+            "Provide one file name without path separators or NUL characters. The names '.' and '..' are reserved.",
         ));
     }
     Ok(())
@@ -154,7 +154,9 @@ pub fn transfer_resolve(
 ) -> Result<(), EngineError> {
     require_sharing(&rt)?;
     if actions.len() > MAX_ACTIONS {
-        return Err(invalid(format!("actions: maksimum {MAX_ACTIONS}")));
+        return Err(invalid(format!(
+            "A maximum of {MAX_ACTIONS} actions is allowed."
+        )));
     }
     for a in &actions {
         check_entry(&a.entry)?;
@@ -188,16 +190,18 @@ const REVEAL_FAILED: &str = "buka_folder_gagal";
 /// ada di folder terbitnya, atau folder itu sendiri. Nama entri dari engine satu komponen
 /// (divalidasi saat terbit), tetap diperiksa agar tidak keluar dari folder.
 fn reveal_target(state: &AppState, offer: [u8; 16]) -> Result<PathBuf, EngineError> {
-    let gone = || EngineError::new(REVEAL_FAILED, "Folder berkas ini tidak ditemukan lagi.");
+    let gone = || EngineError::new(REVEAL_FAILED, "This file's folder could not be found.");
     let t = state
         .transfers
         .iter()
         .find(|t| t.offer == offer)
-        .ok_or_else(|| invalid("offer: transfer tidak ditemukan"))?;
+        .ok_or_else(|| invalid("The transfer could not be found."))?;
     let (TransferDirection::Receive, TransferState::Done { entries }, Some(dir)) =
         (&t.direction, &t.state, &t.saved_dir)
     else {
-        return Err(invalid("offer: bukan transfer masuk berkas yang selesai"));
+        return Err(invalid(
+            "The selected transfer is not a completed incoming file transfer.",
+        ));
     };
     let names: Vec<&str> = entries
         .iter()
@@ -207,7 +211,7 @@ fn reveal_target(state: &AppState, offer: [u8; 16]) -> Result<PathBuf, EngineErr
         })
         .collect();
     if names.is_empty() {
-        return Err(invalid("offer: tidak ada berkas yang tersimpan"));
+        return Err(invalid("No files were saved for this transfer."));
     }
     // Folder terbit harus masih direktori sungguhan (bukan symlink pengganti).
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -235,12 +239,15 @@ pub fn transfer_reveal(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), 
     if cfg!(not(any(target_os = "macos", target_os = "windows"))) {
         return Err(EngineError::new(
             codes::NOT_AVAILABLE,
-            "Menampilkan berkas belum tersedia di sistem ini.",
+            "Showing files in the file manager is unavailable on this system.",
         ));
     }
-    let state = rt
-        .state()
-        .ok_or_else(|| EngineError::new(codes::NOT_AVAILABLE, "engine belum menerbitkan state"))?;
+    let state = rt.state().ok_or_else(|| {
+        EngineError::new(
+            codes::NOT_AVAILABLE,
+            "The engine has not published its state yet.",
+        )
+    })?;
     let target = reveal_target(&state, offer.offer_id())?;
     crate::cmd_state::reveal_path(&target, REVEAL_FAILED)
 }

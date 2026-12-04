@@ -42,7 +42,10 @@ mod backend {
     use super::*;
 
     fn unsupported() -> io::Error {
-        io::Error::new(io::ErrorKind::Unsupported, "ble: OS ini tidak didukung")
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "BLE is unsupported on this operating system",
+        )
     }
 
     pub(crate) struct Central;
@@ -84,7 +87,7 @@ pub const CHAR_RX_UUID: &str = "3d2a50f1-a170-4bd9-a54b-f97417e2b941";
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("ble: {what}: bukan tugas peran ini"),
+        format!("BLE: this role cannot {what}"),
     )
 }
 
@@ -133,7 +136,7 @@ impl BleTransport for BleCentral {
         self.inner.browse(on, found)
     }
     fn advertise(&self, _on: bool, _incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
-        Err(unsupported("advertise (central tidak mengiklankan)"))
+        Err(unsupported("advertise (central role)"))
     }
     fn connect(&self, candidate: &str) -> io::Result<Box<dyn MessagePipe>> {
         self.inner.connect(candidate)
@@ -142,13 +145,13 @@ impl BleTransport for BleCentral {
 
 impl BleTransport for BlePeripheral {
     fn browse(&self, _on: bool, _found: Sender<BleCandidate>) -> io::Result<()> {
-        Err(unsupported("browse (peripheral tidak memindai)"))
+        Err(unsupported("browse (peripheral role)"))
     }
     fn advertise(&self, on: bool, incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
         self.inner.advertise(on, incoming)
     }
     fn connect(&self, _candidate: &str) -> io::Result<Box<dyn MessagePipe>> {
-        Err(unsupported("connect (peripheral tidak menyambung)"))
+        Err(unsupported("connect (peripheral role)"))
     }
 }
 

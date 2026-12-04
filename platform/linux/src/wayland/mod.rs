@@ -1,6 +1,6 @@
 //! Adaptor Wayland (portal InputCapture/RemoteDesktop/Clipboard lewat ashpd, libei lewat reis,
 //! data-control lewat wayland-client). Hanya dengan fitur Cargo `wayland` (bawaan mati).
-//! Diisi WS-72 (status `adaptor-terkompilasi` + `menunggu-gerbang` GF-WL; belum pernah dijalankan
+//! Diisi WS-72 (status `adapter-compiled` + `pending-validation` GF-WL; belum pernah dijalankan
 //! di compositor nyata). Kode ber-API OS digerbangi `cfg(target_os = "linux")`; logika murni
 //! (keymap, mesin keadaan capture, penerjemah inject, uri-list, perakitan monitor) dites di host.
 //! Di luar Linux tiap komponen berperilaku seperti kerangka (caps kosong / `Unsupported`).

@@ -2,7 +2,7 @@
 //!
 //! C1 = protokol data-control latar belakang (`ext_data_control_v1`, cadangan
 //! `zwlr_data_control_manager_v1`), satu utas event pada koneksi Wayland sendiri (`os.rs`, hanya
-//! Linux). Tanpa koneksi Wayland atau tanpa manajer data-control = C3: `caps()` default,
+//! Linux). Tanpa koneksi Wayland atau manajer data-control = C3: `caps()` default,
 //! `change_token()` = 0 konstan, operasi lain `Unsupported`; tidak ada polling/akses latar belakang
 //! di jalur itu. Portal Clipboard (C2) belum didukung.
 //!
@@ -176,7 +176,7 @@ fn files_payload(paths: &[PathBuf], profile: &str) -> io::Result<Payload> {
     if paths.is_empty() || paths.iter().any(|p| !p.is_absolute()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "clipboard: daftar berkas kosong atau berisi jalur relatif",
+            "Clipboard: the file list is empty or contains a relative path",
         ));
     }
     let uris: Vec<String> = paths.iter().map(|p| encode_uri(p)).collect();
@@ -272,7 +272,7 @@ fn read_limited(
         Ok(res) => res,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "clipboard: pemilik seleksi tidak menjawab",
+            "Clipboard: the selection owner did not respond",
         )),
     }
 }
@@ -280,7 +280,7 @@ fn read_limited(
 // ------------------------------------------------------------------ System
 
 pub struct System {
-    /// `None` = C3 (tanpa koneksi Wayland atau tanpa manajer data-control, atau bukan Linux).
+    /// `None` = C3 (tanpa koneksi Wayland atau No data-control manager, atau bukan Linux).
     inner: Option<Box<dyn ClipboardBackend>>,
 }
 
@@ -318,7 +318,7 @@ impl System {
 fn unsupported() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "clipboard wayland: tidak ada manajer data-control (C3)",
+        "Wayland clipboard: no data-control manager (C3)",
     )
 }
 

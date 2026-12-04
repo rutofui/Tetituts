@@ -1,128 +1,127 @@
-# GF-DRAG: drag native lintas layar, per arah
+# GF-DRAG: Native cross-screen drag and drop by direction
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
-## Tujuan
+## Objective
 
-Membuktikan, per arah, drag native: pengguna menahan tombol mouse fisik di pengelola berkas sumber, melintasi tepi ke layar tujuan, dan menjatuhkan berkas ke subfolder pilihan di pengelola berkas tujuan. Dua langkah dibuktikan terpisah (plan asal bagian 5): (1) Tetituts menerima muatan drag dari pengelola berkas sumber saat melintasi tepi; (2) Tetituts memulai drag native di tujuan selama tombol fisik yang sama masih ditahan. Transfer drag terikat ke satu tujuan, satu gesture, dan persetujuan yang masih berlaku. Zona drop (menjatuhkan berkas ke panel Tetituts) BUKAN bagian gerbang ini: ia adalah jalur sementara yang dibuktikan di gerbang OS (sel `drop_zone`) dan tidak menggantikan drag native.
+Verify native drag and drop in each direction. Hold the physical mouse button while dragging files out of the source file manager, cross the edge to the target display, and drop the files into a chosen subfolder in the target file manager. As specified in Section 5 of the original building plan, verify two behaviors separately. Tetituts must receive the drag payload from the source file manager at the edge, then start a native drag on the target while the same physical button is still held. The transfer must stay bound to one target, one gesture, and valid consent. The Tetituts drop zone is covered by each OS's `drop_zone` tests as a temporary workflow.
 
-Syarat rilis (Q-10, jawaban pengguna **(b)**): minimal SATU arah drag native LINTAS OS (asal dan tujuan beda OS) wajib lulus GF-DRAG sebelum rilis ke orang lain. Mac ke Mac saja tidak memenuhi syarat ini. Plan menyatakan terus terang bahwa tanpa itu permintaan "kirim file dengan drag lintas layar" belum dipenuhi.
+Under the user's Q-10 answer (b), at least one direction between different operating systems must pass GF-DRAG before release to other users. Mac-to-Mac results alone leave the cross-screen file drag request incomplete.
 
-## Perangkat dan prasyarat
+## Devices and prerequisites
 
-| Butir | Syarat |
+| Item | Requirement |
 |---|---|
-| Perangkat | Pasangan OS terkait per arah (dua perangkat fisik per arah, mouse fisik di pengendali). Mac ke Mac: 2 Mac. Lintas OS: 1 Mac + 1 PC Windows, dan/atau 1 Mac + 1 PC Linux sesi X11. Wayland: tidak ada (lihat di bawah). |
-| Prasyarat gerbang | Gerbang OS pengendali dan tujuan sudah dijalankan pada build yang sama (kendali dasar, pairing, izin berbagi, folder penerimaan): GF-MAC2 / GF-WIN / GF-X11 yang relevan. |
-| Kode | Drag native berada di balik `experimental.drag_native` (bawaan mati), dinyalakan di KEDUA perangkat. Ketersediaan kode per arah: **Mac ke Mac**: WS-75 (spike, keputusan lanjut) lalu WS-76; bila WS-75 memutuskan berhenti, arah ini `belum dikerjakan`. **Arah dengan Windows atau Linux X11**: WS-79 dan cabang Q-9; pengguna memilih Q-9(a) (kode ditulis di G-5 oleh WS-70/WS-71 hanya bila WS-75 "lanjut"; bila berhenti diperlakukan sebagai Q-9(b), WS-79 tertunda). Sampai kode ada, arah itu `belum dikerjakan` dan gerbang untuk arah itu tidak dijalankan (bukan `lulus`, bukan `gagal`). |
-| Port drag | Port drag (tipe di `src/ports.rs`, bidang `Adapters`) hanya ada bila disetujui lewat prosedur perubahan kontrak setelah WS-75. Tanpa itu, build tidak memuat drag native. |
-| Pengelola berkas | Sumber: Finder (macOS), Explorer (Windows), pengelola berkas X11 yang ditargetkan (mis. Nautilus/Dolphin/Thunar; dicatat). Tujuan: sama. Folder dengan subfolder uji disiapkan (mis. `uji/a`, `uji/b`). |
-| Sesi kedua | SSH/terminal lain ke kedua perangkat untuk `kill` bila tombol atau drag macet. |
-| Git | Hash commit build dicatat. |
+| Devices | Use two physical devices for each OS pair and a physical mouse on the controller. Use two Macs for Mac-to-Mac. For cross-platform testing, use a Mac and a Windows PC or a Mac and a Linux PC in an X11 session, or test both pairs. Wayland has no native direction in this plan. |
+| OS gates | Run the relevant GF-MAC2, GF-WIN, and GF-X11 steps for controller and target on the same build. Verify basic control, pairing, file sharing permissions, and the receive folder. |
+| Implementation | Enable `experimental.drag_native` on both devices. It is disabled by default. Mac-to-Mac depends on the WS-75 feasibility probe and decision to proceed, then WS-76. If WS-75 stops, mark this direction `not-implemented`. For Windows or Linux X11 directions, Q-9(a) assigns implementation to WS-70/WS-71 in G-5 only if WS-75 proceeds. If WS-75 stops, Q-9(b) applies and WS-79 is deferred. Leave any direction with no implementation at `not-implemented` and wait to run its gate. |
+| Drag port | The drag port in `src/ports.rs` (`Adapters` fields) depends on approval through the contract change process after WS-75. The build includes native drag only when this port is available. |
+| File managers | Use Finder on macOS, Explorer on Windows, and the designated X11 file manager, such as Nautilus, Dolphin, or Thunar. Record the choices for both sides. Prepare test subfolders, for example `uji/a` and `uji/b`. |
+| Second session | Keep SSH or another terminal session open to each device so you can `kill` a process if the button or drag gets stuck. |
+| Git | Record the build's commit hash. |
 
-## Langkah 0: bangun dan luncurkan
+## Step 0. Build and launch
 
-Di tiap perangkat peserta, ikuti Langkah 0 runbook OS-nya (GF-MAC2, GF-WIN, GF-X11): bangun aplikasi desktop TANPA `dev-hooks` (build yang akan dirilis), luncurkan lewat jalur peluncuran OS itu, dan pastikan adaptor native terpilih (kemampuan `CONTROL_SOURCE`/`CONTROL_TARGET` terisi; bukan komponen nol atau tiruan; tidak ada `dev-hooks-active.json`). Tambahan khusus GF-DRAG:
+On each device, follow Step 0 of GF-MAC2, GF-WIN, or GF-X11. Build the desktop app without `dev-hooks` as for release, launch using the OS-specific method, and verify that the native adapter reports `CONTROL_SOURCE` and `CONTROL_TARGET`. Check that the adapter is active and that `dev-hooks-active.json` is absent.
 
-1. Nyalakan `experimental.drag_native` di kedua perangkat (letak di UI Pengaturan: menunggu WS-53/WS-76; jangan mengarang nama lain).
-2. Pastikan kemampuan drag native dilaporkan: `DRAG_SOURCE` pada perangkat asal dan `DRAG_TARGET` pada perangkat tujuan (`Hello.caps`; label dukungan di UI; penampil: menunggu WS-40/WS-53). Bila tidak dilaporkan, arah itu tidak punya adaptor drag: catat `belum dikerjakan` dan hentikan untuk arah tersebut.
-3. Catat versi OS dan pengelola berkas kedua sisi.
+1. Enable `experimental.drag_native` on both devices. Its Settings location awaits WS-53/WS-76.
+2. Verify `DRAG_SOURCE` on the source and `DRAG_TARGET` on the target using `Hello.caps` and the UI support labels. WS-40/WS-53 cover the viewer. If these capabilities are absent, mark the direction `not-implemented` and stop testing it.
+3. Record the OS version and file manager on each device.
 
-## Langkah uji
+## Test steps
 
-Jalankan SELURUH blok untuk tiap arah di tabel "Arah". Tiap langkah diulang 10 percobaan; tiap percobaan dicatat berhasil/gagal.
+Run the complete block for each direction. Repeat each step 10 times and record the outcome of each trial.
 
-- **GF-DRAG.1 Muatan drag diterima (langkah 1).** Di pengelola berkas sumber, pilih berkas (satu, beberapa, folder bertingkat, nama Unicode), tahan tombol kiri mouse fisik, seret ke tepi tata letak menuju tujuan. Hasil: daftar berkas muatan terbaca oleh Tetituts tanpa mengganggu drag di sumber; pindah fokus ke tujuan baru dilakukan melalui pengecualian drag berkas yang dikenali (bukan menunggu tombol dilepas); drag yang BUKAN berkas (teks, tautan) tidak memicu transfer berkas.
-- **GF-DRAG.2 Drag native dimulai di tujuan (langkah 2).** Tombol fisik masih ditahan: kursor tujuan menunjukkan drag berkas (ikon/jejak drag OS) saat bergerak di layar tujuan; sumber drag di tujuan dimulai dari event sintetis dalam satu gesture berkelanjutan sampai dijatuhkan (kasus lintas mesin; inilah yang diuji spike WS-75 langkah 3 di satu Mac dan kini diuji lintas mesin).
-- **GF-DRAG.3 Drop di subfolder pilihan.** Lepaskan tombol di atas subfolder `uji/a` di pengelola berkas tujuan lalu di `uji/b`. Hasil: berkas muncul PERSIS di subfolder itu (bukan di folder penerimaan Tetituts atau tempat lain); isinya identik (SHA-256 sumber = tujuan); nama dan struktur folder utuh; sumber tetap utuh (tidak berpindah/terhapus, tidak berubah); konflik nama ditangani oleh pengelola berkas tujuan (dicatat perilakunya).
-- **GF-DRAG.4 Escape.** Tekan Escape di tengah perpindahan (sebelum dan sesudah melintasi tepi). Hasil: drag dibatalkan tanpa sisa: tidak ada berkas di tujuan (termasuk file promise/sementara), sumber utuh, tombol dan keadaan drag lepas di kedua sisi, kendali kembali normal.
-- **GF-DRAG.5 Tombol dilepas di tengah.** Lepaskan tombol saat kursor masih di antara/di layar sumber atau di area non-drop: tidak ada transfer yang diterbitkan ke tempat salah; drag dibatalkan bersih.
-- **GF-DRAG.6 Putus koneksi sebelum drop.** Putus jaringan (matikan Wi-Fi/cabut kabel) dan/atau bunuh proses salah satu sisi saat drag berlangsung: drag dibatalkan, tidak ada berkas parsial, tidak ada drag/tombol tersangkut, kendali pulih dan tombol dilepas dengan waktu terukur + 200 ms <= 2 detik menurut AP ([README.md](README.md), "Aturan ukur pelepasan"; acuan = saat jaringan diputus atau proses dibunuh); ulangi untuk pengendali dan tujuan.
-- **GF-DRAG.7 Persetujuan dan ikatan.** (a) Cabut izin berbagi file saat drag: batal bersih. (b) Ganti tujuan di tengah drag atau mulai gesture kedua saat transfer drag pertama berjalan: transfer terikat ke satu tujuan dan satu gesture (gesture lain tidak membuat transfer ganda). (c) Peer tak dipercaya/dicabut: tidak ada drag. (d) Berkas besar (mis. 1 GiB): drop menyelesaikan transfer terverifikasi sebelum file promise/berkas dipenuhi; input tetap responsif.
-- **GF-DRAG.8 Pemulihan input.** Setelah tiap skenario batal/gagal: tidak ada tuts/tombol tersangkut; pelepasan menurut AP (waktu terukur + 200 ms <= 2 detik); `experimental.drag_native` dimatikan lalu kembali ke perilaku tanpa drag (tahan = perpindahan menunggu dilepas) berjalan tanpa restart atau dicatat bila butuh restart.
+- **GF-DRAG.1. Receive the drag payload (step 1).** In the source file manager, select one or more files, a nested folder, and an item with a Unicode name across the trials. Hold the physical left mouse button and drag to the layout edge toward the target. Tetituts must read the source file list while the source drag continues. The recognized file drag should allow the focus switch with the button held. Text and links must not start a file transfer.
+- **GF-DRAG.2. Start native drag on the target (step 2).** Keep holding the same physical button. Verify that the target cursor displays the OS file drag icon or image as it moves. On the target, the drag begins with a synthetic event and continues as one gesture until drop. WS-75 Step 3 probed this behavior on one Mac. This run verifies it across devices.
+- **GF-DRAG.3. Drop into the chosen subfolder.** Release over `uji/a` in the target file manager and then repeat for `uji/b`. Confirm that files appear in the chosen subfolder. Verify matching source and destination SHA-256, file names, and directory structure. The source must remain in place and intact. Record how the target file manager handles naming conflicts.
+- **GF-DRAG.4. Escape.** Press Escape during a drag, both before and after crossing the edge. The drag must cancel cleanly, with no destination files, file promises, or temporary files left behind. The source remains intact, mouse buttons and drag state clear on both sides, and normal control returns.
+- **GF-DRAG.5. Release before reaching a drop target.** Release the mouse button at the boundary, on the source display, or over a non-drop area. The drag must cancel cleanly without delivering the transfer to an unintended location.
+- **GF-DRAG.6. Disconnect before dropping.** Disable Wi-Fi, disconnect Ethernet, or terminate a process during the drag. Test the controller and the target separately. The drag must cancel without partial files, stuck drags, or stuck buttons. Control must recover and buttons must release within measured time + 200 ms ≤ 2 seconds under AP. Use the instant of disconnection or process termination as the reference. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- **GF-DRAG.7. Consent and binding.** (a) Revoke file sharing permission during a drag and confirm clean cancellation. (b) Change the target during a drag or begin a second gesture while the first drag transfer is still running. The original transfer must remain bound to one target and one gesture, and the additional gesture must not duplicate the transfer. (c) Repeat with an untrusted or revoked peer and confirm that no drag starts. (d) For a large file such as 1 GiB, the drop must complete the verified transfer before fulfilling the file promise or file, and input must remain responsive.
+- **GF-DRAG.8. Input recovery.** After each cancellation or failure, check for zero stuck keys and buttons. Release must meet measured time + 200 ms ≤ 2 seconds under AP. Disable `experimental.drag_native` and confirm that crossing the edge while holding a button again waits for release. Verify that this works without a restart, or record that one is required.
 
-## Arah
+## Directions
 
-Asal/tujuan = OS pengendali/OS tujuan. ID Tabel B = `X-DRAG-<asal>-<tujuan>` dengan asal/tujuan dalam {macos, windows, linux}. Di matriks tiap arah punya Status kode dan Status gerbang (matriks, "Format kolom status"); awal: Status kode `belum dikerjakan` untuk SEMUA arah (belum ada kode drag native di arah mana pun; macOS hanya kerangka `platform/macos/src/drag.rs:47` "belum diimplementasikan"), Status gerbang `menunggu-gerbang`.
+Each Table B ID follows `X-DRAG-<source>-<target>`, with source and target taken from `macos`, `windows`, and `linux`. The source OS acts as the controller. Each direction starts with Code status `not-implemented` and Gate status `pending-validation`. The macOS adapter currently has a stub in `platform/macos/src/drag.rs:47`. [Status column formats](../matriks-kemampuan.md#status-column-formats)
 
-| Arah (ID) | Pengelola berkas sumber -> tujuan | Bergantung pada | Status kode awal |
+| Direction (ID) | File managers (source → target) | Dependency | Initial code status |
 |---|---|---|---|
-| `X-DRAG-macos-macos` | Finder -> Finder | WS-75 (keputusan lanjut), WS-76 | `belum dikerjakan` (kerangka `drag.rs:47`) |
-| `X-DRAG-macos-windows` | Finder -> Explorer | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |
-| `X-DRAG-windows-macos` | Explorer -> Finder | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |
-| `X-DRAG-macos-linux` | Finder -> pengelola berkas X11 | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |
-| `X-DRAG-linux-macos` | pengelola berkas X11 -> Finder | WS-79 / Q-9(a), WS-75 lanjut | `belum dikerjakan` |
-| `X-DRAG-windows-linux` | Explorer -> pengelola berkas X11 | WS-79 / Q-9(a) | `belum dikerjakan` |
-| `X-DRAG-linux-windows` | pengelola berkas X11 -> Explorer | WS-79 / Q-9(a) | `belum dikerjakan` |
-| `X-DRAG-windows-windows` | Explorer -> Explorer | tidak dijadwalkan plan | `belum dikerjakan` |
-| `X-DRAG-linux-linux` | X11 -> X11 | tidak dijadwalkan plan | `belum dikerjakan` |
+| `X-DRAG-macos-macos` | Finder → Finder | WS-75 decision to proceed, then WS-76 | `not-implemented` (stub in `drag.rs:47`) |
+| `X-DRAG-macos-windows` | Finder → Explorer | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |
+| `X-DRAG-windows-macos` | Explorer → Finder | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |
+| `X-DRAG-macos-linux` | Finder → X11 file manager | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |
+| `X-DRAG-linux-macos` | X11 file manager → Finder | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |
+| `X-DRAG-windows-linux` | Explorer → X11 file manager | WS-79 and Q-9(a) | `not-implemented` |
+| `X-DRAG-linux-windows` | X11 file manager → Explorer | WS-79 and Q-9(a) | `not-implemented` |
+| `X-DRAG-windows-windows` | Explorer → Explorer | Unscheduled in the building plan | `not-implemented` |
+| `X-DRAG-linux-linux` | X11 → X11 | Unscheduled in the building plan | `not-implemented` |
 
-Wayland (GNOME/KDE) sebagai asal atau tujuan: di luar lingkup plan ("TIDAK termasuk" butir 8; tidak ada jalur yang didukung bagi aplikasi pihak ketiga). Tidak ada ID arah untuk Wayland; jalurnya zona drop (`GF-WL`, sel `linux_wayland/both/drop_zone/lan`). Arah sesama OS yang tidak dijadwalkan hanya dijalankan bila kodenya ada dan perangkatnya tersedia; tidak menjadi syarat rilis Q-10, tetapi TETAP termasuk himpunan arah OS-nya untuk aturan sel (lihat "Sel matriks yang ditutup"), jadi selama belum `lulus` arah itu menahan sel `drag_native` OS tersebut.
+Item 8 of the plan excludes Wayland (GNOME and KDE) as either source or target because it has no supported third-party app path. There is no Wayland direction ID. Verify its drop zone through GF-WL and `linux_wayland/both/drop_zone/lan`. Run unscheduled same-OS directions when an implementation and devices are available. They do not satisfy the cross-OS requirement in Q-10, but each still counts toward that OS's `drag_native` grid cell and the cell stays pending until it passes.
 
-Urutan yang disarankan: `X-DRAG-macos-macos` dulu (paling dekat dengan kode yang ada); lalu minimal satu arah lintas OS untuk memenuhi Q-10(b). Bila WS-75 memutuskan berhenti dan Q-9 diperlakukan (b), tidak ada arah lintas OS yang punya kode: Q-10(b) tidak dapat dipenuhi sampai WS-79 menghasilkan kode untuk satu arah; ini keadaan yang dicatat, bukan kegagalan gerbang.
+The proposed order is `X-DRAG-macos-macos` first, then at least one cross-OS direction for Q-10(b). If WS-75 stops and Q-9(b) applies, report Q-10(b) as pending until WS-79 implements at least one cross-OS direction. A direction that cannot run receives no gate result.
 
-## Nilai yang dicatat
+## Measurements to record
 
-| Nilai | Satuan/format | Langkah |
+| Measurement | Units or format | Step |
 |---|---|---|
-| Hash commit; OS+versi dan pengelola berkas kedua sisi; arah (ID) | teks | 0 |
-| `DRAG_SOURCE`/`DRAG_TARGET` yang dilaporkan | daftar | 0 |
-| Percobaan langkah 1 berhasil dari 10 | bilangan/10 | 1 |
-| Percobaan langkah 2-3 (drag native dimulai, drop di subfolder benar) berhasil dari 10 | bilangan/10 | 2, 3 |
-| Berkas salah tempat, sumber berubah/terhapus, sisa parsial | bilangan (target 0) | 3, 4, 5, 6 |
-| Escape: sisa di tujuan, drag tersangkut | bilangan (target 0) | 4 |
-| Putus koneksi: sisa, tombol tersangkut, waktu pulih | bilangan, detik | 6 |
-| Hash SHA-256 sumber vs tujuan | hex | 3, 7 |
-| Perilaku konflik nama di pengelola berkas tujuan | teks | 3 |
-| Batas OS/pengelola berkas yang ditemukan | teks | semua |
+| Commit hash, OS and version, source and target file managers, and direction ID | Text | 0 |
+| Reported `DRAG_SOURCE` and `DRAG_TARGET` capabilities | List | 0 |
+| Successful payload reads out of 10 | Count/10 | 1 |
+| Successful native drag starts and drops into the correct subfolder out of 10 | Count/10 | 2, 3 |
+| Misplaced files, changed or deleted sources, and partial files | Count, target 0 | 3, 4, 5, 6 |
+| Files left behind and stuck drags after Escape | Count, target 0 | 4 |
+| Leftover files, stuck buttons, and recovery time after disconnection | Count and seconds | 6 |
+| Source and destination SHA-256 | Hex | 3, 7 |
+| Naming conflict behavior in the target file manager | Text | 3 |
+| Observed OS and file manager limits | Text | All |
 
-## Kriteria lulus
+## Pass criteria
 
-Per arah (ID), arah itu `lulus` hanya bila semuanya berikut terpenuhi:
-- Langkah 0 terpenuhi (build tanpa kait, adaptor native terpilih, `DRAG_SOURCE`/`DRAG_TARGET` dilaporkan).
-- GF-DRAG.1: muatan terbaca pada >= 9 dari 10 percobaan (ambang yang sama dengan spike WS-75; plan asal bagian 8 tidak menetapkan angka lain).
-- GF-DRAG.2-3: drag native dimulai di tujuan dan berkas muncul di subfolder pilihan dengan hash identik pada >= 9 dari 10 percobaan; sumber utuh pada 10 dari 10.
-- Nol berkas di tempat yang salah, nol sisa parsial, nol drag/tombol tersangkut pada seluruh percobaan GF-DRAG.3 sampai .8; Escape membatalkan tanpa sisa pada 10 dari 10; putus koneksi membatalkan bersih dan pelepasan menurut AP (terukur + 200 ms <= 2 detik).
-- Transfer terikat ke satu tujuan, satu gesture, dan persetujuan yang masih berlaku (GF-DRAG.7).
-- Arah yang tidak punya kode atau perangkat dicatat `belum dikerjakan`; arah yang terbukti tidak mungkin karena batas OS dicatat `gagal` dengan catatan "batas OS: …" beserta buktinya (di matriks: Status gerbang tetap `menunggu-gerbang`, batas ditulis di Bukti); keduanya bukan `lulus` dan keduanya menahan sel. Tes yang melewati dirinya dan spike satu Mac (WS-75, L-18) bukan bukti GF-DRAG.
-- Syarat rilis Q-10(b): terpenuhi hanya bila SETIDAKNYA SATU arah dengan asal dan tujuan beda OS berstatus `lulus`.
+- Step 0 passes with a build without test hooks, a verified native adapter, and reported `DRAG_SOURCE` and `DRAG_TARGET`.
+- GF-DRAG.1 reads the payload in at least 9 of 10 trials. This threshold matches WS-75. Section 8 of the original plan specifies no additional numeric target.
+- GF-DRAG.2–.3 starts native drag and drops into the selected subfolder with a matching hash in at least 9 of 10 trials. The source stays intact in all 10.
+- GF-DRAG.3–.8 leave zero misplaced or partial files, stuck drags, and stuck buttons. Escape cancels cleanly in all 10 trials. Disconnection cancels cleanly and release meets measured time + 200 ms ≤ 2 seconds under AP.
+- GF-DRAG.7 binds the transfer to one target, one gesture, and currently valid consent.
+- Mark a direction without code or equipment `not-implemented`. Mark a proven OS limitation `failed` with an “OS limit:” note and supporting evidence. Both conditions leave the grid cell `pending-validation` and require evidence. Skipped tests and the single-Mac WS-75/L-18 probe cannot pass this gate.
+- Q-10(b) requires at least one passing direction between different operating systems.
 
-## Sel matriks yang ditutup
+## Matrix cells covered
 
-Rujuk `docs/matriks-kemampuan.md`, Aturan 3e. Aturan sel (satu aturan, identik dengan matriks Aturan 3e): himpunan arah sebuah OS = SEMUA baris tabel "Arah" GF-DRAG yang memuat OS itu sebagai asal atau tujuan, termasuk arah yang `belum dikerjakan` dan arah yang tidak dijadwalkan plan (`macos`: 5 arah; `windows`: 5 arah; `linux`: 5 arah). Sel `<os>/both/drag_native/lan` naik hanya bila setiap arah dalam himpunan itu berstatus `lulus` di lembar hasil GF-DRAG ber-"Rute: lan" (dan GF-LAN lulus dengan OS itu peserta). Arah yang tidak `lulus` (termasuk `belum dikerjakan` atau `gagal` karena batas OS) ditulis di kolom Bukti sel dan menahan sel. `X-DRAG-*` dan lembar GF-DRAG biasa hanya menutup sel `…/drag_native/lan`; sel `…/drag_native/tailscale` dan `…/ble` hanya naik bila blok GF-DRAG diulang di rute itu dengan lembar hasil terpisah (Rute: tailscale/ble) dan aturan yang sama terpenuhi di rute itu. Sel `linux_wayland/both/drag_native/*` tidak dapat ditutup (plan TIDAK termasuk butir 8).
+Under capability matrix rule 3e, each OS requires a pass in every direction that lists it as source or target, including unimplemented and unscheduled directions (five directions each for macOS, Windows, and Linux). Advance `<os>/both/drag_native/lan` only when the GF-DRAG results for all five directions are marked `passed` with `Route: lan` and GF-LAN passes with that OS participating. Record any result other than `passed`, including unimplemented directions and OS limitations, in Evidence and leave the cell pending. Tailscale and BLE require separate GF-DRAG results sheets with the same pass criteria applied on each route. The plan excludes Wayland under item 8. [Capability matrix rules](../matriks-kemampuan.md#rules)
 
-| Sel grid | Ditutup oleh |
+| Grid cell | Required passing directions |
 |---|---|
-| `macos/both/drag_native/lan` | 5 arah, semua harus `lulus`: `X-DRAG-macos-macos`, `X-DRAG-macos-windows`, `X-DRAG-windows-macos`, `X-DRAG-macos-linux`, `X-DRAG-linux-macos` |
-| `windows/both/drag_native/lan` | 5 arah, semua harus `lulus`: `X-DRAG-windows-windows`, `X-DRAG-windows-macos`, `X-DRAG-macos-windows`, `X-DRAG-windows-linux`, `X-DRAG-linux-windows` |
-| `linux/both/drag_native/lan` | 5 arah, semua harus `lulus`: `X-DRAG-linux-linux`, `X-DRAG-linux-macos`, `X-DRAG-macos-linux`, `X-DRAG-linux-windows`, `X-DRAG-windows-linux` |
-| `linux_wayland/both/drag_native/*` | TIDAK dapat ditutup: plan TIDAK termasuk butir 8 |
+| `macos/both/drag_native/lan` | `X-DRAG-macos-macos`, `X-DRAG-macos-windows`, `X-DRAG-windows-macos`, `X-DRAG-macos-linux`, `X-DRAG-linux-macos` |
+| `windows/both/drag_native/lan` | `X-DRAG-windows-windows`, `X-DRAG-windows-macos`, `X-DRAG-macos-windows`, `X-DRAG-windows-linux`, `X-DRAG-linux-windows` |
+| `linux/both/drag_native/lan` | `X-DRAG-linux-linux`, `X-DRAG-linux-macos`, `X-DRAG-macos-linux`, `X-DRAG-linux-windows`, `X-DRAG-windows-linux` |
+| `linux_wayland/both/drag_native/*` | Outside the scope of item 8 of the plan |
 
-Butir Tabel B: `X-DRAG-<asal>-<tujuan>` untuk tiap arah (lihat tabel "Arah"; Wayland tidak punya arah). Status `X-DRAG-*` dinilai dari lembar ber-"Rute: lan"; lembar di rute lain hanya dipakai untuk sel `…/drag_native/tailscale` dan `…/ble`.
+Table B has one `X-DRAG-<source>-<target>` item for each listed direction. Use LAN results for Table B. Tailscale and BLE sheets apply only to cells on their respective routes.
 
-## Bila gagal
+## If a test fails
 
-Catat arah (ID), langkah dan nomor percobaan, OS+versi dan pengelola berkas kedua sisi, hash build, log aplikasi (tanpa nama berkas pribadi), rekaman layar, dan keadaan akhir (berkas di mana, sumber utuh atau tidak, tombol tersangkut atau tidak). Butir arah menjadi `gagal`; Status gerbang sel dan baris terkait tetap `menunggu-gerbang` dengan kolom Bukti berisi "GF gagal <tanggal>, lembar hasil"; tidak ada klaim parsial. Kegagalan yang merusak/menghapus berkas sumber atau meninggalkan tombol/tuts tersangkut adalah P1. Bila kegagalan berasal dari batas OS yang terbukti (mis. tidak ada jalur resmi), arah tetap `gagal` dengan catatan "batas OS: …" dan buktinya (tidak ada status "tidak didukung"); zona drop tetap menjadi jalur arah itu, dan dampaknya pada Q-10 dilaporkan ke pengguna (jika tidak ada satu pun arah lintas OS yang lulus, permintaan drag lintas layar belum dipenuhi).
+Record the direction ID, step and trial, build hash, both OS versions and file managers, application logs without private file names, video, and the final state. Include file locations, source integrity, and any stuck buttons. Mark the direction `failed` and leave the affected matrix cell and row `pending-validation`. In Evidence, add “GF failed <date>” and the results sheet. File a P1 for deleted or damaged sources or keys or buttons left stuck. Document any confirmed OS limitation, such as an unavailable official API, with an “OS limit:” note and supporting evidence. The drop zone remains available for that direction. Report the effect on Q-10 to the user. When all cross-OS directions are pending or failed, the requirement for cross-screen file drag remains open.
 
-## Lembar hasil
+## Results sheet
 
 ```
-GF-DRAG hasil (satu blok per arah)
-Tanggal:                 Penguji:
+GF-DRAG results (one block per direction)
+Date:                    Tester:
 Commit (git rev-parse HEAD):
-Arah (ID): X-DRAG-<asal>-<tujuan>
-Perangkat asal: OS+versi / pengelola berkas / build:
-Perangkat tujuan: OS+versi / pengelola berkas / build:
-Rute: lan | tailscale | ble (satu lembar per rute; X-DRAG-* hanya dari lembar lan)   Jaringan:
-Langkah 0:  tanpa dev-hooks [ ]  experimental.drag_native aktif kedua sisi [ ]  DRAG_SOURCE/DRAG_TARGET dilaporkan [ ]
-Hasil per langkah (lulus | gagal | terblokir-manusia (H-n) | belum dikerjakan):
- .1 (__/10)  .2+.3 (__/10)  .4 (__/10)  .5  .6 (asal/tujuan)  .7(a-d)  .8
-Berkas salah tempat / sisa parsial / sumber berubah / tersangkut: 
-Hash SHA-256 sumber vs tujuan:
-Bukti/log (jalur berkas, rekaman):
-Butir Tabel B: X-DRAG-<asal>-<tujuan> = ___
-Q-10(b): arah lintas OS yang lulus = ___ (ya/tidak)
-Sel grid terkait = lulus-gerbang | menunggu-gerbang (lulus-gerbang hanya bila SEMUA arah himpunan OS itu lulus di rute ini dan gerbang rute lulus)
-Waktu pelepasan .6/.8 per percobaan (AP; mentah / +200 ms):
-Catatan/batas:
+Direction (ID): X-DRAG-<source>-<target>
+Source device: OS/version / file manager / build:
+Target device: OS/version / file manager / build:
+Route: lan | tailscale | ble (one sheet per route; use only the LAN sheet for X-DRAG-*)   Network:
+Step 0:  no dev-hooks [ ]  experimental.drag_native enabled on both devices [ ]  DRAG_SOURCE/DRAG_TARGET reported [ ]
+Result per step (passed | failed | blocked-on-manual-step (H-n) | not-implemented):
+ .1 (__/10)  .2+.3 (__/10)  .4 (__/10)  .5  .6 (source/target)  .7(a-d)  .8
+Misplaced files / partial files left behind / source changed / stuck input:
+SHA-256 of source and received files:
+Evidence and logs (file paths, recordings):
+Table B item: X-DRAG-<source>-<target> = ___
+Q-10(b): Cross-OS directions that passed = ___ (yes/no)
+Related grid cells: validation-passed | pending-validation (requires a pass in every direction for this OS set on this route, plus a pass for the route gate)
+Release time for .6/.8 by trial (AP; raw / +200 ms):
+Notes or limits:
 ```

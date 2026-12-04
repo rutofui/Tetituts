@@ -12,7 +12,7 @@ fn main() -> std::io::Result<()> {
     let central = BleCentral::new()?;
     let peripheral = BlePeripheral::new()?;
     println!(
-        "manager dibuat; status awal: central={} peripheral={}",
+        "Managers created. Initial state: central={} peripheral={}",
         central.adapter_state(),
         peripheral.adapter_state()
     );
@@ -20,13 +20,15 @@ fn main() -> std::io::Result<()> {
     let (itx, irx) = channel();
     println!("advertise(true) ...");
     match peripheral.advertise(true, itx) {
-        Ok(()) => println!("mengiklan 5 detik (cari 'Tetituts' dari perangkat lain / nRF Connect)"),
-        Err(e) => println!("advertise gagal: {} ({:?})", e, e.kind()),
+        Ok(()) => println!(
+            "Advertising for 5 seconds. Look for Tetituts from another device or nRF Connect."
+        ),
+        Err(e) => println!("Advertising failed: {} ({:?})", e, e.kind()),
     }
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(5) {
         if let Ok(pipe) = irx.recv_timeout(Duration::from_millis(200)) {
-            println!("central masuk, mtu={}", pipe.mtu());
+            println!("Central connected, MTU={}", pipe.mtu());
         }
     }
     peripheral.advertise(false, channel().0)?;
@@ -34,21 +36,21 @@ fn main() -> std::io::Result<()> {
 
     let (ftx, frx) = channel();
     match central.browse(true, ftx) {
-        Ok(()) => println!("scan 5 detik ..."),
-        Err(e) => println!("browse gagal: {} ({:?})", e, e.kind()),
+        Ok(()) => println!("Scanning for 5 seconds…"),
+        Err(e) => println!("Browsing failed: {} ({:?})", e, e.kind()),
     }
     let t = Instant::now();
     while t.elapsed() < Duration::from_secs(5) {
         if let Ok(c) = frx.recv_timeout(Duration::from_millis(200)) {
-            println!("kandidat: id={} nama={:?} rssi={:?}", c.id, c.name, c.rssi);
+            println!("Candidate: ID={} name={:?} RSSI={:?}", c.id, c.name, c.rssi);
         }
     }
     central.browse(false, channel().0)?;
-    println!("selesai; status: {}", central.adapter_state());
+    println!("Finished. Status: {}", central.adapter_state());
     Ok(())
 }
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("ble_smoke hanya untuk macOS");
+    eprintln!("ble_smoke runs only on macOS");
 }

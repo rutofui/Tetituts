@@ -185,7 +185,7 @@ mod zero {
     fn unsupported(what: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("{what}: tidak tersedia (komponen nol)"),
+            format!("{what}: unavailable (null component)"),
         )
     }
 

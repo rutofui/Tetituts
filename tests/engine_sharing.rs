@@ -945,10 +945,7 @@ fn file_above_the_route_limit_is_refused_with_a_notice_and_small_ones_still_flow
     });
     assert_eq!(code, "file_too_large", "{message}");
     // Loopback = rute cepat: pesan kelas rute lambat ("rute IP", transfer_mgr.rs) tidak berlaku.
-    assert!(
-        message.contains("melebihi batas ukuran berkas"),
-        "{message}"
-    );
+    assert!(message.contains("exceeds the file size limit"), "{message}");
     if let Ok(Reply::Offer { offer }) = res {
         // Bila tawaran sempat terbit, ia harus berakhir tanpa Done.
         let t = wait_transfer(&r.a, offer, "ditolak", |t| is_final(&t.state));

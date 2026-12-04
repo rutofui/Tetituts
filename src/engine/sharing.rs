@@ -214,11 +214,14 @@ impl Sharing {
                         Owner::Received(_) => false,
                     };
                 if copy_changed {
-                    Some((offer, "salinan sumber berubah"))
+                    Some((offer, "The source clipboard content changed"))
                 } else if !valid {
-                    Some((offer, "sesi atau izin berkas berubah"))
+                    Some((offer, "The session or file permissions changed"))
                 } else if r.preparing_expired(cx.now()) {
-                    Some((offer, "persiapan berkas tak teramati hingga batas waktu"))
+                    Some((
+                        offer,
+                        "File preparation stopped reporting progress before the timeout",
+                    ))
                 } else {
                     None
                 }
@@ -322,7 +325,7 @@ impl Sharing {
             .map(|(o, _)| *o)
             .collect();
         for o in offers {
-            let reqs = self.abort(cx, o, "sesi clipboard dibatalkan");
+            let reqs = self.abort(cx, o, "Clipboard session canceled");
             self.pump(cx, reqs);
         }
     }
@@ -387,13 +390,15 @@ impl Sharing {
             endpoint(job.source, job.source_generation),
             endpoint(job.dst, job.dst_generation),
         ) else {
-            return self.clip.fail_start(cx, job.id, "sesi telah berubah");
+            return self.clip.fail_start(cx, job.id, "The session changed");
         };
         if self.files.contains_key(&offer)
             || !self.xfer.available(offer)
             || !self.xfer.reserve_clipboard_slot(offer)
         {
-            return self.clip.fail_start(cx, job.id, "slot transfer penuh");
+            return self
+                .clip
+                .fail_start(cx, job.id, "All transfer slots are in use");
         }
         self.files
             .insert(offer, Reservation::new(Owner::Job(job), src, dst, cx.now()));
@@ -409,7 +414,7 @@ impl Sharing {
             return vec![];
         };
         if dst.is_some() && r.outgoing_version.is_none() {
-            return self.abort(cx, offer, "tawaran clipboard gagal dikirim");
+            return self.abort(cx, offer, "Could not send the clipboard offer");
         }
         let dest = dst.map_or(self.me, |l| l.0);
         let ok = if let Some((source, _)) = src {
@@ -430,7 +435,7 @@ impl Sharing {
             self.files.get_mut(&offer).unwrap().source_notified = true;
             vec![]
         } else {
-            self.abort(cx, offer, "gagal memulai transfer")
+            self.abort(cx, offer, "Could not start the transfer")
         }
     }
 
@@ -462,7 +467,7 @@ impl Sharing {
                     if v == version && d == destination {
                         return vec![];
                     }
-                    return self.abort(cx, offer, "permintaan bertentangan");
+                    return self.abort(cx, offer, "The requests conflict");
                 }
             }
         }
@@ -520,7 +525,7 @@ impl Sharing {
                                 .flatten()
                                 .any(|l| peer == Endpoint::Peer(l.0))
                         }) {
-                            queue.extend(self.abort(cx, offer, "transfer clipboard dibatalkan"));
+                            queue.extend(self.abort(cx, offer, "Clipboard transfer canceled"));
                         }
                     }
                     ClipReqK2::RequestFilesReady(key, paths) => {
@@ -542,7 +547,11 @@ impl Sharing {
                                         Purpose::Clipboard,
                                     ))
                             {
-                                queue.extend(self.abort(cx, key.offer, "gagal memulai transfer"));
+                                queue.extend(self.abort(
+                                    cx,
+                                    key.offer,
+                                    "Could not start the transfer",
+                                ));
                             }
                         }
                     }
@@ -605,7 +614,7 @@ impl Sharing {
                                 .flatten()
                                 .any(|l| l.0 == from)
                         }) {
-                            queue.extend(self.abort(cx, offer, "transfer berkas gagal"));
+                            queue.extend(self.abort(cx, offer, "File transfer failed"));
                         }
                     }
                 }
@@ -667,7 +676,8 @@ impl Sharing {
                 );
                 r.sent = Some((counts, now));
                 if sent.is_err() {
-                    let reqs = self.abort(cx, offer, "gagal mengirim progres persiapan");
+                    let reqs =
+                        self.abort(cx, offer, "Could not send the file preparation progress");
                     self.pump(cx, reqs);
                 }
             }
@@ -769,9 +779,11 @@ impl SharingHooks for Sharing {
                     })
                     .map(|(o, r)| (*o, r.transfer_done));
                 match offer {
-                    Some((offer, _)) if !applied => {
-                        reqs.extend(self.abort(cx, offer, "tujuan menolak tawaran clipboard"))
-                    }
+                    Some((offer, _)) if !applied => reqs.extend(self.abort(
+                        cx,
+                        offer,
+                        "The destination declined the clipboard offer",
+                    )),
                     Some((_, false)) => return,
                     Some((offer, true)) => {
                         self.retire(cx, offer);
@@ -816,7 +828,7 @@ impl SharingHooks for Sharing {
                                 key,
                                 Endpoint::Peer(peer),
                                 leg.1,
-                                Err("slot transfer penuh"),
+                                Err("All transfer slots are in use"),
                             );
                             self.pump(cx, denied);
                             self.publish(cx);
@@ -893,7 +905,7 @@ impl SharingHooks for Sharing {
                         .get(offer)
                         .is_some_and(|r| r.source == Self::leg(cx, peer) && r.source.is_some())
                     {
-                        reqs.extend(self.abort(cx, *offer, "manifest tidak cocok"));
+                        reqs.extend(self.abort(cx, *offer, "The manifest does not match"));
                     }
                 } else {
                     self.xfer.on_message(cx, peer, msg, bound);
@@ -965,7 +977,7 @@ impl SharingHooks for Sharing {
             | EngineCommand::AnswerTransfer { .. }
             | EngineCommand::ResolveTransfer { .. } => self.xfer.on_command(cx, cmd),
             EngineCommand::CancelTransfer { offer } if self.files.contains_key(offer) => {
-                reqs.extend(self.abort(cx, *offer, "transfer dibatalkan"))
+                reqs.extend(self.abort(cx, *offer, "Transfer canceled"))
             }
             EngineCommand::CancelTransfer { .. } => self.xfer.on_command(cx, cmd),
             _ => {}

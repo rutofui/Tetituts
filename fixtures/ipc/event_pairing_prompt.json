@@ -1,7 +1,7 @@
 {
   "type": "pairing_prompt",
   "attempt": 3,
-  "name": "PC Kantor",
+  "name": "Office PC",
   "code": "482913",
   "fingerprint": "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890",
   "initiator": false

@@ -11,16 +11,16 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-Usage: platform/macos/examples/drag_probe_h4.sh [--replace] [--identity <nama>] [--trials N]
+Usage: platform/macos/examples/drag_probe_h4.sh [--replace] [--identity <name>] [--trials N]
                                                 [--modes a,b,...] [--out <folder>] [--skip-build]
-  --replace         izinkan mengganti bundel terpasang (dicadangkan ke <dev-home>/backup/ lebih dulu)
-  --identity <nama> identitas signing (bawaan "Tetituts Local Dev")
-  --trials N        percobaan per mode (bawaan 10)
-  --modes <daftar>  subset berurutan dari: read,promise,inject,inject-finder,cancel,inject-cancel,abort-mid
-                    (bawaan: semuanya)
-  --out <folder>    folder keluaran laporan (bawaan: $HOME/tetituts-drag-h4-<waktu>)
-  --skip-build      jangan cargo build (pakai biner example yang ada)
-Keluar: 0 semua langkah memenuhi ambang, 1 ada yang tidak, 2 argumen/prasyarat salah.
+  --replace         Back up the existing bundle to <dev-home>/backup/ before replacing it
+  --identity <name> Signing identity (default: "Tetituts Local Dev")
+  --trials N        Trials per mode (default: 10)
+  --modes <list>    Ordered subset of: read,promise,inject,inject-finder,cancel,inject-cancel,abort-mid
+                    (default: all)
+  --out <folder>    Report directory (default: $HOME/tetituts-drag-h4-<timestamp>)
+  --skip-build      Use the existing example binary without rebuilding
+Exit codes: 0 all steps meet the thresholds, 1 a step did not meet them, 2 invalid arguments or prerequisites.
 USAGE
 }
 
@@ -33,21 +33,21 @@ while [[ $# -gt 0 ]]; do
     -h|--help) usage; exit 0 ;;
     --replace) replace=1; shift ;;
     --skip-build) skip_build=1; shift ;;
-    --identity) [[ $# -ge 2 ]] || die "--identity butuh nilai"; identity=$2; shift 2 ;;
+    --identity) [[ $# -ge 2 ]] || die "--identity requires a value"; identity=$2; shift 2 ;;
     --trials) [[ $# -ge 2 && $2 =~ ^[0-9]+$ && $2 -ge 1 && $2 -le 100 ]] || die "--trials 1..100"; trials=$2; shift 2 ;;
-    --modes) [[ $# -ge 2 ]] || die "--modes butuh nilai"; modes=$2; shift 2 ;;
-    --out) [[ $# -ge 2 ]] || die "--out butuh nilai"; out=$2; shift 2 ;;
-    *) echo "Argumen tidak dikenal: $1" >&2; usage >&2; exit 2 ;;
+    --modes) [[ $# -ge 2 ]] || die "--modes requires a value"; modes=$2; shift 2 ;;
+    --out) [[ $# -ge 2 ]] || die "--out requires a value"; out=$2; shift 2 ;;
+    *) echo "Unknown argument: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
 
-[[ "$(uname -s)" == Darwin ]] || die "hanya macOS"
-repo=$(git rev-parse --show-toplevel 2>/dev/null) || die "jalankan di dalam repo Tetituts"
+[[ "$(uname -s)" == Darwin ]] || die "This script requires macOS"
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || die "Run this script inside the Tetituts repository"
 cd "$repo"
-[[ -x desktop/packaging/install-dev.sh || -f desktop/packaging/install-dev.sh ]] || die "desktop/packaging/install-dev.sh tidak ada"
+[[ -x desktop/packaging/install-dev.sh || -f desktop/packaging/install-dev.sh ]] || die "desktop/packaging/install-dev.sh was not found"
 IFS=, read -r -a mode_list <<<"$modes"
 for m in "${mode_list[@]}"; do
-  case "$m" in read|promise|inject|inject-finder|cancel|inject-cancel|abort-mid) ;; *) die "mode tidak dikenal: $m" ;; esac
+  case "$m" in read|promise|inject|inject-finder|cancel|inject-cancel|abort-mid) ;; *) die "Unknown mode: $m" ;; esac
 done
 
 dev_home=${TETITUTS_DEV_HOME:-$HOME/Applications/Tetituts-dev}
@@ -66,39 +66,39 @@ ask() {
 }
 exe=platform/macos/target/debug/examples/drag_probe
 
-echo "== H-4 drag native: keluaran di $out"
+echo "== H-4 native drag: writing reports to $out"
 
 # --- prasyarat identitas
 if ! bash desktop/packaging/create-dev-identity.sh --name "$identity" --check >/dev/null 2>&1; then
-  die "identitas \"$identity\" belum ada/tepercaya. Jalankan dulu (H-1a): desktop/packaging/create-dev-identity.sh"
+  die "Signing identity \"$identity\" is missing or untrusted. Complete H-1a first with desktop/packaging/create-dev-identity.sh"
 fi
 
 # --- build
 if [[ $skip_build -eq 0 ]]; then
-  echo "== build example drag_probe"
+  echo "== Building the drag_probe example"
   cargo build --manifest-path platform/macos/Cargo.toml --example drag_probe
 fi
-[[ -x "$exe" ]] || die "biner $exe tidak ada"
+[[ -x "$exe" ]] || die "The probe binary was not found at $exe"
 
 # --- pasang (tidak menimpa tanpa --replace; bundel lama dicadangkan)
 if [[ -e "$app" ]]; then
-  [[ $replace -eq 1 ]] || die "bundel sudah terpasang di $app. Tambahkan --replace untuk menggantinya (dicadangkan dulu), atau pasang probe ke folder lain: TETITUTS_DEV_HOME=<folder-lain> $0 ..."
-  pgrep -f "$app/Contents/MacOS/tetituts-desktop" >/dev/null 2>&1 && die "bundel terpasang sedang berjalan; tutup dulu"
+  [[ $replace -eq 1 ]] || die "An app is already installed at $app. Use --replace to back up and replace it, or set TETITUTS_DEV_HOME=<other-folder> before running $0."
+  pgrep -f "$app/Contents/MacOS/tetituts-desktop" >/dev/null 2>&1 && die "Quit the installed app before replacing it"
   mkdir -p "$dev_home/backup"
   backup="$dev_home/backup/Tetituts.app.$stamp"
   /usr/bin/ditto "$app" "$backup"
-  echo "== bundel lama dicadangkan: $backup"
-  echo "   KEMBALIKAN bundel semula nanti dengan:"
+  echo "== Previous bundle backed up to $backup"
+  echo "   Restore the previous bundle with:"
   echo "   sh desktop/packaging/install-dev.sh \"$backup\" --replace"
 fi
-echo "== pasang probe sebagai $app (identitas: $identity)"
+echo "== Installing the probe as $app (identity: $identity)"
 install_args=("$exe" --identity "$identity")
 [[ $replace -eq 1 ]] && install_args+=(--replace)
 bash desktop/packaging/install-dev.sh "${install_args[@]}"
 echo
-echo "== H-1b: pastikan $app aktif di Pengaturan Sistem > Privasi & Keamanan > Aksesibilitas"
-echo "   (dan Pemantauan Input bila macOS memintanya). Mode inject* melapor SKIP/FAIL bila izin belum ada."
-read -r -p "Tekan Enter bila izin sudah diberikan (atau Ctrl-C untuk berhenti): " _
+echo "== H-1b: enable $app under System Settings > Privacy & Security > Accessibility"
+echo "   (and Input Monitoring if macOS asks). Injection modes report SKIP or FAIL if permission is missing."
+read -r -p "Press Enter after granting permission, or Ctrl-C to stop: " _
 
 # Folder tujuan Finder untuk mode promise / inject-finder: dest-root/{sub-a,sub-b}
 dest="$out/dest-root"
@@ -109,14 +109,14 @@ for ((i = 1; i <= trials; i++)); do mkdir -p "$dest/$(printf 'read-%02d' "$i")";
 # Berkas contoh untuk mode read (nama tetap agar --expect bisa memeriksa).
 src_dir="$out/read-files"
 mkdir -p "$src_dir"
-for n in a.txt b.txt c.txt; do echo "isi $n" >"$src_dir/$n"; done
+for n in a.txt b.txt c.txt; do echo "Contents of $n" >"$src_dir/$n"; done
 
 cleanup() {
   echo
-  echo "Dihentikan. Bila ada proses probe tersisa: pkill -f \"$app/Contents/MacOS/tetituts-desktop\""
-  echo "  (SIGTERM aman: probe melepas tombol mouse saat SIGTERM/SIGINT/SIGHUP dan saat Quit aplikasi."
-  echo "   JANGAN pakai pkill -9 / kill -9: SIGKILL tidak dapat ditangkap dan bisa menyangkutkan tombol.)"
-  echo "Bila tombol mouse terasa tersangkut (mis. setelah SIGKILL): klik kiri sekali secara manual."
+  echo "Stopped. If the probe is still running, use: pkill -f \"$app/Contents/MacOS/tetituts-desktop\""
+  echo "  The probe releases the mouse button on SIGTERM, SIGINT, SIGHUP, and application Quit."
+  echo "   Avoid pkill -9 and kill -9. The probe cannot catch SIGKILL and the button can stay held."
+  echo "If the button stays held after SIGKILL, click once with the physical mouse or trackpad."
   exit 130
 }
 trap cleanup INT TERM
@@ -127,66 +127,66 @@ run_probe() { # <nama-laporan> <mode> [argumen probe...]
   rm -f "$report"
   # open mengembalikan kode 0 walau probe gagal; hasil dibaca dari laporan.
   open -n -W --env TETITUTS_REQUIRE_TCC=1 "$app" --args "$mode" --trials "$trials" --report "$report" --workdir "$out/work-$name" "$@" || true
-  [[ -f "$report" ]] || echo "!! laporan $report tidak ada (probe tidak selesai?)" >&2
+  [[ -f "$report" ]] || echo "!! The report was not found at $report. Check whether the probe completed." >&2
 }
 
 for m in "${mode_list[@]}"; do
   echo
   case "$m" in
     read)
-      echo "=== LANGKAH 1 (read): baca daftar berkas dari pasteboard drag ==="
-      echo "Finder akan membuka $src_dir. Pada tiap percobaan (judul jendela probe menunjukkan nomor):"
-      echo "  pilih a.txt b.txt c.txt, tahan Option dan klik kiri untuk menyalin, seret ke subfolder PERCOBAAN ITU di $dest, lepas klik lalu Option, kemudian ulangi."
-      echo "  Percobaan 1 -> read-01, percobaan 2 -> read-02, dst (subfolder sudah disiapkan; jangan pakai ulang"
-      echo "  satu subfolder, agar Finder tidak menanyakan 'ganti berkas')."
+      echo "=== STEP 1 (read): Read the file list from the drag pasteboard ==="
+      echo "Finder opens $src_dir. The probe window title shows the trial number."
+      echo "  Select a.txt, b.txt, and c.txt. Hold Option and left-click to copy them, drag to the trial's subfolder in $dest, release the mouse button, then release Option."
+      echo "  Use read-01 for trial 1, read-02 for trial 2, and so on. The folders already exist."
+      echo "  Use each subfolder once to avoid Finder's file replacement prompt."
       open "$src_dir"; open "$dest"
-      read -r -p "Enter untuk mulai: " _
+      read -r -p "Press Enter to start: " _
       run_probe read read --expect a.txt,b.txt,c.txt
-      ask "read: drag Finder normal" "Apakah SEMUA drag Finder tetap berjalan normal (berkas tersalin ke tujuan)?" ;;
+      ask "read: drag Finder normal" "Did Finder copy the files to the destination in every trial?" ;;
     promise)
-      echo "=== LANGKAH 2 (promise): drag native file-promise dari jendela bantu ==="
-      echo "Jendela biru muncul. Tiap percobaan: seret jendela biru ke subfolder (sub-a atau sub-b) di Finder $dest."
+      echo "=== STEP 2 (promise): Drag a native file promise from the helper window ==="
+      echo "In each trial, drag the blue window to sub-a or sub-b in the Finder folder $dest."
       open "$dest"
-      read -r -p "Enter untuk mulai: " _
+      read -r -p "Press Enter to start: " _
       run_probe promise promise --dest-root "$dest" ;;
     inject)
-      echo "=== LANGKAH 3 (inject, tujuan zona drop hijau di proses sama) ==="
-      echo "JANGAN sentuh mouse/trackpad selama berjalan; injektor menekan, menyeret, dan melepas sendiri."
-      read -r -p "Enter untuk mulai: " _
+      echo "=== STEP 3 (inject): Use the green in-process drop zone ==="
+      echo "Keep the mouse and trackpad still. The injector presses, drags, and releases."
+      read -r -p "Press Enter to start: " _
       run_probe inject inject --drop self ;;
     inject-finder)
-      echo "=== LANGKAH 3b (inject ke Finder) ==="
-      echo "Buka jendela Finder $dest dan letakkan di sisi kanan layar, subfolder sub-a terlihat."
-      echo "Setelah Enter ada hitung mundur 8 detik: taruh kursor DI ATAS ikon/baris sub-a, lalu lepaskan mouse."
+      echo "=== STEP 3b (inject into Finder) ==="
+      echo "Place the Finder window $dest on the right side of the screen with sub-a visible."
+      echo "After pressing Enter, use the eight-second countdown to place the cursor over sub-a. Then leave the mouse still."
       open "$dest"
-      read -r -p "Enter untuk mulai: " _
+      read -r -p "Press Enter to start: " _
       run_probe inject-finder inject --name-prefix inject-finder --drop cursor --dest-root "$dest" ;;
     cancel)
-      echo "=== LANGKAH 5a (cancel): Escape saat drag berjalan ==="
-      echo "Tiap percobaan: seret jendela biru, TAHAN klik kiri, tekan Escape (tahan sebentar, ±0,5 s) SAMBIL TETAP MENAHAN klik kiri,"
-      echo "tunggu sampai drag batal / ikon meluncur kembali selesai, BARU lepas klik."
-      echo "Lulus hanya bila tombol kiri masih ditekan saat drag berakhir dan Escape tercatat. Melepas klik lebih dulu = fail. Tidak boleh ada berkas jatuh."
-      read -r -p "Enter untuk mulai: " _
+      echo "=== STEP 5a (cancel): Press Escape mid-drag ==="
+      echo "In each trial, drag the blue window, keep the left button held, and press Escape for about half a second."
+      echo "Wait for the icon to slide back before releasing the mouse button."
+      echo "Pass requires the button to remain held at session end, Escape to be recorded, and no file to be delivered."
+      read -r -p "Press Enter to start: " _
       run_probe cancel cancel
-      ask "cancel: batal sebelum lepas" "Apakah ikon meluncur kembali (drag batal) SEBELUM Anda melepas klik pada semua percobaan?" ;;
+      ask "cancel: batal sebelum lepas" "Did the icon slide back before you released the button in every trial?" ;;
     inject-cancel)
-      echo "=== LANGKAH 5b (inject-cancel): Escape injeksi ==="
-      echo "JANGAN sentuh mouse/keyboard selama berjalan, tetapi AMATI ikon drag tiap percobaan:"
-      echo "apakah ikon meluncur kembali (drag batal) SEGERA setelah Escape injeksi, SEBELUM injektor melepas"
-      echo "tombol (±1,8 s kemudian)? Anda akan ditanya setelah semua percobaan selesai."
-      read -r -p "Enter untuk mulai: " _
+      echo "=== STEP 5b (inject-cancel): Inject Escape ==="
+      echo "Keep the mouse and keyboard still and watch the drag icon in each trial."
+      echo "Check whether it slides back as soon as Escape is injected, before the injector"
+      echo "releases the button (about 1.8 seconds later). Record the result when prompted."
+      read -r -p "Press Enter to start: " _
       run_probe inject-cancel inject-cancel
-      ask "inject-cancel: batal sebelum lepas" "Apakah ikon meluncur kembali (drag batal) SEGERA setelah Escape, SEBELUM tombol dilepas injektor (±1,8 s kemudian), pada semua percobaan?" ;;
+      ask "inject-cancel: batal sebelum lepas" "Did the icon slide back immediately after Escape and before the injector released the button in every trial?" ;;
     abort-mid)
-      echo "=== LANGKAH 5c (abort-mid): injektor berhenti di tengah gesture ==="
-      echo "Tombol ditahan beberapa detik tanpa event, lalu watchdog melepasnya. JANGAN sentuh mouse."
-      read -r -p "Enter untuk mulai: " _
+      echo "=== STEP 5c (abort-mid): Stop the injector mid-gesture ==="
+      echo "The button stays held for a few seconds without events until the watchdog releases it. Keep the mouse still."
+      read -r -p "Press Enter to start: " _
       run_probe abort-mid abort-mid --watchdog 3 ;;
   esac
 done
 
 echo
-echo "=== RINGKASAN ($out) ==="
+echo "=== SUMMARY ($out) ==="
 rc=0
 /usr/bin/python3 - "$out" "$trials" "${mode_list[@]}" <<'PY' || rc=$?
 import json, os, sys
@@ -206,11 +206,11 @@ ok_all = True
 for m in modes:
     p = os.path.join(out, m + ".json")
     if not os.path.exists(p):
-        print(f"{m:14s} TIDAK ADA LAPORAN"); ok_all = False; continue
+        print(f"{m:14s} NO REPORT"); ok_all = False; continue
     try:
         r = json.load(open(p))
     except Exception as e:
-        print(f"{m:14s} laporan rusak: {e}"); ok_all = False; continue
+        print(f"{m:14s} Invalid report: {e}"); ok_all = False; continue
     acts = [a for a in r["actions"] if a["name"] != "preflight"]
     # release-final fail (tombol tersangkut) menggagalkan ringkasan di SEMUA mode, termasuk abort-mid.
     release_failed = any(a["name"] == "release-final" and a["status"] == "fail" for a in acts)
@@ -221,7 +221,7 @@ for m in modes:
         print(f"{m:14s} PREFLIGHT {pre[0]['status']}: {pre[0]['detail']}"); ok_all = False; continue
     trials = [a for a in acts if a["name"] != "release-final"]
     if sorted(a["name"] for a in trials) != sorted(f"{m}-{i:02}" for i in range(1, expected + 1)):
-        print(f"{m:14s} nomor percobaan tidak lengkap atau ganda (diminta {expected})")
+        print(f"{m:14s} Incomplete or duplicate trial numbers (expected {expected})")
         ok_all = False
         continue
     c = {s: sum(1 for a in trials if a["status"] == s) for s in ("pass", "fail", "skip")}
@@ -229,26 +229,32 @@ for m in modes:
     ok = not release_failed and c["pass"] >= need(m, n) and c["skip"] == 0
     if m != "abort-mid":
         ok_all &= ok
-    print(f"{m:14s} pass={c['pass']}/{n} fail={c['fail']} skip={c['skip']} ambang>={need(m, n)} -> {'LULUS' if ok else 'TIDAK'}")
+    print(f"{m:14s} pass={c['pass']}/{n} fail={c['fail']} skip={c['skip']} threshold>={need(m, n)} -> {'PASS' if ok else 'FAIL'}")
     for a in acts:
         if a["status"] != "pass":
             print(f"   {a['name']}: {a['status']} {a['detail']}")
-    # Dokumen 7.8: gagal seragam "tombol kiri sudah dilepas" bisa artefak waktu callback AppKit.
-    # Hanya jawaban manual milik mode itu sendiri yang dipakai (bukan jawaban cancel untuk inject-cancel).
+    # A consistent early-release failure can reflect AppKit callback timing (section 7.8).
+    # The manual answer must belong to the same mode. Recognize reports from either UI language.
     if m in ("cancel", "inject-cancel") and trials and all(
-        a["status"] == "fail" and "sudah dilepas" in a["detail"] for a in trials
+        a["status"] == "fail" and (
+            "The left button was already released" in a["detail"]
+            or "tombol kiri sudah dilepas" in a["detail"]
+        )
+        for a in trials
     ):
-        ans = manual.get(m, "tidak ada")
+        ans = manual.get(m, "missing")
         if ans == "y":
-            print(f"   {m}: SEMUA gagal 'tombol kiri sudah dilepas' + jawaban manual {m} = y"
-                  " -> kemungkinan INKONKLUSIF (dokumen 7.8)")
+            print(f"   {m}: All trials reported that the left button was already released, and the manual answer for {m} is y"
+                  ". This may be inconclusive (see section 7.8).")
         else:
-            print(f"   {m}: SEMUA gagal 'tombol kiri sudah dilepas', jawaban manual {m} = {ans} -> tetap GAGAL")
+            print(f"   {m}: All trials reported that the left button was already released. The manual answer for {m} is {ans}. The result is still a failure.")
 if os.path.exists(man):
-    print("--- jawaban manual ---")
-    print(open(man).read().rstrip())
+    print("--- Manual answers ---")
+    answers = open(man).read().rstrip()
+    answers = answers.replace("batal sebelum lepas", "canceled before release")
+    print(answers.replace("drag Finder normal", "Finder drag remained normal"))
 sys.exit(0 if ok_all else 1)
 PY
 echo
-echo "Catatan manual: $out/manual.txt (bila ada). Kembalikan bundel semula bila perlu (lihat perintah di atas)."
+echo "Manual answers: $out/manual.txt (if available). Use the command above to restore the previous bundle if needed."
 exit $rc

@@ -2,32 +2,32 @@ const TRANSFER_EVENT = "tetituts://transfer";
 
 // Kode `why` dari src/transfer_mgr.rs (reject_text, cancel_text, dan literal Failed{why}).
 const WHY = {
-  relay_broken: "sambungan lewat pengendali terputus. Transfer tidak bisa dilanjutkan. Kirim ulang berkasnya",
-  peer_gone: "koneksi ke perangkat terputus",
-  peer_cancelled: "dibatalkan oleh perangkat lain",
-  peer_revoked: "izin atau kepercayaan dicabut oleh perangkat lain",
-  revoked: "izin atau kepercayaan dicabut",
-  peer_timeout: "perangkat lain tidak merespons",
-  peer_error: "galat di perangkat lain",
-  peer_unavailable: "perangkat tidak tersedia",
-  verify_failed: "verifikasi isi berkas gagal",
-  source_changed: "berkas sumber berubah selama transfer",
-  manifest_changed: "daftar berkas berubah saat transfer dilanjutkan",
-  nothing_to_send: "tidak ada berkas untuk dikirim",
-  file_too_large: "berkas terlalu besar",
-  expired: "tawaran kedaluwarsa",
-  no_answer: "tawaran tidak dijawab",
-  declined: "tawaran ditolak",
-  no_permission: "pengiriman berkas belum diizinkan",
-  busy: "perangkat tujuan sedang sibuk",
-  no_space: "ruang disk tidak cukup",
-  invalid_manifest: "daftar berkas tidak valid",
-  unsupported: "tidak didukung perangkat tujuan",
-  bad_resume: "transfer tidak dapat dilanjutkan",
-  io: "galat baca/tulis berkas",
+  relay_broken: "lost the connection through the controller. Send the files again to restart the transfer",
+  peer_gone: "lost the connection to the device",
+  peer_cancelled: "canceled by the other device",
+  peer_revoked: "the other device revoked permission or trust",
+  revoked: "permission or trust was revoked",
+  peer_timeout: "the other device did not respond",
+  peer_error: "an error occurred on the other device",
+  peer_unavailable: "device unavailable",
+  verify_failed: "file verification failed",
+  source_changed: "the source files changed during transfer",
+  manifest_changed: "the file list changed before the transfer resumed",
+  nothing_to_send: "there are no files to send",
+  file_too_large: "the file is too large",
+  expired: "the offer expired",
+  no_answer: "the recipient did not respond",
+  declined: "the recipient declined the offer",
+  no_permission: "permission to send files is required",
+  busy: "the target device is busy",
+  no_space: "insufficient disk space",
+  invalid_manifest: "the file list is invalid",
+  unsupported: "the target device does not support this transfer",
+  bad_resume: "the transfer could not resume",
+  io: "an error occurred while reading or writing files",
 };
 // Kode tak dikenal tidak ditampilkan mentah (KEWAJIBAN WS-31: why selalu kode dari tabel ini).
-const whyText = (w) => (typeof w === "string" && Object.hasOwn(WHY, w) ? WHY[w] : "alasan tidak dikenal");
+const whyText = (w) => (typeof w === "string" && Object.hasOwn(WHY, w) ? WHY[w] : "unknown reason");
 
 const STALL_MS = 3000; // tanpa kemajuan selama ini: laju tidak ditampilkan
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
@@ -45,7 +45,7 @@ function fmtBytes(n) {
 }
 
 function errText(e) {
-  return (e && typeof e.message === "string" && e.message) || "Terjadi galat.";
+  return (e && typeof e.message === "string" && e.message) || "Something went wrong.";
 }
 
 // Nama baru dari pengguna: tanpa pemisah path dan bukan "." / "..".
@@ -84,7 +84,7 @@ export function mount(root, ctx) {
   const dismissed = new Map();
   const endSig = (t) => JSON.stringify([t.direction, t.peer, t.label, t.total, t.state]);
   // ID yang terlihat dipakai ulang (event parsial berakhir -> aktif) -> tanda tangan catatan
-  // lama. Semua event parsial berikutnya untuk ID itu ditahan, dan "Tampilkan berkas" dimatikan,
+  // lama. Semua event parsial berikutnya untuk ID itu ditahan, dan "Show files" dimatikan,
   // sampai snapshot penuh memuat transfer yang BERBEDA dari catatan lama. Snapshot tersimpan yang
   // dipancarkan ulang (mis. saat izin OS berubah) masih memuat catatan lama dan tidak melepasnya.
   const reusedIds = new Map();
@@ -122,12 +122,12 @@ export function mount(root, ctx) {
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
   const zoneBox = h("div", {});
-  const heading = text("h2", {}, "Berkas");
-  const dropHint = text("p", { class: "drop-hint" }, "Pilih perangkat tujuan. Pilih berkas atau seret ke jendela ini untuk meninjau kiriman.");
+  const heading = text("h2", {}, "Files");
+  const dropHint = text("p", { class: "drop-hint" }, "Select a target device, then choose files or drag them into this window to review before sending.");
   const dropLive = text("p", { "aria-live": "polite", "data-drop-msg": "" }, "");
-  const fileNames = h("ul", { class: "send-files", "aria-label": "Berkas yang akan dikirim" });
-  const send = btn("Kirim berkas", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
-  const cancel = btn("Batalkan kiriman", () => {
+  const fileNames = h("ul", { class: "send-files", "aria-label": "Files to send" });
+  const send = btn("Send files", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
+  const cancel = btn("Cancel sending", () => {
     if (sending) return;
     files = [];
     dropMsg = "";
@@ -137,13 +137,13 @@ export function mount(root, ctx) {
   const reviewTitle = text("h4", { id: "tr-tinjau-judul" }, "");
   const review = h("div", { "data-send-review": "", "data-fk": "send|review", tabindex: "-1", "aria-labelledby": "tr-tinjau-judul", role: "group" },
     reviewTitle, fileNames, send, cancel);
-  const pick = btn("Pilih berkas…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick" });
+  const pick = btn("Choose files…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick" });
   const secZones = h("section", { "aria-labelledby": "tr-zona-judul", "data-zones": "" },
-    text("h3", { id: "tr-zona-judul" }, "Kirim berkas"),
+    text("h3", { id: "tr-zona-judul" }, "Send files"),
     dropHint, zoneBox, pick, review, dropLive);
   const listBox = h("div", {});
-  const listHeading = text("h3", { id: "tr-daftar-judul", tabindex: "-1" }, "Transfer");
-  const clearDone = btn("Bersihkan riwayat", () => {
+  const listHeading = text("h3", { id: "tr-daftar-judul", tabindex: "-1" }, "Transfers");
+  const clearDone = btn("Clear history", () => {
     hide((state?.transfers ?? []).filter((t) => TERMINAL.has(t.state?.type) && !dismissed.has(t.offer)).map((t) => t.offer));
   }, { "data-fk": "t|clear" });
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
@@ -154,13 +154,13 @@ export function mount(root, ctx) {
   const clipBox = h("div", {});
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
   const secClip = h("section", { "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
-    text("h3", { id: "tr-clip-judul" }, "Papan klip"), clipStatus, clipRoute, clipBox, clipLive);
+    text("h3", { id: "tr-clip-judul" }, "Clipboard"), clipStatus, clipRoute, clipBox, clipLive);
   const leftCol = h("div", { class: "transfer-col" }, secZones, secClip);
   const grid = h("div", { class: "transfer-grid" }, leftCol, secTransfers);
 
   const nameOf = (id) => {
     const p = state?.peers?.find((x) => x.id === id) ?? state?.roster?.find((x) => x.id === id);
-    return p?.name ?? `perangkat ${String(id ?? "").slice(0, 8)}`;
+    return p?.name ?? `device ${String(id ?? "").slice(0, 8)}`;
   };
 
   // ---------------------------------------------------------------- data
@@ -194,7 +194,7 @@ export function mount(root, ctx) {
     for (const k of [...cancelling]) if (!live.has(k)) cancelling.delete(k);
     if (selected !== null && !zones().some((z) => z.id === selected)) {
       selected = null;
-      dropMsg = "Perangkat tujuan tidak lagi tersedia. Pilih perangkat lain.";
+      dropMsg = "The target device is no longer available. Choose another device.";
     }
   }
 
@@ -247,14 +247,14 @@ export function mount(root, ctx) {
     if (state.me?.controller) {
       return (state.peers ?? []).map((p) => ({
         id: p.id, name: p.name, label: p.receive_label,
-        why: !p.online ? "perangkat tidak terhubung" : !p.my_perms?.files_send ? `Izinkan komputer ini mengirim berkas ke ${p.name} di Perangkat.` : null,
+        why: !p.online ? "device disconnected" : !p.my_perms?.files_send ? `In Devices, allow this computer to send files to ${p.name}.` : null,
         fix: p.online && !p.my_perms?.files_send,
       }));
     }
     // Tujuan: roster dari hub. Hub sendiri hanya tampil bila roster memuatnya.
     return (state.roster ?? []).map((r) => ({
       id: r.id, name: r.name, label: r.receive_label,
-      why: !r.files_receive ? "perangkat ini tidak menerima berkas" : null,
+      why: !r.files_receive ? "this device is not accepting files" : null,
     }));
   }
 
@@ -267,15 +267,15 @@ export function mount(root, ctx) {
 
   function stage(paths, navigate) {
     if (dead || !Array.isArray(paths) || !paths.length) return;
-    if (sending) return say("Tawaran sebelumnya sedang dikirim. Tambahkan berkas lagi setelah selesai.");
+    if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
     files = [...paths];
     fileNames.replaceChildren(...files.map((path) => text("li", { title: path }, path.replace(/^.*[\\/]/, "") || path)));
     const z = zones().find((x) => x.id === selected);
-    dropMsg = z && !z.why ? "" : "Pilih perangkat tujuan untuk melanjutkan.";
+    dropMsg = z && !z.why ? "" : "Select a target device to continue.";
     if (navigate && root.hidden) ctx.show?.("transfer");
     if (dropMsg) shout(dropLive, dropMsg);
     render();
-    if (root.hidden) ctx.notify?.("Berkas siap ditinjau.", { panel: "transfer", label: "Tinjau berkas", review: true });
+    if (root.hidden) ctx.notify?.("Files are ready for review.", { panel: "transfer", label: "Review files", review: true });
     else if (!z || z.why) {
       const firstAvailable = [...zoneBox.querySelectorAll("button")]
         .find((b) => b.getAttribute("data-fk")?.endsWith("|pick") && !b.hasAttribute("disabled"));
@@ -292,7 +292,7 @@ export function mount(root, ctx) {
       const paths = await ctx.ipc.invoke("pick_send_files");
       if (files === previous) stage(paths, false);
     } catch (e) {
-      if (!dead) say(`Gagal memilih berkas: ${errText(e)}`);
+      if (!dead) say(`Could not choose files. ${errText(e)}`);
     } finally {
       picking = false;
       render();
@@ -310,10 +310,10 @@ export function mount(root, ctx) {
       await ctx.ipc.invoke("files_send", { peer: z.id, paths });
       if (dead) return;
       files = [];
-      dropMsg = `Tawaran ${paths.length} item dikirim ke ${z.name}.`;
+      dropMsg = `Offered ${paths.length} item${paths.length === 1 ? "" : "s"} to ${z.name}.`;
     } catch (e) {
       if (dead) return;
-      dropMsg = `Gagal mengirim ke ${z.name}: ${errText(e)}`;
+      dropMsg = `Could not send files to ${z.name}. ${errText(e)}`;
     } finally {
       sending = false;
     }
@@ -327,8 +327,8 @@ export function mount(root, ctx) {
     const zs = zones();
     const z = zs.find((x) => x.id === selected);
     review.hidden = !files.length;
-    setText(reviewTitle, `${files.length} item${z ? ` untuk ${z.name}` : " dipilih"}`);
-    setText(send, sending ? "Mengirim tawaran…" : z ? `Kirim berkas ke ${z.name}` : "Kirim berkas");
+    setText(reviewTitle, `${files.length} item${files.length === 1 ? "" : "s"}${z ? ` for ${z.name}` : " selected"}`);
+    setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
     for (const [button, off] of [[pick, picking || sending], [send, sending || !z || !!z.why], [cancel, sending]]) {
       if (off) button.setAttribute("aria-disabled", "true");
       else button.removeAttribute("aria-disabled");
@@ -339,16 +339,16 @@ export function mount(root, ctx) {
     sigs.zones = sig;
     const kids = [];
     dropHint.hidden = !zs.length;
-    if (!zs.length) kids.push(text("p", {}, "Belum ada perangkat tujuan."));
+    if (!zs.length) kids.push(text("p", {}, "No target devices yet."));
     for (const z of zs) {
       const on = selected === z.id;
       const li = h("div", { "data-zone": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
       const details = h("div", {}, text("strong", {}, z.name));
-      if (z.label) details.appendChild(text("span", {}, `Folder tujuan: ${z.label}`));
+      if (z.label) details.appendChild(text("span", {}, `Destination folder: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
       li.appendChild(details);
-      if (z.fix) li.appendChild(btn("Atur izin", () => ctx.show?.("devices"), { "data-fk": `z:${z.id}|perms` }));
-      const label = on ? "Terpilih" : "Pilih";
+      if (z.fix) li.appendChild(btn("Manage permissions", () => ctx.show?.("devices"), { "data-fk": `z:${z.id}|perms` }));
+      const label = on ? "Selected" : "Select";
       li.appendChild(btn(label, () => {
         if (sending || z.why) return;
         selected = z.id;
@@ -376,7 +376,7 @@ export function mount(root, ctx) {
     if (isCurrent && !isCurrent()) return ok;
     if (ok) { if (okMsg) notes.set(offer, okMsg); else notes.delete(offer); }
     else {
-      notes.set(offer, `Gagal: ${errText(err)}`);
+      notes.set(offer, `Failed: ${errText(err)}`);
       cancelling.delete(offer);
     }
     render();
@@ -399,7 +399,7 @@ export function mount(root, ctx) {
     for (const entry of entries) {
       const row = h("li", { "data-entry": entry });
       row.appendChild(text("span", {}, entry));
-      const input = h("input", { type: "text", "aria-label": `Nama baru untuk ${entry}`, placeholder: "Nama baru", "data-fk": fk("name", entry), readonly: locked });
+      const input = h("input", { type: "text", "aria-label": `New name for ${entry}`, placeholder: "New name", "data-fk": fk("name", entry), readonly: locked });
       input.value = dr.get(entry) ?? "";
       input.addEventListener("input", () => dr.set(entry, input.value));
       row.appendChild(input);
@@ -408,31 +408,31 @@ export function mount(root, ctx) {
         if (resolving.has(t.offer)) return;
         const name = (input.value ?? "").trim();
         dr.set(entry, input.value ?? "");
-        if (badName(name)) { notes.set(t.offer, `Isi nama baru yang valid untuk ${entry} (tanpa garis miring).`); render(); shout(announce, notes.get(t.offer)); return; }
+        if (badName(name)) { notes.set(t.offer, `Enter a valid new name for ${entry} without slashes.`); render(); shout(announce, notes.get(t.offer)); return; }
         pick({ type: "rename", name });
       };
       input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); doRename(); } });
-      row.appendChild(btn("Ganti nama", doRename, lock({ "data-fk": fk("rename", entry) })));
-      row.appendChild(btn("Lewati", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry) })));
-      row.appendChild(btn("Simpan lagi", () => pick({ type: "retry" }), lock({
-        "data-fk": fk("retry", entry), title: "Coba simpan dengan nama yang sama, misalnya setelah berkas lama dipindahkan",
+      row.appendChild(btn("Rename", doRename, lock({ "data-fk": fk("rename", entry) })));
+      row.appendChild(btn("Skip", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry) })));
+      row.appendChild(btn("Retry save", () => pick({ type: "retry" }), lock({
+        "data-fk": fk("retry", entry), title: "Try saving with the same name after moving the existing file",
       })));
       const c = ch.get(entry);
-      row.appendChild(text("span", { "data-choice": "" }, c ? ` Pilihan: ${c.type === "rename" ? `ganti nama menjadi ${c.name}` : c.type === "skip" ? "lewati" : "simpan lagi dengan nama yang sama"}` : " Belum dipilih"));
+      row.appendChild(text("span", { "data-choice": "" }, c ? ` Choice: ${c.type === "rename" ? `rename to ${c.name}` : c.type === "skip" ? "skip" : "retry with the same name"}` : " No action selected"));
       ul.appendChild(row);
     }
     li.appendChild(text("p", { class: "conflict-help" },
-      "Simpan lagi mencoba nama yang sama, misalnya setelah berkas lama dipindahkan. Berkas yang sudah ada tidak ditimpa."));
+      "Retry save keeps the same name. Move the existing file first to free up that name. Tetituts preserves existing files."));
     if (entries.length > 1) {
       const all = (action) => { if (resolving.has(t.offer)) return; for (const e of entries) ch.set(e, action); notes.delete(t.offer); render(); };
-      li.appendChild(h("div", { class: "conflict-bulk", role: "group", "aria-label": "Pilihan untuk semua nama" },
-        btn("Lewati semua", () => all({ type: "skip" }), lock({ "data-fk": `t:${t.offer}|skip-all` })),
-        btn("Simpan lagi semua", () => all({ type: "retry" }), lock({ "data-fk": `t:${t.offer}|retry-all` }))));
+      li.appendChild(h("div", { class: "conflict-bulk", role: "group", "aria-label": "Actions for all conflicting names" },
+        btn("Skip all", () => all({ type: "skip" }), lock({ "data-fk": `t:${t.offer}|skip-all` })),
+        btn("Retry all saves", () => all({ type: "retry" }), lock({ "data-fk": `t:${t.offer}|retry-all` }))));
     }
     li.appendChild(ul);
     const ready = entries.length > 0 && entries.every((e) => ch.has(e));
-    li.appendChild(btn("Terapkan pilihan", () => {
-      if (!ready) { notes.set(t.offer, "Pilih tindakan untuk setiap nama yang bentrok."); render(); shout(announce, notes.get(t.offer)); return; }
+    li.appendChild(btn("Apply choices", () => {
+      if (!ready) { notes.set(t.offer, "Choose an action for each conflicting name."); render(); shout(announce, notes.get(t.offer)); return; }
       if (resolving.has(t.offer)) return; // klik ganda sebelum engine menjawab
       // Setiap pengiriman punya identitas sendiri: jawaban terlambat dari pengiriman lama
       // tidak boleh melepas kunci pengiriman yang lebih baru.
@@ -447,7 +447,7 @@ export function mount(root, ctx) {
       latestResolve.set(t.offer, held);
       render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
       const actions = entries.map((entry) => ({ entry, action: ch.get(entry) }));
-      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Pilihan dikirim.", () => resolving.get(t.offer) === held || latestResolve.get(t.offer) === held).then((ok) => {
+      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Choices submitted.", () => resolving.get(t.offer) === held || latestResolve.get(t.offer) === held).then((ok) => {
         if (!ok) return unlock();
         // Engine menerima perintah; batas waktu cadangan dihitung sejak itu.
         if (dead || resolving.get(t.offer) !== held) return;
@@ -463,16 +463,16 @@ export function mount(root, ctx) {
     for (const e of entries) {
       const o = e.outcome?.type;
       let s;
-      if (o === "published") s = `Selesai${e.outcome.renamed ? `, disimpan sebagai ${e.outcome.renamed}` : ""}`;
-      else if (o === "skipped") s = "Dilewati";
-      else s = "Gagal";
+      if (o === "published") s = `Saved${e.outcome.renamed ? ` as ${e.outcome.renamed}` : ""}`;
+      else if (o === "skipped") s = "Skipped";
+      else s = "Failed";
       ul.appendChild(text("li", { "data-entry": e.entry, "data-outcome": o ?? "" }, `${e.entry}: ${s}`));
     }
     li.appendChild(ul);
     // Hanya bila engine mengetahui folder terbit aktual tawaran ini (bukan papan klip/relay).
     if (t.direction === "receive" && t.can_reveal && entries.some((e) => e.outcome?.type === "published")) {
-      li.appendChild(btn("Tampilkan berkas", () => call(t.offer, "transfer_reveal", { offer: t.offer }), {
-        "data-fk": `t:${t.offer}|reveal`, "aria-label": `Tampilkan ${t.label} di folder`,
+      li.appendChild(btn("Show files", () => call(t.offer, "transfer_reveal", { offer: t.offer }), {
+        "data-fk": `t:${t.offer}|reveal`, "aria-label": `Show ${t.label} in its folder`,
       }));
     }
   }
@@ -482,76 +482,76 @@ export function mount(root, ctx) {
     const via = nameOf(t.peer);
     // PeerName = { device, name } (KLARIFIKASI KEPUTUSAN-KONTRAK); asal dibandingkan lewat device.
     const direct = t.origin?.device === t.peer;
-    const from = t.origin?.name && !direct ? ` dari ${t.origin.name}` : "";
+    const from = t.origin?.name && !direct ? `, from ${t.origin.name}` : "";
     const dir = t.direction === "receive"
-      ? (direct ? `Menerima dari ${via}` : `Menerima lewat ${via}${from}`)
-      : `Mengirim lewat ${via}`;
+      ? (direct ? `Receiving from ${via}` : `Receiving via ${via}${from}`)
+      : `Sending via ${via}`;
     li.appendChild(text("strong", {}, `${dir}: ${t.label}`));
     const st = t.state ?? {};
     let status = "";
     let cancelable = !needsAnswer(t);
     switch (st.type) {
-      case "offered": status = t.direction === "receive" ? "Terima kiriman ini?" : "Menunggu jawaban penerima"; break;
-      case "accepted": status = "Tawaran diterima, menyiapkan transfer"; break;
-      case "running": status = "Berjalan"; break;
-      case "suspended": status = "Terputus, akan dilanjutkan"; break;
-      case "verified": status = "Terverifikasi, menunggu penyimpanan"; break;
-      case "conflict": status = "Nama sudah ada di tujuan. Pilih tindakan untuk setiap nama."; break;
+      case "offered": status = t.direction === "receive" ? "Accept this transfer?" : "Waiting for the recipient"; break;
+      case "accepted": status = "Offer accepted. Preparing transfer…"; break;
+      case "running": status = "In progress"; break;
+      case "suspended": status = "Disconnected. The transfer will resume."; break;
+      case "verified": status = "Verified. Waiting to save."; break;
+      case "conflict": status = "Some names already exist in the destination folder. Choose an action for each one."; break;
       case "done": {
         const entries = st.entries ?? [];
         const saved = entries.filter((e) => e.outcome?.type === "published").length;
-        status = `${saved} dari ${entries.length} item disimpan.`;
+        status = `Saved ${saved} of ${entries.length} item${entries.length === 1 ? "" : "s"}.`;
         cancelable = false;
         break;
       }
       case "failed": {
-        status = `Gagal: ${whyText(st.why)}`;
-        if (t.relay === true && st.why !== "relay_broken") status += ". Transfer lewat pengendali tidak bisa dilanjutkan. Kirim ulang berkasnya";
+        status = `Failed: ${whyText(st.why)}`;
+        if (t.relay === true && st.why !== "relay_broken") status += ". Send the files again to restart the transfer through the controller";
         cancelable = false;
         break;
       }
-      case "cancelled": status = "Dibatalkan"; cancelable = false; break;
-      default: status = "Status tidak dikenal"; cancelable = false;
+      case "cancelled": status = "Canceled"; cancelable = false; break;
+      default: status = "Unknown status"; cancelable = false;
     }
     li.appendChild(text("p", { "data-status": "" }, status));
     const prev = seenStatus.get(t.offer);
     if (needsAction(t)) li.setAttribute("data-awaiting", "");
     if (prev !== status && (prev !== undefined || needsAction(t))) changes.push(`${dir}: ${t.label}. ${status}.`);
     if (prev !== status && needsAnswer(t) && root.hidden) {
-      ctx.notify?.(`${dir}: ${t.label}. Terima atau tolak kiriman ini.`, { panel: "transfer", label: "Lihat kiriman", offer: t.offer });
+      ctx.notify?.(`${dir}: ${t.label}. Accept or decline this transfer.`, { panel: "transfer", label: "View transfer", offer: t.offer });
     }
     seenStatus.set(t.offer, status);
 
     let prog = null, line = null, deadline = null;
     if (needsAnswer(t)) {
-      if (Number.isFinite(t.total) && t.total >= 0) li.appendChild(text("p", { "data-size": "" }, `Ukuran ${fmtBytes(t.total)}`));
+      if (Number.isFinite(t.total) && t.total >= 0) li.appendChild(text("p", { "data-size": "" }, `Size: ${fmtBytes(t.total)}`));
       deadline = li.appendChild(text("p", { "data-deadline": "" }, ""));
     }
     if (["running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {
-      prog = li.appendChild(h("progress", { "aria-label": `Progres ${t.label}` }));
+      prog = li.appendChild(h("progress", { "aria-label": `Progress for ${t.label}` }));
       line = li.appendChild(text("p", { "data-progress": "" }, ""));
     }
 
     if (st.type === "offered" && t.direction === "receive") {
-      li.appendChild(btn("Terima", () => call(t.offer, "transfer_answer", { offer: t.offer, accept: true }), { "data-fk": `t:${t.offer}|accept` }));
-      li.appendChild(btn("Tolak", () => call(t.offer, "transfer_answer", { offer: t.offer, accept: false }), { "data-fk": `t:${t.offer}|decline` }));
+      li.appendChild(btn("Accept", () => call(t.offer, "transfer_answer", { offer: t.offer, accept: true }), { "data-fk": `t:${t.offer}|accept` }));
+      li.appendChild(btn("Decline", () => call(t.offer, "transfer_answer", { offer: t.offer, accept: false }), { "data-fk": `t:${t.offer}|decline` }));
     }
     if (st.type === "conflict") renderConflict(t, li);
     if (st.type === "done") renderDone(t, li);
 
     if (cancelable) {
-      if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Menunggu konfirmasi pembatalan."));
-      else li.appendChild(btn("Batalkan transfer", () => {
+      if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Waiting for cancellation confirmation."));
+      else li.appendChild(btn("Cancel transfer", () => {
         if (cancelling.has(t.offer)) return;
         cancelling.add(t.offer);
         notes.delete(t.offer);
         render();
-        shout(announce, `Menunggu konfirmasi pembatalan ${t.label}.`);
+        shout(announce, `Waiting for confirmation to cancel ${t.label}.`);
         call(t.offer, "transfer_cancel", { offer: t.offer });
       }, { "data-fk": `t:${t.offer}|cancel` }));
     }
     if (TERMINAL.has(st.type)) {
-      li.appendChild(btn("Sembunyikan", () => hide([t.offer]), { "data-fk": `t:${t.offer}|hide`, "aria-label": `Sembunyikan ${t.label} dari daftar` }));
+      li.appendChild(btn("Hide", () => hide([t.offer]), { "data-fk": `t:${t.offer}|hide`, "aria-label": `Hide ${t.label} from the list` }));
     }
     const n = notes.get(t.offer);
     if (n) li.appendChild(text("p", { "data-note": "" }, n));
@@ -566,7 +566,7 @@ export function mount(root, ctx) {
     if (at === undefined) return Infinity;
     const left = at - mono();
     const secs = Math.max(0, Math.ceil(left / 1000));
-    setText(c.deadline, secs > 0 ? `Jawab dalam sekitar ${secs} detik.` : "Waktu menjawab hampir habis.");
+    setText(c.deadline, secs > 0 ? `Respond in about ${secs} second${secs === 1 ? "" : "s"}.` : "Time to respond is almost up.");
     return secs > 0 ? left - (secs - 1) * 1000 : Infinity;
   }
 
@@ -582,7 +582,7 @@ export function mount(root, ctx) {
     render();
     const lost = !doc.activeElement || (!listBox.contains(doc.activeElement) && doc.activeElement !== clearDone) || clearDone.hidden;
     if (hadFocus && lost) (listBox.querySelector("[data-transfer]") ?? listHeading).focus?.();
-    shout(announce, offers.length > 1 ? `${offers.length} transfer disembunyikan.` : "Transfer disembunyikan.");
+    shout(announce, offers.length > 1 ? `${offers.length} transfers hidden.` : "Transfer hidden.");
   }
 
   // Semua yang memengaruhi isi kartu selain `done` (progres diperbarui di tempat).
@@ -598,16 +598,16 @@ export function mount(root, ctx) {
     c.prog.setAttribute("value", String(t.done));
     c.prog.setAttribute("max", String(t.total || 1));
     const pct = t.total > 0 ? Math.min(100, Math.floor((t.done / t.total) * 100)) : null;
-    let line = `${fmtBytes(t.done)} dari ${fmtBytes(t.total)}${pct === null ? "" : ` (${pct}%)`}`;
+    let line = `${fmtBytes(t.done)} of ${fmtBytes(t.total)}${pct === null ? "" : ` (${pct}%)`}`;
     const r = rates.get(t.offer);
     const left = r?.rate ? r.t + STALL_MS - now : -1;
-    if (t.state?.type === "running" && left >= 0) line += `, ${fmtBytes(r.rate)}/dtk`;
+    if (t.state?.type === "running" && left >= 0) line += `, ${fmtBytes(r.rate)}/s`;
     setText(c.line, line);
     return t.state?.type === "running" && left >= 0 ? left : Infinity;
   }
 
   const listUl = h("ul", {});
-  const listEmpty = text("p", {}, "Belum ada transfer.");
+  const listEmpty = text("p", {}, "No transfers yet.");
   function drawTransfers() {
     const list = [...(state?.transfers ?? [])].filter((t) => !dismissed.has(t.offer)).sort((a, b) =>
       Number(needsAnswer(b)) - Number(needsAnswer(a)) || Number(needsAction(b)) - Number(needsAction(a)));
@@ -635,29 +635,29 @@ export function mount(root, ctx) {
   function drawClipboard() {
     const cb = state?.clipboard ?? { paused: false, status: "idle" };
     let s;
-    if (cb.paused) s = "Sinkronisasi dijeda";
+    if (cb.paused) s = "Sync paused";
     else {
       s = ({
-        idle: "Sinkronisasi aktif",
-        sending: "Mengirim isi papan klip",
-        receiving: "Menyiapkan berkas. Papan klip lokal masih bisa dipakai.",
-        applied: "Siap ditempel",
-        too_large: "Isi papan klip terlalu besar untuk dikirim",
-        failed: "Gagal menyinkronkan papan klip",
-      })[cb.status] ?? "Status sinkronisasi tidak diketahui";
+        idle: "Sync enabled",
+        sending: "Sending clipboard contents",
+        receiving: "Preparing files. You can still use your local clipboard.",
+        applied: "Ready to paste",
+        too_large: "Clipboard contents are too large to send",
+        failed: "Clipboard sync failed",
+      })[cb.status] ?? "Unknown sync status";
     }
     setText(clipStatus, s);
     // Alur B -> C: origin/recipient hanya bila backend mengisinya (KEPUTUSAN-KONTRAK, diisi di G3).
     const o = cb.origin?.name, r = cb.recipient?.name;
-    setText(clipRoute, `${o ? `Asal: ${o}` : ""}${o && r ? ". " : ""}${r ? `Penerima: ${r}` : ""}`);
+    setText(clipRoute, `${o ? `From: ${o}` : ""}${o && r ? ". " : ""}${r ? `Recipient: ${r}` : ""}`);
     clipRoute.hidden = !(o || r);
     setText(clipLive, clipMsg);
     const sig = JSON.stringify([cb.paused, !!state?.me?.controller,
       (state?.peers ?? []).map((p) => [p.id, p.name, p.online, p.my_perms?.clip_read, p.their_perms?.clip_write])]);
     if (sig === sigs.clip) return;
     sigs.clip = sig;
-    const kids = [btn(cb.paused ? "Lanjutkan sinkronisasi" : "Jeda sinkronisasi", async () => {
-      try { await ctx.ipc.invoke("clipboard_pause", { on: !cb.paused }); clipMsg = ""; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
+    const kids = [btn(cb.paused ? "Resume sync" : "Pause sync", async () => {
+      try { await ctx.ipc.invoke("clipboard_pause", { on: !cb.paused }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
       if (clipMsg) shout(clipLive, clipMsg);
       render();
     }, { "aria-pressed": cb.paused ? "true" : "false", "data-fk": "c|pause" })];
@@ -665,13 +665,13 @@ export function mount(root, ctx) {
       for (const p of state.peers ?? []) {
         // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
         // mengizinkan clipboard-nya ditulis.
-        const why = cb.paused ? "sinkronisasi sedang dijeda" : !p.online ? "perangkat tidak terhubung" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "akses papan klip belum diizinkan" : null;
-        kids.push(btn(`Kirim ke ${p.name}`, async () => {
-          if (why) { clipMsg = `Papan klip tidak dikirim ke ${p.name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
-          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Gagal: ${errText(e)}`; }
+        const why = cb.paused ? "sync is paused" : !p.online ? "device disconnected" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "clipboard access requires permission" : null;
+        kids.push(btn(`Send to ${p.name}`, async () => {
+          if (why) { clipMsg = `Could not send the clipboard to ${p.name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
+          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
           shout(clipLive, clipMsg);
           render();
-        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Kirim ke ${p.name}, ${why}` } : {}) }));
+        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Send to ${p.name}, ${why}` } : {}) }));
       }
     }
     clipBox.replaceChildren(...kids);
@@ -686,7 +686,7 @@ export function mount(root, ctx) {
     // N3-2: fokus di luar panel ini bukan urusan panel ini.
     const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
     const caret = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
-    if (!state) root.replaceChildren(heading, text("p", {}, "Memuat daftar transfer…"));
+    if (!state) root.replaceChildren(heading, text("p", {}, "Loading transfers…"));
     else {
       if (root.children[1] !== grid) root.replaceChildren(heading, grid);
       drawZones();

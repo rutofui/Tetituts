@@ -13,7 +13,7 @@ impl Drag {
     pub fn new() -> io::Result<Drag> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "drag: belum diimplementasikan (kerangka WS-01)",
+            "Native drag and drop is not implemented",
         ))
     }
 }

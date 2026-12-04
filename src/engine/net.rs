@@ -513,7 +513,7 @@ fn resolve(target: &RouteTarget) -> io::Result<Vec<SocketAddr>> {
         }
         RouteTarget::Ble(_) => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "rute BLE belum tersedia",
+            "BLE routing is unavailable",
         )),
     }
 }
@@ -570,7 +570,7 @@ fn read_first_msg(conn: &mut Connection) -> io::Result<Message> {
         Some((&tag, body)) if tag == FrameTag::Msg.as_u8() => proto::decode_msg_frame(body),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "frame pertama bukan Msg",
+            "The first frame is not a message",
         )),
     }
 }
@@ -843,7 +843,7 @@ fn decode_pair_frame(frame: &[u8]) -> io::Result<PairMsg> {
     if frame.len() > MAX_PAIR_MSG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "frame pair/1 terlalu besar",
+            "The pair/1 frame is too large",
         ));
     }
     decode_pair(frame)
@@ -905,7 +905,7 @@ fn pair_worker(
                         if held.len() >= PAIR_HELD_MAX {
                             return fail(io::Error::new(
                                 io::ErrorKind::InvalidData,
-                                "terlalu banyak frame pair/1 selama dialog",
+                                "Too many pair/1 frames during the pairing dialog",
                             ));
                         }
                         held.push_back(msg);
@@ -1304,10 +1304,12 @@ fn ble_open_data(
     binding: &ControlBinding,
     io_timeout: Duration,
 ) -> io::Result<Connection> {
-    let link = lock(&ble.live)
-        .get(&peer)
-        .cloned()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "link BLE tidak tersedia"))?;
+    let link = lock(&ble.live).get(&peer).cloned().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            "The BLE connection is unavailable",
+        )
+    })?;
     let deadline = Instant::now() + ble.timeout;
     let io = loop {
         match link.open_data() {
@@ -1482,7 +1484,7 @@ impl Net {
         if self.down {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "jaringan dimatikan",
+                "Networking is disabled",
             ));
         }
         if let Some(current) = self.port {
@@ -1800,7 +1802,7 @@ impl Net {
         if !manual.contains(&target.to_string()) && manual.len() >= routes::MAX_MANUAL_TARGETS {
             return Err(EngineError::new(
                 ERR_MANUAL_FULL,
-                "perangkat ini sudah punya 8 alamat manual; hapus satu dulu",
+                "This device already has 8 manual addresses. Remove one before adding another.",
             ));
         }
         self.routes.add(peer, target, RouteSource::Manual);
@@ -1857,12 +1859,12 @@ impl Net {
         Some(DataDialer::from_fn(move |offer: OfferId| {
             // Rute dipilih SAAT open (K30-12): koneksi kendali yang sama.
             let target = lock(&targets).get(&peer).cloned().ok_or_else(|| {
-                io::Error::new(io::ErrorKind::NotConnected, "rute data tidak tersedia")
+                io::Error::new(io::ErrorKind::NotConnected, "The data route is unavailable")
             })?;
             if matches!(target, RouteTarget::Ble(_)) {
                 // Sesi BLE: kanal data logis pada link kendali yang sama, bukan TCP.
                 let ble = ble.as_ref().ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::Unsupported, "rute BLE belum tersedia")
+                    io::Error::new(io::ErrorKind::Unsupported, "BLE routing is unavailable")
                 })?;
                 return ble_open_data(&cx, ble, peer, offer, &binding, io_timeout);
             }
@@ -2584,7 +2586,7 @@ impl PairingFlow {
         self.window.open(now).map_err(|_| {
             EngineError::new(
                 codes::INVALID_ARGUMENT,
-                "ada kandidat pairing yang menunggu keputusan",
+                "A pairing request is waiting for a response.",
             )
         })?;
         // Gerbang transport dibuka SAMPAI tenggat jendela (K30-16), bukan tanpa batas.
@@ -2612,7 +2614,7 @@ impl PairingFlow {
         if self.outbound.is_some() {
             return Err(EngineError::new(
                 ERR_BUSY,
-                "pairing keluar lain sedang berjalan",
+                "Another outgoing pairing attempt is in progress.",
             ));
         }
         self.outbound = Some(OutLink {
@@ -2669,7 +2671,7 @@ impl PairingFlow {
         now: Instant,
     ) -> Result<Vec<PairingOut>, EngineError> {
         self.clock = Some(now);
-        let unknown = || EngineError::new(codes::INVALID_ARGUMENT, "percobaan pairing tak dikenal");
+        let unknown = || EngineError::new(codes::INVALID_ARGUMENT, "Unknown pairing attempt.");
         let decision = Some((perms, make_controller));
         let inbound_id = self
             .inbound

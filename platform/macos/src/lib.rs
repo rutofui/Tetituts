@@ -117,7 +117,7 @@ mod zero {
     fn unsupported(what: &str) -> io::Error {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("{what}: komponen nol (adaptor macOS tidak tersedia)"),
+            format!("{what}: null component (the macOS adapter is unavailable)"),
         )
     }
 

@@ -57,7 +57,7 @@ pub mod hexid {
         let raw = s.as_bytes();
         if raw.len() != N * 2 {
             return Err(format!(
-                "id harus {} karakter hex, dapat {}",
+                "The ID requires {} hexadecimal characters (received {}).",
                 N * 2,
                 raw.len()
             ));
@@ -66,7 +66,7 @@ pub mod hexid {
         for (i, byte) in out.iter_mut().enumerate() {
             match (nibble(raw[2 * i]), nibble(raw[2 * i + 1])) {
                 (Some(h), Some(l)) => *byte = (h << 4) | l,
-                _ => return Err("id harus hex huruf kecil".to_string()),
+                _ => return Err("The ID must use lowercase hexadecimal characters.".to_string()),
             }
         }
         Ok(out)
@@ -227,7 +227,7 @@ impl<'de> Deserialize<'de> for LayoutVersion {
             Ok(LayoutVersion)
         } else {
             Err(de::Error::custom(format!(
-                "version tata letak {v} tidak didukung (hanya {})",
+                "Layout version {v} is unsupported (supported version: {}).",
                 Self::CURRENT
             )))
         }

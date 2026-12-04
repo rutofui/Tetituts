@@ -140,7 +140,7 @@ fn expect_denied(controller: &TestPeer, why: &str) {
     controller.expect_event(&format!("tujuan menolak: {why}"), |e| match e {
         EngineEvent::Notice { code, message }
             if *code == "fokus_tidak_tersedia"
-                && message.starts_with("perangkat tujuan menolak kendali")
+                && message.starts_with("The destination device denied control")
                 && message.contains(why) =>
         {
             Some(())
@@ -392,7 +392,7 @@ fn locked_target_refuses_lease() {
     // Kunci diproses aktor tujuan secara asinkron: beri waktu singkat sebelum fokus.
     std::thread::sleep(Duration::from_millis(200));
     f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
-    expect_denied(&f.controller, "layar terkunci");
+    expect_denied(&f.controller, "screen is locked");
     assert!(never_controlled(&f, 0, Duration::from_millis(1500)));
     assert!(is_local(&f.controller.state()));
 }
@@ -412,9 +412,9 @@ fn takeover_pause_blocks_refocus_until_it_expires() {
     expect_lease_gone(&f, 4);
     release(&f.controller, &[4]);
 
-    // Di dalam jeda: ditolak dengan alasan "baru diambil alih".
+    // Di dalam jeda: ditolak dengan alasan "control was recently taken back".
     f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
-    expect_denied(&f.controller, "baru diambil alih");
+    expect_denied(&f.controller, "control was recently taken back");
     assert!(taken.elapsed() < pause, "uji terlalu lambat untuk jeda");
     assert!(never_controlled(&f, 0, QUIET));
     assert!(is_local(&f.controller.state()));
@@ -454,7 +454,7 @@ fn target_that_is_controlling_another_peer_refuses_with_busy() {
     });
 
     c.call_ok(Cmd::Focus(FocusTarget::Peer(t.id)));
-    expect_denied(&c, "sedang sibuk");
+    expect_denied(&c, "device is busy");
     assert!(never(Duration::from_millis(1500), || {
         t.state().controlled_by.is_some()
     }));
@@ -508,7 +508,7 @@ fn target_lock_ends_the_lease_and_needs_a_new_focus_after_unlock() {
     // penolakan datang dari kunci, bukan dari tuts tertahan).
     release(&f.controller, &[4, 9]);
     f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
-    expect_denied(&f.controller, "layar terkunci");
+    expect_denied(&f.controller, "screen is locked");
     assert!(is_local(&f.controller.state()));
     type_on(&f.controller, key(12));
     assert!(never(QUIET, || got(&f.targets[0].sink).contains(&key(12))));

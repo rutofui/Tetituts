@@ -82,7 +82,7 @@ fn can_post() -> bool {
 fn desktop_unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
-        "inject: desktop input tidak tersedia",
+        "Input injection: the input desktop is unavailable",
     )
 }
 
@@ -128,7 +128,7 @@ impl Sink {
                     return Err(desktop_unavailable());
                 }
                 let event = control_event(Control::Key(usage), false)
-                    .ok_or_else(|| io::Error::other("ulangan tuts tak terpetakan"))?;
+                    .ok_or_else(|| io::Error::other("Unmapped key repeat"))?;
                 post(&[event])
             })
             .ok();
@@ -322,7 +322,9 @@ fn post(events: &[INPUT]) -> io::Result<()> {
         };
         Err(io::Error::new(
             kind,
-            format!("inject: SendInput menyisipkan {inserted} dari {expected} (kode {code})"),
+            format!(
+                "Input injection: SendInput inserted {inserted} of {expected} events (code {code})"
+            ),
         ))
     }
 }

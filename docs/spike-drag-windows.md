@@ -1,38 +1,38 @@
-# Probe sumber Explorer untuk pilot Explorer → Finder
+# Explorer source probe for the Explorer → Finder pilot
 
-**Status** — example tersedia dan pembacaan fisik belum diuji. Explorer bertindak sebagai sumber OLE. Jendela probe di PC yang sama bertindak sebagai `IDropTarget`. Tujuan Finder diuji terpisah pada Mac.
+The example is available. Physical verification of the read operation is pending. Explorer acts as the OLE source. The probe window on the same PC acts as the `IDropTarget`. Finder is tested separately as a destination on a Mac.
 
-## Apa yang diukur
+## What the probe measures
 
-Thread utama memanggil `OleInitialize`, memasang jendela di tengah tepi kanan area kerja monitor utama, mendaftarkannya dengan `RegisterDragDrop`, dan memompa pesan semua jendela pada STA. Saat konfigurasi layar berubah, probe menghitung ulang posisi tepi. Jendela terlihat dan mengambil ruang klik selama probe berjalan. Tutup dengan X untuk mencabut registrasi dan mengakhiri STA. [RegisterDragDrop](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-registerdragdrop)
+The main thread calls `OleInitialize`, positions a window midway down the right edge of the primary monitor's work area, registers it with `RegisterDragDrop`, and pumps messages for all windows on the single-threaded apartment (STA). The probe recalculates its position when the display configuration changes. Its window is visible and receives clicks while it runs. Close the window with X to revoke registration and exit the STA. [RegisterDragDrop](https://learn.microsoft.com/en-us/windows/win32/api/ole2/nf-ole2-registerdragdrop)
 
-Saat `DragEnter`, probe memeriksa `MK_LBUTTON` dan keadaan tombol saat itu, meminta `CF_HDROP` dari `IDataObject::GetData`, membaca nama dengan `DragQueryFileW`, lalu melepas medium dengan `ReleaseStgMedium`. Probe mengambil sampel tombol lagi setelah pembacaan. Log memuat ID thread, koordinat, mask efek, daftar path, dan waktu sejak callback masuk. Daftar dibatasi pada 10.000 path pilihan teratas dan empat juta unit UTF-16. Folder tampil sebagai satu path. [IDropTarget::DragEnter](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-idroptarget-dragenter)
+On `DragEnter`, the probe checks `MK_LBUTTON` and the current button state, requests `CF_HDROP` from `IDataObject::GetData`, reads names with `DragQueryFileW`, and releases the medium with `ReleaseStgMedium`. It samples the button again after reading. The log records the thread ID, coordinates, effects mask, list of paths, and time elapsed since callback entry. The list is capped at the first 10,000 selected paths and four million UTF-16 code units. A folder appears as a single path. [IDropTarget::DragEnter](https://learn.microsoft.com/en-us/windows/win32/api/oleidl/nf-oleidl-idroptarget-dragenter)
 
-| Mode | Saat hover | Akhir gesture di area probe |
+| Mode | While hovering | How the gesture ends in the probe area |
 |---|---|---|
-| `copy` | Menawarkan COPY hanya bila diizinkan Explorer dan daftar terbaca saat tombol ditahan | Operator melepas klik. Callback Drop mengembalikan NONE. |
-| `cancel` | Selalu NONE | Operator menekan Escape sambil tetap menahan klik. Catat berakhirnya drag di Explorer serta DragLeave. |
+| `copy` | Offers COPY only if Explorer allows it and the list can be read while the button is held | Release the mouse button. The Drop callback returns NONE. |
+| `cancel` | Always NONE | Press Escape while holding the mouse button. Observe the drag ending in Explorer and record DragLeave. |
 
-Kedua mode hanya membaca nama. Probe tidak membuka isi, memilih folder tujuan, menulis berkas, menyuntikkan input, atau meminta Explorer menghapus sumber. Bila kursor keluar dari probe, target di bawah kursor mengendalikan drop berikutnya.
+Both modes read names only. The probe leaves the source intact. It performs no file-content reads, destination folder selection, file writes, or input injection. Once the cursor leaves the probe, the target under the cursor controls the next drop.
 
-## Build dari Mac
+## Build from a Mac
 
-Gunakan target Rust `x86_64-pc-windows-gnu` dan, untuk link, toolchain host MinGW-w64 x86-64 dengan `x86_64-w64-mingw32-dlltool` dan linker GCC. Dari root checkout:
+Use the Rust target `x86_64-pc-windows-gnu`. Linking requires a MinGW-w64 x86-64 host toolchain with `x86_64-w64-mingw32-dlltool` and the GCC linker. Run from the checkout root.
 
 ```sh
 rtk proxy /Users/ahmadluthfi/.codex/skills/orchestrator/scripts/jalankan-aman.sh --label WS-5/explorer -- rtk proxy cargo check -j 1 --locked --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windows-gnu --example drag_probe
 rtk proxy /Users/ahmadluthfi/.codex/skills/orchestrator/scripts/jalankan-aman.sh --label WS-5/explorer -- rtk proxy cargo build -j 1 --locked --manifest-path platform/windows/Cargo.toml --target x86_64-pc-windows-gnu --example drag_probe
 ```
 
-Dengan direktori target bawaan, hasil build ada di `platform/windows/target/x86_64-pc-windows-gnu/debug/examples/drag_probe.exe`. Catat SHA-256 saat menyerahkan biner. Build pada Mac run ini berhenti sebelum link karena `dlltool` tidak tersedia.
+With the default target directory, the build produces `platform/windows/target/x86_64-pc-windows-gnu/debug/examples/drag_probe.exe`. Record its SHA-256 when handing off the binary. The Mac build for this run stopped before linking because `dlltool` was unavailable.
 
-## Sesi operator HYPE-R
+## HYPE-R operator session
 
-Sesi fisik menunggu biner dan persetujuan untuk menjalankan probe. Build dan tes otomatis di HYPE-R tetap tertahan karena pengaman Windows belum tersedia.
+The physical session requires the binary and approval to run the probe. Automated builds and tests on HYPE-R are waiting for the Windows safety wrapper.
 
-1. Pakai desktop interaktif Windows 11, mouse fisik dengan tombol utama di kiri, Explorer serta probe pada tingkat izin pengguna biasa. Catat build Windows, SHA-256 biner dan susunan layar. Siapkan folder uji berisi berkas lokal, pilihan multi-berkas dan folder Unicode. Catat path dan hash berkas awal. Nama lengkap akan tercetak di log.
-2. Dari PowerShell di folder biner, jalankan `.\drag_probe.exe copy | Tee-Object copy.log`. Seret pilihan dari Explorer ke bagian kosong di bawah judul jendela probe. Tahan klik dan berhenti bergerak. Cocokkan seluruh daftar path dengan pilihan ketika tombol **masih ditahan**. Pastikan ID thread DragEnter sama dengan STA, `held_before=true`, `held_after=true`, dan `hover_effect=1`. Baru lepaskan di bagian kosong dan catat `Drop … effect=NONE`.
-3. Tutup probe. Jalankan `.\drag_probe.exe cancel | Tee-Object cancel.log`. Ulangi hover, cocokkan path dan `hover_effect=0`, lalu tekan Escape sebelum melepas klik. Catat `DragLeave`, hilangnya ghost drag saat tombol masih ditahan, dan apakah klik/drag berikutnya normal. DragLeave juga bisa terjadi saat kursor keluar, sehingga pengamatan operator diperlukan.
-4. Ulangi sepuluh kali per mode. Catat hasil tiap percobaan, kesesuaian nama dan jumlah, waktu callback, sumber utuh serta salinan/sisa tak terduga. Cocokkan hash awal dan akhir. Ambang baca ≥9/10, sumber utuh 10/10, Escape bersih 10/10, nol sisa dan tombol macet. Pembacaan setelah release cepat dicatat gagal jika sampel tombol kedua sudah lepas.
+1. Use an interactive Windows 11 desktop with a physical mouse whose primary button is on the left. Run Explorer and the probe with standard user privileges. Record the Windows build, binary SHA-256, and display layout. Create a test folder with local files, a multi-file selection, and a folder with a Unicode name. Record the initial paths and file hashes. The probe prints the full names in its log.
+2. From PowerShell in the binary directory, run `.\drag_probe.exe copy | Tee-Object copy.log`. Drag the selection from Explorer to the blank space below the probe window's title. Hold the mouse button and stop moving. Compare the full path list with the selection while **still holding the button**. Confirm that DragEnter runs on the STA thread and that `held_before=true`, `held_after=true`, and `hover_effect=1`. Then release the button over the blank space and record `Drop … effect=NONE`.
+3. Close the probe. Run `.\drag_probe.exe cancel | Tee-Object cancel.log`. Repeat the hover, verify the paths and `hover_effect=0`, then press Escape before releasing the mouse button. Record `DragLeave`, whether the drag image disappeared while the button was held, and whether the next click or drag works normally. Moving the cursor out of the window can also trigger DragLeave, so direct observation is required.
+4. Repeat ten times in each mode. Record each trial's result, name and count match, callback time, source integrity, and any unexpected copies or leftover files. Compare the initial and final hashes. Require successful reads in at least 9/10 trials, intact sources in 10/10, clean Escape cancellation in 10/10, zero leftover files, and zero stuck buttons. Count a read after a rapid release as a failure if the second button sample already shows that the button was released.
 
-Probe ini mengukur komponen sumber lokal. Penghentian drag oleh adaptor tanpa Escape fisik, kontinuitas saat capture beralih, tepi produk saat idle, dan dispatcher Tauri masih memerlukan pengujian integrasi. Arah Finder → Explorer juga masih terbuka. Untuk membuktikan Explorer sebagai tujuan, helper harus menjalankan `DoDragDrop`, menyediakan `FileGroupDescriptorW` dan `FileContents` per indeks melalui `IStream`, lalu membuktikan verifikasi byte, pilihan subfolder, dan pembersihan saat stream dibatalkan. Belum ada hasil fisik untuk kedua arah.
+The probe measures the local source component. Integration tests still need to cover adapter-driven drag cancellation without a physical Escape keypress, continuity during capture handoff, the product's screen-edge behavior while idle, and the Tauri dispatcher. The Finder → Explorer direction remains open. To validate Explorer as a destination, the helper must call `DoDragDrop`, provide `FileGroupDescriptorW` and indexed `FileContents` over `IStream`, and verify byte integrity, subfolder selection, and cleanup after canceled streams. Physical results are pending for both directions.

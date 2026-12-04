@@ -369,8 +369,7 @@ mod sys {
             let alive = !locked || state.feed(Signal::Lock);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
             shared.hwnd.store(hwnd as usize, Ordering::SeqCst);
-            state.registered =
-                WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            state.registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
             if !alive || shared.stop.load(Ordering::SeqCst) {
                 DestroyWindow(hwnd);
             }

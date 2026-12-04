@@ -84,25 +84,26 @@ fn classify(name: &str, detail: &str) -> io::Error {
     let (kind, text) = match name {
         "org.bluez.Error.NotReady" => (
             NotConnected,
-            "Bluetooth mati atau adaptor belum siap; nyalakan Bluetooth".to_string(),
+            "Bluetooth is off or the adapter is not ready. Turn on Bluetooth.".to_string(),
         ),
         "org.bluez.Error.NotAuthorized"
         | "org.bluez.Error.NotPermitted"
         | "org.freedesktop.DBus.Error.AccessDenied" => (
             PermissionDenied,
-            "akses Bluetooth ditolak (polkit/D-Bus); pastikan pengguna boleh memakai BlueZ"
+            "Bluetooth access was denied (polkit/D-Bus). Check that this user can access BlueZ."
                 .to_string(),
         ),
         "org.freedesktop.DBus.Error.ServiceUnknown"
         | "org.freedesktop.DBus.Error.NameHasNoOwner" => (
             Unsupported,
-            "layanan BlueZ (bluetoothd) tidak berjalan".to_string(),
+            "The BlueZ service (bluetoothd) is not running".to_string(),
         ),
-        "org.bluez.Error.NotSupported" => {
-            (Unsupported, "operasi tidak didukung adaptor".to_string())
-        }
+        "org.bluez.Error.NotSupported" => (
+            Unsupported,
+            "The adapter does not support this operation".to_string(),
+        ),
         "org.bluez.Error.Failed" | "org.bluez.Error.ConnectionAttemptFailed" => {
-            (ConnectionRefused, format!("hubungan gagal: {detail}"))
+            (ConnectionRefused, format!("Connection failed: {detail}"))
         }
         "org.bluez.Error.InProgress" | "org.bluez.Error.AlreadyExists" => {
             (Other, format!("sedang berjalan: {detail}"))
@@ -118,7 +119,7 @@ fn zb(e: zbus::Error) -> io::Error {
         zbus::Error::FDO(f) => classify(f.name().as_str(), &f.to_string()),
         zbus::Error::InputOutput(_) | zbus::Error::Address(_) => io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("ble: bus sistem D-Bus tidak tersedia ({e})"),
+            format!("BLE: the D-Bus system bus is unavailable ({e})"),
         ),
         _ => other(e.to_string()),
     }
@@ -148,7 +149,7 @@ fn parse_id(id: &str) -> io::Result<Id> {
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!("ble: id kandidat tidak dikenal: {id:?}"),
+        format!("BLE: unknown candidate ID {id:?}"),
     ))
 }
 
@@ -220,13 +221,13 @@ fn ready_adapter(conn: &Connection, need: &[&str]) -> io::Result<String> {
     let (path, props) = pick_adapter(&m, need).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "ble: tidak ada adaptor Bluetooth (BlueZ) yang mendukung BLE",
+            "BLE: BlueZ found no Bluetooth adapters that support BLE",
         )
     })?;
     if b(props, "Powered") != Some(true) {
         return Err(io::Error::new(
             io::ErrorKind::NotConnected,
-            "ble: Bluetooth mati; nyalakan Bluetooth lalu coba lagi",
+            "Bluetooth is off. Turn it on and try again.",
         ));
     }
     Ok(path.to_string())
@@ -367,7 +368,7 @@ fn do_connect(conn: &Connection, id: Id) -> io::Result<Box<dyn MessagePipe>> {
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::NotFound,
-                    format!("ble: perangkat {a} belum ditemukan BlueZ"),
+                    format!("BLE: BlueZ has not discovered device {a}"),
                 )
             })?,
     };
@@ -385,7 +386,7 @@ fn do_connect(conn: &Connection, id: Id) -> io::Result<Box<dyn MessagePipe>> {
             if Instant::now() > deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "ble: layanan GATT tidak kunjung terselesaikan",
+                    "BLE: GATT service discovery timed out",
                 ));
             }
             thread::sleep(Duration::from_millis(100));
@@ -406,13 +407,13 @@ fn do_connect(conn: &Connection, id: Id) -> io::Result<Box<dyn MessagePipe>> {
         let (tx_path, tx_props) = find(CHAR_TX_UUID).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "ble: karakteristik TX Tetituts tidak ditemukan",
+                "BLE: the Tetituts TX characteristic was not found",
             )
         })?;
         let (rx_path, rx_props) = find(CHAR_RX_UUID).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "ble: karakteristik RX Tetituts tidak ditemukan",
+                "BLE: the Tetituts RX characteristic was not found",
             )
         })?;
         let att = [&rx_props, &tx_props]
@@ -558,10 +559,10 @@ impl TxChar {
         let (end, drv, incoming) = {
             let mut st = lock(&self.st);
             if st.pipe.as_ref().is_some_and(|d| !d.is_closed()) {
-                return Err(fdo::Error::Failed("sudah melayani satu central".into()));
+                return Err(fdo::Error::Failed("A central is already connected".into()));
             }
             let Some(incoming) = st.incoming.clone() else {
-                return Err(fdo::Error::Failed("iklan tidak aktif".into()));
+                return Err(fdo::Error::Failed("Advertising is not active".into()));
             };
             let (end, drv) = pipe(FALLBACK_MTU, PIPE_DEPTH);
             st.pipe = Some(drv.clone());
@@ -640,7 +641,7 @@ impl RxChar {
             st.pipe.clone()
         };
         let Some(drv) = drv.filter(|d| !d.is_closed()) else {
-            return Err(fdo::Error::Failed("belum subscribe ke TX".into()));
+            return Err(fdo::Error::Failed("TX subscription required".into()));
         };
         if let Some(att) = options.get("mtu").and_then(|v| u16::try_from(&**v).ok()) {
             drv.set_mtu(payload_mtu(Some(usize::from(att))));
@@ -649,7 +650,7 @@ impl RxChar {
             // Aliran rusak bila pesan dibuang: tutup tautan.
             drv.close();
             return Err(fdo::Error::Failed(
-                "antrean masuk penuh atau pipa tertutup".into(),
+                "The inbound queue is full or the pipe is closed".into(),
             ));
         }
         Ok(())
@@ -831,7 +832,7 @@ mod tests {
         );
         assert!(classify("org.bluez.Error.NotReady", "")
             .to_string()
-            .contains("Bluetooth mati"));
+            .contains("Bluetooth is off"));
         assert_eq!(
             classify("org.freedesktop.DBus.Error.AccessDenied", "").kind(),
             PermissionDenied

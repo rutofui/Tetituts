@@ -29,7 +29,7 @@ pub fn app_update_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> UpdateInf
     }
 }
 
-const UNAVAILABLE: &str = "Pembaruan tidak tersedia untuk build ini.";
+const UNAVAILABLE: &str = "Updates are unavailable in this build.";
 
 fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'static str> {
     let configured = app.config().plugins.0.get("updater").is_some_and(|config| {
@@ -56,7 +56,7 @@ fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'
                 path.is_absolute() && path.is_file()
             })
         {
-            return Some("Pembaruan dari aplikasi tersedia untuk AppImage. Untuk paket .deb, unduh paket terbaru dari GitHub Releases.");
+            return Some("In-app updates are available for AppImage. For .deb installations, download the latest package from GitHub Releases.");
         }
     }
     None
@@ -99,7 +99,7 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn busy_reason(state: &AppState) -> Option<&'static str> {
     if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
-        return Some("Akhiri kendali perangkat atau siaran sebelum memasang pembaruan.");
+        return Some("End the device control or broadcast session before installing updates.");
     }
     let transfer_pending = state.transfers.iter().any(|transfer| {
         matches!(
@@ -111,7 +111,7 @@ fn busy_reason(state: &AppState) -> Option<&'static str> {
                 | TransferState::Conflict { .. }
         )
     });
-    transfer_pending.then_some("Selesaikan transfer berkas sebelum memasang pembaruan.")
+    transfer_pending.then_some("Complete file transfers before installing updates.")
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -153,9 +153,12 @@ pub async fn app_update_install<R: tauri::Runtime>(
     {
         static INSTALL: tauri::async_runtime::Mutex<()> =
             tauri::async_runtime::Mutex::const_new(());
-        let _install = INSTALL
-            .try_lock()
-            .map_err(|_| EngineError::new("pembaruan_berjalan", "Pembaruan sedang dipasang."))?;
+        let _install = INSTALL.try_lock().map_err(|_| {
+            EngineError::new(
+                "pembaruan_berjalan",
+                "An update is already being installed.",
+            )
+        })?;
         let updater = updater(&app)?;
         ensure_idle(&app)?;
         let mut update = updater
@@ -166,7 +169,7 @@ pub async fn app_update_install<R: tauri::Runtime>(
             .ok_or_else(|| {
                 EngineError::new(
                     "versi_berubah",
-                    "Versi rilis berubah. Periksa pembaruan kembali.",
+                    "The release version has changed. Check for updates again.",
                 )
             })?;
         update.timeout = Some(Duration::from_secs(300));

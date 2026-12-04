@@ -13,7 +13,7 @@
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("drag_probe hanya untuk macOS");
+    eprintln!("drag_probe runs only on macOS");
     std::process::exit(2);
 }
 
@@ -56,15 +56,15 @@ mod probe {
     const USAGE: &str = "\
 pemakaian: drag_probe [--self-test] <mode> [opsi]
 mode:
-  read           langkah 1: baca daftar berkas dari pasteboard drag saat Anda menyeret dari Finder (tahan klik kiri)
-  promise        langkah 2: seret ubin jendela bantu ke folder Finder; terima jalur tujuan file-promise
-  cancel         langkah 5: seret ubin lalu tekan Escape sambil menahan; tidak boleh ada berkas jatuh
-  inject         langkah 3: seluruh gesture (tekan, seret, jatuhkan) dari injektor WS-20, tanpa sentuhan fisik
-  inject-cancel  langkah 5: gesture injektor + Escape injeksi di tengah; tidak boleh ada berkas jatuh
-  abort-mid      langkah 5: injektor berhenti di tengah gesture; watchdog melepas tombol setelah --watchdog detik
-opsi: --name-prefix <awalan nama aksi> --trials N (10) --report <berkas> --timeout <detik> --expect a,b --dest-root <folder>
+  read           Step 1: Read the drag pasteboard's file list while holding the left mouse button and dragging from Finder
+  promise        Step 2: Drag the helper window tile to a Finder folder and receive the file promise's destination path
+  cancel         Step 5: Drag the tile and press Escape while holding the button. Expect no file delivery.
+  inject         Step 3: Use the WS-20 injector for the full press, drag, and drop gesture
+  inject-cancel  Step 5: Inject the gesture and press Escape mid-drag. Expect no file delivery.
+  abort-mid      Step 5: Stop the injector mid-gesture. The watchdog releases the button after --watchdog seconds.
+Options: --name-prefix <name prefix> --trials N (10) --report <file> --timeout <seconds> --expect a,b --dest-root <folder>
       --drop self|cursor|<x>,<y> (inject; bawaan self) --watchdog <detik> (3) --workdir <folder>
-keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak konklusif
+Exit codes: 0 passed, 1 failed, 2 invalid arguments, 3 report write failed, 4 inconclusive
 ";
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,12 +132,12 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
     fn parse_args(args: &[String]) -> Result<Option<Config>, String> {
         let args: Vec<&String> = args.iter().filter(|a| !a.starts_with("-psn_")).collect();
         let mut i = usize::from(args.first().is_some_and(|a| a.as_str() == "--self-test"));
-        let mode_s = args.get(i).ok_or("mode kosong")?;
+        let mode_s = args.get(i).ok_or("Missing mode")?;
         i += 1;
         if mode_s.as_str() == "--help" || mode_s.as_str() == "-h" {
             return Ok(None);
         }
-        let mode = Mode::parse(mode_s).ok_or_else(|| format!("mode tidak dikenal: {mode_s}"))?;
+        let mode = Mode::parse(mode_s).ok_or_else(|| format!("Unknown mode: {mode_s}"))?;
         let mut trials = 10usize;
         let mut report: Option<PathBuf> = None;
         let mut timeout: Option<f64> = None;
@@ -151,7 +151,9 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             let a = args[i];
             i += 1;
             let mut val = |name: &str| -> Result<String, String> {
-                let v = args.get(i).ok_or_else(|| format!("{name} butuh nilai"))?;
+                let v = args
+                    .get(i)
+                    .ok_or_else(|| format!("{name} requires a value"))?;
                 i += 1;
                 Ok((*v).clone())
             };
@@ -159,18 +161,18 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 "--trials" => {
                     trials = val("--trials")?
                         .parse()
-                        .map_err(|_| "--trials bukan angka")?;
+                        .map_err(|_| "--trials requires a number")?;
                     if !(1..=100).contains(&trials) {
-                        return Err("--trials harus 1..=100".into());
+                        return Err("--trials must be between 1 and 100".into());
                     }
                 }
                 "--report" => report = Some(PathBuf::from(val("--report")?)),
                 "--timeout" => {
                     let t: f64 = val("--timeout")?
                         .parse()
-                        .map_err(|_| "--timeout bukan angka")?;
+                        .map_err(|_| "--timeout requires a number")?;
                     if !(1.0..=600.0).contains(&t) {
-                        return Err("--timeout harus 1..=600".into());
+                        return Err("--timeout must be between 1 and 600".into());
                     }
                     timeout = Some(t);
                 }
@@ -191,8 +193,8 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                         xy => {
                             let (x, y) = xy.split_once(',').ok_or("--drop: self|cursor|<x>,<y>")?;
                             DropSpec::Point(
-                                x.parse().map_err(|_| "--drop: x bukan angka")?,
-                                y.parse().map_err(|_| "--drop: y bukan angka")?,
+                                x.parse().map_err(|_| "--drop: x must be a number")?,
+                                y.parse().map_err(|_| "--drop: y must be a number")?,
                             )
                         }
                     }
@@ -200,14 +202,14 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 "--watchdog" => {
                     watchdog = val("--watchdog")?
                         .parse()
-                        .map_err(|_| "--watchdog bukan angka")?;
+                        .map_err(|_| "--watchdog requires a number")?;
                     if !(0.5..=30.0).contains(&watchdog) {
-                        return Err("--watchdog harus 0.5..=30".into());
+                        return Err("--watchdog must be between 0.5 and 30".into());
                     }
                 }
                 "--workdir" => workdir = Some(PathBuf::from(val("--workdir")?)),
                 "--help" | "-h" => return Ok(None),
-                other => return Err(format!("argumen tidak dikenal: {other}")),
+                other => return Err(format!("Unknown argument: {other}")),
             }
         }
         let workdir = workdir.unwrap_or_else(|| {
@@ -222,7 +224,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             match timeout {
                 Some(t) if t < watchdog + margin => {
                     return Err(format!(
-                        "--timeout {t} harus >= --watchdog + {margin} ({})",
+                        "--timeout {t} must be at least --watchdog + {margin} ({})",
                         watchdog + margin
                     ))
                 }
@@ -271,7 +273,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             let _ = std::fs::create_dir_all(parent);
         }
         let Some(mtm) = MainThreadMarker::new() else {
-            eprintln!("drag_probe: harus berjalan di thread utama");
+            eprintln!("drag_probe must run on the main thread");
             return 2;
         };
         let mut report = Report::new(cfg.mode.name());
@@ -324,12 +326,12 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
         );
         if let Err(e) = report.write_atomic(&cfg.report) {
             eprintln!(
-                "drag_probe: gagal menulis laporan {}: {e}",
+                "drag_probe: Could not write the report to {}: {e}",
                 cfg.report.display()
             );
             return 3;
         }
-        eprintln!("laporan: {}", cfg.report.display());
+        eprintln!("Report: {}", cfg.report.display());
         report.exit_code()
     }
 
@@ -351,15 +353,15 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             };
             if !inject::can_post() {
                 return Err(missing(
-                    "izin mengirim event input (Accessibility/Post Event) belum diberikan untuk bundel ini (H-1b)".into(),
+                    "Permission to post input events (Accessibility/Post Event) has not been granted for this bundle (H-1b)".into(),
                 ));
             }
-            let mut sink = Sink::arm().map_err(|e| missing(format!("Sink::arm gagal: {e}")))?;
+            let mut sink = Sink::arm().map_err(|e| missing(format!("Sink::arm failed: {e}")))?;
             let mons = monitors::Provider::new()
                 .and_then(|p| p.monitors())
-                .map_err(|e| (Status::Fail, format!("daftar monitor gagal: {e}")))?;
+                .map_err(|e| (Status::Fail, format!("Could not list monitors: {e}")))?;
             if mons.is_empty() {
-                return Err((Status::Fail, "tidak ada monitor aktif".into()));
+                return Err((Status::Fail, "No active monitors".into()));
             }
             sink.set_monitors(&mons);
             Ok(Injector(Arc::new(Mutex::new(sink))))
@@ -369,7 +371,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             let mut s = self.0.lock().unwrap_or_else(|p| p.into_inner());
             // Dicek SETELAH kunci didapat: tak ada event baru sesudah pelepasan jalur sinyal/terminate.
             if SHUTDOWN.load(Ordering::SeqCst) {
-                return Err("proses berhenti (sinyal/terminate)".into());
+                return Err("The process is shutting down (signal or termination)".into());
             }
             s.dispatch(input)
                 .map_err(|e| format!("dispatch {input:?}: {e}"))
@@ -505,7 +507,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 break;
             }
         }
-        Err("sesi drag tidak dimulai oleh event injeksi dalam 2 s".into())
+        Err("The injected event did not start the drag session within 2 seconds".into())
     }
 
     fn gesture_inner(inj: &Injector, plan: &Plan) -> Result<String, String> {
@@ -539,7 +541,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 }
                 inj.send(Input::Up(Control::Button(1)))?;
                 nap(&plan.stop, Duration::from_millis(100));
-                Ok("tekan-seret-lepas selesai".into())
+                Ok("Press, drag, and release completed".into())
             }
             Kind::Cancel => {
                 wait_begun(plan)?;
@@ -567,7 +569,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 inj.send(Input::Up(Control::Button(1)))?;
                 nap(&plan.stop, Duration::from_millis(100));
                 Ok(
-                    "Escape injeksi dikirim, tombol ditahan sampai sesi berakhir lalu dilepas"
+                    "Sent an injected Escape event, held the button until the session ended, then released it"
                         .into(),
                 )
             }
@@ -586,7 +588,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 inj.release_all()?;
                 nap(&plan.stop, Duration::from_millis(100));
                 Ok(format!(
-                    "ditahan {:.1}s tanpa event: sesi berakhir sendiri selama tahan={}, moved {}->{}; watchdog melepas tombol",
+                    "Held for {:.1}s without events: session ended while held={}, moves {} to {}. The watchdog released the button.",
                     plan.watchdog.as_secs_f64(),
                     !ended0 && ended1,
                     moved0,
@@ -618,7 +620,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
         match (r, inj.release_all()) {
             (Ok(s), Ok(())) => Ok(s),
             (Err(e), Ok(())) => Err(e),
-            (Ok(_), Err(e)) => Err(format!("pelepasan akhir gagal: {e}")),
+            (Ok(_), Err(e)) => Err(format!("Final release failed: {e}")),
             (Err(a), Err(b)) => Err(format!("{a}; pelepasan akhir gagal: {b}")),
         }
     }
@@ -644,7 +646,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .take()
-                .unwrap_or_else(|| Err("tanpa hasil".into()))
+                .unwrap_or_else(|| Err("No result was recorded".into()))
         }
     }
 
@@ -814,7 +816,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                         Phase::Rest(Instant::now())
                     } else {
                         self.title(&format!(
-                            "taruh kursor di atas folder tujuan Finder: {:.0}s",
+                            "Place the cursor over the destination Finder folder: {:.0}s",
                             left.as_secs_f64().ceil()
                         ));
                         Phase::Countdown(until)
@@ -828,13 +830,13 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                         Phase::Done
                     } else if self.cfg.mode.injected() && pressed_left() {
                         // Jangan memulai gesture selagi tombol fisik/tersangkut ditekan.
-                        self.title("lepas tombol mouse...");
+                        self.title("Release the mouse button…");
                         if Instant::now() > until + Duration::from_secs(15) {
                             let n = self.done_trials + 1;
                             self.record(
                                 n,
                                 Status::Fail,
-                                "tombol kiri tertahan > 15 s sebelum percobaan".into(),
+                                "The left mouse button was held for more than 15 seconds before the trial".into(),
                             );
                             Phase::Rest(Instant::now() + Duration::from_millis(300))
                         } else {
@@ -876,8 +878,11 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                     self.report.push("release-final", Status::Fail, e);
                 }
                 if i.held() {
-                    self.report
-                        .push("release-final", Status::Fail, "tombol masih tertahan");
+                    self.report.push(
+                        "release-final",
+                        Status::Fail,
+                        "The button is still held down",
+                    );
                 }
             }
             let code = finish_report(&self.report, &self.cfg);
@@ -897,7 +902,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             if let Err(e) = std::fs::create_dir_all(dir.join("src"))
                 .and_then(|_| std::fs::create_dir_all(&dest_sub))
             {
-                return fail(self, format!("buat folder kerja gagal: {e}"));
+                return fail(self, format!("Could not create the working folder: {e}"));
             }
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -911,7 +916,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             let file_name = format!("probe-{n:02}.txt");
             let src = dir.join("src").join(&file_name);
             if let Err(e) = std::fs::write(&src, &content) {
-                return fail(self, format!("tulis sumber gagal: {e}"));
+                return fail(self, format!("Could not write the source file: {e}"));
             }
             let slog: SharedSourceLog = Arc::default();
             let dlog: SharedDropLog = Arc::default();
@@ -935,7 +940,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             let total = self.cfg.trials;
             if mode == Mode::Read {
                 self.title(&format!(
-                    "read {n}/{total}: tahan klik kiri dan seret berkas dari Finder"
+                    "Read {n}/{total}: hold the left mouse button and drag files from Finder"
                 ));
                 return Phase::Running(Box::new(t));
             }
@@ -954,23 +959,23 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                     Err(e) => return fail(self, e),
                 }
                 self.title(&format!(
-                    "{} {n}/{total}: injektor bekerja, jangan sentuh mouse",
+                    "{} {n}/{total}: the injector is running. Keep the mouse still.",
                     mode.name()
                 ));
             } else if mode == Mode::Promise {
                 self.title(&format!(
-                    "promise {n}/{total}: seret jendela biru ke subfolder Finder"
+                    "Promise {n}/{total}: drag the blue window to a Finder subfolder"
                 ));
             } else {
                 self.title(&format!(
-                    "cancel {n}/{total}: seret jendela biru, tahan, lalu tekan Escape"
+                    "Cancel {n}/{total}: drag the blue window, hold the button, then press Escape"
                 ));
             }
             Phase::Running(Box::new(t))
         }
 
         fn spawn_worker(&self, t: &Trial) -> Result<Worker, String> {
-            let inj = self.injector.clone().ok_or("tanpa injektor")?;
+            let inj = self.injector.clone().ok_or("No injector available")?;
             let mons = monitors::Provider::new()
                 .and_then(|p| p.monitors())
                 .map_err(|e| format!("daftar monitor: {e}"))?;
@@ -981,7 +986,9 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             let end = match (self.cfg.drop, &self.drop_win) {
                 (DropSpec::SelfZone, Some(w)) => center_of(content_rect_quartz(w, h)),
                 (DropSpec::Point(x, y), _) => (x, y),
-                (DropSpec::Cursor, _) => self.cursor_drop.ok_or("titik kursor belum diambil")?,
+                (DropSpec::Cursor, _) => self
+                    .cursor_drop
+                    .ok_or("The cursor position has not been captured")?,
                 (DropSpec::SelfZone, None) => mid,
             };
             let inside = |r: (f64, f64, f64, f64), p: (f64, f64)| {
@@ -989,7 +996,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             };
             if self.cfg.mode == Mode::Inject && inside(src_r, end) {
                 return Err(format!(
-                    "titik jatuh {end:?} berada di jendela sumber; geser jendela/kursor"
+                    "Drop point {end:?} is inside the source window. Move the window or cursor."
                 ));
             }
             let (mon_idx, mon) = mons
@@ -1005,7 +1012,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                     inside(r, start)
                 })
                 .map(|(i, m)| (i as u16, m.clone()))
-                .ok_or_else(|| format!("jendela sumber {start:?} di luar semua monitor"))?;
+                .ok_or_else(|| format!("Source window {start:?} is outside all monitors"))?;
             let kind = match self.cfg.mode {
                 Mode::Inject => Kind::Drop,
                 Mode::InjectCancel => Kind::Cancel,
@@ -1032,7 +1039,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                     let r = run_gesture(&inj, &plan);
                     *res2.lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
                 })
-                .map_err(|e| format!("spawn gagal: {e}"))?;
+                .map_err(|e| format!("Could not start the worker: {e}"))?;
             Ok(Worker {
                 handle: Some(handle),
                 result,
@@ -1102,7 +1109,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                         let verdict =
                             drag::names_match(&self.cfg.expect, &r.paths).and_then(|_| {
                                 r.paths.iter().find(|p| !p.exists()).map_or(Ok(()), |p| {
-                                    Err(format!("{} tidak ada di disk", p.display()))
+                                    Err(format!("{} was not found on disk", p.display()))
                                 })
                             });
                         let names: Vec<String> =
@@ -1111,17 +1118,17 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                             Ok(()) => (
                                 Status::Pass,
                                 format!(
-                                    "{} berkas terbaca saat tombol kiri ditahan setelah {} ms: {names:?}; tipe {:?}",
+                                    "Read {} files after {} ms with the left button held: {names:?}. Types: {:?}",
                                     r.paths.len(),
                                     elapsed.as_millis(),
                                     r.types
                                 ),
                             ),
-                            Err(e) => (Status::Fail, format!("{e}; terbaca {names:?}")),
+                            Err(e) => (Status::Fail, format!("{e}. Read {names:?}")),
                         };
                         self.record(n, st, d);
                         self.title(&format!(
-                            "read {n}: terbaca, selesaikan drag dan lepas tombol"
+                            "Read {n}: files detected. Finish the drag and release the button."
                         ));
                         return Phase::Release(Instant::now() + Duration::from_secs(30));
                     }
@@ -1129,7 +1136,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             }
             if elapsed >= self.cfg.timeout {
                 let d = format!(
-                    "batas waktu {} s: drag terlihat={}, tipe terakhir {:?}, tanpa URL berkas (changeCount awal {})",
+                    "Timed out after {} seconds: drag observed={}, last types {:?}, no file URLs (initial changeCount {})",
                     self.cfg.timeout.as_secs(),
                     t.saw_change,
                     t.last_types,
@@ -1188,53 +1195,53 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
         let mut notes: Vec<String> = Vec::new();
         match i.worker {
             Some(Ok(s)) => notes.push(s.clone()),
-            Some(Err(e)) => problems.push(format!("gesture injeksi: {e}")),
+            Some(Err(e)) => problems.push(format!("Injected gesture: {e}")),
             None => {}
         }
         if let Err(e) = &i.src_ok {
             problems.push(e.clone());
         }
         if mode.injected() && i.pressed_after {
-            problems.push("tombol kiri masih tertahan setelah percobaan".into());
+            problems.push("The left button is still held down after the trial".into());
         }
         if matches!(mode, Mode::Cancel | Mode::InjectCancel) {
             match drag::judge_cancel(i.esc, log.esc_at_end, log.buttons_at_end, log.ended_at) {
-                Ok(ts) => notes.push(format!("keadaan saat akhir sesi: {ts}")),
+                Ok(ts) => notes.push(format!("State at session end: {ts}")),
                 Err(e) => problems.push(e),
             }
         }
         match log.ended {
             None => problems.push(
-                "sesi drag tidak pernah berakhir (draggingSession:endedAtPoint tak terpanggil)"
-                    .into(),
+                "The drag session never ended (draggingSession:endedAtPoint was not called)".into(),
             ),
             Some((pt, op)) => {
                 notes.push(format!(
-                    "berakhir di ({:.0},{:.0}) operasi={op} (0=batal/tanpa drop), moved={}",
+                    "Ended at ({:.0},{:.0}), operation={op} (0=canceled or no drop), moves={}",
                     pt.0, pt.1, log.moved
                 ));
                 if mode.expects_no_delivery() {
                     if mode != Mode::AbortMid && op != 0 {
-                        problems.push(format!("drag tidak dibatalkan (operasi {op})"));
+                        problems.push(format!("The drag was not canceled (operation {op})"));
                     }
                 } else if op == 0 {
-                    problems.push("drag berakhir tanpa drop (operasi none)".into());
+                    problems.push("The drag ended without a drop (operation none)".into());
                 }
             }
         }
         if let Some(e) = &log.write_error {
-            problems.push(format!("penulisan promise gagal: {e}"));
+            problems.push(format!("Could not write the file promise: {e}"));
         }
         if mode.expects_no_delivery() {
             if !log.written.is_empty() || log.promise_calls > 0 || !dlog.delivered.is_empty() {
                 problems.push(format!(
-                    "berkas ditulis meski seharusnya tidak: promise_calls={} tulis={:?} diterima={:?}",
+                    "Unexpected file delivery: promise_calls={} written={:?} received={:?}",
                     log.promise_calls, log.written, dlog.delivered
                 ));
             }
         } else if log.ended.is_some_and(|(_, op)| op != 0) {
             match log.written.first() {
-                None => problems.push("drop diterima tetapi promise tidak pernah ditulis".into()),
+                None => problems
+                    .push("The drop was accepted but the file promise was never written".into()),
                 Some(p) => {
                     let root: Option<&Path> = if i.drop_self && mode == Mode::Inject {
                         Some(i.trial_dest_root)
@@ -1242,9 +1249,10 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                         i.cfg_dest_root
                     };
                     match drag::verify_delivery(root, p, i.content) {
-                        Ok(()) => {
-                            notes.push(format!("berkas di {} (isi sama, sumber utuh)", p.display()))
-                        }
+                        Ok(()) => notes.push(format!(
+                            "File at {} (contents match and the source is intact)",
+                            p.display()
+                        )),
                         Err(e) => problems.push(e),
                     }
                 }
@@ -1254,7 +1262,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 && (dlog.delivered.is_empty() || !dlog.errors.is_empty())
             {
                 problems.push(format!(
-                    "zona drop: diterima={:?} galat={:?}",
+                    "Drop zone: received={:?} errors={:?}",
                     dlog.delivered, dlog.errors
                 ));
             }
@@ -1328,11 +1336,11 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                         let _ = i.release_all();
                     }
                 });
-                eprintln!("drag_probe: sinyal {sig}, tombol dilepas, keluar {code}");
+                eprintln!("drag_probe: signal {sig}, button released, exit code {code}");
                 std::process::exit(code);
             });
         if let Err(e) = r {
-            eprintln!("drag_probe: thread sinyal gagal dibuat: {e}");
+            eprintln!("drag_probe: could not create the signal thread: {e}");
         }
     }
 
@@ -1542,7 +1550,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 l.ended = Some(((1.0, 1.0), 0));
                 let (st, det) = judge(mode, &f, &l, &d, None);
                 assert_eq!(st, Status::Fail, "{mode:?}");
-                assert!(det.contains("tanpa drop"), "{det}");
+                assert!(det.contains("without a drop"), "{det}");
             }
             std::fs::remove_dir_all(&f.dir).unwrap();
         }
@@ -1555,7 +1563,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 l.ended = Some(((1.0, 1.0), 1));
                 let (st, det) = judge(mode, &f, &l, &d, esc_for(mode, &f));
                 assert_eq!(st, Status::Fail, "{mode:?}");
-                assert!(det.contains("tidak dibatalkan"), "{det}");
+                assert!(det.contains("was not canceled"), "{det}");
             }
             let (mut l, d) = good(Mode::AbortMid, &f);
             l.ended = Some(((1.0, 1.0), 1));
@@ -1576,7 +1584,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                     }
                     let (st, det) = judge(mode, &f, &l, &d, esc_for(mode, &f));
                     assert_eq!(st, Status::Fail, "{mode:?} v{variant}");
-                    assert!(det.contains("seharusnya tidak"), "{det}");
+                    assert!(det.contains("Unexpected file delivery"), "{det}");
                 }
             }
             std::fs::remove_dir_all(&f.dir).unwrap();
@@ -1585,7 +1593,10 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
         #[test]
         fn judge_trial_delivery_must_be_in_subfolder_of_root() {
             let f = fx("root");
-            for (bad, frag) in [(&f.outside, "di luar"), (&f.direct, "bukan subfolder")] {
+            for (bad, frag) in [
+                (&f.outside, "outside the root"),
+                (&f.direct, "expected a subfolder"),
+            ] {
                 let (mut l, d) = good(Mode::Inject, &f);
                 l.written = vec![bad.clone()];
                 let (st, det) = judge(Mode::Inject, &f, &l, &d, None);
@@ -1618,10 +1629,10 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             assert_eq!(roots(true, None, &f.src_ok).0, Status::Pass);
             let (st, det) = roots(true, None, &f.outside);
             assert_eq!(st, Status::Fail);
-            assert!(det.contains("di luar"), "{det}");
+            assert!(det.contains("outside the root"), "{det}");
             let (st, det) = roots(false, Some(&lain), &f.src_ok);
             assert_eq!(st, Status::Fail);
-            assert!(det.contains("di luar"), "{det}");
+            assert!(det.contains("outside the root"), "{det}");
             // `promise` dengan drop_self=true tetap memakai --dest-root, bukan akar percobaan:
             // akar konfigurasi dan akar percobaan sengaja dibuat berbeda.
             let promise = |cfg: &Path, trial: &Path| {
@@ -1645,7 +1656,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             assert_eq!(st, Status::Pass, "{det}");
             let (st, det) = promise(&lain, &f.root);
             assert_eq!(st, Status::Fail);
-            assert!(det.contains("di luar"), "{det}");
+            assert!(det.contains("outside the root"), "{det}");
             // Mode promise: berkas di luar --dest-root = gagal.
             let (mut l, d) = good(Mode::Promise, &f);
             l.written = vec![f.outside.clone()];
@@ -1655,7 +1666,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
             l.written.clear();
             let (st, det) = judge(Mode::Promise, &f, &l, &d, None);
             assert_eq!(st, Status::Fail);
-            assert!(det.contains("tidak pernah ditulis"), "{det}");
+            assert!(det.contains("was never written"), "{det}");
             // Isi berbeda = gagal.
             std::fs::write(&f.src_ok, b"lain").unwrap();
             let (l, d) = good(Mode::Promise, &f);
@@ -1702,16 +1713,16 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 };
                 let w = || mode.injected().then(|| Ok("w".to_string()));
                 assert_eq!(run(Ok(()), false, w(), &l).0, Status::Pass, "{mode:?}");
-                let (st, det) = run(Err("sumber berubah".into()), false, w(), &l);
+                let (st, det) = run(Err("Source file changed".into()), false, w(), &l);
                 assert_eq!(st, Status::Fail, "{mode:?}");
-                assert!(det.contains("sumber berubah"));
+                assert!(det.contains("Source file changed"));
                 if mode.injected() {
                     let (st, det) = run(Ok(()), true, w(), &l);
                     assert_eq!(st, Status::Fail, "{mode:?}");
-                    assert!(det.contains("masih tertahan"), "{det}");
-                    let (st, det) = run(Ok(()), false, Some(Err("galat".into())), &l);
+                    assert!(det.contains("still held down"), "{det}");
+                    let (st, det) = run(Ok(()), false, Some(Err("error".into())), &l);
                     assert_eq!(st, Status::Fail, "{mode:?}");
-                    assert!(det.contains("gesture injeksi: galat"), "{det}");
+                    assert!(det.contains("Injected gesture: error"), "{det}");
                 } else {
                     // Mode manusia: tombol tertahan setelahnya tidak dinilai.
                     assert_eq!(run(Ok(()), true, None, &l).0, Status::Pass, "{mode:?}");
@@ -1739,7 +1750,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 l1.buttons_at_end = Some(0);
                 let (st, det) = judge(mode, &f, &l1, &d, esc);
                 assert_eq!(st, Status::Fail, "{mode:?}");
-                assert!(det.contains("sudah dilepas"), "{det}");
+                assert!(det.contains("already released"), "{det}");
                 let mut l1b = l.clone();
                 l1b.buttons_at_end = None;
                 assert_eq!(judge(mode, &f, &l1b, &d, esc).0, Status::Fail);
@@ -1748,7 +1759,7 @@ keluar: 0 lulus, 1 ada gagal, 2 argumen salah, 3 laporan gagal ditulis, 4 tidak 
                 l2.esc_at_end = Some(false);
                 let (st, det) = judge(mode, &f, &l2, &d, None);
                 assert_eq!(st, Status::Fail, "{mode:?}");
-                assert!(det.contains("Escape tidak tercatat"), "{det}");
+                assert!(det.contains("Escape was not recorded"), "{det}");
                 // Escape hanya dari keadaan saat akhir (sesi berakhir di dalam keyDown): lulus.
                 assert_eq!(judge(mode, &f, &l, &d, None).0, Status::Pass, "{mode:?}");
                 // Escape dicuplik setelah akhir tidak dihitung.

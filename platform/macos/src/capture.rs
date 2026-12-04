@@ -145,7 +145,7 @@ impl ChordState {
         if !chord.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "chord tidak sah: tuts tidak dikenal atau tanpa modifier",
+                "The shortcut requires a recognized key and a modifier",
             ));
         }
         self.chord = chord.clone();
@@ -156,7 +156,7 @@ impl ChordState {
         if max == Some(Duration::ZERO) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "watchdog nol tidak sah (gunakan None untuk mematikan)",
+                "The watchdog timeout must be greater than zero (use None to disable it)",
             ));
         }
         self.watchdog = max;
@@ -218,13 +218,13 @@ fn check_suppress(secure: bool, accessibility: bool, listen: bool) -> io::Result
     if !listen || !accessibility {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Suppress butuh izin Aksesibilitas dan Pemantauan Input",
+            "Suppressing input requires Accessibility and Input Monitoring permissions",
         ));
     }
     if secure {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "Secure Input aktif: capture aktif ditolak",
+            "Secure Input is active, which blocks active input capture",
         ));
     }
     Ok(())
@@ -915,7 +915,7 @@ impl Owners {
         if physical_held || !self.local.is_empty() || !self.remote.is_empty() {
             Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "input fisik masih tertahan",
+                "Physical input is still held down",
             ))
         } else {
             Ok(())
@@ -1089,14 +1089,16 @@ impl Tap {
             if port.is_null() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "tap event tidak bisa dibuat (izin Input Monitoring/Aksesibilitas?)",
+                    "Could not create an event tap. Check Input Monitoring and Accessibility permissions.",
                 ));
             }
             let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
             if source.is_null() {
                 CFMachPortInvalidate(port);
                 CFRelease(port);
-                return Err(io::Error::other("sumber run loop untuk tap gagal dibuat"));
+                return Err(io::Error::other(
+                    "Could not create a run loop source for the event tap",
+                ));
             }
             let runloop = CFRunLoopGetCurrent();
             CFRunLoopAddSource(runloop, source, kCFRunLoopDefaultMode);
@@ -1226,12 +1228,14 @@ impl Engine {
 
     fn verify_hold(&mut self) -> io::Result<()> {
         if !foreground() || !self.tap.as_ref().is_some_and(Tap::enabled) {
-            return Err(io::Error::other("tap atau disosiasi kursor tidak tersedia"));
+            return Err(io::Error::other(
+                "The event tap or cursor disassociation is unavailable",
+            ));
         }
         verify_anchor(
             self.cb()
                 .anchor
-                .ok_or_else(|| io::Error::other("jangkar tidak aktif"))?,
+                .ok_or_else(|| io::Error::other("The anchor is inactive"))?,
         )
     }
 
@@ -1255,12 +1259,12 @@ impl Engine {
         if !foreground() {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "disosiasi latar belum terverifikasi",
+                "Background cursor disassociation is unverified",
             ));
         }
         let tap = Tap::install(self.cb, true)?;
         if !tap.enabled() {
-            return Err(io::Error::other("tap aktif tidak menyala"));
+            return Err(io::Error::other("The active event tap is disabled"));
         }
         let anchor = cursor::position()?;
         let cursor = CursorGuard::freeze().map_err(|e| {
@@ -1269,7 +1273,7 @@ impl Engine {
         verify_anchor(anchor)?;
         self.cb().owners.allow_suppress(physical_held())?;
         eprintln!(
-            "capture macOS: tap={}, disosiasi aktif, jangkar={anchor:?}",
+            "macOS capture: tap={}, disassociation active, anchor={anchor:?}",
             tap.location
         );
         self.swap(tap, true);
@@ -1549,7 +1553,7 @@ impl InputSource for Source {
         if !can_listen() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "izin pemantauan input (Input Monitoring) belum diberikan",
+                "Input Monitoring permission has not been granted",
             ));
         }
         let shared = Shared::new();
@@ -1571,7 +1575,9 @@ impl InputSource for Source {
             }
             Err(_) => {
                 let _ = handle.join();
-                Err(io::Error::other("utas capture berhenti sebelum siap"))
+                Err(io::Error::other(
+                    "The capture thread stopped before it was ready",
+                ))
             }
         }
     }
@@ -1624,10 +1630,10 @@ impl Drop for Control {
 fn wait_cursor_ack(rx: Receiver<io::Result<()>>) -> io::Result<()> {
     rx.recv_timeout(ACK_TIMEOUT).map_err(|e| match e {
         RecvTimeoutError::Timeout => {
-            io::Error::new(io::ErrorKind::TimedOut, "perintah kursor tidak dijawab")
+            io::Error::new(io::ErrorKind::TimedOut, "The cursor command timed out")
         }
         RecvTimeoutError::Disconnected => {
-            io::Error::new(io::ErrorKind::BrokenPipe, "capture sudah berhenti")
+            io::Error::new(io::ErrorKind::BrokenPipe, "Input capture has stopped")
         }
     })?
 }
@@ -1644,7 +1650,7 @@ impl CaptureControl for Control {
             CaptureMode::Observe => Ok(()),
             CaptureMode::Suppress => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "capture sudah berhenti",
+                "Input capture has stopped",
             )),
         };
         let (ack_tx, ack_rx) = mpsc::channel();
@@ -1666,7 +1672,7 @@ impl CaptureControl for Control {
                 }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "utas capture tidak menjawab set_mode",
+                    "The capture thread did not respond to set_mode",
                 ))
             }
         }
@@ -1700,7 +1706,7 @@ impl CaptureControl for Control {
         let (tx, rx) = mpsc::channel();
         lock(&self.cmds)
             .send(Cmd::Park(x, y, tx))
-            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "capture sudah berhenti"))?;
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Input capture has stopped"))?;
         self.shared.wake();
         wait_cursor_ack(rx)
     }

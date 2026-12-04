@@ -95,13 +95,13 @@ impl Snapshot {
 pub fn gate(general: bool, behavior: Option<B>) -> Result<(), &'static str> {
     match behavior {
         Some(B::AlwaysDeny) => {
-            Err("akses pasteboard ditolak (Pengaturan Sistem > Privasi > Pasteboard)")
+            Err("Pasteboard access was denied (System Settings > Privacy & Security > Pasteboard)")
         }
         None | Some(B::AlwaysAllow) => Ok(()),
         Some(_) if !general => Ok(()),
         Some(_) => Err(
-            "akses pasteboard belum \"Izinkan\" (Pengaturan Sistem > Privasi > Pasteboard); \
-             tanpa itu membaca isi memicu dialog dan clipboard pengguna bisa hilang",
+            "Pasteboard access must be set to \"Allow\" (System Settings > Privacy & Security > Pasteboard). \
+             Reading now could trigger a prompt and clear the clipboard contents",
         ),
     }
 }
@@ -163,7 +163,7 @@ pub fn run_on(report: &mut Report, name: Option<&str>) {
         None => System::new(&opts),
         Some(n) => System::named(n, &opts),
     }
-    .expect("System::new tidak gagal");
+    .expect("System::new should succeed");
 
     let behavior = autoreleasepool(|_| clipboard::access_behavior(&clipboard::pasteboard(name)));
     if let Err(why) = gate(name.is_none(), behavior) {
@@ -176,11 +176,11 @@ pub fn run_on(report: &mut Report, name: Option<&str>) {
     if snap.unreadable(pb_type_count(name)) {
         report.fail(
             "clipboard-access",
-            "isi tidak terbaca; batal agar clipboard pengguna tidak terhapus",
+            "Could not read all clipboard contents. The test stopped to preserve them",
         );
         return;
     }
-    report.pass("clipboard-access", "akses diizinkan, isi terbaca utuh");
+    report.pass("clipboard-access", "Access granted and all contents read");
 
     let guard = Guard(snap);
     actions(report, &mut sys, name);
@@ -191,12 +191,12 @@ pub fn run_on(report: &mut Report, name: Option<&str>) {
     if after == before {
         report.pass(
             "clipboard-restore",
-            format!("isi pengguna dipulihkan ({} item)", before.items.len()),
+            format!("Restored {} clipboard items", before.items.len()),
         );
     } else {
         report.fail(
             "clipboard-restore",
-            "isi pengguna TIDAK sama setelah pemulihan",
+            "Clipboard contents differed after restoration",
         );
     }
 }
@@ -214,22 +214,26 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
 
     check(report, "clipboard-token-changes", {
         let t0 = sys.change_token();
-        match sys.write_text("tetituts-uji-diri", t0) {
+        match sys.write_text("tetituts-self-test", t0) {
             Ok(t1) if t1 != t0 && t1 == sys.change_token() => Ok(format!("{t0} -> {t1}")),
-            other => Err(format!("token tidak berubah/galat: {other:?}")),
+            other => Err(format!(
+                "The token did not change or writing failed: {other:?}"
+            )),
         }
     });
 
     check(report, "clipboard-peek-text", {
         match sys.peek() {
-            Ok(m) if m.kind == Some(ClipKind::Text { bytes: 0 }) => Ok("teks terdeteksi".into()),
+            Ok(m) if m.kind == Some(ClipKind::Text { bytes: 0 }) => Ok("Text detected".into()),
             other => Err(format!("{other:?}")),
         }
     });
 
     check(report, "clipboard-ours", {
         match sys.peek() {
-            Ok(m) if m.ours && !m.sensitive => Ok("tulisan sendiri bertanda ours".into()),
+            Ok(m) if m.ours && !m.sensitive => {
+                Ok("Locally written content is marked as ours".into())
+            }
             other => Err(format!("{other:?}")),
         }
     });
@@ -252,7 +256,7 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
             .and_then(|_| sys.peek().map_err(ClipWriteError::Io))
         {
             Ok(m) if matches!(m.kind, Some(ClipKind::Files { .. })) && m.ours => {
-                Ok("berkas terdeteksi".into())
+                Ok("Files detected".into())
             }
             other => Err(format!("{other:?}")),
         }
@@ -267,12 +271,12 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
                         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
                         .collect();
                     if got == canon {
-                        Ok(format!("{} berkas", got.len()))
+                        Ok(format!("{} files", got.len()))
                     } else {
-                        Err(format!("path berbeda: {got:?}"))
+                        Err(format!("Different paths received: {got:?}"))
                     }
                 }
-                other => Err(format!("bukan Files: {other:?}")),
+                other => Err(format!("Expected Files, received {other:?}")),
             },
             Err(e) => Err(e.to_string()),
         }
@@ -281,11 +285,11 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
     check(report, "clipboard-read-text", {
         let t = sys.change_token();
         match sys
-            .write_text("halo \u{1F600} uji", t)
+            .write_text("hello \u{1F600} test", t)
             .and_then(|_| sys.read().map_err(ClipWriteError::Io))
         {
-            Ok(r) if r.content == ClipContent::Text("halo \u{1F600} uji".into()) && r.ours => {
-                Ok("teks dibaca utuh".into())
+            Ok(r) if r.content == ClipContent::Text("hello \u{1F600} test".into()) && r.ours => {
+                Ok("Read the complete text".into())
             }
             other => Err(format!("{other:?}")),
         }
@@ -293,12 +297,12 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
 
     check(report, "clipboard-stale-write", {
         let stale = sys.change_token();
-        raw_write(name, &[("public.utf8-plain-text", "pihak-lain")]);
-        let res = sys.write_text("timpa", stale);
+        raw_write(name, &[("public.utf8-plain-text", "other-writer")]);
+        let res = sys.write_text("overwrite", stale);
         let kept = sys.read().map(|r| r.content);
         match (res, kept) {
-            (Err(ClipWriteError::Changed), Ok(ClipContent::Text(t))) if t == "pihak-lain" => {
-                Ok("Changed, isi pihak lain utuh".into())
+            (Err(ClipWriteError::Changed), Ok(ClipContent::Text(t))) if t == "other-writer" => {
+                Ok("Changed. The other writer's clipboard contents were preserved".into())
             }
             other => Err(format!("{other:?}")),
         }
@@ -307,10 +311,10 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
     check(report, "clipboard-sensitive", {
         raw_write(
             name,
-            &[("public.utf8-plain-text", "rahasia"), (CONCEALED_TYPE, "")],
+            &[("public.utf8-plain-text", "secret"), (CONCEALED_TYPE, "")],
         );
         match sys.peek() {
-            Ok(m) if m.sensitive && !m.ours => Ok("ConcealedType terdeteksi".into()),
+            Ok(m) if m.sensitive && !m.ours => Ok("ConcealedType detected".into()),
             other => Err(format!("{other:?}")),
         }
     });
@@ -318,7 +322,9 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
     check(report, "clipboard-peek-empty", {
         raw_clear(name);
         match sys.peek() {
-            Ok(m) if m.kind.is_none() && !m.sensitive && !m.ours => Ok("kosong -> None".into()),
+            Ok(m) if m.kind.is_none() && !m.sensitive && !m.ours => {
+                Ok("An empty clipboard returned None".into())
+            }
             other => Err(format!("{other:?}")),
         }
     });
@@ -331,7 +337,7 @@ fn actions(report: &mut Report, sys: &mut System, name: Option<&str>) {
         let right = sys.clear_if_token(cur);
         match (w, wrong, right, sys.peek()) {
             (Ok(_), Ok(false), Ok(true), Ok(m)) if m.kind.is_none() => {
-                Ok("token beda: false, sama: true dan kosong".into())
+                Ok("A mismatched token returned false. A matching token returned true and cleared the clipboard".into())
             }
             other => Err(format!("{other:?}")),
         }

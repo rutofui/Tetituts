@@ -120,7 +120,10 @@ pub fn overlay_rect(s: &Screen) -> (i32, i32, u32) {
 
 fn screens<R: Runtime>(app: &AppHandle<R>) -> Result<Vec<Screen>, EngineError> {
     let monitors = app.available_monitors().map_err(|e| {
-        EngineError::new("monitor_gagal", format!("Monitor tidak dapat dibaca: {e}"))
+        EngineError::new(
+            "monitor_gagal",
+            format!("Could not read monitor information: {e}"),
+        )
     })?;
     Ok(monitors
         .iter()
@@ -146,7 +149,7 @@ fn open_overlay<R: Runtime>(
         format!("identify-{number}"),
         WebviewUrl::App(format!("identify.html?number={number}").into()),
     )
-    .title("Identifikasi monitor")
+    .title("Identify monitors")
     .decorations(false)
     .resizable(false)
     .focused(false)
@@ -208,7 +211,7 @@ fn show_numbered<R: Runtime>(
                 }
                 return Err(EngineError::new(
                     "identifikasi_gagal",
-                    format!("Identifikasi monitor gagal: {error}"),
+                    format!("Could not identify monitors: {error}"),
                 ));
             }
         }
@@ -297,7 +300,7 @@ fn run<R: Runtime>(app: &AppHandle<R>, rt: &Rt) -> Result<Value, EngineError> {
     {
         return Err(EngineError::new(
             "identifikasi_berjalan",
-            "Identifikasi monitor sedang berlangsung.",
+            "Monitor identification is already in progress.",
         ));
     }
     let guard = IdentifyGuard;
@@ -310,7 +313,7 @@ fn run<R: Runtime>(app: &AppHandle<R>, rt: &Rt) -> Result<Value, EngineError> {
     if count == 0 {
         return Err(EngineError::new(
             "tidak_ada_monitor",
-            "Tidak ada monitor aktif yang terdeteksi.",
+            "No active monitors were detected.",
         ));
     }
     show_local(app, &model, guard)?;

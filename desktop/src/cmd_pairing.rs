@@ -27,7 +27,7 @@ pub fn pairing_close(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
 pub fn pair_with(rt: tauri::State<'_, Rt>, endpoint: Endpoint) -> Result<Value, EngineError> {
     let (Endpoint::Ip(v) | Endpoint::Ble(v)) = &endpoint;
     if v.trim().is_empty() || v.len() > 255 {
-        return Err(invalid("endpoint: kosong atau lebih dari 255 karakter"));
+        return Err(invalid("The endpoint must contain 1 to 255 characters."));
     }
     match rt.call(EngineCommand::PairWith { endpoint })? {
         Reply::Attempt { attempt } => Ok(json!({ "attempt": attempt })),

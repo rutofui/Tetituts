@@ -1,101 +1,108 @@
-# GF-X11: Linux sesi X11, kedua peran, clipboard teks dan file
+# GF-X11: Linux X11 in both roles, with clipboard text and files
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
-## Tujuan
+## Objective
 
-Membuktikan adaptor X11 (`platform/linux/src/x11/`, status keluaran awal `adaptor-terkompilasi`) pada PC Linux nyata dengan sesi X11 untuk kedua peran: capture (grab pointer/keyboard + gerak mentah XInput2) di pengendali, injeksi XTest di tujuan, monitor RandR, sesi/daya lewat logind, serta clipboard teks (`UTF8_STRING`) dan daftar berkas (`text/uri-list` dan format salin pengelola berkas). Kriteria bersumber dari plan asal bagian 4, 5, 6 (pemulihan input) dan 8. Rute: `lan`. Sesi Wayland tidak termasuk (lihat GF-WL).
+Verify the X11 adapter under `platform/linux/src/x11/`, initially classified as `adapter-compiled`, on a physical Linux PC running an X11 session in both roles. Test controller capture with pointer and keyboard grabs and raw XInput2 motion, target injection through XTest, RandR monitoring, logind session and power events, clipboard text (`UTF8_STRING`), and file lists (`text/uri-list` and file-manager copy formats). Use LAN under the criteria in Sections 4, 5, 6 (input recovery), and 8 of the original building plan. [Wayland runbook](GF-WL.md)
 
-## Mekanisme x11 yang diuji (koreksi dari WS-71)
+## X11 mechanism under test (WS-71 correction)
 
-Bagian ini menggantikan asumsi lama "event mentah XI2 tidak terpengaruh grab". Yang diukur di Xvfb (Docker, bukan perangkat nyata; rincian WS-71 sub-tugas B) dan karena itu menjadi hipotesis yang GF-X11.2 konfirmasi di Xorg nyata:
+WS-71 subtask B observed the following in Xvfb in Docker. GF-X11.2 must confirm these behaviors on physical hardware running Xorg.
 
-- **Raw XI2 dan grab.** Selama ada grab aktif pada master device (`GrabKeyboard`/`GrabPointer`, atau `XIGrabDevice`), server membungkam raw event XI2 milik MASTER; raw event milik SLAVE (`deviceid == sourceid`) tetap sampai. Capture memilih `XIAllDevices` pada root dan hanya memakai salinan slave (salinan master dibuang agar tidak ganda), di `Observe` maupun `Suppress`. Konsekuensi yang diuji: gerak mentah tidak berhenti di tepi layar dan chord darurat tetap terdeteksi saat grab aktif.
-- **Penyaringan injeksi XTEST sendiri.** Karena capture membaca slave, slave "Virtual core XTEST pointer/keyboard" (jalur injeksi `inject::Sink`) ikut terbaca. Adaptor membuang event slave XTEST selama penanda injeksi proses ini aktif: sampai 200 ms sejak injeksi terakhir (penanda tidak diperpanjang selama tuts/tombol masih tertahan; tiap Down/Up sendiri ditandai sebelum dikirim). Dengan demikian GF-X11.2 "event hasil injeksi sendiri tidak dicapture ulang" ditangani adaptor, bukan server. Batas yang diketahui: (i) injeksi XTEST klien lain (`xdotool`, `onboard`) dalam jendela waktu yang sama ikut terbuang; (ii) slave XTEST dikenali sekali saat start (tanpa menangani `XI_HierarchyChanged`); (iii) bila utas capture tertinggal lebih dari 200 ms (beban berat), injeksi sendiri dapat tercapture ulang; (iv) input fisik (slave non-XTEST) tidak terpengaruh.
-- **Batas capture di `Suppress`.** Tuts media (`XF86Audio*` dan sejenisnya) ikut ditelan `GrabKeyboard` tetapi tidak diteruskan ke tujuan (tanpa padanan HID usage K-1). Gesture/multitouch XI2 tidak ditangkap (hanya pointer master); pointer emulasi layar sentuh ikut tergrab. Ini batas yang dicatat, bukan kegagalan gerbang.
+- **Raw XI2 and grabs.** While `GrabKeyboard`, `GrabPointer`, or `XIGrabDevice` holds a grab on the master device, the server suppresses XI2 raw events from the master. Raw events from slave devices (`deviceid == sourceid`) continue. Capture selects `XIAllDevices` on the root window and in both `Observe` and `Suppress` consumes only slave copies to avoid duplicates. This must preserve raw motion at screen edges and detection of the emergency shortcut during the grab.
+- **Filtering the app's own XTEST injection.** Reading slave events includes the Virtual core XTEST pointer and keyboard (the `inject::Sink` path). The adapter filters XTEST slave events while this process's injection marker is active, for up to 200 ms after the last injection. It marks each Down or Up before sending it. Holding a key or button does not extend the marker. GF-X11.2 therefore tests filtering in the adapter. Known limits: (i) XTEST events from other clients such as `xdotool` or `onboard` are filtered in the same window, (ii) the adapter identifies the XTEST slave only once at startup and does not handle `XI_HierarchyChanged`, (iii) if the capture thread falls behind by more than 200 ms under load, it can recapture its own injected event, and (iv) physical input from other slave devices is unaffected.
+- **Capture limits in `Suppress`.** `GrabKeyboard` consumes media keys such as `XF86Audio*`, but they have no K-1 HID usage mapping and are not sent to the target. XI2 gesture and multitouch events are not captured. Only the master pointer is captured, including touchscreen pointer emulation. Record these as limitations.
 
-## Perangkat dan prasyarat
+## Devices and prerequisites
 
-| Butir | Syarat |
+| Item | Requirement |
 |---|---|
-| Perangkat | 1 PC Linux sesi X11 (L) + 1 perangkat pendamping P di LAN yang sama (OS apa pun dengan build yang sudah dikenal baik, termasuk PC Linux kedua; OS dan versinya dicatat; pilih P sehingga tabel "Pasangan berarah" di [README.md](README.md) terisi) + 1 perangkat ketiga C (OS apa pun) WAJIB untuk Broadcast ke subset (GF-X11.11). L menjadi tujuan lalu pengendali. Banyak tujuan dan alur lewat hub: GF-LAN.9 (`X-MULTI-3`). Untuk monitor ganda: L dengan dua monitor (opsional, dicatat bila tidak ada). |
-| OS | Distro, versi, kernel, desktop environment dan pengelola berkas (mis. Nautilus, Dolphin, Thunar, Nemo, PCManFM) dicatat. Sesi diperiksa: `echo $XDG_SESSION_TYPE` mengeluarkan `x11` dan `loginctl show-session "$XDG_SESSION_ID" -p Type`. Bila sesi Wayland dengan XWayland, itu BUKAN sesi X11 untuk gerbang ini. |
-| Paket bangun | Paket pengembangan Tauri 2 untuk Linux (webkit2gtk 4.1, gtk3, appindicator, rsvg, openssl), toolchain Rust, kompiler C. Daftar paket yang dipakai dicatat. |
-| Sesi | Sesi desktop yang sudah masuk dan terbuka. Layar kunci dan sleep diuji lewat logind (GF-X11.9). |
-| Sesi kedua | Siapkan SSH/tty lain (Ctrl+Alt+F3) untuk `kill` bila grab input mengunci sesi (R-2). |
-| Firewall | Izinkan port aplikasi (`--port`) pada LAN; catat aturan `ufw`/`firewalld` yang diubah. |
-| Git | Hash commit build dicatat. |
+| Devices | Use Linux X11 PC L and companion P on the same LAN. P can run any known-good build, including a second Linux PC. Record the OS and version. Choose P to cover the [directional pairs](README.md#directional-pairs). GF-X11.11 requires any third device C for Broadcast to a subset. Use L first as target and then as controller. GF-LAN.9 (`X-MULTI-3`) covers multiple targets and hub relay. Use two monitors for the dual-display test if available and record when the second monitor is unavailable. |
+| OS | Record distribution, version, kernel, desktop environment, and file manager, such as Nautilus, Dolphin, Thunar, Nemo, or PCManFM. Verify that `echo $XDG_SESSION_TYPE` prints `x11` and check `loginctl show-session "$XDG_SESSION_ID" -p Type`. Run in native X11. |
+| Build packages | Install the Tauri 2 Linux development dependencies (webkit2gtk 4.1, GTK 3, appindicator, rsvg, and OpenSSL), the Rust toolchain, and a C compiler. Record the packages used. |
+| Session | Use a logged-in, unlocked desktop session. GF-X11.9 uses logind to test lock and sleep. |
+| Recovery session | Open SSH or another TTY (Ctrl+Alt+F3) for `kill` in case the input grab locks the session (R-2). |
+| Firewall | Allow the app port (`--port`) on the LAN. Record any `ufw` or `firewalld` rule changes. |
+| Git | Record the build commit hash. |
 
-## Langkah 0: bangun dan luncurkan
+## Step 0. Build and launch
 
-Di L, root repo:
+On L, open the repository root.
 
-1. Bangun aplikasi desktop tanpa `dev-hooks` dan tanpa fitur `wayland` (sesi X11 tidak butuh):
+1. Build without `dev-hooks` or the `wayland` feature.
+
    ```sh
    cargo build --locked --release --manifest-path desktop/Cargo.toml
    ```
-2. Luncurkan dengan profil terpisah (`--profile`/`--port` selalu tersedia, bukan kait uji):
+2. Use a separate profile. `--profile` and `--port` are available in regular builds.
+
    ```sh
    desktop/target/release/tetituts-desktop --profile gf --port 47100
    ```
-3. Pastikan adaptor NATIVE X11 terpilih, bukan komponen nol atau tiruan:
-   - a. Pemilih backend (`platform/linux/src/lib.rs`): `XDG_SESSION_TYPE=x11` memilih X11; bila kosong, `WAYLAND_DISPLAY` ada memilih Wayland, selain itu `DISPLAY` ada memilih X11; sesi Wayland tanpa fitur `wayland` memberi komponen nol (tidak jatuh ke XWayland). Catat nilai `XDG_SESSION_TYPE`, `DISPLAY`, `WAYLAND_DISPLAY` pada peluncuran.
-   - b. Tidak ada berkas `dev-hooks-active.json` di direktori profil `gf` dan tidak ada variabel `TETITUTS_*` pada peluncuran.
-   - c. Setelah pairing (GF-X11.1), kemampuan yang dilaporkan L (`Hello.caps`, label dukungan di UI peer P) memuat `CONTROL_SOURCE`, `CONTROL_TARGET`, `POINTER_ABSOLUTE`, `CLIP_TEXT`, `CLIP_FILES`, `FILE_RECEIVE`, `FILE_SEND`, `BROADCAST_TARGET`. Kosong = komponen nol = Langkah 0 gagal. Penampil kemampuan di UI: menunggu WS-40 (`runtime.rs` memanggil `platform_linux::adapters()`) dan WS-53 (label dukungan); sampai ada, bukti = log diagnostik adaptor terpilih dari WS-40 (nama berkas/jalur: menunggu WS-40).
-   - d. Uji-diri: tidak ada `--self-test` untuk Linux (K-9 hanya macOS); tidak ada uji-diri yang diklaim di sini. Bila WS-71/WS-40 menambahkannya, catat nama mode di lembar hasil (menunggu WS-71/WS-40).
-   - e. Akses X: `xdpyinfo | head` dan `xinput list` berhasil; ekstensi XTEST, XInputExtension, RANDR hadir (`xdpyinfo -ext all | grep -E "XTEST|XInputExtension|RANDR"`).
-   - f. Grab bekerja: saat Mode kendali dimulai (GF-X11.2), mouse/keyboard fisik L tidak mengenai aplikasi lokal (bukti hook/grab aktif).
+3. Verify the native X11 adapter.
+   - **a.** Backend selection in `platform/linux/src/lib.rs` uses `XDG_SESSION_TYPE=x11` for X11. When the session type is empty, `WAYLAND_DISPLAY` takes precedence for Wayland, followed by `DISPLAY` for X11. A Wayland session without the `wayland` feature uses a null component. It does not fall back to XWayland. Record `XDG_SESSION_TYPE`, `DISPLAY`, and `WAYLAND_DISPLAY` at launch.
+   - **b.** Confirm that the `gf` profile directory contains no `dev-hooks-active.json` and the launch environment has no `TETITUTS_*` variables.
+   - **c.** After pairing in GF-X11.1, check that L reports `CONTROL_SOURCE`, `CONTROL_TARGET`, `POINTER_ABSOLUTE`, `CLIP_TEXT`, `CLIP_FILES`, `FILE_RECEIVE`, `FILE_SEND`, and `BROADCAST_TARGET` (`Hello.caps` and the support labels on P). Empty capabilities indicate a null component and fail Step 0. WS-40 covers `runtime.rs` calling `platform_linux::adapters()`, and WS-53 covers support labels. Use the WS-40 diagnostic log to prove the selected adapter if the UI viewer is pending. The log path depends on WS-40.
+   - **d.** K-9 defines `--self-test` only on macOS. If WS-71/WS-40 adds a Linux self-test, record the tested mode on the results sheet.
+   - **e.** Verify X access with `xdpyinfo | head` and `xinput list`. Require XTEST, XInputExtension, and RANDR in `xdpyinfo -ext all | grep -E "XTEST|XInputExtension|RANDR"`.
+   - **f.** In GF-X11.2, confirm that the grab suppresses physical mouse and keyboard input to local apps on L as soon as remote control starts.
 
-## Langkah uji
+## Test steps
 
-L -> P = L pengendali, P tujuan. P -> L = P pengendali, L tujuan.
+L → P means L controls P. In P → L, swap roles.
 
-- **GF-X11.1 Pairing dan izin.** Pairing kode 6 digit dengan P; konfirmasi di kedua sisi; izin kendali, Broadcast, clipboard, file per arah. Hasil: saling online.
-- **GF-X11.2 Capture dan kendali (L -> P).** Lintasi tepi, ketik 200 karakter acak ke aplikasi P, klik, klik ganda, scroll, seret-seleksi, tombol tambahan, modifier (Shift, Ctrl, Alt, Super, AltGr bila ada). Hasil: L tidak menerima input lokal selama kendali (grab menahan); P menerima tepat sekali; tidak ada tuts bocor; gerak relatif mentah XInput2 tidak berhenti saat pointer menyentuh tepi layar L dan chord darurat tetap terdeteksi selama grab aktif (konfirmasi mekanisme slave XI2, bagian "Mekanisme x11 yang diuji"); event hasil injeksi sendiri tidak dicapture ulang (penyaringan XTEST adaptor): uji dengan L sebagai pengendali sambil L juga disuntik (mis. dua sesi kendali bergantian), dan ulangi di bawah beban CPU tinggi, catat bila ada gema. Uji kontrol: injeksi dari proses lain (`xdotool key a` di luar jendela 200 ms injeksi sendiri) TERCAPTURE sebagai input. Catat sebagai batas (tidak menggagalkan): tuts media (mis. `XF86AudioMute`) ditelan di Suppress tetapi tidak sampai ke P; gesture/multitouch tidak ditangkap.
-- **GF-X11.3 Injeksi XTest (P -> L).** Kendalikan L dari P: ketik 200 karakter acak ke editor teks, klik, klik ganda, scroll (arah benar), `MoveTo` absolut di empat sudut dan tengah (monitor tunggal dulu). Hasil: tepat satu kali per tuts; selisih posisi <= 1 px (alat baca posisi kursor, mis. `xdotool getmouselocation`, atau tangkapan layar berpenanda piksel); modifier benar; tuts tak terpetakan dilaporkan (hitungan), bukan crash; pada jendela XWayland/Wayland native bila sesi campuran, catat (penolakan XWayland dipertahankan).
-- **GF-X11.4 Modifier dan pengulangan tuts.** Tahan modifier (Shift/Ctrl/Alt/Super) saat melintasi tepi dan dilepas: nol tuts tersangkut di kedua sisi; pengulangan tuts di tujuan mengikuti jeda dan laju sistem dan berhenti pada `Up`; `xset q` dan `xinput` setelah uji menunjukkan tidak ada tuts/tombol tertahan (catat hasil).
-- **GF-X11.5 Pelepasan input.** (a) Chord darurat bawaan (Ctrl+Alt+Shift+Escape) saat kendali aktif dengan Ctrl + tombol mouse ditahan: kembali lokal, semua dilepas di P; ukur. (b) **Ambil alih** di tujuan. (c) Bunuh proses di L (`kill -9`) saat Ctrl dan tombol ditahan: tujuan P melepas semuanya; grab dilepas otomatis oleh X server saat klien mati; input lokal L pulih; ukur. (d) Putus jaringan L tanpa menutup aplikasi: sama. (e) Server X tidak merespons (mis. `kill -STOP` pada proses aplikasi atau beban berat): pemulihan sesuai desain (grab dilepas/`ForceLocal`), tidak terkunci; catat. (f) Cek kait `held.rs`: setelah cleanup tidak ada tuts/tombol tertahan di L sebagai tujuan.
-- **GF-X11.6 Monitor (RandR).** Identifikasi menyorot monitor yang benar (id = nama keluaran RandR); tata letak sesuai `xrandr`; monitor kedua (bila ada): kursor melintas hanya pada segmen aktif; ubah resolusi/posisi dengan `xrandr` saat terhubung: tata letak diperbarui; cabut/sambung keluaran: tanpa crash; skala (HiDPI) dicatat.
-- **GF-X11.7 Clipboard teks.** Dua arah L <-> P: teks Unicode (beraksen, CJK, emoji, 1 MiB), salin cepat berturut-turut, tidak memantul; isi rahasia tidak diumumkan; kepemilikan clipboard setelah aplikasi sumber ditutup (selection CLIPBOARD tetap terbaca atau perilaku tercatat; pengelola clipboard desktop aktif dan nonaktif dibandingkan); tempel teks dari P ke aplikasi di L (aplikasi GTK, Qt, terminal).
-- **GF-X11.8 Clipboard file.** Sebelum run, tulis di lembar hasil daftar pengelola berkas yang DITARGETKAN (minimal satu; disarankan bawaan DE yang dipakai). Salin berkas di pengelola berkas yang ditargetkan (multi-file, folder bertingkat, file kosong, nama Unicode, nama bentrok) di L -> tempel di P; dan P -> L tempel di pengelola berkas L. Hasil: "Menyiapkan file. Clipboard lokal masih aktif" lalu "Siap ditempel"; daftar muncul sebagai `text/uri-list` dan format pengelola berkas (mis. `x-special/gnome-copied-files`, `application/x-kde-cutselection`) yang dibaca pengelola berkas yang dicoba (catat tiap pengelola: Nautilus/Dolphin/Thunar/...: lulus/gagal); URL menunjuk cache L (bukan berkas sumber); hash identik; salin baru di tengah transfer membatalkan; cabut izin membersihkan.
-- **GF-X11.9 Sleep dan lock (X-SLEEPLOCK-linux).** (a) L tujuan: kunci layar (mis. `loginctl lock-session`) dan buka kunci saat kendali aktif dan Ctrl ditahan: tuts dilepas, tidak ada input diterapkan ke layar kunci, pulih sesuai desain. (b) L tujuan: tidur (`systemctl suspend`) lalu bangun: sama; izin tetap. (c) L pengendali: kunci/tidur saat kendali aktif: kembali lokal; P tidak punya tuts tersangkut; grab pulih setelah bangun. (d) Logout dan masuk kembali: dicatat.
-- **GF-X11.10 File transfer dan zona drop.** Jatuhkan berkas ke panel tujuan di L dan di P (zona drop; dari pengelola berkas ke jendela aplikasi, tercatat pengelola apa); multi-file, folder bertingkat, file kosong, nama Unicode, konflik nama (ganti nama, lewati), batal, sumber berubah; file 1 GiB lewat IP, SHA-256 identik (`sha256sum`); nama dengan karakter yang tak sah di OS lain (dikirim dari Windows) dicatat.
-- **GF-X11.11 Broadcast ke subset (peran pengendali, butuh C).** L pengendali dengan dua tujuan P dan C. (a) Broadcast ke {P} saja, ketik 100 karakter acak ke editor di semua tujuan: P menerima 100 karakter tepat sekali, C menerima 0. (b) Broadcast ke {P, C}: keduanya menerima 100 karakter identik. (c) Hentikan Broadcast: 0 tuts tersangkut di tujuan mana pun (`xev` atau penampil input mentah). Tanpa C: `belum dikerjakan`.
+- **GF-X11.1. Pairing and permissions.** Pair with P using the six-digit code and confirm on both devices. Configure control, Broadcast, clipboard, and file permissions by direction. Verify that each device shows the other online.
+- **GF-X11.2. Capture and control (L → P).** Cross the edge and type 200 random characters into an app on P. Test click, double-click, scroll, drag selection, extra buttons, and Shift, Ctrl, Alt, Super, and AltGr if available. L's grab must suppress local input during control without leaking keystrokes, and P must receive exactly one copy of each input. Confirm that raw relative XInput2 motion continues past L's screen edge and that the emergency shortcut works during the grab, as expected from the slave event mechanism. Verify that L filters its own injected XTEST events while L is controlling and receiving injected input, for example using alternating control sessions. Repeat under high CPU load and record any echo. As a control, inject with another process, using `xdotool key a` outside the 200 ms marker window, and check that capture receives the input. Record the known limitations that `Suppress` consumes media keys such as `XF86AudioMute` without forwarding them and that gesture and multitouch events are not captured.
+- **GF-X11.3. XTest injection (P → L).** Control L from P. Type 200 random characters into a text editor. Test click, double-click, scrolling in the correct direction, and absolute `MoveTo` at the four corners and center, starting with one monitor. Require exactly one event per keystroke, correct modifiers, and absolute position error ≤ 1 px using `xdotool getmouselocation` or a screenshot with pixel markers. Unmapped keys must be reported in a count and must not crash the app. In a mixed environment, record what happens in XWayland and native Wayland windows. Preserve XWayland rejection.
+- **GF-X11.4. Modifiers and key repeat.** Hold Shift, Ctrl, Alt, or Super while crossing the edge, then release. Check for zero stuck keys on both devices. Key repeat must follow the target's system delay and repeat rate and stop on `Up`. Record `xset q` and `xinput` observations after the test and verify that no buttons or keys remain held.
+- **GF-X11.5. Input release.**
+  - **a.** While controlling P with Ctrl and a mouse button held, press the default emergency shortcut Ctrl+Alt+Shift+Escape. Verify that L returns to local control and P releases all held input. Measure timing.
+  - **b.** Choose **Take control** on the target.
+  - **c.** Terminate the process on L with `kill -9` while Ctrl and the mouse button are held. Verify that P releases all held input and the X server frees the grab when the client exits, restoring local input on L. Measure timing.
+  - **d.** Disconnect L from the network with the app still open. Verify the same release and recovery.
+  - **e.** Exercise an unresponsive X path, for example with `kill -STOP` on the app process or under heavy load. Record whether recovery follows the design (grab release or `ForceLocal`) and whether local input remains usable.
+  - **f.** Verify the `held.rs` tracking on target L. After cleanup, no keys or buttons may remain held.
+- **GF-X11.6. RandR monitoring.** Verify that monitor identification highlights the correct monitor, identified by RandR output name, and that layout matches `xrandr`. With a second monitor, verify that crossing is limited to active edge segments. Change display resolution or position with `xrandr` while connected and verify a layout refresh. Disconnect and reconnect an output and verify no crash. Record HiDPI scaling.
+- **GF-X11.7. Clipboard text.** In both directions, copy Unicode with accents, CJK, and emoji, including a 1 MiB sample. Copy quickly in succession. Verify no feedback loop and no announcement of sensitive content. Close the source app and check whether the `CLIPBOARD` selection remains readable. Record behavior with the desktop clipboard manager enabled and disabled. Paste text from P into GTK, Qt, and terminal apps on L.
+- **GF-X11.8. Clipboard files.** Before the run, record the target file managers, at least one and preferably the desktop environment's default. Copy from each on L and paste on P, then copy from P and paste on L. Cover multiple files, nested folders, empty files, Unicode names, and naming conflicts. The UI must show **Preparing files. You can still use your local clipboard.** followed by **Ready to paste**. Verify that each tested file manager reads `text/uri-list` and its own offered formats, such as `x-special/gnome-copied-files` or `application/x-kde-cutselection`. Record results by file manager, such as Nautilus, Dolphin, and Thunar. URLs on L must point to its cache and pasted files must match source hashes. A new copy during transfer cancels the earlier one. Revoking permission must clean up.
+- **GF-X11.9. Sleep and lock (X-SLEEPLOCK-linux).** (a) With L as target and Ctrl held during control, lock it (for example `loginctl lock-session`), then unlock it. The target must release held input, ignore remote input on the lock screen, and recover according to design. (b) Repeat by suspending L with `systemctl suspend` and waking it. Verify that permissions persist. (c) Lock or suspend L while it controls P. L must return to local control, P must have no stuck keys, and the grab must work again after wake. (d) Record what happens after logout and login.
+- **GF-X11.10. File transfer and drop zone.** Use the drop zone on L and P by dropping files from their file managers into the app. Record the file managers used. Cover multiple files, nested folders, empty files, Unicode names, rename and skip conflict handling, cancellation, and sources that change during transfer. Send a 1 GiB file over IP and compare SHA-256 with `sha256sum`. Record behavior for file names sent from Windows that contain characters invalid on other operating systems.
+- **GF-X11.11. Broadcast to subsets (controller role, requires C).** With L as controller and P and C as targets, (a) Broadcast only to P and type 100 random characters into an editor. P must receive all 100 exactly once and C must receive none. (b) Broadcast to P and C and verify identical 100-character input. (c) Stop Broadcast and verify zero stuck keys with `xev` or another raw input viewer. Without C, mark the step `not-implemented`.
 
-## Nilai yang dicatat
+## Measurements to record
 
-| Nilai | Satuan/format | Langkah |
+| Measurement | Units or format | Step |
 |---|---|---|
-| Hash commit; distro, kernel, DE, pengelola berkas, versi X server; OS/model P | teks | 0 |
-| `XDG_SESSION_TYPE`, `DISPLAY`, `WAYLAND_DISPLAY` | teks | 0 |
-| Caps yang dilaporkan L (`Hello.caps`) | daftar | 0 |
-| Tuts hilang/ganda dari 200 karakter, kedua arah | bilangan | 2, 3 |
-| Selisih posisi absolut 4 sudut + tengah | piksel | 3, 6 |
-| Tuts/tombol tertahan setelah uji | bilangan (target 0) | 4, 5 |
-| Event gema injeksi sendiri (tanpa beban / dengan beban); kontrol injeksi proses lain tercapture (ya/tidak); tuts media di Suppress sampai ke P (ya/tidak, batas) | bilangan; ya/tidak | 2 |
-| Waktu pelepasan dan kembali lokal: chord darurat, Ambil alih, bunuh proses, jaringan putus, X tak merespons, tidur, kunci; angka mentah dan + 200 ms | ms, menurut AP ([README.md](README.md), "Aturan ukur pelepasan") | 5, 9 |
-| Hasil RandR: monitor teridentifikasi, selisih posisi per monitor, perubahan `xrandr` | tabel | 6 |
-| Karakter diterima per tujuan saat Broadcast (a)/(b) | bilangan | 11 |
-| Input lama diterapkan setelah lease berakhir | bilangan (target 0) | 5, 9 |
-| Hasil clipboard per pengelola berkas (format dibaca, lulus/gagal) | tabel | 8 |
-| Hash SHA-256 dan waktu (1 GiB), status clipboard | hex, detik | 8, 10 |
+| Commit hash, distribution, kernel, desktop environment, file manager, X server version, and P's OS and model | Text | 0 |
+| `XDG_SESSION_TYPE`, `DISPLAY`, and `WAYLAND_DISPLAY` | Text | 0 |
+| L capabilities from `Hello.caps` | List | 0 |
+| Missing or duplicate key events out of 200 in each direction | Count | 2, 3 |
+| Absolute position error at four corners and center | Pixels | 3, 6 |
+| Held keys and buttons after the test | Count, target 0 | 4, 5 |
+| Echoes from the app's injection at idle and under load, whether capture saw the other process's injection, and whether media keys in `Suppress` reached P (a known limit) | Count and yes/no | 2 |
+| Release and return to local control after emergency shortcut, Take control, process termination, network disconnection, unresponsive X, sleep, or lock. Record raw and +200 ms under AP. | ms | 5, 9 |
+| RandR identification, per-monitor position error, and `xrandr` changes | Table | 6 |
+| Characters received per target in Broadcast (a) and (b) | Count | 11 |
+| Stale inputs applied after lease expiry | Count, target 0 | 5, 9 |
+| Clipboard formats read and results per file manager | Table | 8 |
+| SHA-256, time for 1 GiB, and clipboard status | Hex and seconds | 8, 10 |
 
-## Kriteria lulus
+## Pass criteria
 
-Semua syarat berikut, kedua peran:
-- Langkah 0 terpenuhi (build tanpa kait, adaptor X11 native terpilih, kemampuan terisi, sesi benar-benar X11).
-- GF-X11.2/3/4: 0 tuts hilang/ganda; 0 kebocoran ke aplikasi lokal; selisih posisi absolut <= 1 px; 0 tuts tersangkut. GF-X11.2 tambahan: 0 event gema dari injeksi sendiri (tanpa dan dengan beban CPU); kontrol injeksi proses lain tercapture; chord darurat terdeteksi saat grab aktif. Gema hanya di bawah beban dicatat sebagai batas (iii) bagian "Mekanisme x11 yang diuji" dan tidak menaikkan sel.
-- GF-X11.5/9: pada tiap percobaan, semua tuts/tombol milik sesi dilepas dan pengendali kembali lokal dengan waktu terukur + 200 ms ≤ 2 detik menurut AP (acuan = aksi pemicu; [README.md](README.md), "Aturan ukur pelepasan"); 0 input lama setelah lease dinonaktifkan; chord darurat dan Ambil alih bekerja; input lokal L pulih setelah crash/ketidakresponsan X.
-- GF-X11.6: Identifikasi menyorot monitor yang benar pada 100 % keluaran; tata letak sama dengan `xrandr --listmonitors`; `MoveTo` di sudut tiap monitor selisih <= 1 px; 0 lintasan di luar segmen aktif; setelah `xrandr` mengubah resolusi/posisi, tata letak diperbarui ≤ 5 detik; 0 crash saat keluaran dicabut/disambung. Tanpa monitor kedua: bagian multi-monitor `belum dikerjakan` dan sel `linux/target/inject/lan` tidak naik.
-- GF-X11.7/8/10: teks identik dan tidak memantul; hash berkas sumber = tujuan; tidak ada berkas parsial. Untuk GF-X11.8: tempel berkas bekerja (hash identik, kedua arah) pada SEMUA pengelola berkas yang ditargetkan di lembar hasil; Bukti sel `linux/both/clipboard_files/lan` menyebut persis pengelola yang terbukti. Pengelola lain yang dicoba dan gagal dicatat sebagai batas di Bukti; batas tidak menaikkan sel.
-- GF-X11.11: (a) P 100/100 karakter, C 0 karakter; (b) P dan C 100/100 karakter identik; (c) 0 tuts tersangkut.
-- Tes yang melewati dirinya (`cargo test`, Xvfb, cek silang) bukan bukti gerbang. Langkah yang tidak dapat dijalankan dicatat `belum dikerjakan` dan butir/sel terkait tidak ditutup.
+- Step 0 verifies a build without test hooks, a native X11 adapter, populated capabilities, and an X11 session.
+- GF-X11.2–.4 have zero missing or duplicate keystrokes, no local leakage, absolute position error ≤ 1 px, and zero stuck keys. In GF-X11.2, require zero echoes from the app's own injection while idle or under CPU load, capture of injection from a different process outside the marker window, and detection of the emergency shortcut with the grab active. Record echoes that occur only under load as XTEST limitation (iii) and leave affected cells pending.
+- GF-X11.5 and .9 release every session key and button and return the controller to local control with measured time + 200 ms ≤ 2 seconds under AP in each trial. Require zero stale inputs after lease invalidation, a working emergency shortcut and Take control, and recovery of local input on L after an X crash or stall. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- GF-X11.6 highlights the correct monitor for every output, matches `xrandr --listmonitors`, and verifies `MoveTo` corner error ≤ 1 px on each monitor. Require zero crossings outside active segments, layout updates within 5 seconds after changing resolution or position with `xrandr`, and zero crashes during output reconnection. With no second monitor, mark the multi-monitor test `not-implemented` and leave `linux/target/inject/lan` pending.
+- GF-X11.7, .8, and .10 require identical text without feedback, matching file hashes, and zero partial files. Every file manager targeted in the GF-X11.8 results sheet must paste files with matching hashes in both directions. Name each verified manager in Evidence for `linux/both/clipboard_files/lan`. Record failures for additional tested file managers as limitations.
+- GF-X11.11 requires P to receive 100/100 characters and C none in (a), both targets to receive identical 100/100 in (b), and zero stuck keys in (c).
+- `cargo test`, Xvfb, cross-compilation, and skipped tests provide separate evidence. Mark any steps that cannot run `not-implemented` and leave their cells and items pending.
 
-## Sel matriks yang ditutup
+## Matrix cells covered
 
-Rujuk `docs/matriks-kemampuan.md` (Aturan 3). Sel tertutup hanya bila semua langkah yang tercantum untuk sel itu `lulus` di GF-X11 (yang berjalan di rute `lan`) DAN GF-LAN lulus dengan sekurangnya satu PC Linux sesi X11 sebagai Perangkat 1 atau 2 di GF-LAN.1-.5 (peserta, matriks Aturan 3b; GF-LAN.9 saja tidak dihitung). Fitur tidak perlu diulang di GF-LAN. Batas tercatat tidak menaikkan sel. Os sel = `linux` (sesi X11).
+All listed steps must pass on the `lan` route in GF-X11, and GF-LAN must pass with a Linux X11 PC as Device 1 or 2 in GF-LAN.1–.5. Participation only in GF-LAN.9 does not qualify. GF-LAN does not repeat the functional tests. Record limitations without advancing affected cells. The matrix OS for X11 is `linux`. [Capability matrix rule 3](../matriks-kemampuan.md#rules)
 
-| Sel grid | Ditutup oleh langkah |
+| Grid cell | Required steps |
 |---|---|
 | `linux/controller/capture/lan` | GF-X11.2, .4, .5 |
 | `linux/target/inject/lan` | GF-X11.3, .4, .5, .6 |
@@ -103,34 +110,34 @@ Rujuk `docs/matriks-kemampuan.md` (Aturan 3). Sel tertutup hanya bila semua lang
 | `linux/both/clipboard_files/lan` | GF-X11.8 |
 | `linux/both/file_transfer/lan` | GF-X11.10 |
 | `linux/both/drop_zone/lan` | GF-X11.10 |
-| `linux/controller/broadcast/lan` | GF-X11.11 (wajib perangkat ketiga; tanpa itu sel tidak naik) |
-| `linux/both/drag_native/lan` | TIDAK di sini; ditutup GF-DRAG (per arah); status awal `belum dikerjakan` |
+| `linux/controller/broadcast/lan` | GF-X11.11 with a third device |
+| `linux/both/drag_native/lan` | GF-DRAG per direction. Initially `not-implemented`. |
 
-Butir Tabel B: `X-SLEEPLOCK-linux` (GF-X11.9). Sel `linux/*/*/tailscale` dan `linux/*/*/ble` ditutup GF-TS dan GF-BLE yang mengulang subset fitur dengan Linux X11 sebagai peserta (GF-BLE juga bergantung pada adaptor BLE Linux, `platform/ble`).
+The Table B item is `X-SLEEPLOCK-linux` (GF-X11.9). GF-TS and GF-BLE repeat a subset of features with a Linux X11 participant for `linux/*/*/tailscale` and `linux/*/*/ble`. GF-BLE also requires the Linux BLE adapter in `platform/ble`.
 
-## Bila gagal
+## If a test fails
 
-Catat langkah, distro/DE/pengelola berkas, versi X server, nilai variabel sesi, hash build, log aplikasi (tanpa isi clipboard/ketikan/nama berkas pribadi), rekaman layar, dan apakah input tersangkut. Butir gerbang menjadi `gagal`; Status gerbang sel terkait tetap `menunggu-gerbang` dengan kolom Bukti berisi "GF gagal <tanggal>, lembar hasil", tanpa klaim parsial. Kegagalan P1 (input bocor/tersangkut, berkas rusak, kebocoran data) menjadi tiket prioritas tertinggi; ulangi blok terkait setelah perbaikan.
+Record the step, distribution, desktop environment, file manager, X server version, session variables, build hash, app logs without clipboard content, keystrokes, or private file names, screen recording, and whether input was stuck. Mark the item `failed` and retain `pending-validation` for the affected cells. In Evidence, record “GF failed <date>” and the results sheet. Treat leaked or stuck input, file corruption, and data disclosure as highest-priority P1 defects, and rerun the affected steps after a fix.
 
-## Lembar hasil
+## Results sheet
 
 ```
-GF-X11 hasil
-Tanggal:                 Penguji:
+GF-X11 results
+Date:                    Tester:
 Commit (git rev-parse HEAD):
-PC Linux L: distro / kernel / DE / pengelola berkas / X server / monitor:
+Linux PC L: distribution / kernel / desktop environment / file manager / X server / monitor:
 XDG_SESSION_TYPE=      DISPLAY=      WAYLAND_DISPLAY=
-Perangkat P: OS+versi / build:
-Perangkat ketiga C (wajib untuk .11): OS / build
-Pengelola berkas yang ditargetkan (ditulis sebelum run):
-Rute: lan   Jaringan:
-Langkah 0:  build tanpa dev-hooks [ ]  dev-hooks-active.json tidak ada [ ]  caps L terisi [ ]  XTEST/XI2/RANDR ada [ ]  grab menahan input lokal [ ]
-Hasil per langkah (lulus | gagal | terblokir-manusia (H-n) | belum dikerjakan), L->P / P->L:
- .1  .2  .3  .4  .5(a-f)  .6  .7  .8 (per pengelola berkas: )  .9(a-d)  .10  .11
-Nilai (lihat tabel "Nilai yang dicatat"):
-Bukti/log (jalur berkas, rekaman):
-Butir Tabel B: X-SLEEPLOCK-linux = ___
-Sel grid: tiap sel pada tabel di atas = lulus-gerbang | menunggu-gerbang (lulus-gerbang hanya bila GF-LAN juga lulus dengan L (sesi X11) sebagai Perangkat 1 atau 2 di GF-LAN.1-.5; batas tercatat ditulis di Bukti)
-Waktu pelepasan per percobaan (AP; mentah / +200 ms):
-Catatan/batas:
+Device P: OS/version / build:
+Third device C (required for .11): OS / build:
+Target file manager (record it before the run):
+Route: lan   Network:
+Step 0:  build without dev-hooks [ ]  dev-hooks-active.json absent [ ]  L capabilities populated [ ]  XTEST/XI2/RANDR available [ ]  grab suppresses local input [ ]
+Result per step (passed | failed | blocked-on-manual-step (H-n) | not-implemented), L->P / P->L:
+ .1  .2  .3  .4  .5(a-f)  .6  .7  .8 (by file manager: )  .9(a-d)  .10  .11
+Measurements (see the Measurements to record table):
+Evidence and logs (file paths, recordings):
+Table B item: X-SLEEPLOCK-linux = ___
+Grid: each corresponding cell = validation-passed | pending-validation (a pass also requires GF-LAN to pass with L in an X11 session as device 1 or 2 in GF-LAN.1–.5; include any observed limits in Evidence)
+Release time by trial (AP; raw / +200 ms):
+Notes or limits:
 ```

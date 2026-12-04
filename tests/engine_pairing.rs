@@ -290,7 +290,7 @@ fn pending_entry_is_removed_with_a_notice_after_ten_minutes() {
         EngineEvent::Notice { code, message } if *code == PAIR_INCOMPLETE => Some(message.clone()),
         _ => None,
     });
-    assert!(message.contains("10 menit"), "{message}");
+    assert!(message.contains("10 minutes"), "{message}");
     guest.expect_state("entri dihapus", |s| s.peers.iter().all(|p| p.id != host.id));
     assert!(guest.store.peers().is_empty());
 }
@@ -305,7 +305,7 @@ fn unknown_ca_rejection_removes_the_pending_entry_with_a_notice() {
         EngineEvent::Notice { code, message } if *code == PAIR_INCOMPLETE => Some(message.clone()),
         _ => None,
     });
-    assert!(message.contains("menolak"), "{message}");
+    assert!(message.contains("rejected"), "{message}");
     guest.expect_state("entri dihapus", |s| s.peers.iter().all(|p| p.id != host.id));
     assert!(guest.store.peers().is_empty());
 }
@@ -466,7 +466,7 @@ fn forgotten_peer_is_refused_on_reconnect() {
     });
     let err = sg.peers[0].last_error.clone().unwrap();
     assert!(
-        err.contains("ditolak") || err.contains("mencabut"),
+        err.contains("rejected") || err.contains("revoked"),
         "alasan penolakan: {err}"
     );
     assert!(host.state().peers.is_empty(), "host tidak menerima kembali");
@@ -494,9 +494,11 @@ fn changed_certificate_is_rejected() {
                 && !p.online
                 && p.last_error
                     .as_deref()
-                    // Bukan sisa "lawan berhenti" dan bukan koneksi ditolak: dial sampai ke
+                    // Bukan sisa "the other device shut down" dan bukan koneksi ditolak: dial sampai ke
                     // impostor dan sertifikatnya ditolak (`invalid data`).
-                    .is_some_and(|e| e != "lawan berhenti" && !e.to_lowercase().contains("refused"))
+                    .is_some_and(|e| {
+                        e != "the other device shut down" && !e.to_lowercase().contains("refused")
+                    })
         })
     });
     assert!(!sg.peers[0].online);

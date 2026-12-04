@@ -1,4 +1,4 @@
-name: Installer Windows
+name: Windows installer
 
 on:
   workflow_dispatch:
@@ -19,7 +19,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Bangun installer NSIS x64
+      - name: Build the x64 NSIS installer
         working-directory: desktop
         run: >-
           npm.cmd exec --yes
@@ -27,29 +27,29 @@ jobs:
           --package=@tauri-apps/cli-win32-x64-msvc@2.13.0
           -- tauri build --bundles nsis -- --locked
 
-      - name: Periksa halaman dan aset aplikasi rilis
+      - name: Verify pages and assets in the release build
         working-directory: desktop
         run: cargo test --release --locked --features tauri/custom-protocol tests::packaged_ui_contains_main_assets_and_excludes_selftest -- --exact
 
-      - name: Uji pemasangan dan pencopotan
+      - name: Test installation and uninstallation
         timeout-minutes: 5
         shell: pwsh
         run: |
           $installer = Get-Item desktop/target/release/bundle/nsis/*-setup.exe
           $installed = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
-          if ($installed.ExitCode -ne 0) { throw "Installer keluar dengan kode $($installed.ExitCode)" }
+          if ($installed.ExitCode -ne 0) { throw "Installer exited with code $($installed.ExitCode)" }
 
           $appDir = Join-Path $env:LOCALAPPDATA 'Tetituts'
           $app = Join-Path $appDir 'tetituts-desktop.exe'
           $release = Start-Process -FilePath $app -ArgumentList '--self-test', 'ui' -Wait -PassThru -WindowStyle Hidden
-          if ($release.ExitCode -ne 2) { throw "Build distribusi seharusnya menolak --self-test dengan kode 2, mendapat $($release.ExitCode)" }
+          if ($release.ExitCode -ne 2) { throw "The distribution build should reject --self-test with exit code 2. Got $($release.ExitCode)" }
 
           $uninstaller = Join-Path $appDir 'uninstall.exe'
           $removed = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
-          if ($removed.ExitCode -ne 0) { throw "Uninstaller keluar dengan kode $($removed.ExitCode)" }
-          if (Test-Path -LiteralPath $app) { throw "Biner aplikasi masih terpasang di $app" }
+          if ($removed.ExitCode -ne 0) { throw "Uninstaller exited with code $($removed.ExitCode)" }
+          if (Test-Path -LiteralPath $app) { throw "The application binary is still installed at $app" }
 
-      - name: Simpan installer
+      - name: Upload the installer
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Tetituts-Windows-x64

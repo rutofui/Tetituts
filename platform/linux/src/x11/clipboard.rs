@@ -224,12 +224,12 @@ mod sys {
 
     fn connect() -> io::Result<(RustConnection, usize)> {
         let display = std::env::var("DISPLAY").map_err(|_| {
-            io::Error::new(io::ErrorKind::NotConnected, "clipboard: DISPLAY kosong")
+            io::Error::new(io::ErrorKind::NotConnected, "Clipboard: DISPLAY is unset")
         })?;
         let display = crate::x11::local_display(&display).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::Unsupported,
-                "clipboard: DISPLAY non-lokal ditolak",
+                "Clipboard: a local DISPLAY is required",
             )
         })?;
         x11rb::connect(Some(&display)).map_err(io_err)
@@ -356,7 +356,7 @@ mod sys {
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "clipboard: pemilik seleksi tidak menjawab",
+                        "Clipboard: the selection owner did not respond",
                     ));
                 }
                 // ponytail: polling 2 ms (RustConnection tak punya tunggu berbatas waktu); ganti
@@ -431,7 +431,7 @@ mod sys {
                     if data.len() + chunk.len() > MAX_READ {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
-                            "clipboard: isi terlalu besar",
+                            "Clipboard: the content is too large",
                         ));
                     }
                     data.extend_from_slice(&chunk);
@@ -940,13 +940,13 @@ mod sys {
             if paths.is_empty() {
                 return Err(ClipWriteError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "clipboard: daftar berkas kosong",
+                    "Clipboard: the file list is empty",
                 )));
             }
             if let Some(p) = paths.iter().find(|p| !p.is_absolute()) {
                 return Err(ClipWriteError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("clipboard: path harus absolut: {}", p.display()),
+                    format!("Clipboard: expected an absolute path: {}", p.display()),
                 )));
             }
             self.own(Offer::files(paths, &self.profile), expect)
@@ -995,7 +995,7 @@ mod sys {
         fn need_display() {
             assert!(
                 std::env::var_os("DISPLAY").is_some(),
-                "DISPLAY tidak ada: tes ini wajib dijalankan di Xvfb"
+                "DISPLAY is unset: tes ini wajib dijalankan di Xvfb"
             );
             KEEPALIVE.get_or_init(|| connect().ok().map(|(c, _)| c));
         }

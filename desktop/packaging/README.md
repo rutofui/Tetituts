@@ -1,430 +1,254 @@
-# Bundel macOS lokal dan identitas signing pengembangan
+# Local macOS bundles and development signing
 
-Skrip di folder ini membungkus executable yang sudah dibangun menjadi
-`Tetituts.app` (pengenal bundel `local.tetituts.desktop`), menandatanganinya,
-memasangnya ke lokasi tetap, dan meluncurkannya dengan benar untuk uji.
+The scripts in this directory package a built executable as `Tetituts.app` with bundle identifier `local.tetituts.desktop`, sign it, install it in a fixed location, and launch it for testing.
 
-Izin privasi macOS (TCC: Accessibility, Input Monitoring, Jaringan Lokal,
-Bluetooth) melekat pada **pengenal bundel + designated requirement** tanda
-tangannya. Tanda tangan ad-hoc menghasilkan requirement berbasis `cdhash` yang
-berubah tiap build, sehingga izin hilang setiap kali aplikasi dibangun ulang.
-Dengan identitas self-signed "Tetituts Local Dev", requirement-nya menjadi
-`identifier "local.tetituts.desktop" and certificate leaf = H"…"`, sama untuk
-setiap build, sehingga izin cukup diberikan sekali.
+macOS privacy permissions (TCC), including Accessibility, Input Monitoring, Local Network, and Bluetooth, are tied to the **bundle identifier and designated requirement**. With ad-hoc signing, that requirement uses a `cdhash` that changes with each build and invalidates permissions. The self-signed `Tetituts Local Dev` identity makes the requirement `identifier "local.tetituts.desktop" and certificate leaf = H"…"` stable across builds, so you can grant permissions once.
 
-Semua ini hanya untuk pengembangan dan uji lokal. Penandatanganan Developer ID,
-entitlements, dan notarisasi untuk rilis adalah alur terpisah.
+These scripts cover local development and testing. See [desktop releases and updates](#desktop-releases-and-updates) for production packaging, Developer ID signing, entitlements, and notarization.
 
-## Ringkasan skrip
+## Scripts
 
-| Skrip | Fungsi |
+| Script | Purpose |
 |---|---|
-| `create-dev-identity.sh [--name <CN>] [--keychain <path>] [--no-trust] [--check] [--dry-run]` | Membuat identitas code signing self-signed "Tetituts Local Dev" di login keychain (langkah H-1a). Idempoten; jalankan ulang juga mengatur ulang akses `codesign` (partition list). `--keychain` harus berada di direktori milik Anda (berkasnya juga, bila sudah ada), diperiksa setelah symlink diurai apa pun ejaan path-nya (huruf besar/kecil, `//`, `/Volumes/<disk>/…`); selain itu ditolak, keluar 2 (dengan `--check` keluar 1). `--check` keluar 0/1; 2 hanya untuk argumen yang salah. |
-| `build-macos-app.sh <executable> <output-dir> [--identity <nama>] [--keychain <path>] [--replace]` | Membungkus executable apa pun (aplikasi desktop, `tetituts-selftest`, probe) menjadi `<output-dir>/Tetituts.app`. Tanpa `--identity`: ad-hoc. `--identity` berupa nama dicocokkan **persis** (bukan substring) ke satu identitas code signing lalu ditandatangani dengan SHA-1-nya; 0 atau lebih dari 1 cocok → keluar 1. Boleh juga SHA-1 40 hex. Tanpa `--replace`: menolak menimpa. |
-| `verify-requirement.sh <app-a> <app-b>` | Lulus bila designated requirement kedua bundel identik dan tidak memuat `cdhash`. |
-| `install-dev.sh <executable\|Tetituts.app> [--identity <nama>] [--keychain <path>] [--replace]` | Memasang satu bundel ke `~/Applications/Tetituts-dev/Tetituts.app` (atau `$TETITUTS_DEV_HOME`). |
-| `run-profile.sh <profil> <port> [VAR=nilai…]` | Meluncurkan bundel terpasang lewat `open -n --env …` dengan `--profile`/`--port`. |
-| `selftest.sh [--expect-identity <nama> \| --allow-adhoc] [--timeout <detik>] <mode> [VAR=nilai…]` | Meluncurkan bundel terpasang dengan `--self-test <mode> --report <berkas>`, memeriksa pengenal bundel dan identitas (Authority dan `certificate leaf = H"<SHA-1>"` di designated requirement harus cocok dengan identitas bernama persis itu saat ini; `TETITUTS_KEYCHAIN=<path>` membatasi pencarian identitas ke satu keychain), lalu membaca laporan. Keluar 0 lulus, 1 ada aksi gagal, 2 prasyarat gagal, 3 laporan tidak ada/tidak valid/batas waktu, 4 ada aksi dilewati (tidak konklusif, bukan lulus). |
+| `create-dev-identity.sh [--name <CN>] [--keychain <path>] [--no-trust] [--check] [--dry-run]` | Create the self-signed `Tetituts Local Dev` code signing identity in the login keychain (H-1a). Repeated runs are safe and reapply `codesign` access (the partition list). The directory and any existing keychain file passed to `--keychain` must belong to the current user. The script resolves symlinks before checking ownership regardless of case, `//`, or `/Volumes/<disk>/…` in the path. Rejected paths exit 2, or 1 with `--check`. `--check` uses 0 or 1 for results. Invalid arguments exit 2. |
+| `build-macos-app.sh <executable> <output-dir> [--identity <name>] [--keychain <path>] [--replace]` | Package any executable (desktop app, `tetituts-selftest`, or probe) as `<output-dir>/Tetituts.app`. With no `--identity`, the script signs ad hoc. A name must match exactly one keychain signing identity, whose SHA-1 is used to sign. Zero or multiple matches exit 1. A 40-digit hexadecimal SHA-1 can also be supplied. Use `--replace` to overwrite an existing bundle. |
+| `verify-requirement.sh <app-a> <app-b>` | Pass if both bundles have the same designated requirement and it contains no `cdhash`. |
+| `install-dev.sh <executable\|Tetituts.app> [--identity <name>] [--keychain <path>] [--replace]` | Install one bundle in `~/Applications/Tetituts-dev/Tetituts.app` or the location selected by `$TETITUTS_DEV_HOME`. |
+| `run-profile.sh <profile> <port> [VAR=value…]` | Launch the installed bundle through `open -n --env …` with `--profile` and `--port`. |
+| `selftest.sh [--expect-identity <name> \| --allow-adhoc] [--timeout <seconds>] <mode> [VAR=value…]` | Launch the installed bundle with `--self-test <mode> --report <file>`, verify its bundle identifier and signing identity, then read the report. The Authority and `certificate leaf = H"<SHA-1>"` must match the current identity with that exact name. Set `TETITUTS_KEYCHAIN=<path>` to search one keychain. Exit codes are 0 for pass, 1 for a failed action, 2 for a prerequisite failure, 3 for a missing or invalid report or timeout, and 4 for an inconclusive result with skipped actions. |
 
-Di dalam bundel, executable selalu bernama `Contents/MacOS/tetituts-desktop`,
-apa pun nama berkas sumbernya. `Info.plist` memuat
-`NSLocalNetworkUsageDescription`, `NSBonjourServices` (`_tetituts._tcp`),
-`NSBluetoothAlwaysUsageDescription`, `LSMinimumSystemVersion` 11.0, dan
-`NSHighResolutionCapable`; tanpa entitlements dan tanpa hardened runtime.
+The bundle executable is always `Contents/MacOS/tetituts-desktop`, regardless of the source filename. `Info.plist` includes `NSLocalNetworkUsageDescription`, `NSBonjourServices` (`_tetituts._tcp`), `NSBluetoothAlwaysUsageDescription`, `LSMinimumSystemVersion` 11.0, and `NSHighResolutionCapable`. Development bundles omit entitlements and hardened runtime.
 
-**Jangan menjalankan biner di dalam bundel langsung dari terminal**
-(`~/Applications/Tetituts-dev/Tetituts.app/Contents/MacOS/tetituts-desktop`).
-macOS lalu mengatribusikan izin ke terminal, bukan ke Tetituts. Selalu luncurkan
-lewat `open`, `run-profile.sh`, atau `selftest.sh`. Karena `open` tidak
-mewariskan variabel lingkungan shell, variabel diteruskan sebagai argumen
-`VAR=nilai`, yang diubah skrip menjadi `open --env VAR=nilai`.
+Launch the installed bundle through `open`, `run-profile.sh`, or `selftest.sh` so macOS attributes permissions to Tetituts. Running `~/Applications/Tetituts-dev/Tetituts.app/Contents/MacOS/tetituts-desktop` directly attributes them to the terminal. `open` does not inherit shell environment variables. Pass them as `VAR=value` arguments and the scripts convert them to `open --env VAR=value`.
 
-Format laporan uji-diri (`--report`) yang dibaca `selftest.sh`:
+`selftest.sh` reads the following `--report` JSON format.
 
 ```json
 {"version": 1, "mode": "input", "actions": [
-  {"name": "click", "status": "pass", "detail": "teks bebas"},
-  {"name": "capture-tap", "status": "skip", "detail": "izin Input Monitoring tidak ada"}
+  {"name": "click", "status": "pass", "detail": "free text"},
+  {"name": "capture-tap", "status": "skip", "detail": "Input Monitoring permission is missing"}
 ]}
 ```
 
-`status` adalah `pass`, `fail`, atau `skip`. Dengan `TETITUTS_REQUIRE_TCC=1`,
-izin yang hilang ditulis sebagai `fail`, bukan `skip`.
+The `status` field is `pass`, `fail`, or `skip`. With `TETITUTS_REQUIRE_TCC=1`, missing permissions produce `fail`.
 
-## H-1a: membuat identitas signing (sekali, oleh Anda)
+## H-1a — Create the signing identity once
 
-Jalankan dari root repo, di Terminal biasa (bukan lewat agen):
+Run these commands from the repository root in Terminal. The dry run prints the planned operations.
 
 ```sh
-desktop/packaging/create-dev-identity.sh --dry-run   # lihat dulu apa yang akan dilakukan
+desktop/packaging/create-dev-identity.sh --dry-run
 desktop/packaging/create-dev-identity.sh
 ```
 
-Skrip membuat sertifikat self-signed "Tetituts Local Dev" (RSA 2048, berlaku 10
-tahun, hanya untuk code signing), mengimpornya ke **login keychain** dengan izin
-akses untuk `codesign`, lalu mempercayainya untuk code signing di domain
-pengguna. Keychain sistem tidak disentuh. Yang akan Anda lihat:
+The script creates a self-signed `Tetituts Local Dev` certificate (RSA 2048, valid for ten years, for code signing only). It imports the signing identity into the **login keychain**, grants `codesign` access, and trusts it for code signing in the current user's trust settings. It leaves the system keychain untouched. Expect the following prompts.
 
-1. Prompt di terminal *"password to unlock …login.keychain-db"* dari
-   `security set-key-partition-list`: ketik password login Mac Anda. Ini supaya
-   `codesign` boleh memakai kunci tanpa dialog berulang. Hanya kunci berlabel
-   "Tetituts Local Dev" yang diubah (skrip mencetak `kunci terkena = 1`); kunci
-   lain di login keychain tidak disentuh. Password tidak disimpan.
-2. Dialog otorisasi macOS untuk mengubah setelan trust sertifikat: masukkan
-   password atau pakai Touch ID.
-3. Bila saat verifikasi di akhir (atau saat build bertanda tangan pertama) muncul
-   dialog *"codesign wants to access key 'Tetituts Local Dev'"*: pilih
-   **Always Allow**.
+1. `security set-key-partition-list` asks for the password to unlock `…login.keychain-db`. Enter your Mac login password so `codesign` can use the key without repeated prompts. The script updates only the key labeled `Tetituts Local Dev` and reports that exactly one key was affected. It does not store the password.
+2. macOS asks for authorization to change certificate trust settings. Enter your password or use Touch ID.
+3. If final verification or the first signed build says *“codesign wants to access key 'Tetituts Local Dev'”*, choose **Always Allow**.
 
-Skrip idempoten: menjalankannya lagi tidak membuat sertifikat kedua, tetapi
-mengulang langkah 1 (prompt password lagi) supaya akses `codesign` pasti
-teratur. Bila password salah atau prompt dibatalkan, skrip berhenti dengan
-pesan *"GAGAL: identitas sudah diimpor tetapi akses codesign (partition list)
-belum diatur"* dan keluar 1: jalankan ulang skripnya, cukup itu. Periksa
-hasilnya:
+A repeated run reuses the existing certificate and asks for the keychain password again to reapply the partition list. If the password is incorrect or you cancel, the script exits 1 and reports that the identity was imported but `codesign` access could not be configured. Rerun the script, then verify it.
 
 ```sh
-desktop/packaging/create-dev-identity.sh --check && echo siap
-security find-identity -v -p codesigning     # memuat "Tetituts Local Dev"
+desktop/packaging/create-dev-identity.sh --check && echo ready
+security find-identity -v -p codesigning     # Includes "Tetituts Local Dev"
 ```
 
-`--check` hanya membaca: ia memastikan identitas ada dan dipercaya, tetapi tidak
-bisa melihat partition list. Yang membuktikan akses `codesign` sudah teratur
-adalah baris `kunci terkena = 1` dan "Identitas … dibuat/siap" pada run terakhir
-skrip (keluar 0).
+`--check` is read-only and verifies that the identity exists and is trusted. Confirm `codesign` access using the message that one key was affected, the identity readiness message, and exit status 0 from the last full run. If multiple certificates have the same name, the script asks you to remove the duplicates in Keychain Access.
 
-Bila ada lebih dari satu sertifikat bernama sama, skrip berhenti dan meminta
-Anda menghapus duplikatnya di Keychain Access.
+## H-1b — Install the signed bundle and grant permissions
 
-## H-1b: memasang bundel bertanda tangan dan memberi izin
-
-Lakukan setelah H-1a. Pasang bundel dengan identitas tadi:
+After H-1a, install the test bundle with the new identity.
 
 ```sh
-# Bundel uji-diri yang dibangun dengan fitur dev-hooks
+# Self-test bundle built with dev-hooks
 sh desktop/packaging/install-dev.sh platform/macos/target/debug/tetituts-selftest \
   --identity "Tetituts Local Dev" --replace
 open -n -W ~/Applications/Tetituts-dev/Tetituts.app --args request
 ```
 
-Jalur MacProbe (sebelum WS-01): MacProbe hanya mengenal `status`, `capture`,
-dan `self-test`, tidak pernah meminta izin, dan tidak punya `--self-test <mode>
---report`, jadi `selftest.sh` **belum** berlaku untuknya. Periksa preflight izin
-atas nama bundel, tetap lewat LaunchServices:
+The pre-WS-01 MacProbe supports only `status`, `capture`, and `self-test`. It does not request permissions or support `--self-test <mode> --report`, so check permissions for the bundle through LaunchServices with these commands.
 
 ```sh
 open -n -W --stdout "$(tty)" --stderr "$(tty)" \
   ~/Applications/Tetituts-dev/Tetituts.app --args status      # Accessibility/ListenEvent/PostEvent
 open -n -W --stdout "$(tty)" --stderr "$(tty)" \
-  ~/Applications/Tetituts-dev/Tetituts.app --args self-test   # opsional
+  ~/Applications/Tetituts-dev/Tetituts.app --args self-test   # Optional
 ```
 
-`install-dev.sh` mencetak Authority (`Tetituts Local Dev`) dan designated
-requirement. Bila ia memperingatkan "ad-hoc", H-1a belum berhasil dan izin tidak
-akan bertahan.
+`install-dev.sh` prints the Authority (`Tetituts Local Dev`) and designated requirement. An ad-hoc warning means H-1a has yet to succeed and permissions will be lost between builds.
 
-Lalu, di **Pengaturan Sistem → Privasi & Keamanan**, aktifkan Tetituts
-(`~/Applications/Tetituts-dev/Tetituts.app`) di:
+In **System Settings → Privacy & Security**, grant these permissions to `~/Applications/Tetituts-dev/Tetituts.app`.
 
-- **Aksesibilitas** (Accessibility): menyuntik input.
-- **Pemantauan Input** (Input Monitoring): menangkap keyboard dan mouse.
-- **Jaringan Lokal** (Local Network): mDNS dan koneksi LAN. Entri ini baru muncul
-  setelah aplikasi pertama kali mencoba memakai jaringan lokal; setujui dialognya
-  saat itu.
-- Akses pasteboard, bila uji clipboard (WS-21) mencatat bahwa macOS memintanya.
-- Bluetooth hanya untuk H-2 (WS-74).
+- **Accessibility** allows input injection.
+- **Input Monitoring** allows keyboard and mouse capture.
+- **Local Network** allows mDNS and LAN connections. The entry appears after the app first uses the local network. Grant access when prompted.
+- Grant pasteboard access if the WS-21 clipboard test reports that macOS asked for it.
+- **Bluetooth** is required only for H-2 (WS-74).
 
-Bila Tetituts belum ada di daftar Aksesibilitas atau Pemantauan Input, tambahkan
-dengan tombol **+** dan pilih bundel di `~/Applications/Tetituts-dev/`.
-Peluncuran pertama aplikasi desktop bertanda tangan dapat memunculkan dialog
-Keychain untuk entri identitas perangkat `device-identity-v1`, karena entri itu
-dibuat oleh build ad-hoc sebelumnya: pilih **Always Allow**.
+If Tetituts is missing from Accessibility or Input Monitoring, select **+** and add the bundle from `~/Applications/Tetituts-dev/`. On the first signed desktop launch, Keychain may prompt for the `device-identity-v1` entry created by a previous ad-hoc build. Choose **Always Allow**.
 
-Karena izin melekat pada pengenal bundel dan identitas signing, bundel berikutnya
-yang dipasang dengan `--identity "Tetituts Local Dev"` mewarisi izin ini tanpa
-perlu diberikan ulang. Cara memeriksa (berlaku setelah WS-01, untuk bundel
-`tetituts-selftest` atau aplikasi desktop yang dibangun dengan `dev-hooks`):
+Future bundles installed with `--identity "Tetituts Local Dev"` inherit permissions through the same bundle identifier and signing identity. Starting with WS-01, use the following check with the `tetituts-selftest` bundle or the desktop app built with `dev-hooks`.
 
 ```sh
 sh desktop/packaging/selftest.sh input TETITUTS_REQUIRE_TCC=1
 ```
 
-Hasil 0 berarti lulus. Hasil 2 berarti bundel atau identitas tidak sesuai,
-termasuk bundel yang ditandatangani sertifikat lama ber-CN sama (setelah
-identitas dibuat ulang): izin TCC terikat ke SHA-1 sertifikat lama, jadi pasang
-ulang bundel lalu berikan izin lagi.
-Hasil 1 berarti ada aksi gagal, mis. karena izin tidak ada, lihat ringkasan per
-aksi. Hasil 3 berarti laporan tidak ada atau batas waktu tercapai. Hasil 4
-berarti ada aksi yang dilewati.
+Exit 0 means the check passed. Exit 2 means the bundle or identity does not match. This includes a bundle signed with an old certificate of the same name after recreating an identity. TCC permissions are tied to the old certificate's SHA-1, so reinstall the bundle and grant permissions again. Exit 1 means at least one action failed. Read the per-action summary to identify missing permissions or other causes. Exit 3 means a missing report or timeout. Exit 4 means at least one action was skipped.
 
-## Aplikasi induk agen dan izin
+## Host application permissions
 
-Skrip meluncurkan bundel lewat `open`, sehingga macOS memperlakukan Tetituts
-sebagai proses yang bertanggung jawab atas dirinya sendiri. Terminal atau
-aplikasi agen (mis. T3 Code) **tidak** perlu izin Aksesibilitas atau Pemantauan
-Input. Satu hal yang memengaruhi agen: bila `codesign` masih memunculkan dialog
-akses kunci (langkah 3 H-1a belum dijawab "Always Allow"), build bertanda tangan
-yang dijalankan agen akan tertahan menunggu dialog itu. Jawab dialognya sekali,
-lalu ulangi build.
+The scripts use `open`, so macOS treats Tetituts as responsible for its own permissions. Terminal and coding-agent hosts such as T3 Code can run without Accessibility or Input Monitoring. If a signed build waits for a `codesign` key access prompt, complete step 3 of H-1a by choosing **Always Allow**, then rerun the build.
 
-## Mencabut izin dan menghapus identitas
+## Revoke permissions and remove the identity
 
 ```sh
 tccutil reset Accessibility local.tetituts.desktop
 tccutil reset ListenEvent   local.tetituts.desktop   # Input Monitoring
-tccutil reset PostEvent     local.tetituts.desktop   # posting event
+tccutil reset PostEvent     local.tetituts.desktop   # Event posting
 security delete-identity -t -c "Tetituts Local Dev" ~/Library/Keychains/login.keychain-db
-                                                      # sertifikat, kunci, dan trust settings-nya
-rm -rf ~/Applications/Tetituts-dev                    # bundel terpasang
+                                                      # Certificate, key, and trust settings
+rm -rf ~/Applications/Tetituts-dev                    # Installed bundle
 ```
 
-Izin Jaringan Lokal dan Bluetooth dicabut lewat Pengaturan Sistem → Privasi &
-Keamanan.
+Revoke Local Network and Bluetooth access in **System Settings → Privacy & Security**.
 
-## Uji skrip
+## Test the scripts
 
-Uji tidak menyentuh login keychain, setelan trust, atau
-`~/Applications/Tetituts-dev` yang sungguhan. Uji yang memakai keychain membuat
-keychain sekali-pakai dan langsung memulihkan search list keychain begitu
-keychain itu dibuat (semua operasi memakai path keychain eksplisit), sehingga
-uji yang dihentikan paksa tidak meninggalkan keychain uji di search list; trap
-lalu menghapus keychain itu.
+The tests leave the actual login keychain, trust settings, and `~/Applications/Tetituts-dev` untouched. Keychain tests create a temporary keychain, restore the keychain search list immediately, and address all operations by explicit path. This keeps the test keychain out of the search list even if the test is forcibly stopped. A cleanup trap removes it on normal termination.
 
 ```sh
-bash desktop/packaging/tests/test-build.sh            # bundel ad-hoc, Info.plist, --replace
-bash desktop/packaging/tests/test-identity.sh         # create-dev-identity.sh (keychain sekali-pakai)
-bash desktop/packaging/tests/test-launch.sh           # install-dev, run-profile, selftest (bundel palsu)
-bash desktop/packaging/tests/test-identity-bundle.sh  # jalur --identity ujung-ke-ujung (identitas uji tak dipercaya)
-bash desktop/packaging/tests/test-sign-notarize.sh    # sign-notarize.sh dengan stub (tanpa kredensial); lihat bagian Distribusi
-bash desktop/packaging/tests/test-dist.sh             # biner/bundel distribusi tanpa kait uji; lihat bagian Distribusi
+bash desktop/packaging/tests/test-build.sh            # Ad-hoc bundle, Info.plist, --replace
+bash desktop/packaging/tests/test-identity.sh         # create-dev-identity.sh with a temporary keychain
+bash desktop/packaging/tests/test-launch.sh           # install-dev, run-profile, selftest with a stub bundle
+bash desktop/packaging/tests/test-identity-bundle.sh  # End-to-end --identity path with an untrusted test identity
+bash desktop/packaging/tests/test-sign-notarize.sh    # Stubbed signing and notarization without credentials
+bash desktop/packaging/tests/test-dist.sh             # Distribution binary and bundle without test hooks
 ```
 
-Di bawah orkestrator, setiap baris dijalankan lewat
-`~/.claude/skills/orchestrator/jalankan-aman.sh`. Uji yang meluncurkan bundel
-memakai sesi GUI: jalankan satu per satu.
+When using the orchestrator, run each line through `~/.claude/skills/orchestrator/jalankan-aman.sh`. Run tests that launch bundles one at a time because they share the GUI session.
 
-# Distribusi (WS-77)
+# Distribution (WS-77)
 
-Bagian ini untuk artefak yang diedarkan, berbeda dari bundel pengembangan di atas.
-Tidak ada yang diterbitkan oleh skrip di sini.
+These instructions cover distributable artifacts. Local packaging scripts leave publication to the separate release workflow.
 
-## Installer Windows x64
+## Windows x64 installer
 
-Pada PC Windows x64, siapkan Rust dengan toolchain MSVC x64, Visual Studio Build Tools dengan **Desktop development with C++** dan Windows SDK, serta Node.js dengan npm. [Prasyarat Tauri untuk Windows](https://v2.tauri.app/start/prerequisites/#windows)
+On Windows x64, install Rust with the x64 MSVC toolchain, Visual Studio Build Tools with **Desktop development with C++** and the Windows SDK, and Node.js with npm. [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/#windows).
 
-Jalankan perintah berikut di PowerShell dari akar repo.
+Run these commands in PowerShell from the repository root.
 
 ```powershell
 Set-Location desktop
 npm.cmd exec --yes --package=@tauri-apps/cli@2.13.0 --package=@tauri-apps/cli-win32-x64-msvc@2.13.0 -- tauri build --bundles nsis -- --locked
 ```
 
-Ambil `Tetituts_<versi>_x64-setup.exe` dari `desktop/target/release/bundle/nsis/`. Versi untuk kedua platform ada di `desktop/Cargo.toml`. Pilihan installer Windows ada di `desktop/tauri.windows.conf.json`. Installer memasang aplikasi untuk pengguna saat ini dan mengunduh WebView2 bila diperlukan. [Opsi installer Windows Tauri](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options)
+Find `Tetituts_<version>_x64-setup.exe` in `desktop/target/release/bundle/nsis/`. The version for both platforms comes from `desktop/Cargo.toml`. Windows installer settings are in `desktop/tauri.windows.conf.json`. The installer installs for the current user and downloads WebView2 when needed. [Tauri Windows installer options](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options).
 
-Di GitHub, buka **Actions → Installer Windows → Run workflow**. Setelah uji pemasangan dan pencopotan berhasil, unduh artefak **Tetituts-Windows-x64**, lalu ekstrak ZIP untuk mendapatkan installer.
+In GitHub, open **Actions → Windows installer → Run workflow**. After the installation and uninstallation test passes, download the **Tetituts-Windows-x64** artifact and extract the installer from the ZIP file.
 
-## Rilis desktop dan pembaruan
+## Desktop releases and updates
 
-Setiap push yang mengubah kode atau paket aplikasi di `main` menjalankan workflow **Rilis desktop**. Workflow membuat DMG untuk macOS (Apple Silicon dan Intel), installer NSIS untuk Windows x64, serta AppImage dan `.deb` untuk Linux x64.
+A push that changes application code or packaging on `main` triggers the **Desktop release** workflow. It builds a universal macOS DMG for Apple Silicon and Intel, an NSIS installer for Windows x64, and AppImage and `.deb` packages for Linux x64.
 
-Selama kredensial Apple belum lengkap, unduh paket uji dari **Actions → Rilis desktop → pilih run → Artifacts**. Ekstrak ZIP untuk mendapatkan installer. DMG uji ditandatangani secara ad-hoc dan izin macOS mungkin perlu diberikan lagi pada build berikutnya. Berikan izin eksekusi pada AppImage setelah mengekstrak ZIP (`chmod +x Tetituts_*.AppImage`). Mode uji menghasilkan artefak Actions tanpa tag, GitHub Release, atau pembaruan dalam aplikasi.
+If Apple credentials are incomplete, get the test packages from **Actions → Desktop release → select a run → Artifacts**. Extract the ZIP to get the installer. Test DMGs are signed ad hoc, so macOS may ask for permissions again after installing another build. Make an extracted AppImage executable with `chmod +x Tetituts_*.AppImage`. Test mode publishes Actions artifacts only. Tags, GitHub releases, and in-app updates require production mode.
 
-Setelah kredensial Apple lengkap, workflow menerbitkan rilis ke GitHub Releases setelah semua paket dan tanda tangan updater terverifikasi. Untuk pembaruan dalam aplikasi di Linux, simpan AppImage di folder yang bisa Anda tulisi dan jalankan. Pengguna `.deb` dapat mengunduh dan memasang paket baru dari GitHub Releases.
+With all Apple credentials configured, the workflow publishes to GitHub Releases after verifying all packages and updater signatures. For in-app updates on Linux, keep the AppImage in a writable folder and launch it there. For `.deb` installations, download and install the new package from GitHub Releases.
 
-Tetituts memeriksa pembaruan saat dibuka. Jika versi baru tersedia, buka **Pengaturan → Pembaruan aplikasi** dan klik tombol **Pasang versi …**. Panel menunjukkan progres unduhan dan Tetituts dimulai ulang setelah pemasangan. Jika Tetituts mendeteksi transfer, kendali perangkat, atau siaran yang masih aktif, pemasangan ditunda dan bisa dicoba lagi setelah sesi selesai. Aktifkan **Pasang pembaruan otomatis saat aplikasi dibuka** agar Tetituts juga memasang pembaruan saat diluncurkan. Opsi ini awalnya nonaktif. Pemasangan mempertahankan profil, perangkat pasangan, dan tata letak. Untuk beralih dari build lama atau lokal, pasang rilis pertama yang mendukung pembaruan di atas versi yang terpasang.
+Tetituts checks for updates at startup. When a version is available, open **Settings → App updates** and select **Install version …**. The panel shows download progress and Tetituts restarts after installation. If a transfer, remote control, or Broadcast session is active, installation waits and can be retried after the session ends. Enable **Install updates automatically at startup** to install updates when you open Tetituts. This setting defaults to off. Updates preserve profiles, paired devices, and layouts. To switch from an older or local build, install the first release that supports updates over the existing app.
 
-Rilis produksi menyajikan artefak dan `latest.json` melalui GitHub Releases. Workflow memakai token bawaan GitHub Actions. Isi pengaturan Tauri berikut untuk menjalankan workflow, lalu tambahkan kredensial Apple ketika siap menerbitkan rilis produksi.
+Production releases serve packages and `latest.json` through GitHub Releases. The workflow uses the built-in GitHub Actions token. Configure the Tauri settings below to run the workflow. Add the Apple credentials when ready to publish production releases.
 
-| Jenis | Nama | Isi |
+| Type | Name | Value |
 | --- | --- | --- |
-| Variable | `TAURI_UPDATER_PUBLIC_KEY` | Isi berkas `.pub` yang dihasilkan `tauri signer generate` |
-| Secret | `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Isi kunci privat updater dan kata sandinya |
-| Secret | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Sertifikat Developer ID Application `.p12` dalam base64, kata sandi ekspor, dan nama identitas signing |
-| Secret | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Akun Apple Developer, app-specific password, dan ID tim untuk notarisasi bundel |
+| Variable | `TAURI_UPDATER_PUBLIC_KEY` | Contents of the `.pub` file created by `tauri signer generate` |
+| Secret | `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Contents of the private updater key and its password |
+| Secret | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Base64-encoded Developer ID Application `.p12` certificate, its export password, and the signing identity name |
+| Secret | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple Developer account, app-specific password, and team ID for notarization |
 
-Simpan cadangan kunci updater dan gunakan pasangan kunci serta identitas signing macOS yang sama untuk rilis selanjutnya. Tanda tangan updater memverifikasi paket dan versinya. Tanda tangan Authenticode Windows mengikuti proses distribusi Windows yang terpisah. [Updater Tauri](https://v2.tauri.app/plugin/updater/) · [Code signing macOS](https://v2.tauri.app/distribute/sign/macos/)
+Back up the updater key and reuse the same updater key pair and macOS signing identity for later releases. The updater signature verifies the package and version. Windows Authenticode signing follows the separate Windows distribution process. [Tauri updater](https://v2.tauri.app/plugin/updater/) · [macOS code signing](https://v2.tauri.app/distribute/sign/macos/).
 
-Versi rilis memakai mayor dan minor dari `desktop/Cargo.toml`. Nomor patch adalah patch di manifest ditambah nomor run workflow. Percobaan ulang run yang sama menggunakan versi dan commit yang sama. Saat berpindah seri, naikkan mayor atau minor di manifest dan sinkronkan `desktop/Cargo.lock`. Setelah menambahkan atau memperbaiki kredensial rilis, jalankan **Rilis desktop** dari `main` atau jalankan ulang seluruh job agar konfigurasi diperiksa lagi. Gunakan opsi **Sertakan build eksperimental Linux** pada workflow **CI** untuk pengujian Linux yang lebih luas.
+The major and minor release numbers come from `desktop/Cargo.toml`. The patch number is the manifest's patch plus the workflow run number. Rerunning the same workflow run uses the same version and commit. To start a new release series, update the major or minor version in the manifest and synchronize `desktop/Cargo.lock`. After adding or correcting credentials, run **Desktop release** from `main` or rerun all jobs to recheck configuration. For broader Linux testing, enable **Include experimental Linux builds** when running **CI**.
 
-## Bundel macOS
+## macOS bundles
 
-Bundel macOS lokal dibuat lewat `build-macos-app.sh` dengan tanda tangan ad-hoc atau identitas pengembangan. Pengujian rilis Developer ID mengikuti GF-DIST.
+Build a local macOS bundle with `build-macos-app.sh` and ad-hoc or development-identity signing. Follow GF-DIST for Developer ID release checks.
 
-Pada build produksi, Tauri CLI membaca variabel `APPLE_*`
-yang sama dan sudah menandatangani + menotarisasi `.app` sendiri. Jangan
-jalankan `sign-notarize.sh` lagi pada `.app` itu (notarisasi dua kali), atau
-kosongkan variabel `APPLE_*` saat bundler berjalan. `sign-notarize.sh` hanya
-menangani `.app`; `.dmg` (target bundle `dmg`) perlu ditandatangani,
-dinotarisasi, dan di-staple terpisah (`codesign` + `notarytool submit` +
-`stapler staple` pada berkas `.dmg`).
+For production builds, the Tauri CLI reads the same `APPLE_*` variables and signs and notarizes the `.app` itself. Leave those variables set during bundling and skip `sign-notarize.sh` on an app Tauri already notarized. `sign-notarize.sh` handles `.app` bundles. Sign, notarize, and staple a separately produced `.dmg` using `codesign`, `notarytool submit`, and `stapler staple` on the disk image.
 
-Build distribusi selalu **tanpa** fitur `dev-hooks`:
+Build distribution binaries without `dev-hooks`.
 
 ```sh
-cargo build --release --locked --manifest-path desktop/Cargo.toml   # biner: desktop/target/release/tetituts-desktop
+cargo build --release --locked --manifest-path desktop/Cargo.toml   # Creates desktop/target/release/tetituts-desktop
 bash desktop/packaging/tests/test-dist.sh desktop/target/release/tetituts-desktop
 ```
 
-(GF-DIST Langkah 0 memakai `--release`; `test-dist.sh` tanpa argumen memeriksa
-biner debug `desktop/target/debug/tetituts-desktop`.)
+GF-DIST step 0 uses `--release`. With no arguments, `test-dist.sh` checks the debug binary at `desktop/target/debug/tetituts-desktop`.
 
-## sign-notarize.sh: tanda tangan Developer ID dan notarisasi
+## Developer ID signing and notarization with sign-notarize.sh
 
 ```sh
 desktop/packaging/sign-notarize.sh <Tetituts.app> [--entitlements <plist>] [--dry-run]
 ```
 
-Urutan: `codesign --options runtime --timestamp` (entitlements bawaan
-`desktop/packaging/entitlements.plist` bila ada) → `ditto` ke zip →
-`xcrun notarytool submit --wait` → `xcrun stapler staple` + `validate` →
-`codesign --verify --deep --strict` → `spctl -a -vv`. Hasil notarisasi harus
-berstatus `Accepted` (notarytool bisa keluar 0 untuk submission yang ditolak;
-skrip memeriksa teksnya). Kredensial hanya dari lingkungan (nama sama dengan
-tauri-cli); bila ada yang kosong, skrip keluar 1 dengan nama variabel yang
-hilang, sebelum `codesign`/`xcrun` dipanggil. Argumen salah: keluar 2.
-`--dry-run` mencetak perintah (kata sandi disamarkan `***`) tanpa menjalankan.
+The script runs `codesign --options runtime --timestamp` using `desktop/packaging/entitlements.plist` if present, creates a ZIP with `ditto`, submits it with `xcrun notarytool submit --wait`, staples and validates the result with `xcrun stapler`, and runs `codesign --verify --deep --strict` and `spctl -a -vv`. It requires notarization status `Accepted` because `notarytool` may exit 0 even when a submission is rejected. Credentials come from the environment and use the same names as the Tauri CLI. The script reports any missing variable and exits 1 before running `codesign` or `xcrun`. Invalid arguments exit 2. `--dry-run` prints commands with passwords masked as `***` without running them.
 
-Sebelum `codesign` (juga pada `--dry-run`) skrip **menolak bundel dev-hooks**
-(keluar 1, tanpa memanggil alat apa pun): bila ada berkas `*selftest*` di dalam
-bundel, atau `strings` salah satu executable di `Contents/MacOS/` memuat pola
-dari `desktop/packaging/hook-markers.txt` (sumber yang sama dengan
-`test-dist.sh`). Gagal-tertutup: bila `strings` gagal (mis. Xcode CLT tidak aktif
-atau lisensi belum disetujui), keluarannya tidak memuat kunci aset `/index.html`,
-atau `Contents/MacOS/` tidak berisi executable, skrip juga menolak.
+Before signing, including for a dry run, the script rejects bundles containing `*selftest*` files or executables whose `strings` output matches `desktop/packaging/hook-markers.txt`, the same list that `test-dist.sh` uses. It exits 1 without signing or notarizing. It also rejects a bundle if `strings` fails (for example with inactive Xcode Command Line Tools or an unaccepted license), its output lacks the `/index.html` asset key, or `Contents/MacOS/` has no executable.
 
-| Variabel | Keterangan |
+| Variable | Purpose |
 |---|---|
-| `APPLE_SIGNING_IDENTITY` | wajib; mis. `Developer ID Application: Nama (TEAMID)` atau SHA-1 |
-| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | rute kunci API App Store Connect (disarankan; tidak ada rahasia di baris perintah). Bila salah satu diisi, rute ini dipakai dan ketiganya wajib |
-| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | rute Apple ID (kata sandi khusus-aplikasi). Skrip ini meneruskannya ke `notarytool` lewat argumen `--password`, sehingga terlihat di daftar proses selama notarisasi; di mesin bersama pilih rute kunci API (atau, di luar skrip ini, `xcrun notarytool store-credentials` + `--keychain-profile`, yang menyimpan kredensial di keychain) |
+| `APPLE_SIGNING_IDENTITY` | Required. For example, `Developer ID Application: Name (TEAMID)` or a SHA-1. |
+| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH` | Recommended App Store Connect API key option. It keeps secrets off the command line. Setting any of these variables selects this option and requires all three. |
+| `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple ID option using an app-specific password. This script sends it to `notarytool` with `--password`, which exposes it in the process list during notarization. On a shared machine, use the API key option, or use `xcrun notarytool store-credentials` and `--keychain-profile` outside this script to keep credentials in Keychain. |
 
-**H-DIST (langkah manusia, belum dikerjakan):** penandatanganan nyata butuh
-akun Apple Developer Program dan sertifikat "Developer ID Application" di
-keychain (atau kunci API). Agen tidak menjalankan skrip ini dengan kredensial
-nyata. Langkah: bangun bundel distribusi, `sign-notarize.sh --dry-run` untuk
-memeriksa perintah, jalankan sungguhan dengan variabel di atas, lalu lanjutkan
-GF-DIST.2 (`docs/gerbang/GF-DIST.md`). Log notarisasi gagal disimpan utuh
-(`xcrun notarytool log <id>`).
+**H-DIST is a pending manual step.** Production signing requires Apple Developer Program access, a Developer ID Application signing identity in Keychain, and credentials for notarization, which can use an API key. Build the distribution bundle and inspect the commands with `sign-notarize.sh --dry-run`. Run the script with the configured variables, then continue with [GF-DIST.2](../../docs/gerbang/GF-DIST.md). For a rejected submission, save the full notarization log with `xcrun notarytool log <id>`.
 
-## test-dist.sh: biner dan bundel distribusi tanpa kait uji
+## Verify distribution binaries and bundles with test-dist.sh
 
 ```sh
-bash desktop/packaging/tests/test-dist.sh [biner]           # bawaan desktop/target/debug/tetituts-desktop
-TETITUTS_DEVHOOKS_BIN=<biner --features dev-hooks> bash desktop/packaging/tests/test-dist.sh
+bash desktop/packaging/tests/test-dist.sh [binary]           # Defaults to desktop/target/debug/tetituts-desktop
+TETITUTS_DEVHOOKS_BIN=<dev-hooks-binary> bash desktop/packaging/tests/test-dist.sh
 ```
 
-Membuktikan (GF-DIST.4/.5, X-DIST-NOHOOKS):
+The check verifies GF-DIST.4/.5 and X-DIST-NOHOOKS.
 
-- a. `--self-test input` dan `ui` ditolak kode 2 dengan pesan "hanya tersedia
-  pada build dengan fitur dev-hooks", stdout kosong, tanpa menjalankan apa pun.
-- b. Variabel K-9 (`TETITUTS_SINK=record TETITUTS_RECORD_PATH TETITUTS_SOURCE=script
-  TETITUTS_SCRIPT_PATH TETITUTS_LATENCY_LOG`) diabaikan: tidak ada berkas
-  rekaman/log/laporan dan tidak ada `dev-hooks-active.json` (HOME, `TMPDIR`, dan
-  `--profile wsdist<pid>` sementara, sehingga regresi yang mengabaikan
-  `--self-test` tidak menyentuh profil/akun keyring bawaan). Catatan: HOME
-  sementara TIDAK mengisolasi WebKit (`~/Library/WebKit/<nama biner>`,
-  `~/Library/Caches/<nama biner>`), Keychain, atau TCC: itu sebabnya biner yang
-  memuat penanda kait tidak pernah dijalankan.
-  Aplikasi **tidak diluncurkan**: GUI membutuhkan sesi tampilan dan akan menulis
-  identitas ke keyring login sungguhan (`device-identity-v1/<profil>`), yang tidak
-  boleh dilakukan tes otomatis. Buktinya lewat biner: tidak satu pun pola di
-  `desktop/packaging/hook-markers.txt` (`dev_fixtures`, `selftest_ui_report`,
-  `dev-hooks-active.json`, `dev-selftest`, `tetituts-selftest`,
-  `selftest.(html|js)`, dan semua variabel kait `TETITUTS_*`, mis. `_SINK`,
-  `_SOURCE`, `_RECORD_PATH`, `_RECORD_DETAIL`, `_SCRIPT_PATH`, `_LATENCY_LOG`,
-  `_REQUIRE_TCC`, `_CLIPBOARD`, `_CLIPBOARD_SEED`, `_CAPTURE_MAX_SECS`) ada di
-  `strings` biner;
-  kode yang tidak dikompilasi tidak dapat membaca variabel itu. Peluncuran GUI
-  nyata dengan variabel K-9 (GF-DIST.5 penuh pada artefak terpasang) tetap
-  langkah manusia di mesin bersih.
-- c. `selftest.html`/`selftest.js` tidak tertanam (`build.rs` menyalin `ui/` tanpa `selftest.*`
-  untuk build tanpa `dev-hooks`).
-- d. Bundel dari `build-macos-app.sh` tidak memuat berkas `*selftest*`, biner di
-  dalamnya bebas nama kait, dan `codesign --verify --deep --strict` lulus.
+- **a.** `--self-test input` and `--self-test ui` exit with code 2, report that the command requires a build with the `dev-hooks` feature, and leave stdout empty without starting a self-test.
+- **b.** The release build ignores K-9 variables (`TETITUTS_SINK=record`, `TETITUTS_RECORD_PATH`, `TETITUTS_SOURCE=script`, `TETITUTS_SCRIPT_PATH`, and `TETITUTS_LATENCY_LOG`). It creates no recording, log, report, or `dev-hooks-active.json`. Temporary `HOME` and `TMPDIR` values and the profile `wsdist<pid>` protect the default profile and its keyring account if an app ignores `--self-test`. A temporary home does not isolate WebKit (`~/Library/WebKit/<binary-name>` and `~/Library/Caches/<binary-name>`), Keychain, or TCC. The test avoids a GUI launch, which would require a display session and write `device-identity-v1/<profile>` to the actual login keyring. It checks `strings` for every entry in `desktop/packaging/hook-markers.txt`, including `dev_fixtures`, `selftest_ui_report`, `dev-hooks-active.json`, `dev-selftest`, `tetituts-selftest`, `selftest.(html|js)`, and `TETITUTS_*` test hooks such as `_SINK`, `_SOURCE`, `_RECORD_PATH`, `_RECORD_DETAIL`, `_SCRIPT_PATH`, `_LATENCY_LOG`, `_REQUIRE_TCC`, `_CLIPBOARD`, `_CLIPBOARD_SEED`, and `_CAPTURE_MAX_SECS`. The absence of the compiled hooks prevents the binary from using those variables. Full GF-DIST.5 still requires a manual launch with K-9 variables on a clean machine using the installed artifact.
+- **c.** `selftest.html` and `selftest.js` are absent. In builds without `dev-hooks`, `build.rs` copies `ui/` without `selftest.*`.
+- **d.** Bundles built by `build-macos-app.sh` contain no `*selftest*` files or hook names in the binary and pass `codesign --verify --deep --strict`.
 
-Tes memakai kontrol: bila `TETITUTS_DEVHOOKS_BIN` diberikan, pemeriksaan yang sama
-**harus gagal** pada biner itu (nama kait ada); tanpa itu, kontrol dilewati
-(SKIP). Biner yang memuat nama kait **tidak pernah dijalankan** (di build
-dev-hooks `--self-test` menyuntik input/membuka jendela WebKit sungguhan); kontrol
-hanya membaca `strings`-nya, dan harus cocok dengan setiap pola kecuali `dev-selftest`
-(hanya ada di build debug). Bila `strings` gagal atau keluarannya tidak memuat
-`/index.html` (kunci aset yang selalu tertanam), biner dianggap gagal dan **tidak
-dijalankan**; kontrol "strings rusak" (stub `strings` yang keluar 1 atau keluar 0 tanpa keluaran, untuk `check_binary` dan
-`check_bundle`, + biner palsu) membuktikannya. Catatan: `desktop/permissions/autogenerated/` (di pohon sumber)
-menyimpan izin `dev_fixtures`/`selftest_ui_report` dari build dev-hooks; build
-distribusi berikutnya di pohon yang sama ikut menanamnya dan test-dist.sh/
-sign-notarize.sh menolaknya (hapus dua berkas `.toml` itu lalu bangun ulang).
-Biner dev-hooks tidak dibangun khusus: pakai yang sudah
-ada, mis. hasil `cargo build --features dev-hooks` ke direktori target terpisah,
-karena membangunnya di `desktop/target` menimpa biner distribusi. Direktori target
-terpisah **tidak** mencegah izin basi: `desktop/permissions/autogenerated/` ada di
-pohon sumber, jadi hapus dua `.toml` itu sebelum build distribusi (lihat catatan di atas).
+If `TETITUTS_DEVHOOKS_BIN` is set, the same checks must reject that binary as a control. Without it, the control is skipped. The control never executes a binary containing hooks because its `--self-test` can inject input or open a real WebKit window. The `strings` output must match every hook marker except `dev-selftest`, which only appears in debug builds. When `strings` fails or `/index.html` is absent, the test rejects the binary before execution. The broken-`strings` control uses stubs that exit 1 or return no output, plus a fake binary, to exercise both `check_binary` and `check_bundle`.
 
-## Batasan Linux: libappindicator
+A `dev-hooks` build can leave `dev_fixtures` and `selftest_ui_report` permissions in the source tree under `desktop/permissions/autogenerated/`. A distribution build from that tree embeds them and `test-dist.sh` and `sign-notarize.sh` reject it. Remove the two generated `.toml` files before building for distribution, even when using a separate target directory. Use an existing dev-hooks binary for the control, such as one created by `cargo build --features dev-hooks` in a separate target directory. Building it in `desktop/target` replaces the distribution binary.
 
-Di Linux, `tray-icon` memuat libappindicator secara dinamis dan **panik** bila
-pustakanya tidak ada (lihat catatan di `desktop/src/main.rs`, pemasangan tray).
-Paket `.deb` wajib mendeklarasikan `depends: libayatana-appindicator3-1`
-(konfigurasi di `desktop/tauri.conf.json`), dan AppImage harus menyertakannya;
-CI Ubuntu memasangnya sebelum tes. Sampai diuji di Linux bersih (GF-DIST.3),
-status paket Linux: belum diuji.
+## Linux tray library dependency
 
-## Catatan upgrade: yang harus bertahan
+On Linux, `tray-icon` loads libappindicator dynamically and panics if it is missing (see the tray setup in `desktop/src/main.rs`). The `.deb` declares `depends: libayatana-appindicator3-1` in `desktop/tauri.conf.json`. The AppImage must include the library. Ubuntu CI installs it before testing. Linux packages still need testing on a clean Linux system (GF-DIST.3).
 
-Pairing bertahan saat versi N diganti N+1 hanya bila dua hal tetap: lokasi data
-dan akun keyring. Keduanya diturunkan dari **identifier bundel
-`local.tetituts.desktop`** (`desktop/tauri.conf.json`, `build-macos-app.sh`,
-`KEYRING_SERVICE` di `desktop/src/store.rs`). **Identifier itu tidak boleh
-berubah**; mengubahnya mengosongkan data dan membuat identitas baru
-(peer harus dipasangkan ulang). Bila diubah suatu hari, perlu skrip migrasi dan
-catatan rilis.
+## Preserve data during upgrades
 
-| Apa | Lokasi nyata | Sumber |
+Upgrading from version N to N+1 preserves pairing when the data location and keyring account stay the same. Both derive from the **`local.tetituts.desktop` bundle identifier** in `desktop/tauri.conf.json`, `build-macos-app.sh`, and `KEYRING_SERVICE` in `desktop/src/store.rs`. Changing the identifier starts with an empty configuration and creates a new identity, so peers would need to pair again. Keep the identifier stable. Any future change requires a migration script and release notes.
+
+| Item | Location | Source |
 |---|---|---|
-| Konfigurasi profil bawaan | `app_config_dir()` = `~/Library/Application Support/local.tetituts.desktop/` (macOS; padanan OS lain dari Tauri) berisi `peers.json`, `settings.json`, `layout.json` (+ `*.corrupt`, `layout.v1.bak`) | `desktop/src/store.rs` (`PEERS`, `SETTINGS`, `LAYOUT`), `runtime.rs` |
-| Profil bernama | `<app_config_dir>/profiles/<profil>/` | `Profile::subdir` di `desktop/src/profile.rs` |
-| Kunci privat perangkat | keyring OS, layanan `local.tetituts.desktop`, akun `device-identity-v1` (bawaan) atau `device-identity-v1/<profil>`; **bukan** berkas konfigurasi | `store.rs` (`KEYRING_SERVICE`), `profile.rs` (`KEYRING_ACCOUNT`, `keyring_account`) |
-| Folder terima | `Downloads` (bawaan) atau `Downloads/Tetituts-<profil>`; boleh diubah pengguna di `settings.json` | `Profile::dirs` |
-| Cache | `app_cache_dir()` (boleh hilang) | `runtime.rs` |
+| Default profile configuration | `app_config_dir()` resolves to `~/Library/Application Support/local.tetituts.desktop/` on macOS and the platform's Tauri equivalent on other operating systems. It contains `peers.json`, `settings.json`, and `layout.json`, plus any `*.corrupt` and `layout.v1.bak` files. | `desktop/src/store.rs` (`PEERS`, `SETTINGS`, `LAYOUT`), `runtime.rs` |
+| Named profile | `<app_config_dir>/profiles/<profile>/` | `Profile::subdir` in `desktop/src/profile.rs` |
+| Device private key | OS keyring service `local.tetituts.desktop`, account `device-identity-v1` for the default profile or `device-identity-v1/<profile>` for a named profile. | `store.rs` (`KEYRING_SERVICE`), `profile.rs` (`KEYRING_ACCOUNT`, `keyring_account`) |
+| Receive folder | `Downloads` by default or `Downloads/Tetituts-<profile>`. Users can change the location in `settings.json`. | `Profile::dirs` |
+| Cache | `app_cache_dir()`. The cache can be removed. | `runtime.rs` |
 
-Instalasi harus menimpa/memperbarui aplikasi saja: jangan menghapus direktori
-konfigurasi atau entri keyring saat pasang, perbarui, maupun copot. Izin macOS
-(Accessibility, Input Monitoring, Jaringan Lokal) melekat pada identifier +
-designated requirement: bila identitas tanda tangan N+1 berbeda dari N, izin
-diminta ulang dan Keychain dapat bertanya sekali. Prosedur uji: GF-DIST.7-.8.
-Status: belum diuji pada dua versi terpasang (butuh artefak bertanda tangan,
-H-DIST).
+Installers and uninstallers should operate on the app and preserve configuration directories and keyring entries. MacOS Accessibility, Input Monitoring, and Local Network permissions follow the bundle identifier and designated requirement. If the signing identity changes from N to N+1, macOS requests permission again and may prompt once for Keychain access. GF-DIST.7–.8 describe the tests. Verification across two installed releases still needs signed H-DIST artifacts.
 
-## Uji manual C-4 (K-10/T-30): Reopen saat start gagal
+## C-4 manual test — Reopen after a startup failure (K-10/T-30)
 
-Latar: di `desktop/src/runtime.rs` (akhir `start`) `app.manage(rt)` kini dipanggil
-**setelah** `Bridge::spawn` berhasil, dan penjaga `RunEvent::Reopen` di `main.rs`
-hanya menampilkan jendela bila `Rt` dikelola. Jadi saat `fail_start` menampilkan
-dialog fatal (tanpa `Rt`), klik ikon Dock tidak boleh memunculkan jendela utama
-yang tidak berfungsi. Hanya dibuktikan dengan membaca kode; perilaku nyata
-**belum dijalankan** (langkah manusia, butuh GUI dan debugger).
+In `desktop/src/runtime.rs`, `start` calls `app.manage(rt)` after `Bridge::spawn` succeeds. `RunEvent::Reopen` in `main.rs` shows the window only when Tauri manages `Rt`. If `fail_start` displays a fatal dialog, clicking the Dock icon should leave the main window closed. Code inspection establishes the expected behavior. This check still requires a GUI session and debugger.
 
-1. Bangun biner debug tanpa `dev-hooks`:
-   `cargo build --locked --manifest-path desktop/Cargo.toml`.
-2. Bungkus dan luncurkan di bawah debugger (identitas dev agar izin stabil), mis.
-   `lldb desktop/target/debug/tetituts-desktop -- --profile c4`
-   (profil `c4` hanya untuk uji ini; hapus entri keyring `device-identity-v1/c4`
-   sesudahnya).
-3. Di lldb: `breakpoint set --name 'tetituts_desktop::runtime::start'`, `run`.
-   Setelah berhenti, lanjutkan sampai tepat sebelum `.spawn()` pada jembatan
-   (`breakpoint set --file runtime.rs --line <baris .spawn()>`), lalu paksa kegagalan
-   dengan membuat pemanggilan mengembalikan `Err`: `thread return` pada frame
-   `Bridge::spawn`, atau ubah nilai kembaliannya
-   (`expr` pada register hasil) sehingga `map_err(|e| format!("thread jembatan event: {e}"))`
-   terpicu. Bila tidak praktis, sementara (di cabang kerja, tidak dikomit) buat
-   `Bridge::spawn` mengembalikan `Err`.
-4. `continue`. Harapan: dialog fatal "Tetituts" muncul dari `fail_start`.
-5. Saat dialog masih terbuka, klik ikon Tetituts di Dock.
-6. **Harapan:** tidak ada jendela utama baru (tidak ada jendela tanpa event);
-   dialog tetap satu-satunya; menutup dialog mengakhiri proses dengan **kode
-   keluar 1** (`echo` kode keluar di lldb: `process status`, atau jalankan tanpa
-   debugger dengan jalur gagal buatan dan `echo $?`).
-7. Kontrol: tanpa memaksa kegagalan, klik Dock setelah jendela ditutup (hanya
-   disembunyikan) harus memunculkan jendela utama kembali.
+1. Build a debug binary without `dev-hooks` with `cargo build --locked --manifest-path desktop/Cargo.toml`.
+2. Package it with the stable development signing identity and launch under a debugger. For example, run `lldb desktop/target/debug/tetituts-desktop -- --profile c4`. Use the `c4` profile for this test only and remove its `device-identity-v1/c4` keyring entry afterward.
+3. In LLDB, run `breakpoint set --name 'tetituts_desktop::runtime::start'` and then `run`. After the breakpoint hits, continue to the bridge `.spawn()` call with `breakpoint set --file runtime.rs --line <line-of-spawn>`. Make `Bridge::spawn` return `Err` using `thread return` in its frame or by editing the result register with `expr` so the `map_err` for the event bridge thread runs. If necessary, temporarily change `Bridge::spawn` to return `Err` on a working branch and leave that change uncommitted.
+4. Run `continue` and check that `fail_start` opens the fatal **Tetituts** dialog.
+5. While that dialog remains open, click the Tetituts Dock icon.
+6. The fatal dialog should remain the only window. Closing it should end the process with exit code 1. Check `process status` in LLDB, or run the temporary failure build without the debugger and use `echo $?`.
+7. Run the control without forcing a failure. Close the main window so it is hidden. Clicking the Dock icon should show it again.
 
-Catat hasil (lulus/gagal, versi, tanggal) di lembar GF-DIST atau papan.
+Record the result, version, and date in GF-DIST or on the project board.

@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "name": "Perangkat Baru",
+  "name": "New Device",
   "port": 24832,
   "listening": true,
   "controller": false,

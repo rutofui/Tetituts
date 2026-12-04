@@ -127,7 +127,7 @@ impl OsPermissions for Os {
     fn request(&self, _which: PermKind) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "permissions: tidak ada dialog izin di Windows",
+            "System permissions: Windows has no permission dialog",
         ))
     }
 }

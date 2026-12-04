@@ -61,7 +61,7 @@ pub fn system_timing() -> io::Result<RepeatTiming> {
 pub fn system_timing() -> io::Result<RepeatTiming> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "repeat: pengaturan sistem hanya dibaca di Windows",
+        "Key repeat: system settings can only be read on Windows",
     ))
 }
 

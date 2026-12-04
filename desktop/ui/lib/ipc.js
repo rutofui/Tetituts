@@ -28,7 +28,7 @@ let fake = null;
 let log = [];
 
 function belumTersedia(cmd) {
-  return { code: "belum_tersedia", message: `Perintah "${cmd}" belum tersedia.` };
+  return { code: "belum_tersedia", message: `Command "${cmd}" is unavailable.` };
 }
 
 function tauri() {

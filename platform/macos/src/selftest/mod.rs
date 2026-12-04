@@ -40,7 +40,7 @@ impl FromStr for Mode {
             "input" => Ok(Mode::Input),
             "capture" => Ok(Mode::Capture),
             "clipboard" => Ok(Mode::Clipboard),
-            other => Err(format!("mode uji-diri tidak dikenal: {other}")),
+            other => Err(format!("Unknown self-test mode: {other}")),
         }
     }
 }
@@ -171,10 +171,10 @@ pub fn run(mode: Mode, report: &Path) -> i32 {
 
 fn finish(mut r: Report, report: &Path) -> i32 {
     if r.actions.is_empty() {
-        r.fail("selftest", "titik masuk tidak menghasilkan aksi");
+        r.fail("selftest", "The entry point reported no actions");
     }
     if let Err(e) = r.write_atomic(report) {
-        eprintln!("gagal menulis laporan {}: {e}", report.display());
+        eprintln!("Could not write the report to {}: {e}", report.display());
         return 3;
     }
     if r.has_fail() {
@@ -216,8 +216,8 @@ mod tests {
     #[test]
     fn missing_permission_skips_or_fails() {
         let mut r = Report::new("input");
-        r.missing_permission_with(false, "a", "tanpa izin");
-        r.missing_permission_with(true, "b", "tanpa izin");
+        r.missing_permission_with(false, "a", "permission missing");
+        r.missing_permission_with(true, "b", "permission missing");
         assert_eq!(r.actions[0].status, Status::Skip);
         assert_eq!(r.actions[1].status, Status::Fail);
         assert!(r.has_fail());
@@ -227,8 +227,8 @@ mod tests {
     fn json_matches_k_laporan() {
         let mut r = Report::new("input");
         r.pass("click", "ok");
-        r.fail("type", "gagal \"x\"");
-        r.skip("capture-tap", "izin");
+        r.fail("type", "failed \"x\"");
+        r.skip("capture-tap", "permission");
         let v: Value = serde_json::from_str(&r.to_json()).unwrap();
         assert_eq!(v["version"], 1);
         assert_eq!(v["mode"], "input");
@@ -239,7 +239,7 @@ mod tests {
             serde_json::json!({"name":"click","status":"pass","detail":"ok"})
         );
         assert_eq!(a[1]["status"], "fail");
-        assert_eq!(a[1]["detail"], "gagal \"x\"");
+        assert_eq!(a[1]["detail"], "failed \"x\"");
         assert_eq!(a[2]["status"], "skip");
     }
 
@@ -256,9 +256,7 @@ mod tests {
         assert_eq!(v["actions"].as_array().unwrap().len(), 2);
         assert!(!dir.join("r.json.tmp").exists());
         // Direktori tidak ada: galat, tanpa sisa.
-        assert!(r
-            .write_atomic(&dir.join("tidak-ada").join("r.json"))
-            .is_err());
+        assert!(r.write_atomic(&dir.join("missing").join("r.json")).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -266,7 +264,7 @@ mod tests {
     fn finish_exit_codes() {
         let dir = scratch("finish");
         let path = dir.join("r.json");
-        // Kosong -> fail "titik masuk tidak menghasilkan aksi".
+        // An empty report fails because there are no actions.
         assert_eq!(finish(Report::new("input"), &path), 1);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["actions"][0]["status"], "fail");
@@ -277,7 +275,7 @@ mod tests {
         // Gagal menulis -> 3.
         let mut ok = Report::new("input");
         ok.pass("a", "");
-        assert_eq!(finish(ok, &dir.join("tidak-ada").join("r.json")), 3);
+        assert_eq!(finish(ok, &dir.join("missing").join("r.json")), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

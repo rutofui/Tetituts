@@ -27,7 +27,7 @@ pub(super) fn parse_addr(id: &str) -> io::Result<u64> {
     let bad = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("ble: id kandidat tidak dikenal: {id:?}"),
+            format!("BLE: unknown candidate ID {id:?}"),
         )
     };
     let hex: String = if id.contains(':') {
@@ -50,14 +50,23 @@ pub(super) fn bluetooth_error(code: i32) -> io::Result<()> {
     use io::ErrorKind::*;
     let (kind, text) = match code {
         0 => return Ok(()),
-        1 => (NotConnected, "Bluetooth mati atau adaptor tidak tersedia; nyalakan Bluetooth"),
+        1 => (
+            NotConnected,
+            "Bluetooth is off or the adapter is unavailable. Turn on Bluetooth.",
+        ),
         2 => (ResourceBusy, "sumber daya Bluetooth sedang dipakai"),
-        3 => (NotConnected, "perangkat tidak tersambung"),
-        5 => (PermissionDenied, "Bluetooth dimatikan oleh kebijakan sistem"),
-        6 | 9 => (Unsupported, "adaptor tidak mendukung operasi ini"),
-        7 => (PermissionDenied, "Bluetooth dimatikan pengguna atau izin ditolak; periksa Pengaturan > Privasi > Bluetooth"),
-        8 => (PermissionDenied, "izin Bluetooth belum diberikan (consent diperlukan)"),
-        _ => (Other, "galat Bluetooth tak dikenal"),
+        3 => (NotConnected, "The device is not connected"),
+        5 => (PermissionDenied, "Bluetooth is disabled by system policy"),
+        6 | 9 => (Unsupported, "The adapter does not support this operation"),
+        7 => (
+            PermissionDenied,
+            "Bluetooth is off or permission was denied. Check Settings > Privacy > Bluetooth.",
+        ),
+        8 => (
+            PermissionDenied,
+            "Bluetooth permission has not been granted",
+        ),
+        _ => (Other, "Unknown Bluetooth error"),
     };
     Err(io::Error::new(kind, format!("ble: {text} (kode {code})")))
 }
@@ -67,10 +76,10 @@ pub(super) fn comm_status(code: i32, what: &str) -> io::Result<()> {
     use io::ErrorKind::*;
     let (kind, text) = match code {
         0 => return Ok(()),
-        1 => (NotConnected, "perangkat tidak terjangkau"),
+        1 => (NotConnected, "The device is unreachable"),
         2 => (Other, "galat protokol GATT"),
-        3 => (PermissionDenied, "akses ditolak"),
-        _ => (Other, "status GATT tak dikenal"),
+        3 => (PermissionDenied, "Access denied"),
+        _ => (Other, "Unknown GATT status"),
     };
     Err(io::Error::new(
         kind,
@@ -90,7 +99,7 @@ pub(super) fn hresult_error(code: i32, msg: &str) -> io::Error {
         _ => Other,
     };
     let text = if kind == PermissionDenied {
-        format!("akses Bluetooth ditolak; periksa Pengaturan > Privasi > Bluetooth ({msg})")
+        format!("Bluetooth access was denied. Check Settings > Privacy > Bluetooth ({msg})")
     } else {
         msg.to_string()
     };
@@ -174,7 +183,7 @@ mod tests {
         assert!(bluetooth_error(1)
             .unwrap_err()
             .to_string()
-            .contains("Bluetooth mati"));
+            .contains("Bluetooth is off"));
         assert_eq!(bluetooth_error(1).unwrap_err().kind(), K::NotConnected);
         assert_eq!(bluetooth_error(7).unwrap_err().kind(), K::PermissionDenied);
         assert_eq!(bluetooth_error(6).unwrap_err().kind(), K::Unsupported);

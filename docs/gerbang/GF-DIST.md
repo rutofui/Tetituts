@@ -1,87 +1,88 @@
-# GF-DIST: installer bertanda tangan, notarization, paket Linux, upgrade, build tanpa kait uji
+# GF-DIST — Signed installers, notarization, Linux packages, upgrades, and builds without test hooks
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status is pending. No hardware runs are recorded. Leave capability-matrix cell statuses pending when only local evidence is available.
 
-## Tujuan
+## Objective
 
-Membuktikan pada mesin bersih bahwa artefak distribusi yang sebenarnya (bukan bundel uji lokal) dapat dipasang dan dijalankan: installer Windows bertanda tangan, bundel macOS bertanda tangan Developer ID dan ternotarisasi, paket Linux, upgrade yang mempertahankan pairing, dan build distribusi tanpa kait uji `dev-hooks`. Kriteria sumber: `BUILDING_PLAN.md` bagian 7-8 dan plan WS-77. Plan menyatakan tidak ada yang diterbitkan; bundel lokal dengan identitas "Tetituts Local Dev" (`desktop/packaging/README.md`) hanya untuk uji lokal dan bukan bukti gerbang ini.
+Verify on clean machines that users can install and run the distribution artifacts. Cover the signed Windows installer, the notarized macOS bundle signed with Developer ID, Linux packages, upgrades that preserve pairing, and distribution builds that exclude `dev-hooks`. The source criteria are in sections 7 and 8 of `BUILDING_PLAN.md` and the WS-77 plan. The plan recorded no published artifacts. The local bundle signed with the “Tetituts Local Dev” identity is for local testing and does not count as evidence for this gate. See `desktop/packaging/README.md`.
 
-## Perangkat dan prasyarat
+## Devices and prerequisites
 
-- Mesin bersih (VM atau perangkat tanpa Tetituts, tanpa toolchain pengembangan) untuk tiap target: Windows (versi dicatat), macOS (versi dicatat; kunci/akun terpisah dari identitas dev), Linux (distribusi dan versi dicatat; paket deb dan AppImage).
-- Kredensial signing adalah langkah manusia dan syarat awal; plan belum memberi ID H-n untuknya, jadi jangan menulis nomor H yang dikarang. Tanpa kredensial, butir terkait `terblokir-manusia` dan dicatat apa yang kurang:
-  - Windows: sertifikat code signing (Authenticode) dan cara menandatangani; format dan penyimpanan kunci menurut penyedia.
-  - macOS: identitas "Developer ID Application" dari program pengembang Apple, kredensial notarization (`notarytool`), dan entitlements. Notarization butuh jaringan ke layanan Apple.
-  - Linux: tidak ada tanda tangan wajib di plan; bila paket ditandatangani, catat kunci dan cara verifikasi.
-- Skrip signing dan notarization milik WS-77 (`desktop/packaging/**`, membaca kredensial dari lingkungan dan berhenti dengan pesan jelas bila kosong) beserta konfigurasi bundler Tauri (`desktop/tauri.conf.json`) harus sudah ada. Status WS-77 dan nama skrip: rujuk `desktop/packaging/README.md`; nama tidak dikarang di sini. Bila bundler belum pernah dijalankan (plan WS-77 sub-tugas 6), catat apa adanya.
-- Konfigurasi distribusi dibangun tanpa fitur `dev-hooks` (bawaan Cargo mati, `Cargo.toml:28`, `desktop/Cargo.toml:27`).
-- Dua versi artefak berurutan (N dan N+1) untuk langkah upgrade, keduanya bertanda tangan identitas yang sama.
-- Untuk GF-DIST.8 (satu perangkat lain yang sudah dipasangkan untuk memeriksa peer tetap online): perangkat kedua dengan build apa pun yang kompatibel (ALPN kendali `tetituts/control/2`).
+- Use a clean VM or device for each target, with no existing Tetituts installation or development toolchain. Record the Windows version, macOS version, and Linux distribution and version. Use signing credentials separate from the macOS development identity. Test both the Linux .deb package and AppImage.
+- Obtaining signing credentials requires a manual step. The plan assigns no H-number yet. Where credentials are unavailable, mark the affected check `blocked-on-manual-step` and record what is missing.
+  - Windows requires an Authenticode code-signing certificate and a way to sign the artifacts. Use the key format and storage required by the provider.
+  - macOS requires an Apple developer “Developer ID Application” identity, notarization credentials for `notarytool`, and entitlements. The notarization host must be able to reach Apple's services.
+  - The plan does not require a signature for Linux. For any signed package, record the key and verification method.
+- Use the WS-77 signing and notarization scripts in `desktop/packaging/**` and the Tauri bundler configuration in `desktop/tauri.conf.json`. The scripts read credentials from the environment and stop with an explicit error when required values are missing. The packaging README identifies the scripts and records WS-77 status. Record whether the bundler has yet to run, as tracked in WS-77 subtask 6.
+- Build the distribution configuration without `dev-hooks`, which Cargo disables by default. See `Cargo.toml:28` and `desktop/Cargo.toml:27`.
+- For the upgrade, have consecutive artifacts N and N+1 signed with the same identity.
+- For GF-DIST.8, have a second paired device to check whether the peer stays online. Its build must be compatible with control ALPN `tetituts/control/2`.
 
-## Langkah 0: bangun dan luncurkan
+## Step 0. Build and launch
 
-Untuk tiap target, di mesin build target itu (CI/VM/perangkat), bukan dari Mac pengembang untuk target lain:
+Use each target's own CI runner, VM, or device to build its artifacts.
 
-1. Bangun biner distribusi: `cargo build --release --locked --manifest-path desktop/Cargo.toml` (tanpa `--features dev-hooks`), lalu jalankan bundler/skrip packaging WS-77 untuk target itu.
-2. Salin artefak yang dihasilkan ke mesin bersih (jangan memakai pohon sumber di mesin bersih). Pasang dengan cara yang dipakai pengguna akhir (installer NSIS, seret `.app` / buka `.dmg`, `dpkg -i`/`apt install ./x.deb`, `chmod +x` AppImage).
-3. Luncurkan aplikasi. Pastikan adaptor native terpilih: menunggu WS-40/WS-77; belum ada diagnostik adaptor di plan, jadi nama flag tidak dikarang. Catat apa yang tampil (label dukungan `AppState.support`; fungsi capture/injeksi dasar di jendela uji) dan hasil gerbang fungsi OS terkait. Bila tidak dapat dibuktikan, tulis "tidak dapat dibuktikan".
-4. Catat: nama dan hash SHA-256 artefak, versi, ukuran, OS mesin bersih.
+1. Build the distribution executable with `cargo build --release --locked --manifest-path desktop/Cargo.toml` and leave `--features dev-hooks` off. Run the WS-77 bundler or packaging script for the target.
+2. Copy the resulting artifact to the clean machine and leave the source tree on the build machine. Install through the normal user flow. Use NSIS, drag the `.app` or open the `.dmg`, run `dpkg -i` or `apt install ./x.deb`, or make the AppImage executable with `chmod +x`, as appropriate.
+3. Launch Tetituts and confirm it selected the native adapter. WS-40 and WS-77 track this step, and the plan specifies no adapter diagnostic flag. Record `AppState.support` labels, basic input capture and injection in the test window, and the outcome of the relevant OS functionality gate. If the evidence is insufficient, record “not verified.”
+4. Record the artifact name, SHA-256 hash, version and size, and the clean machine's OS.
 
-## Langkah uji
+## Test steps
 
-- **GF-DIST.1 Windows: tanda tangan.** Pada artefak installer dan biner terpasang: `signtool verify /pa /v <berkas>` (atau `Get-AuthenticodeSignature`). Harapan: valid, rantai sertifikat sampai akar tepercaya, ada cap waktu (timestamp). Pasang di Windows bersih; periksa SmartScreen/peringatan penerbit tidak menyebut "penerbit tidak dikenal" (catat apa yang tampil, jangan mengklik melewati peringatan tanpa mencatat). Pasang, luncurkan, copot pemasangan: tidak meninggalkan proses/layanan.
-- **GF-DIST.2 macOS: tanda tangan, notarization, Gatekeeper.** Pada `.app`/`.dmg` hasil: `codesign --verify --deep --strict --verbose=2 <app>`; `codesign -dv --verbose=4 <app>` menunjukkan Authority "Developer ID Application" (bukan "Tetituts Local Dev", bukan ad-hoc, tidak ada `cdhash`-only requirement); `xcrun stapler validate <app>`; `spctl -a -vv -t exec <app>` menunjukkan "accepted ... source=Notarized Developer ID". Unduh artefak lewat jalur yang menambahkan atribut karantina (mis. dari berkas yang diunduh), buka di Mac bersih: harapan tidak ada peringatan "tidak dapat diverifikasi". Catat identitas tanda tangan dan ID submisi notarization (`notarytool` log).
-- **GF-DIST.3 Linux: paket.** Pasang `.deb` di Debian/Ubuntu bersih dan jalankan AppImage di sistem bersih (dependensi runtime yang kurang dicatat). Harapan: terpasang tanpa galat dependensi yang tak terdokumentasi, aplikasi berjalan (X11 dan/atau Wayland sesuai gerbang fungsi terkait), ikon dan entri menu ada, copot pemasangan membersihkan berkas paket tanpa menghapus data pengguna. Catat versi paket, `dpkg -I`/`dpkg -c` (isi), dan kunci verifikasi bila ada.
-- **GF-DIST.4 bundel/artefak tidak memuat kait uji.** Di tiap artefak: tidak ada berkas `tetituts-selftest`; `strings`/`grep -a` pada biner utama tidak memuat nama variabel K-9 yang dipakai kode kait (`TETITUTS_SINK`, `TETITUTS_SOURCE`, `TETITUTS_LATENCY_LOG`, `TETITUTS_REQUIRE_TCC`) sebagai pembacaan aktif (catat temuan; kemunculan sebagai teks mati diperiksa dengan tes biner di GF-DIST.5, bukan dihitung gagal otomatis).
-- **GF-DIST.5 perilaku tanpa kait uji.** Luncurkan biner terpasang dengan variabel K-9 diatur (`TETITUTS_SINK=record TETITUTS_RECORD_PATH=<berkas> TETITUTS_SOURCE=script TETITUTS_LATENCY_LOG=<berkas>`) dan dengan `--self-test input`. Harapan (K-9/WS-77 sub-tugas 3): variabel diabaikan (tidak ada berkas rekaman/log terbentuk, sink tetap native); `--self-test` ditolak; tidak ada `dev-hooks-active.json` di direktori profil; perintah `dev_fixtures` tidak terdaftar. Sertakan pemeriksaan bahwa instans yang berjalan masih berfungsi normal.
-- **GF-DIST.6 data pengguna tidak ikut artefak.** Artefak tidak memuat identitas, peers, atau kunci privat; identitas dibuat baru saat peluncuran pertama dan kunci privat berada di keyring OS (`device-identity-v1`, `desktop/src/profile.rs:18`), bukan di berkas konfigurasi.
-- **GF-DIST.7 pairing pertama.** Di mesin bersih, pasangkan dengan perangkat kedua (kode 6 digit). Catat fingerprint perangkat (tampil di aplikasi) dan isi direktori konfigurasi aplikasi (`app_config_dir`, `desktop/src/main.rs:63`): `peers.json`, `settings.json`, `layout.json`. Tidak ada rahasia pada berkas itu.
-- **GF-DIST.8 upgrade mempertahankan pairing.** Dengan versi N terpasang dan dipasangkan (GF-DIST.7), pasang versi N+1 DI ATAS (installer/paket/menimpa `.app`), tanpa mencopot dan tanpa menghapus data. Harapan: fingerprint perangkat sama; peer tetap ada dan online tanpa pairing ulang; pengaturan (nama, port, folder terima, chord) tetap; tata letak tetap; tidak ada dialog Keychain baru yang tak terduga (bila ada, catat: dialog sekali setelah ganti identitas signing diharapkan hanya bila identitas berbeda, `plan` "Rencana rollout"); izin OS yang diberikan (macOS: Accessibility, Input Monitoring, Jaringan Lokal) tetap berlaku bila identitas tanda tangan sama. Berkas konfigurasi bila versinya tak dikenal disalin ke `.bak` dan tidak ditimpa diam-diam (catat bila terjadi). Copot dan pasang ulang: tanpa hapus data, identitas dan peer tetap (keyring tidak ikut terhapus).
-- **GF-DIST.9 uji fungsional asap pada hasil pasang.** Pada tiap artefak terpasang: luncurkan, tray muncul, mulai/hentikan kendali di area uji dengan perangkat kedua, tutup jendela (aplikasi tetap di tray), keluar dari tray. Bukan pengganti gerbang fungsi OS.
+- **GF-DIST.1. Windows signature.** Run `signtool verify /pa /v <file>` or `Get-AuthenticodeSignature` on the installer and installed executable. The signature must be valid, timestamped, and chain to a trusted root. Install on a clean Windows machine and record the exact SmartScreen or publisher prompts before continuing. An “Unknown publisher” warning fails the check. Install, launch, and uninstall the app. Check that no processes or services remain.
+- **GF-DIST.2. macOS signature, notarization, and Gatekeeper.** For the resulting app or disk image, run `codesign --verify --deep --strict --verbose=2 <app>`. Run `codesign -dv --verbose=4 <app>` and verify “Developer ID Application” as the authority. “Tetituts Local Dev” and ad-hoc signatures fail this check. Inspect the designated requirement and verify that it identifies the signing certificate. A `cdhash`-only requirement fails the check. Run `xcrun stapler validate <app>` and `spctl -a -vv -t exec <app>`. The last command must report “accepted ... source=Notarized Developer ID.” Download the artifact in a way that gives it a quarantine attribute. Open it on a clean Mac and check for any warning that Apple could not verify the app. Record the signing identity and notarization submission ID from the `notarytool` log.
+- **GF-DIST.3. Linux packages.** Install the `.deb` on a clean Debian or Ubuntu machine and run the AppImage on a clean system. Record missing runtime dependencies. Installation should require only documented dependencies, and the app should launch on X11, Wayland, or both as covered by the related OS gates. Check the icon and menu entry. Verify that uninstall removes the package files and preserves user data. Record the version, `dpkg -I` or `dpkg -c` output, and the verification key if applicable.
+- **GF-DIST.4. Test hook files and strings.** Inspect every distribution artifact. It must contain no `tetituts-selftest` file. Inspect the main executable with `strings` or `grep -a` for the K-9 variables read by test hooks, including `TETITUTS_SINK`, `TETITUTS_SOURCE`, `TETITUTS_LATENCY_LOG`, and `TETITUTS_REQUIRE_TCC`. Record anything present. Check whether any strings are active in GF-DIST.5 before treating their presence as a failure.
+- **GF-DIST.5. Test hooks are inactive.** Launch the installed executable with `TETITUTS_SINK=record TETITUTS_RECORD_PATH=<file> TETITUTS_SOURCE=script TETITUTS_LATENCY_LOG=<file>`. Also try `--self-test input`. Under K-9 and WS-77 subtask 3, the executable ignores the variables, creates no recording or log, continues to use the native input sink, rejects `--self-test`, creates no `dev-hooks-active.json` in the profile directory, and does not register `dev_fixtures`. Confirm the running instance still works normally.
+- **GF-DIST.6. User data excluded from distribution.** Verify that the artifacts contain no identity, peer data, or private keys. On first launch, the app creates a new identity and stores the private key in the OS keyring under `device-identity-v1`. See `desktop/src/profile.rs:18`. The configuration files must contain no private key.
+- **GF-DIST.7. First pairing.** On the clean machine, pair with a second device using a six-digit code. Note the device fingerprint shown in the app and the contents of the app configuration directory. The relevant files are `peers.json`, `settings.json`, and `layout.json`. These files must contain no secrets. [Configuration directory lookup](../../desktop/src/runtime.rs#L487)
+- **GF-DIST.8. Upgrade preserves pairing.** With version N installed and paired as in GF-DIST.7, install N+1 over it using the installer or package, or by replacing the `.app`. Keep the previous user data and leave version N in place until the upgrade replaces it. Verify the fingerprint is unchanged, the peer stays paired and comes online, and the name, port, receive folder, shortcut, and layout are preserved. Record any unexpected Keychain prompt. The rollout plan allows a one-time prompt after a change of signing identity. On macOS, Accessibility, Input Monitoring, and Local Network permissions should persist under the same identity. If the app encounters a configuration file format it does not recognize, verify it creates a `.bak` copy and preserves the original. If you uninstall and reinstall without deleting user data, verify the keyring identity and paired peer survive.
+- **GF-DIST.9. Smoke test each installation.** Launch each installed artifact and verify the tray icon appears. Start and stop control with the second device in a test area. Close the main window and verify the app stays in the tray. Quit from the tray. Complete the separate OS functionality gates for platform coverage.
 
-## Nilai yang dicatat
+## Measurements to record
 
-| Nilai | Satuan/format | Langkah |
+| Measurement | Format | Step |
 |---|---|---|
-| Nama, versi, SHA-256, ukuran artefak per target | teks | 0 |
-| Mesin bersih: OS+versi | teks | 0 |
-| Keluaran verifikasi tanda tangan (signtool/codesign/spctl/stapler) | teks | GF-DIST.1-.2 |
-| Identitas penandatangan, ID notarization | teks | GF-DIST.2 |
-| Hasil pemasangan/pencopotan Linux, dependensi | teks | GF-DIST.3 |
-| Daftar berkas kait uji yang ditemukan (harus kosong) | teks | GF-DIST.4 |
-| Hasil variabel K-9 dan `--self-test` pada biner distribusi | diabaikan/ditolak: ya/tidak | GF-DIST.5 |
-| Fingerprint sebelum dan sesudah upgrade; peer online; pengaturan | teks | GF-DIST.7-.8 |
+| Artifact name, version, SHA-256, and size by target | Text | 0 |
+| Clean machine OS and version | Text | 0 |
+| Signature verification output from signtool, codesign, spctl, and stapler | Text | GF-DIST.1–.2 |
+| Signing identity and notarization ID | Text | GF-DIST.2 |
+| Linux installation and removal outcomes and dependencies | Text | GF-DIST.3 |
+| Test hook files found, with none expected | Text | GF-DIST.4 |
+| Whether the distribution build ignored the K-9 variables and rejected `--self-test` | Yes/no per check | GF-DIST.5 |
+| Fingerprint before and after upgrade, peer status, and settings | Text | GF-DIST.7–.8 |
 
-## Kriteria lulus
+## Pass criteria
 
-1. X-DIST-WIN: GF-DIST.1 valid, bercap waktu, dipasang di Windows bersih tanpa peringatan penerbit tak dikenal.
-2. X-DIST-MAC: GF-DIST.2: `codesign` valid, Authority Developer ID, notarization diterima dan di-staple, `spctl` menerima, dan terbuka di Mac bersih dengan atribut karantina tanpa peringatan.
-3. X-DIST-LINUX: GF-DIST.3 terpasang dan berjalan di sistem bersih untuk setiap format yang diklaim.
-4. X-DIST-UPGRADE: GF-DIST.8: fingerprint sama, peer tetap tanpa pairing ulang, pengaturan tetap, di semua target yang diklaim.
-5. X-DIST-NOHOOKS: GF-DIST.4-.5 pada semua artefak: nol berkas kait uji; variabel K-9 diabaikan; `--self-test` ditolak; tidak ada `dev-hooks-active.json`.
-Bundel lokal bertanda tangan identitas dev, uji pada Mac pengembang, atau tes otomatis tidak dihitung.
+1. X-DIST-WIN. GF-DIST.1 verifies a valid timestamped signature and installation on clean Windows without an unknown publisher warning.
+2. X-DIST-MAC. GF-DIST.2 verifies that `codesign` accepts a Developer ID signature, notarization succeeds, the ticket is stapled, `spctl` accepts the app, and a clean Mac can open the quarantined app without a warning.
+3. X-DIST-LINUX. GF-DIST.3 installs and runs each claimed package format on a clean system.
+4. X-DIST-UPGRADE. GF-DIST.8 preserves the fingerprint, pairing, and settings on every claimed target.
+5. X-DIST-NOHOOKS. GF-DIST.4–.5 find zero test hook files in all artifacts. K-9 variables are ignored, `--self-test` is rejected, and `dev-hooks-active.json` is absent.
 
-## Sel matriks yang ditutup
+A local developer-signed bundle, tests on the development Mac, and automated tests do not count toward this gate.
 
-Tidak ada sel grid yang ditutup gerbang ini. Butir Tabel B: X-DIST-WIN (GF-DIST.1), X-DIST-MAC (GF-DIST.2), X-DIST-LINUX (GF-DIST.3), X-DIST-UPGRADE (GF-DIST.8), X-DIST-NOHOOKS (GF-DIST.4-.5). Rujuk `docs/matriks-kemampuan.md`. Catatan klaim: rilis ke orang lain juga bergantung pada Q-10 dan gerbang lain (DS-F); lulus GF-DIST saja tidak menyatakan produk siap rilis.
+## Matrix cells covered
 
-## Bila gagal
+GF-DIST closes no grid cells. It covers Table B items X-DIST-WIN (GF-DIST.1), X-DIST-MAC (GF-DIST.2), X-DIST-LINUX (GF-DIST.3), X-DIST-UPGRADE (GF-DIST.8), and X-DIST-NOHOOKS (GF-DIST.4–.5). See [the capability matrix](../matriks-kemampuan.md). External release also depends on Q-10 and the other DS-F gates.
 
-Catat artefak (hash), langkah, keluaran verifikasi penuh, dan log; butir `gagal` (tanpa klaim parsial). Kredensial/akun yang belum ada: `terblokir-manusia` dengan rincian yang kurang, bukan `gagal`. Kegagalan notarization: simpan log `notarytool` lengkap. Bila kait uji ditemukan di artefak distribusi, itu cacat konfigurasi build (butir lembar hasil X-DIST-NOHOOKS `gagal`; baris matriks tetap `menunggu-gerbang` dengan Bukti "GF-DIST gagal <tanggal>"); artefak itu tidak boleh diedarkan.
+## If a test fails
 
-## Lembar hasil
+Record the artifact hash, step, complete verification output, and logs. Mark the check `failed` and make no partial claim. Mark unavailable credentials or accounts `blocked-on-manual-step` and record what is missing. Keep the complete `notarytool` log if notarization fails. If a distribution artifact contains test hooks, treat this as a build configuration defect. Mark X-DIST-NOHOOKS `failed` on the results sheet, keep the matrix row `pending-validation` with evidence “GF-DIST failed <date>,” and withhold that artifact from distribution.
+
+## Results sheet
 
 ```
-Tanggal:                Commit:               Penguji:
-Target     : Windows | macOS | Linux(deb) | Linux(AppImage)   (coret yang tidak diuji)
-Mesin bersih: OS+versi:                         Artefak N: nama/versi/SHA-256:     Artefak N+1:
-Kredensial tersedia? (Windows cert / Developer ID / notarytool):     Bila tidak: terblokir-manusia, kurang:
-GF-DIST.1 : verifikasi=        cap waktu=      peringatan=
-GF-DIST.2 : codesign=     Authority=     stapler=     spctl=     notarization id=     karantina=
-GF-DIST.3 : paket=    dependensi=    jalan=    copot=
-GF-DIST.4 : berkas kait uji ditemukan:         GF-DIST.5 : K-9 diabaikan?  --self-test ditolak?  dev-hooks-active.json ada?
+Date:                   Commit:               Tester:
+Target: Windows | macOS | Linux (deb) | Linux (AppImage)   (cross out any untested targets)
+Clean machine: OS/version:                    Artifact N: name/version/SHA-256:     Artifact N+1:
+Credentials available? (Windows certificate / Developer ID / notarytool):     If unavailable, name the credential preventing the test:
+GF-DIST.1 : verification=        timestamp=      warnings=
+GF-DIST.2 : codesign=     Authority=     stapler=     spctl=     notarization ID=     quarantine=
+GF-DIST.3 : package=    dependencies=    launch=    uninstall=
+GF-DIST.4 : test hook files found:         GF-DIST.5 : K-9 ignored?  --self-test rejected?  dev-hooks-active.json present?
 GF-DIST.6 :     GF-DIST.7 : fingerprint=
-GF-DIST.8 : fingerprint sama?  peer online tanpa pairing ulang?  pengaturan tetap?  dialog Keychain?  izin OS tetap?
+GF-DIST.8 : fingerprint unchanged?  peer online without pairing again?  settings preserved?  Keychain prompt?  system permissions preserved?
 GF-DIST.9 :
-Butir Tabel B: X-DIST-WIN=  X-DIST-MAC=  X-DIST-LINUX=  X-DIST-UPGRADE=  X-DIST-NOHOOKS=
+Table B items: X-DIST-WIN=  X-DIST-MAC=  X-DIST-LINUX=  X-DIST-UPGRADE=  X-DIST-NOHOOKS=
 ```

@@ -73,7 +73,7 @@ pub mod caps_names {
         let mut out = Caps::empty();
         for name in Vec::<String>::deserialize(d)? {
             let flag = Caps::from_name(&name.to_ascii_uppercase())
-                .ok_or_else(|| de::Error::custom(format!("kemampuan tak dikenal: {name}")))?;
+                .ok_or_else(|| de::Error::custom(format!("Unrecognized capability: {name}")))?;
             out |= flag;
         }
         Ok(out)
@@ -86,7 +86,7 @@ pub mod caps_names {
 // tanpa `net`; N-1) dan di-re-export di atas.
 
 /// Satu sel matriks dukungan (`desktop/support-matrix.json`). Semua string
-/// agar WS-02/WS-80 bebas menambah nilai (mis. status `menunggu-gerbang`).
+/// agar WS-02/WS-80 bebas menambah nilai (mis. status `pending-validation`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupportCell {
     pub os: String,
@@ -304,10 +304,10 @@ impl EngineError {
     }
     /// Engine belum berjalan (kerangka WS-00 / `EngineHandle::disconnected`).
     pub fn not_available() -> Self {
-        Self::new(codes::NOT_AVAILABLE, "engine belum tersedia")
+        Self::new(codes::NOT_AVAILABLE, "The engine is unavailable.")
     }
     pub fn stopped() -> Self {
-        Self::new(codes::ENGINE_STOPPED, "engine sudah berhenti")
+        Self::new(codes::ENGINE_STOPPED, "The engine has stopped.")
     }
 }
 
@@ -1078,7 +1078,7 @@ impl EngineHandle {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(EngineError::new(
                 codes::TIMEOUT,
-                "engine tidak membalas tepat waktu",
+                "The engine did not respond in time.",
             )),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(EngineError::stopped()),
         }

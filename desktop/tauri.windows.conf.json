@@ -7,10 +7,7 @@
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
-        "languages": ["Indonesian", "English"],
-        "customLanguageFiles": {
-          "Indonesian": "packaging/Indonesian.nsh"
-        }
+        "languages": ["English"]
       }
     }
   }

@@ -110,7 +110,7 @@ impl Link for OsLink {
             .descs
             .iter()
             .position(|d| d.resumed && wants(d, &cmd))
-            .ok_or_else(|| io::Error::other("wayland input: tidak ada device ei yang siap"))?;
+            .ok_or_else(|| io::Error::other("Wayland input: no EI device is ready"))?;
         let dev = &g.handles[idx];
         let missing = || io::Error::other("wayland input: antarmuka device ei hilang");
         match cmd {

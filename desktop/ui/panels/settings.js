@@ -6,7 +6,7 @@ import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "../lib/support.js";
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 const MODS = ["ctrl", "alt", "shift", "meta"];
 const EXPERIMENTAL = [
-  ["drag_native", "Seret berkas antarperangkat"],
+  ["drag_native", "Drag files between devices"],
   ["ble", "Bluetooth"],
   ["wayland", "Wayland"],
 ];
@@ -25,16 +25,16 @@ export function validateSettings(s) {
   const errors = {};
   const rawName = typeof s?.name === "string" ? s.name : "";
   const name = rawName.trim();
-  if (!name) errors.name = "Nama perangkat tidak boleh kosong.";
-  else if (/[\x00-\x1f\x7f]/.test(rawName)) errors.name = "Nama tidak boleh mengandung karakter kontrol.";
-  else if (utf8Len(name) > MAX_NAME_BYTES) errors.name = `Nama terlalu panjang (maksimal ${MAX_NAME_BYTES} byte).`;
+  if (!name) errors.name = "Enter a device name.";
+  else if (/[\x00-\x1f\x7f]/.test(rawName)) errors.name = "Remove control characters from the device name.";
+  else if (utf8Len(name) > MAX_NAME_BYTES) errors.name = `Keep the device name to ${MAX_NAME_BYTES} bytes or less.`;
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) errors.port = "Port harus bilangan bulat 1 sampai 65535.";
+  if (!Number.isInteger(port) || port < 1 || port > 65535) errors.port = "Enter a whole number from 1 to 65535 for the port.";
   if (!chordValid(s?.chord)) {
     errors.chord = KEY_LABELS.has(s?.chord?.key) && s?.chord?.shift
-      ? "Tambahkan Ctrl, Alt/Option, atau Cmd/Win. Shift saja akan mengganggu ketikan huruf besar."
-      : "Pilih Ctrl, Alt/Option, atau Cmd/Win, ditambah satu tombol utama.";
+      ? "Add Ctrl, Alt/Option, or Cmd/Win. Using Shift alone interferes with typing capital letters."
+      : "Choose Ctrl, Alt/Option, or Cmd/Win, plus one main key.";
   }
   return { ok: Object.keys(errors).length === 0, errors };
 }
@@ -80,58 +80,58 @@ export function mount(root, ctx) {
   const checkbox = (field, id) => input(field, "checkbox", id);
   const line = (section, key, label, type, withSupport) => row(section, key, label, input(key, type), withSupport, `settings-${key}`);
 
-  const device = group("Komputer ini");
-  line(device, "name", "Nama perangkat", "text");
-  line(device, "port", "Port koneksi", "number");
+  const device = group("This computer");
+  line(device, "name", "Device name", "text");
+  line(device, "port", "Connection port", "number");
   const portNote = el("p", { class: "settings-hint", "data-role": "port-note", id: "settings-port-note" },
-    "Setelah port diganti, perangkat lain perlu menyambung ulang ke port baru.");
+    "After you change the port, other devices must reconnect using the new port.");
   portNote.hidden = true;
   device.append(portNote);
   controls.port.setAttribute("min", "1");
   controls.port.setAttribute("max", "65535");
-  line(device, "listening", "Terima koneksi masuk", "checkbox");
-  line(device, "autostart", "Buka Tetituts saat masuk", "checkbox");
+  line(device, "listening", "Accept incoming connections", "checkbox");
+  line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
 
-  const control = group("Mouse dan keyboard");
-  line(control, "controller", "Kendalikan perangkat lain", "checkbox", true);
+  const control = group("Mouse and keyboard");
+  line(control, "controller", "Control other devices", "checkbox", true);
   const os = ctx.os ?? localOs();
   const modLabels = modifierLabels(os);
-  const chordBox = el("span", { class: "settings-chord", role: "group", "aria-label": "Pintasan kembali ke komputer ini" });
+  const chordBox = el("span", { class: "settings-chord", role: "group", "aria-label": "Shortcut to return to this computer" });
   for (const m of MODS) {
     const lab = el("label");
     const cb = (controls[`chord_${m}`] = el("input", { type: "checkbox", "data-field": `chord_${m}`, id: `settings-chord_${m}` }));
     lab.append(cb, el("span", {}, modLabels[m]));
     chordBox.append(lab);
   }
-  controls.chord_key = el("select", { "data-field": "chord_key", id: "settings-chord_key", "aria-label": "Tombol utama pintasan kembali" });
+  controls.chord_key = el("select", { "data-field": "chord_key", id: "settings-chord_key", "aria-label": "Main key for the return shortcut" });
   for (const [value, label] of KEY_LABELS) controls.chord_key.append(el("option", { value }, label));
   chordBox.append(controls.chord_key);
-  row(control, "chord", "Pintasan kembali ke komputer ini", chordBox, false, "settings-chord_key");
+  row(control, "chord", "Shortcut to return to this computer", chordBox, false, "settings-chord_key");
 
-  const files = group("Berkas masuk");
+  const files = group("Incoming files");
   const dirVal = el("output", { class: "settings-dir", "data-field": "receive_dir", id: "settings-receive_dir" });
-  const pick = el("button", { type: "button", "data-action": "pick-dir" }, "Pilih folder");
+  const pick = el("button", { type: "button", "data-action": "pick-dir" }, "Choose folder");
   const dirBox = el("span", { class: "settings-folder" });
   dirBox.append(dirVal, pick);
-  row(files, "receive_dir", "Folder tujuan", dirBox, false, "settings-receive_dir");
-  line(files, "auto_accept_files", "Terima berkas otomatis", "checkbox", true);
+  row(files, "receive_dir", "Destination folder", dirBox, false, "settings-receive_dir");
+  line(files, "auto_accept_files", "Accept files automatically", "checkbox", true);
 
-  const experiments = group("Fitur eksperimental");
-  experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Setelah menyimpan, mulai ulang aplikasi untuk menerapkan perubahan ini."));
+  const experiments = group("Experimental features");
+  experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Save and restart the app to apply these changes."));
   for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
 
-  const updates = group("Pembaruan aplikasi");
+  const updates = group("App updates");
   updates.setAttribute("data-app-updates", "");
   updates.setAttribute("tabindex", "-1");
-  updates.setAttribute("aria-label", "Pembaruan aplikasi");
+  updates.setAttribute("aria-label", "App updates");
   updates.hidden = true;
   const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
   const autoUpdate = el("input", { type: "checkbox", id: "settings-auto-update", disabled: "" });
   const autoUpdateRow = el("div", { class: "settings-row" });
-  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Pasang pembaruan otomatis saat aplikasi dibuka"), autoUpdate);
-  const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Periksa pembaruan");
+  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Install updates automatically on launch"), autoUpdate);
+  const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Check for updates");
   const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
-  const progress = el("progress", { max: "100", "aria-label": "Progres unduhan pembaruan" });
+  const progress = el("progress", { max: "100", "aria-label": "Update download progress" });
   const percent = el("span", { "aria-hidden": "true" });
   const updateProgress = el("div", { class: "settings-update-progress" });
   updateProgress.hidden = true;
@@ -139,13 +139,13 @@ export function mount(root, ctx) {
   updates.append(appVersion, autoUpdateRow, updateButton, updateStatus, updateProgress);
 
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
-  const dirtyNote = el("span", { class: "settings-hint", "data-role": "dirty-note", id: "settings-dirty-note" }, "Ada perubahan yang belum disimpan.");
+  const dirtyNote = el("span", { class: "settings-hint", "data-role": "dirty-note", id: "settings-dirty-note" }, "You have unsaved changes.");
   dirtyNote.hidden = true;
-  const save = el("button", { type: "button", "data-action": "save" }, "Simpan");
+  const save = el("button", { type: "button", "data-action": "save" }, "Save");
   const footer = el("div", { class: "settings-footer" });
   footer.append(formErr, dirtyNote, save);
   form.append(footer);
-  root.replaceChildren(el("h2", {}, "Pengaturan"), form);
+  root.replaceChildren(el("h2", {}, "Settings"), form);
 
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
@@ -278,7 +278,7 @@ export function mount(root, ctx) {
   async function doSave() {
     if (saving || installing) return;
     clearErrors();
-    if (!latest) { formErr.textContent = "Tunggu sampai pengaturan selesai dimuat."; return; }
+    if (!latest) { formErr.textContent = "Wait for settings to load."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
     const sentFields = new Set(touched);
     const sendRev = latestRev;
@@ -312,9 +312,9 @@ export function mount(root, ctx) {
       }
       syncDirty();
       fill();
-      ctx.notify(hasChanges() ? "Pengaturan disimpan. Perubahan terbaru masih perlu disimpan." : "Pengaturan disimpan");
+      ctx.notify(hasChanges() ? "Settings saved. You still have unsaved changes." : "Settings saved");
     } catch (e) {
-      if (alive) formErr.textContent = `Gagal menyimpan: ${errText(e)}`;
+      if (alive) formErr.textContent = `Could not save settings. ${errText(e)}`;
     } finally {
       saving = false;
       save.removeAttribute("disabled");
@@ -329,7 +329,7 @@ export function mount(root, ctx) {
     try {
       r = await ctx.ipc.invoke("pick_receive_dir");
     } catch (e) {
-      if (alive) formErr.textContent = `Gagal memilih folder: ${errText(e)}`;
+      if (alive) formErr.textContent = `Could not choose a folder. ${errText(e)}`;
       return;
     } finally {
       picking = false;
@@ -350,7 +350,7 @@ export function mount(root, ctx) {
   const announceUpdate = (message) => {
     if (root.hidden) {
       updateNotice = ctx.notify?.(message, {
-        panel: "settings", label: "Lihat pembaruan", update: true, ifIdle: true,
+        panel: "settings", label: "View update", update: true, ifIdle: true,
       });
     }
   };
@@ -358,7 +358,7 @@ export function mount(root, ctx) {
   const stopProgress = ctx.ipc.listen?.(EVENTS.app_update_progress, (event) => {
     if (!alive || !installing || updateProgress.hidden) return;
     if (event?.phase === "installing") {
-      updateStatus.textContent = `Memasang versi ${availableVersion}…`;
+      updateStatus.textContent = `Installing version ${availableVersion}…`;
       updateProgress.hidden = true;
       return;
     }
@@ -379,23 +379,23 @@ export function mount(root, ctx) {
     updateButton.setAttribute("aria-disabled", "true");
     try {
       if (!availableVersion) {
-        updateStatus.textContent = "Memeriksa pembaruan…";
+        updateStatus.textContent = "Checking for updates…";
         availableVersion = await ctx.ipc.invoke("app_update_check");
         if (!alive) return;
         updateStatus.textContent = availableVersion
-          ? `Versi ${availableVersion} tersedia. Tetituts akan dimulai ulang setelah pemasangan.`
-          : "Tetituts sudah menggunakan versi terbaru.";
+          ? `Version ${availableVersion} is available. Tetituts will restart after installation.`
+          : "Tetituts is up to date.";
         ctx.update_available?.(availableVersion);
         if (!availableVersion || !onLaunch || !autoUpdate.checked) {
-          if (availableVersion && onLaunch) announceUpdate(`Pembaruan Tetituts ${availableVersion} tersedia.`);
+          if (availableVersion && onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
           return;
         }
       }
       if (picking || saving || hasChanges()) {
         updateStatus.textContent = picking
-          ? "Selesaikan pemilihan folder sebelum memasang pembaruan."
-          : "Simpan perubahan pengaturan sebelum memasang pembaruan.";
-        if (onLaunch) announceUpdate(`Pembaruan Tetituts ${availableVersion} tersedia.`);
+          ? "Finish choosing a folder before installing the update."
+          : "Save your settings changes before installing the update.";
+        if (onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
         return;
       }
       installing = true;
@@ -403,7 +403,7 @@ export function mount(root, ctx) {
       locked = [...Object.values(controls), pick, save].filter((node) => !node.hasAttribute("disabled"));
       for (const node of locked) node.setAttribute("disabled", "");
       ctx.dismiss_notice?.(updateNotice);
-      updateStatus.textContent = `Mengunduh versi ${availableVersion}…`;
+      updateStatus.textContent = `Downloading version ${availableVersion}…`;
       progress.removeAttribute("value");
       percent.textContent = "";
       updateProgress.hidden = false;
@@ -411,7 +411,7 @@ export function mount(root, ctx) {
       restarting = true;
       if (!alive) return;
       ctx.update_available?.(null);
-      updateStatus.textContent = "Memulai ulang Tetituts…";
+      updateStatus.textContent = "Restarting Tetituts…";
     } catch (e) {
       if (!alive) return;
       if (e?.code === "versi_berubah") {
@@ -421,7 +421,7 @@ export function mount(root, ctx) {
       if (!onLaunch || autoUpdate.checked || installing) {
         const message = e?.code === "sesi_aktif"
           ? errText(e)
-          : `${installing ? "Gagal memasang" : "Gagal memeriksa"} pembaruan. ${errText(e)}`;
+          : `${installing ? "Could not install the update." : "Could not check for updates."} ${errText(e)}`;
         updateStatus.textContent = message;
         if (onLaunch && installing) announceUpdate(message);
       } else {
@@ -430,8 +430,8 @@ export function mount(root, ctx) {
     } finally {
       updateProgress.hidden = true;
       updateButton.textContent = restarting
-        ? "Memulai ulang…"
-        : availableVersion ? `Pasang versi ${availableVersion}` : "Periksa pembaruan";
+        ? "Restarting…"
+        : availableVersion ? `Install version ${availableVersion}` : "Check for updates";
       if (!restarting) {
         checkingOrInstalling = false;
         installing = false;
@@ -467,24 +467,24 @@ export function mount(root, ctx) {
       doc.defaultView.localStorage.setItem(AUTO_UPDATE_KEY, String(autoUpdate.checked));
     } catch {
       autoUpdate.checked = !autoUpdate.checked;
-      ctx.notify("Gagal menyimpan opsi pembaruan otomatis.");
+      ctx.notify("Could not save the automatic update setting.");
     }
   });
   ctx.ipc.invoke("app_update_info").then(async (info) => {
     if (info.enabled) await stopProgress?.ready;
     if (!alive) return;
     updates.hidden = false;
-    appVersion.textContent = `Versi terpasang ${info.version}`;
+    appVersion.textContent = `Installed version ${info.version}`;
     updateButton.hidden = !info.enabled;
     if (!info.enabled) {
-      updateStatus.textContent = info.reason || "Pembaruan tidak tersedia untuk build ini.";
+      updateStatus.textContent = info.reason || "Updates are unavailable for this build.";
       return;
     }
     try {
       autoUpdate.checked = doc.defaultView.localStorage.getItem(AUTO_UPDATE_KEY) === "true";
       autoUpdate.removeAttribute("disabled");
     } catch {
-      updateStatus.textContent = "Opsi pembaruan otomatis tidak dapat dimuat.";
+      updateStatus.textContent = "Could not load the automatic update setting.";
     }
     void doUpdate(true);
   }).catch(() => {});
@@ -495,7 +495,7 @@ export function mount(root, ctx) {
     let s;
     try { s = await ctx.ipc.invoke("settings_get"); } catch (e) {
       s = ctx.state?.get?.()?.settings;
-      if (!s && alive) formErr.textContent = `Gagal memuat pengaturan: ${errText(e)}`;
+      if (!s && alive) formErr.textContent = `Could not load settings. ${errText(e)}`;
     }
     if (alive && s && !latest) { latest = s; fill(); syncDirty(); }
   })();

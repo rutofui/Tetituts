@@ -57,7 +57,7 @@ use std::sync::Arc;
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("x11::capture: {what} tidak didukung di platform ini"),
+        format!("x11::capture: {what} is unsupported on this platform"),
     )
 }
 
@@ -65,7 +65,7 @@ fn require_released(held: io::Result<bool>) -> io::Result<()> {
     if held? {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
-            "input lokal masih tertahan",
+            "Local input is still held down",
         ));
     }
     Ok(())
@@ -117,7 +117,7 @@ impl ControlState {
         if !chord.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture: chord tidak sah (tuts tak dikenal atau tanpa modifier)",
+                "Input capture: the shortcut requires a recognized key and a modifier",
             ));
         }
         self.chord = chord.clone();
@@ -129,7 +129,7 @@ impl ControlState {
         if max == Some(Duration::ZERO) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture: watchdog nol tidak sah",
+                "Input capture: the watchdog timeout must be greater than zero",
             ));
         }
         self.watchdog = max;
@@ -1014,15 +1014,15 @@ mod xcap {
             .map_err(|e| x_err("QueryExtension", e))?
             .present
         {
-            return Err(refuse("XWayland tidak bisa menyediakan capture X11 asli"));
+            return Err(refuse("XWayland cannot provide native X11 input capture"));
         }
         let xi = conn
             .xinput_xi_query_version(2, 0)
             .map_err(|e| x_err("XIQueryVersion", e))?
             .reply()
-            .map_err(|_| refuse("XInput2 dibutuhkan untuk capture"))?;
+            .map_err(|_| refuse("Input capture requires XInput2"))?;
         if xi.major_version < 2 {
-            return Err(refuse("XInput2 dibutuhkan untuk capture"));
+            return Err(refuse("Input capture requires XInput2"));
         }
         let xkb = conn
             .xkb_use_extension(1, 0)
@@ -1030,7 +1030,7 @@ mod xcap {
             .reply()
             .map_err(|e| x_err("XkbUseExtension", e))?;
         if !xkb.supported {
-            return Err(refuse("XKB dibutuhkan untuk nama tuts fisik"));
+            return Err(refuse("Physical key names require XKB"));
         }
         let names = conn
             .xkb_get_names(ID::USE_CORE_KBD.into(), NameDetail::KEY_NAMES)
@@ -1042,7 +1042,7 @@ mod xcap {
             names
                 .value_list
                 .key_names
-                .ok_or_else(|| x_err("XkbGetNames", "tanpa nama tuts"))?
+                .ok_or_else(|| x_err("XkbGetNames", "Missing key names"))?
                 .into_iter()
                 .enumerate()
                 .filter_map(|(i, k)| Some((u8::try_from(usize::from(first) + i).ok()?, k.name))),
@@ -1413,7 +1413,7 @@ mod xcap {
         };
         io::Error::new(
             kind,
-            format!("x11::capture: {what} ditolak server ({status:?})"),
+            format!("x11::capture: the server rejected {what} ({status:?})"),
         )
     }
 
@@ -1422,7 +1422,7 @@ mod xcap {
             if sh.lock().stopped {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
-                    "x11::capture: sumber sudah berhenti",
+                    "x11::capture: the source has stopped",
                 ));
             }
             Ok(())
@@ -1514,7 +1514,7 @@ mod xcap {
                     return Err(other.err().unwrap_or_else(|| {
                         io::Error::new(
                             io::ErrorKind::NotConnected,
-                            "x11::capture: sumber sudah berhenti",
+                            "x11::capture: the source has stopped",
                         )
                     }));
                 }
@@ -1565,7 +1565,7 @@ mod xcap {
                 .filter(|d| d.type_ == DeviceType::MASTER_POINTER);
             let pointer = pointers
                 .next()
-                .ok_or_else(|| x_err("XIQueryDevice", "tanpa master pointer"))?;
+                .ok_or_else(|| x_err("XIQueryDevice", "Missing master pointer"))?;
             if pointers.next().is_some() {
                 return Err(unsupported("multiple master pointers"));
             }

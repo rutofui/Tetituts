@@ -52,13 +52,13 @@ pub(crate) fn to_portal(barriers: &[Barrier]) -> io::Result<Vec<PortalBarrier>> 
     let mut out = Vec::with_capacity(barriers.len());
     for b in barriers {
         let id = NonZeroU32::new(b.id)
-            .ok_or_else(|| bad("capture: id penghalang 0 tidak sah".into()))?;
+            .ok_or_else(|| bad("Input capture: a barrier ID cannot be 0".into()))?;
         if !seen.insert(b.id) {
             return Err(bad(format!("capture: id penghalang {} ganda", b.id)));
         }
         if b.x1 != b.x2 && b.y1 != b.y2 {
             return Err(bad(format!(
-                "capture: penghalang {} tidak sejajar sumbu",
+                "Input capture: barrier {} is not axis-aligned",
                 b.id
             )));
         }
@@ -71,7 +71,7 @@ pub(crate) fn to_portal(barriers: &[Barrier]) -> io::Result<Vec<PortalBarrier>> 
 pub(crate) fn failed_barriers_error(failed: &[u32]) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!("capture: penghalang ditolak compositor: id {failed:?}"),
+        format!("Input capture: the compositor rejected barrier IDs {failed:?}"),
     )
 }
 
@@ -619,7 +619,7 @@ impl Core {
         } else {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "wayland::capture: Suppress tanpa aktivasi compositor tidak dapat dimulai klien (T-8)",
+                "wayland::capture: the compositor must activate input capture before the client can suppress input (T-8)",
             ))
         }
     }

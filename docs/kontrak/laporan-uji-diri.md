@@ -1,39 +1,38 @@
-# Kontrak K-LAPORAN: format laporan uji-diri
+# K-LAPORAN self-test report format
 
-- **Sumber:** WS-03, `rincian/WS-03-kontrak.md` (folder rincian di `.orchestrator/20261129-0700-tetituts-plan-final`). Bagian yang disalin: konvensi umum (baris 3), konstanta (baris 4), CLI `selftest.sh` (baris 42-47), dan K-LAPORAN (baris 49-57). Amandemen putaran 1 dan 2 (baris 59-67) tidak menyentuh format laporan maupun CLI `--report`, sehingga tidak disalin.
-- **Status:** dibekukan bersama kontrak G-0b (tag `kontrak-beku`).
-- **Wajib diikuti (penulis laporan uji-diri):** WS-01, WS-20, WS-21, WS-40.
-- **Pembaca:** skrip packaging WS-03, yaitu `selftest.sh`.
+- WS-03 defined the format in `rincian/WS-03-kontrak.md` under `.orchestrator/20261129-0700-tetituts-plan-final`. The excerpts cover general conventions (line 3), constants (line 4), the `selftest.sh` CLI (lines 42–47), and K-LAPORAN (lines 49–57). The first two rounds of amendments (lines 59–67) left the report and `--report` CLI unchanged.
+- G-0b froze this format with the rest of the contracts at the `kontrak-beku` tag.
+- WS-01, WS-20, WS-21, and WS-40 must use this format when writing self-test reports. The WS-03 packaging script `selftest.sh` reads the report.
 
-## 1. Format JSON
+## 1. JSON format
 
 ```json
 {"version": 1, "mode": "input", "actions": [
-  {"name": "click", "status": "pass", "detail": "teks bebas"},
+  {"name": "click", "status": "pass", "detail": "free-form text"},
   {"name": "type", "status": "fail", "detail": "…"},
-  {"name": "capture-tap", "status": "skip", "detail": "izin Input Monitoring tidak ada"}
+  {"name": "capture-tap", "status": "skip", "detail": "Input Monitoring permission is missing"}
 ]}
 ```
 
-## 2. Aturan
+## 2. Rules
 
-Konvensi umum (baris 3, sebagian):
+General conventions from line 3:
 
-> pesan galat ke stderr, `--help` mencetak pemakaian dan keluar 0, argumen salah → keluar 2.
+> Write errors to stderr. `--help` prints usage and exits with code 0. Invalid arguments exit with code 2.
 
-Konstanta (baris 4):
+Constants from line 4:
 
-> - Pengenal bundel: `local.tetituts.desktop`; nama bundel `Tetituts.app`; executable di dalam bundel SELALU `Contents/MacOS/tetituts-desktop` (apa pun nama berkas sumbernya).
+> Use `local.tetituts.desktop` as the bundle identifier and `Tetituts.app` as the bundle name. The executable inside the bundle is always `Contents/MacOS/tetituts-desktop`, regardless of the source filename.
 
-CLI dan kode keluar `selftest.sh` (baris 42-47):
+CLI and exit codes for `selftest.sh` from lines 42–47:
 
-> `selftest.sh [--expect-identity <nama> | --allow-adhoc] [--timeout <detik>] <mode> [VAR=nilai…]`
-> - Bawaan `--expect-identity "Tetituts Local Dev"`, `--timeout 240`. `<mode>` `[a-z-]+` diteruskan apa adanya.
-> - Prasyarat (gagal → keluar 2): bundel terpasang ada; CFBundleIdentifier = `local.tetituts.desktop`; `codesign --verify --deep --strict` lulus; Authority pertama = nama yang diharapkan (atau ad-hoc bila `--allow-adhoc`); bundel tidak sedang berjalan.
-> - Laporan baru di direktori mktemp; jalankan `open -n -W [--env VAR=nilai]… <app> --args --self-test <mode> --report <berkas>`. Batas waktu: hentikan `open` dan proses executable bundel terpasang; keluar 3.
-> - Parsing laporan (format K-LAPORAN di bawah). Kode keluar: 0 semua aksi `pass`; 1 ada `fail`; 2 prasyarat; 3 laporan tidak ada/tidak valid/aksi kosong/timeout; 4 tidak ada `fail` tetapi ada `skip` (tidak konklusif, BUKAN lulus). Cetak ringkasan per aksi.
-> - Tidak pernah mengeksekusi biner bundel langsung dari terminal.
+> `selftest.sh [--expect-identity <name> | --allow-adhoc] [--timeout <seconds>] <mode> [VAR=value…]`
+> - The defaults are `--expect-identity "Tetituts Local Dev"` and `--timeout 240`. Pass `<mode>` through unchanged if it matches `[a-z-]+`.
+> - The installed bundle must exist, its CFBundleIdentifier must be `local.tetituts.desktop`, and `codesign --verify --deep --strict` must pass. The first signing authority must match the expected identity, or the bundle must be signed ad hoc when `--allow-adhoc` is set. The bundle must be closed before testing. Exit with code 2 if any prerequisite fails.
+> - Create the new report in a temporary directory from `mktemp`. Run `open -n -W [--env VAR=value]… <app> --args --self-test <mode> --report <file>`. On timeout, stop both `open` and the installed bundle executable, then exit with code 3.
+> - Parse the K-LAPORAN report and print a summary for each action. Exit with code 0 if all actions are `pass`, 1 if any action is `fail`, 2 for a failed prerequisite, or 3 for a missing or invalid report, an empty action list, or a timeout. Exit with code 4 if the report has at least one `skip` and no `fail`. This result is inconclusive.
+> - Launch the bundle through `open` from the terminal.
 
-K-LAPORAN (baris 57):
+K-LAPORAN rules from line 57:
 
-> `status` ∈ `pass|fail|skip`; dengan `TETITUTS_REQUIRE_TCC=1` biner tidak boleh menulis `skip` untuk izin yang hilang (tulis `fail`). Bidang lain diabaikan pembaca. Laporan ditulis atomik (tulis ke `<berkas>.tmp` lalu rename).
+> `status` must be `pass`, `fail`, or `skip`. When `TETITUTS_REQUIRE_TCC=1`, the executable must report `fail` for a missing permission. The reader ignores other fields. Write the report atomically by writing `<file>.tmp` and then renaming it.

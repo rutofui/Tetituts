@@ -56,7 +56,7 @@ pub fn system_timing() -> io::Result<RepeatTiming> {
 pub fn system_timing() -> io::Result<RepeatTiming> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "repeat: pengaturan sistem hanya dibaca di macOS",
+        "Key repeat: system settings can only be read on macOS",
     ))
 }
 
@@ -65,7 +65,7 @@ fn timing_from_secs(delay: f64, interval: f64) -> io::Result<RepeatTiming> {
     let ok = |v: f64| v.is_finite() && v > 0.0 && v < 60.0;
     if !ok(delay) || !ok(interval) {
         return Err(io::Error::other(format!(
-            "pengaturan repeat tuts tidak masuk akal (delay {delay}, interval {interval})"
+            "Invalid key repeat settings (delay {delay}, interval {interval})"
         )));
     }
     Ok(RepeatTiming {

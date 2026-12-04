@@ -59,7 +59,7 @@ check_binary() { # check_binary <binary> <label> <modes...>
     mkdir -p "$home/tmp"
     (cd "$home/cwd" && run_limited env HOME="$home" TMPDIR="$home/tmp/" "${k9[@]}" "$b" --self-test "$mode" --report "$home/report.json" --profile "wsdist$$"; echo "$rc" >"$work/rc")
     rc=$(cat "$work/rc")
-    if [[ $rc -eq 2 ]] && grep -q 'hanya tersedia pada build dengan fitur dev-hooks' "$work/e" && [[ ! -s "$work/o" ]]; then
+    if [[ $rc -eq 2 ]] && grep -q 'is only available in builds with the dev-hooks feature' "$work/e" && [[ ! -s "$work/o" ]]; then
       pass "$l: --self-test $mode rejected (rc=2, message, empty stdout)"
     else fail "$l: --self-test $mode not rejected (rc=$rc, stderr: $(head -c 200 "$work/e"))"; fi
     # (b) K-9 variables set: no record/log/report file, no marker anywhere under HOME/cwd.

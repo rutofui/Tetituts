@@ -1,92 +1,120 @@
-# GF-WIN: Windows sebagai pengendali dan tujuan
+# GF-WIN: Windows as controller and target
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
-## Tujuan
+## Objective
 
-Membuktikan adaptor Windows (`platform/windows`, status keluaran awal `adaptor-terkompilasi`) pada PC Windows nyata untuk kedua peran: capture (hook tingkat rendah, mode tahan) di pengendali, `SendInput` di tujuan, DPI campuran, batas UIPI, clipboard teks dan daftar berkas, penerima file (staging, pindah tanpa-menimpa, penolakan reparse point), serta sleep/lock. Kriteria bersumber dari plan asal bagian 4, 5, 6 (pemulihan input) dan 8. Rute: `lan`.
+Verify the `platform/windows` adapter, initially classified as `adapter-compiled`, on a physical Windows PC in both roles. Test low-level hooks and suppression on the controller, `SendInput` on the target, mixed DPI, UIPI restrictions, clipboard text and file lists, the file receiver's staging and no-overwrite moves and rejection of reparse points, and sleep and lock. Use the `lan` route. Criteria come from Sections 4, 5, 6 (input recovery), and 8 of the original building plan.
 
-## Perangkat dan prasyarat
+## Devices and prerequisites
 
-| Butir | Syarat |
+| Item | Requirement |
 |---|---|
-| Perangkat | 1 PC Windows (W) + 1 perangkat pendamping P di LAN yang sama (OS apa pun dengan build yang sudah dikenal baik, termasuk PC Windows kedua; OS dan versinya dicatat; pilih P sehingga tabel "Pasangan berarah" di [README.md](README.md) terisi) + 1 perangkat ketiga C (OS apa pun) WAJIB untuk Broadcast ke subset (GF-WIN.11). W menjadi tujuan lalu pengendali. Banyak tujuan dan alur lewat hub: GF-LAN.9 (`X-MULTI-3`). Untuk DPI campuran: W dengan dua monitor berskala berbeda (mis. 100% + 150% atau 200%). Untuk X-WIN-UIPI dan penerima file: akun dengan hak admin untuk membuka jendela ber-elevasi. |
-| OS | Windows 10 atau 11, versi dan build dicatat (`winver`). Runtime WebView2 terpasang (prasyarat aplikasi Tauri). |
-| Alat bangun | Rust toolchain `stable-x86_64-pc-windows-msvc` dan Visual Studio Build Tools (beban kerja C++). Build asli di W, bukan cek silang (cek silang hanya memberi status `adaptor-terkompilasi`). |
-| Sesi | Sesi desktop pengguna yang sudah masuk dan terbuka. Layar login/UAC (secure desktop) tidak dapat dikendalikan; itu diuji sebagai batas (GF-WIN.8). |
-| Sesi kedua | Siapkan cara membunuh proses dari luar (RDP/SSH/PowerShell lain, atau Ctrl+Alt+Del lalu Task Manager) sebelum uji capture, bila input lokal terkunci. |
-| Firewall | Izinkan aplikasi pada jaringan Privat; catat dialog Windows Defender Firewall yang muncul dan pilihannya. |
-| Git | Hash commit build dicatat. |
+| Devices | Use Windows PC W and companion P on the same LAN. P can run any OS, including a second Windows installation, with a known-good build. Record the companion OS and version. Choose P to cover the [directional pairs](README.md#directional-pairs). GF-WIN.11 requires a third device C running any OS. Use W first as target and then as controller. GF-LAN.9 (`X-MULTI-3`) covers multiple targets and relaying through the hub. Mixed DPI requires two monitors with different scales on W, such as 100% and 150% or 200%. X-WIN-UIPI and file receiver tests need an administrator account to open elevated windows. |
+| OS | Use Windows 10 or 11, record the version and build from `winver`, and install the WebView2 runtime required by Tauri. |
+| Build tools | Use Rust `stable-x86_64-pc-windows-msvc` and the Visual Studio Build Tools C++ workload. Build natively on W. Cross-compilation only establishes `adapter-compiled` status. |
+| Session | Use a logged-in, unlocked desktop session. GF-WIN.8 tests the login screen and UAC secure desktop as OS limitations. |
+| Recovery session | Arrange a way to terminate the process before testing capture, using RDP, SSH, another PowerShell session, or Ctrl+Alt+Del followed by Task Manager if local input gets stuck. |
+| Firewall | Allow the app on private networks. Record the Windows Defender Firewall prompt and the chosen response. |
+| Git | Record the build's commit hash. |
 
-## Langkah 0: bangun dan luncurkan
+## Step 0. Build and launch
 
-Di W (PowerShell, root repo):
+On W, open PowerShell at the repository root.
 
-1. Bangun aplikasi desktop tanpa `dev-hooks`:
+1. Build the desktop app without `dev-hooks`. This gate uses the built executable. GF-DIST covers the signed installer.
+
    ```powershell
    cargo build --locked --release --manifest-path desktop\Cargo.toml
    ```
-   (Installer bertanda tangan milik GF-DIST; gerbang ini memakai biner hasil build.)
-2. Luncurkan dengan profil terpisah (`--profile` dan `--port` selalu tersedia, bukan kait uji):
+2. Launch with a separate profile. `--profile` and `--port` are available on regular builds.
+
    ```powershell
    desktop\target\release\tetituts-desktop.exe --profile gf --port 47100
    ```
-3. Pastikan adaptor NATIVE Windows terpilih, bukan komponen nol (kerangka) atau tiruan:
-   - a. Tidak ada berkas `dev-hooks-active.json` di direktori profil `gf` dan tidak ada variabel `TETITUTS_*` pada lingkungan peluncuran (build `dev-hooks` tidak dipakai di gerbang ini). Bila ada, hentikan.
-   - b. Setelah pairing (GF-WIN.1), kemampuan yang dilaporkan W (`Hello.caps`, tampil sebagai label dukungan di UI peer P) memuat `CONTROL_SOURCE`, `CONTROL_TARGET`, `POINTER_ABSOLUTE`, `CLIP_TEXT`, `CLIP_FILES`, `FILE_RECEIVE`, `FILE_SEND`, `BROADCAST_TARGET`. Kemampuan kosong atau tidak terisi = komponen nol terpilih = Langkah 0 gagal. Penampil kemampuan di UI: menunggu WS-40 (cabang `cfg` `runtime.rs` memanggil `platform_windows::adapters()`) dan WS-53 (label dukungan). Sampai itu ada, bukti = log diagnostik adaptor terpilih dari WS-40 (nama berkas/jalur: menunggu WS-40).
-   - c. Uji-diri: tidak ada mode `--self-test` untuk Windows (K-9 hanya macOS). Tidak ada uji-diri yang boleh diklaim di sini; bila WS-70/WS-40 menambahkannya, ganti butir ini dan catat nama mode di lembar hasil (menunggu WS-70/WS-40).
-   - d. Hook terpasang: saat Mode kendali dimulai (GF-WIN.2), mouse/keyboard fisik W berhenti mengenai aplikasi lokal (mode tahan); itu bukti hook aktif, bukan sekadar lolos kompilasi.
+3. Verify the native Windows adapter.
+   - **a.** Check that the `gf` profile directory contains no `dev-hooks-active.json` and that the launch environment has no `TETITUTS_*` variables. Stop if test hooks are active.
+   - **b.** After pairing in GF-WIN.1, verify that W reports `CONTROL_SOURCE`, `CONTROL_TARGET`, `POINTER_ABSOLUTE`, `CLIP_TEXT`, `CLIP_FILES`, `FILE_RECEIVE`, `FILE_SEND`, and `BROADCAST_TARGET` through `Hello.caps` and the support labels shown on P. Empty capabilities indicate a null adapter and fail Step 0. The UI viewer depends on WS-40 (the `cfg` branch in `runtime.rs` calls `platform_windows::adapters()`) and WS-53 (support labels). Use the WS-40 native adapter diagnostic log when the viewer is unavailable. The log path depends on WS-40.
+   - **c.** K-9 defines `--self-test` on macOS only. If WS-70/WS-40 adds a Windows mode, update this check and record the actual mode on the results sheet.
+   - **d.** When control starts in GF-WIN.2, confirm that W's physical mouse and keyboard no longer send input to local apps. This verifies that the low-level hook is suppressing local input.
 
-## Langkah uji
+## Test steps
 
-W -> P = W pengendali, P tujuan. P -> W = P pengendali, W tujuan. Catat DPI/skala tiap monitor dan layout keyboard W.
+W → P means W is the controller and P is the target. In P → W, swap the roles. Record the DPI and scale of each monitor and W's keyboard layout.
 
-- **GF-WIN.1 Pairing dan izin.** Pairing kode 6 digit dengan P dari UI; kode sama di kedua layar, konfirmasi di kedua sisi; atur izin kendali, Broadcast, clipboard, file per arah. Hasil: saling online; firewall tidak memblokir.
-- **GF-WIN.2 Capture dan kendali (W -> P).** Susun tata letak, lintasi tepi, ketik 200 karakter acak ke aplikasi di P, klik, klik ganda, scroll, seret-seleksi, tombol tambahan. Hasil: W tidak menerima input lokal saat kendali aktif (hook menahan); P menerima tepat sekali; tidak ada kebocoran tuts ke aplikasi lokal W; event hasil injeksi sendiri tidak dicapture ulang (tidak ada gema). Tambahan (butir WS-70, semua belum pernah dijalankan di Windows): (a) **Pemulihan kursor sistem:** bunuh proses Tetituts (Task Manager) saat `Suppress`, jalankan ulang aplikasi: kursor sistem kembali terlihat (`SPI_SETCURSORS` dipanggil saat `start`, `shutdown` dan `Drop`; proses yang dibunuh pulih pada start berikutnya, bukan seketika). (b) **Kecepatan kursor di tujuan:** `Motion` dikirim dalam piksel logis; gerakkan mouse fisik jarak yang sama pada pengendali berskala 100%, 150% dan 200% dan ukur perpindahan kursor di tujuan: sama pada ketiganya (catat angka). (c) **Delta berakselerasi:** delta capture berasal dari posisi hook dikurangi jangkar (berakselerasi, varian T-3; TANPA Raw Input); catat apakah gerak terasa/terukur berbeda dari gerak mentah dan apakah posisi `pt` saat event ditelan berperilaku sesuai asumsi (belum terbukti). (d) **Jendela ber-elevasi dan pena/sentuh:** saat `Suppress`, letakkan terminal admin di depan, lalu ulangi dengan input pena/sentuh; catat apakah terjadi `ForceLocal(TapTimeout)` atau pemasangan ulang hook (deteksi hook dicopot lewat `GetLastInputInfo` terhadap waktu callback hook terakhir, ambang 1,5 detik) dan apakah input lokal pulih tanpa terkunci.
-- **GF-WIN.3 SendInput (P -> W).** Dari P kendalikan W: ketik 200 karakter acak ke Notepad, klik, klik ganda, scroll (1/120 takik, arah benar), `MoveTo` absolut di empat sudut dan tengah pada desktop virtual (monitor tunggal dulu). Hasil: tepat satu kali per tuts; posisi absolut selisih <= 1 px di empat sudut dan tengah (dibaca dengan alat baca posisi kursor atau tangkapan layar berpenanda piksel); modifier benar (Shift, Ctrl, Alt, Win, tombol kiri/kanan).
-- **GF-WIN.4 Chord darurat, hook dilepas sistem, pelepasan.** (a) Chord darurat bawaan (Ctrl+Alt+Shift+Escape) saat kendali aktif dengan Ctrl dan tombol mouse ditahan: kendali kembali ke W, semua tuts/tombol dilepas di P, ukur waktu. (b) **Ambil alih** di P. (c) Bunuh proses W (Task Manager) saat Ctrl dan tombol ditahan: P melepas semuanya; ukur. (d) Putus jaringan W (nonaktifkan adaptor jaringan) tanpa menutup aplikasi: sama. (e) Beban CPU tinggi di W selama capture (mis. proses sibuk): hook tidak dilepas sistem; bila dilepas (`LowLevelHooksTimeout`), `ForceLocal` dan input lokal pulih tanpa terkunci; catat. Deteksi hook dicopot di adaptor memakai `GetLastInputInfo` terhadap callback terakhir (bukan suntikan event ber-TAG, T-7); terapkan juga uji GF-WIN.2(d) di atas. (f) Watchdog capture sesuai nilai bawaan produk (D-20), diukur; tidak memakai `TETITUTS_CAPTURE_MAX_SECS` (hanya build `dev-hooks`).
-- **GF-WIN.5 DPI campuran (X-WIN-DPI).** W dengan dua monitor berskala berbeda (mis. 100% + 150%, lalu 100% + 200%, dan susunan monitor di kiri, kanan, atas, serta satu monitor berskala berbeda yang rata kanan/bawah dengan offset, mis. 4K 200% di bawah monitor lain rata kanan: kursor melintas di seluruh tepi bersama): Identifikasi menyorot monitor yang benar; susunan logis tata letak (D-11) mempertahankan ketetanggaan dan tanpa tumpang tindih; kursor melintas antar-monitor W lurus secara logis; `MoveTo` di sudut tiap monitor tepat (selisih <= 1 px dalam piksel fisik monitor itu); lintasi tepi dari/ke P pada tiap monitor; ubah skala (Pengaturan > Tampilan) saat terhubung: tata letak diperbarui; cabut/sambung monitor: posisi tersimpan, jalur aktif hanya saat tersedia, tanpa crash. Ulangi dalam kedua peran. Susunan uji nyata tambahan (butir WS-70; angka batas di bawah dari tes acak di host, bukan dari Windows): (a) tiga monitor sebaris dengan monitor tengah 125% (mis. 1920x1080@100% | 2560x1440@125% primer | 1920x1080@100%): kursor melintas A -> B -> C dan kembali tanpa tertahan di tepi kanan B. (b) laptop di bawah dua monitor eksternal (laptop 200% primer, tiap monitor menutupi setengah laptop): kursor naik dari laptop ke kedua monitor dan turun lagi. (c) editor tata letak tidak menampilkan celah antar-monitor Windows itu. (d) laptop + monitor tepat di atas + monitor di samping (mis. laptop 2880x1800@200% primer, monitor 2560x1440@125% tepat di atas laptop, monitor 1920x1080@100% di kiri laptop rata bawah): kursor naik dari laptop ke monitor atas di seluruh lebar tepi bersama, bergeser kiri ke monitor samping, dan kembali; editor tata letak menampilkan monitor atas menempel di atas laptop tanpa celah. Batas tercatat (menggantikan angka lama "acak n=3 6,4%, n=4 16,0%" yang berasal dari urutan penempatan yang mengabaikan kontak fisik): urutan penempatan kini mendahulukan monitor yang bersentuhan fisik; di tes acak host, ketetanggaan hilang pada n=3 0,08% dan n=4 0,9% (seed tes), 0,27% dan 1,46% (generator review). Sisa batas hanya pada siklus kontak tiga monitor: dua monitor + laptop di bawah yang menyentuh keduanya (16 dari 1232 kasus) dan laptop + monitor atas + monitor samping yang juga menyentuh monitor atas (11 dari 270). Susunan seperti itu dapat kehilangan satu tetangga; catat bila terjadi, sebagai batas (tidak menggagalkan, tidak menaikkan sel).
-- **GF-WIN.6 UIPI (X-WIN-UIPI).** Pada W sebagai tujuan, buka jendela ber-elevasi (Command Prompt/Task Manager "Run as administrator") dan kendalikan dari P. Hasil yang dicari: input ke jendela ber-elevasi gagal di OS dan dilaporkan sebagai kegagalan dispatch (bukan diam-diam hilang), UI/diagnostik menyebutnya, tidak ada tuts tersangkut, tidak crash; input ke jendela non-elevasi tetap jalan. Catat apakah menjalankan Tetituts sebagai admin mengubahnya, dan apakah perilaku itu diterima sebagai batas yang didokumentasikan.
-- **GF-WIN.7 Clipboard teks dan file.** Dua arah W <-> P. Teks: Unicode (beraksen, CJK, emoji, 1 MiB), salin cepat berturut-turut; tidak memantul; isi rahasia (pengelola kata sandi) tidak diumumkan. File: salin di Explorer W (multi-file, folder bertingkat, file kosong, nama Unicode, nama bentrok) -> status "Menyiapkan file. Clipboard lokal masih aktif" lalu "Siap ditempel", tempel di Explorer P (atau pengelola berkas P) ke folder kosong; hash identik; arah P -> W: tempel di Explorer W ke folder kosong, hash identik. Periksa URL/daftar berkas di clipboard W menunjuk cache W, bukan berkas sumber.
-- **GF-WIN.8 Sleep, lock, secure desktop (X-SLEEPLOCK-windows).** (a) W tujuan: Win+L saat kendali aktif dan Ctrl ditahan, lalu buka kunci: tuts dilepas, tidak ada input diterapkan ke layar kunci, sesi pulih sesuai desain. (b) W tujuan: tidur lalu bangun: sama; izin tetap. (c) W pengendali: Win+L / tidur saat kendali aktif: kembali ke lokal, tidak ada tuts tersangkut di P; hook terpasang ulang setelah bangun. (d) Secure desktop (UAC prompt, Ctrl+Alt+Del): perilaku dicatat; tidak ada tuts tersangkut. (e) Logout dan masuk kembali saat aplikasi berjalan di tray: dicatat. (f) Modern Standby (S0ix; T-15 di `docs/kontrak/kecocokan-port.md` bagian 5) bila W mendukungnya (`powercfg /a` menyebut "Standby (S0 Low Power Idle)"; catat keluarannya): W tujuan masuk standby lewat tombol daya/tutup laptop saat Ctrl ditahan; `PBT_APMSUSPEND` mungkin tidak datang. Catat apakah pelepasan tetap terjadi (diukur menurut AP) dan apakah sesi pulih setelah bangun. Catat secara khusus apakah `PBT_APMSUSPEND`/`PBT_APMRESUME*` terkirim pada mesin itu (adaptor hanya memetakan tidur dari pesan tersebut; pemetaan layar mati ke `WillSleep` sengaja DIHAPUS, T-14), dan bahwa layar mati karena idle (tanpa tidur) TIDAK mengunci kendali atau menghasilkan penolakan `Locked`. Tanpa dukungan Modern Standby: `belum dikerjakan` dengan keluaran `powercfg /a`.
-- **GF-WIN.9 Penerima file (X-WIN-RECEIVER).** Kirim ke W (zona drop dan transfer langsung) berkas dan folder dengan: nama dengan karakter yang tak sah di Windows dari sumber Mac/Linux (`<>:"|?*`, nama berakhiran titik/spasi, nama terpesan `CON`, `NUL`, `COM1`), path lebih panjang dari 260 karakter, nama yang hanya beda huruf besar/kecil (volume tak peka huruf), Unicode ternormalisasi beda, folder tujuan tanpa izin tulis atau dengan ACL ketat, folder tujuan di drive lain (staging harus di volume tujuan), folder tersinkron (OneDrive) bila ada, sumber berisi symlink/junction (harus diabaikan dengan pemberitahuan), tujuan berupa junction/reparse point (harus ditolak), disk penuh pada volume kecil, tujuan di folder Desktop/Documents yang dialihkan OneDrive (Known Folder Move; harus berhasil), tujuan berupa junction/symlink (harus ditolak), dan berkas yang sedang dipegang pemindai antivirus atau proses lain saat publish (entri tetap di staging, dialog `Conflict` muncul, tidak hilang; ulangi setelah berkas dilepas: berhasil). Catatan perilaku: hasil publish `Conflict` di Windows dapat berarti bentrok nama ATAU berkas sibuk/izin (`ERROR_ACCESS_DENIED`/`ERROR_SHARING_VIOLATION` yang menetap sesudah coba ulang), bukan hanya nama; UI saat ini menawarkan ganti nama/lewati. Coba ulang dibatasi anggaran total 2 detik per panggilan publish untuk semua entri (ukur: tidak ada publish yang menggantung > ~2 detik oleh coba ulang). Hasil: tiap kasus berakhir sebagai terbit-utuh dengan nama aman yang tercatat, atau ditolak bersih dengan pesan jelas; tidak ada berkas parsial; tidak ada menimpa tanpa persetujuan; operasi tidak keluar dari folder tujuan; hash utuh.
-- **GF-WIN.10 File 1 GiB dan zona drop.** File 1 GiB W <-> P lewat IP, SHA-256 identik (`Get-FileHash`); jatuhkan berkas ke panel zona drop di W; folder penerimaan terpilih. Batal di tengah dan putus jaringan: tidak ada sisa.
-- **GF-WIN.11 Broadcast ke subset (peran pengendali, butuh C).** W pengendali dengan dua tujuan P dan C. (a) Broadcast ke {P} saja, ketik 100 karakter acak ke editor di semua tujuan: P menerima 100 karakter tepat sekali, C menerima 0. (b) Broadcast ke {P, C}: keduanya menerima 100 karakter identik. (c) Hentikan Broadcast: 0 tuts tersangkut di tujuan mana pun (penampil input mentah). Tanpa C: `belum dikerjakan`.
+- **GF-WIN.1. Pairing and permissions.** Pair W and P in the UI. Verify that the six-digit codes match and confirm on both devices. Configure control, Broadcast, clipboard, and file permissions per direction. Both devices must appear online and the firewall must allow their connection.
+- **GF-WIN.2. Capture and control (W → P).** Set the layout, cross the edge, and type 200 random characters into an app on P. Test click, double-click, scroll, drag selection, and extra buttons. W's hook must suppress local input while controlling remotely. P must receive each event exactly once. Verify zero local keystroke leakage on W and zero echo from recapturing injected events. Also run these WS-70 cases, which had yet to be verified on Windows when the plan was written.
+  - **a. System cursor recovery.** Terminate Tetituts in Task Manager while it is in `Suppress` and then relaunch. The system cursor must become visible again. `SPI_SETCURSORS` runs on `start`, `shutdown`, and `Drop`. A terminated process recovers on the next start.
+  - **b. Target cursor speed.** `Motion` uses logical pixels. Move the physical mouse the same distance at 100%, 150%, and 200% controller scaling. Record target cursor distances and verify that they match at all three scales.
+  - **c. Accelerated input deltas.** The capture path subtracts the anchor from the hook position (the accelerated T-3 variant, without Raw Input). Record any observed or measured difference from raw motion and whether hook `pt` behaves as assumed while the hook consumes the event. This behavior still requires physical evidence.
+  - **d. Elevated window and pen or touch input.** While in `Suppress`, bring an elevated terminal to the foreground, then repeat with pen or touch input. Record any `ForceLocal(TapTimeout)` or hook reinstall and verify that local input recovers. The adapter detects hook removal by comparing `GetLastInputInfo` with the latest callback and uses a 1.5-second threshold.
+- **GF-WIN.3. SendInput (P → W).** Control W from P. Type 200 random characters in Notepad. Test click, double-click, and scroll, with 1/120-tick increments and correct direction. Verify absolute `MoveTo` at four corners and the center of the virtual desktop, starting with a single monitor. Require each key exactly once, absolute position error ≤ 1 px at every point (use a cursor reading tool or screenshots with pixel markers), and correct Shift, Ctrl, Alt, and Win modifiers, including left and right variants.
+- **GF-WIN.4. Emergency shortcut, system hook removal, and input release.**
+  - **a.** Press Ctrl+Alt+Shift+Escape during control with Ctrl and a mouse button held. Verify return to local control at W, release of all session keys and buttons on P, and record the time.
+  - **b.** Select **Take control** on P.
+  - **c.** Terminate the process on W in Task Manager while Ctrl and a mouse button are held. Verify that P releases both, and record the time.
+  - **d.** Disable W's network adapter without closing the app. Verify the same release and time.
+  - **e.** Run W under high CPU load during capture. The hook should stay active. If Windows removes it under `LowLevelHooksTimeout`, verify `ForceLocal` and local input recovery. Record what occurs. The adapter detects removal with `GetLastInputInfo` compared to the last callback under T-7 and does not inject a tagged probe. Also run GF-WIN.2d.
+  - **f.** Measure the capture watchdog with the default product timing (D-20). `TETITUTS_CAPTURE_MAX_SECS` is only for `dev-hooks` builds.
+- **GF-WIN.5. Mixed DPI (X-WIN-DPI).** Test W with two monitors at 100% and 150%, then 100% and 200%, including positions to the left, right, and above. Include a differently scaled display below the other, offset and aligned to its right or bottom edge (for example, a 4K display at 200% below and aligned at the right). Verify crossings across the entire shared edge. Identification must highlight the correct monitor. Logical layout (D-11) must preserve adjacency without overlap, cross-monitor motion must follow a straight line in logical coordinates, and `MoveTo` must reach each monitor corner within 1 physical pixel. Cross the edge from and to P on every monitor. While connected, change scale in Settings → Display, then disconnect and reconnect a monitor. Verify refresh, preserved layout, and routes active only while available, with no crashes. Repeat in both roles. Also verify these WS-70 physical layouts. The reported bounds come from randomized host tests.
+  - **a.** Three monitors in a row, for example 1920×1080 at 100%, primary 2560×1440 at 125%, and 1920×1080 at 100%. Cross A → B → C and back without sticking at B's right edge.
+  - **b.** A primary laptop at 200% below two external monitors, each covering half its edge. Cross from the laptop to each upper monitor and back.
+  - **c.** Confirm that the editor shows no gaps between those Windows monitors.
+  - **d.** A primary laptop at 2880×1800 and 200%, a 2560×1440 monitor at 125% directly above it, and a 1920×1080 monitor at 100% to its left and aligned with its bottom. Verify crossing the full shared edge from the laptop to the upper monitor, moving left to the side monitor, and returning. The editor should show the upper monitor flush against the laptop.
 
-## Nilai yang dicatat
+  Layout placement now prioritizes displays that physically touch. In randomized host tests, missing adjacency was 0.08% for 3 monitors and 0.9% for 4 (test seed), and 0.27% and 1.46% (review generator). The previous figures of 6.4% for 3 and 16.0% for 4 used an order that ignored physical contact. The remaining limit occurs in three-display contact cycles, with a laptop below and touching two displays (16 of 1,232 cases), or a laptop with an upper and side monitor that also touch each other (11 of 270). Record any lost neighbor in these arrangements as a known limit. That observation alone neither passes nor fails the cell.
+- **GF-WIN.6. UIPI (X-WIN-UIPI).** As W is controlled by P, open an elevated Command Prompt or Task Manager using **Run as administrator**. Verify that the OS rejects input to the elevated window and that the app reports dispatch failure through the UI or diagnostics. Check for zero stuck keys and zero crashes, and verify input to non-elevated windows still works. Record whether running Tetituts as administrator changes the outcome and whether the observed behavior is accepted as a documented limit.
+- **GF-WIN.7. Clipboard text and files.** Test both directions. For text, copy Unicode with accents, CJK, and emoji, including 1 MiB and rapid successive copies. Verify that text does not bounce back and that password manager content marked sensitive is not announced. For files, copy from Explorer on W, including multiple files, nested folders, empty files, Unicode names, and name conflicts. Verify **Preparing files. You can still use your local clipboard.** followed by **Ready to paste**. Paste into an empty folder with Explorer or P's file manager, and compare hashes. Repeat P → W with Explorer on W. Confirm that file URLs or lists on the Windows clipboard point to W's cache.
+- **GF-WIN.8. Sleep, lock, and secure desktop (X-SLEEPLOCK-windows).**
+  - **a.** With W as target and Ctrl held during control, press Win+L, then unlock. Input must release, the lock screen must receive no remote input, and the session must recover according to design.
+  - **b.** Put W to sleep and wake it while it acts as target. Apply the same checks and verify that permissions are preserved.
+  - **c.** With W as controller, lock or sleep W during control. It must return to local control, leave no keys held at P, and reinstall the hook after wake.
+  - **d.** Record behavior on the secure desktop (UAC or Ctrl+Alt+Del) and verify zero stuck keys.
+  - **e.** With the app running in the tray, log out and back in. Record the outcome.
+  - **f.** If `powercfg /a` lists “Standby (S0 Low Power Idle),” record the output and test Modern Standby (S0ix, T-15 in Section 5 of `docs/kontrak/kecocokan-port.md`). While W is the target and Ctrl is held, trigger standby with the power button or laptop lid. `PBT_APMSUSPEND` may be absent. Measure input release under AP and check session recovery after wake. Record whether `PBT_APMSUSPEND` and `PBT_APMRESUME*` occur. The adapter maps sleep only from those messages. Mapping display-off to `WillSleep` was removed under T-14. Verify that a display turning off while idle, with no system sleep, does not lock control or trigger a `Locked` rejection. If Modern Standby is unavailable, mark the step `not-implemented` and attach `powercfg /a` output.
+- **GF-WIN.9. File receiver (X-WIN-RECEIVER).** Use the drop zone and direct file transfer to send files and directories to W. Exercise these cases:
+  - macOS/Linux source names containing characters invalid on Windows (`<>:"\|?*`), names ending with a dot or space, reserved names `CON`, `NUL`, and `COM1`, paths longer than 260 characters, names distinguished only by case on a case-insensitive volume, and names with different Unicode normalization.
+  - Receive folders without write permission or with restrictive ACLs. Test a different drive and verify staging on the destination volume. Use a synchronized folder such as OneDrive if available. Verify success in Desktop or Documents redirected by OneDrive Known Folder Move.
+  - Source symlinks and junctions must be skipped with notice. Destination junctions, symlinks, and reparse points must be rejected. Test a full disk on a small volume.
+  - When antivirus or another process holds the file during publication, the entry must stay staged and a `Conflict` dialog must appear. Release the file and retry successfully. Windows can report `Conflict` for a name collision, a busy file, or a permission error (`ERROR_ACCESS_DENIED` or `ERROR_SHARING_VIOLATION` that persists after retries). The UI offers rename and skip in these cases. Retries share a 2-second budget per publish call across entries. Verify that retries do not stall a call for more than about 2 seconds.
 
-| Nilai | Satuan/format | Langkah |
+  Each case must either publish the complete data under a safe, recorded name or fail cleanly with a clear message. Verify intact hashes, zero partial files, no overwrite without consent, and no writes outside the receive folder.
+- **GF-WIN.10. 1 GiB transfer and drop zone.** Transfer a 1 GiB file over IP in both directions and verify SHA-256 using `Get-FileHash`. Drop a file into W's drop zone with a receive folder selected. Test cancellation and network disconnection midway through a transfer and verify that no temporary files remain.
+- **GF-WIN.11. Broadcast to subsets (controller role, requires C).** Use W as controller with P and C as targets. (a) Broadcast only to P and type 100 random characters with editors open on the targets. P must receive 100 characters exactly once and C must receive zero. (b) Broadcast to both targets and verify that both receive identical 100-character input. (c) Stop Broadcast and check the raw input viewer on both for zero stuck keys. Without C, mark the step `not-implemented`.
+
+## Measurements to record
+
+| Measurement | Units or format | Step |
 |---|---|---|
-| Hash commit, versi Windows (`winver`), WebView2, versi OS/model P | teks | 0 |
-| Caps yang dilaporkan W (`Hello.caps`) | daftar | 0 |
-| Skala DPI dan susunan monitor | % dan denah | 5 |
-| Tuts hilang/ganda dari 200 karakter, kedua arah | bilangan | 2, 3 |
-| Selisih posisi absolut 4 sudut + tengah per monitor | piksel | 3, 5 |
-| Waktu pelepasan dan kembali lokal: chord darurat, Ambil alih, bunuh proses, jaringan putus, tidur, kunci, Modern Standby; angka mentah dan + 200 ms | ms, menurut AP ([README.md](README.md), "Aturan ukur pelepasan") | 4, 8 |
-| Karakter diterima per tujuan saat Broadcast (a)/(b) | bilangan | 11 |
-| Input lama diterapkan setelah lease berakhir | bilangan (target 0) | 4, 8 |
-| Hasil input ke jendela ber-elevasi, pesan galat | teks | 6 |
-| Hash SHA-256 dan waktu (1 GiB), status clipboard | hex, detik | 7, 10 |
-| Tabel kasus penerima: nama masuk, hasil (terbit/ditolak), pesan | teks | 9 |
+| Commit hash, Windows version (`winver`), WebView2 version, and companion OS version and model | Text | 0 |
+| Capabilities reported by W (`Hello.caps`) | List | 0 |
+| DPI scales and monitor arrangement | Percent and diagram | 5 |
+| Missing or duplicate keystrokes out of 200, in both directions | Count | 2, 3 |
+| Absolute position error at four corners and center of each monitor | Pixels | 3, 5 |
+| Release and return to local control after emergency shortcut, Take control, process termination, network disconnection, sleep, lock, and Modern Standby. Record raw and +200 ms timing under AP. | ms | 4, 8 |
+| Characters received by target during Broadcast (a) and (b) | Count | 11 |
+| Stale inputs applied after the lease ended | Count, target 0 | 4, 8 |
+| Input outcome and error messages for elevated windows | Text | 6 |
+| SHA-256, 1 GiB transfer time, and clipboard status | Hex and seconds | 7, 10 |
+| File receiver cases with input name, publish or rejection result, and message | Text | 9 |
 
-## Kriteria lulus
+## Pass criteria
 
-Semua syarat berikut, kedua peran:
-- Langkah 0 terpenuhi (build tanpa kait, adaptor native terpilih, kemampuan terisi).
-- GF-WIN.2/3: 0 tuts hilang/ganda; 0 kebocoran ke aplikasi lokal pengendali; selisih posisi absolut <= 1 px; modifier benar.
-- GF-WIN.2 tambahan: kursor sistem terlihat kembali setelah proses dibunuh saat Suppress dan aplikasi dijalankan ulang; perpindahan kursor di tujuan sama pada pengendali 100/150/200%; hasil pengamatan butir (c) dan (d) dicatat (tidak ada ambang lulus/gagal selain input lokal pulih tanpa terkunci).
-- GF-WIN.4/8: pada tiap percobaan, semua tuts/tombol milik sesi dilepas dan pengendali kembali lokal dengan waktu terukur + 200 ms ≤ 2 detik menurut AP (acuan = aksi pemicu; [README.md](README.md), "Aturan ukur pelepasan"); 0 input lama setelah lease dinonaktifkan; chord darurat dan Ambil alih bekerja; hook yang dilepas sistem menghasilkan `ForceLocal`, bukan kunci permanen.
-- GF-WIN.5 (X-WIN-DPI): tidak ada lompatan kursor di batas monitor berskala berbeda; selisih posisi <= 1 px per monitor; tata letak tanpa tumpang tindih; tanpa crash saat skala/monitor berubah; pada susunan uji (a)-(d) kursor melintas seluruh tepi bersama tanpa tertahan dan editor tata letak tanpa celah. Kehilangan satu tetangga hanya pada siklus kontak tiga monitor yang tercatat sebagai batas (tidak menggagalkan, tidak menaikkan sel).
-- GF-WIN.6 (X-WIN-UIPI): dari 20 tuts ke jendela ber-elevasi, 20 kegagalan dispatch terlapor (hitungan/diagnostik/UI; 0 hilang diam-diam); 0 tuts tersangkut; 0 crash; input ke jendela non-elevasi sesudahnya 0 hilang/ganda dari 50 karakter. Yang lulus adalah penanganan batas itu; input ke jendela admin sendiri TIDAK diklaim (batas tercatat tidak menaikkan sel; tulis "input ke jendela ber-elevasi: tidak didukung, UIPI" di Bukti `windows/target/inject/lan` dan `X-WIN-UIPI`).
-- GF-WIN.7/9/10 (X-WIN-RECEIVER): hash sumber = tujuan; tidak ada berkas parsial, tidak ada menimpa tanpa izin, tidak ada keluar dari folder tujuan; reparse point (symlink/junction) ditolak; berkas yang dipegang proses lain berakhir `Conflict` di staging (bukan hilang) dan berhasil diulang setelah dilepas; tujuan OneDrive KFM berhasil. Folder terima Windows TIDAK ber-DACL privat (batas tercatat di kecocokan-port.md); tidak diuji sebagai kriteria.
-- GF-WIN.11: (a) P 100/100 karakter, C 0 karakter; (b) P dan C 100/100 karakter identik; (c) 0 tuts tersangkut.
-- Tes yang melewati dirinya (`cargo test`, cek silang) bukan bukti gerbang. Langkah yang tidak dapat dijalankan dicatat `belum dikerjakan` dan butir/sel terkait tidak ditutup.
+- Step 0 uses a build without test hooks, confirms the native adapter, and verifies its capabilities.
+- GF-WIN.2 and .3 have zero missing or duplicate key events, zero leakage to the controller's local apps, absolute pointer error ≤ 1 px, and correct modifier behavior.
+- In the additional GF-WIN.2 cases, the system cursor becomes visible again after termination during suppression and relaunch. Target pointer distances match across 100%, 150%, and 200% controller scaling. Record the outcomes of (c) and (d), with local input recovery required.
+- GF-WIN.4 and .8 release all session keys and buttons and return the controller to local input under AP within measured time + 200 ms ≤ 2 seconds in every trial. There must be zero stale inputs after lease invalidation. The emergency shortcut and Take control must work. System hook removal must trigger `ForceLocal` and recover local input. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- GF-WIN.5 (X-WIN-DPI) shows no pointer jumps across different DPI scales, position error ≤ 1 px per monitor, no logical overlaps, and zero crashes on scale or monitor changes. In layouts (a)–(d), the pointer crosses along the full shared edges and the editor shows no gaps. Record a missing adjacency only for a documented three-monitor contact cycle. It alone neither fails nor advances the cell.
+- GF-WIN.6 (X-WIN-UIPI) reports all 20 dispatch failures for 20 keystrokes sent to an elevated window. Require zero silent losses, stuck keys, or crashes. Afterward, send 50 characters to a non-elevated window and verify zero missing or duplicate keys. This validates handling of the UIPI limitation. Record “Input into elevated windows: unsupported by UIPI” in Evidence for `windows/target/inject/lan` and `X-WIN-UIPI`.
+- GF-WIN.7, .9, and .10 (X-WIN-RECEIVER) produce matching hashes, no partial files, no overwrite without consent, and no writes outside the destination. Reject destination reparse points. Files held by another process must stay in staging as `Conflict` and publish on a successful retry after release. The OneDrive Known Folder Move case must succeed. The Windows receive folder lacks a private DACL, documented in `kecocokan-port.md`, and the gate makes no private DACL claim.
+- GF-WIN.11 sends 100/100 characters to P and none to C in (a), identical 100/100 to both in (b), and leaves zero stuck keys in (c).
+- Cross-compilation, skipped tests, and `cargo test` provide separate evidence from this gate. Record steps that cannot run as `not-implemented` and leave corresponding cells and items pending.
 
-## Sel matriks yang ditutup
+## Matrix cells covered
 
-Rujuk `docs/matriks-kemampuan.md` (Aturan 3). Sel tertutup hanya bila semua langkah yang tercantum untuk sel itu `lulus` di GF-WIN (yang berjalan di rute `lan`) DAN GF-LAN lulus dengan sekurangnya satu PC Windows sebagai Perangkat 1 atau 2 di GF-LAN.1-.5 (peserta, matriks Aturan 3b; GF-LAN.9 saja tidak dihitung). Fitur tidak perlu diulang di GF-LAN. Batas tercatat tidak menaikkan sel.
+To advance a cell, all listed GF-WIN steps must pass on LAN and GF-LAN must pass with a Windows PC participating as Device 1 or 2 in GF-LAN.1–.5. GF-LAN.9 participation alone does not qualify. The functional features need no second run in GF-LAN. Record limits without advancing their affected cells. [Capability matrix rule 3](../matriks-kemampuan.md#rules)
 
-| Sel grid | Ditutup oleh langkah |
+| Grid cell | Required steps |
 |---|---|
 | `windows/controller/capture/lan` | GF-WIN.2, .4 |
 | `windows/target/inject/lan` | GF-WIN.3, .4, .6 |
@@ -94,34 +122,34 @@ Rujuk `docs/matriks-kemampuan.md` (Aturan 3). Sel tertutup hanya bila semua lang
 | `windows/both/clipboard_files/lan` | GF-WIN.7 |
 | `windows/both/file_transfer/lan` | GF-WIN.9, .10 |
 | `windows/both/drop_zone/lan` | GF-WIN.10 |
-| `windows/controller/broadcast/lan` | GF-WIN.11 (wajib perangkat ketiga; tanpa itu sel tidak naik) |
-| `windows/both/drag_native/lan` | TIDAK di sini; ditutup GF-DRAG (per arah); status awal `belum dikerjakan` |
+| `windows/controller/broadcast/lan` | GF-WIN.11, requiring a third device |
+| `windows/both/drag_native/lan` | GF-DRAG per direction. Initially `not-implemented`. |
 
-Butir Tabel B: `X-WIN-DPI` (GF-WIN.5), `X-WIN-UIPI` (GF-WIN.6), `X-WIN-RECEIVER` (GF-WIN.9), `X-SLEEPLOCK-windows` (GF-WIN.8). Sel `windows/*/*/tailscale` dan `windows/*/*/ble` ditutup GF-TS dan GF-BLE yang mengulang subset fitur dengan Windows sebagai peserta (GF-BLE juga bergantung pada adaptor BLE Windows, `platform/ble`).
+Table B items are `X-WIN-DPI` (GF-WIN.5), `X-WIN-UIPI` (GF-WIN.6), `X-WIN-RECEIVER` (GF-WIN.9), and `X-SLEEPLOCK-windows` (GF-WIN.8). GF-TS and GF-BLE repeat a subset of features with a Windows participant for `windows/*/*/tailscale` and `windows/*/*/ble`. GF-BLE also requires the Windows BLE adapter in `platform/ble`.
 
-## Bila gagal
+## If a test fails
 
-Catat langkah, versi Windows dan DPI, hash build, log aplikasi (tanpa isi clipboard/ketikan/nama berkas pribadi), rekaman layar, dan apakah input tersangkut. Butir gerbang menjadi `gagal`; Status gerbang sel terkait tetap `menunggu-gerbang` dengan kolom Bukti berisi "GF gagal <tanggal>, lembar hasil", tanpa klaim parsial. Kegagalan P1 (input bocor/tersangkut, berkas rusak, kebocoran data) menjadi tiket prioritas tertinggi; ulangi blok terkait setelah perbaikan. Batas OS yang terbukti (mis. UIPI, Modern Standby) dicatat sebagai batas di Bukti, bukan disembunyikan; batas tidak menaikkan sel.
+Record the step, Windows version, DPI, build hash, app logs without clipboard content, keystrokes, or private file names, screen recording, and whether input was stuck. Mark the item `failed` and retain `pending-validation` for the affected cells. Record “GF failed <date>” and the results sheet in Evidence. Treat leaked or stuck input, file corruption, and data disclosure as highest-priority P1 defects, and rerun the relevant steps after a fix. Record proven OS limits, including UIPI and Modern Standby restrictions, in Evidence and leave their affected cells pending.
 
-## Lembar hasil
+## Results sheet
 
 ```
-GF-WIN hasil
-Tanggal:                 Penguji:
+GF-WIN results
+Date:                    Tester:
 Commit (git rev-parse HEAD):
-PC Windows W: model / Windows (winver) / WebView2 / monitor (res, skala):
-Perangkat P: OS+versi / build:
-Perangkat ketiga C (wajib untuk .11): OS / build
-Rute: lan   Jaringan:
-Langkah 0:  build tanpa dev-hooks [ ]  dev-hooks-active.json tidak ada [ ]  caps W terisi [ ]  hook menahan input lokal [ ]
-Hasil per langkah (lulus | gagal | terblokir-manusia (H-n) | belum dikerjakan), W->P / P->W:
+Windows PC W: model / Windows (winver) / WebView2 / monitor (resolution, scale):
+Device P: OS/version / build:
+Third device C (required for .11): OS / build:
+Route: lan   Network:
+Step 0:  build without dev-hooks [ ]  dev-hooks-active.json absent [ ]  W capabilities populated [ ]  hook suppresses local input [ ]
+Result per step (passed | failed | blocked-on-manual-step (H-n) | not-implemented), W->P / P->W:
  .1  .2  .3  .4(a-f)  .5  .6  .7  .8(a-f)  .9  .10  .11
-Modern Standby: keluaran powercfg /a =            pelepasan terjadi? (AP ms)
-Nilai (lihat tabel "Nilai yang dicatat"):
-Tabel kasus penerima file (X-WIN-RECEIVER):
-Bukti/log (jalur berkas, rekaman):
-Butir Tabel B: X-WIN-DPI = ___  X-WIN-UIPI = ___  X-WIN-RECEIVER = ___  X-SLEEPLOCK-windows = ___
-Sel grid: tiap sel pada tabel di atas = lulus-gerbang | menunggu-gerbang (lulus-gerbang hanya bila GF-LAN juga lulus dengan W sebagai Perangkat 1 atau 2 di GF-LAN.1-.5; batas tercatat ditulis di Bukti)
-Waktu pelepasan per percobaan (AP; mentah / +200 ms):
-Catatan/batas:
+Modern Standby: powercfg /a output=            input released? (AP ms)
+Measurements (see the Measurements to record table):
+File receiver test cases (X-WIN-RECEIVER):
+Evidence and logs (file paths, recordings):
+Table B items: X-WIN-DPI = ___  X-WIN-UIPI = ___  X-WIN-RECEIVER = ___  X-SLEEPLOCK-windows = ___
+Grid: each corresponding cell = validation-passed | pending-validation (a pass also requires GF-LAN to pass with W as device 1 or 2 in GF-LAN.1–.5; include any observed limits in Evidence)
+Release time by trial (AP; raw / +200 ms):
+Notes or limits:
 ```

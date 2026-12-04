@@ -63,18 +63,18 @@ pub fn matrix_os(os: Os, wayland_session: bool) -> &'static str {
     }
 }
 
-/// Nilai `code_status` yang sah di `support-matrix.json` (keputusan M-6).
+/// Supported `code_status` values in `support-matrix.json` (decision M-6).
 #[allow(dead_code)]
 pub const CODE_STATUSES: [&str; 5] = [
-    "terverifikasi-lokal",
-    "aplikasi-terkompilasi",
-    "adaptor-terkompilasi",
-    "belum dikompilasi",
-    "belum dikerjakan",
+    "verified-locally",
+    "app-compiled",
+    "adapter-compiled",
+    "not-compiled",
+    "not-implemented",
 ];
 
-/// Satu entri `support-matrix.json`: dua bidang status (keputusan M-6). `code_status` = tingkat
-/// kode (bukti WS-80); `gate_status` = `menunggu-gerbang` atau `lulus-gerbang <ID> <tanggal>`.
+/// One evidence row in `support-matrix.json`. `code_status` records the implementation level.
+/// `gate_status` records physical validation as `pending-validation` or `validation-passed <ID> <date>`.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct MatrixEntry {
@@ -87,22 +87,20 @@ pub struct MatrixEntry {
 }
 
 impl MatrixEntry {
-    /// Nilai `SupportCell.status` (bentuk IPC K-4 tidak berubah; `status` tetap string tunggal):
-    /// `belum dikerjakan` bila tak ada kode; `lulus` hanya bila gerbang lulus;
-    /// `adaptor-terkompilasi`/`belum dikompilasi` diteruskan apa adanya (UI: "Belum pernah
-    /// dibangun untuk OS ini"); selain itu `menunggu-gerbang` (UI: "belum terverifikasi").
+    /// Expose one support status per row. Unimplemented features take precedence over
+    /// validation metadata. A recorded validation result takes precedence over build status.
     pub fn ipc_status(&self) -> &str {
         match self.code_status.as_str() {
-            "belum dikerjakan" => "belum dikerjakan",
-            _ if self.gate_status.starts_with("lulus-gerbang ") => "lulus",
-            s @ ("adaptor-terkompilasi" | "belum dikompilasi") => s,
-            _ => "menunggu-gerbang",
+            "not-implemented" => "not-implemented",
+            _ if self.gate_status.starts_with("validation-passed ") => "passed",
+            s @ ("adapter-compiled" | "not-compiled") => s,
+            _ => "pending-validation",
         }
     }
 }
 
-/// `SupportCell.status` untuk sel yang fiturnya tidak dikompilasi di build ini.
-pub const STATUS_NOT_IN_BUILD: &str = "tidak-ada-di-build";
+/// `SupportCell.status` for a feature excluded from this build.
+pub const STATUS_NOT_IN_BUILD: &str = "not-in-build";
 
 /// Mengurai [`SUPPORT_MATRIX_JSON`] ke entri dua bidang.
 #[allow(dead_code)]
@@ -143,7 +141,7 @@ pub(crate) fn invalid(message: impl Into<String>) -> EngineError {
 
 /// `Reply` yang tidak cocok dengan perintahnya (bug engine/kontrak): `belum_tersedia`.
 pub(crate) fn unexpected() -> EngineError {
-    EngineError::new(codes::NOT_AVAILABLE, "balasan engine tak terduga")
+    EngineError::new(codes::NOT_AVAILABLE, "Unexpected response from the engine.")
 }
 
 /// Kirim perintah yang hasilnya `()` (`Reply::Done`).
@@ -155,23 +153,27 @@ pub(crate) fn done(rt: &Rt, cmd: EngineCommand) -> Result<(), EngineError> {
 }
 
 pub(crate) fn to_json<T: Serialize>(value: &T) -> Result<Value, EngineError> {
-    serde_json::to_value(value)
-        .map_err(|e| EngineError::new("galat_serialisasi", format!("gagal menyerialkan: {e}")))
+    serde_json::to_value(value).map_err(|e| {
+        EngineError::new(
+            "galat_serialisasi",
+            format!("Could not serialize the response: {e}"),
+        )
+    })
 }
 
 /// Jalur dari webview: tidak kosong, panjang <= 4096, tanpa NUL, absolut, tanpa `..`.
 pub(crate) fn check_abs_path(what: &str, path: &str) -> Result<(), EngineError> {
     if path.is_empty() || path.len() > 4096 || path.contains('\0') {
         return Err(invalid(format!(
-            "{what}: jalur kosong, terlalu panjang, atau berisi NUL"
+            "{what}: the path is empty, too long, or contains a NUL character."
         )));
     }
     let p = Path::new(path);
     if !p.is_absolute() {
-        return Err(invalid(format!("{what}: jalur harus absolut")));
+        return Err(invalid(format!("{what}: the path must be absolute.")));
     }
     if p.components().any(|c| c == Component::ParentDir) {
-        return Err(invalid(format!("{what}: jalur tidak boleh memuat '..'")));
+        return Err(invalid(format!("{what}: the path must not contain '..'.")));
     }
     Ok(())
 }
@@ -191,9 +193,12 @@ pub fn app_state<R: tauri::Runtime>(
 }
 
 fn snapshot(rt: &Rt) -> Result<Value, EngineError> {
-    let mut state = rt
-        .state()
-        .ok_or_else(|| EngineError::new(codes::NOT_AVAILABLE, "engine belum menerbitkan state"))?;
+    let mut state = rt.state().ok_or_else(|| {
+        EngineError::new(
+            codes::NOT_AVAILABLE,
+            "The engine has not published its state yet.",
+        )
+    })?;
     // Snapshot tersimpan bisa sudah lama: jangan memperpanjang hitung mundur tawaran di UI.
     state.refresh_answer_times(std::time::Instant::now());
     to_json(&state)
@@ -228,9 +233,12 @@ pub fn os_permissions_request(
     rt: tauri::State<'_, Rt>,
     which: PermKind,
 ) -> Result<(), EngineError> {
-    rt.perms
-        .request(which)
-        .map_err(|e| EngineError::new("izin_os_gagal", format!("permintaan izin OS gagal: {e}")))
+    rt.perms.request(which).map_err(|e| {
+        EngineError::new(
+            "izin_os_gagal",
+            format!("The system permission request failed: {e}"),
+        )
+    })
 }
 
 /// Perlihatkan `target` di pengelola berkas tanpa membukanya: Finder (`open -R`, tidak pernah
@@ -244,11 +252,11 @@ pub(crate) fn reveal_path(target: &Path, code: &'static str) -> Result<(), Engin
             .arg("-R")
             .arg(target)
             .status()
-            .map_err(|e| EngineError::new(code, format!("gagal membuka Finder: {e}")))?;
+            .map_err(|e| EngineError::new(code, format!("Could not open Finder: {e}")))?;
         if !status.success() {
             return Err(EngineError::new(
                 code,
-                format!("Finder gagal menampilkan {}", target.display()),
+                format!("Finder could not show {}", target.display()),
             ));
         }
     }
@@ -265,7 +273,7 @@ pub(crate) fn reveal_path(target: &Path, code: &'static str) -> Result<(), Engin
         std::process::Command::new("explorer.exe")
             .raw_arg(format!("/select,\"{clean}\""))
             .spawn()
-            .map_err(|e| EngineError::new(code, format!("gagal membuka Explorer: {e}")))?;
+            .map_err(|e| EngineError::new(code, format!("Could not open File Explorer: {e}")))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -279,7 +287,7 @@ pub(crate) fn reveal_path(target: &Path, code: &'static str) -> Result<(), Engin
         std::process::Command::new("xdg-open")
             .arg(dir)
             .spawn()
-            .map_err(|e| EngineError::new(code, format!("gagal membuka pengelola berkas: {e}")))?;
+            .map_err(|e| EngineError::new(code, format!("Could not open the file manager: {e}")))?;
     }
     Ok(())
 }
@@ -303,7 +311,7 @@ pub fn app_reveal_location() -> Result<String, EngineError> {
     let exe = std::env::current_exe().map_err(|e| {
         EngineError::new(
             "buka_lokasi_gagal",
-            format!("gagal membaca lokasi aplikasi: {e}"),
+            format!("Could not read the application location: {e}"),
         )
     })?;
     let target = resolve_bundle_or_exe(&exe);
@@ -492,24 +500,24 @@ mod tests {
             );
             // Tidak ada gerbang yang lulus (semua bukti lokal): L-17 mewajibkan label
             // "belum terverifikasi" untuk semua sel.
-            assert_eq!(e.gate_status, "menunggu-gerbang", "{e:?}");
+            assert_eq!(e.gate_status, "pending-validation", "{e:?}");
             // drag_native: WS-75 BERHENTI (Q-9 b), tak ada kode di OS mana pun. Adaptor yang
             // aplikasinya belum pernah dibangun diteruskan apa adanya; selain itu
-            // `menunggu-gerbang`.
+            // `pending-validation`.
             let drag = e.feature == "drag_native";
-            assert_eq!(e.code_status == "belum dikerjakan", drag, "{e:?}");
+            assert_eq!(e.code_status == "not-implemented", drag, "{e:?}");
             let expect = match e.code_status.as_str() {
                 _ if e.route == "ble" && !cfg!(feature = "ble") => STATUS_NOT_IN_BUILD,
-                "belum dikerjakan" => "belum dikerjakan",
-                s @ ("adaptor-terkompilasi" | "belum dikompilasi") => s,
-                _ => "menunggu-gerbang",
+                "not-implemented" => "not-implemented",
+                s @ ("adapter-compiled" | "not-compiled") => s,
+                _ => "pending-validation",
             };
             assert_eq!(cell.status, expect, "{cell:?}");
             if !drag && e.os != "macos" {
                 let status = if e.os == "windows" && e.route != "ble" {
-                    "aplikasi-terkompilasi"
+                    "app-compiled"
                 } else {
-                    "adaptor-terkompilasi"
+                    "adapter-compiled"
                 };
                 assert_eq!(e.code_status, status, "{e:?}");
             }
@@ -565,20 +573,14 @@ mod tests {
             code_status: code.into(),
             gate_status: gate.into(),
         };
-        let wait = "menunggu-gerbang";
-        assert_eq!(
-            e("adaptor-terkompilasi", wait).ipc_status(),
-            "adaptor-terkompilasi"
-        );
-        assert_eq!(
-            e("belum dikompilasi", wait).ipc_status(),
-            "belum dikompilasi"
-        );
-        assert_eq!(e("aplikasi-terkompilasi", wait).ipc_status(), wait);
-        assert_eq!(e("terverifikasi-lokal", wait).ipc_status(), wait);
-        assert_eq!(e("belum dikerjakan", wait).ipc_status(), "belum dikerjakan");
-        let lulus = "lulus-gerbang GF-WIN 2026-12-01";
-        assert_eq!(e("adaptor-terkompilasi", lulus).ipc_status(), "lulus");
+        let wait = "pending-validation";
+        assert_eq!(e("adapter-compiled", wait).ipc_status(), "adapter-compiled");
+        assert_eq!(e("not-compiled", wait).ipc_status(), "not-compiled");
+        assert_eq!(e("app-compiled", wait).ipc_status(), wait);
+        assert_eq!(e("verified-locally", wait).ipc_status(), wait);
+        assert_eq!(e("not-implemented", wait).ipc_status(), "not-implemented");
+        let passed = "validation-passed GF-WIN 2026-12-01";
+        assert_eq!(e("adapter-compiled", passed).ipc_status(), "passed");
     }
 
     #[test]

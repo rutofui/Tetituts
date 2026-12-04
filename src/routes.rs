@@ -162,14 +162,16 @@ pub enum RouteParseError {
 impl fmt::Display for RouteParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            RouteParseError::Empty => "alamat kosong",
-            RouteParseError::MissingPort => "port tidak ada (format host:port)",
-            RouteParseError::BadPort => "port harus angka 1..65535",
+            RouteParseError::Empty => "empty address",
+            RouteParseError::MissingPort => "missing port (expected host:port)",
+            RouteParseError::BadPort => "the port must be between 1 and 65535",
             RouteParseError::BadHost => {
-                "nama host tidak sah (IPv6 harus dalam kurung siku, mis. [::1]:24832)"
+                "invalid hostname (enclose IPv6 addresses in brackets, for example [::1]:24832)"
             }
-            RouteParseError::BadAddress => "alamat IP berkurung siku tidak sah",
-            RouteParseError::BadBleId => "pengenal BLE tidak sah (1..64 byte tanpa spasi/kontrol)",
+            RouteParseError::BadAddress => "invalid bracketed IP address",
+            RouteParseError::BadBleId => {
+                "invalid BLE identifier (1 to 64 bytes, with no spaces or control characters)"
+            }
         })
     }
 }

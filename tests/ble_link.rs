@@ -416,10 +416,10 @@ fn c_files_up_to_the_slow_limit_flow_over_logical_data_channel_with_matching_has
         _ => None,
     });
     assert_eq!(code, "file_too_large", "{message}");
-    assert!(message.contains("rute lambat"), "{message}");
+    assert!(message.contains("too large for this route"), "{message}");
     assert!(
-        message.contains("rute IP"),
-        "tawaran pindah ke IP: {message}"
+        message.contains("IP route"),
+        "expected advice to use an IP route: {message}"
     );
     // Tidak ada tawaran/transfer baru yang terbit untuk berkas besar itu.
     assert!(

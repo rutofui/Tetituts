@@ -1,97 +1,146 @@
-# GF-WL: Linux Wayland, GNOME dan KDE terpisah, kedua peran, clipboard sesuai kemampuan compositor
+# GF-WL: Linux Wayland on GNOME and KDE, both roles and clipboard capabilities
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
-## Tujuan
+## Objective
 
-Membuktikan adaptor Wayland (`platform/linux/src/wayland/`, fitur Cargo `wayland`, eksperimental, status keluaran awal `adaptor-terkompilasi`) pada PC Linux nyata: pengendali lewat portal InputCapture (penghalang tepi, aktivasi oleh compositor), tujuan lewat portal RemoteDesktop + libei, dan clipboard sesuai kemampuan compositor dengan pelaporan kemampuan yang jujur. GNOME dan KDE Plasma diuji TERPISAH (dua run, dua lembar hasil); lulus pada satu tidak menular ke yang lain. Kriteria bersumber dari plan asal bagian 4 (baris Linux Wayland), 5, 6 dan 8. Rute: `lan`. Drag native Wayland di luar lingkup plan (TIDAK termasuk butir 8; tidak ada jalur yang didukung bagi aplikasi pihak ketiga); jalurnya zona drop.
+Verify the experimental Wayland adapter on a physical Linux PC (`platform/linux/src/wayland/`, Cargo feature `wayland`, initial status `adapter-compiled`). Test control through the InputCapture portal with edge barriers and compositor activation, target input through RemoteDesktop and libei, and clipboard behavior according to each compositor's reported capabilities. Run GNOME and KDE Plasma separately with separate results sheets. A pass on one applies only to that compositor. Use LAN under the criteria in Sections 4 (Linux Wayland), 5, 6, and 8 of the original building plan. The plan excludes native Wayland drag and drop under item 8 because it has no supported third-party app path. Use the drop zone for file transfers.
 
-## Perangkat dan prasyarat
+## Devices and prerequisites
 
-| Butir | Syarat |
+| Item | Requirement |
 |---|---|
-| Perangkat | 1 PC Linux yang dapat menjalankan sesi GNOME Wayland dan sesi KDE Plasma Wayland (dua sesi terpisah pada mesin yang sama, atau dua mesin) (L) + 1 perangkat pendamping P di LAN yang sama (OS apa pun dengan build yang sudah dikenal baik, termasuk PC Linux kedua; pilih P sehingga tabel "Pasangan berarah" di [README.md](README.md) terisi) + 1 perangkat ketiga C (OS apa pun) WAJIB untuk Broadcast ke subset (GF-WL.3). L menjadi tujuan lalu pengendali di tiap compositor. Banyak tujuan dan alur lewat hub: GF-LAN.9 (`X-MULTI-3`). |
-| OS | Distro, versi, kernel; compositor dan versinya (GNOME Shell/Mutter, KWin/Plasma); versi `xdg-desktop-portal` dan backend (`-gnome`, `-kde`); `libei`/EIS; pengelola berkas dicatat. Periksa `echo $XDG_SESSION_TYPE` = `wayland`, `echo $XDG_CURRENT_DESKTOP`, dan `busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop | grep -E "InputCapture|RemoteDesktop|Clipboard"` (portal apa yang ada dan versinya dicatat). |
-| Paket bangun | Paket pengembangan Tauri 2 untuk Linux (webkit2gtk 4.1, gtk3, appindicator, rsvg) dan toolchain Rust. |
-| Sesi | Sesi desktop yang sudah masuk dan terbuka; dialog izin portal muncul sebagai UI compositor dan dijawab oleh penguji. |
-| Sesi kedua | Siapkan SSH/tty lain untuk `kill` bila input terkunci; catat cara penghentian capture dari compositor bila pintasan aplikasi tidak bekerja. |
-| Firewall | Izinkan port aplikasi (`--port`) pada LAN; catat perubahan. |
-| Git | Hash commit build dicatat. |
+| Devices | Use Linux PC L in separate GNOME Wayland and KDE Plasma Wayland sessions. You can use the same hardware or two PCs. Companion P can run a known-good build on any OS, including a second Linux PC, on the same LAN. Choose P to cover the [directional pairs](README.md#directional-pairs). GF-WL.3 requires a third device C for Broadcast to subsets. Use L first as target and then as controller under each compositor. GF-LAN.9 (`X-MULTI-3`) covers multiple targets and hub relay. |
+| OS | Record distribution, version, kernel, compositor and version (GNOME Shell/Mutter or KWin/Plasma), `xdg-desktop-portal` and backend versions (`-gnome` or `-kde`), libei/EIS, and file manager. Confirm that `echo $XDG_SESSION_TYPE` prints `wayland`, record `echo $XDG_CURRENT_DESKTOP`, and use the portal probe below to record the available interfaces and versions. |
+| Build packages | Install Linux Tauri 2 development dependencies (webkit2gtk 4.1, GTK 3, appindicator, and rsvg) and the Rust toolchain. |
+| Session | Use a logged-in, unlocked desktop session. Portal permission prompts are compositor UI, and the tester must respond to them. |
+| Recovery session | Prepare SSH or another TTY for `kill` if input gets stuck. Record how to stop capture through the compositor if the app shortcut fails. |
+| Firewall | Allow the app port (`--port`) on LAN and record changes. |
+| Git | Record the built commit hash. |
 
-## Langkah 0: bangun dan luncurkan
+Use the portal probe in the logged-in test session.
 
-Di L, root repo, untuk tiap compositor (GNOME dulu atau KDE dulu; ulangi seluruh langkah per compositor):
+```sh
+busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/desktop | grep -E "InputCapture|RemoteDesktop|Clipboard"
+```
 
-1. Bangun aplikasi desktop DENGAN fitur `wayland` (backend Wayland berada di balik fitur ini; tanpa fitur, sesi Wayland memakai komponen nol), tanpa `dev-hooks`:
+## Step 0. Build and launch
+
+On L, open the repository root. Complete these steps separately for each compositor, in either order.
+
+1. Build with `wayland` and without `dev-hooks`. In Wayland sessions, a build without the feature uses a null backend.
+
    ```sh
    cargo build --locked --release --manifest-path desktop/Cargo.toml --features wayland
    ```
-2. Luncurkan dengan profil terpisah per compositor (`gf-gnome`, `gf-kde`):
+2. Launch with separate profiles, `gf-gnome` and `gf-kde`. Example for GNOME:
+
    ```sh
    desktop/target/release/tetituts-desktop --profile gf-gnome --port 47100
    ```
-3. Aktifkan backend Wayland saat runtime: sesuai plan WS-40, backend tetap mati sampai pengaturan eksperimental `experimental.wayland` dinyalakan (letak di UI Pengaturan: menunggu WS-40/WS-53; jangan mengarang nama lain). Nyalakan di L lalu mulai ulang aplikasi bila diminta.
-4. Pastikan adaptor NATIVE Wayland terpilih, bukan komponen nol dan bukan XWayland/X11:
-   - a. Catat `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`. Pemilih backend (`platform/linux/src/lib.rs`): `XDG_SESSION_TYPE=wayland` memilih Wayland; sesi Wayland TANPA fitur `wayland` menghasilkan komponen nol dan TIDAK jatuh ke XWayland (itu perilaku yang diuji, GF-WL.9).
-   - b. Tidak ada berkas `dev-hooks-active.json` di direktori profil dan tidak ada variabel `TETITUTS_*`.
-   - c. Setelah pairing (GF-WL.1), kemampuan yang dilaporkan L (`Hello.caps`, label dukungan di UI peer P) sesuai desain Wayland: `CONTROL_SOURCE` (pengendali, `SourceCaps { pointer_observe: false, barriers: true }`), `CONTROL_TARGET`; `POINTER_ABSOLUTE`, `CLIP_TEXT`, `CLIP_FILES` HANYA bila tersedia. Kemampuan kosong semua = komponen nol terpilih = Langkah 0 gagal. Penampil kemampuan di UI: menunggu WS-40 dan WS-53 (label dukungan); sampai ada, bukti = log diagnostik adaptor dari WS-40 (nama berkas/jalur: menunggu WS-40).
-   - d. Uji-diri: tidak ada `--self-test` untuk Linux (K-9 hanya macOS); tidak ada uji-diri yang diklaim di sini. WS-72 tidak menambahkan uji-diri Linux. Bila WS-40 menambahkannya, catat nama mode (menunggu WS-40).
-   - e. Dialog izin portal (InputCapture, RemoteDesktop, Clipboard) benar-benar muncul pada pemakaian pertama dan dijawab; catat teks dan pilihannya. Catatan desain: clipboard Wayland hanya lewat jalur data-control (C1, `ext_data_control_v1`/`zwlr_data_control_v1`); jalur portal Clipboard (C2) `belum dikerjakan`, jadi dialog izin Clipboard tidak diharapkan muncul dari adaptor ini.
-   - f. Catat versi antarmuka portal tanpa memicu dialog (mis. `busctl --user introspect ...` pada Langkah OS di atas): InputCapture, RemoteDesktop (ConnectToEIS butuh versi >= 2; di bawah itu dispatch `Unsupported` dan `caps` mati) dan Clipboard, per compositor dan per rilis backend (`-gnome`, `-kde`). Probe InputCapture pada startup dingin (xdg-desktop-portal belum hidup): `SourceCaps.barriers` bisa baru benar pada panggilan sesudah portal menjawab; engine membaca `source.caps()` sekali saat `Control::spawn`, jadi catat apakah L perlu memulai ulang agar `CONTROL_SOURCE` muncul (pengamatan, bukan perubahan engine).
+3. Enable `experimental.wayland` in Settings. The backend is disabled until enabled at runtime (WS-40). Follow the actual Settings location provided by WS-40/WS-53 and restart if prompted.
+4. Verify native Wayland adapter selection.
+   - **a.** Record `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, and `DISPLAY`. In `platform/linux/src/lib.rs`, `XDG_SESSION_TYPE=wayland` selects Wayland. In the absence of the `wayland` feature, a Wayland session uses a null component without falling back to XWayland, as tested in GF-WL.9.
+   - **b.** Check that `dev-hooks-active.json` is absent from the profile directory and that there are no `TETITUTS_*` variables at launch.
+   - **c.** After pairing in GF-WL.1, verify reported `Hello.caps` on P. Wayland should report `CONTROL_SOURCE` (controller, `SourceCaps { pointer_observe: false, barriers: true }`) and `CONTROL_TARGET`. It reports `POINTER_ABSOLUTE`, `CLIP_TEXT`, and `CLIP_FILES` only when available. An empty report indicates a null component and fails Step 0. The capabilities viewer depends on WS-40/WS-53. Use the WS-40 adapter diagnostic log until the viewer is available. The log path depends on WS-40.
+   - **d.** K-9 defines `--self-test` only on macOS. WS-72 did not add a Linux self-test. If WS-40 adds one, record the mode used.
+   - **e.** Confirm relevant portal permission prompts on first use, respond, and record the prompt text and response. The clipboard adapter currently uses C1 data-control (`ext_data_control_v1` or `zwlr_data_control_v1`). The C2 Clipboard portal path is `not-implemented`, so the adapter does not trigger that prompt.
+   - **f.** Record the InputCapture, RemoteDesktop, and Clipboard interface versions for each compositor and backend release (`-gnome` or `-kde`) using the non-interactive portal probe. RemoteDesktop's ConnectToEIS requires version ≥ 2. Earlier versions return `Unsupported` on dispatch and report capabilities unavailable. Probe InputCapture on startup with `xdg-desktop-portal` initially stopped. `SourceCaps.barriers` may become true only after the portal answers. The engine reads `source.caps()` once during `Control::spawn`. Record whether L needs to restart before it reports `CONTROL_SOURCE`.
 
-## Langkah uji
+## Test steps
 
-Ulangi seluruh blok untuk GNOME, lalu untuk KDE. L -> P = L pengendali (InputCapture). P -> L = P pengendali, L tujuan (RemoteDesktop + libei).
+Complete all steps on GNOME and then on KDE, with separate results. L → P uses L's InputCapture controller. P → L tests L as a target through RemoteDesktop and libei.
 
-- **GF-WL.1 Pairing dan izin.** Pairing kode 6 digit dengan P; konfirmasi di kedua sisi; izin kendali, Broadcast, clipboard, file per arah. Hasil: saling online.
-- **GF-WL.2 Pengendali: aktivasi tepi (L -> P).** Pilih tujuan P (kelompok/tujuan menyiapkan capture); tata letak dengan P di sisi layar L. Hasil: penghalang tepi dipasang pada zona compositor; saat kursor menyentuh tepi, compositor mengaktifkan capture dan pengiriman dimulai (`Activated`); tidak ada pengiriman sebelum aktivasi; ketik 200 karakter acak ke aplikasi P (tepat sekali per tuts), klik, scroll; kembali ke L lewat tepi (`release` dengan posisi) dan input lokal pulih. Catat per compositor (butir WS-72): (1) apakah `Activated` selalu membawa `barrier_id`, `activation_id` dan `cursor_position`; (2) urutan sinyal `Activated` (D-Bus) terhadap event libei pertama (soket): event yang tiba sebelum `Activated` dibuang, ukur jumlah yang hilang; (3) setelah `release` dengan posisi, kursor kembali di posisi itu (selisih <= 1 px) dan `Deactivated` susulan TIDAK menimbulkan `ForceLocal`; (4) `release` untuk `activation_id` lama tidak melepas aktivasi baru (aktifkan lagi cepat berturut-turut); (5) handshake libei dan `SeatAdded`/`DeviceAdded`: apakah perangkat baru muncul tiap aktivasi (capture mengikat kemampuan sekali pada `SeatAdded`); (6) satuan delta relatif libei (piksel logis tanpa akselerasi? bila tidak, `MOTION_SCALE` perlu diubah) dan perilaku scroll (diskrit dan delta bersamaan; kalibrasi `PX_PER_NOTCH`; arah scroll libei: tanda mengikuti konvensi libinput, verifikasi arah di tiap compositor); (7) sinyal portal tidak disaring per sesi (path sesi tak terjangkau API publik): konfirmasi tidak ada sinyal sesi lain yang terbawa. CPU capture: utas `tetituts-wl-ei` mendekati 0% saat sesi hidup dan diam (`top`/`pidstat`), dan event tetap tanpa jeda tambahan.
-- **GF-WL.3 Fokus manual dan Broadcast ke subset sebagai pengendali (butuh C).** L pengendali dengan dua tujuan P dan C. (a) Pilih P lewat pemilih perangkat (bukan lintas tepi) dan ketik 100 karakter acak. (b) Broadcast ke {P} saja, ketik 100 karakter: P menerima 100 tepat sekali, C menerima 0. (c) Broadcast ke {P, C}: keduanya 100 identik. Catat persis apa yang terjadi di tiap compositor, termasuk pesan di UI. Desain (R-11, T-8 di `docs/kontrak/kecocokan-port.md` bagian 5): portal tidak menyediakan aktivasi dari klien, jadi fokus manual dan Broadcast mungkin hanya dapat berjalan setelah aktivasi compositor atau dilaporkan tidak tersedia. Bila begitu, langkah itu `gagal` dengan catatan "batas: T-8" (bukan P1 bila UI melabelinya dan tidak ada input terkunci); sel Broadcast tidak naik. Tanpa C: (b)-(c) `belum dikerjakan`. Catat juga: `Suppress` tanpa aktivasi dijawab `Unsupported` dan engine menyembunyikan jalur itu karena `SourceCaps.barriers` = true.
-- **GF-WL.4 Pelepasan dan penolakan izin.** (a) Tolak izin InputCapture saat diminta: `Stopped(PermissionLost)`, UI menyebut sebabnya, tidak ada input terkunci. (b) Cabut izin/akhiri sesi dari pengaturan compositor saat capture berjalan: `ForceLocal(CompositorReleased)` atau `Stopped`, input lokal pulih. (c) Pintasan penghentian capture: pintasan aplikasi (chord darurat bawaan Ctrl+Alt+Shift+Escape) diuji; bila tidak bekerja pada compositor itu, catat cara penghentian milik compositor yang terbukti dan **Ambil alih** di tujuan. (d) Ctrl dan tombol mouse ditahan saat putus: bunuh proses L; putus jaringan L: tujuan P melepas semuanya; ukur waktu. (e) Aktivasi lama: pelepasan untuk aktivasi yang sudah usang diabaikan (aktifkan lagi cepat berturut-turut, catat tidak ada pelepasan salah-sasaran). (f) `ForceLocal(CompositorReleased)`: tekan pintasan bawaan compositor (mis. Escape), kunci layar, dan `Deactivated`/`Disabled` saat capture aktif; `Enable` ulang berhasil sesudahnya. (g) Jalan keluar darurat (T-18): saat klien dibekukan (`kill -STOP`) pada capture aktif, catat apakah compositor menyediakan pelepasan (Escape/timeout); chord dan watchdog hidup di proses yang sama, dan `Release` lewat utas portal dapat tertunda bila utas itu menunggu panggilan portal lain. (h) Portal macet tidak membekukan engine: `set_barriers`/`release` kembali `TimedOut` dalam <= 3 detik, dan keluar dari aplikasi tidak tertahan utas portal. (i) `any_held` hanya terlacak (T-9): tahan tuts SEBELUM aktivasi, lalu lintasi tepi; catat tuts tersangkut di P.
-- **GF-WL.5 Perubahan monitor.** Ubah susunan/resolusi/skala monitor L (atau cabut/sambung) saat terhubung, lalu lintasi tepi menuju P 10 kali: penghalang dipasang ulang dengan `rev` baru dan jalur hanya aktif di zona yang valid; tidak ada pengiriman memakai penghalang lama; catat perilaku tiap compositor. Catat juga: (a) `ZonesChanged` memasang ulang atau membatalkan penghalang; adaptor TIDAK memicu `MonitorProvider::watch` saat `ZonesChanged` (hanya perubahan `wl_output`/xdg-output, yang diharapkan berubah bersamaan): konfirmasi engine menerima `rev` baru; (b) id monitor stabil (apakah `name` wl_output v4/xdg_output terisi dan stabil, mis. "DP-1"/"eDP-1"; fallback make-model@posisi tidak stabil, T-11); (c) skala pecahan (1,5 melapor 1500 atau tidak; `wl_output.scale` hanya bilangan bulat); (d) ruang koordinat xdg_output logis sama persis dengan zona `GetZones` (x, y, lebar, tinggi) pada multi-monitor dan skala bukan 1; (e) hot-plug: tiap `done` menghasilkan satu snapshot berbeda, dan monitor yang dicerminkan (tumpang tindih, D-11); (f) rotasi (transform 90/270).
-- **GF-WL.6 Tujuan: RemoteDesktop + libei (P -> L).** Kendalikan L dari P: ketik 200 karakter acak ke editor, klik, klik ganda, scroll, seret-seleksi, modifier. Hasil: tepat satu kali per tuts; gerak relatif sebagai dasar bekerja; `MoveTo` absolut hanya bila `POINTER_ABSOLUTE` dilaporkan (bila ya, selisih <= 1 px di empat sudut dan tengah; bila tidak, UI melabeli dan perilaku relatif dicatat); izin RemoteDesktop (dialog, token tersimpan atau tidak, perilaku saat restart aplikasi) dicatat; penolakan izin: `Stopped(PermissionLost)`. Catat per compositor (butir WS-72): (1) dialog RemoteDesktop: muncul pada `Start`, isinya (kontrol keyboard/pointer, tanpa layar), muncul tiap sesi (tanpa restore token) dan perilaku bila ditolak (`PermissionDenied`, `caps` mati; satu percobaan sesi per `arm()`, jadi sesudah penolakan `caps` mati sampai `Sink` baru); (2) pointer absolut KT-2: apakah EIS menawarkan `ei_pointer_absolute` TANPA sesi ScreenCast (adaptor tidak membuka ScreenCast), apakah `regions` menutupi semua monitor dengan koordinat logis sama dengan `MonitorInfo` dan satu region per output (A1..A4); relatif saja membuat tujuan tak dapat memosisikan kursor di tepi masuk (T-4, ukur posisi awal kursor saat lease mulai); (3) satuan dan akselerasi gerak relatif (rasio delta masuk terhadap perpindahan kursor); (4) kode tuts evdev, tombol (`BTN_LEFT/RIGHT/MIDDLE`), arah scroll (`scroll_discrete` 120 per takik), apakah keyboard/pointer/scroll/button perangkat terpisah atau gabungan, dan layout keymap tujuan; (5) stempel waktu `frame` = 0 diterima mutter/KWin (bila tidak, tuts/gerak tidak sampai: adaptor perlu jam monotonik); (6) cleanup saat putus: tutup sesi, cabut izin, matikan portal saat tuts tertahan: compositor melepas tuts; (7) jeda perangkat: kapan compositor mengirim `Paused` (kunci layar, pindah VT) dan perilaku `Resumed` (adaptor memanggil `start_emulating` ulang); (8) waktu dari `arm()` sampai `caps` benar (dialog + handshake, T-1) dan perilaku bila pengguna lama menjawab dialog; (9) auto-repeat tuts di klien (T-6): tahan tuts 2 detik dan catat apakah tujuan mengulang sendiri (adaptor tidak membuat ulang); (10) tulisan yang tertahan (`WouldBlock`) di-flush paling lambat 50 ms kemudian: amati tidak ada input tersendat; (11) kalibrasi `PX_PER_NOTCH`.
-- **GF-WL.7 Clipboard sesuai kemampuan (X-WL-CLIPCAPS).** Catat kemampuan yang DILAPORKAN L (`CLIP_TEXT`, `CLIP_FILES`) dan jalur yang dipakai (protokol kendali-data bila compositor menyediakan, atau portal clipboard dalam sesi RemoteDesktop; tidak ada polling yang mengandaikan akses latar belakang). Lalu uji kenyataannya: teks Unicode dua arah L <-> P (beraksen, CJK, emoji, 1 MiB), tidak memantul; file (multi-file, folder bertingkat, nama Unicode) bila `CLIP_FILES` dilaporkan, tempel di pengelola berkas L dengan hash identik. Hasil yang dicari: kemampuan yang dilaporkan = kemampuan yang terbukti (tidak melapor lebih); bila compositor tidak menyediakan, kemampuan dilaporkan mati dan UI melabelinya, opsi kirim eksplisit tersedia. Tabel kemampuan per compositor diisi di lembar hasil. Harapan desain yang DIUJI (bukan diklaim): GNOME/Mutter tanpa data-control: tidak ada akses clipboard latar belakang (kasus C3), kemampuan clipboard dilaporkan mati dan UI melabelinya; tidak ada jalur portal Clipboard (C2 `belum dikerjakan`). KDE/KWin dengan data-control (`ext` dan/atau `wlr`; ext lebih dulu): token naik per salinan, `peek` memberi jenis yang benar, baca teks dan berkas, tulis lalu tempel di aplikasi lain, dan gema `selection` atas tulisan sendiri benar-benar datang dan tidak menaikkan token dua kali. Cek memang ada/tidaknya `ext`/`wlr` data-control di tiap compositor. Catat juga: (a) tempel berkas dari `text/uri-list` + `x-special/gnome-copied-files` di Nautilus/Dolphin/Thunar (catat per pengelola; bila gagal, `CLIP_FILES` harus diturunkan); (b) T-13: isi yang kita tulis hilang saat proses keluar, dan Klipper (KDE) dapat mengambil alih; (c) `sensitive` (`x-kde-passwordManagerHint` dari KeePassXC/Bitwarden/Klipper) dan `ours` (profil lain pada sesi sama dianggap `ours`; seleksi asing tepat setelah tulis tanpa gema dapat tertelan); (d) T-12: jendela perlombaan periksa-lalu-tulis; (e) compositor yang macet: konstruktor menunggu roundtrip tanpa tenggat (amati aplikasi tidak membeku saat start).
-- **GF-WL.8 Sleep dan lock (X-SLEEPLOCK-linux_wayland).** (a) L tujuan: kunci layar saat kendali aktif dan Ctrl ditahan, lalu buka kunci: tuts dilepas, tidak ada input diterapkan ke layar kunci, pulih sesuai desain (sesi portal bertahan atau perlu izin ulang: catat). (b) L tujuan tidur lalu bangun: sama. (c) L pengendali: kunci/tidur saat kendali aktif: kembali lokal; P tanpa tuts tersangkut; capture pulih atau perlu aktivasi ulang (catat). (d) Logout dan masuk kembali: dicatat. (e) Perangkat EIS dijeda saat kunci layar (`Paused`) dan dilanjutkan (`Resumed`): tuts tidak tersangkut dan injeksi berlanjut tanpa izin ulang (catat bila izin ulang diperlukan).
-- **GF-WL.9 Tidak jatuh ke XWayland.** (a) Jalankan build TANPA fitur `wayland` di sesi Wayland: aplikasi menyala dengan kemampuan kendali kosong dan UI melabelinya; tidak ada injeksi/capture lewat XWayland. (b) Dengan fitur `wayland` tetapi `experimental.wayland` mati: sama. Hasil: tidak ada input yang diklaim berfungsi padahal hanya mencapai jendela XWayland.
-- **GF-WL.10 File transfer dan zona drop.** Zona drop (jatuhkan berkas dari pengelola berkas ke panel aplikasi): L <-> P, multi-file, folder bertingkat, file kosong, nama Unicode, konflik nama, batal; file 1 GiB lewat IP, SHA-256 identik. Catat apakah drop dari pengelola berkas ke jendela aplikasi bekerja di compositor itu (batas Wayland dicatat). Drag native tidak diuji (di luar lingkup plan).
-- **GF-WL.11 Kedua peran pada tiap compositor.** Ringkas hasil GF-WL.2..GF-WL.10 per peran untuk compositor itu sebagai dasar butir `X-WL-GNOME` atau `X-WL-KDE`.
+- **GF-WL.1. Pairing and permissions.** Pair with P using a six-digit code and confirm it on both devices. Set directional control, Broadcast, clipboard, and file permissions. Both devices should see each other online.
+- **GF-WL.2. Controller edge activation (L → P).** Select P so the target or group prepares capture. In the layout, put P alongside L. Verify barriers for compositor zones. When the pointer reaches the edge, the compositor should activate capture (`Activated`) and forwarding should start. Confirm that no input is sent before activation. Type 200 random characters into an app on P, check that each arrives exactly once, and test clicking and scrolling. Cross back to L and confirm that `release` with a position restores local input. Record the following for each compositor (WS-72).
+  1. Whether `Activated` always includes `barrier_id`, `activation_id`, and `cursor_position`.
+  2. Ordering of the `Activated` D-Bus signal and the first libei socket event. Events received before activation are dropped. Count any dropped events.
+  3. With a position passed to `release`, verify that the cursor returns within 1 px and that a subsequent `Deactivated` does not trigger `ForceLocal`.
+  4. Activate repeatedly in quick succession and verify that release using an old `activation_id` does not release the current activation.
+  5. Record the libei handshake and `SeatAdded` and `DeviceAdded`. Check whether devices are recreated each time, since capture binds capabilities once at `SeatAdded`.
+  6. Record the units of relative libei deltas. Check whether they are unaccelerated logical pixels. If the units differ, `MOTION_SCALE` needs adjustment. Record simultaneous discrete and delta scroll, calibrate `PX_PER_NOTCH`, and verify scroll direction on each compositor against the libinput sign convention.
+  7. Portal signals are not filtered per session because the public API does not expose the session path. Verify that events from other sessions do not arrive. Use `top` or `pidstat` to check that `tetituts-wl-ei` uses close to 0% CPU while the session is active and idle, and confirm that event delivery has no additional delay.
+- **GF-WL.3. Manual focus and Broadcast (requires C).** With L as controller and P and C as targets, (a) select P with the device picker without crossing an edge and type 100 random characters, (b) broadcast 100 characters to P alone and verify P gets each character once while C gets none, then (c) broadcast to P and C and verify that each receives 100 identical characters. Record each compositor's behavior and UI messages. The portal offers no client-side activation under R-11 and T-8 (Section 5 of `docs/kontrak/kecocokan-port.md`). Manual focus and Broadcast may require prior compositor activation or be reported unavailable. If either is limited, mark the step `failed` with “limit: T-8” and leave the Broadcast cell pending. Treat it as P1 only if the UI leaves the limit unexplained or input is trapped. Without C, mark (b) and (c) `not-implemented`. Record that `Suppress` without activation returns `Unsupported` and the engine hides that path because `SourceCaps.barriers` is true.
+- **GF-WL.4. Release and permission denial.**
+  - **a.** Decline InputCapture access. Expect `Stopped(PermissionLost)`, a reason in the UI, and no trapped input.
+  - **b.** Revoke permission or end the session from compositor settings during capture. Expect `ForceLocal(CompositorReleased)` or `Stopped` and recovery of local input.
+  - **c.** Test the app's default emergency shortcut Ctrl+Alt+Shift+Escape. If it fails on a compositor, verify and document the compositor's own exit command and **Take control** on the target.
+  - **d.** Hold Ctrl and a mouse button while disconnecting. Test termination of L and network disconnection of L. Time P's release of all held input.
+  - **e.** Activate in quick succession and verify that a release for an old activation is ignored.
+  - **f.** Test `ForceLocal(CompositorReleased)` by pressing the compositor's shortcut, for example Escape, locking the screen, and receiving `Deactivated` or `Disabled` during capture. Verify that `Enable` succeeds again afterward.
+  - **g.** Test the T-18 escape path by freezing the client with `kill -STOP` during capture. Record whether the compositor provides its own release, such as Escape or a timeout. The app shortcut and watchdog run in the frozen process, and `Release` on the portal thread can wait behind another portal call.
+  - **h.** A portal stall must not freeze the engine. Verify `set_barriers` and `release` return `TimedOut` within 3 seconds and the portal thread does not block app exit.
+  - **i.** Test the T-9 limit that `any_held` tracks only observed events. Hold a key before activation and cross the edge. Record any stuck keys on P.
+- **GF-WL.5. Monitor changes.** Change layout, resolution, or scale on L while connected, or disconnect and reconnect a display. Cross toward P ten times. Expect barriers installed with a new `rev`, routes active only in valid zones, and zero input sent using old barriers. For each compositor, record:
+  - **a.** Whether `ZonesChanged` reinstalls or invalidates barriers. The adapter triggers `MonitorProvider::watch` from `wl_output` or xdg-output changes only, and expects a matching display change. Confirm that the engine receives a new `rev`.
+  - **b.** Stability of monitor IDs. Check `name` in wl_output v4 or xdg_output, for example “DP-1” or “eDP-1.” The make/model and position fallback is unstable (T-11).
+  - **c.** Whether fractional scale 1.5 is reported as 1500. `wl_output.scale` alone is integer-only.
+  - **d.** Whether the xdg_output logical space exactly agrees with `GetZones` coordinates and dimensions on multiple monitors and at non-unit scales.
+  - **e.** Whether each hot-plug `done` produces a distinct snapshot, and how mirrored, overlapping displays are represented (D-11).
+  - **f.** Rotation at transforms 90 and 270.
+- **GF-WL.6. Target through RemoteDesktop and libei (P → L).** Control L from P. Type 200 random characters into an editor and test click, double-click, scrolling, drag selection, and modifiers. Each keystroke should arrive once and relative motion should work. Test absolute `MoveTo` at four corners and center only when `POINTER_ABSOLUTE` is reported, with error ≤ 1 px. Otherwise verify the UI label and record relative behavior. Record RemoteDesktop consent prompts, token persistence, and app restart behavior. Denial should report `Stopped(PermissionLost)`. For each compositor, record these WS-72 details.
+  1. Whether the RemoteDesktop prompt appears during `Start`, requests keyboard and pointer access without screen access, and appears each session with no restore token. On denial, expect `PermissionDenied` and capabilities disabled. There is one session attempt per `arm()`, so denial leaves capabilities disabled until a new `Sink`.
+  2. For KT-2, whether EIS provides `ei_pointer_absolute` without ScreenCast, which the adapter does not open. Do `regions` cover all monitors in the same logical space as `MonitorInfo`, one region per output (A1–A4)? With relative-only motion, measure initial cursor position at lease start because the target cannot place it at the entry edge (T-4).
+  3. Units and acceleration of relative motion. Record the ratio of incoming delta to cursor travel.
+  4. evdev keycodes, `BTN_LEFT/RIGHT/MIDDLE`, scroll direction (`scroll_discrete`, 120 per tick), whether keyboard, pointer, scroll, and buttons appear on separate or combined devices, and the target keymap.
+  5. Whether Mutter or KWin accepts `frame` timestamps set to 0. If input never reaches the target, a monotonic timestamp may be required.
+  6. Cleanup when a session closes, access is revoked, or the portal stops while a key is held. Verify compositor release.
+  7. When the compositor emits `Paused`, for example on lock or VT switch, and what happens on `Resumed`. The adapter calls `start_emulating` again.
+  8. Time from `arm()` to valid capabilities including prompt and handshake (T-1). Also test a delayed response to the prompt.
+  9. Client key repeat (T-6). Hold a key 2 seconds and record whether the target repeats it. The adapter does not generate repeats itself.
+  10. Pending writes after `WouldBlock` flush within 50 ms. Confirm input continues without stalls.
+  11. Calibration of `PX_PER_NOTCH`.
+- **GF-WL.7. Clipboard capabilities (X-WL-CLIPCAPS).** Record reported `CLIP_TEXT` and `CLIP_FILES` and the backend used. This design considers data-control and a Clipboard portal within a RemoteDesktop session, while forbidding polling that assumes background access. C2 portal support is still unimplemented. Test Unicode text (accented Latin, CJK, emoji, and 1 MiB) in both directions without feedback. If `CLIP_FILES` is reported, paste a multi-file selection, nested folders, and Unicode names in L's file manager and compare hashes. Reported capabilities must match what the tests prove. If the compositor lacks a feature, verify that it is shown as unavailable in the UI and that explicit file sending is available. Complete the capabilities table for each compositor.
 
-## Nilai yang dicatat
+  On GNOME/Mutter without data-control, expect no background clipboard access (C3), capabilities unavailable, and a matching UI label. On KDE/KWin with `ext` or `wlr` data-control, prefer `ext`. Verify the change token increments on copy, `peek` reports the correct type, text and file reads work, and another app can paste written content. Verify that an echo `selection` event arrives after the app's own write without incrementing the token twice. Verify data-control protocol availability on each compositor.
+  - **a.** Test pasting files from `text/uri-list` and `x-special/gnome-copied-files` in Nautilus, Dolphin, and Thunar. Record results per file manager. Remove `CLIP_FILES` from the reported capabilities if the path fails.
+  - **b.** T-13. Check that data the app owns disappears when it exits and whether Klipper takes ownership on KDE.
+  - **c.** Test `sensitive` with `x-kde-passwordManagerHint` from KeePassXC, Bitwarden, or Klipper. Test `ours`. Another Tetituts profile in the same session is considered `ours`, and a foreign selection just after a write can be swallowed if there is no echo.
+  - **d.** Measure the T-12 check-then-write race window.
+  - **e.** Check startup with an unresponsive compositor. The constructor waits for a round trip without a deadline. Record whether the app starts without freezing.
+- **GF-WL.8. Sleep and lock (X-SLEEPLOCK-linux_wayland).** (a) Lock L as target while control is active with Ctrl held, then unlock. Verify release, no remote input on the lock screen, and recovery. Record whether the portal session survives or asks for permission again. (b) Sleep and wake L as target and apply the same checks. (c) Lock or sleep L as controller during control, then verify return to local control and zero stuck keys on P. Record whether capture recovers or needs activation again. (d) Record logout and login behavior. (e) On lock, check whether EIS devices report `Paused` and then `Resumed`. Require no stuck input and record any renewed permission prompt when injection resumes.
+- **GF-WL.9. No XWayland fallback.** Run a build without `wayland` in a Wayland session, then run a build with the feature but with `experimental.wayland` disabled. In both cases, the app must launch with no control capabilities and a matching UI label. Verify that there is no XWayland capture or injection and the app does not claim input support limited to XWayland windows.
+- **GF-WL.10. File transfer and drop zone.** Drop files from the file manager into the Tetituts panel in both directions. Test multiple files, nested directories, empty files, Unicode names, name conflicts, and cancellation. Send a 1 GiB file over IP and compare SHA-256. Record whether the compositor supports dropping from its file manager into the app window and document limitations. The plan excludes native cross-screen drag and drop on Wayland.
+- **GF-WL.11. Both roles for each compositor.** Summarize GF-WL.2 through .10 by role for that compositor. This supplies evidence for `X-WL-GNOME` or `X-WL-KDE`.
 
-| Nilai | Satuan/format | Langkah |
+## Measurements to record
+
+| Measurement | Units or format | Step |
 |---|---|---|
-| Hash commit; distro, kernel; compositor+versi; versi portal dan backend; libei; pengelola berkas; OS/model P | teks | 0 |
-| `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`, `XDG_CURRENT_DESKTOP` | teks | 0 |
-| Caps yang dilaporkan L (`Hello.caps`) per compositor | daftar | 0, 7 |
-| Dialog izin portal (teks, pilihan, token tersimpan) | teks | 0, 6 |
-| Tuts hilang/ganda dari 200 karakter, kedua arah | bilangan | 2, 6 |
-| Perilaku aktivasi tepi dan fokus manual/Broadcast | teks | 2, 3 |
-| Selisih posisi absolut (bila `POINTER_ABSOLUTE`) | piksel | 6 |
-| Waktu pelepasan dan kembali lokal: chord/penghentian compositor, Ambil alih, bunuh proses, jaringan putus, tidur, kunci; angka mentah dan + 200 ms | ms, menurut AP ([README.md](README.md), "Aturan ukur pelepasan"; penampil `wev` atau halaman uji) | 4, 8 |
-| Karakter diterima per tujuan saat fokus manual dan Broadcast (a)/(b)/(c) | bilangan | 3 |
-| Lintasan tepi berhasil setelah perubahan monitor; pengiriman lewat penghalang lama | bilangan/10; bilangan | 5 |
-| Input lama diterapkan setelah lease berakhir | bilangan (target 0) | 4, 8 |
-| Tabel kemampuan clipboard: dilaporkan vs terbukti (teks, file), jalur | tabel | 7 |
-| Hash SHA-256 dan waktu (1 GiB) | hex, detik | 10 |
+| Commit hash, distribution, kernel, compositor and version, portal and backend versions, libei, file manager, and P's OS and model | Text | 0 |
+| `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, `DISPLAY`, and `XDG_CURRENT_DESKTOP` | Text | 0 |
+| L capabilities from `Hello.caps` by compositor | List | 0, 7 |
+| Portal permission prompt text, responses, and token persistence | Text | 0, 6 |
+| Missing or duplicate key events out of 200 in both directions | Count | 2, 6 |
+| Edge activation, manual focus, and Broadcast behavior | Text | 2, 3 |
+| Absolute cursor position error, when `POINTER_ABSOLUTE` is reported | Pixels | 6 |
+| Release and return to local control for the shortcut or compositor stop, Take control, process termination, network disconnection, sleep, and lock. Record raw and +200 ms timings under AP with `wev` or a test page. | ms | 4, 8 |
+| Characters delivered per target in manual focus and Broadcast (a), (b), and (c) | Count | 3 |
+| Successful edge crossings after a monitor change and input forwarded via an obsolete barrier | Count/10 and count | 5 |
+| Stale input applied after lease expiry | Count, target 0 | 4, 8 |
+| Reported and verified text and file clipboard capabilities and backend path | Table | 7 |
+| SHA-256 and 1 GiB transfer time | Hex and seconds | 10 |
 
-## Kriteria lulus
+## Pass criteria
 
-Dinilai terpisah untuk GNOME dan untuk KDE, kedua peran:
-- Langkah 0 terpenuhi (build dengan `wayland`, tanpa kait, backend Wayland native terpilih, kemampuan terisi, bukan XWayland).
-- GF-WL.2/6: 0 tuts hilang/ganda; 0 kebocoran input ke aplikasi lokal pengendali setelah aktivasi; tidak ada pengiriman sebelum aktivasi compositor; bila `POINTER_ABSOLUTE` dilaporkan, selisih <= 1 px.
-- GF-WL.4/8: pada tiap percobaan, semua tuts/tombol milik sesi dilepas dan pengendali kembali lokal dengan waktu terukur + 200 ms ≤ 2 detik menurut AP (acuan = aksi pemicu; [README.md](README.md), "Aturan ukur pelepasan"); 0 input lama setelah lease dinonaktifkan; input lokal pulih setelah penolakan/pencabutan izin dan pelepasan compositor; cara penghentian yang terbukti tercatat.
-- GF-WL.3: (a) P 100/100 karakter lewat fokus manual; (b) P 100/100, C 0; (c) P dan C 100/100 identik; 0 tuts tersangkut. Batas compositor (T-8) membuat langkah ini `gagal` dengan catatan "batas": tidak menaikkan sel, tetapi juga bukan P1 bila UI melabelinya dan tidak ada input terkunci.
-- GF-WL.5: setelah tiap perubahan monitor, 10/10 lintasan tepi di zona valid mengaktifkan capture; 0 pengiriman lewat penghalang lama; 0 crash; 0 input terkunci. Compositor yang tidak memasang ulang penghalang: `gagal` dengan catatan "batas"; sel tidak naik.
-- GF-WL.6: 0 tuts hilang/ganda dari 200 karakter; klik, scroll, modifier benar; bila `POINTER_ABSOLUTE` dilaporkan, selisih <= 1 px di empat sudut dan tengah. Bukti sel `linux_wayland/target/inject/lan` menyebut "absolut: ya/tidak" per compositor.
-- GF-WL.7 (X-WL-CLIPCAPS): kemampuan clipboard yang dilaporkan tidak melebihi yang terbukti pada compositor itu (0 kemampuan dilaporkan tanpa bukti). Sel `linux_wayland/both/clipboard_text/lan` naik hanya bila teks Unicode 1 MiB identik dan tidak memantul pada KEDUA compositor; sel `…/clipboard_files/lan` hanya bila `CLIP_FILES` dilaporkan dan tempel berkas dengan hash identik pada KEDUA compositor. Compositor yang tidak menyediakan clipboard: kemampuan dilaporkan mati (itu lulus untuk `X-WL-CLIPCAPS`), tetapi sel clipboard tidak naik (batas di Bukti).
-- GF-WL.9: tidak ada jatuh ke XWayland.
-- GF-WL.10: file 1 GiB dan kasus multi-file/folder/Unicode: hash sumber = tujuan, 0 berkas parsial, berkas hanya di folder penerimaan; drop dari pengelola berkas ke panel aplikasi berhasil pada kedua compositor. Compositor yang tidak meneruskan drop ke jendela aplikasi: `gagal` dengan catatan "batas"; sel `drop_zone` tidak naik.
-- Tes yang melewati dirinya (cek silang `--features wayland`, tes murni) bukan bukti gerbang. Langkah yang tidak dapat dijalankan dicatat `belum dikerjakan` dan butir/sel terkait tidak ditutup. Hasil satu compositor tidak menutup butir compositor lain.
+Score both roles separately on GNOME and on KDE.
 
-## Sel matriks yang ditutup
+- Step 0 requires a build with `wayland` and no test hooks, a verified native Wayland adapter, and populated capabilities.
+- GF-WL.2 and .6 require zero missing or duplicate keys, zero input leaking to the controller's local apps after activation, and zero input forwarded before compositor activation. Require position error ≤ 1 px when `POINTER_ABSOLUTE` is reported.
+- GF-WL.4 and .8 must release all session keys and buttons and return the controller to local control within measured time + 200 ms ≤ 2 seconds in each trial under AP. Require zero stale inputs after lease invalidation and local input recovery after permission denial, revocation, and compositor release. Record a verified release method. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- GF-WL.3 requires (a) 100/100 characters on P through manual focus, (b) 100/100 on P and none on C, (c) identical 100/100 on P and C, and zero stuck keys. Mark a T-8 compositor limitation `failed` with a “limit:” note and leave the cell pending. Reporting a limit is sufficient to avoid P1 if local input remains usable.
+- GF-WL.5 requires 10/10 successful activations from valid zones after each monitor change, zero events via old barriers, zero crashes, and zero trapped-input incidents. Mark a compositor that does not reinstall barriers `failed` with a “limit:” note.
+- GF-WL.6 requires zero missing or duplicate keystrokes out of 200, correct click, scroll, and modifier behavior, and ≤ 1 px error at all four corners and the center if `POINTER_ABSOLUTE` is reported. Record “Absolute input: yes/no” per compositor in Evidence for `linux_wayland/target/inject/lan`.
+- GF-WL.7 (X-WL-CLIPCAPS) requires zero clipboard capabilities reported without evidence from that compositor. Advance `linux_wayland/both/clipboard_text/lan` only when both compositors preserve identical 1 MiB Unicode text with no feedback. Advance `…/clipboard_files/lan` only when both report `CLIP_FILES` and paste files with identical hashes. Correctly reporting unavailable clipboard passes `X-WL-CLIPCAPS`, and affected clipboard grid cells stay pending with the limitation in Evidence.
+- GF-WL.9 requires no XWayland fallback.
+- GF-WL.10 requires matching hashes for the 1 GiB file and multi-file, directory, and Unicode cases, zero partial files, and destination files only in the receive folder. Both compositors must accept drops from the file manager into the Tetituts panel. If a compositor does not pass the drop to the app, mark `failed` with a “limit:” note and leave the drop zone cell pending.
+- A cross-check with `--features wayland`, pure tests, or skipped tests cannot pass the physical gate. Mark unexecuted steps `not-implemented` and leave their cells pending. A compositor result applies only to that compositor.
 
-Rujuk `docs/matriks-kemampuan.md`. Os sel = `linux_wayland` (eksperimental). Sel tertutup hanya bila semua langkah yang tercantum untuk sel itu `lulus` di GF-WL untuk GNOME DAN KDE (kapabilitas per compositor tidak digabung diam-diam; bila hanya satu compositor lulus, sel tetap `menunggu-gerbang` dan Bukti mencatat compositor mana yang lulus), DAN GF-LAN lulus dengan sekurangnya satu PC Linux sesi Wayland sebagai Perangkat 1 atau 2 di GF-LAN.1-.5 (peserta, matriks Aturan 3b; sesi X11 pada PC yang sama tidak dihitung; GF-LAN.9 saja tidak dihitung). Fitur tidak perlu diulang di GF-LAN: GF-WL sendiri berjalan di rute `lan`. Batas tercatat (compositor) tidak menaikkan sel.
+## Matrix cells covered
 
-| Sel grid | Ditutup oleh langkah |
+Wayland's experimental OS identifier is `linux_wayland`. A cell requires every listed step to pass on both GNOME and KDE. If only one passes, retain `pending-validation` and name the passing compositor in Evidence. GF-LAN must also pass with at least one Linux Wayland PC participating as Device 1 or 2 in GF-LAN.1–.5. An X11 session on the same PC or participation only in GF-LAN.9 does not qualify. GF-WL runs the functional tests over LAN, so GF-LAN does not repeat them. Record compositor limitations without advancing the affected cells. [Capability matrix rule 3](../matriks-kemampuan.md#rules)
+
+| Grid cell | Required steps |
 |---|---|
 | `linux_wayland/controller/capture/lan` | GF-WL.2, .3, .4, .5 |
 | `linux_wayland/target/inject/lan` | GF-WL.6 |
@@ -99,35 +148,35 @@ Rujuk `docs/matriks-kemampuan.md`. Os sel = `linux_wayland` (eksperimental). Sel
 | `linux_wayland/both/clipboard_files/lan` | GF-WL.7 |
 | `linux_wayland/both/file_transfer/lan` | GF-WL.10 |
 | `linux_wayland/both/drop_zone/lan` | GF-WL.10 |
-| `linux_wayland/controller/broadcast/lan` | GF-WL.3 (b)-(c) (wajib perangkat ketiga; batas T-8 membuat langkah `gagal` dan sel tidak naik) |
-| `linux_wayland/both/drag_native/lan` | TIDAK dapat ditutup: plan TIDAK termasuk butir 8 (drag native Wayland); jalurnya zona drop (Status gerbang JSON saat ini `belum dikerjakan`) |
+| `linux_wayland/controller/broadcast/lan` | GF-WL.3 (b) and (c), with a third device. A T-8 limitation fails the step and leaves the cell pending. |
+| `linux_wayland/both/drag_native/lan` | Item 8 of the plan excludes native Wayland drag and drop. Use the drop zone. The native implementation has Code status `not-implemented` and Gate status `pending-validation`. |
 
-Butir Tabel B: `X-WL-GNOME` (GF-WL.11 pada run GNOME), `X-WL-KDE` (GF-WL.11 pada run KDE), `X-WL-CLIPCAPS` (GF-WL.7 pada kedua compositor), `X-SLEEPLOCK-linux_wayland` (GF-WL.8). Sel `linux_wayland/*/*/tailscale` dan `linux_wayland/*/*/ble` ditutup GF-TS dan GF-BLE yang mengulang subset fitur dengan Wayland sebagai peserta.
+Table B items are `X-WL-GNOME` (GF-WL.11 on GNOME), `X-WL-KDE` (GF-WL.11 on KDE), `X-WL-CLIPCAPS` (GF-WL.7 on both), and `X-SLEEPLOCK-linux_wayland` (GF-WL.8). GF-TS and GF-BLE repeat a subset of the features with a Wayland participant for `linux_wayland/*/*/tailscale` and `linux_wayland/*/*/ble`.
 
-## Bila gagal
+## If a test fails
 
-Catat compositor, langkah, versi portal/backend, hash build, log aplikasi dan log portal (`journalctl --user -u xdg-desktop-portal*`, tanpa isi clipboard/ketikan/nama berkas pribadi), rekaman layar, dan apakah input tersangkut. Butir gerbang menjadi `gagal` untuk compositor itu; Status gerbang sel terkait tetap `menunggu-gerbang` dengan kolom Bukti berisi "GF gagal <tanggal>, lembar hasil", tanpa klaim parsial. Kegagalan P1 (input terkunci/tersangkut/bocor, berkas rusak) menjadi tiket prioritas tertinggi; ulangi blok terkait setelah perbaikan. Batas yang berasal dari compositor (tidak ada clipboard latar belakang, tidak ada pointer absolut) dicatat sebagai batas di Bukti, bukan disembunyikan; batas tidak menaikkan sel.
+Record the compositor, step, portal and backend version, build hash, video, and whether input was trapped. Capture app and portal logs with `journalctl --user -u xdg-desktop-portal*`, omitting clipboard data, keystrokes, and private file names. Mark the gate item `failed` for that compositor and retain `pending-validation` on affected cells. In Evidence, record “GF failed <date>” and the results sheet. Open highest-priority P1 issues for trapped, stuck, or leaked input and file corruption, and repeat the relevant steps after fixing them. Document compositor limits such as unavailable background clipboard and absolute pointer input in Evidence and leave affected cells pending.
 
-## Lembar hasil
+## Results sheet
 
 ```
-GF-WL hasil (satu lembar per compositor)
-Tanggal:                 Penguji:
-Compositor: GNOME | KDE    Versi:
+GF-WL results (one sheet per compositor)
+Date:                    Tester:
+Compositor: GNOME | KDE    Version:
 Commit (git rev-parse HEAD):
-PC Linux L: distro / kernel / portal+backend (versi) / libei / pengelola berkas / monitor:
+Linux PC L: distribution / kernel / portal and backend (version) / libei / file manager / monitor:
 XDG_SESSION_TYPE=   WAYLAND_DISPLAY=   DISPLAY=   XDG_CURRENT_DESKTOP=
-Perangkat P: OS+versi / build:
-Perangkat ketiga C (wajib untuk .3 (b)-(c)): OS / build
-Rute: lan   Jaringan:
-Langkah 0:  build dengan --features wayland [ ]  experimental.wayland aktif [ ]  tanpa dev-hooks [ ]  caps L terisi [ ]  dialog portal dijawab [ ]
-Hasil per langkah (lulus | gagal | terblokir-manusia (H-n) | belum dikerjakan), L->P / P->L:
+Device P: OS/version / build:
+Third device C (required for .3 (b)–(c)): OS / build:
+Route: lan   Network:
+Step 0:  built with --features wayland [ ]  experimental.wayland enabled [ ]  no dev-hooks [ ]  L capabilities populated [ ]  portal prompt answered [ ]
+Result per step (passed | failed | blocked-on-manual-step (H-n) | not-implemented), L->P / P->L:
  .1  .2  .3  .4(a-i)  .5  .6  .7  .8(a-e)  .9  .10  .11
-Tabel kemampuan clipboard (dilaporkan vs terbukti):
-Nilai (lihat tabel "Nilai yang dicatat"):
-Bukti/log (jalur berkas, rekaman):
-Butir Tabel B: X-WL-GNOME = ___  X-WL-KDE = ___  X-WL-CLIPCAPS = ___  X-SLEEPLOCK-linux_wayland = ___
-Sel grid: tiap sel pada tabel di atas = lulus-gerbang | menunggu-gerbang (lulus-gerbang hanya bila kedua compositor lulus dan GF-LAN lulus dengan L (sesi Wayland) sebagai Perangkat 1 atau 2 di GF-LAN.1-.5; batas tercatat ditulis di Bukti)
-Waktu pelepasan per percobaan (AP; mentah / +200 ms):
-Catatan/batas:
+Clipboard capabilities (reported and verified):
+Measurements (see the Measurements to record table):
+Evidence and logs (file paths, recordings):
+Table B items: X-WL-GNOME = ___  X-WL-KDE = ___  X-WL-CLIPCAPS = ___  X-SLEEPLOCK-linux_wayland = ___
+Grid: each corresponding cell = validation-passed | pending-validation (requires both compositors to pass and GF-LAN to pass with L in a Wayland session as device 1 or 2 in GF-LAN.1–.5; include any observed limits in Evidence)
+Release time by trial (AP; raw / +200 ms):
+Notes or limits:
 ```

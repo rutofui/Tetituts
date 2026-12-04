@@ -94,7 +94,7 @@ fn uuid_is(u: &Retained<CBUUID>, want: &str) -> bool {
 fn err_text(e: Option<&NSError>) -> String {
     match e {
         Some(e) => e.localizedDescription().to_string(),
-        None => "galat tak dikenal".into(),
+        None => "Unknown error".into(),
     }
 }
 
@@ -118,14 +118,14 @@ const ST_POWERED_ON: isize = 5;
 
 fn state_name(s: Option<isize>) -> &'static str {
     match s {
-        None => "belum dilaporkan",
+        None => "not yet reported",
         Some(ST_UNKNOWN) => "unknown",
         Some(ST_RESETTING) => "resetting",
         Some(ST_UNSUPPORTED) => "unsupported",
         Some(ST_UNAUTHORIZED) => "unauthorized",
         Some(ST_POWERED_OFF) => "poweredOff",
         Some(ST_POWERED_ON) => "poweredOn",
-        Some(_) => "tak dikenal",
+        Some(_) => "unknown",
     }
 }
 
@@ -134,16 +134,16 @@ fn state_error(s: Option<isize>) -> Option<io::Error> {
     match s {
         Some(ST_UNAUTHORIZED) => Some(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "ble: izin Bluetooth ditolak; aktifkan di Pengaturan Sistem > Privasi & Keamanan > \
+            "Bluetooth access was denied. Allow it in System Settings > Privacy & Security > \
              Bluetooth lalu jalankan ulang",
         )),
         Some(ST_POWERED_OFF) => Some(io::Error::new(
             io::ErrorKind::NotConnected, // radio mati != izin (kecocokan-port.md §3.4, KT-12)
-            "ble: Bluetooth mati; nyalakan Bluetooth lalu coba lagi",
+            "Bluetooth is off. Turn it on and try again.",
         )),
         Some(ST_UNSUPPORTED) => Some(io::Error::new(
             io::ErrorKind::Unsupported,
-            "ble: perangkat ini tidak mendukung Bluetooth LE",
+            "This device does not support Bluetooth LE",
         )),
         _ => None,
     }
@@ -187,7 +187,7 @@ impl Gate {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!(
-                        "ble: status adaptor tak kunjung siap (terakhir: {})",
+                        "BLE: the adapter did not become ready (last state: {})",
                         state_name(*g)
                     ),
                 ));
@@ -325,7 +325,10 @@ impl CShared {
                 let arr = NSArray::from_retained_slice(&want);
                 unsafe { p.discoverCharacteristics_forService(Some(&arr), &s) };
             }
-            None => self.fail(&id, other("layanan Tetituts tidak ada di perangkat")),
+            None => self.fail(
+                &id,
+                other("The Tetituts service was not found on the device"),
+            ),
         }
     }
 
@@ -345,7 +348,7 @@ impl CShared {
         };
         let (tx, rx) = (find(CHAR_TX_UUID), find(CHAR_RX_UUID));
         let (Some(tx), Some(rx)) = (tx, rx) else {
-            return self.fail(&id, other("karakteristik TX/RX tidak lengkap"));
+            return self.fail(&id, other("One or both TX/RX characteristics are missing"));
         };
         {
             let mut st = lock(&self.st);
@@ -396,7 +399,7 @@ impl CShared {
         }));
         if let Some(r) = ready {
             if r.send(Ok(Box::new(end))).is_err() {
-                self.fail(&id, reset("connect sudah ditinggalkan"));
+                self.fail(&id, reset("The connection attempt was abandoned"));
             }
         }
     }
@@ -413,7 +416,7 @@ impl CShared {
         if let Some(d) = drv {
             if !d.deliver(data_vec(&v)) && !d.is_closed() {
                 // Antrean masuk penuh: membuang pesan merusak aliran; putuskan.
-                self.fail(&id, reset("antrean masuk penuh"));
+                self.fail(&id, reset("The inbound queue is full"));
             }
         }
     }
@@ -436,7 +439,7 @@ define_class!(
             sh.gate.set(s);
             if s != ST_POWERED_ON {
                 // Di bawah PoweredOn semua sambungan sudah putus dan scan berhenti.
-                sh.fail_all("adaptor Bluetooth tidak aktif");
+                sh.fail_all("The Bluetooth adapter is inactive");
             }
         }
 
@@ -466,7 +469,7 @@ define_class!(
             error: Option<&NSError>,
         ) {
             self.ivars()
-                .fail(&pkey(peripheral), other(format!("connect gagal: {}", err_text(error))));
+                .fail(&pkey(peripheral), other(format!("Connection failed: {}", err_text(error))));
         }
 
         #[unsafe(method(centralManager:didDisconnectPeripheral:error:))]
@@ -476,7 +479,7 @@ define_class!(
             peripheral: &CBPeripheral,
             _error: Option<&NSError>,
         ) {
-            self.ivars().fail(&pkey(peripheral), reset("perangkat terputus"));
+            self.ivars().fail(&pkey(peripheral), reset("The device disconnected"));
         }
     }
 
@@ -598,7 +601,10 @@ impl Central {
     pub(crate) fn connect(&self, id: &str) -> io::Result<Box<dyn MessagePipe>> {
         let nsid = NSUUID::initWithUUIDString(NSUUID::alloc(), &NSString::from_str(id))
             .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidInput, "ble: id kandidat bukan UUID")
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "BLE: the candidate ID is not a UUID",
+                )
             })?;
         self.shared.gate.wait_ready(STATE_TIMEOUT)?;
 
@@ -622,7 +628,7 @@ impl Central {
                             .ok_or_else(|| {
                                 io::Error::new(
                                     io::ErrorKind::NotFound,
-                                    "ble: perangkat tak dikenal OS",
+                                    "BLE: the operating system does not recognize the device",
                                 )
                             })?
                     }
@@ -632,7 +638,7 @@ impl Central {
                     if st.conns.contains_key(&key) {
                         return Err(io::Error::new(
                             io::ErrorKind::AddrInUse,
-                            "ble: sudah ada sambungan ke perangkat ini",
+                            "BLE: this device is already connected",
                         ));
                     }
                     st.conns.insert(
@@ -1010,7 +1016,7 @@ impl Peripheral {
             if now >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    format!("ble: {what}: tak ada jawaban dari CoreBluetooth"),
+                    format!("BLE: CoreBluetooth did not respond to {what}"),
                 ));
             }
             g = self
@@ -1092,7 +1098,7 @@ impl Peripheral {
             if now >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "ble: addService: tak ada jawaban dari CoreBluetooth",
+                    "BLE: CoreBluetooth did not respond to addService",
                 ));
             }
             g = self
@@ -1185,14 +1191,14 @@ mod tests {
         assert!(state_error(Some(ST_POWERED_ON)).is_none());
         let e = state_error(Some(ST_UNAUTHORIZED)).unwrap();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
-        assert!(e.to_string().contains("Pengaturan Sistem"));
+        assert!(e.to_string().contains("System Settings"));
         assert_eq!(
             state_error(Some(ST_UNSUPPORTED)).unwrap().kind(),
             io::ErrorKind::Unsupported
         );
         let off = state_error(Some(ST_POWERED_OFF)).unwrap();
         assert_eq!(off.kind(), io::ErrorKind::NotConnected);
-        assert!(off.to_string().contains("Bluetooth mati"));
+        assert!(off.to_string().contains("Bluetooth is off"));
     }
 
     #[test]

@@ -1,98 +1,62 @@
-# Perubahan kontrak di G-0b (WS-04)
+# G-0b contract changes (WS-04)
 
-Dokumen ini mencatat setiap perubahan dan keputusan atas kontrak K-1..K-6 (plus
-API pengikatan kanal data di `src/transport.rs`) yang dibuat WS-04 sebelum
-pembekuan. Setelah review WS-04 lulus, konduktor membuat tag `kontrak-beku`;
-sejak itu berkas kontrak hanya berubah lewat "Prosedur perubahan kontrak" di plan.
+This document records each change and decision affecting contracts K-1 through K-6, plus the data channel binding API in `src/transport.rs`, that WS-04 made before the freeze. After WS-04 passed review, the coordinator created the `kontrak-beku` tag. Subsequent edits to the contract files follow the plan's contract change procedure.
 
-Semua perubahan bersifat **aditif** terhadap kode G-0, kecuali tiga perubahan
-yang disengaja di K-3 sebelum ada implementor nyata: `ClipMeta.kind` menjadi
-`Option`, metode wajib `ClipboardBackend::caps()`, dan varian
-`ForceReason::Overflow` (lihat di bawah). Bentuk kawat
-postcard (K-2) dan fixture IPC lama (K-5) tidak berubah.
+The changes are additive to the G-0 code, with three deliberate K-3 exceptions made before production implementors existed. `ClipMeta.kind` became an `Option`, `ClipboardBackend::caps()` became mandatory, and `ForceReason::Overflow` was added. The postcard wire format (K-2) and existing IPC fixtures (K-5) stayed the same.
 
-## Ringkasan per kontrak
+## Summary by contract
 
-| Kontrak | Berkas | Perubahan |
+| Contract | Files | Changes |
 |---|---|---|
-| K-1 | `src/lease.rs`, `src/control_session.rs` | Tidak berubah. |
-| K-2 | `src/proto.rs` | `Message::validate()`; `encode_msg_frame` dan `PartWriter::with_chunk` memanggilnya; helper `transfer_done_bounded`; dok `TransferDone`. |
-| K-3 port | `src/ports.rs` | `ClipMeta.kind: Option<ClipKind>`; `ClipCaps` + `ClipboardBackend::caps()`; `ForceReason::Overflow`; `ChordMods`, `Chord::mods()`, `Chord::matches()`; aturan `ChordAction`; dok `set_chord`/`set_watchdog` dan komentar U-3 dimasukkan ke kontrak. |
-| K-3 tautan | `src/transport.rs`, `src/link.rs` | API pengikatan kanal data nyata: `exporter`, `control_binding`, `send_data_offer`, `read_data_offer`, `bind_data_with`, `peer_device` (`pub`), `set_io_timeout` (putaran 1); `ControlBinding::lifetime()` (`pub(crate)`). Kewajiban pemanggil atas tawaran (M-2) dan model ikat-lalu-parkir (M-1) dicatat di bawah. |
-| K-3 testkit | `src/testkit/source.rs`, `src/testkit/clipboard.rs` | `ScriptedSource` me-reset chord tiap `start` dan mencatat `Observe` setelah chord dalam `Suppress`; `MemoryClipboard::peek` kosong → `kind: None`. |
-| K-4 | `src/engine/api.rs` | `ResolveAction { entry, action }`; komentar kepala (attempt/req, hexid); dok `HookCtx::data_dialer` dipertegas menjadi predikat arah per peer (putaran 2, B-1). Tambahan kait: lihat bagian "Kait (sub-tugas 3)". |
-| K-5 | `fixtures/ipc/`, `tests/ipc_snapshot.rs` | Fixture baru `arg_resolve_action.json`; fixture lama tidak berubah. |
-| K-6 | `src/layout_doc.rs` | Tidak berubah. `layout_doc::hexid` dinyatakan bagian kontrak beku. |
+| K-1 | `src/lease.rs`, `src/control_session.rs` | Unchanged. |
+| K-2 | `src/proto.rs` | Added `Message::validate()` and calls to it from `encode_msg_frame` and `PartWriter::with_chunk`. Added the `transfer_done_bounded` helper and documented `TransferDone`. |
+| K-3 ports | `src/ports.rs` | Changed `ClipMeta.kind` to `Option<ClipKind>`. Added `ClipCaps`, `ClipboardBackend::caps()`, `ForceReason::Overflow`, `ChordMods`, `Chord::mods()`, and `Chord::matches()`. Added the `ChordAction` rules, `set_chord` and `set_watchdog` documentation, and U-3 comments to the contract. |
+| K-3 links | `src/transport.rs`, `src/link.rs` | Added the data channel binding API: `exporter`, `control_binding`, `send_data_offer`, `read_data_offer`, `bind_data_with`, `peer_device` (`pub`), round 1's `set_io_timeout`, and `ControlBinding::lifetime()` (`pub(crate)`). See the caller's offer obligations (M-2) and the bind-before-parking model (M-1) below. |
+| K-3 testkit | `src/testkit/source.rs`, `src/testkit/clipboard.rs` | `ScriptedSource` resets the chord at each `start` and records `Observe` after a chord in `Suppress` mode. `MemoryClipboard::peek` returns `kind: None` for an empty clipboard. |
+| K-4 | `src/engine/api.rs` | Added `ResolveAction { entry, action }` and module comments about `attempt`, `req`, and `hexid`. Clarified that `HookCtx::data_dialer` indicates connection direction for each peer (round 2, B-1). See “Hooks (subtask 3)” for hook details. |
+| K-5 | `fixtures/ipc/`, `tests/ipc_snapshot.rs` | Added `arg_resolve_action.json`. Existing fixtures retained their original content. |
+| K-6 | `src/layout_doc.rs` | No code changes. `layout_doc::hexid` is part of the frozen contract. |
 
-## Rincian
+## Details
 
-### K-2: validasi di sisi pengirim (M-5 review WS-00)
-- `Message::validate(&self) -> io::Result<()>` memeriksa semua batas bidang yang
-  ditegakkan decoder (`bounded::*`, `MAX_*`, jumlah elemen, termasuk bidang
-  bersarang). Aturan: apa pun yang diterima `validate` diterima decoder lawan.
-  Galat `InvalidInput`.
-- `encode_msg_frame` dan `PartWriter::with_chunk` memanggil `validate` sebelum
-  mengirim. `encode` generik tidak memanggilnya (dipakai juga untuk tipe lain);
-  pemanggil langsung `encode` atas `Message` wajib memanggil `validate` sendiri.
-- Varian tanpa bidang berbatas didaftar eksplisit di `validate`, sehingga varian
-  baru memaksa keputusan (match tidak memakai `_`).
-- Tes: `validate_matches_decoder_for_every_bounded_field` (19 bidang, tepat batas
-  lolos keduanya, batas+1 ditolak keduanya) di `tests/proto_bounds.rs`.
+### K-2 sender-side validation (WS-00 review M-5)
 
-### K-2: `TransferDone` melampaui 2 MiB (KENDALA laporan WS-00)
-- Keputusan: bentuk `Message::TransferDone` **tidak** diubah.
-- Pengirim WAJIB membangun pesan lewat
-  `proto::transfer_done_bounded(offer, entries) -> Message`. Bila ukuran encode
-  melebihi `MAX_MSG_BYTES`, helper membuang `renamed` (menjadi `None`) mulai dari
-  entri paling belakang sampai muat. Biaya O(n), tanpa encode berulang.
-- `renamed` bersifat informatif: penerima `TransferDone` (pengirim berkas) tidak
-  boleh mengandalkannya selalu ada; kebenaran nama akhir ada di sisi penerima
-  berkas.
-- Pesan sebesar itu hanya muat lewat `PartWriter` (frame inline dibatasi 16 KiB).
-- Kasus terburuk (10.000 entri × `renamed` 255 B) dites: hasil ≤ 2 MiB, lolos
-  `validate`, `PartWriter`/`PartReader`, dan decode.
-- `TransferOffer` dari manifest sah tidak melampaui 2 MiB (koreksi M-1 WS-00).
+- `Message::validate(&self) -> io::Result<()>` checks every field bound enforced by the decoder, including `bounded::*`, `MAX_*`, element counts, and nested fields. Anything accepted by `validate` must be accepted by the peer decoder. The error kind is `InvalidInput`.
+- `encode_msg_frame` and `PartWriter::with_chunk` validate before sending. Call `validate` explicitly before using the generic `encode` on a `Message`, because `encode` also handles other types.
+- `validate` lists unbounded variants explicitly. The match omits a wildcard (`_`), so each new variant requires a decision.
+- `validate_matches_decoder_for_every_bounded_field` in `tests/proto_bounds.rs` checks 19 fields. Encoder validation and the decoder accept values at each bound and reject values one above it.
 
-### K-3: `ClipMeta.kind` dapat menyatakan kosong
-- `ClipMeta.kind: Option<ClipKind>`; `None` = clipboard kosong (atau jenis tak
-  didukung), berbeda dari `Some(ClipKind::Text { bytes: 0 })` = teks yang
-  ukurannya tak diketahui tanpa membaca isi.
-- Satu-satunya perubahan bentuk; pemakai saat ini hanya `testkit/clipboard.rs`
-  (diperbarui). Implementor `ClipboardBackend` (WS-21, WS-70, WS-71, WS-72)
-  mengembalikan `None` untuk clipboard kosong atau jenis yang tidak didukung.
+### K-2 `TransferDone` above 2 MiB (WS-00 report blocker)
 
-### K-3: chord darurat (n-1, n-2, n-5 review WS-00 ulang-2)
-- `CaptureControl::set_chord(&self, &Chord) -> io::Result<()>` dan
-  `CaptureControl::set_watchdog(&self, Option<Duration>) -> io::Result<()>`
-  (ditambahkan WS-00 putaran 2) resmi menjadi bagian K-3:
-  - chord yang berlaku di-reset ke `Chord::default()` (Ctrl+Option+Shift+Escape)
-    pada **tiap** `start`; engine memanggil `set_chord` setelah tiap `start` dan
-    saat `UpdateSettings`; chord tidak sah → `InvalidInput`, chord lama tetap;
-  - deteksi dalam `Suppress` → capture sendiri turun ke `Observe` (gagal-terbuka),
-    menelan tuts chord, lalu mengirim `Captured::Chord(ReturnLocal)`;
-  - watchdog: `None` = mati (bawaan, juga sejak tiap `start`); terlampaui →
-    `Observe` + `ForceLocal(Watchdog)`; nilai dari `DevHooks.capture_max_secs`.
-- **Aturan pencocokan (n-2):** cocok pada `Down` tuts `key` saat himpunan modifier
-  yang tertahan SAMA PERSIS dengan modifier chord (ctrl/alt/shift/meta, tanpa
-  memandang sisi). Superset dan subset tidak cocok. Setelah cocok, `Down`,
-  auto-repeat, dan `Up` tuts itu ditelan; modifier yang sudah terkirim ke tujuan
-  dilepas lewat aturan pelepasan sesi (WS-13). Chord tak sah tidak pernah cocok.
-  Keempat adaptor memakai fungsi murni yang sama:
-  `Chord::matches(&self, held: ChordMods, usage: u16) -> bool` dengan
-  `pub struct ChordMods { ctrl, alt, shift, meta }` dan `Chord::mods()`.
-- **`ChordAction` (n-1):** capture HANYA mengirim `ChordAction::ReturnLocal`.
-  Router menafsirkannya: bila Broadcast → akhiri Broadcast dan kembali lokal;
-  selain itu → kembali lokal. `ChordAction::StopBroadcast` adalah cadangan yang
-  tidak dikirim adaptor capture (varian dipertahankan demi bentuk enum).
+- Keep the `Message::TransferDone` wire format.
+- Senders must construct the message with `proto::transfer_done_bounded(offer, entries) -> Message`. If encoding would exceed `MAX_MSG_BYTES`, the helper clears `renamed` to `None` starting at the last entry and working backward until the message fits. Its cost is O(n) without repeated encodings.
+- `renamed` is informational and optional. The file recipient knows the final name. The sender that receives `TransferDone` must accept missing values.
+- Send a message that large via `PartWriter`. An inline frame is limited to 16 KiB.
+- The worst-case test uses 10,000 entries with 255-byte `renamed` values. The result is at most 2 MiB and passes `validate`, `PartWriter` and `PartReader`, and decoding.
+- A `TransferOffer` from a valid manifest fits within 2 MiB (WS-00 correction M-1).
 
-### K-3 testkit: `ScriptedSource` (n-3)
-- `start` me-reset chord ke `Chord::default()`; `SourceHandle::current_chord()`
-  setelah start ulang = bawaan sampai `set_chord` berikutnya.
-- Saat skrip memancarkan `Captured::Chord(_)` dan mode terakhir `Suppress`,
-  `Observe` dicatat di riwayat `modes` (meniru gagal-terbuka).
+### K-3 `ClipMeta.kind` can represent empty content
 
-### K-3 tautan: pengikatan kanal data (sub-tugas 2)
-Tanda tangan final di `impl Connection` (`src/transport.rs`):
+- `ClipMeta.kind: Option<ClipKind>` captures three cases. `None` means an empty clipboard or an unsupported content type. `Some(ClipKind::Text { bytes: 0 })` means text whose size is unknown until its contents are read.
+- This is the only data shape change. The only existing caller was `testkit/clipboard.rs`, which was updated. `ClipboardBackend` implementors in WS-21, WS-70, WS-71, and WS-72 return `None` for an empty clipboard or an unsupported type.
+
+### K-3 emergency chord (second WS-00 re-review, n-1, n-2, and n-5)
+
+- `CaptureControl::set_chord(&self, &Chord) -> io::Result<()>` and `CaptureControl::set_watchdog(&self, Option<Duration>) -> io::Result<()>`, added in WS-00 round 2, are part of K-3.
+  - Each `start` resets the chord to `Chord::default()` (Ctrl+Option+Shift+Escape). The engine calls `set_chord` after every `start` and on `UpdateSettings`. An invalid chord returns `InvalidInput` and retains the previous chord.
+  - When detection occurs in `Suppress`, capture switches itself to `Observe` to fail open, consumes the chord key events, and sends `Captured::Chord(ReturnLocal)`.
+  - `None` disables the watchdog and is the default at each `start`. Expiry switches to `Observe` and sends `ForceLocal(Watchdog)`. The configured value comes from `DevHooks.capture_max_secs`.
+- **Matching (n-2).** Match when the configured `key` goes `Down` with exactly the configured modifier set (ctrl, alt, shift, and meta, regardless of side). Reject supersets and subsets. After a match, consume that key's `Down`, auto-repeat events, and `Up`. Modifiers already sent to the target are released by the session release rules (WS-13). An invalid chord never matches. All four adapters use the same pure function, `Chord::matches(&self, held: ChordMods, usage: u16) -> bool`, together with `pub struct ChordMods { ctrl, alt, shift, meta }` and `Chord::mods()`.
+- **`ChordAction` (n-1).** Capture only sends `ChordAction::ReturnLocal`. The router ends any active Broadcast and returns control locally. `ChordAction::StopBroadcast` remains reserved to preserve the enum shape.
+
+### K-3 testkit `ScriptedSource` (n-3)
+
+- `start` resets the chord to `Chord::default()`. After restart, `SourceHandle::current_chord()` returns the default until the next `set_chord`.
+- If a script emits `Captured::Chord(_)` while the last mode is `Suppress`, it records `Observe` in the `modes` history to model failing open.
+
+### K-3 links and data channel binding (subtask 2)
+
+Final signatures in `impl Connection` (`src/transport.rs`):
 
 ```rust
 pub fn exporter(&self, label: &[u8], context: &[u8]) -> io::Result<[u8; 32]>;
@@ -100,331 +64,160 @@ pub fn control_binding(&self, lifetime: Weak<()>, generation: u64) -> io::Result
 pub fn send_data_offer(&mut self, offer: OfferId) -> io::Result<()>;
 pub fn read_data_offer(&mut self) -> io::Result<OfferId>;
 pub fn bind_data_with(&mut self, binding: &ControlBinding, offer: OfferId) -> Result<()>;
-pub fn peer_device(&self) -> io::Result<DeviceId>;   // sidik jari sertifikat peer (temuan sub-tugas 3)
-pub fn set_io_timeout(&mut self, timeout: Duration) -> io::Result<()>; // putaran 1 review WS-04 (D-13)
+pub fn peer_device(&self) -> io::Result<DeviceId>;   // Peer certificate fingerprint (subtask 3 finding).
+pub fn set_io_timeout(&mut self, timeout: Duration) -> io::Result<()>; // WS-04 review round 1 (D-13).
 ```
 
-- `control_binding` hanya pada koneksi kendali yang hidup. Rahasia = exporter
-  `EXPORTER-Tetituts-Control-Bind-v2` (tanpa konteks), 32 byte, sama di kedua
-  ujung; peer = sidik jari sertifikat lawan. `into_nonblocking` (WS-10) memanggil
-  ini sebelum status TLS pindah ke mux; pemanggil memegang `Arc<()>` token umur
-  dan menyerahkan `Weak`-nya. `control_binding` menerima `Weak` apa pun, jadi umur
-  kanal data tidak lagi terkait otomatis dengan koneksi kendali (n-6 review
-  WS-04). Karena itu **`into_nonblocking` (WS-10) adalah SATU-SATUNYA tempat yang
-  membuat `Arc<()>` token umur dan memanggil `control_binding`** di kode produksi;
-  token diserahkan ke pemilik sesi (mux, WS-12), yang WAJIB menjatuhkannya begitu
-  koneksi kendali gagal, ditutup, atau digantikan. Pemanggil lain tidak membuat
-  token sendiri.
-- `send_data_offer`: hanya klien TLS koneksi data, sekali, sebelum terikat; satu
-  frame 16 byte. `read_data_offer`: hanya server, sekali, bertenggat soket;
-  pembuka yang bukan 16 byte menutup koneksi. Pembuka kedua ditolak tanpa
-  menutup koneksi.
-- `bind_data_with`: bukti tiap sisi =
-  `HMAC-SHA256(rahasia, "tetituts-data-bind-v2" ‖ exporter_data ‖ peran)`, dengan
-  `exporter_data` = exporter koneksi data berlabel `EXPORTER-Tetituts-Data-v1` dan
-  konteks `offer_id`, `peran` = `client`/`server` TLS koneksi data; dibandingkan
-  waktu-konstan. Ditolak (dan koneksi ditutup) bila: bukan kanal data, pembuka
-  belum ada atau berbeda dari `offer`, binding mati, peer koneksi data ≠
-  `binding.peer()`, atau bukti salah.
-- Sebelum terikat, `read_frame`/`write_frame` gagal `PermissionDenied`. Setelah
-  terikat koneksi hanya memegang `Weak`; begitu token umur hilang, I/O gagal
-  `BrokenPipe` dan pengikatan baru dengan binding itu gagal, juga setelah peer
-  yang sama tersambung ulang (binding sesi baru berhasil).
-- `bind_data` lama (tanpa `ControlBinding` dan tawaran) dihapus di WS-80 (G-6); satu-satunya pengikat kanal data adalah `bind_data_with` (nama tidak diganti). `Credentials::{connect,accept}` tetap ada sebagai infrastruktur tes, bukan jalur produksi.
-- `set_io_timeout` (ditambahkan putaran 1 review WS-04, aditif): mengganti
-  tenggat I/O per frame untuk operasi berikutnya (tenggat dihitung ulang di awal
-  tiap baca/tulis frame); nol ditolak `InvalidInput`. Sejak putaran 2 (B-2) koneksi
-  data yang BELUM terikat ditolak `InvalidInput` (anggaran penyiapan D-06 tidak
-  dapat diperpanjang sebelum pengikatan) dan koneksi yang sudah gagal ditolak
-  `BrokenPipe`; pada koneksi kendali nilai diterima (tidak dipakai jalur kait).
-  Begitu `bind_data_with` sukses kedua sisi memanggil `set_io_timeout` dengan
-  nilai kelas rute (cepat 30 detik, lambat 120 detik) sebelum memarkir, mengirim,
-  atau menerima.
-- **Anggaran penyiapan koneksi data (keputusan putaran 2, B-2a).** Yang berlaku
-  sebagai kontrak: SATU tenggat penyiapan 2 detik (D-06) sejak `accept`/`connect`
-  sampai `bind_data_with` selesai, di kedua sisi, termasuk waktu antre di thread
-  engine sebelum pekerja bind dijadwalkan. **Sudah dipenuhi WS-10:** satu tenggat
-  absolut sejak `accept_any`/`connect_trusted` (Io dibuat) sampai `bind_data_with`,
-  tanpa restart per frame; restart per frame baru berlaku setelah `set_io_timeout`.
-  Tes: peer yang menunda tiap langkah penyiapan < 2 detik tetapi jumlahnya > 2 detik
-  ditolak `TimedOut` di kedua sisi (`transport::tests::{acceptor,dialer}_setup_budget_*`,
-  `testkit::ws10::anggaran_penyiapan_absolut_*`). Kewajiban WS-31 "mencatat waktu
-  `accept`" dibatalkan (erata m-1): tenggat absolut itu sudah mencakup waktu antre.
-  Tanda tangan API tidak berubah.
+- `control_binding` requires a live control connection. The secret is the 32-byte `EXPORTER-Tetituts-Control-Bind-v2` exporter with no context, identical at both endpoints. The peer identity is the remote certificate fingerprint. `into_nonblocking` (WS-10) calls it before moving the TLS state to the mux. The caller holds the lifetime token as an `Arc<()>` and passes a `Weak` reference. `control_binding` accepts any `Weak`, so the data channel's lifetime depends on callers enforcing the association with the control connection (WS-04 review n-6). **Only `into_nonblocking` (WS-10) creates the lifetime `Arc<()>` and calls `control_binding` in production.** It hands the token to the session owner (the WS-12 mux), which must drop it whenever the control connection fails, closes, or is replaced.
+- On data connections, the TLS client calls `send_data_offer` once, before binding, to send one 16-byte frame. The server calls `read_data_offer` once under the socket deadline. An opener with a length other than 16 bytes closes the connection. A second opener is rejected while the connection stays open.
+- `bind_data_with` computes each side's proof as `HMAC-SHA256(secret, "tetituts-data-bind-v2" ‖ exporter_data ‖ role)`. `exporter_data` is the data connection's exporter with label `EXPORTER-Tetituts-Data-v1` and context `offer_id`. The data connection's TLS role is `client` or `server`. Proof comparison uses constant time. Binding rejects and closes a non-data connection, an absent opener or one that differs from `offer`, an expired binding, a data peer different from `binding.peer()`, or an invalid proof.
+- Before binding, `read_frame` and `write_frame` return `PermissionDenied`. After binding, the connection holds only a `Weak`. When the lifetime token is dropped, I/O returns `BrokenPipe` and new binding attempts using that binding fail. That still applies if the same peer reconnects. It can bind to the new session's binding.
+- WS-80 (G-6) removed the old `bind_data`, which took neither a `ControlBinding` nor an offer. `bind_data_with` keeps its name as the sole data channel binding method. `Credentials::{connect,accept}` remain for test infrastructure.
+- `set_io_timeout` was an additive change in WS-04 review round 1. It sets the per-frame I/O deadline for subsequent reads and writes, recalculated at the start of each frame. A zero timeout returns `InvalidInput`. Since round 2 (B-2), an unbound data connection returns `InvalidInput` to enforce the D-06 setup budget, and a failed connection returns `BrokenPipe`. A control connection accepts the value and the hook path does not use it. As soon as `bind_data_with` succeeds, both sides set the timeout for the route class, 30 seconds for fast routes or 120 seconds for slow routes, before parking, sending, or receiving.
+- **Data connection setup budget (round 2 decision B-2a).** Both sides use one 2-second D-06 setup deadline from `accept` or `connect` through completion of `bind_data_with`. It includes the engine thread's queue time before it schedules a binding worker. WS-10 meets this rule using one absolute deadline from `accept_any` or `connect_trusted`, when the I/O object is created, through `bind_data_with`. Deadlines start fresh per frame only after `set_io_timeout`. The tests delay each preparation step by less than 2 seconds while exceeding 2 seconds in total. Both sides return `TimedOut` (`transport::tests::{acceptor,dialer}_setup_budget_*`, `testkit::ws10::anggaran_penyiapan_absolut_*`). Erratum m-1 removed the WS-31 requirement to record when `accept` occurred, since the absolute deadline already includes queue time. The API signatures stayed the same.
 
-#### Kewajiban pemanggil atas tawaran (M-2 review WS-04)
-`bind_data_with` hanya membuktikan bahwa koneksi data dan `ControlBinding` milik
-peer dan sesi kendali yang sama; ia **tidak** mengikat `offer` ke pemilik atau
-arah (wajar untuk lapisan transport). Pemanggil (engine WS-30, kait WS-31) WAJIB,
-di thread engine, SEBELUM menjadwalkan `bind_data_with` untuk koneksi masuk dan
-SEBELUM melepas koneksi dari parkir:
-1. `offer` ada di tawaran aktif dan peer lawan tawaran itu == `conn.peer_device()`
-   (pendengar memperoleh peer dari `conn.peer_device()`, bukan dari asumsi);
-2. arah sesuai: koneksi masuk hanya untuk tawaran yang memang menunggu koneksi
-   masuk di sisi ini (sisi ini bukan pembuka `data/1` untuk peer itu, yaitu bukan
-   klien TLS koneksi kendali dengan peer itu, D-13; dua pengendali: sisi koneksi
-   yang dipertahankan D-06). Predikatnya `cx.data_dialer(peer).is_none()`, BUKAN
-   `!cx.is_controller()` (putaran 2, B-1), baik sisi ini pengirim maupun penerima
-   berkas;
-3. status sah (`Offered`, `Accepted`, atau `Suspended`) dan belum kedaluwarsa;
-4. sekali pakai: tandai terpakai secara atomik di thread engine saat koneksi
-   diterima; koneksi kedua untuk offer yang sama ditolak;
-5. opener untuk tawaran tak dikenal, milik peer lain, arah salah, terpakai, atau
-   kedaluwarsa **ditutup, tidak diparkir dan tidak diikat**;
-6. saat melepas parkir, cocokkan pasangan `(offer, peer)`, bukan `offer` saja.
-Tanpa aturan ini peer tepercaya B yang mengetahui `offer` milik A dapat merebut
-slot transfer A (DoS/pembajakan slot; isi tetap diverifikasi hash). Dibuktikan
-di `tests/contract_slice.rs` modul `kait` (offer tak dikenal ditutup; peer B
-tidak dapat merebut slot A).
+#### Caller obligations for offers (WS-04 review M-2)
 
-### K-4: argumen IPC `transfer_resolve`
-- `ResolveAction { pub entry: String, pub action: EntryAction }` (serde) dengan
-  `into_pair()` dan `From` dua arah ke `(String, EntryAction)`. JSON:
-  `{ "entry": "...", "action": { "type": "rename", "name": "x" } }`.
-  Desktop (WS-40) memakainya untuk `transfer_resolve`; fixture
-  `fixtures/ipc/arg_resolve_action.json`.
+`bind_data_with` proves that the data connection and `ControlBinding` share the same peer and control session. The caller is responsible for offer ownership and direction. On the engine thread, WS-30's engine and WS-31's hook must perform the following checks before scheduling `bind_data_with` for an inbound connection and again before releasing a parked connection.
 
-### K-5: `attempt` dan `req` sebagai angka (dikonfirmasi)
-- `attempt` dan `req` tetap angka JSON u64 (penghitung, < 2^53, dites di
-  `tests/ipc_snapshot.rs`). Ini pengecualian sadar atas kalimat K-5 "pengenal
-  buram selalu string": keduanya penghitung lokal, bukan pengenal kriptografis.
-  `OfferId` dan `DeviceId` tetap string hex huruf kecil.
+1. Confirm `offer` exists among active offers and its remote peer equals `conn.peer_device()`. The listener obtains the peer from the connection.
+2. Check direction. Only accept inbound connections for offers waiting for an inbound connection on this side. Under D-13, this side can receive `data/1` when it is the TLS server on the control connection for that peer. With two controllers, use the connection retained under D-06. Use `cx.data_dialer(peer).is_none()` for the check, whether this side sends or receives the file. `!cx.is_controller()` does not express this rule (round 2, B-1).
+3. Confirm the offer is `Offered`, `Accepted`, or `Suspended` and has not expired.
+4. Mark the offer used atomically on the engine thread when accepting the connection. Reject a second connection for that offer.
+5. Close the connection before parking or binding if the opener references an unknown, wrong-peer, wrong-direction, used, or expired offer.
+6. On unparking, match the pair `(offer, peer)`.
 
-### K-5/K-6: `layout_doc::hexid` (n-4)
-- `layout_doc::hexid` beserta submodul `id32`, `id32_opt`, `id32_vec`, `id32_set`,
-  `id32_map` adalah bagian kontrak beku K-5/K-6 (dipakai `proto.rs` dan
-  `engine/api.rs`). WS-13, pemilik `layout_doc.rs` di G-1, tidak boleh mengubah
-  nama atau bentuknya tanpa prosedur perubahan kontrak. Modul tidak dipindah.
+These rules prevent one trusted peer from taking another peer's transfer slot. Transfer content remains hash-verified. In the `kait` module of `tests/contract_slice.rs`, tests verify that unknown offers are closed and peer B cannot take peer A's slot.
 
-### Kait (sub-tugas 3)
-Rincian dan catatan untuk WS-10/WS-30/WS-31: `docs/kontrak/kait.md`. Dibuktikan di
-`tests/contract_slice.rs` modul `kait` (macOS/Linux, karena `Receiver` nyata
-hanya di sana): dua engine tiruan dengan `HookHost` dan `SharingHooks` di atas
-koneksi kendali TLS loopback nyata; satu `ClipOffer` dan satu berkas 1 KiB lewat
-kanal data terikat (`transfer_channel` + `Receiver`), dengan dial, pembuka, dan
-pengikatan di pekerja `cx.spawn` serta hasil lewat `on_job`; jabat tangan data
-500 ms tidak menunda perintah lain (< 250 ms) maupun event keadaan; koneksi data
-yang tiba sebelum `TransferAnswer` diproses diikat lalu diparkir (arah D-13: pengirim
-bukan pengendali memarkir koneksi terikat sampai jawaban diproses); hasil job dari
-sesi yang sudah habis atau generasi sesi lama ditolak.
-- **Tidak ada tambahan pada `HookCtx`/`HookHost`/`DataDialer`/`JobTx`.**
-- Tambahan di transport: `Connection::peer_device()` dijadikan `pub` agar
-  pendengar (WS-30) dapat memanggil `on_data_connection(peer, ..)`.
-- Aturan untuk engine WS-30: generasi sesi WAJIB naik tiap sesi kendali baru per
-  peer (kait membandingkan `binding.generation()` di `on_job`; `is_alive()` saja
-  tidak cukup saat peer yang sama tersambung ulang); pekerja jabat tangan masuk
-  dibatasi sesuai D-06.
-- Aturan untuk kait WS-31: parkir koneksi dilakukan kait (batas jumlah per peer
-  dan global, kedaluwarsa di `tick`, `on_peer_gone(peer)` dan jawaban menolak
-  membuang hanya milik peer/tawaran itu); bind serentak dibatasi kait sendiri;
-  arah kanal data ditentukan `cx.data_dialer(peer).is_some()`, bukan
-  `is_controller()`; ambil `shutdown_handle()`
-  sebelum koneksi pindah ke pekerja agar `CancelTransfer` dapat memutus I/O;
-  kewajiban atas tawaran (M-2) di bagian K-3 tautan di atas.
-- **Keputusan model parkir (M-1 review WS-04): ikat-lalu-parkir, sesuai D-13 dan
-  D-06 (tidak ada perubahan keputusan plan).** Irisan awal memarkir koneksi yang
-  BELUM terikat dan baru mengikat setelah jawaban; itu bertentangan dengan D-13
-  ("memarkir koneksi terikat") dan D-06 (tenggat 2 detik mencakup pengikatan), dan
-  membuat pendial (yang menunggu bukti lawan di `bind_data_with`) terblokir selama
-  parkir sehingga gagal `TimedOut` bila jawaban butuh > 2 detik. Model yang
-  berlaku: koneksi masuk → pekerja jabat tangan + pembuka (≤ 2 detik) →
-  `on_data_connection` di thread engine memeriksa kewajiban M-2 lalu segera
-  menjadwalkan `bind_data_with` di pekerja (anggaran penyiapan: lihat keputusan
-  B-2a di "K-3 tautan"; batas bind serentak milik kait, lihat putaran 2) →
-  `on_job(Bound)` memeriksa ulang sesi dan generasi → bila jawaban
-  sudah diproses mulai kirim/terima, bila belum simpan koneksi TERIKAT di parkir
-  ≤ 5 detik (setelah `set_io_timeout` kelas rute). Koneksi terikat yang diparkir
-  tidak dibaca/ditulis sampai jawaban diproses; ditutup bila jawaban tidak datang,
-  menolak, sesi habis, atau peer hilang. Tes acuan menguji arah D-13 yang
-  sebenarnya (tujuan bukan pengendali mengirim berkas ke pengendali; pengendali
-  menjawab lalu men-dial; jawaban ditahan sehingga koneksi data tiba lebih dulu;
-  parkir > 2 detik tanpa `TimedOut`), dan tidak lagi mengunci urutan
-  `answer_sent < bind_start`.
+### K-4 `transfer_resolve` IPC argument
 
-### API rustls untuk D-07/D-08 (sub-tugas 6)
-Lihat `docs/kontrak/rustls-d07.md`. Ringkasan: A-5 terpenuhi di rustls 0.23.46
-(`server::Acceptor`, verifier kustom lewat `dangerous()`, alert `unknown_ca`
-untuk sertifikat tak dikenal dan trust store kosong; resumption mati dengan
-`ClientConfig.resumption = Resumption::disabled()` di klien serta
-`NoServerSessionStorage` + `send_tls13_tickets = 0` di server). D-07 dapat
-dijalankan; dua usulan klarifikasi (sisi pemrakarsa `pair/1` butuh
-`ServerCertVerifier` kustom; pencocokan ulang sertifikat setelah jabat tangan
-sebagai penjaga kedua) dan risiko alert hilang karena RST di TCP diteruskan ke
-WS-10/WS-11/WS-12. Tidak ada perubahan D-08.
-Koreksi putaran 1 (m-3 review WS-04): rustls TLS hanya menolak sendiri
-(`no_application_protocol`) bila klien MENAWARKAN ALPN yang tidak cocok; ClientHello
-TANPA ekstensi ALPN diteruskan dengan `alpn_protocol() == None`. Pemilih `Acceptor`
-(WS-10) WAJIB menolak eksplisit ClientHello tanpa ALPN, dan setelah jabat tangan
-`alpn_protocol()` wajib `Some` dan sama dengan konfigurasi yang dipilih
-(dibuktikan `d07::tanpa_alpn_ditolak`). Catatan pola mux untuk WS-12:
-`docs/kontrak/pola-mux.md`.
+`ResolveAction { pub entry: String, pub action: EntryAction }` supports serde, `into_pair()`, and `From` in both directions with `(String, EntryAction)`. The JSON is `{ "entry": "...", "action": { "type": "rename", "name": "x" } }`. The desktop app (WS-40) uses it for `transfer_resolve`. The fixture is `fixtures/ipc/arg_resolve_action.json`.
 
-### Kecocokan port per OS (sub-tugas 4 dan 5)
-`docs/kontrak/kecocokan-port.md` memetakan tiap metode/tipe K-3 ke macOS,
-Windows, X11, dan Wayland; `docs/kontrak/ketidakpastian.md` (KT-1..KT-12)
-menunjukkan bahwa tiap kemungkinan hasil termuat K-3 dan menyebut WS penutupnya
-(WS-20, WS-21, WS-70, WS-71, WS-72, WS-74). Isi berstatus dokumentasi API, belum
-diuji di perangkat (penanda [K]/[D]/[?]). Celah yang mengubah K-3 dan
-diputuskan Opus:
-- **U-1 (diterima):** `pub struct ClipCaps { pub text: bool, pub files: bool }`
-  dan metode wajib `ClipboardBackend::caps(&self) -> ClipCaps`, sumber bit
-  `CLIP_TEXT`/`CLIP_FILES` di `Hello.caps`. `MemoryClipboard` menerapkannya.
-- **U-2 (diterima):** `ForceReason::Overflow`: antrean `SyncSender<Captured>`
-  macet melewati ambang → adaptor turun ke `Observe` lalu mengirim
-  `ForceLocal(Overflow)`; sumber tetap hidup.
-- **U-3 (diterima, hanya komentar):** butir (a)..(o) di dok `src/ports.rs`
-  (penghalang, `MoveTo` tidak pernah dari sumber, peta jenis galat, perilaku
-  Wayland untuk `Suppress`/`warp`/`any_held`, `start` boleh memblokir dan
-  dipanggil dari pekerja, kebijakan antrean penuh, dll.).
-- **Koreksi `ClipMeta.kind`:** `Some(Text { bytes: 0 })` = teks berukuran tak
-  diketahui tanpa membaca isi (selaras `proto::ClipKind`); `None` = kosong atau
-  jenis tak didukung.
-- Keterbatasan diterima T-1..T-18 tercatat di bagian 5 dokumen itu beserta WS
-  pemiliknya. Syarat untuk engine (bukan perubahan K-3), diteruskan ke WS-13 dan
-  WS-30: galat `warp` tidak fatal; jangan memberi lease tujuan ke host yang sedang
-  `Suppress`; di Wayland fokus manual dan Broadcast tidak dapat memulai capture.
+### K-5 `attempt` and `req` remain numbers
 
-### K-LAPORAN (kontrak WS-03)
-Format dan CLI disalin di `docs/kontrak/laporan-uji-diri.md`. Ambiguitas yang
-dicatat saat penyalinan diputuskan sesuai perilaku pembaca nyata
-(`desktop/packaging/selftest.sh`):
-- `mode` di laporan: penulis WAJIB mengisi nilai yang sama dengan argumen
-  `--self-test <mode>` (pola `[a-z-]+`). Pembaca tidak memeriksanya.
-- `version`: penulis menulis `1`. Nilai lain hanya menghasilkan peringatan.
-- `actions`: daftar tidak kosong. Tiap aksi WAJIB punya `name` (string tidak
-  kosong; disarankan unik dalam satu laporan, kebab-case) dan `status` ∈
-  `pass|fail|skip`; `detail` opsional (teks bebas). Bidang lain diabaikan.
-- Kode keluar `selftest.sh`: 0 semua lulus; 1 ada `fail`; 3 laporan tidak ada
-  atau tidak sah; 4 ada `skip` tanpa `fail` (tidak dihitung lulus); 2 argumen
-  salah atau prasyarat tidak terpenuhi (keduanya kode 2, dibedakan lewat pesan).
+`attempt` and `req` remain JSON u64 numbers. They are local counters below 2^53, tested in `tests/ipc_snapshot.rs`, and are exempt from K-5's rule that opaque IDs are strings. `OfferId` and `DeviceId` remain lowercase hexadecimal strings.
 
-## Status temuan yang diteruskan ke WS-04
+### K-5/K-6 `layout_doc::hexid` (n-4)
 
-| Asal | Butir | Keputusan |
+The frozen contract includes `layout_doc::hexid` and its `id32`, `id32_opt`, `id32_vec`, `id32_set`, and `id32_map` submodules. `proto.rs` and `engine/api.rs` use them. WS-13, the G-1 owner of `layout_doc.rs`, must follow the contract change procedure to change their names or shapes. The module stayed in place.
+
+### Hooks (subtask 3)
+
+Details for WS-10, WS-30, and WS-31 are in `docs/kontrak/kait.md`. The `kait` module in `tests/contract_slice.rs` demonstrated the design on macOS and Linux, where the actual `Receiver` was available. Two mock engines used `HookHost` and `SharingHooks` over a real loopback TLS control connection. One `ClipOffer` and one 1 KiB file used a bound data channel via `transfer_channel` and `Receiver`. Dialing, the opener, and binding ran in `cx.spawn` workers, with completion delivered through `on_job`. A 500 ms data handshake left other commands responsive (under 250 ms) and did not delay state events. A data connection arriving before processing `TransferAnswer` was bound and then parked. In the D-13 example, the non-controller sender parked the bound connection until it processed the answer. Jobs from expired sessions or old generations were rejected.
+
+- `HookCtx`, `HookHost`, `DataDialer`, and `JobTx` kept their existing interfaces.
+- `Connection::peer_device()` became public so the WS-30 listener can call `on_data_connection(peer, ..)`.
+- WS-30 must increment the per-peer generation for each new control session. The hook compares `binding.generation()` in `on_job` because a reconnect from the same peer requires a generation check in addition to `is_alive()`. Incoming handshake workers are bounded under D-06.
+- WS-31 hooks park connections with per-peer and global limits. Expire them in `tick`. On `on_peer_gone(peer)` or decline, discard only the corresponding peer's or offer's parked connections. The hook applies its own limit on concurrent binding. Determine the data channel direction with `cx.data_dialer(peer).is_some()`. Take a `shutdown_handle()` before moving the connection into a worker so `CancelTransfer` can interrupt its I/O. The offer checks follow M-2 under K-3 links.
+- **Parking model (WS-04 review M-1).** Bind before parking, as specified by D-13 and D-06. The initial test slice parked the unbound connection and bound it only after the answer. That conflicted with D-13's requirement to park a bound connection and D-06's 2-second deadline, including binding. The dialer waited for peer proof in `bind_data_with`, so an answer delayed by more than 2 seconds could cause `TimedOut`.
+  - The accepted model handles the incoming connection with a handshake worker and opener (≤ 2 seconds). On the engine thread, `on_data_connection` checks M-2 and immediately schedules `bind_data_with` on a worker. The absolute setup budget follows B-2a. The hook's own concurrent binding limit follows round 2.
+  - `on_job(Bound)` rechecks the session and generation. If the answer was processed, start sending or receiving. Otherwise, apply the route-specific `set_io_timeout` and park the bound connection for at most 5 seconds. Read and write only once the answer is processed. Close the connection if the answer fails to arrive or declines, the session expires, or the peer disappears.
+  - The reference test covers the actual D-13 direction. A non-controller target sends a file to the controller. The controller answers and dials, but the answer is held so the data connection arrives first. Parking can last over 2 seconds without `TimedOut`. The test no longer enforces `answer_sent < bind_start`.
+
+### rustls API for D-07 and D-08 (subtask 6)
+
+See [rustls and D-07](rustls-d07.md). rustls 0.23.46 meets A-5 with `server::Acceptor`, a custom verifier through `dangerous()`, and an `unknown_ca` alert for unknown certificates and an empty trust store. Disable resumption with `ClientConfig.resumption = Resumption::disabled()` on the client and `NoServerSessionStorage` with `send_tls13_tickets = 0` on the server. D-07 is feasible. WS-10, WS-11, and WS-12 received two proposed clarifications and one risk. The `pair/1` initiator needs a custom `ServerCertVerifier`, the certificate should be matched again after the handshake as a second check, and a TCP RST can prevent the alert from arriving. D-08 stayed the same.
+
+Round 1 correction (WS-04 review m-3). rustls TLS returns `no_application_protocol` when a client offers incompatible ALPN protocols. A ClientHello without the ALPN extension can proceed with `alpn_protocol() == None`. The WS-10 `Acceptor` selector must reject it explicitly. After the handshake, `alpn_protocol()` must be `Some` and match the chosen configuration. The `d07::tanpa_alpn_ditolak` test demonstrated this. The WS-12 mux notes were recorded in `docs/kontrak/pola-mux.md`.
+
+### Port compatibility by OS (subtasks 4 and 5)
+
+[Port compatibility](kecocokan-port.md) maps each K-3 method and type to macOS, Windows, X11, and Wayland. [Uncertainties](ketidakpastian.md) (KT-1 through KT-12) shows how K-3 covers the possible outcomes and identifies the closing workstreams (WS-20, WS-21, WS-70, WS-71, WS-72, and WS-74). The `[K]`, `[D]`, and `[?]` labels describe API evidence pending hardware verification. Opus decided how to address the following gaps.
+
+- **U-1 accepted.** `pub struct ClipCaps { pub text: bool, pub files: bool }` and the required `ClipboardBackend::caps(&self) -> ClipCaps` supply the `CLIP_TEXT` and `CLIP_FILES` bits in `Hello.caps`. `MemoryClipboard` implements it.
+- **U-2 accepted.** K-3 adds `ForceReason::Overflow`. When the `SyncSender<Captured>` queue stalls past its threshold, the adapter falls back to `Observe`, sends `ForceLocal(Overflow)`, and leaves the source running.
+- **U-3 accepted as documentation.** Items (a) through (o) in the `src/ports.rs` docs cover barriers, the guarantee that the source never emits `MoveTo`, error kind mappings, Wayland behavior for `Suppress`, `warp`, and `any_held`, the blocking behavior of `start` and its worker placement, queue saturation policy, and other details.
+- **`ClipMeta.kind` correction.** `Some(Text { bytes: 0 })` means the text size is unknown without reading the contents, in line with `proto::ClipKind`. `None` means empty or unsupported content.
+- The accepted limitations T-1 through T-18 and their owners are listed in section 5 of the port compatibility document. WS-13 and WS-30 received the engine requirements. Treat a `warp` failure as nonfatal, withhold a target lease from a host in `Suppress`, and on Wayland wait for capture activation when using manual focus or Broadcast. These are engine rules under the existing K-3 contract.
+
+### K-LAPORAN (WS-03 report contract)
+
+The [self-test report contract](laporan-uji-diri.md) records the format and CLI. The following clarifications reflect the behavior of the current reader, `desktop/packaging/selftest.sh`.
+
+- Writers must set `mode` to the value supplied to `--self-test <mode>`, matching `[a-z-]+`. The reader does not validate it.
+- Writers set `version` to `1`. The reader warns about other values.
+- `actions` is a nonempty list. Each action requires a nonempty string `name` and a `status` of `pass`, `fail`, or `skip`. Prefer kebab-case names that are unique within a report. `detail` is optional free text. The reader ignores other fields.
+- `selftest.sh` exits 0 when all actions pass, 1 for any `fail`, 3 for an absent or invalid report, and 4 for `skip` without `fail`, which is inconclusive. It exits 2 for either invalid arguments or failed prerequisites, with the message distinguishing those cases.
+
+## Findings carried into WS-04
+
+| Source | Item | Decision |
 |---|---|---|
-| review-WS-00 M-5 | validasi pengirim | `Message::validate` di encoder (K-2). |
-| review-WS-00 catatan | `ClipMeta.kind` kosong | `Option<ClipKind>` (K-3). |
-| review-WS-00 catatan | attempt/req angka vs string | Tetap angka u64, dikonfirmasi (K-5). |
-| review-WS-00 catatan | argumen `transfer_resolve` | `ResolveAction` (K-4). |
-| laporan-WS-00 | `TransferDone` > 2 MiB | `transfer_done_bounded`, bentuk tetap (K-2). |
-| review-WS-00-ulang-2 n-1 | `StopBroadcast` | Capture hanya `ReturnLocal`; `StopBroadcast` cadangan. |
-| review-WS-00-ulang-2 n-2 | pencocokan chord | Cocok persis + `Chord::matches`. |
-| review-WS-00-ulang-2 n-3 | `ScriptedSource` | Reset tiap `start` + catat `Observe`. |
-| review-WS-00-ulang-2 n-4 | `hexid` | Dinyatakan kontrak beku, tidak dipindah. |
-| review-WS-00-ulang-2 n-5 | `set_chord`/`set_watchdog` di docs | Dicatat di dokumen ini (K-3). |
-| WS-03 | K-LAPORAN | `laporan-uji-diri.md` + klarifikasi di atas. |
+| review-WS-00 M-5 | Sender validation | Add `Message::validate` to the encoding path (K-2). |
+| review-WS-00 note | Empty `ClipMeta.kind` | Use `Option<ClipKind>` (K-3). |
+| review-WS-00 note | Numeric or string `attempt` and `req` | Confirm both remain u64 numbers (K-5). |
+| review-WS-00 note | `transfer_resolve` argument | Use `ResolveAction` (K-4). |
+| laporan-WS-00 | `TransferDone` above 2 MiB | Use `transfer_done_bounded` with the existing wire shape (K-2). |
+| review-WS-00-ulang-2 n-1 | `StopBroadcast` | Capture sends only `ReturnLocal`. Reserve `StopBroadcast`. |
+| review-WS-00-ulang-2 n-2 | Chord matching | Require an exact match and use `Chord::matches`. |
+| review-WS-00-ulang-2 n-3 | `ScriptedSource` | Reset on each `start` and record `Observe`. |
+| review-WS-00-ulang-2 n-4 | `hexid` | Keep it in place as part of the frozen contract. |
+| review-WS-00-ulang-2 n-5 | `set_chord` and `set_watchdog` in docs | Record them in this document (K-3). |
+| WS-03 | K-LAPORAN | Use `laporan-uji-diri.md` and the clarifications above. |
 
-## Perbaikan putaran 1 (review-WS-04.md)
+## Round 1 fixes (review-WS-04.md)
 
-| Butir | Keputusan |
+| Item | Decision |
 |---|---|
-| M-1 model parkir | Ikat-lalu-parkir sesuai D-13/D-06; `set_io_timeout` aditif; tes arah D-13 sebenarnya; asersi `answer_sent < bind_start` dihapus (bagian "Kait"). |
-| M-2 kepemilikan tawaran | Kewajiban pemanggil (pemilik == `peer_device()`, arah, status, sekali pakai atomik, kedaluwarsa, tolak tak dikenal) dicatat di "K-3 tautan" dan `kait.md`; kait acuan diperbaiki + tes. |
-| m-3 ClientHello tanpa ALPN | Ditolak eksplisit oleh pemilih `Acceptor` + asersi ALPN setelah jabat tangan; `rustls-d07.md` dikoreksi; tes `d07::tanpa_alpn_ditolak`. |
-| m-4 tes polling sibuk | `loop_iterations` wajib (panic bila `None`); WS-12 wajib mengekspos penghitung putaran untuk tes (`pola-mux.md`). |
-| m-5 tes kawat | Tes in-module `transport.rs`: opener ganda di kawat dan bukti untuk offer lain ditolak. |
-| n-6 | Tes generasi sesi saat sambung ulang di modul `kait`; `into_nonblocking` satu-satunya pembuat token umur (bagian "K-3 tautan"). |
+| M-1 Parking model | Bind before parking per D-13 and D-06. Add `set_io_timeout`, test the actual D-13 direction, and remove the `answer_sent < bind_start` assertion. See “Hooks”. |
+| M-2 Offer ownership | Record the caller obligations under “K-3 links” and in `kait.md`, covering owner equality with `peer_device()`, direction, state, atomic single use, expiry, and unknown offers. The reference hook was corrected and tested. |
+| m-3 ClientHello without ALPN | The `Acceptor` selector rejects it explicitly. Check ALPN after the handshake. Corrected `rustls-d07.md` and added `d07::tanpa_alpn_ditolak`. |
+| m-4 Busy polling test | Require `loop_iterations` and panic on `None`. WS-12 must expose the iteration count to tests (`pola-mux.md`). |
+| m-5 Wire tests | In-module tests in `transport.rs` reject duplicate openers on the wire and a proof bound to another offer. |
+| n-6 | The `kait` module tests session generation after reconnecting. Only `into_nonblocking` creates the lifetime token. See “K-3 links”. |
 
-## Perbaikan putaran 2 (review-WS-04-ulang-1.md)
+## Round 2 fixes (review-WS-04-ulang-1.md)
 
-| Butir | Keputusan |
+| Item | Decision |
 |---|---|
-| B-1 arah kanal data | Opsi (a), tanpa API baru: dok K-4 `HookCtx::data_dialer` dipertegas, `Some` **jika dan hanya jika** perangkat ini klien TLS koneksi kendali hidup untuk `peer` (D-13; dua pengendali: sisi klien koneksi yang dipertahankan D-06); rute tak tersedia ditandai `DataDialer::open` yang gagal, bukan `None`. Predikat arah = `cx.data_dialer(peer).is_some()` ("sisi ini pembuka untuk `peer`"), bukan `is_controller()`. `kait.md` dikoreksi; kait acuan memakai helper `opens_data`; tes `kait::dua_pengendali_server_tls_menerima_koneksi_data` (C→D dan D→C, D pengendali tetap server TLS kendali; gagal dengan kode lama: `no_dialer` + `reject_direction`) dan `kait::koneksi_data_masuk_di_klien_tls_kendali_ditolak_reject_direction`. **Kewajiban WS-30:** `HookHost::data_dialer` mematuhi semantik ini. |
-| B-2a anggaran 2 detik | SATU tenggat penyiapan 2 detik dari `accept`/`connect` sampai `bind_data_with` selesai (lihat "K-3 tautan"). Transport G-0 sempat me-restart tenggat per frame (terburuk ≈ 4 × 2 detik per sisi); celah itu SUDAH ditutup WS-10 (satu tenggat absolut, tes `transport::tests::{acceptor,dialer}_setup_budget_*`; lihat "K-3 tautan"). Klaim "bind dihitung di dalam 2 s" dihapus. `set_io_timeout` kini menolak koneksi data belum terikat (`InvalidInput`) dan koneksi gagal (`BrokenPipe`); diuji di `transport::tests::set_io_timeout_rejects_zero_and_replaces_the_deadline_per_frame`. |
-| B-2b batas pekerja bind | Pemilik: kait WS-31, bukan slot engine. ≤ 8 bind serentak; penuh → koneksi ditutup, log `bind_full`, tawaran tetap sah. Kalimat "dihitung dalam batas pekerja jabat tangan masuk D-06" dihapus. Kait acuan menerapkan `MAX_BINDS = 8`; **tes `bind_full` kewajiban WS-31**. |
-| m-1 keadilan parkir | Kait acuan: `MAX_PARKED_PER_PEER = 4` + `MAX_PARKED_TOTAL = 16`; `on_peer_gone(peer)` hanya membuang milik peer itu; jawaban menolak men-drop koneksi terparkir `(offer, peer)` (`park_declined_dropped`). **Tes khusus dua perilaku terakhir kewajiban WS-31.** |
-| m-2 kewajiban tak teruji | Tes `kait::dial_early_tenggat_io_penerima_diganti_setelah_terikat` (gagal `WouldBlock` tanpa `set_io_timeout` di sisi penerima-koneksi) dan `kait::parkir_kedaluwarsa_ttl_menutup_koneksi_tanpa_berkas` (TTL 5 s → `park_expired`, tidak ada berkas terbit). |
-| n-1 | `IDLE_MAX_ROUNDS` = 5 (idle terukur 0 putaran); `pola-mux.md` selaras. |
-| n-2 | `start_bind` menstempel job dengan `binding.generation()` yang dipakai; melanjutkan tawaran `Suspended` di sesi baru memperbarui generasi entri (`kait.md` butir 5). |
-| n-3 | Perilaku `set_io_timeout` pada koneksi kendali dan koneksi gagal didokumentasikan (lihat B-2a). |
+| B-1 Data channel direction | Option (a) uses the existing API. K-4 documents that `HookCtx::data_dialer` returns `Some` if and only if this device is the TLS client of a live control connection for `peer` (D-13). With two controllers, use the client side of the connection retained by D-06. A route becoming unavailable is reported through an error from `DataDialer::open`. Use `cx.data_dialer(peer).is_some()` to test whether this side opens data for `peer`. `is_controller()` represents a separate role. Corrected `kait.md` and used `opens_data` in the reference hook. Tests are `kait::dua_pengendali_server_tls_menerima_koneksi_data` and `kait::koneksi_data_masuk_di_klien_tls_kendali_ditolak_reject_direction`. The first covers C→D and D→C while controller D remains the control TLS server. The old code failed with `no_dialer` and `reject_direction`. WS-30 must implement these semantics in `HookHost::data_dialer`. |
+| B-2a 2-second budget | Use one 2-second setup deadline from `accept` or `connect` through `bind_data_with`. G-0 briefly restarted the deadline per frame, allowing up to ≈ 4 × 2 seconds per side. WS-10 closed that gap with an absolute deadline tested by `transport::tests::{acceptor,dialer}_setup_budget_*`. Removed the unsupported claim that binding was already counted in the 2 seconds. `set_io_timeout` returns `InvalidInput` for unbound data connections and `BrokenPipe` for failed ones, covered by `transport::tests::set_io_timeout_rejects_zero_and_replaces_the_deadline_per_frame`. |
+| B-2b Binding worker limit | The WS-31 hook owns `MAX_BINDS = 8`. When the binding capacity is full, close the connection, log `bind_full`, and keep the offer valid. Removed the statement that binding counts toward the D-06 inbound handshake worker limit. WS-31 must test `bind_full`. |
+| m-1 Parking fairness | The reference hook uses `MAX_PARKED_PER_PEER = 4` and `MAX_PARKED_TOTAL = 16`. `on_peer_gone(peer)` drops only that peer's parked connections. A decline drops the parked `(offer, peer)` connection and records `park_declined_dropped`. WS-31 must test the last two behaviors. |
+| m-2 Untested obligations | Added `kait::dial_early_tenggat_io_penerima_diganti_setelah_terikat` (without `set_io_timeout` on the inbound side, the case fails with `WouldBlock`) and `kait::parkir_kedaluwarsa_ttl_menutup_koneksi_tanpa_berkas` (after the 5-second TTL, `park_expired` is recorded and no file is published). |
+| n-1 | Set `IDLE_MAX_ROUNDS` to 5. Measured idle behavior took zero rounds. `pola-mux.md` matches. |
+| n-2 | `start_bind` stamps the job with the active `binding.generation()`. Resuming a `Suspended` offer in a new session updates the entry's generation (`kait.md`, item 5). |
+| n-3 | Documented `set_io_timeout` on control and failed connections. See B-2a. |
 
-## Batas G2→G3 (perubahan aditif K-4/K-5, 2026-11-30)
+## G2 to G3 boundary (additive changes to K-4 and K-5, 2026-11-30)
 
-Dasar: KEPUTUSAN-KONTRAK konduktor 2026-11-30 atas USULAN-KONTRAK WS-52 (a)(b)(c)
-dan WS-16 (`TailscaleView.detail`), KLARIFIKASI `PeerName`, dan ERATA KEWAJIBAN
-WS-53. Semua bidang baru ber-`#[serde(default)]` dan **dihilangkan dari JSON saat
-bernilai bawaan** (`skip_serializing_if`), sehingga semua fixture IPC lama
-byte-identik dan JSON lama terurai ke bawaan. Engine G2 belum mengisinya (selalu
-bawaan); UI tidak boleh menebak nilainya.
+The coordinator's 2026-11-30 contract decision covers the WS-52 (a), (b), and (c) and WS-16 (`TailscaleView.detail`) proposals, clarification of `PeerName`, and the WS-53 obligations erratum. Each new field uses `#[serde(default)]` and `skip_serializing_if` to omit defaults from JSON. The existing IPC fixtures remained byte-identical at this boundary, and old JSON deserializes to defaults. The G2 engine always supplies defaults. The UI must use reported values.
 
-| Bidang (`src/engine/api.rs`) | Tipe / JSON | Bawaan (tidak dikirim) | Pengisi (G3) |
+| Field (`src/engine/api.rs`) | Type or JSON | Default omitted from JSON | Filled by (G3) |
 |---|---|---|---|
-| `PeerName` (struct baru) | `{ "device": <DeviceId hex 64>, "name": <string> }` | - | - |
+| `PeerName` (new struct) | `{ "device": <DeviceId hex 64>, "name": <string> }` | — | — |
 | `TransferView.origin` | `Option<PeerName>` | `None` | WS-31 |
 | `TransferView.relay` | `bool` | `false` | WS-31 |
 | `ClipboardView.origin` | `Option<PeerName>` | `None` | WS-31 |
 | `ClipboardView.recipient` | `Option<PeerName>` | `None` | WS-31 |
-| `FocusState.evicted` | `Vec<DeviceId>`, larik hex 64 (`hexid::id32_vec`); hanya saat `mode = broadcast` | kosong | WS-30 lanjutan / WS-40 |
-| `TailscaleView.detail` | `Option<String>` (mis. `"NeedsLogin"`) | `None` | WS-30 lanjutan / WS-40 |
-| `codes::MANUAL_FULL` | kode `EngineError` `"alamat_manual_penuh"` | - | engine (sudah dipakai WS-30) |
+| `FocusState.evicted` | `Vec<DeviceId>`, array of 64-character hex IDs (`hexid::id32_vec`), only when `mode = broadcast` | Empty | WS-30 follow-up and WS-40 |
+| `TailscaleView.detail` | `Option<String>`, for example `"NeedsLogin"` | `None` | WS-30 follow-up and WS-40 |
+| `codes::MANUAL_FULL` | `EngineError` code `"alamat_manual_penuh"` | — | Engine, already used in WS-30 |
 
-Catatan:
-- `ClipboardView` tidak lagi `Copy` (memuat `String`); bentuk JSON tidak berubah.
-- `PeerName` dibandingkan lewat `device`, bukan `name`. `TransferView.peer` tetap
-  peer koneksi; `origin` = perangkat asal berkas (mis. B pada alur B → hub → C).
-- `evicted` = anggota yang dikeluarkan dari Broadcast yang sedang berjalan
-  (gagal/kedaluwarsa) sementara anggota lain lanjut; dikosongkan saat Broadcast baru.
-- K-5: fixture baru `fixtures/ipc/app_state_g3.json` (varian `app_state` dengan semua
-  bidang di atas terisi) dikunci oleh `snapshot_app_state_g3`; tes
-  `g3_fields_absent_by_default` membuktikan bawaan tidak diserialisasi dan
-  `app_state.json` lama terurai ke bawaan. Fixture ini juga disematkan di
-  `desktop/src/dev_hooks.rs` (`FIXTURES`) dan terbaca harness UI sebagai event
-  `app_state_g3`.
+- `ClipboardView` includes a `String` and no longer implements `Copy`. Its existing JSON representation stayed the same.
+- Compare `PeerName` by `device`. `TransferView.peer` remains the connection peer. `origin` is the device where the files came from, for instance B in B → hub → C.
+- `evicted` lists members removed from an active Broadcast on failure or expiry while other members continue. A new Broadcast clears the list.
+- K-5 added `fixtures/ipc/app_state_g3.json`, a version of `app_state` with all new fields populated, covered by `snapshot_app_state_g3`. `g3_fields_absent_by_default` demonstrates that defaults are not serialized and that the old `app_state.json` deserializes with defaults. The fixture is embedded in `desktop/src/dev_hooks.rs` (`FIXTURES`), and the UI harness reads it as `app_state_g3`.
 
-### Makna `PeerView.addresses` (ERATA WS-53 butir 2)
+### `PeerView.addresses` semantics (WS-53 erratum item 2)
 
-`PeerView.addresses` = `PeerRecord.addresses` = `RouteBook::persisted_addresses`
-(WS-16, `src/routes.rs`), urutan coba, bentuk kanonis `RouteTarget`:
+`PeerView.addresses` equals `PeerRecord.addresses` and `RouteBook::persisted_addresses` (WS-16, `src/routes.rs`). Entries are in attempt order and use the canonical `RouteTarget` format.
 
-- `host:port` kanonis: `1.2.3.4:24832`, `[::1]:24832`, `[fe80::1%4]:24832`,
-  `nama.host:24832` (port wajib; huruf kecil). Entri tanpa awalan = alamat yang
-  dimasukkan pengguna (sumber Manual), paling banyak 8 per peer
-  (`MAX_MANUAL_TARGETS`); alamat ke-9 ditolak dengan `alamat_manual_penuh`, bukan
-  mengusir yang lama.
-- `ble://<id>`: rute Bluetooth (id kandidat BLE buram, sama dengan
-  `CandidateView.ble_id`).
-- `last:<kanonis>`: paling banyak SATU alamat ingatan, yaitu rute terakhir yang
-  berhasil bila bukan Manual (hasil penemuan LAN/Tailscale/BLE). Bukan niat
-  pengguna; tidak dihitung dalam batas 8 Manual dan UI tidak menampilkannya
-  sebagai alamat Manual (hitung `addresses` tanpa awalan `last:`).
+- Canonical `host:port` examples are `1.2.3.4:24832`, `[::1]:24832`, `[fe80::1%4]:24832`, and `nama.host:24832`. A port is required, and hostnames use lowercase. An entry with no prefix is entered by the user (Manual). A peer can have up to eight manual entries (`MAX_MANUAL_TARGETS`). Reject the ninth with `alamat_manual_penuh` and retain the existing entries.
+- `ble://<id>` identifies a Bluetooth route. The opaque BLE candidate ID matches `CandidateView.ble_id`.
+- `last:<canonical>` records at most one remembered address, the latest successful route discovered from LAN, Tailscale, or BLE. It does not count toward the eight manual addresses. Filter entries beginning with `last:` out of `addresses` when displaying or counting manual addresses.
 
-### ERATA K-2: pelanggaran `origin`/`explicit` ditolak, koneksi tidak ditutup (WS-80 Perbaikan 1, C-9)
+### K-2 erratum on `origin` and `explicit` violations (WS-80 Fix 1, C-9)
 
-Plan (aturan otorisasi K-2) menulis: peer yang bukan pengendali tidak boleh mengirim
-`origin` selain dirinya atau `ClipOffer { explicit: true }`; "pelanggaran menutup
-koneksi". Perilaku yang dikirim (dan yang mengikat sampai kontrak `HookCtx` diubah):
+The K-2 authorization rules prohibit a non-controller from claiming an `origin` other than itself and from sending `ClipOffer { explicit: true }`. The plan called for closing the connection on a violation. The shipped behavior below governs until the `HookCtx` contract changes.
 
-- `ClipOffer` dari peer yang bukan `Role::Controller` (termasuk `origin` asing atau
-  `explicit: true`) **ditolak per pesan**: `ClipResult { applied: false }`, staging berkas
-  tawaran itu dibatalkan, clipboard tidak disentuh (`src/clip_sync.rs` `handle_offer`;
-  tes `ordinary_peer_cannot_forge_origin_or_explicit`). `origin` tetap tidak pernah
-  dipakai untuk keputusan kepercayaan.
-- `TransferOffer` dengan `origin.id != peer` dari non-pengendali menghasilkan
-  `Effect::CloseConnection { why: "transfer_origin_spoofed" }`, yang oleh
-  `src/engine/sharing/xfer.rs` diterjemahkan menjadi `EngineEvent::Notice`
-  (`transfer_protocol_violation`); koneksi **tidak** ditutup.
-- Alasan: `HookCtx` (`src/engine/api.rs`, kontrak beku) tidak punya operasi penutup
-  koneksi, dan WS-80 tidak menambah fitur. Menutup koneksi membutuhkan KONTRAK baru
-  (mis. `HookCtx::close(peer, why)`) yang diputuskan konduktor di luar G-6.
-- Dampak: peer tepercaya yang nakal tidak diputus, tetapi tidak bisa menulis clipboard
-  atau memulai transfer atas nama pihak lain. Tercatat di `docs/laporan-akhir.md` bagian 7.
+- Reject a violating `ClipOffer` from a peer outside `Role::Controller` at the message level, including a foreign `origin` or `explicit: true`. Return `ClipResult { applied: false }`, cancel file staging for the offer, and preserve the clipboard. See `handle_offer` in `src/clip_sync.rs` and the `ordinary_peer_cannot_forge_origin_or_explicit` test. `origin` remains excluded from trust decisions.
+- A `TransferOffer` with `origin.id != peer` from a non-controller yields `Effect::CloseConnection { why: "transfer_origin_spoofed" }`. `src/engine/sharing/xfer.rs` translates this to `EngineEvent::Notice` (`transfer_protocol_violation`) and leaves the connection open.
+- The frozen `HookCtx` contract (`src/engine/api.rs`) has no operation to close the connection, and WS-80 did not add features. Connection closure requires a new contract, such as `HookCtx::close(peer, why)`, decided by the coordinator outside G-6.
+- A misbehaving trusted peer stays connected and cannot write the clipboard or start a transfer on another peer's behalf. See section 7 of the [final report](../laporan-akhir.md).
 
-## Konfirmasi perpindahan kendali dan progres clipboard berkas
+## Control handoff confirmation and file clipboard progress
 
-- **K-3.** `CaptureControl::set_mode(Suppress)` mengonfirmasi bahwa backend
-  sudah menahan input lokal dan pointer. `park_cursor` menunggu hasil backend
-  bila perlu penjangkaran tambahan. `suppress_started_at` menandai pengalihan
-  kepemilikan dalam domain jam `Captured::Input.at`. Implementasi dengan nilai
-  bawaan `None` memakai waktu ACK aktor sebagai batas. Engine menerbitkan fokus
-  dan posisi masuk setelah konfirmasi. Kegagalan mengakhiri lease serta
-  memulihkan input lokal.
-- **K-2.** `Caps::CLIP_PREPARE_PROGRESS` memakai bit 11. Pesan Normal
-  `ClipPrepareProgress { offer, entries_seen, bytes_hashed }` ditambahkan pada
-  indeks 25. Engine mengirimnya hanya pada koneksi yang menegosiasikan bit itu.
-  Progres harus maju pada reservasi, kaki, dan generasi yang cocok. Kaki lama
-  tetap menerima format yang sama dan dapat mencapai tenggat persiapan bila
-  manifest belum muncul.
-- **Bukti kompatibilitas.** `ws4_k2_wire_legacy_and_progress` mengunci byte
-  pesan lama serta prioritas progres. Pengujian Sharing/Xfer mencakup relay
-  dengan kombinasi kemampuan peer lama dan baru. `engine_sharing` menguji
-  ketiga topologi dengan retry, timeout, dan penerbitan cache terverifikasi.
+- **K-3.** `CaptureControl::set_mode(Suppress)` confirms the backend suppressed local input and the pointer. `park_cursor` waits for the backend result when additional anchoring is needed. `suppress_started_at` marks the ownership handoff in the clock domain of `Captured::Input.at`. Implementations that return the default `None` use the actor's acknowledgment time as the boundary. The engine publishes focus and the entry position after confirmation. Failure ends the lease and restores local input.
+- **K-2.** `Caps::CLIP_PREPARE_PROGRESS` uses bit 11. The Normal-priority message `ClipPrepareProgress { offer, entries_seen, bytes_hashed }` was added at index 25. The engine sends it only over connections that negotiated the bit. Progress must advance for the matching reservation, leg, and generation. Older legs retain the existing wire format and can reach the preparation deadline if the manifest is still missing.
+- **Compatibility evidence.** `ws4_k2_wire_legacy_and_progress` pins existing message bytes and the progress priority. Sharing and Xfer tests cover relays with mixed old and new peer capabilities. `engine_sharing` covers all three topologies with retries, timeouts, and publication of verified cached files.

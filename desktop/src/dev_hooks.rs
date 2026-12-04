@@ -45,7 +45,7 @@ fn parse_bool(name: &str, value: &str) -> Result<bool, String> {
     match value {
         "1" => Ok(true),
         "0" => Ok(false),
-        _ => Err(format!("{name} harus 1 atau 0 (diterima \"{value}\")")),
+        _ => Err(format!("{name} must be 0 or 1 (received \"{value}\")")),
     }
 }
 
@@ -57,7 +57,7 @@ fn parse_choice<T: Copy>(name: &str, value: &str, options: &[(&str, T)]) -> Resu
         .ok_or_else(|| {
             let allowed: Vec<_> = options.iter().map(|(k, _)| *k).collect();
             format!(
-                "{name} harus salah satu dari {} (diterima \"{value}\")",
+                "{name} must be one of {} (received \"{value}\")",
                 allowed.join("|")
             )
         })
@@ -65,7 +65,7 @@ fn parse_choice<T: Copy>(name: &str, value: &str, options: &[(&str, T)]) -> Resu
 
 impl DevHooksEnv {
     /// Mengurai pasangan (nama, nilai); hanya `TETITUTS_*` yang dikenal yang dibaca.
-    /// Nilai tidak sah, atau kait yang membutuhkan variabel pendamping, = galat jelas.
+    /// Report invalid values and missing companion variables for enabled hooks.
     pub fn from_pairs<I, K, V>(pairs: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = (K, V)>,
@@ -105,7 +105,7 @@ impl DevHooksEnv {
                         Ok(n) if n > 0 => Some(n),
                         _ => {
                             return Err(format!(
-                                "{key} harus bilangan bulat > 0 (diterima \"{value}\")"
+                                "{key} must be a positive integer (received \"{value}\")"
                             ))
                         }
                     }
@@ -126,10 +126,10 @@ impl DevHooksEnv {
             }
         }
         if hooks.sink == Some(Sink::Record) && hooks.record_path.is_none() {
-            return Err("TETITUTS_SINK=record membutuhkan TETITUTS_RECORD_PATH".into());
+            return Err("TETITUTS_SINK=record requires TETITUTS_RECORD_PATH".into());
         }
         if hooks.source == Some(SourceKind::Script) && hooks.script_path.is_none() {
-            return Err("TETITUTS_SOURCE=script membutuhkan TETITUTS_SCRIPT_PATH".into());
+            return Err("TETITUTS_SOURCE=script requires TETITUTS_SCRIPT_PATH".into());
         }
         Ok(hooks)
     }
@@ -298,7 +298,7 @@ pub fn fixtures_value() -> Result<Value, String> {
         }
     }
     Ok(
-        json!({ "state": state.ok_or("fixture app_state.json hilang")?, "events": Value::Object(events) }),
+        json!({ "state": state.ok_or("Missing app_state.json fixture")?, "events": Value::Object(events) }),
     )
 }
 
@@ -387,7 +387,7 @@ pub fn parse_script(text: &str) -> Result<Vec<Input>, String> {
         if line.is_empty() {
             continue;
         }
-        let bad = || format!("skrip baris {}: format tidak dikenal", n + 1);
+        let bad = || format!("Script line {}: unrecognized format", n + 1);
         let words: Vec<&str> = line.split_whitespace().collect();
         let num = |s: &str| s.parse::<i32>().map_err(|_| bad());
         events.push(match words[..] {
@@ -425,7 +425,7 @@ fn seeded_clipboard(seed: Option<&Path>) -> Result<MemoryClipboard, String> {
         return Ok(MemoryClipboard::new());
     };
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("TETITUTS_CLIPBOARD_SEED tidak terbaca ({:?})", e.kind()))?;
+        .map_err(|e| format!("Could not read TETITUTS_CLIPBOARD_SEED ({:?})", e.kind()))?;
     let files: Vec<PathBuf> = text.lines().map(PathBuf::from).collect();
     Ok(
         if !files.is_empty() && files.iter().all(|f| f.is_absolute() && f.exists()) {
@@ -447,7 +447,7 @@ pub fn install(
     cfg.hooks.latency_log = hooks.latency_log.clone();
     cfg.hooks.capture_max_secs = hooks.capture_max_secs;
     if hooks.sink == Some(Sink::Record) {
-        let path = hooks.record_path.as_ref().ok_or("RECORD_PATH hilang")?;
+        let path = hooks.record_path.as_ref().ok_or("Missing RECORD_PATH")?;
         let file =
             File::create(path).map_err(|e| format!("TETITUTS_RECORD_PATH: {:?}", e.kind()))?;
         adapters.sink = Box::new(Recorder {
@@ -463,9 +463,9 @@ pub fn install(
     if hooks.source != Some(SourceKind::Script) {
         return Ok(None);
     }
-    let path = hooks.script_path.as_ref().ok_or("SCRIPT_PATH hilang")?;
+    let path = hooks.script_path.as_ref().ok_or("Missing SCRIPT_PATH")?;
     let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("TETITUTS_SCRIPT_PATH tidak terbaca ({:?})", e.kind()))?;
+        .map_err(|e| format!("Could not read TETITUTS_SCRIPT_PATH ({:?})", e.kind()))?;
     let script = parse_script(&text)?;
     let (source, handle) = ScriptedSource::pair(
         SourceCaps {
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(events.len(), 4);
         assert!(matches!(events[0], Input::Down(Control::Key(4))));
         assert!(matches!(events[2], Input::Motion { dx: 3, dy: -2 }));
-        assert!(parse_script("press key 4").unwrap_err().contains("baris 1"));
+        assert!(parse_script("press key 4").unwrap_err().contains("line 1"));
         assert!(parse_script("down key 99999").is_err());
     }
 

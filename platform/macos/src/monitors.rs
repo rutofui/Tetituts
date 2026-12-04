@@ -84,7 +84,7 @@ fn active_displays() -> io::Result<Vec<u32>> {
     let err = unsafe { CGGetActiveDisplayList(0, std::ptr::null_mut(), &mut count) };
     if err != 0 {
         return Err(io::Error::other(format!(
-            "CGGetActiveDisplayList gagal (kode {err})"
+            "CGGetActiveDisplayList failed (code {err})"
         )));
     }
     let cap = count as usize + 8;
@@ -94,7 +94,7 @@ fn active_displays() -> io::Result<Vec<u32>> {
     let err = unsafe { CGGetActiveDisplayList(cap as u32, ids.as_mut_ptr(), &mut got) };
     if err != 0 {
         return Err(io::Error::other(format!(
-            "CGGetActiveDisplayList gagal (kode {err})"
+            "CGGetActiveDisplayList failed (code {err})"
         )));
     }
     ids.truncate(got as usize);

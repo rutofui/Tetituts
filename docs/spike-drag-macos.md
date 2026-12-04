@@ -1,66 +1,66 @@
-# Spike drag native macOS (WS-75)
+# macOS native drag-and-drop spike (WS-75)
 
-Dokumen hasil spike WS-75 (butir L-18). Ringkas dan jujur: yang tertulis `lulus` hanya yang dibuktikan perintah tanpa izin; semua perilaku drag nyata `terblokir-manusia`. Kode spike BUKAN port produk; port drag hanya berupa usulan (bagian 6).
+This record covers the WS-75 spike for L-18. Passing results below come from commands that ran without special permissions. All real drag behavior still requires manual testing. The spike is a test probe. Section 6 contains the proposed product interface.
 
-## 1. Ringkasan dan keputusan
+## 1. Summary and decision
 
-**Keputusan tercatat sekarang: BERHENTI (bawaan; H-4 belum dilakukan).** Plan WS-75 sub-tugas 6: "Tanpa H-4 keputusannya 'berhenti' secara bawaan."
+**Recorded decision: stop by default while H-4 is pending.** WS-75 subtask 6 defaults to stopping without H-4 evidence.
 
-| Butir | Status |
+| Item | Status |
 |---|---|
-| L-18 (keputusan spike drag) | `terblokir-manusia (H-4)`; H-4 juga butuh H-1a dan H-1b |
-| H-1a (identitas signing), H-1b (izin Accessibility/Input Monitoring) | belum dilakukan |
-| H-4 (10 percobaan per langkah) | belum dilakukan |
-| Probe dijalankan dalam mode GUI | belum pernah |
+| L-18, drag-and-drop spike decision | Awaiting H-4, which also requires H-1a and H-1b |
+| H-1a signing identity and H-1b Accessibility and Input Monitoring permissions | Pending |
+| H-4, 10 trials per step | Pending |
+| GUI probe execution | Pending |
 
-**Syarat berubah ke "lanjut":** kelima kriteria terima plan terpenuhi pada hasil H-4 (bagian 8): (1) daftar berkas terbaca >= 9 dari 10; (2) drag native berakhir dengan berkas di subfolder pilihan; (3) langkah 3 (gesture seluruhnya dari injektor) berhasil >= 9 dari 10; (4) Escape membatalkan tanpa sisa; (5) sumber tetap utuh. Kurang satu saja = tetap berhenti.
+Proceed only if H-4 meets all five criteria in section 8. The file list must be readable at least 9 times out of 10, the native drag must deliver the file to the chosen subfolder, the fully injected gesture must pass at least 9 times out of 10, Escape must cancel without remnants, and source files must remain intact.
 
-**Dampak keputusan "berhenti"** (menurut plan dan `docs/gerbang/GF-DRAG.md`):
-- WS-76 (drag Mac ke Mac, bersyarat pada WS-75 "lanjut") tidak dijalankan; port drag tidak ditambahkan penjaga kontrak di batas G-4/G-5.
-- Arah `X-DRAG-macos-macos` berstatus `belum dikerjakan` (kerangka `platform/macos/src/drag.rs` tetap `Unsupported`).
-- Q-9(a) (tulis kode Windows/X11 di G-5) diperlakukan sebagai Q-9(b); WS-79 tertunda dan memulai dengan spike dan usulan port sendiri.
-- Syarat rilis Q-10(b) (minimal satu arah drag lintas OS `lulus`) tidak dapat dipenuhi sampai WS-79 menghasilkan kode; itu keadaan yang dicatat, bukan kegagalan gerbang.
-- Spike satu Mac ini bukan bukti GF-DRAG (GF-DRAG: "spike satu Mac (WS-75, L-18) bukan bukti GF-DRAG"). Zona drop tetap jalur sementara.
+Under the current decision and [GF-DRAG](gerbang/GF-DRAG.md):
 
-## 2. Lingkungan
+- WS-76, which implements Mac-to-Mac drag, remains conditional on WS-75. The contract maintainer does not add a drag port at the G-4/G-5 boundary.
+- `X-DRAG-macos-macos` remains `not-implemented`. The skeleton in `platform/macos/src/drag.rs` still returns `Unsupported`.
+- Q-9(a), writing Windows and X11 drag code in G-5, follows Q-9(b) instead. WS-79 is deferred and will start with its own spike and port proposal.
+- Q-10(b), which requires at least one passing cross-OS drag direction, cannot be reached before WS-79 produces code. The record therefore shows an unmet prerequisite rather than a completed gate result.
+- The one-Mac WS-75 L-18 spike does not satisfy GF-DRAG. The drop zone remains the interim way to send files.
 
-| Butir | Nilai |
+## 2. Environment
+
+| Item | Value |
 |---|---|
-| macOS host (tempat kode dibangun dan diuji) | 27.3 (build 26C5047e) |
-| Perangkat/versi macOS untuk H-4 | belum ada (isi saat H-4: versi, build, Finder) |
-| Identitas signing | belum dibuat (H-1a). Nama yang dipakai skrip: "Tetituts Local Dev" |
-| Bundel | `~/Applications/Tetituts-dev/Tetituts.app` (atau `$TETITUTS_DEV_HOME`), pengenal `local.tetituts.desktop`; executable probe tampil sebagai `Contents/MacOS/tetituts-desktop` (README packaging) |
-| Peluncuran | wajib lewat `open -n -W` (bukan menjalankan biner dalam bundel dari terminal; izin akan diatribusikan ke terminal) |
+| macOS host for build and tests | 27.3 (build 26C5047e) |
+| H-4 device and macOS version | Pending. Record the OS version, build, and Finder version when testing. |
+| Signing identity | H-1a pending. The scripts use “Tetituts Local Dev”. |
+| Bundle | `~/Applications/Tetituts-dev/Tetituts.app` or `$TETITUTS_DEV_HOME`, bundle ID `local.tetituts.desktop`. The probe executable is installed as `Contents/MacOS/tetituts-desktop`. |
+| Launch | Use `open -n -W`. Direct execution from Terminal attributes permissions to Terminal. |
 
-Manifest `platform/macos/Cargo.toml` (hanya fitur, tanpa crate baru): `objc2-foundation` + `NSGeometry`; `objc2-app-kit` + `NSDragging`, `NSDraggingItem`, `NSDraggingSession`, `NSFilePromiseProvider`, `NSFilePromiseReceiver`. `platform/macos/Cargo.lock` tidak berubah, jadi graf dependensi sama. `desktop/Cargo.lock`: tidak disentuh; konduktor memeriksa saat integrasi apakah perlu relock (diperkirakan tidak).
+In `platform/macos/Cargo.toml`, the spike adds features to existing crates: `NSGeometry` in `objc2-foundation`, and `NSDragging`, `NSDraggingItem`, `NSDraggingSession`, `NSFilePromiseProvider`, and `NSFilePromiseReceiver` in `objc2-app-kit`. The dependency graph and `platform/macos/Cargo.lock` stayed the same. The spike left `desktop/Cargo.lock` alone, with the integration owner to check whether it needed to be regenerated.
 
-## 3. Status per kemampuan
+## 3. Status by capability
 
-Dua kolom: status kode, dan status uji menurut taksonomi plan (`lulus` / `gagal` / `terblokir-manusia (H-n)` / `belum dikerjakan`).
-
-| Kemampuan | Status kode | Status uji |
+| Capability | Implementation | Test status |
 |---|---|---|
-| Logika murni: laporan K-LAPORAN (JSON + kode keluar), tulis atomik, `names_match`, `verify_delivery` (berkas ada, isi sama, di SUBFOLDER root), `source_intact`, `quartz_to_norm` (galat <= 1 px), `cocoa_to_quartz`, `motion_steps`, putusan Escape `judge_cancel` (cancel manusia: lulus hanya bila tombol kiri masih ditekan saat callback akhir sesi dan Escape tercatat; `inject-cancel`: urutan cap waktu pekerja plus syarat tombol-masih-ditekan yang sama), dan aturan putusan per percobaan per mode `judge_trial` (fungsi murni) | ada, teruji unit | `lulus` (tes unit `drag::tests` dan tes example, tanpa izin); HANYA masukan buatan tes, bukan bukti perilaku GUI, Escape nyata, atau callback AppKit |
-| Validasi parser probe (`--timeout`, `--watchdog`, `--name-prefix`; `abort-mid` menolak `--timeout` < `--watchdog` + 10 s) | ada, teruji | `lulus` (tes example `drag_probe`, tanpa izin) |
-| Pembaca daftar berkas pada pasteboard BERNAMA unik (tipe `public.file-url`, `changeCount` tidak berubah oleh pembacaan, pasteboard kosong = tanpa berkas) | ada, teruji | `lulus`, cakupan HANYA pasteboard bernama buatan tes, bukan pasteboard drag |
-| Langkah 1: baca pasteboard drag (`NSPasteboardNameDrag`) saat drag Finder berlangsung, tanpa mengganggu drag | terkompilasi, belum dijalankan (mode `read`) | `terblokir-manusia (H-4)` |
-| Langkah 2: file promise dari jendela bantu ke subfolder Finder | terkompilasi, belum dijalankan (mode `promise`) | `terblokir-manusia (H-4)` |
-| Langkah 3: drag dimulai, digerakkan, dijatuhkan seluruhnya oleh injektor WS-20 (tujuan zona drop sendiri, lalu Finder) | terkompilasi, belum dijalankan (mode `inject`; Finder = `inject-finder` di skrip) | `terblokir-manusia (H-1a, H-1b, H-4)` |
-| Escape oleh manusia membatalkan | terkompilasi, belum dijalankan (mode `cancel`) | `terblokir-manusia (H-4)` |
-| Escape injeksi membatalkan | terkompilasi, belum dijalankan (mode `inject-cancel`) | `terblokir-manusia (H-1a, H-1b, H-4)` |
-| Injektor berhenti di tengah gesture (tombol dilepas watchdog) | terkompilasi, belum dijalankan (mode `abort-mid`) | `terblokir-manusia (H-1a, H-1b, H-4)` |
-| Sumber utuh (tidak diubah/dipindah/dihapus) | pemeriksa `source_intact` teruji; pemanggilan di probe belum dijalankan | pemeriksa: `lulus`; keadaan nyata saat drag: `terblokir-manusia (H-4)` |
-| Port drag produk | tidak ada (`Drag::new()` tetap `Unsupported`; tes `skeleton_is_unsupported` tetap) | `belum dikerjakan` |
+| K-LAPORAN JSON and exit codes, atomic write, `names_match`, `verify_delivery` (file exists, contents match, and it is under a subfolder of the root), `source_intact`, `quartz_to_norm` (≤1 px error), `cocoa_to_quartz`, `motion_steps`, `judge_cancel` (held left button and recorded Escape, with the worker timestamp also used for injected Escape), and mode-specific `judge_trial` | Implemented and unit tested | Passed `drag::tests` and example tests without special permissions. Synthetic inputs establish the pure logic. GUI behavior, physical Escape, and AppKit callbacks are outside that evidence. |
+| Probe parser for `--timeout`, `--watchdog`, and `--name-prefix`, including rejecting `abort-mid` when `--timeout` is less than `--watchdog` plus 10 s | Implemented | Passed `drag_probe` example tests without special permissions. |
+| Read a unique named pasteboard for `public.file-url`, leave `changeCount` unchanged on read, and report no files for an empty pasteboard | Implemented | Passed with a test-created named pasteboard. |
+| Step 1 reads `NSPasteboardNameDrag` during a Finder drag, without disrupting it | `read` compiles | Awaiting H-4 |
+| Step 2 delivers a file promise from the helper window to a Finder subfolder | `promise` compiles | Awaiting H-4 |
+| Step 3 starts, moves, and drops a drag entirely through the WS-20 injector, first into its own drop zone, then into Finder | `inject` compiles (`inject-finder` is the script label for Finder) | Awaiting H-1a, H-1b, and H-4 |
+| Physical Escape cancels | `cancel` compiles | Awaiting H-4 |
+| Injected Escape cancels | `inject-cancel` compiles | Awaiting H-1a, H-1b, and H-4 |
+| The injector stops mid-gesture and the watchdog releases the button | `abort-mid` compiles | Awaiting H-1a, H-1b, and H-4 |
+| The source stays unmodified, in place, and undeleted | `source_intact` is tested. Its use during a live drag is unverified. | Verifier passed. Live behavior awaits H-4. |
+| Product drag port | `Drag::new()` remains `Unsupported` and `skeleton_is_unsupported` still applies | Not implemented |
 
-Bukti tanpa izin (dijalankan Opus lewat `jalankan-aman.sh` di macOS 27.3):
-- `cargo build --locked --manifest-path platform/macos/Cargo.toml --example drag_probe`: lulus.
-- `cargo test --locked --manifest-path platform/macos/Cargo.toml --lib drag -- --test-threads=1`: 15 lulus pada putaran awal (12 `drag::tests` + 3 tes input yang namanya memuat "drag"); jumlah tes bertambah pada perbaikan putaran 1 (tes `judge_cancel` dan `judge_trial` per mode), setelah perbaikan putaran 1: `--lib drag` 15 lulus, `--example drag_probe` 14 lulus (8 `judge_trial_*`, jalur sinyal tiruan, mask sinyal); uji mutasi pada salinan: 13/13 mutan terbunuh (rincian di laporan WS-75). Tes pasteboard bernama mencetak `sandbox_extension_consume failed: 1 (Operation not permitted)` ke stderr; dicatat, tidak menggagalkan.
-- `cargo test --locked ... --example drag_probe`: 4 lulus (Opus; parser argumen). Seluruh `--lib`: 141/141 (Sonnet-A); clippy `-D warnings` dan `cargo fmt --check` bersih. `Cargo.toml`/`Cargo.lock` tidak berubah lagi sesudah perbaikan putaran 1.
-- Semua itu membuktikan logika murni dan jalur baca pasteboard bernama. TIDAK membuktikan satu pun perilaku drag nyata.
+Opus ran the following checks through `jalankan-aman.sh` on macOS 27.3 without special permissions.
 
-## 4. Desain probe
+- `cargo build --locked --manifest-path platform/macos/Cargo.toml --example drag_probe` passed.
+- `cargo test --locked --manifest-path platform/macos/Cargo.toml --lib drag -- --test-threads=1` passed 15 tests initially, 12 in `drag::tests` and 3 input tests with “drag” in the name. The first fix round added `judge_cancel` and per-mode `judge_trial` coverage. After that round, `--lib drag` passed 15 and `--example drag_probe` passed 14, including eight `judge_trial_*` tests, a simulated signal path, and signal masking. Mutation testing on a copy caught 13 of 13 mutations (WS-75 report). The named pasteboard test logged `sandbox_extension_consume failed: 1 (Operation not permitted)` on stderr and passed.
+- The initial `cargo test --locked ... --example drag_probe` passed four parser tests (Opus). The full `--lib` run passed 141 of 141 (Sonnet-A). Clippy with `-D warnings` and `cargo fmt --check` passed. The manifest and lock file had no further changes after the first fix round.
+- This evidence covers pure logic and reading test data from a named pasteboard. Actual drag behavior still awaits H-4.
 
-Berkas: `platform/macos/examples/drag_probe.rs` (probe), `platform/macos/src/drag.rs` (bantuan: `DragSourceView`, `DropZoneView`, `Report`, fungsi murni), `platform/macos/examples/drag_probe_h4.sh` (skrip manusia).
+## 4. Probe design
+
+The executable is [drag_probe.rs](../platform/macos/examples/drag_probe.rs). [drag.rs](../platform/macos/src/drag.rs) contains `DragSourceView`, `DropZoneView`, `Report`, and the pure helpers. [drag_probe_h4.sh](../platform/macos/examples/drag_probe_h4.sh) runs the manual sequence.
 
 ### CLI
 
@@ -70,98 +70,103 @@ drag_probe [--self-test] <mode> [--trials N=10] [--report f] [--timeout s] [--ex
            [--name-prefix p] | --help
 ```
 
-Batas nilai (kode): `--trials` 1..100; `--timeout` 1..600 detik (bawaan 60 untuk mode manusia, 20 untuk `inject` dan `inject-cancel`); `--watchdog` 0.5..30. Bawaan `--report` = `<workdir>/<mode>.json`. `--name-prefix` mengganti awalan nama aksi (bawaan = nama mode).
+Use 1–100 trials, a timeout of 1–600 seconds, and a watchdog of 0.5–30 seconds. The default timeout is 60 seconds for manual modes and 20 for `inject` and `inject-cancel`. The default report is `<workdir>/<mode>.json`. `--name-prefix` overrides the mode name in action names. For `abort-mid`, an explicit timeout must be at least watchdog + 10 seconds or parsing exits with 2. With no explicit timeout, use max(20, watchdog + 20) seconds (23 seconds at watchdog 3, or 50 at watchdog 30).
 
-Aturan timeout `abort-mid`: `--timeout` eksplisit harus >= `--watchdog` + 10 s, kalau tidak parser menolak (keluar 2). Tanpa `--timeout`, bawaan = max(20, watchdog + 20) detik (watchdog 3 -> 23 s; watchdog 30 -> 50 s).
-
-| Mode | Langkah plan | Perilaku dan kriteria pass satu percobaan |
+| Mode | Plan step | Trial and passing criteria |
 |---|---|---|
-| `read` | 1 | Manusia menyeret berkas dari Finder (tahan klik kiri). Pass bila saat tombol kiri ditahan (`NSEvent.pressedMouseButtons`) `changeCount` pasteboard drag berubah dan URL berkas terbaca (cocok `--expect` bila ada, semua ada di disk). Fail bila batas waktu; detail memuat tipe pasteboard terakhir. |
-| `promise` | 2 | Manusia menyeret jendela biru ke folder Finder. Pass bila sesi berakhir dengan operasi != 0, promise ditulis, isi sama, sumber utuh, dan (dengan `--dest-root`) jalurnya di subfolder root. |
-| `inject` | 3 | Thread pekerja memakai `inject::Sink` WS-20: `MoveTo` ke pusat jendela sumber, `Down(Button 1)`, `Motion` <= 10 px tiap 12 ms ke tujuan, gerak 1 px bolak-balik (8 kali), `Up`. Tujuan: `--drop self` (bawaan; zona hijau di proses sama, promise diterima `NSFilePromiseReceiver` ke `tNN/dest/sub-pilihan`), `--drop cursor` (kursor diambil sekali setelah hitung mundur 8 detik; untuk Finder), `--drop x,y` (koordinat Quartz). Pass = kriteria `promise` + zona drop menerima tanpa galat + tombol tidak tersangkut. |
-| `cancel` | 5 | Manusia menyeret, menahan, Manusia menekan Escape SAMBIL TETAP MENAHAN klik kiri, menunggu drag batal/slide-back selesai, baru melepas. Pass = kriteria Escape di bawah + operasi 0, promise tidak pernah diminta/ditulis, sumber utuh. |
-| `inject-cancel` | 5 | Seperti `inject` sampai gerak ke titik tengah (masih di jendela sumber), tunggu sesi mulai, Escape (HID 0x29) diinjeksi dan ditahan 120 ms; tombol DITAHAN sampai sesi berakhir (maks 1,5 s) + 300 ms, baru dilepas. Kriteria: urutan cap waktu pekerja + syarat tombol-masih-ditekan yang sama (bawah). |
-| `abort-mid` | 5 | Gerak ke titik tengah, tunggu sesi mulai, injektor berhenti `--watchdog` detik tanpa event, lalu `release_all`. Pass = sesi berakhir, tak ada berkas jatuh, tombol tidak tersangkut. Detail mencatat apakah sesi berakhir sendiri selama tahan dan jumlah `moved`. |
+| `read` | 1 | Drag files from Finder with the left button held. Pass if the drag pasteboard's `changeCount` changes while `NSEvent.pressedMouseButtons` shows the button down, the probe reads the file URLs, they match `--expect` if supplied, and each is on disk. On timeout, the report includes the final pasteboard types. |
+| `promise` | 2 | Drag the blue window to a Finder folder. Pass if the session ends with a nonzero operation, the promise is written, its contents match, the source remains intact, and the file is in a subfolder of `--dest-root` if specified. |
+| `inject` | 3 | The worker uses WS-20 `inject::Sink` to `MoveTo` the source center, send `Down(Button 1)`, move ≤10 px every 12 ms toward the destination, oscillate by 1 px eight times, and send `Up`. The default `--drop self` uses the green in-process drop zone, where `NSFilePromiseReceiver` writes under `tNN/dest/sub-pilihan`. For Finder, `--drop cursor` captures the point after an eight-second countdown. `--drop x,y` takes Quartz coordinates. Pass if the `promise` criteria, delivery without drop-zone error, and no stuck button are all satisfied. |
+| `cancel` | 5 | Drag manually, hold the left button while pressing Escape, let cancellation and slide-back finish, then release. Pass requires the Escape criteria below, operation 0, no promise requested or written, and an intact source. |
+| `inject-cancel` | 5 | Move to the midpoint as in `inject`, still within the source window, and wait for the session to start. Inject Escape (HID 0x29) for 120 ms. Keep the button down until the session ends (up to 1.5 s) plus 300 ms, then release. Check the worker timestamp and the same held-button criteria below. |
+| `abort-mid` | 5 | Move to the midpoint, wait for the session, and pause the injector for `--watchdog` seconds with no events. Then call `release_all`. Pass if the session ends without file delivery or a stuck button. The report records whether the session ended during the hold and the `moved` count. |
 
-**Kriteria lulus Escape (`cancel`, `inject-cancel`).** Keadaan diambil TEPAT di dalam callback `draggingSession:endedAtPoint:operation:` (dicatat di `SourceLog`: `NSEvent.pressedMouseButtons` dan keadaan tombol Escape saat callback), bukan hanya dari cuplikan timer 20 ms; urutan callback terhadap animasi slide-back belum terbukti, dan aturan ini MENGANDALKAN callback dipanggil sebelum tombol dilepas (belum terbukti; bila AppKit menunda callback sampai mouseUp, lihat aturan `inkonklusif` di 7.8). Aturan:
-- `cancel` (manusia): LULUS hanya bila tombol kiri MASIH ditekan saat callback DAN Escape tercatat (cuplikan 20 ms sebelum sesi berakhir ATAU keadaan tombol Escape saat callback), plus operasi 0, tanpa promise tertulis, sumber utuh. Tidak bergantung pada urutan animasi slide-back. Melepas klik dulu (tombol tak ditekan saat callback) = fail, sekalipun operasi 0.
-- `inject-cancel`: cap waktu Escape dari pekerja (dicatat tepat sebelum `Down` Escape; harus <= saat sesi berakhir, batas sama dihitung sebelum) + syarat tombol-masih-ditekan saat callback yang sama, plus operasi 0, tanpa promise, sumber utuh. Kedua mode dievaluasi `drag::judge_cancel(esc, esc_at_end, buttons_at_end, ended)`; waktu pelepasan tombol tidak dipakai lagi.
-- Detail memuat keadaan saat akhir, mis. "tombol_saat_akhir=Some(1), escape_saat_akhir=Some(true), escape_dicuplik=sebelum/saat akhir".
-- Aturan putusan per percobaan (operasi, berkas tertulis atau tidak, `verify_delivery`, sumber utuh, tombol tertahan, galat gesture) kini berada di fungsi murni `judge_trial` yang dites per mode. Itu "teruji unit" (masukan buatan), BUKAN bukti perilaku GUI.
-- Keterbatasan: cuplikan 20 ms dapat melewatkan ketukan Escape sangat singkat (ditutup sebagian oleh pembacaan keadaan Escape di callback; tahan Escape ±0,5 s); tidak terbukti apakah `CGEventSourceKeyState` mencerminkan Escape injeksi HID (injeksi memakai cap pekerja); tidak terbukti bahwa `pressedMouseButtons` di callback mencerminkan tombol sebenarnya pada semua versi macOS.
+**Escape checks.** `SourceLog` samples `NSEvent.pressedMouseButtons` and Escape state inside `draggingSession:endedAtPoint:operation:`, in addition to the 20 ms timer sample. The ordering of the callback and the slide-back animation is unverified. The check relies on AppKit calling back before mouse-up. If AppKit delays until mouse-up, apply the inconclusive rule in section 7.8.
 
-**Koordinat.** Konversi Cocoa↔Quartz memakai layar primer (`NSScreen.screens[0]`) sebagai acuan tinggi, bukan `mainScreen` (layar jendela key), sesuai asal koordinat keduanya.
+- In manual `cancel`, the left button must still be held during the callback, and Escape must appear in a 20 ms sample no later than session end or in the callback's key state. The operation must be 0, no promise may be written, and the source must remain intact. If the button was already released, the trial fails even when the operation is 0.
+- In `inject-cancel`, the timestamp taken immediately before Escape Down must be at or before session end. The button must still be held in the callback, the operation must be 0, no promise may be written, and the source must remain intact. Both modes call `drag::judge_cancel(esc, esc_at_end, buttons_at_end, ended)`. The button-release timestamp is no longer an input to this decision.
+- The report includes state such as `buttons_at_end=Some(1), escape_at_end=Some(true), escape_sampled=before or at session end`.
+- The pure `judge_trial` checks the operation, written files, `verify_delivery`, source integrity, held buttons, and gesture errors. Tests cover each mode with synthetic input. They do not verify how GUI callbacks arrive.
+- A 20 ms sample can miss a very short Escape tap. Sampling in the callback partly compensates. Hold Escape for about 0.5 s in the manual trial. It is unverified whether `CGEventSourceKeyState` reflects injected HID Escape (the injected test uses the worker timestamp) or whether the callback's `pressedMouseButtons` reflects actual button state in all macOS versions.
 
-**Gesture yang dihentikan di tengah.** Bila gesture `inject` terhenti sebelum tujuan (batas waktu, galat, atau panic di thread gesture yang ditangkap `catch_unwind`), injektor lebih dulu membatalkan drag (Escape atau kembali ke jendela sumber) baru melepas tombol, agar promise tidak jatuh di Desktop atau jendela lain; percobaan tetap dicatat fail. Pada SIGTERM/SIGINT/SIGHUP tombol dilepas di posisi saat itu tanpa Escape (`release_all` dari thread sinyal; injektor menolak event baru setelah `SHUTDOWN`), lalu proses langsung keluar. Promise tidak dapat ditulis karena sumbernya sudah mati. (Perilaku kode, belum dijalankan.)
+**Coordinates.** Cocoa-to-Quartz conversion uses the height of the primary display (`NSScreen.screens[0]`). The key window's `mainScreen` may have a different origin.
 
-`inject-finder` BUKAN mode probe; itu label skrip H-4 untuk `inject --name-prefix inject-finder --drop cursor --dest-root <folder>`. Laporannya `inject-finder.json`, bidang `mode` di dalamnya `inject`, aksinya bernama `inject-finder-NN`; aksi `inject-NN` hanya dari run `--drop self`.
+**Interrupted gestures.** If timeout, an error, or a panic caught with `catch_unwind` stops `inject` before the destination, the injector cancels with Escape or returns to the source window before releasing. This prevents a promise from landing on the desktop or in another window, and the trial fails. On SIGTERM, SIGINT, or SIGHUP, the signal thread instead calls `release_all` at the current location with no Escape, rejects further injection after `SHUTDOWN`, and exits immediately. The source can no longer write the promise once the process exits. These paths are documented from the code.
 
-### Laporan K-LAPORAN
+`inject-finder` is the H-4 script's name for `inject --name-prefix inject-finder --drop cursor --dest-root <folder>`. The report is `inject-finder.json` and its `mode` is `inject`. Its actions are `inject-finder-NN`. The `--drop self` run uses `inject-NN`.
 
-JSON `{"version":1,"mode":"<mode>","actions":[{"name","status","detail"}]}`, ditulis ke `<berkas>.tmp` lalu di-rename (atomik). Satu aksi per percobaan, nama `<awalan>-NN` (awalan = nama mode, atau `--name-prefix`; NN = 01..). Aksi khusus `preflight` (mode injeksi, sebelum jendela apa pun): `can_post()` salah, `Sink::arm` gagal, atau tak ada monitor. Izin hilang = `skip`, atau `fail` bila `TETITUTS_REQUIRE_TCC=1` (skrip H-4 selalu menyetelnya); tanpa percobaan, jadi bukan lulus palsu. Aksi `release-final` (fail) bila tombol masih tertahan di akhir.
+### K-LAPORAN report
 
-Kode keluar probe: 0 semua lulus; 1 ada fail; 2 argumen/prasyarat salah; 3 laporan gagal ditulis; 4 tidak konklusif (ada skip atau tanpa aksi).
+The probe writes `{"version":1,"mode":"<mode>","actions":[{"name","status","detail"}]}` to `<file>.tmp` and renames it atomically. Trial names are `<prefix>-NN`, starting at 01, where the prefix is the mode or `--name-prefix`. Injection preflight runs before opening a window. A false `can_post()`, failed `Sink::arm`, or lack of a monitor is reported in `preflight`. Missing permission yields `skip`, or `fail` when `TETITUTS_REQUIRE_TCC=1` (always set by H-4). An unsuccessful preflight runs no trials. If a button remains held at the end, the probe emits a failing `release-final` action.
 
-### Perhitungan 9 dari 10
+| Probe exit code | Meaning |
+|---|---|
+| 0 | All actions pass |
+| 1 | A failing action |
+| 2 | Invalid arguments or prerequisites |
+| 3 | Report could not be written |
+| 4 | Inconclusive, with skips or no actions |
 
-Probe sendiri tidak menerapkan ambang; ia hanya melapor per percobaan. Ambang diterapkan skrip H-4 (konvensi skrip, selaras kriteria plan): nomor percobaan harus lengkap dan unik sesuai `--trials`; pass dihitung hanya dari aksi percobaan; ambang = ceil(0,9 x N) untuk `read`, `promise`, `inject`, `inject-finder` (9 dari 10 bila N=10) dan tanpa skip; `cancel` dan `inject-cancel` = SEMUA percobaan; `abort-mid` = informasi (tidak memengaruhi kode keluar skrip), KECUALI aksi `release-final` yang gagal (tombol tersangkut) menggagalkan ringkasan di SEMUA mode. Adanya aksi `preflight` = mode itu tidak lulus.
+### Calculating 9 out of 10
 
-### Pengaman tombol (injektor)
+The probe reports individual trials. The H-4 script verifies a complete, unique sequence for `--trials` and counts passes among trial actions. The threshold is ceil(0.9 × N), with zero skips, for `read`, `promise`, `inject`, and `inject-finder`. At N=10, that means 9. Every `cancel` or `inject-cancel` trial must pass. `abort-mid` is informational and otherwise does not affect the exit code. A failing `release-final` fails the summary in **every** mode. Any `preflight` action keeps that mode from passing.
 
-- Pekerja gesture selalu memanggil `release_all` di akhir: sukses, galat, panic (ditangkap `catch_unwind`), atau dihentikan batas waktu.
-- Hook panic (`install_panic_hook`) melepas tombol, termasuk bila mutex `Sink` poisoned (isi tetap dipakai); bila kunci sedang dipegang thread lain, ia mencoba ulang `try_lock` tiap 1 ms sampai 50 kali (kunci hanya dipegang selama satu pengiriman event). Tanpa jalur cadangan atomik: panic DI DALAM pengiriman pada thread pemegang kunci tidak bisa melepas dari hook (thread pekerja tetap tertolong `catch_unwind` + `release_all`). Tidak ada klaim bahwa pelepasan pasti terjadi di thread mana pun (mis. abort pada callback blok ObjC tidak dijamin tertolong).
-- SIGTERM/SIGINT/SIGHUP ditangani thread khusus (sinyal diblokir di semua thread lain): menghentikan pekerja, `release_all`, lalu keluar. Quit aplikasi (`NSApplicationWillTerminateNotification`) juga memanggil `release_all`. Hanya SIGKILL yang tidak tertangani.
-- Batas waktu per percobaan menyetel flag stop; pekerja berhenti dan melepas tombol sendiri. `finish` memastikan `cleanup_pending()` kosong dan mencatat `release-final` fail bila tidak.
-- Hanya mode injeksi (`inject`, `inject-cancel`, `abort-mid`) menunggu bila tombol kiri sedang ditekan (`pressed_left`) sebelum memulai tiap percobaan; bila tertahan > 15 detik, percobaan itu dicatat fail ("tombol kiri tertahan > 15 s sebelum percobaan"). Setelah percobaan, tombol masih tertahan = fail. Mode manusia (`read`, `promise`, `cancel`) tidak memeriksa ini. (Penolakan per percobaan, bukan penolakan memulai seluruh proses.)
-- Timer 20 ms di `NSRunLoopCommonModes` menggerakkan mesin keadaan, sehingga probe tidak menggantung selama sesi drag.
+### Injector button cleanup
 
-### Batasan yang diketahui: tombol tersangkut
+- The gesture worker calls `release_all` on success, error, caught panic, or timeout.
+- `install_panic_hook` attempts cleanup even if the `Sink` mutex is poisoned. If another thread owns the lock, it retries `try_lock` every 1 ms up to 50 times. The lock is normally held for one event. There is no atomic fallback when the panicking thread itself holds the lock inside dispatch. The worker can still clean up through `catch_unwind` and `release_all`. Cleanup is not guaranteed on every thread, for example on an abort inside an Objective-C callback block.
+- A dedicated thread handles SIGTERM, SIGINT, and SIGHUP, which other threads block. It stops the worker, releases all buttons, and exits. `NSApplicationWillTerminateNotification` also calls `release_all`. SIGKILL cannot be handled.
+- Trial timeout sets the stop flag. The worker then stops and releases the button. `finish` verifies that `cleanup_pending()` is clear and records a failing `release-final` otherwise.
+- The injection modes `inject`, `inject-cancel`, and `abort-mid` wait before each trial while `pressed_left` is true. Holding it for over 15 seconds fails that trial. A held button after the trial also fails it. The manual modes `read`, `promise`, and `cancel` skip this check. The check applies per trial.
+- A 20 ms timer in `NSRunLoopCommonModes` advances the state machine during drag sessions.
 
-Hanya SIGKILL (mis. `pkill -9`, `kill -9`) yang tidak dapat ditangkap; bila proses mati saat tombol injeksi ditahan, tombol logis macOS bisa tersangkut sampai klik manual. SIGTERM/SIGINT/SIGHUP dan Quit aplikasi melepas tombol (kode; belum dijalankan). Memulihkan: klik kiri sekali dengan mouse/trackpad fisik. Bila proses probe masih hidup: dari terminal lain `pkill -f "$HOME/Applications/Tetituts-dev/Tetituts.app/Contents/MacOS/tetituts-desktop"` (SIGTERM, tanpa `-9`; dengan `TETITUTS_DEV_HOME` ganti jalurnya), lalu klik kiri bila perlu. Untuk port produk diperlukan watchdog pelepasan yang tahan crash sesi (WS-20 `finish_cleanup`/lease).
+### Known limitation when the button stays held
 
-## 5. Batasan dan risiko teknis
+If SIGKILL, including `pkill -9` or `kill -9`, ends the probe while an injected button is held, macOS can retain that logical state until a manual click. The source code releases buttons on SIGTERM, SIGINT, SIGHUP, or application Quit, pending GUI verification. Recover with one physical left click. If the probe is still running, issue `pkill -f "$HOME/Applications/Tetituts-dev/Tetituts.app/Contents/MacOS/tetituts-desktop"` from another terminal without `-9` (adjust for `TETITUTS_DEV_HOME`), and click once if needed. A product implementation needs button cleanup that survives a session crash (WS-20 `finish_cleanup` and the lease).
 
-Semua butir di bawah berasal dari dokumentasi/header AppKit dan pembacaan kode, BUKAN dari eksekusi (probe belum pernah dijalankan GUI).
+## 5. Technical limits and risks
 
-1. `beginDraggingSessionWithItems:event:source:` memerlukan NSEvent mouse dan dipanggil dari penanganan event; sesi tidak bisa dimulai dari kode murni. Langkah 3 bergantung pada event injeksi benar-benar sampai ke `mouseDragged:` jendela sumber (jendela di bawah kursor, `acceptsFirstMouse` true, level floating). NSEvent sintetis tidak dipakai (tanpa tombol fisik nyata, sesi diperkirakan batal segera).
-2. Sesi drag sistem melacak keadaan tombol di window server. Event CGEvent tap HID (tap 0) diharapkan memperbaruinya, tetapi tidak dijamin untuk tujuan di proses lain (Finder) tanpa gerak mouse cukup; probe memberi gerak 1 px dan dwell sebelum `Up`. Tidak diketahui apakah `kCGMouseEventDeltaX/Y` dan tipe `*MouseDragged` cukup.
-3. Pembatasan privasi pasteboard macOS 15+ untuk app latar belakang tidak diketahui memengaruhi pembacaan pasteboard drag; `accessBehavior` sengaja tidak dipanggil (hanya ada di macOS baru).
-4. File promise: Finder dapat mengganti nama bila bentrok ("nama 2.txt"); `verify_delivery` memeriksa isi dan subfolder, bukan nama persis. Kode spike menyetel antrean pribadi lewat `operationQueueForFilePromiseProvider` (belum dijalankan; belum terbukti penulisan promise memang tidak di thread utama), jadi log memakai Mutex.
-5. `endedAtPoint:operation:` dengan operasi 0 berarti "dibatalkan/tanpa drop" dan tidak membedakan Escape dari melepas di tempat tak sah; pembeda adalah keadaan tombol/Escape di dalam callback dan urutan cap waktu (`judge_cancel`, `judge_trial`, bagian 4). Escape injeksi dikirim di titik tengah dalam jendela sumber, bukan di atas Finder.
-6. `--drop cursor`: titik jatuh diambil sekali; jendela Finder tidak boleh bergeser selama 10 percobaan. Titik jatuh di dalam jendela sumber ditolak (mode `inject`).
-7. Izin: probe tidak memakai tap capture (hanya posting event dan membaca pasteboard/mouse global), jadi Accessibility/Post Event diperkirakan cukup untuk mode injeksi; Input Monitoring tetap diberikan menurut H-1b plan. Pembacaan `pressedMouseButtons` global tidak butuh izin.
-8. Tombol tersangkut hanya pada SIGKILL (bagian 4).
+These observations come from AppKit documentation and headers or reading the source. The GUI probe had not run.
 
-## 6. Usulan port drag (BUKAN kontrak berlaku)
+1. AppKit's `beginDraggingSessionWithItems:event:source:` requires a mouse `NSEvent` from event handling. Step 3 depends on injected events reaching the source window's `mouseDragged:` with the window under the pointer, `acceptsFirstMouse` true, and a floating level. The probe avoids a synthetic NSEvent because a session without actual button state is expected to cancel immediately.
+2. The window server tracks button state. HID-level CGEvents (tap 0) are expected to update it, but a destination such as Finder may require more movement. The probe supplies 1 px motion and a pause before `Up`. Whether the delta fields `kCGMouseEventDeltaX/Y` and `*MouseDragged` event type suffice is unknown.
+3. It is unclear whether macOS 15+ background pasteboard privacy affects the drag pasteboard. The probe does not call `accessBehavior`, which is available only on newer macOS.
+4. Finder may rename a file promise on conflict (for example `name 2.txt`). `verify_delivery` checks contents and subfolder placement. The code provides a private `operationQueueForFilePromiseProvider`, but whether callbacks occur off the main thread is unverified. The log uses a mutex.
+5. `endedAtPoint:operation:` with operation 0 means cancellation or no drop. The callback button and Escape state and the timestamps distinguish an Escape from release over an invalid destination (`judge_cancel`, `judge_trial`). Injected Escape is sent at the midpoint inside the source window.
+6. `--drop cursor` samples once. Keep the Finder window in place for all ten trials. `inject` rejects a drop point inside the source window.
+7. The probe posts events and reads the global mouse and pasteboard without installing a capture tap. Accessibility/Post Event should be sufficient for injection, but H-1b still grants Input Monitoring as planned. Global `pressedMouseButtons` requires no permission.
+8. SIGKILL can leave the button stuck as described in section 4.
 
-Hanya diajukan lewat prosedur perubahan kontrak sebelum WS-76, dan HANYA bila keputusan menjadi "lanjut". Bentuk final ditentukan penjaga kontrak di batas G-4/G-5. Sketsa aditif, selaras gaya `src/ports.rs` (trait `Send`, galat `io::Result`, konvensi galat bersama, kemampuan statis untuk `Hello.caps`), di balik `experimental.drag_native` (bawaan mati, `src/engine/api.rs`).
+## 6. Proposed drag port
 
-Yang sudah ada dan dipakai tanpa perubahan: `Caps::DRAG_SOURCE`/`Caps::DRAG_TARGET` (`src/proto.rs`), `Purpose::Drag`, `Message::DragBegin { offer }`, `Message::DragEnd { offer, dropped }` (K-2), dan `Experimental.drag_native`. Yang diusulkan hanya trait adaptor dan bidang `Adapters`.
+Submit this proposal through the contract change procedure before WS-76 only if the decision is to proceed. The contract maintainer chooses the final interface at the G-4/G-5 boundary. This sketch follows `src/ports.rs` and uses a `Send` trait, `io::Result`, common error conventions, and static capabilities for `Hello.caps`. It is behind `experimental.drag_native`, disabled by default in `src/engine/api.rs`.
+
+Reuse `Caps::DRAG_SOURCE`, `Caps::DRAG_TARGET` (`src/proto.rs`), `Purpose::Drag`, `Message::DragBegin { offer }`, `Message::DragEnd { offer, dropped }` (K-2), and `Experimental.drag_native`. The additions are the adapter trait and an `Adapters` field.
 
 ```rust
-/// Port drag native (usulan). Bidang `Adapters.drag: Option<Box<dyn DragBackend>>`
-/// (`None` = tanpa drag; aditif, tidak mengubah bidang lain).
+/// Proposed native drag port. Add `Adapters.drag: Option<Box<dyn DragBackend>>`.
+/// `None` means native drag is unavailable. Existing fields are unchanged.
 pub trait DragBackend: Send {
-    /// Statis untuk `Hello.caps`: DRAG_SOURCE bila bisa membaca muatan drag lokal,
-    /// DRAG_TARGET bila bisa memulai drag native. Hanya berubah saat inisialisasi.
+    /// Static capabilities for `Hello.caps`. DRAG_SOURCE can read a local drag
+    /// payload and DRAG_TARGET can start a native drag. Set at initialization.
     fn caps(&self) -> DragCaps;
 
-    /// SUMBER. Mulai memantau gesture drag lokal. Saat gesture berkas keluar tepi,
-    /// kirim `DragEvent::Begin` dengan daftar berkas (dibaca tanpa mengganggu drag);
-    /// akhir gesture dikirim `DragEvent::End`.
+    /// Source: observe a local drag. As a file drag crosses an edge, send
+    /// `DragEvent::Begin` with the files without disrupting the drag.
+    /// Emit `DragEvent::End` at the end of the gesture.
     fn watch(&mut self, events: SyncSender<DragEvent>) -> io::Result<()>;
 
-    /// TUJUAN. Mulai sesi drag native selama tombol fisik di sumber masih ditahan,
-    /// dari event sintetis dalam satu gesture. Berkas belum ada: tiap item adalah promise.
+    /// Target: start a native drag with synthesized events in one gesture
+    /// while the source's physical button stays held. Items are file promises.
     fn begin(&mut self, gesture: u64, items: &[PromiseItem]) -> io::Result<()>;
 
-    /// TUJUAN. Penyelesaian promise: OS sudah menyebut jalur tujuan
-    /// (`DragEvent::PromiseDest`); engine memulai transfer ke jalur itu lalu melapor hasilnya.
-    /// Adaptor menahan penulisan promise OS sampai dipanggil.
+    /// Target: the OS provides a path in `DragEvent::PromiseDest`, at which
+    /// point the engine starts the transfer and reports the result here.
+    /// The adapter holds the OS promise write open until this call.
     fn finish_promise(&mut self, promise: PromiseId, result: io::Result<()>) -> io::Result<()>;
 
-    /// Pembatalan: Escape, tombol dilepas di tengah, koneksi putus, izin dicabut.
-    /// Idempoten; tidak meninggalkan berkas parsial; melepas keadaan drag/tombol.
+    /// Handle Escape, mid-gesture release, disconnect, or permission revocation.
+    /// Idempotently release drag and button state and leave no partial files.
     fn cancel(&mut self, gesture: u64, why: CancelReason) -> io::Result<()>;
 }
 
@@ -170,131 +175,135 @@ pub struct PromiseItem { pub id: PromiseId, pub name: String, pub size: u64 }
 pub struct PromiseId(pub u32);
 
 pub enum DragEvent {
-    /// SUMBER: gesture keluar tepi; muatan terbaca.
+    /// Source: a gesture crossed the edge and the file data was read.
     Begin { gesture: u64, paths: Vec<PathBuf> },
-    /// SUMBER atau TUJUAN: gesture selesai. `dropped` = true bila ada drop sah.
+    /// Source or target: the gesture ended. `dropped` indicates a valid drop.
     End { gesture: u64, dropped: bool },
-    /// TUJUAN: OS meminta promise ditulis ke `dest` (jalur di subfolder pilihan pengguna).
+    /// Target: the OS requests a promise at `dest` in the selected subfolder.
     PromiseDest { gesture: u64, promise: PromiseId, dest: PathBuf },
-    /// Dibatalkan di sisi OS (mis. Escape manusia di tujuan).
+    /// The OS canceled the gesture, for example after a physical Escape at the target.
     Cancelled { gesture: u64, why: CancelReason },
 }
 
 pub enum CancelReason { Escape, ReleasedOutside, Disconnected, PermissionRevoked, Superseded }
 ```
 
-Catatan desain:
-- Pemetaan ke bukti spike: `DragEvent::Begin` = pembaca pasteboard drag (langkah 1); `begin`/`PromiseDest`/`finish_promise` = `NSFilePromiseProvider` + `writePromiseToURL` (langkah 2; di spike penulisan menyalin berkas lokal, di produk menunggu transfer terverifikasi); `End`/`Cancelled` = `endedAtPoint:operation:`; `cancel` = pelepasan tombol/Escape.
-- Satu gesture, satu tujuan, satu persetujuan (GF-DRAG.7): `gesture` mengikat `DragBegin`/`DragEnd` dan mencegah transfer ganda; pemeriksaan izin dan ikatan dilakukan engine, bukan adaptor.
-- Mac: kode spike menyetel antrean pribadi lewat `operationQueueForFilePromiseProvider` (belum dijalankan; bagian 5.4); `finish_promise` harus aman dipanggil dari thread lain.
-- WAJIB (keamanan, nama berasal dari peer jarak jauh): `PromiseItem.name` disanitasi SEBELUM diberikan ke OS: hanya basename; tolak `/`, `\`, `..`, `.`, NUL, nama kosong, dan karakter kontrol; batasi panjang (mis. 255 byte UTF-8). Jalur tujuan yang dilaporkan OS (`PromiseDest.dest`) diverifikasi berada di folder tujuan sebelum ditulisi, memakai pola `verify_delivery` (canonicalize + `strip_prefix`).
-- Konvensi galat: `Unsupported` (tanpa backend), `PermissionDenied` (izin posting/Accessibility), `InvalidInput`, `Other`.
-- Bukan bagian usulan ini: bendera pengecualian tahan di `router`, alur `DragBegin`/`DragEnd` di `engine/sharing.rs` (itu WS-76).
+- `DragEvent::Begin` corresponds to the drag pasteboard reader in step 1. `begin`, `PromiseDest`, and `finish_promise` correspond to `NSFilePromiseProvider` and `writePromiseToURL` in step 2. The spike copies a local file. The product would await verified transfer. `End` and `Cancelled` map to `endedAtPoint:operation:`. `cancel` maps to button release and Escape.
+- GF-DRAG.7 requires one gesture, one target, and one approval. `gesture` binds `DragBegin` to `DragEnd` and prevents duplicate transfers. The engine owns the permission and binding checks.
+- On Mac, the spike sets a private `operationQueueForFilePromiseProvider` (section 5.4, GUI validation pending). `finish_promise` must be safe to call from another thread.
+- Sanitize `PromiseItem.name` from a remote peer before sending it to the OS. Accept one basename, reject `/`, `\\`, `..`, `.`, NUL, empty names, and control characters, and apply a length limit such as 255 UTF-8 bytes. Before writing to `PromiseDest.dest`, verify that it is inside the selected destination using `verify_delivery`'s canonicalization and `strip_prefix` pattern.
+- Use `Unsupported` without a backend, `PermissionDenied` for posting or Accessibility permissions, and the standard `InvalidInput` and `Other` categories.
+- WS-76 covers the held-input exception in the router and the `DragBegin`/`DragEnd` flow in `engine/sharing.rs`.
 
-## 7. Langkah manusia H-4 (persis)
+## 7. H-4 manual procedure
 
-Semua dari root repo, di Terminal biasa (bukan lewat agen). Selama mode injeksi jangan sentuh mouse/trackpad.
+Run from the repository root in Terminal. Keep hands off the mouse and trackpad during injection modes.
 
-### 7.1 Prasyarat H-1a (identitas signing; perintah dari `desktop/packaging/README.md`)
+### 7.1 H-1a signing identity
+
+Follow the [packaging guide](../desktop/packaging/README.md).
 
 ```sh
-desktop/packaging/create-dev-identity.sh --dry-run   # lihat dulu
-desktop/packaging/create-dev-identity.sh             # ketik password login Mac; setujui dialog trust; Keychain: Always Allow
-desktop/packaging/create-dev-identity.sh --check && echo siap
-security find-identity -v -p codesigning             # harus memuat "Tetituts Local Dev"
+desktop/packaging/create-dev-identity.sh --dry-run   # Review the operations first
+desktop/packaging/create-dev-identity.sh             # Enter your Mac login password and approve trust. Choose Always Allow in Keychain.
+desktop/packaging/create-dev-identity.sh --check && echo ready
+security find-identity -v -p codesigning             # Expect "Tetituts Local Dev"
 ```
 
-### 7.2 Prasyarat H-1b (bundel bertanda tangan dan izin)
+### 7.2 H-1b signed bundle and permissions
 
-Izin melekat pada pengenal bundel `local.tetituts.desktop` + identitas signing, jadi bundel probe yang dipasang nanti dengan identitas yang sama mewarisinya. Dua jalur:
+macOS associates permissions with the `local.tetituts.desktop` bundle ID and signing identity. A later probe with the same identity inherits the permission grants.
 
-- Ringkas: jalankan skrip H-4 (7.3). Ia memasang bundel probe lalu berhenti dan meminta Anda memberi izin sebelum Enter.
-- Terpisah dulu (README packaging, setelah WS-01 ada biner uji-diri):
+- Run the H-4 script in section 7.3. It installs the probe and pauses for you to grant permissions before pressing Enter.
+- To set permissions first, follow the packaging guide after WS-01 provides the self-test binary.
+
   ```sh
   sh desktop/packaging/install-dev.sh platform/macos/target/debug/tetituts-selftest \
     --identity "Tetituts Local Dev" --replace
   open -n -W ~/Applications/Tetituts-dev/Tetituts.app --args request
   ```
 
-Di Pengaturan Sistem > Privasi & Keamanan aktifkan `~/Applications/Tetituts-dev/Tetituts.app` di **Aksesibilitas** dan **Pemantauan Input** (bila belum ada di daftar: tombol **+**, pilih bundel). Peluncuran pertama bertanda tangan dapat memunculkan dialog Keychain: **Always Allow**. Jaringan Lokal dan Bluetooth tidak dibutuhkan probe. Untuk mode injeksi, Aksesibilitas (Post Event) yang dipakai kode; tanpa izin, mode itu melapor `preflight` fail.
+Under **System Settings → Privacy & Security**, enable `~/Applications/Tetituts-dev/Tetituts.app` in **Accessibility** and **Input Monitoring**. Use the **+** button to add the bundle if it is missing. On the first signed launch, choose **Always Allow** if Keychain asks. The probe needs neither Local Network nor Bluetooth. The injection code uses Accessibility (Post Event), and reports a failing `preflight` action without it.
 
-### 7.3 Jalankan
+### 7.3 Run the script
 
 ```sh
-platform/macos/examples/drag_probe_h4.sh [--replace] [--identity <nama>] [--trials N]
+platform/macos/examples/drag_probe_h4.sh [--replace] [--identity <name>] [--trials N]
                                          [--modes a,b,...] [--out <folder>] [--skip-build]
 ```
 
-- Tanpa `--replace` skrip menolak bila `~/Applications/Tetituts-dev/Tetituts.app` sudah ada. Dengan `--replace`: menolak bila bundel sedang berjalan, mencadangkan bundel lama dengan `ditto` ke `<dev-home>/backup/Tetituts.app.<waktu>`, dan mencetak perintah pemulihan.
-- `--modes` subset berurutan dari `read,promise,inject,inject-finder,cancel,inject-cancel,abort-mid` (bawaan: semuanya, urutan itu). `--trials` 1..100 (bawaan 10). `--out` bawaan `$HOME/tetituts-drag-h4-<waktu>`.
-- Urutan skrip: cek identitas (`create-dev-identity.sh --name <nama> --check`; gagal = lakukan H-1a), `cargo build --manifest-path platform/macos/Cargo.toml --example drag_probe` (kecuali `--skip-build`), cadangkan bila perlu, `install-dev.sh platform/macos/target/debug/examples/drag_probe --identity <nama> [--replace]`, jeda untuk izin (Enter), lalu tiap mode lewat `open -n -W --env TETITUTS_REQUIRE_TCC=1 Tetituts.app --args <mode> --trials N --report <out>/<nama>.json --workdir <out>/work-<nama> ...`.
+- If `~/Applications/Tetituts-dev/Tetituts.app` exists, the script requires `--replace`. Even with that option it refuses to replace a running app. It uses `ditto` to back up the previous bundle under `<dev-home>/backup/Tetituts.app.<timestamp>` and prints the restore command.
+- `--modes` defaults to `read,promise,inject,inject-finder,cancel,inject-cancel,abort-mid`. Supply an ordered subset to narrow the run. `--trials` defaults to 10 and accepts 1–100. `--out` defaults to `$HOME/tetituts-drag-h4-<timestamp>`.
+- The script checks the identity with `create-dev-identity.sh --name <name> --check`. If it fails, finish H-1a. It builds with `cargo build --manifest-path platform/macos/Cargo.toml --example drag_probe` unless `--skip-build` applies, backs up the bundle if needed, and calls `install-dev.sh platform/macos/target/debug/examples/drag_probe --identity <name> [--replace]`. It then pauses for permissions. Each run uses `open -n -W --env TETITUTS_REQUIRE_TCC=1 Tetituts.app --args <mode> --trials N --report <out>/<name>.json --workdir <out>/work-<name> ...`.
 
-### 7.4 Apa yang dilakukan manusia per mode (10 percobaan)
+### 7.4 Operator actions for ten trials per mode
 
-| Mode (laporan) | Yang dilakukan |
+| Mode and report | Operator action |
 |---|---|
-| `read` (`read.json`) | Finder membuka `<out>/read-files` (a.txt, b.txt, c.txt) dan `<out>/dest-root`. Tiap percobaan: pilih ketiga berkas, tahan Option dan klik kiri agar Finder menyalin, seret ke subfolder percobaan itu (`dest-root/read-01` untuk percobaan 1, `read-02` untuk percobaan 2, dst; sudah disiapkan skrip, agar Finder tidak memunculkan dialog "ganti berkas"), lepas klik lalu Option. Probe dijalankan dengan `--expect a.txt,b.txt,c.txt`. Setelah 10 percobaan skrip bertanya apakah semua drag Finder tetap normal (berkas tersalin); jawaban ditulis ke `<out>/manual.txt`. |
-| `promise` (`promise.json`) | Jendela biru muncul. Tiap percobaan seret jendela biru ke subfolder (`sub-a` atau `sub-b`) di Finder `dest-root`. Dijalankan dengan `--dest-root <out>/dest-root`. |
-| `inject` (`inject.json`) | Jangan sentuh mouse. Injektor menekan, menyeret ke zona hijau (`--drop self`), melepas. |
-| `inject-finder` (`inject-finder.json`) | Letakkan jendela Finder `dest-root` di sisi kanan layar dengan `sub-a` terlihat. Setelah Enter ada hitung mundur 8 detik: taruh kursor DI ATAS `sub-a`, lalu lepas mouse. Jangan geser jendela selama 10 percobaan. Dijalankan dengan `inject --name-prefix inject-finder --drop cursor --dest-root <out>/dest-root`; aksi bernama `inject-finder-NN`. |
-| `cancel` (`cancel.json`) | Tiap percobaan: seret jendela biru, TAHAN klik kiri, tekan Escape (tahan ±0,5 s) SAMBIL TETAP MENAHAN klik kiri, tunggu drag batal/slide-back selesai, BARU lepas klik. Lulus hanya bila tombol masih ditekan saat drag berakhir dan Escape tercatat; melepas klik lebih dulu = fail. Tidak boleh ada berkas jatuh. Setelah semua percobaan skrip bertanya apakah ikon meluncur kembali sebelum klik dilepas; dicatat `cancel: batal sebelum lepas = y|N`. |
-| `inject-cancel` (`inject-cancel.json`) | Jangan sentuh mouse/keyboard, tetapi AMATI ikon drag; Escape diinjeksi, tombol ditahan sampai sesi berakhir. Setelah semua percobaan skrip bertanya apakah ikon meluncur kembali SEGERA setelah Escape, SEBELUM injektor melepas tombol (±1,8 s kemudian); dicatat `inject-cancel: batal sebelum lepas = y|N`. |
-| `abort-mid` (`abort-mid.json`) | Jangan sentuh mouse; tombol ditahan beberapa detik tanpa event (`--watchdog 3`, batas waktu bawaan 23 s), lalu dilepas watchdog. |
+| `read` (`read.json`) | In Finder, open `<out>/read-files` (a.txt, b.txt, c.txt) and `<out>/dest-root`. Select the three files for each trial, hold Option and the left mouse button to copy, drag to that trial's prepared subfolder (`dest-root/read-01`, `read-02`, and so on), and release the mouse button before Option. Separate folders prevent Finder's replace-file dialog. The script supplies `--expect a.txt,b.txt,c.txt`. After ten trials, confirm whether every Finder drag copied the files normally. The answer goes in `<out>/manual.txt`. |
+| `promise` (`promise.json`) | In each trial, drag the blue window to `sub-a` or `sub-b` in Finder's `dest-root`. The script supplies `--dest-root <out>/dest-root`. |
+| `inject` (`inject.json`) | Keep the mouse still. The injector presses, drags to the green zone (`--drop self`), and releases. |
+| `inject-finder` (`inject-finder.json`) | Position Finder on the right with `sub-a` visible in `dest-root`. After Enter, use the eight-second countdown to place the cursor over `sub-a`. Keep Finder in place for all ten trials. The script runs `inject --name-prefix inject-finder --drop cursor --dest-root <out>/dest-root`, producing `inject-finder-NN` actions. |
+| `cancel` (`cancel.json`) | Drag the blue window, hold left-click, and press Escape for roughly 0.5 s while still holding left-click. Wait for slide-back to finish before releasing. Passing requires Escape to be recorded while the button is still down at session end, with no delivered file. Releasing early fails. After the trials, confirm whether the icon slid back before releasing the button. The script records the answer under `cancel: batal sebelum lepas = y\|N`. |
+| `inject-cancel` (`inject-cancel.json`) | Keep hands off the mouse and keyboard and watch the drag icon. The injector sends Escape and holds the button until the session ends. Confirm whether slide-back began immediately after Escape and before the injector released the button (about 1.8 s later). The script records the answer under `inject-cancel: batal sebelum lepas = y\|N`. |
+| `abort-mid` (`abort-mid.json`) | Keep the mouse still. The injector holds the button without events for `--watchdog 3`. The default timeout is 23 s, and the watchdog releases the button. |
 
-### 7.5 Hasil dan cara menghitung
+### 7.5 Reports and calculation
 
-Laporan JSON per mode ada di `<out>/<nama>.json`; log tiap percobaan juga ke stderr. Skrip mencetak RINGKASAN di akhir (pass/fail/skip per mode, ambang, ya/tidak) dan keluar 0 bila semua ambang terpenuhi, 1 bila tidak, 2 bila argumen/prasyarat salah. Nama aksi: `<mode>-NN`, kecuali `inject-finder-NN` untuk `inject-finder.json`. Hitung manual dari berkas laporan: jumlah aksi `status=="pass"` yang namanya bukan `preflight`, dibagi jumlah aksi bukan `preflight`. Skip atau `preflight` = tidak konklusif, bukan lulus. Tanggapan manual (`manual.txt`) dibaca terpisah: tiap baris `<kunci> = y|N`; skrip menormalkan jawaban (y, ya, yes dengan huruf besar/kecil apa pun → `y`; lainnya, termasuk Enter kosong dan Ctrl-D → `N`).
+Each mode writes `<out>/<name>.json` and logs each trial to stderr. The summary prints pass, fail, skip, the threshold, and whether the mode met it. The script returns 0 if all required thresholds are met, 1 otherwise, or 2 for invalid arguments or prerequisites. Action names are `<mode>-NN`, including `inject-finder-NN` for `inject-finder.json`.
 
-### 7.6 Memulihkan dan melepas tombol
+For the report-only calculation, divide the number of `status=="pass"` actions other than `preflight` by the number of actions other than `preflight`. The script separately validates the exact trial names and rejects a failing `release-final` as described in section 4. A skip or preflight result is inconclusive. Manual answers are separate in `manual.txt` as `<key> = y|N`. The script normalizes y, ya, or yes regardless of case to `y`, and anything else, including an empty Enter or Ctrl-D, to `N`.
 
-- Bundel semula: perintah yang dicetak skrip saat `--replace`: `sh desktop/packaging/install-dev.sh "<dev-home>/backup/Tetituts.app.<waktu>" --replace`. Bila tidak ada bundel sebelumnya, bundel probe boleh dibiarkan; menghapusnya: `rm -rf ~/Applications/Tetituts-dev` (README packaging).
-- Skrip dihentikan Ctrl-C: ia mencetak `pkill -f "<app>/Contents/MacOS/tetituts-desktop"` (SIGTERM, aman: probe melepas tombol saat SIGTERM/SIGINT/SIGHUP dan Quit aplikasi) dan mengingatkan klik kiri manual. Jangan pakai `-9`.
-- Tombol tersangkut (praktis hanya setelah SIGKILL): klik kiri sekali (bagian 4).
-- Mencabut izin: `tccutil reset Accessibility local.tetituts.desktop` (dan `ListenEvent`, `PostEvent`), sesuai README.
+### 7.6 Restore the bundle and release the mouse button
 
-### 7.7 Tabel hasil (isi saat H-4)
+- Restore the original bundle with the command printed for `--replace`: `sh desktop/packaging/install-dev.sh "<dev-home>/backup/Tetituts.app.<timestamp>" --replace`. If there was no previous bundle, the probe can remain installed. The packaging guide describes removing the development bundle with `rm -rf ~/Applications/Tetituts-dev`.
+- On Ctrl-C, the script prints `pkill -f "<app>/Contents/MacOS/tetituts-desktop"`. Use SIGTERM and avoid `-9` so the cleanup can run. Click once manually if needed. The probe's source also handles SIGINT, SIGHUP, and application Quit.
+- A button stuck after SIGKILL can be cleared with one physical left click.
+- To revoke privacy permissions, use `tccutil reset Accessibility local.tetituts.desktop` and repeat for `ListenEvent` and `PostEvent` as described in the packaging guide.
 
-Isi `P` (pass) atau `F` (fail) per percobaan; jumlah pass di kolom terakhir. Versi macOS/build/Finder: ______.
+### 7.7 H-4 results sheet
 
-| Langkah (mode) | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | Jumlah pass | Ambang | Lulus? |
+Enter `P` for pass or `F` for fail and record the total. macOS version, build, and Finder version: ______.
+
+| Step and mode | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | Passes | Threshold | Passed? |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| 1 `read` | | | | | | | | | | | /10 | >= 9 | |
-| 2 `promise` (subfolder Finder) | | | | | | | | | | | /10 | >= 9 | |
-| 3 `inject` (zona drop) | | | | | | | | | | | /10 | >= 9 | |
-| 3b `inject-finder` (Finder, `inject-finder-NN`) | | | | | | | | | | | /10 | >= 9 | |
-| 5a `cancel` (Escape manusia) | | | | | | | | | | | /10 | 10 | |
-| 5b `inject-cancel` (Escape injeksi) | | | | | | | | | | | /10 | 10 | |
-| 5c `abort-mid` | | | | | | | | | | | /10 | informasi | |
-| Drag Finder tetap normal (manual, `read`) | y / n | | | | | | | | | | | y | |
-| Berkas di tempat salah / sisa parsial / tombol tersangkut | | | | | | | | | | | jumlah | 0 | |
+| 1 `read` | | | | | | | | | | | /10 | ≥9 | |
+| 2 `promise` (Finder subfolder) | | | | | | | | | | | /10 | ≥9 | |
+| 3 `inject` (drop zone) | | | | | | | | | | | /10 | ≥9 | |
+| 3b `inject-finder` (Finder, `inject-finder-NN`) | | | | | | | | | | | /10 | ≥9 | |
+| 5a `cancel` (physical Escape) | | | | | | | | | | | /10 | 10 | |
+| 5b `inject-cancel` (injected Escape) | | | | | | | | | | | /10 | 10 | |
+| 5c `abort-mid` | | | | | | | | | | | /10 | Informational | |
+| Finder drag remained normal (manual `read` confirmation) | y / n | | | | | | | | | | | y | |
+| Wrong destination, partial file, or stuck button | | | | | | | | | | | Count | 0 | |
 
-### 7.8 Aturan keputusan
+### 7.8 Decision rules
 
-- **Lanjut** (L-18 = `lulus`, WS-76 dapat dibuka setelah port disetujui) hanya bila kelima kriteria bagian 8 terpenuhi dan tabel di atas memenuhi ambangnya, dengan nol berkas di tempat salah dan nol tombol tersangkut.
-- **Berhenti** (L-18 = `gagal` dengan catatan bukti) bila ada kriteria yang tidak terpenuhi pada percobaan yang konklusif, atau batas OS terbukti; dampak seperti bagian 1.
-- **Inkonklusif karena waktu callback:** bila `cancel` atau `inject-cancel` gagal *seragam* (semua percobaan fail) dengan alasan "tombol kiri sudah dilepas saat sesi berakhir", DAN jawaban manual MILIK MODE ITU SENDIRI di `manual.txt` adalah `y` (`cancel: batal sebelum lepas = y` untuk `cancel`; `inject-cancel: batal sebelum lepas = y` untuk `inject-cancel`, yaitu ikon meluncur kembali segera setelah Escape injeksi, sebelum injektor melepas tombol), hasil mode itu `inkonklusif` (artefak waktu callback AppKit), BUKAN "Escape gagal". Jawaban satu mode TIDAK berlaku untuk mode lain: jawaban `cancel` (Escape manusia) tidak membuktikan Escape injeksi, sebab Escape injeksi yang tidak berpengaruh juga berakhir dengan tombol dilepas injektor dan alasan gagal yang sama. Tanpa jawaban `y` milik mode itu, kegagalan seragam tetap dihitung fail. Bila inkonklusif, kriteria 4 untuk mode itu dinilai dari jawaban manualnya ditambah operasi 0 tanpa berkas tertulis dan sumber utuh pada semua percobaan, dengan catatan di tabel 7.7. Ringkasan skrip menandai kasus ini per mode.
-- Tidak konklusif (preflight, skip, H-4 sebagian): L-18 tetap `terblokir-manusia (H-4)`, keputusan tetap "berhenti (bawaan)".
-- Hasil H-4 diisi ke dokumen ini (tabel 7.7, versi macOS, batasan yang ditemukan) sebelum keputusan diubah.
+- **Proceed.** Mark L-18 passed only if all five section 8 criteria and the results-sheet thresholds are met, with no wrong-location files or stuck buttons. WS-76 may open once the port is approved.
+- **Stop.** Mark L-18 failed with evidence when a conclusive trial fails a criterion or proves an OS limitation. The effects are listed in section 1.
+- **Inconclusive because of callback timing.** If every trial in one cancellation mode fails because the left button was already released when the session ended, use the manual answer for that **same** mode. A `y` for `cancel: batal sebelum lepas` supports physical Escape only. A `y` for `inject-cancel: batal sebelum lepas` means slide-back started immediately after injected Escape, before injector release. A failing injected Escape could otherwise produce the same report when the injector releases the button. Without a `y` for that mode, count uniform failures as failures. With such a `y`, mark the callback evidence inconclusive and evaluate criterion 4 from that manual answer together with operation 0, no written file, and an intact source on every trial. Record the reasoning in the results sheet. The summary flags the case per mode.
+- **Other inconclusive runs.** A preflight, skip, or partial H-4 leaves L-18 pending and the decision at stop by default.
+- Before changing the decision, add the results sheet, macOS version, and any observed limitations to this document.
 
-## 8. Kriteria terima plan dan peta ke probe
+## 8. Acceptance criteria and probe mapping
 
-| # | Kriteria terima (plan WS-75) | Mode / aksi probe | Ambang skrip |
+| # | WS-75 acceptance criterion | Mode or action | Threshold |
 |---|---|---|---|
-| 1 | Daftar berkas terbaca >= 9 dari 10 percobaan | `read` -> `read-01`..`read-10` | >= 9 pass |
-| 2 | Drag native berakhir dengan berkas di subfolder pilihan | `promise` (`promise-NN`, `--dest-root`), dan `inject-finder` (`inject-finder-NN`, `--dest-root`) | >= 9 pass; `verify_delivery` memastikan subfolder dan isi |
-| 3 | Langkah 3 (gesture seluruhnya oleh injektor) >= 9 dari 10 | `inject` (zona drop, `inject-NN`) dan `inject-finder` (`inject-finder-NN`) | >= 9 pass |
-| 4 | Escape membatalkan tanpa sisa | `cancel` (manusia), `inject-cancel` (`inject-cancel-NN`); `abort-mid` untuk perilaku saat injektor berhenti | semua percobaan pass menurut `judge_trial`/`judge_cancel` (cancel: tombol masih ditekan saat callback + Escape tercatat + operasi 0; inject-cancel: urutan cap waktu pekerja + syarat yang sama); `abort-mid` informasi |
-| 5 | Sumber tetap utuh | diperiksa `source_intact` di tiap percobaan semua mode (gagal = percobaan fail) | semua percobaan |
+| 1 | File list read in at least 9 of 10 trials | `read`, `read-01` through `read-10` | ≥9 pass |
+| 2 | Native drag delivers a file to the chosen subfolder | `promise-NN` and `inject-finder-NN` with `--dest-root` | ≥9 pass. `verify_delivery` checks subfolder and contents. |
+| 3 | The fully injected step 3 gesture succeeds at least 9 of 10 times | `inject-NN` for the drop zone and `inject-finder-NN` for Finder | ≥9 pass |
+| 4 | Escape cancels with no remnants | Physical `cancel` and `inject-cancel-NN`. `abort-mid` records what happens when the injector stops. | Every cancellation trial passes `judge_trial` and `judge_cancel`. Manual Escape requires a held button in the callback, recorded Escape, and operation 0. Injected Escape also requires the worker timestamp ordering. `abort-mid` is informational. |
+| 5 | Source files remain intact | `source_intact` in each trial and mode | All trials |
 
-## 9. Temuan atas kode/skrip dan status perbaikannya
+## 9. Review findings and fixes
 
-Temuan review pertama dokumen ini; perbaikan putaran 1 dilakukan Sonnet-A (diverifikasi Opus: tes lulus, bukan perilaku GUI; probe tetap belum dijalankan).
+Sonnet-A made the first fixes and Opus verified the unit tests. GUI execution remains pending.
 
-1. **Pembuktian Escape lemah: DIPERBAIKI di kode (hanya tes unit, belum GUI).** Dulu pass = operasi 0 tanpa promise, yang juga terjadi bila tombol dilepas di jendela sumber tanpa Escape berpengaruh. Putaran 1 memakai urutan cap waktu; review menemukan putusan itu bergantung pada waktu callback AppKit yang belum terbukti dan bisa terbalik. Putaran 2: keadaan tombol/Escape diambil di dalam callback; cancel manusia lulus hanya bila tombol masih ditekan saat callback dan Escape tercatat; aturan per percobaan di `judge_trial` (teruji unit). Sisa batasan: belum ada bukti GUI; `CGEventSourceKeyState` belum terbukti mencerminkan Escape injeksi (bagian 4).
-2. **Watchdog `abort-mid` vs timeout: DIPERBAIKI.** Parser menolak `--timeout` < `--watchdog` + 10 s; bawaan max(20, watchdog + 20) detik (bagian 4).
-3. **Penolakan mulai bila tombol ditekan: terdokumentasi.** Perilaku tidak diubah: hanya mode injeksi, per percobaan, fail setelah 15 detik (bagian 4).
-4. **`inject-finder`: aksi kini `inject-finder-NN`.** Tetap hanya label skrip (mode probe `inject`, bidang `mode` laporan `inject`); skrip meneruskan `--name-prefix inject-finder`. `--help` probe memuat `--name-prefix` tetapi tidak memuat `inject-finder` sebagai mode.
-5. **`drag_probe_h4.sh` menjalankan `cargo build` tanpa `--locked` dan di luar `jalankan-aman.sh`: tetap.** Wajar untuk skrip manusia; di bawah orkestrator tidak boleh dipakai langsung. Perintah verifikasi plan memakai `--locked`.
-6. **Putaran 1 hasil review (Opus), perbaikan Sonnet-C/D, tes unit saja:** putusan cancel dipindah ke keadaan di dalam callback (temuan 1); `judge_trial` fungsi murni dengan tes per mode (temuan 2); penanganan SIGTERM/SIGINT/SIGHUP dan Quit (temuan 3); hook panic tahan mutex poisoned/terpegang (temuan 4); acuan layar primer (temuan 5); `release-final` menggagalkan ringkasan di semua mode (temuan 6); gesture terhenti karena batas waktu/galat membatalkan drag sebelum melepas (temuan 7; bukan pada sinyal); klaim antrean pribadi diturunkan dan syarat sanitasi nama ditambah di bagian 6 (temuan 8); instruksi `read` memakai subfolder per percobaan (temuan 9). Semua perilaku drag nyata tetap `terblokir-manusia (H-1a/H-1b/H-4)`; keputusan tetap BERHENTI (bawaan).
-7. **Putaran 2 hasil periksa ulang (Opus):** kalimat jalur sinyal di bagian 4 dikoreksi (sinyal melepas tombol tanpa Escape); pemilihan akar `verify_delivery` untuk `inject --drop self` (akar percobaan) dikunci tes (cakupan dilengkapi di putaran 3, butir 8); ketergantungan aturan cancel pada callback sebelum tombol dilepas dinyatakan belum terbukti, aturan `inkonklusif` ditambah di 7.8, dan skrip H-4 menanyakan apakah ikon meluncur kembali sebelum klik dilepas. Tes unit saja; keputusan tetap BERHENTI (bawaan).
-8. **Putaran 3 hasil periksa ulang (Opus):** tes `judge_trial_delivery_must_be_in_subfolder_of_root` kini mengunci tiga kasus pemilihan akar `verify_delivery` dengan akar konfigurasi dan akar percobaan BERBEDA: `inject` dengan drop self → akar percobaan; `inject` tanpa drop self → `--dest-root`; `promise` (drop_self=true karena `--drop` bawaan) → `--dest-root`. Mode lain tidak mencapai cabang ini dengan berkas tertulis dan tidak diklaim. Aturan `inkonklusif` 7.8 kini mewajibkan jawaban manual milik mode itu sendiri; skrip H-4 menanyakan `inject-cancel` secara terpisah (operator diminta mengamati ikon), menormalkan jawaban y/N, dan tidak berhenti pada Ctrl-D. Bagian 4 menyebut panic sebagai pemicu Escape sebelum lepas. Tes unit saja; keputusan tetap BERHENTI (bawaan).
+1. **Escape evidence.** Operation 0 without a promise could also be caused by releasing over the source window. Round 1 used timestamp ordering, which still depended on when AppKit notified the probe. Round 2 moved the button and Escape check into the callback and the per-trial verdict into unit-tested `judge_trial`. Manual cancellation passes only if the button is still held and Escape is recorded. GUI ordering and the effect of injected Escape on `CGEventSourceKeyState` remain unverified (section 4).
+2. **Watchdog versus timeout in `abort-mid`.** The parser now rejects a timeout below watchdog + 10 s. The default is max(20, watchdog + 20) seconds.
+3. **Waiting for button release before an injection.** The existing per-trial guard applies only in injection modes and fails the trial after 15 seconds. The behavior is documented in section 4.
+4. **`inject-finder` action names.** The H-4 label uses `--name-prefix inject-finder` and reports `inject-finder-NN`. The probe mode and JSON `mode` are still `inject`. Probe help documents `--name-prefix`.
+5. **Build invocation.** The manual `drag_probe_h4.sh` still invokes `cargo build` without `--locked` or `jalankan-aman.sh`. The orchestrated verification commands use `--locked` and the wrapper.
+6. **Round 1 review fixes (Sonnet-C/D, reviewed by Opus).** The fixes added callback-state cancellation, pure per-mode `judge_trial` tests, handling for SIGTERM/SIGINT/SIGHUP and Quit, panic cleanup with a poisoned or busy mutex, primary-display coordinates, a failing summary for `release-final` in any mode, cancellation before release after gesture timeout or error (the signal path differs), the qualified claim about the private queue and required filename sanitization, and distinct `read` trial subfolders. Native behavior still awaits H-1a, H-1b, and H-4 as applicable. The decision stays at stop by default.
+7. **Round 2 review (Opus).** The record now states that signals release the button without Escape. A test pinned the trial root used by `verify_delivery` for `inject --drop self`. The review documented the unverified assumption that AppKit calls back before mouse-up, added section 7.8's inconclusive rule, and added the manual slide-back question. These fixes were unit tested.
+8. **Round 3 review (Opus).** `judge_trial_delivery_must_be_in_subfolder_of_root` uses different configured and per-trial roots to check three cases. `inject --drop self` uses the trial root. Other `inject` runs use `--dest-root`. `promise` also uses `--dest-root`, even though the default drop option sets `drop_self=true`. Other modes do not reach this branch with a written file. Each cancellation mode now has a separate manual answer. The script normalizes y/N and continues on Ctrl-D. Section 4 records that a caught panic can trigger Escape before release. The evidence remains unit tests only and the decision stays at stop by default.

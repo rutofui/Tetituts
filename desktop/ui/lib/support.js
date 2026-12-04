@@ -1,20 +1,20 @@
 // Label AppState.support mengikuti hasil gerbang perangkat nyata.
-export const LABEL_UNVERIFIED = "Belum terverifikasi pada perangkat nyata";
-export const LABEL_NOT_BUILT = "Belum pernah dibangun untuk OS ini";
-export const LABEL_NOT_DONE = "Belum tersedia untuk OS ini";
-export const LABEL_NOT_IN_BUILD = "Tidak disertakan di build ini";
+export const LABEL_UNVERIFIED = "Unverified on physical devices";
+export const LABEL_NOT_BUILT = "No verified build for this operating system";
+export const LABEL_NOT_DONE = "Unavailable on this operating system";
+export const LABEL_NOT_IN_BUILD = "Unavailable in this build";
 /** Status sel yang ditulis desktop bila fitur Cargo-nya tidak ikut dikompilasi. */
-export const STATUS_NOT_IN_BUILD = "tidak-ada-di-build";
+export const STATUS_NOT_IN_BUILD = "not-in-build";
 const STATUS_LABEL = {
   [STATUS_NOT_IN_BUILD]: LABEL_NOT_IN_BUILD,
-  "belum dikerjakan": LABEL_NOT_DONE,
-  "belum dikompilasi": LABEL_NOT_BUILT,
-  "adaptor-terkompilasi": LABEL_NOT_BUILT,
+  "not-implemented": LABEL_NOT_DONE,
+  "not-compiled": LABEL_NOT_BUILT,
+  "adapter-compiled": LABEL_NOT_BUILT,
 };
 const RANK = { [LABEL_UNVERIFIED]: 1, [LABEL_NOT_BUILT]: 2, [LABEL_NOT_DONE]: 3, [LABEL_NOT_IN_BUILD]: 4 };
 
 function supportLabel(status) {
-  if (status === "lulus") return null;
+  if (status === "passed") return null;
   return STATUS_LABEL[status] ?? LABEL_UNVERIFIED;
 }
 

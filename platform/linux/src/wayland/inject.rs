@@ -235,7 +235,7 @@ impl<L: Link> Core<L> {
             Phase::Ready => Ok(true),
             Phase::Pending => Ok(false),
             Phase::Paused => Err(io::Error::other(
-                "wayland input: device ei dijeda compositor",
+                "Wayland input: the compositor paused the EI device",
             )),
             Phase::Closed {
                 kind,

@@ -1,37 +1,28 @@
-# Kontrak Tetituts (dibekukan di G-0b)
+# Tetituts contracts frozen in G-0b
 
-Kontrak K-1..K-6 dibuktikan WS-04 (gelombang 0b) dengan irisan tipis lalu
-dibekukan (tag `kontrak-beku`, dibuat konduktor). Sumber kebenaran tetap kode:
-dok di berkas Rust di bawah. Dokumen di direktori ini mencatat keputusan, bukti,
-dan pemetaan yang tidak muat di komentar kode.
+WS-04 in wave 0b validated contracts K-1 through K-6 with a thin implementation slice. The conductor then froze the contracts at the `kontrak-beku` tag. The Rust source and its documentation are authoritative. The documents here record decisions, evidence, and mappings that need more space than code comments provide.
 
-| Kontrak | Berkas kode | Catatan |
+| Contract | Source | Notes |
 |---|---|---|
-| K-1 tipe input dan frame lease | `src/lease.rs`, `src/control_session.rs` | Tidak berubah di G-0b. |
-| K-2 pesan protokol | `src/proto.rs`, `src/pair_sas.rs` | `Message::validate`, `transfer_done_bounded`. |
-| K-3 port adaptor dan tautan | `src/ports.rs`, `src/link.rs`, `src/transport.rs` | Pemetaan per OS di `kecocokan-port.md`. |
-| K-4 API engine dan kait | `src/engine/api.rs`, `src/engine/mod.rs` | |
-| K-5 IPC | `src/engine/api.rs`, `fixtures/ipc/**`, `tests/ipc_snapshot.rs` | Snapshot fixture. |
-| K-6 tata letak v2 | `src/layout_doc.rs`, `fixtures/layout/**` | `layout_doc::hexid` ikut beku. |
-| K-LAPORAN | `desktop/packaging/selftest.sh` (pembaca) | `laporan-uji-diri.md`. |
+| K-1 input types and lease frames | `src/lease.rs`, `src/control_session.rs` | Unchanged in G-0b. |
+| K-2 protocol messages | `src/proto.rs`, `src/pair_sas.rs` | `Message::validate`, `transfer_done_bounded`. |
+| K-3 adapter ports and links | `src/ports.rs`, `src/link.rs`, `src/transport.rs` | Platform mapping in [K-3 port compatibility](kecocokan-port.md). |
+| K-4 engine API and hooks | `src/engine/api.rs`, `src/engine/mod.rs` | |
+| K-5 IPC | `src/engine/api.rs`, `fixtures/ipc/**`, `tests/ipc_snapshot.rs` | Snapshot fixtures. |
+| K-6 v2 layout | `src/layout_doc.rs`, `fixtures/layout/**` | The freeze includes `layout_doc::hexid`. |
+| K-LAPORAN | `desktop/packaging/selftest.sh` (reader) | [Self-test report format](laporan-uji-diri.md). |
 
-## Dokumen
+## Documents
 
-- `perubahan-g0b.md`: semua perubahan dan keputusan kontrak di G-0b, plus status
-  temuan yang diteruskan dari review WS-00 dan WS-03. Baca ini dulu.
-  Bagian "Batas G2→G3" mencatat bidang IPC aditif untuk G3 dan makna
-  `PeerView.addresses`.
-- `kecocokan-port.md`: tiap metode K-3 dipetakan ke macOS, Windows, X11, dan
-  Wayland; celah diputuskan (U-n) atau diterima (T-n).
-- `ketidakpastian.md`: hal yang tidak bisa ditutup di atas kertas (KT-n), bukti
-  bahwa K-3 memuat tiap hasilnya, dan WS yang menutupnya.
-- `rustls-d07.md`: bukti API rustls 0.23.46 untuk D-07/D-08 (A-5).
-- `laporan-uji-diri.md`: format laporan uji-diri (K-LAPORAN) dari WS-03.
+- Start with [G-0b contract changes](perubahan-g0b.md). It records every G-0b contract change and decision, plus the disposition of findings carried forward from the WS-00 and WS-03 reviews. The G2 to G3 section documents the additive IPC fields for G3 and the meaning of `PeerView.addresses`.
+- [K-3 port compatibility](kecocokan-port.md) maps each K-3 method to macOS, Windows, X11, and Wayland and records proposed changes (U-n) and accepted limitations (T-n).
+- [Open questions](ketidakpastian.md) lists the uncertainties that require testing (KT-n), the evidence that K-3 accommodates each possible result, and the workstream responsible for resolving each question.
+- [rustls API for D-07](rustls-d07.md) records the rustls 0.23.46 API evidence for D-07 and D-08 (A-5).
+- [Self-test report format](laporan-uji-diri.md) records the K-LAPORAN format from WS-03.
 
-## Bukti yang dapat dijalankan
+## Runnable evidence
 
-Tes `link::tests` (mux), `tests/lease_slow_link.rs` (lease di tautan lambat), dan
-`transport::tests` (pengikatan kanal data):
+The tests cover link multiplexing in `link::tests`, slow-link leases in `tests/lease_slow_link.rs`, and data channel binding in `transport::tests`.
 
 ```sh
 cargo test --locked --lib link:: -- --test-threads=1
@@ -39,5 +30,4 @@ cargo test --locked --test lease_slow_link
 cargo test --locked --lib transport:: -- --test-threads=1
 ```
 
-Mengubah kontrak setelah beku: ikuti "Prosedur perubahan kontrak" di plan
-(permintaan ke orkestrator, penjaga kontrak di batas gelombang, utamakan aditif).
+For changes after the freeze, follow the contract change procedure in the [building plan](../../BUILDING_PLAN.md). Submit the request to the orchestrator, involve the contract owner at the wave boundary, and prefer additive changes.

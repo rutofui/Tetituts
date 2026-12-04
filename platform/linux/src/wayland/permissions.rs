@@ -133,7 +133,7 @@ impl OsPermissions for Os {
             PermKind::PostEvents | PermKind::ListenEvents => Ok(()),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "permissions: tidak ada izin OS untuk jenis ini di Wayland",
+                "System permissions: this permission is unavailable on Wayland",
             )),
         }
     }

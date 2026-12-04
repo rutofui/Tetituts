@@ -1,16 +1,16 @@
-# Penanda yang hanya ada di build dengan fitur dev-hooks (K-9). Satu sumber untuk
-# tests/test-dist.sh dan sign-notarize.sh. Satu regex POSIX-extended (grep -E) per baris;
-# baris kosong dan baris berawalan # diabaikan. Biner distribusi tidak boleh memuat satu pun.
-# Sumber: desktop/src/dev_hooks.rs, desktop/src/selftest_ui.rs, desktop/build.rs, desktop/src/main.rs,
-# serta variabel lingkungan kait di src/, desktop/src/, platform/macos/src/
+# Markers present only in builds with dev-hooks (K-9), shared by tests/test-dist.sh and sign-notarize.sh.
+# Each data line contains one POSIX extended regular expression (grep -E). Blank lines and comments
+# are ignored. Distribution binaries must match none of the expressions.
+# Sources include desktop/src/dev_hooks.rs, desktop/src/selftest_ui.rs, desktop/build.rs,
+# desktop/src/main.rs, and test hook environment variables in src/, desktop/src/, and platform/macos/src/
 # (grep -rhoE '"TETITUTS_[A-Z_]+"' src desktop/src platform/macos/src).
 dev_fixtures
 selftest_ui_report
 dev-hooks-active\.json
 dev-selftest
 tetituts-selftest
-# ui/selftest.html dan ui/selftest.js (build.rs hanya menanamnya pada dev-hooks)
+# ui/selftest.html and ui/selftest.js (embedded by build.rs only with dev-hooks)
 selftest\.(html|js)
-# semua variabel kait: SINK, SOURCE, RECORD_PATH, RECORD_DETAIL, SCRIPT_PATH, LATENCY_LOG, REQUIRE_TCC,
-# CLIPBOARD, CLIPBOARD_SEED, CAPTURE_MAX_SECS, ... (biner distribusi: nol kemunculan TETITUTS_)
+# Hook variables include SINK, SOURCE, RECORD_PATH, RECORD_DETAIL, SCRIPT_PATH, LATENCY_LOG, REQUIRE_TCC,
+# CLIPBOARD, CLIPBOARD_SEED, and CAPTURE_MAX_SECS. Distribution binaries contain no TETITUTS_ markers.
 TETITUTS_[A-Z_]{3,}

@@ -45,7 +45,7 @@ pemakaian:
 
     pub fn main(args: Vec<String>) -> i32 {
         let Some(first) = args.first() else {
-            return usage_error("argumen kosong");
+            return usage_error("Missing argument");
         };
         match first.as_str() {
             "--help" | "-h" => {
@@ -55,7 +55,7 @@ pemakaian:
             "status" => status(&args[1..]),
             "request" => request(&args[1..]),
             "--self-test" => self_test(&args[1..]),
-            other => usage_error(&format!("argumen tidak dikenal: {other}")),
+            other => usage_error(&format!("Unknown argument: {other}")),
         }
     }
 
@@ -63,7 +63,7 @@ pemakaian:
         let report: Option<PathBuf> = match rest {
             [] => None,
             [flag, path] if flag == "--report" => Some(PathBuf::from(path)),
-            _ => return usage_error("status: argumen salah"),
+            _ => return usage_error("status: invalid argument"),
         };
         let os = match Os::new() {
             Ok(os) => os,
@@ -94,7 +94,7 @@ pemakaian:
             }
         }
         if let Err(e) = r.write_atomic(&path) {
-            eprintln!("gagal menulis laporan {}: {e}", path.display());
+            eprintln!("Could not write the report to {}: {e}", path.display());
             return 3;
         }
         if r.has_fail() {
@@ -119,7 +119,7 @@ pemakaian:
                 PermKind::ListenEvents,
                 PermKind::Accessibility,
             ],
-            other => return usage_error(&format!("request: izin tidak dikenal: {other}")),
+            other => return usage_error(&format!("request: unknown permission: {other}")),
         };
         let os = match Os::new() {
             Ok(os) => os,
@@ -131,7 +131,7 @@ pemakaian:
         let mut code = 0;
         for k in kinds {
             if let Err(e) = os.request(k) {
-                eprintln!("request {k:?} gagal: {e}");
+                eprintln!("The {k:?} request failed: {e}");
                 code = 1;
             }
         }
@@ -150,16 +150,16 @@ pemakaian:
             if a == "--report" {
                 match it.next() {
                     Some(p) if report.is_none() => report = Some(PathBuf::from(p)),
-                    _ => return usage_error("--report butuh satu berkas"),
+                    _ => return usage_error("--report requires one file path"),
                 }
             } else if mode.is_none() && !a.starts_with('-') {
                 mode = Some(a.clone());
             } else {
-                return usage_error(&format!("--self-test: argumen salah: {a}"));
+                return usage_error(&format!("--self-test: invalid argument: {a}"));
             }
         }
         let (Some(mode), Some(report)) = (mode, report) else {
-            return usage_error("--self-test butuh <mode> dan --report <berkas>");
+            return usage_error("--self-test requires <mode> and --report <file>");
         };
         if mode == "ui" {
             eprintln!("tetituts-selftest: mode ui hanya di biner desktop");
@@ -180,6 +180,6 @@ fn main() {
 
 #[cfg(not(target_os = "macos"))]
 fn main() {
-    eprintln!("tetituts-selftest hanya untuk macOS");
+    eprintln!("tetituts-selftest runs only on macOS");
     std::process::exit(2);
 }

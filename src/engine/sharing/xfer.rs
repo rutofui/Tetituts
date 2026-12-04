@@ -434,7 +434,7 @@ fn manifest_of(entries: &[EntryWire]) -> io::Result<ValidatedManifest> {
 }
 
 fn cancelled() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "transfer dibatalkan")
+    io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled")
 }
 
 /// `authorize` pekerja: pembatalan mgr (batal/cabut izin/kedaluwarsa) dan umur sesi.
@@ -561,7 +561,7 @@ fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
         if s.f_bavail.saturating_mul(s.f_frsize) < need {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
-                "ruang disk tidak cukup",
+                "Not enough disk space",
             ));
         }
     }
@@ -584,7 +584,7 @@ fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
         if ok != 0 && free_avail < need {
             return Err(io::Error::new(
                 io::ErrorKind::StorageFull,
-                "ruang disk tidak cukup",
+                "Not enough disk space",
             ));
         }
     }
@@ -1269,7 +1269,7 @@ impl XferPart {
         let Some(hop) = hop.filter(|_| peer != self.me.id) else {
             cx.emit(EngineEvent::Notice {
                 code: "files_peer_offline",
-                message: "Perangkat tujuan tidak tersambung.".into(),
+                message: "The destination device is not connected.".into(),
             });
             return None;
         };
@@ -1469,7 +1469,7 @@ impl XferPart {
                 cx.emit(EngineEvent::Notice {
                     code: "transfer_protocol_violation",
                     message: format!(
-                        "Perangkat {} melanggar protokol transfer ({why}).",
+                        "Device {} violated the transfer protocol ({why}).",
                         hex8(peer)
                     ),
                 });
@@ -2285,7 +2285,7 @@ impl XferPart {
                             cx.emit(EngineEvent::Notice {
                                 code: "files_skipped",
                                 message: format!(
-                                    "{skipped} tautan simbolis atau berkas khusus tidak ikut dikirim."
+                                    "Skipped {skipped} symbolic links or special files."
                                 ),
                             });
                         }
