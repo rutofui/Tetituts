@@ -36,7 +36,7 @@ pub fn finalize(raw: &Value) -> (Value, i32) {
         let detail = a["detail"].as_str().unwrap_or("");
         actions.push(match (name, status) {
             (Some(n), Some(s)) => json!({"name": clip(n), "status": s, "detail": clip(detail)}),
-            _ => json!({"name": "laporan", "status": "fail", "detail": format!("aksi tidak valid: {}", clip(&a.to_string()))}),
+            _ => json!({"name": "report", "status": "fail", "detail": format!("Invalid action: {}", clip(&a.to_string()))}),
         });
     }
     let console_errors: Vec<String> = raw["console_errors"]
@@ -50,7 +50,7 @@ pub fn finalize(raw: &Value) -> (Value, i32) {
         })
         .unwrap_or_default();
     if actions.is_empty() {
-        actions.push(json!({"name": "laporan", "status": "fail", "detail": "laporan kosong atau tidak valid"}));
+        actions.push(json!({"name": "report", "status": "fail", "detail": "The report is empty or invalid."}));
     }
     // Galat konsol selalu menggagalkan, walau halaman lupa menandainya.
     if !console_errors.is_empty()
@@ -77,7 +77,7 @@ pub fn finalize(raw: &Value) -> (Value, i32) {
 
 /// Tulis laporan: ke `path` secara atomik, atau ke stdout bila `None`.
 pub fn write_report(path: Option<&Path>, report: &Value) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(report).expect("laporan serializable");
+    let text = serde_json::to_string_pretty(report).expect("self-test report can be serialized");
     let Some(path) = path else {
         println!("{text}");
         return Ok(());
@@ -104,7 +104,7 @@ impl Sink {
         }
         let (report, mut code) = finalize(raw);
         if let Err(e) = write_report(self.report.as_deref(), &report) {
-            eprintln!("Tetituts: laporan tidak dapat ditulis: {e}");
+            eprintln!("Tetituts: could not write the report: {e}");
             code = code.max(1);
         }
         app.exit(code);
@@ -123,9 +123,9 @@ pub fn selftest_ui_report(
 ) -> Result<(), String> {
     let sink = app
         .try_state::<Sink>()
-        .ok_or("bukan proses --self-test ui")?;
+        .ok_or("This process is not running --self-test ui.")?;
     if window.label() != "main" {
-        return Err("jendela tidak diizinkan".into());
+        return Err("The window is not authorized.".into());
     }
     sink.finish(&app, &report);
     Ok(())
@@ -155,7 +155,10 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
                 let sink = handle.state::<Sink>();
                 sink.finish(
                     &handle,
-                    &failure("timeout", "halaman self-test tidak melapor dalam 30 detik"),
+                    &failure(
+                        "timeout",
+                        "The self-test page did not report within 30 seconds.",
+                    ),
                 );
             });
             Ok(())
@@ -164,7 +167,7 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
     {
         Ok(app) => app,
         Err(e) => {
-            eprintln!("Tetituts: self-test ui tidak dapat membuka jendela: {e}");
+            eprintln!("Tetituts: could not open the UI self-test window: {e}");
             return 1;
         }
     };
@@ -177,7 +180,10 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
             api.prevent_exit();
             handle.state::<Sink>().finish(
                 handle,
-                &failure("jendela", "jendela ditutup sebelum laporan"),
+                &failure(
+                    "window",
+                    "The window closed before the test reported its results.",
+                ),
             );
         }
     });

@@ -65,7 +65,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        format!("wayland::capture: {what} tidak didukung di backend ini"),
+        format!("wayland::capture: {what} is unsupported by this backend"),
     )
 }
 
@@ -91,7 +91,7 @@ impl ControlState {
         if !chord.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture: chord tidak sah (tuts tak dikenal atau tanpa modifier)",
+                "Input capture: the shortcut requires a recognized key and a modifier",
             ));
         }
         self.chord = chord.clone();
@@ -103,7 +103,7 @@ impl ControlState {
         if max == Some(Duration::ZERO) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture: watchdog nol tidak sah",
+                "Input capture: the watchdog timeout must be greater than zero",
             ));
         }
         self.watchdog = max;
@@ -166,7 +166,7 @@ impl InputSource for Source {
 
     fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
         if !self.portal_ready() {
-            return Err(unsupported("start (portal InputCapture tidak tersedia)"));
+            return Err(unsupported("start (InputCapture portal unavailable)"));
         }
         let (core, link) = os::start(events)?;
         Ok(Box::new(Control {

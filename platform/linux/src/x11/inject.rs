@@ -498,7 +498,7 @@ mod xvfb {
                 }
             })
             .unwrap_or_else(|| {
-                panic!("butuh server X: DISPLAY tidak ada / tak terjangkau: {last:?}")
+                panic!("butuh server X: DISPLAY is unset / tak terjangkau: {last:?}")
             });
         let s = &c.setup().roots[n];
         let (root, size) = (s.root, (s.width_in_pixels, s.height_in_pixels));

@@ -346,9 +346,7 @@ impl Client {
         let seat: WlSeat = globals.bind(&qh, 1..=1, ()).map_err(other)?;
         let ctl = ExtCtl::bind(&globals, &qh, &seat)
             .or_else(|| WlrCtl::bind(&globals, &qh, &seat))
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::Unsupported, "tanpa manajer data-control")
-            })?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "No data-control manager"))?;
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 tokens: TokenState::new(),
@@ -392,7 +390,7 @@ impl Client {
         if g.dead {
             return Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "clipboard wayland: koneksi data-control putus",
+                "Wayland clipboard: the data-control connection closed",
             ));
         }
         Ok(g)
@@ -404,7 +402,7 @@ impl Client {
             let g = self.guard()?;
             let cur = match &g.current {
                 Some(c) if g.tokens.is(token) => c,
-                _ => return Err(other("clipboard berubah saat dibaca")),
+                _ => return Err(other("The clipboard changed while being read")),
             };
             let (r, w) = std::io::pipe()?;
             cur.offer.receive(mime, w.as_fd());
@@ -498,7 +496,10 @@ impl ClipboardBackend for Client {
         };
         let bytes = self.fetch(token, m, MAX_TEXT)?;
         let text = String::from_utf8(bytes).map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "clipboard: teks bukan UTF-8")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Clipboard: the text is not valid UTF-8",
+            )
         })?;
         done(if text.is_empty() {
             ClipContent::Empty

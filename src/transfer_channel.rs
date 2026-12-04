@@ -1280,7 +1280,7 @@ mod tests {
             (first(PL as u64), chunk(1, 0, 10)),         // bukan dari resume
             (first(0), vec![END]),                       // END sebelum waktunya
             (first(0), vec![ACK]),                       // ACK dari pengirim
-            (first(0), vec![9, 9]),                      // tag tak dikenal
+            (first(0), vec![9, 9]),                      // Unknown tag
             (first(0), chunk(1, 0, 0)),                  // chunk kosong
             (None, chunk(1, 0, 10)),                     // chunk padahal sudah lengkap
         ];

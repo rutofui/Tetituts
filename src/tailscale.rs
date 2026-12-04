@@ -319,34 +319,37 @@ pub fn parse_status(json: &[u8]) -> io::Result<TailscaleStatus> {
         Some("Running") => (TailscaleState::Running, None),
         Some("NeedsLogin") => (
             TailscaleState::Stopped,
-            Some("Tailscale belum masuk (perlu login)".to_string()),
+            Some("Sign in to Tailscale to connect.".to_string()),
         ),
         Some("NeedsMachineAuth") => (
             TailscaleState::Stopped,
-            Some("Tailscale menunggu persetujuan perangkat (belum masuk penuh)".to_string()),
+            Some("Tailscale is waiting for device approval.".to_string()),
         ),
-        Some("Stopped") => (TailscaleState::Stopped, Some("Tailscale mati".to_string())),
+        Some("Stopped") => (
+            TailscaleState::Stopped,
+            Some("Tailscale is stopped.".to_string()),
+        ),
         Some("Starting") => (
             TailscaleState::Stopped,
             Some("Tailscale sedang mulai".to_string()),
         ),
         Some("NoState") => (
             TailscaleState::Stopped,
-            Some("Tailscale belum punya status".to_string()),
+            Some("Tailscale has not reported its status yet.".to_string()),
         ),
         Some(other) => (
             TailscaleState::Unknown,
-            Some(format!("BackendState tak dikenal: {other}")),
+            Some(format!("Unrecognized Tailscale backend state: {other}")),
         ),
         None => (
             TailscaleState::Unknown,
-            Some("BackendState tidak ada".to_string()),
+            Some("Tailscale did not report a backend state.".to_string()),
         ),
     };
     let limited = raw.peers.unwrap_or_default();
     let detail = match (&state, limited.total > MAX_TS_PEERS) {
         (TailscaleState::Running, true) => Some(format!(
-            "peer dipotong: {MAX_TS_PEERS} dari {}",
+            "Showing {MAX_TS_PEERS} of {} Tailscale peers",
             limited.total
         )),
         _ => detail,
@@ -435,7 +438,7 @@ fn common_locations() -> Vec<PathBuf> {
 pub fn status() -> TailscaleStatus {
     match locate_cli() {
         Some(cli) => status_with(&cli, STATUS_TIMEOUT),
-        None => TailscaleStatus::bare(TailscaleState::Absent, "CLI tailscale tidak ditemukan"),
+        None => TailscaleStatus::bare(TailscaleState::Absent, "Tailscale CLI not found"),
     }
 }
 
@@ -484,13 +487,13 @@ pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return TailscaleStatus::bare(
                 TailscaleState::Absent,
-                format!("CLI tailscale tidak ditemukan: {}", cli.display()),
+                format!("Tailscale CLI not found: {}", cli.display()),
             )
         }
         Err(e) => {
             return TailscaleStatus::bare(
                 TailscaleState::Unknown,
-                format!("gagal menjalankan {}: {e}", cli.display()),
+                format!("Could not run {}: {e}", cli.display()),
             )
         }
     };
@@ -513,7 +516,7 @@ pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
                 let _ = child.wait();
                 return TailscaleStatus::bare(
                     TailscaleState::Unknown,
-                    format!("gagal menunggu tailscale: {e}"),
+                    format!("Could not wait for the Tailscale process: {e}"),
                 );
             }
         }
@@ -523,7 +526,7 @@ pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
             return TailscaleStatus::bare(
                 TailscaleState::Unknown,
                 format!(
-                    "tailscale status melewati batas waktu {} ms (proses dihentikan)",
+                    "tailscale status timed out after {} ms (process terminated)",
                     timeout.as_millis()
                 ),
             );
@@ -546,16 +549,16 @@ pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
             .unwrap_or("")
             .trim();
         let detail = if first.is_empty() {
-            format!("tailscale status gagal ({exit})")
+            format!("tailscale status failed ({exit})")
         } else {
-            format!("tailscale status gagal ({exit}): {first}")
+            format!("tailscale status failed ({exit}): {first}")
         };
         return TailscaleStatus::bare(TailscaleState::Stopped, detail);
     }
     if over {
         return TailscaleStatus::bare(
             TailscaleState::Unknown,
-            format!("keluaran tailscale melebihi {MAX_STATUS_BYTES} byte"),
+            format!("Tailscale output exceeds {MAX_STATUS_BYTES} bytes"),
         );
     }
     parse_status(&stdout)
@@ -575,14 +578,14 @@ mod tests {
     fn parse_stopped_and_needs_login_differ_by_detail() {
         let s = parse_status(TS_STOPPED.as_bytes()).unwrap();
         assert_eq!(s.state, TailscaleState::Stopped);
-        assert!(s.detail.as_deref().unwrap().contains("mati"));
+        assert!(s.detail.as_deref().unwrap().contains("stopped"));
         assert!(s.peers.is_empty());
         assert_eq!(s.view().addresses, Vec::<String>::new());
         assert!(s.candidates().is_empty());
 
         let l = parse_status(TS_NEEDS_LOGIN.as_bytes()).unwrap();
         assert_eq!(l.state, TailscaleState::Stopped);
-        assert!(l.detail.as_deref().unwrap().contains("login"));
+        assert!(l.detail.as_deref().unwrap().contains("Sign in"));
         assert_ne!(s.detail, l.detail);
     }
 
@@ -743,7 +746,7 @@ mod tests {
         assert!(s.peers.len() <= MAX_TS_PEERS);
         assert!(s.candidates().len() <= MAX_TS_CANDIDATES);
         let d = s.detail.unwrap();
-        assert!(d.contains("dipotong") && d.contains("40000"), "{d}");
+        assert!(d.contains("Showing") && d.contains("40000"), "{d}");
         let ok = parse_status(ts_running_many_peers(MAX_TS_PEERS).as_bytes()).unwrap();
         assert_eq!(ok.peers.len(), MAX_TS_PEERS);
         assert_eq!(ok.detail, None);
@@ -756,7 +759,10 @@ mod tests {
         assert_eq!(s.peers.len(), MAX_TS_PEERS);
         assert_eq!(s.candidates().len(), 44);
         assert_eq!(s.peers.iter().filter(|p| !p.online).count(), 212);
-        assert_eq!(s.detail.as_deref(), Some("peer dipotong: 256 dari 300"));
+        assert_eq!(
+            s.detail.as_deref(),
+            Some("Showing 256 of 300 Tailscale peers")
+        );
     }
 
     #[test]
@@ -862,7 +868,7 @@ mod tests {
         let cli = fake_cli(&dir, "head -c 6000000 /dev/zero");
         let s = status_with(&cli, Duration::from_secs(10));
         assert_eq!(s.state, TailscaleState::Unknown);
-        assert!(s.detail.unwrap().contains("melebihi"));
+        assert!(s.detail.unwrap().contains("exceeds"));
 
         // (c) menggantung: dibunuh sebelum ~3 s, proses tidak tersisa.
         let pidfile = dir.join("pid");
@@ -874,7 +880,7 @@ mod tests {
         let s = status_with(&cli, Duration::from_millis(500));
         assert!(t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());
         assert_eq!(s.state, TailscaleState::Unknown);
-        assert!(s.detail.unwrap().contains("batas waktu"));
+        assert!(s.detail.unwrap().contains("timed out"));
         let pid = std::fs::read_to_string(&pidfile)
             .unwrap()
             .trim()

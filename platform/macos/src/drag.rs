@@ -43,7 +43,7 @@ impl Drag {
     pub fn new() -> io::Result<Drag> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "drag: belum diimplementasikan (kerangka WS-01)",
+            "Native drag and drop is not implemented",
         ))
     }
 }
@@ -133,7 +133,7 @@ pub fn names_match(expected: &[String], got: &[PathBuf]) -> Result<(), String> {
     if want == have.iter().map(String::as_str).collect::<Vec<_>>() {
         Ok(())
     } else {
-        Err(format!("nama berkas {have:?} != harapan {want:?}"))
+        Err(format!("File name {have:?} differs from expected {want:?}"))
     }
 }
 
@@ -144,11 +144,15 @@ pub fn verify_delivery(
     delivered: &Path,
     expected: &[u8],
 ) -> Result<(), String> {
-    let got = std::fs::read(delivered)
-        .map_err(|e| format!("berkas tujuan {} tak terbaca: {e}", delivered.display()))?;
+    let got = std::fs::read(delivered).map_err(|e| {
+        format!(
+            "Could not read destination file {}: {e}",
+            delivered.display()
+        )
+    })?;
     if got != expected {
         return Err(format!(
-            "isi berkas tujuan {} berbeda ({} byte, harapan {})",
+            "The destination file {} has different contents ({} bytes, expected {})",
             delivered.display(),
             got.len(),
             expected.len()
@@ -157,16 +161,19 @@ pub fn verify_delivery(
     if let Some(root) = root {
         let r = root
             .canonicalize()
-            .map_err(|e| format!("akar {} tak bisa diurai: {e}", root.display()))?;
-        let d = delivered
-            .canonicalize()
-            .map_err(|e| format!("tujuan {} tak bisa diurai: {e}", delivered.display()))?;
+            .map_err(|e| format!("Could not resolve the root {}: {e}", root.display()))?;
+        let d = delivered.canonicalize().map_err(|e| {
+            format!(
+                "Could not resolve the destination {}: {e}",
+                delivered.display()
+            )
+        })?;
         let rel = d
             .strip_prefix(&r)
-            .map_err(|_| format!("{} di luar akar {}", d.display(), r.display()))?;
+            .map_err(|_| format!("{} is outside the root {}", d.display(), r.display()))?;
         if rel.components().count() < 2 {
             return Err(format!(
-                "{} langsung di akar {} (bukan subfolder)",
+                "{} is directly under the root {} (expected a subfolder)",
                 d.display(),
                 r.display()
             ));
@@ -180,11 +187,14 @@ pub fn source_intact(src: &Path, expected: &[u8]) -> Result<(), String> {
     match std::fs::read(src) {
         Ok(b) if b == expected => Ok(()),
         Ok(b) => Err(format!(
-            "sumber {} berubah ({} byte)",
+            "Source file {} changed ({} bytes)",
             src.display(),
             b.len()
         )),
-        Err(e) => Err(format!("sumber {} hilang/tak terbaca: {e}", src.display())),
+        Err(e) => Err(format!(
+            "Source {} is missing or unreadable: {e}",
+            src.display()
+        )),
     }
 }
 
@@ -238,21 +248,21 @@ pub fn judge_cancel(
     ended: Option<std::time::Instant>,
 ) -> Result<String, String> {
     let Some(en) = ended else {
-        return Err("sesi tidak berakhir (endedAtPoint tak terpanggil)".into());
+        return Err("The session did not end (endedAtPoint was not called)".into());
     };
     let ts = format!(
-        "tombol_saat_akhir={buttons_at_end:?}, escape_saat_akhir={esc_at_end:?}, escape_dicuplik={}",
-        esc.map_or("tidak".to_string(), |e| if e <= en {
-            "sebelum/saat akhir".into()
+        "buttons_at_end={buttons_at_end:?}, escape_at_end={esc_at_end:?}, escape_sampled={}",
+        esc.map_or("no".to_string(), |e| if e <= en {
+            "before or at session end".into()
         } else {
-            "setelah akhir".into()
+            "after session end".into()
         })
     );
     match buttons_at_end {
-        None => return Err(format!("keadaan tombol saat akhir tak tercatat ({ts})")),
+        None => return Err(format!("Button state at session end was not recorded ({ts})")),
         Some(b) if b & 1 == 0 => {
             return Err(format!(
-                "tombol kiri sudah dilepas saat sesi berakhir: bukan pembatalan Escape ({ts})"
+                "The left button was already released at session end, so Escape did not cancel the session ({ts})"
             ))
         }
         Some(_) => {}
@@ -260,7 +270,7 @@ pub fn judge_cancel(
     let esc_seen = esc.is_some_and(|e| e <= en) || esc_at_end == Some(true);
     if !esc_seen {
         return Err(format!(
-            "Escape tidak tercatat sebelum/saat sesi berakhir ({ts})"
+            "Escape was not recorded before or at session end ({ts})"
         ));
     }
     Ok(ts)
@@ -455,7 +465,7 @@ define_class!(
         ) {
             let iv = self.ivars();
             let res = match url.path() {
-                None => Err("URL tujuan tanpa path".to_string()),
+                None => Err("The destination URL has no path".to_string()),
                 Some(p) => {
                     let dest = PathBuf::from(p.to_string());
                     std::fs::copy(&iv.source, &dest)
@@ -636,7 +646,7 @@ impl DropZoneView {
         let Some(objs) = objs else {
             lock(&iv.log)
                 .errors
-                .push("pasteboard tanpa file promise".into());
+                .push("The pasteboard contains no file promise".into());
             return false;
         };
         let dest = NSURL::fileURLWithPath_isDirectory(
@@ -755,17 +765,17 @@ mod tests {
         assert!(verify_delivery(Some(&root), &ok, b"isi").is_ok());
         assert!(verify_delivery(None, &direct, b"isi").is_ok());
         let e = verify_delivery(Some(&root), &direct, b"isi").unwrap_err();
-        assert!(e.contains("bukan subfolder"), "{e}");
+        assert!(e.contains("expected a subfolder"), "{e}");
         assert!(verify_delivery(Some(&root), &ok, b"lain")
             .unwrap_err()
-            .contains("berbeda"));
+            .contains("different contents"));
         let other = scratch("elsewhere");
         let out = other.join("sub").join("h.txt");
         std::fs::create_dir_all(out.parent().unwrap()).unwrap();
         std::fs::write(&out, b"isi").unwrap();
         assert!(verify_delivery(Some(&root), &out, b"isi")
             .unwrap_err()
-            .contains("di luar"));
+            .contains("outside the root"));
         assert!(verify_delivery(Some(&root), &sub.join("nope"), b"isi").is_err());
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_dir_all(other).unwrap();
@@ -819,12 +829,12 @@ mod tests {
         assert!(judge_cancel(Some(at(151)), Some(false), Some(1), Some(at(150))).is_err());
         // Tombol sudah dilepas saat berakhir: gagal walau Escape tercatat.
         let e = judge_cancel(Some(at(100)), Some(true), Some(0), Some(at(150))).unwrap_err();
-        assert!(e.contains("sudah dilepas"), "{e}");
+        assert!(e.contains("already released"), "{e}");
         assert!(judge_cancel(Some(at(100)), Some(true), Some(2), Some(at(150))).is_err());
         assert!(judge_cancel(Some(at(100)), Some(true), None, Some(at(150))).is_err());
         // Escape tak tercatat: gagal.
         let e = judge_cancel(None, Some(false), Some(1), Some(at(150))).unwrap_err();
-        assert!(e.contains("Escape tidak tercatat"), "{e}");
+        assert!(e.contains("Escape was not recorded"), "{e}");
         assert!(judge_cancel(None, None, Some(1), Some(at(150))).is_err());
         // Sesi tak berakhir: gagal.
         assert!(judge_cancel(Some(at(100)), Some(true), Some(1), None).is_err());

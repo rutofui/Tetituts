@@ -1,91 +1,103 @@
-# GF-KEY: keyboard lintas layout, IME, dead key, AltGr, tukar Ctrl/Cmd
+# GF-KEY — Keyboard layouts, IMEs, dead keys, AltGr, and Ctrl/Cmd swapping
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status is pending. No hardware runs are recorded. Leave capability-matrix cell statuses pending when only local evidence is available.
 
-## Tujuan
+## Objective
 
-Mencatat dan memverifikasi perilaku keyboard saat layout pengendali berbeda dari layout tujuan. Semantik yang diuji (plan, "TIDAK termasuk" butir 10 dan plan asal bagian 5): pengendali mengirim POSISI TUTS FISIK (HID usage) beserta status tekan/lepas, bukan karakter; KARAKTER yang muncul mengikuti layout keyboard yang aktif di TUJUAN; opsi tukar Ctrl/Cmd per tujuan. IME, dead key, dan AltGr tidak dikerjakan secara khusus oleh plan ini; gerbang ini menguji batasnya dan mencatatnya. Tiap kasus dinilai dengan taksonomi butir gerbang: `lulus` bila sesuai semantik di atas; `gagal` bila tidak, dengan catatan jenis: "batas: …" (perilaku terbatas tanpa kerusakan keadaan, mis. IME tidak menyusun) atau "menyimpang: …" (karakter mengikuti layout pengendali, tuts hilang/ganda, modifier/tuts tersangkut, komposisi merusak tujuan lain; ini cacat dan P1 bila tuts tersangkut). Batas tercatat TIDAK PERNAH menaikkan baris matriks (matriks, Aturan 4): baris `X-KEY-*` naik hanya bila semua kasusnya `lulus`.
+Verify keyboard behavior when the controller and target use different layouts. The controller sends physical key positions as HID usages with press or release state. The active layout on the target determines the characters that appear. Ctrl/Cmd swapping is a per-target option. See the plan's item 10 under “Out of scope” and section 5 of the original plan.
 
-## Perangkat dan prasyarat
+The plan does not define special handling for IMEs, dead keys, or AltGr. This gate measures their limits. Mark a case `passed` when it follows the expected semantics. Otherwise mark it `failed` and record one of the following:
 
-| Butir | Syarat |
+- **Limitation.** The feature has limited behavior without corrupting input state. An IME that does not compose is one example.
+- **Deviation.** Characters follow the controller's layout, keystrokes disappear or repeat, keys or modifiers stick, or composition interferes with another target. These are defects. Stuck keys are P1.
+
+Documenting a limitation does not advance a matrix row under rule 4. An `X-KEY-*` row can advance only when all required cases pass.
+
+## Devices and prerequisites
+
+| Item | Requirement |
 |---|---|
-| Perangkat | Pasangan OS dengan layout berbeda. Minimal tiga pasangan berarah, tiap pasangan dengan layout pengendali berbeda dari tujuan: (1) macOS <-> Windows, (2) macOS <-> Linux (X11 dan, bila tersedia, Wayland), (3) Windows <-> Linux. Pasangan sesama OS dengan layout berbeda (mis. Mac US ke Mac DE) boleh ditambahkan. Dua perangkat pada satu LAN per pasangan; perangkat yang sama boleh dipakai di beberapa pasangan. |
-| Layout uji | Minimal: US QWERTY, DE QWERTZ (AltGr, `@` `€` `\|`, dead key), FR AZERTY, satu layout dengan dead key (US-International atau DE `´` `^` `` ` ``). Untuk IME: Jepang (Hiragana/Kana) atau Mandarin pinyin atau Korea pada tujuan; IME pada tiap OS yang diuji dicatat. Layout dan IME aktif di tiap perangkat dicatat sebelum tiap langkah. |
-| Prasyarat gerbang | Kendali dasar di OS bersangkutan berfungsi (GF-MAC2, GF-WIN, GF-X11, atau GF-WL untuk OS itu sudah dijalankan pada versi build yang sama, atau paling tidak GF-XXX.2 dari runbook itu lulus pada build ini). Tanpa itu, kegagalan di sini tidak dapat dibedakan dari kegagalan kendali dasar. |
-| Alat | Editor teks sederhana di tujuan dan kolom kata sandi/Tampilan tuts mentah (mis. penampil kode tuts: `xev` di X11, "Keyboard Viewer" macOS, `showkey`/penampil input Windows yang dicatat); sesi kedua untuk menghentikan proses bila tuts tersangkut (R-2). |
-| Build | Build biasa TANPA `dev-hooks` di tiap perangkat; Langkah 0 runbook OS terkait. |
+| Devices | Test at least three directed OS pairings, with a different layout on the controller and the target in each pairing. Cover macOS ↔ Windows, macOS ↔ Linux (X11 and Wayland where available), and Windows ↔ Linux. You may also test two devices on the same OS with different layouts, such as a US Mac controlling a German Mac. Use two devices on the same LAN for each pairing. Devices may be reused. |
+| Layouts | Use at least US QWERTY, German QWERTZ (AltGr, `@` `€` `\|`, dead key), French AZERTY, and a layout with a dead key (US-International or German `´` `^` `` ` ``). For IME testing, use Japanese Hiragana/Kana, Mandarin pinyin, or Korean on the target. Record the IME used on each OS. Before each step, record the active layout and IME on both devices. |
+| Gates | Confirm basic control works on the OS under test. Use GF-MAC2, GF-WIN, GF-X11, or GF-WL on the same build. At minimum, step GF-XXX.2 of the applicable runbook must pass. This establishes whether a later failure is specific to keyboard layout or IME behavior. |
+| Tools | Use a plain text editor and a password field or raw keystroke viewer on the target. Examples include `xev` on X11, Keyboard Viewer on macOS, and `showkey` or a documented alternative for viewing input on Windows. Keep a second session available to terminate the process if a key sticks (R-2). |
+| Build | Use the normal build without `dev-hooks` on each device. Follow Step 0 of the relevant OS runbook. |
 
-## Langkah 0: bangun dan luncurkan
+## Step 0. Build and launch
 
-Di TIAP perangkat peserta, jalankan Langkah 0 runbook OS-nya (GF-MAC2 Langkah 0, GF-WIN Langkah 0, GF-X11 Langkah 0, atau GF-WL Langkah 0 untuk compositor yang dipakai): bangun aplikasi desktop tanpa `dev-hooks`, luncurkan lewat jalur peluncuran OS itu, dan pastikan adaptor native terpilih (kemampuan `CONTROL_SOURCE`/`CONTROL_TARGET` terisi; bukan komponen nol, bukan tiruan; tidak ada `dev-hooks-active.json`). Penampil kemampuan di UI: menunggu WS-40/WS-53. Tambahan khusus GF-KEY: catat layout dan IME aktif tiap perangkat dengan perintah OS (macOS: Pengaturan Sistem > Keyboard > Sumber Masukan; Windows: Pengaturan > Waktu & Bahasa > Bahasa & wilayah; X11: `setxkbmap -query`; Wayland: pengaturan desktop, catat tampilan sumber masukan).
+Follow Step 0 of GF-MAC2, GF-WIN, GF-X11, or GF-WL for the participating devices and compositor. Build the desktop app without `dev-hooks` and launch it through the normal path for the OS. Verify native adapters selected using the `CONTROL_SOURCE` and `CONTROL_TARGET` flags. Neither a null nor a mock component qualifies, and `dev-hooks-active.json` must be absent. UI capability reporting is tracked under WS-40 and WS-53.
 
-## Langkah uji
+Record the active layout and IME on each device. On macOS, use System Settings > Keyboard > Input Sources. On Windows, use Settings > Time & language > Language & region. On X11, use `setxkbmap -query`. On Wayland, record the input sources shown in the desktop settings.
 
-Untuk tiap pasangan berarah (pengendali -> tujuan), ulangi blok. Catat layout pengendali (Lp) dan layout tujuan (Lt) tiap kali.
+## Test steps
 
-- **GF-KEY.1 Karakter mengikuti layout tujuan (X-KEY-LAYOUT).** Lp = US, Lt = DE: tekan tuts fisik berlabel Y (US) dan Z (US) di pengendali; di tujuan tampil `z` dan `y` (posisi fisik, bukan label pengendali). Ulangi untuk baris angka/simbol (`-`, `=`, `[`, `]`, `;`, `'`, `\`, `/`), tuts ekstra ISO (`<` `>` `|`), dengan Shift. Lakukan juga Lp = DE, Lt = US; Lp = FR, Lt = US/DE; Lp = US, Lt = FR. Hasil: karakter yang muncul = karakter yang dihasilkan tuts di posisi itu pada layout tujuan; tidak ada karakter yang mengikuti layout pengendali; ketik 200 karakter acak dan bandingkan dengan keluaran yang diharapkan dari tabel posisi tuts (dibuat penguji sebelumnya).
-- **GF-KEY.2 Layout sama sebagai kontrol.** Lp = Lt = US (atau sama pada kedua sisi): karakter identik. Hasil: jadi pembanding bahwa penyimpangan di langkah lain berasal dari layout.
-- **GF-KEY.3 Pintasan (Ctrl/Cmd, Alt) pada layout berbeda.** Pintasan umum (salin, tempel, potong, urung, pilih semua, cari, simpan) memakai posisi fisik: pada Lt yang menempatkan huruf berbeda, catat apakah pintasan memicu aksi berdasarkan huruf layout tujuan (perilaku OS tujuan) dan bukan huruf di pengendali. Hasil: perilaku dicatat; tidak ada modifier tersangkut.
-- **GF-KEY.4 Tukar Ctrl/Cmd per tujuan (X-KEY-CTRLCMD).** Pengendali Mac, tujuan Windows/Linux, lalu pengendali Windows/Linux dengan tujuan Mac. Tanpa tukar: Cmd+C dari Mac tiba sebagai Win/Super+C di tujuan; dengan tukar nyala untuk tujuan itu (HID Ctrl <-> GUI/Cmd, kiri dan kanan), Cmd+C/V/X/A/Z/F/S di Mac memicu Ctrl+C/V/X/A/Z/F/S di tujuan; Ctrl asli dari Mac tiba sebagai Win/Super. Hasil: tukar berlaku per tujuan (dua tujuan dengan pengaturan berbeda tidak saling memengaruhi); mematikan tukar kembali ke perilaku semula tanpa restart; tidak ada modifier tersangkut saat tukar diubah di tengah kendali (dicatat; batas boleh ditulis jika tukar hanya berlaku pada sesi/lease berikutnya).
-- **GF-KEY.5 AltGr (X-KEY-ALTGR).** Lt = DE (atau PL, atau layout dengan AltGr lain): tekan tuts Alt KANAN (HID RightAlt) di pengendali + `Q`, `E`, `7`, `8`, `9`, `0`, `<`/`>`/`|`: tujuan menghasilkan `@`, `€`, `{`, `[`, `]`, `}`, `|` sesuai layout. Per OS tujuan: Windows memperlakukan AltGr sebagai Ctrl+Alt kiri sintetis (pastikan tidak ada Ctrl tersangkut dan tidak memicu pintasan); macOS memakai Option kanan; X11/Wayland memakai ISO_Level3_Shift (xkb). Pengendali Mac (Option kanan) ke tujuan Windows DE, dan pengendali Windows DE (AltGr) ke tujuan Mac. Hasil: karakter benar atau batas tercatat (mis. AltGr dari pengendali Windows tiba sebagai Ctrl+Alt di tujuan dan tidak menghasilkan karakter); tidak ada Ctrl/Alt tersangkut setelah dilepas.
-- **GF-KEY.6 Dead key (X-KEY-DEADKEY).** Lt dengan dead key (DE `´` lalu `e`, `^` lalu `a`, `` ` `` lalu `o`; US-International `'` lalu `e`, `~` lalu `n`): ketik urutan dead key + huruf di pengendali; tujuan menghasilkan `é`, `â`, `ò`, `ñ`. Juga dead key lalu spasi (menghasilkan simbol berdiri sendiri), dead key ganda, dan dead key lalu tuts non-huruf. Uji dengan melintasi tepi di tengah urutan (dead key ditekan, lalu fokus berpindah): catat perilaku (urutan putus, dead key bocor ke tujuan lain?). Hasil: urutan lengkap pada satu tujuan menghasilkan karakter benar; urutan yang terputus tidak meninggalkan keadaan dead key yang merusak tujuan lain, atau batas dicatat.
-- **GF-KEY.7 IME (X-KEY-IME).** Aktifkan IME di TUJUAN (mis. Hiragana atau pinyin); ketik dari pengendali tuts fisik yang menyusun komposisi (`n`,`i`,`h`,`o`,`n`,`g`,`o`), tekan konversi dan konfirmasi (Spasi, Enter), batalkan dengan Escape. Pindah IME on/off memakai pintasan milik tujuan (Ctrl+Spasi/Cmd+Spasi/Win+Spasi/Caps Lock/tuts Eisu-Kana, dicatat per OS) dikirim dari pengendali. Hasil: komposisi dan konversi bekerja di tujuan (jendela kandidat di tujuan), atau batas tercatat (mis. komposisi pecah saat fokus berpindah, tuts IME khusus tidak terpetakan). Catat bahwa IME pengendali tidak aktif selama kendali (tuts disuplai sebagai posisi fisik) dan bahwa tuts yang tak terpetakan dilaporkan sebagai hitungan.
-- **GF-KEY.8 Caps Lock, Num Lock, tuts khusus.** Caps Lock di pengendali vs keadaan lock di tujuan; numpad dengan Num Lock; tuts media/fungsi/Fn; tuts Super/Win/Cmd; PrintScreen: catat tiap hasil. Tuts yang tak terpetakan ke OS tujuan dilaporkan (daftar HID belum dipetakan), tidak crash.
-- **GF-KEY.9 Modifier tersangkut.** Setelah tiap langkah di atas, pastikan tidak ada modifier/tuts tersangkut di tujuan atau pengendali (ketik di editor; periksa penampil tuts mentah). Ulangi dengan memutus koneksi di tengah kombinasi modifier + dead key/AltGr: semua dilepas dengan waktu terukur + 200 ms <= 2 detik menurut AP ([README.md](README.md), "Aturan ukur pelepasan"; acuan = saat koneksi diputus; penampil input mentah di tujuan).
+Repeat the following block for each direction, from controller to target. Record the controller layout (Lp) and target layout (Lt) for every run.
 
-## Nilai yang dicatat
+- **GF-KEY.1. Characters follow the target layout (X-KEY-LAYOUT).** With Lp = US and Lt = DE, press the physical keys labeled Y and Z on the US controller. The target should type `z` and `y`. Repeat with the number and symbol keys (`-`, `=`, `[`, `]`, `;`, `'`, `\`, `/`) and the extra ISO key (`<` `>` `|`), including with Shift. Also test DE → US, FR → US and DE, and US → FR. Characters must match the physical key positions on the target layout. Type 200 random characters and compare the result against a table of expected characters by key position prepared before the test.
+- **GF-KEY.2. Matching-layout control.** Use US on both sides, or another shared layout. Verify the characters are identical. Use this result to attribute differences in the other steps to layout changes.
+- **GF-KEY.3. Shortcuts on different layouts.** Try common Ctrl/Cmd and Alt shortcuts for copy, paste, cut, undo, select all, find, and save. The controller sends physical key positions. If Lt places a different letter in that position, record whether the target OS acts on its own layout. Verify no modifier sticks.
+- **GF-KEY.4. Per-target Ctrl/Cmd swapping (X-KEY-CTRLCMD).** Test a Mac controller with a Windows or Linux target, then a Windows or Linux controller with a Mac target. With swapping off, Cmd+C from a Mac arrives as Win/Super+C. Enable swapping on that target to exchange left and right HID Ctrl with GUI/Cmd. Cmd+C/V/X/A/Z/F/S should arrive as Ctrl+C/V/X/A/Z/F/S, and native Mac Ctrl should arrive as Win/Super. Confirm the setting applies independently to two targets configured differently, and turning it off restores the original behavior without a restart. Change the setting during active control and confirm no modifier sticks. If it only takes effect with the next session or lease, record the limitation.
+- **GF-KEY.5. AltGr (X-KEY-ALTGR).** Use a DE, PL, or other AltGr layout on the target. Press the physical right Alt key (HID RightAlt) on the controller with `Q`, `E`, `7`, `8`, `9`, `0`, and `<`/`>`/`|`. Check the layout's expected symbols, such as `@`, `€`, `{`, `[`, `]`, `}`, and `|`. On Windows, AltGr synthesizes left Ctrl+Alt. Check for a stuck Ctrl or unintended shortcut. macOS uses right Option, while X11 and Wayland use ISO_Level3_Shift (xkb). Test right Option from a Mac controller to a Windows DE target, and AltGr from a Windows DE controller to a Mac target. Record a limitation if the character is unavailable, for example if Windows sends Ctrl+Alt and the target produces no character. Check that Ctrl and Alt release on both ends.
+- **GF-KEY.6. Dead keys (X-KEY-DEADKEY).** Use a target layout with dead keys. Test German `´` then `e`, `^` then `a`, and `` ` `` then `o`, plus US-International `'` then `e` and `~` then `n`. Expected examples are `é`, `â`, `ò`, and `ñ`. Also test a dead key followed by Space, which produces the standalone symbol, a double dead key, and a dead key followed by a non-letter. Press a dead key and cross a layout edge before completing the sequence. Record whether composition ends or carries over to the other target. Complete sequences on one target should produce the correct characters. Record any limitation and check whether interrupted composition interferes with another target.
+- **GF-KEY.7. IME (X-KEY-IME).** Activate an IME on the target, such as Hiragana or pinyin. From the controller, press the physical keys that produce a composition, for example `n`, `i`, `h`, `o`, `n`, `g`, `o`. Use Space and Enter to convert and confirm, and Escape to cancel. Send the target's IME toggle shortcut from the controller. Record the shortcut per OS, such as Ctrl+Space, Cmd+Space, Win+Space, Caps Lock, or Eisu/Kana. Composition and conversion should happen on the target, with the candidate window shown there. Record limitations such as composition ending when focus moves, or unmapped IME-specific keys. Verify that only physical key positions are sent, the controller's IME does not act during remote control, and unmapped keys are reported as a count.
+- **GF-KEY.8. Caps Lock, Num Lock, and special keys.** Compare the controller's Caps Lock with the target's lock state. Test the number pad with Num Lock, media keys, function keys and Fn, Super/Win/Cmd, and PrintScreen. Record each outcome. Check that keys with no target mapping are reported in the unmapped HID list and cause no crash.
+- **GF-KEY.9. Stuck modifiers.** After each step, type in a text editor and check a raw keystroke viewer on both devices to confirm no key or modifier is stuck. Repeat by disconnecting while a modifier plus a dead key or AltGr is held. For AP, use the disconnect as the start event and check raw input on the target. All keys must release with measured time + 200 ms ≤ 2 seconds. See [Measuring release timing](README.md#measuring-release-timing-ap).
 
-| Nilai | Satuan/format | Langkah |
+## Measurements to record
+
+| Measurement | Format | Step |
 |---|---|---|
-| Pasangan (pengendali OS/versi -> tujuan OS/versi) dan layout/IME aktif tiap sisi | teks | semua |
-| Tabel posisi tuts -> karakter yang diharapkan vs diterima (per layout tujuan) | tabel | 1, 2 |
-| Karakter menyimpang dari yang diharapkan | daftar + bilangan | 1 |
-| Hasil pintasan pada Lt berbeda | teks | 3 |
-| Hasil tukar Ctrl/Cmd: pemetaan yang diterima, per tujuan | tabel | 4 |
-| Hasil AltGr per OS tujuan: karakter, modifier sintetis | tabel | 5 |
-| Hasil dead key: urutan, hasil, perilaku saat terputus | tabel | 6 |
-| Hasil IME: IME, komposisi/konversi, pintasan on/off, batas | tabel | 7 |
-| Tuts tak terpetakan (HID) dan perilaku lock/numpad | daftar | 8 |
-| Modifier/tuts tersangkut, waktu pelepasan | bilangan, detik | 9 |
-| Batas yang didukung (ringkas, per pasangan) | teks | semua |
+| Directed pairing with OS version and active layout/IME on both devices | Text | All |
+| Physical key positions, expected characters, and actual characters per target layout | Table | 1, 2 |
+| Character deviations | List and count | 1 |
+| Shortcut outcomes on different target layouts | Text | 3 |
+| Ctrl/Cmd mapping observed per target | Table | 4 |
+| AltGr characters and synthetic modifiers per target OS | Table | 5 |
+| Dead key sequences, actual results, and disconnect behavior | Table | 6 |
+| IME, composition and conversion, toggle shortcuts, and limitations | Table | 7 |
+| Unmapped HID keys and lock or number pad behavior | List | 8 |
+| Stuck modifiers or keys, and release time | Count and seconds | 9 |
+| Summary of known limitations by pairing | Text | All |
 
-## Kriteria lulus
+## Pass criteria
 
-Per pasangan berarah yang diuji, untuk butir terkait:
-- GF-KEY.1/.2 (X-KEY-LAYOUT): karakter mengikuti layout tujuan pada seluruh kasus uji (200 karakter acak per kombinasi layout: 0 menyimpang dari tabel posisi tuts); nol karakter yang mengikuti layout pengendali; kontrol .2 identik.
-- GF-KEY.4 (X-KEY-CTRLCMD): tukar per tujuan sesuai pemetaan di atas pada 7/7 pintasan, dapat dinyalakan/dimatikan tanpa restart; dua tujuan dengan pengaturan berbeda tidak saling memengaruhi; 0 modifier tersangkut.
-- GF-KEY.5/6/7 (X-KEY-ALTGR, X-KEY-DEADKEY, X-KEY-IME): baris naik hanya bila SEMUA kasus `lulus` (karakter/komposisi benar sesuai layout dan IME tujuan). Kasus `gagal` dengan catatan "batas" ditulis di kolom Bukti baris itu (deskripsi, OS tujuan, layout/IME) dan baris tetap `menunggu-gerbang`. Satu pun kasus "menyimpang" adalah cacat yang harus diperbaiki (tiket), bukan batas.
-- GF-KEY.3/.8: perilaku tiap kasus dicatat; 0 modifier tersangkut; tuts tak terpetakan dilaporkan sebagai hitungan, 0 crash.
-- GF-KEY.9: nol modifier/tuts tersangkut; pelepasan saat koneksi diputus dengan waktu terukur + 200 ms <= 2 detik menurut AP.
-- Daftar batas tersusun dan lengkap untuk pasangan itu dan ditulis di kolom Bukti baris `X-KEY-*` terkait di `docs/matriks-kemampuan.md`, bukan disembunyikan; batas tidak dihitung sebagai dukungan.
-- Tes yang melewati dirinya (tes pemetaan `keymap` murni) bukan bukti gerbang. Pasangan atau butir yang tidak dapat dijalankan dicatat `belum dikerjakan` dan butir Tabel B terkait tidak ditutup.
+For each directed pairing and applicable check:
 
-## Sel matriks yang ditutup
+- GF-KEY.1 and .2 (X-KEY-LAYOUT). All characters follow the target layout, with zero deviations from the reference key-position table across 200 random characters per layout combination. No character follows the controller layout. The layouts in .2 produce identical results.
+- GF-KEY.4 (X-KEY-CTRLCMD). Swapping works per target for 7 of 7 shortcuts, toggles without a restart, and does not affect other targets configured differently. Zero modifiers stick.
+- GF-KEY.5, .6, and .7 (X-KEY-ALTGR, X-KEY-DEADKEY, and X-KEY-IME). Advance the row only after every case passes with correct characters or composition for the target layout and IME. Record any failed case with a limitation in the Evidence column, with its description, target OS, and layout or IME. Keep the row `pending-validation`. A deviation is a defect and requires a ticket.
+- GF-KEY.3 and .8. Record each case. Zero modifiers stick, unmapped keys are reported as a count, and there are zero crashes.
+- GF-KEY.9. Zero keys or modifiers stick. After disconnection, the AP-adjusted time to release is measured time + 200 ms ≤ 2 seconds.
+- Record all limitations by pairing in the Evidence column for the applicable `X-KEY-*` rows in [the capability matrix](../matriks-kemampuan.md). Limitations do not count as support.
+- Pure `keymap` mapping tests do not count as gate evidence. For pairings or items that cannot be run, mark `not-implemented` and leave the related Table B item open.
 
-Tidak ada sel grid yang ditutup langsung oleh gerbang ini (sel grid `os/role/feature/route` ditutup oleh gerbang OS dan gerbang rute). Butir Tabel B yang ditutup, bila kriteria di atas terpenuhi untuk pasangan yang dicakup: `X-KEY-LAYOUT` (GF-KEY.1, .2), `X-KEY-IME` (GF-KEY.7), `X-KEY-DEADKEY` (GF-KEY.6), `X-KEY-ALTGR` (GF-KEY.5), `X-KEY-CTRLCMD` (GF-KEY.4). Hasil dan batas dicatat di kolom Bukti Tabel B `docs/matriks-kemampuan.md`. Baris naik (`lulus-gerbang GF-KEY <tanggal>`) hanya bila semua kasusnya `lulus` pada ketiga pasangan wajib (lihat "Perangkat dan prasyarat"); Bukti menyebut pasangan yang diuji. Pasangan yang tidak diuji tidak diklaim.
+## Matrix cells covered
 
-## Bila gagal
+This gate closes no grid cells directly. The OS and route gates cover each `os/role/feature/route` cell. When the applicable cases pass, this gate covers Table B items `X-KEY-LAYOUT` (GF-KEY.1 and .2), `X-KEY-IME` (GF-KEY.7), `X-KEY-DEADKEY` (GF-KEY.6), `X-KEY-ALTGR` (GF-KEY.5), and `X-KEY-CTRLCMD` (GF-KEY.4). Record results and limitations in the Evidence column of Table B. Mark a row `validation-passed GF-KEY <date>` only when all of its cases pass for the three required pairings. Name the tested pairings in the evidence and limit claims to those pairings.
 
-Catat pasangan, OS+versi, layout/IME aktif kedua sisi, urutan tuts persis (posisi fisik), karakter yang diharapkan dan diterima, rekaman layar atau keluaran penampil tuts mentah, dan apakah ada modifier tersangkut. Butir di lembar hasil menjadi `gagal`; baris Tabel B terkait tetap `menunggu-gerbang` dengan Bukti "GF-KEY gagal <tanggal>, lembar hasil" (matriks, Aturan 5); tidak ada klaim parsial. Kegagalan P1 (tuts/modifier tersangkut, input bocor) menjadi tiket prioritas tertinggi ke pemilik adaptor (WS-20/WS-70/WS-71/WS-72) atau router (WS-13, tukar Ctrl/Cmd); keterbatasan yang bukan kerusakan dicatat `gagal` dengan catatan "batas" (bukan P1) dan ditulis di Bukti; baris tidak naik.
+## If a test fails
 
-## Lembar hasil
+Record the pairing, both OS versions, the active layout and IME on each side, the exact sequence of physical keys, expected and actual characters, a screen recording or raw keystroke viewer output, and whether modifiers stuck. Mark the check `failed` on the results sheet. Keep the Table B row `pending-validation` with evidence “GF-KEY failed <date>, results sheet,” under matrix rule 5. Make no partial claims.
+
+File stuck keys, stuck modifiers, or leaked input at the highest priority (P1) with the adapter owner (WS-20/WS-70/WS-71/WS-72) or the router owner (WS-13, Ctrl/Cmd swapping). Mark a feature limitation `failed` with a “limitation” note. Record it in Evidence, keep the row pending, and reserve P1 for defects.
+
+## Results sheet
 
 ```
-GF-KEY hasil
-Tanggal:                 Penguji:
+GF-KEY results
+Date:                    Tester:
 Commit (git rev-parse HEAD):
-Pasangan yang diuji (pengendali OS/versi/layout/IME -> tujuan OS/versi/layout/IME), satu baris tiap pasangan:
+Tested pairs (controller OS/version/layout/IME -> target OS/version/layout/IME), one line per pair:
  1.
  2.
  3.
-Langkah 0 per perangkat: build tanpa dev-hooks [ ]  adaptor native terpilih [ ]  layout/IME tercatat [ ]
-Hasil per langkah per pasangan (lulus | gagal + catatan "batas: …" atau "menyimpang: …" | terblokir-manusia (H-n) | belum dikerjakan):
+Step 0 by device: build without dev-hooks [ ]  native adapter selected [ ]  layout and IME recorded [ ]
+Result per step and pair (passed | failed with note "limit: …" or "deviation: …" | blocked-on-manual-step (H-n) | not-implemented):
  .1  .2  .3  .4  .5  .6  .7  .8  .9
-Tabel posisi tuts -> karakter, AltGr, dead key, IME, tukar Ctrl/Cmd (lampirkan):
-Batas yang didukung (ringkas):
-Bukti/log (jalur berkas, rekaman):
-Waktu pelepasan .9 per percobaan (AP; mentah / +200 ms):
-Butir Tabel B (lulus-gerbang | menunggu-gerbang + batas di Bukti): X-KEY-LAYOUT = ___  X-KEY-IME = ___  X-KEY-DEADKEY = ___  X-KEY-ALTGR = ___  X-KEY-CTRLCMD = ___
-Catatan:
+Attach a table of key positions and characters, including AltGr, dead keys, IME, and Ctrl/Cmd swapping:
+Supported limits (summary):
+Evidence and logs (file paths, recordings):
+Release time for .9 by trial (AP; raw / +200 ms):
+Table B items (validation-passed | pending-validation with limits in Evidence): X-KEY-LAYOUT = ___  X-KEY-IME = ___  X-KEY-DEADKEY = ___  X-KEY-ALTGR = ___  X-KEY-CTRLCMD = ___
+Notes:
 ```

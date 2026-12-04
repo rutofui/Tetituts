@@ -469,7 +469,7 @@ mod sys {
     fn busy() -> io::Error {
         io::Error::new(
             io::ErrorKind::WouldBlock,
-            "clipboard sedang dipakai aplikasi lain",
+            "Another application is using the clipboard",
         )
     }
 
@@ -623,7 +623,7 @@ mod sys {
             let origin_fmt = fmt_origin();
             if origin_fmt == 0 {
                 return Err(ClipWriteError::Io(io::Error::other(
-                    "clipboard: format penanda tidak dapat didaftarkan",
+                    "Clipboard: could not register the marker format",
                 )));
             }
             let o = Open::new(true).map_err(ClipWriteError::Io)?;
@@ -718,14 +718,14 @@ mod sys {
             let invalid =
                 |m: String| ClipWriteError::Io(io::Error::new(io::ErrorKind::InvalidInput, m));
             if paths.is_empty() {
-                return Err(invalid("clipboard: daftar berkas kosong".into()));
+                return Err(invalid("Clipboard: the file list is empty".into()));
             }
             let mut files = Vec::with_capacity(paths.len());
             for p in paths {
                 let mut w: Vec<u16> = p.as_os_str().encode_wide().collect();
                 if !logic::valid_path(&w) {
                     return Err(invalid(format!(
-                        "clipboard: path harus absolut dan tanpa NUL: {}",
+                        "Clipboard: the path must be absolute and contain no NUL characters: {}",
                         p.display()
                     )));
                 }

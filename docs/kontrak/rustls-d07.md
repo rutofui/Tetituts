@@ -1,88 +1,48 @@
-# API rustls untuk D-07 (WS-04 sub-tugas 6, A-5)
+# Rustls APIs for D-07 (WS-04 subtask 6, A-5)
 
-Versi: rustls 0.23.46 (Cargo.lock), fitur `std` + `ring`, TLS 1.3 saja (seperti `src/transport.rs`).
-Bukti awal (modul `d07` di tes kontrak, kini dihapus): 12 tes di memori lewat `duplex_pair`; perilaku produksinya diuji di `src/transport`.
-Kesimpulan A-5: SEMUA API yang dibutuhkan ada dan bekerja; D-07 dapat dijalankan, dengan penyesuaian
-di bagian "Tinjauan".
+The tests used rustls 0.23.46 from `Cargo.lock`, the `std` and `ring` features, and TLS 1.3 only, as in `src/transport.rs`.
+The early `d07` contract-test module ran 12 in-memory tests through `duplex_pair`. The module was later removed. Tests in `src/transport` cover the production behavior.
+A-5 concluded that all the required APIs were available and worked. D-07 can proceed with the adjustments under [D-07 review](#d-07-review).
 
-## API persis dan apa yang terbukti
+## APIs and test evidence
 
-| Kebutuhan | API | Bukti (tes) |
+| Requirement | API and behavior | Test evidence |
 |---|---|---|
-| Pilih konfigurasi per ALPN | `rustls::server::Acceptor::default()`, `read_tls`, `accept() -> Result<Option<Accepted>, (Error, AcceptedAlert)>`, `Accepted::client_hello().alpn()`, `Accepted::into_connection(Arc<ServerConfig>) -> Result<ServerConnection, (Error, AcceptedAlert)>`, `AcceptedAlert::write_all` | `acceptor_memilih_konfigurasi_menurut_alpn`: control/2, data/1, pair/1 masing-masing ke `ServerConfig` sendiri (`alpn_protocols` satu nilai; salah pilih = jabat tangan gagal) |
-| ALPN tak dikenal (DITAWARKAN klien) | pakai konfigurasi terketat (control); rustls menolak karena `alpn_protocols` server tidak kosong dan tidak ada yang cocok (`hs.rs`, cabang `if let Some(their_protocols)`) | `alpn_tak_dikenal_ditolak_dengan_alert`: server `Error::NoApplicationProtocol`, klien `AlertReceived(NoApplicationProtocol)` |
-| ALPN ABSEN (ClientHello tanpa ekstensi ALPN) | rustls (TLS, bukan QUIC) TIDAK menolak: jabat tangan lanjut dengan `alpn_protocol() == None`. Pemilih `Acceptor` WAJIB menolak eksplisit: `accepted.client_hello().alpn()` bernilai `None` -> tulis alert fatal `no_application_protocol` (rekaman polos `15 03 03 00 02 02 78`; API rustls 0.23.46 tidak punya penulis alert tanpa jalur galat, `send_fatal_alert` privat dan `AcceptedAlert` hanya lahir dari galat) lalu tutup, JANGAN `into_connection`. Pengaman berlapis: setelah jabat tangan `alpn_protocol()` wajib `Some` dan sama dengan konfigurasi terpilih | `tanpa_alpn_ditolak` (klien `alpn_protocols = vec![]`): tidak ada `ServerConnection`, klien `AlertReceived(NoApplicationProtocol)`; `Run::established()` mensyaratkan `alpn_protocol().is_some()` di semua tes lulus |
-| Bukan TLS | `accept()` memberi `AcceptedAlert` | `bukan_tls_ditolak_acceptor_dengan_alert` (alert tertulis) |
-| Verifier tolak-semua / trust-store | implementasi sendiri `rustls::server::danger::ClientCertVerifier` (`root_hint_subjects` = `&[]`, `verify_client_cert` cocokkan DER persis di store hidup, `verify_tls1{2,3}_signature` didelegasikan ke `rustls::crypto::verify_tls1{2,3}_signature` dengan `provider.signature_verification_algorithms`, `supported_verify_schemes`), dipasang lewat `ServerConfig::builder_with_protocol_versions(..).with_client_cert_verifier(Arc<dyn ClientCertVerifier>)`. Galat: `Error::InvalidCertificate(CertificateError::UnknownIssuer)` | `tak_dikenal_menerima_unknown_ca_di_control_dan_data`, `trust_store_kosong_menerima_unknown_ca` |
-| Alert `unknown_ca` terlihat klien | rustls memetakan `UnknownIssuer` ke `AlertDescription::UnknownCA`; klien melihat `rustls::Error::AlertReceived(AlertDescription::UnknownCA)` dari `process_new_packets` (sebagai `io::Error` `InvalidData` dengan galat rustls di `get_ref()` bila lewat `read_tls`/`complete_io`) | kedua tes di atas: `client_err == Some(AlertReceived(UnknownCA))`, server `InvalidCertificate(UnknownIssuer)` |
-| Trust store kosong tanpa akar kosong (F-12) | `WebPkiClientVerifier::builder(Arc<empty RootCertStore>).build()` memang `Err` | dibuktikan di `trust_store_kosong_...`; verifier kustom tidak membangun akar sama sekali, jadi peer yang dulu dikenal pun ditolak setelah store dikosongkan |
-| Pencabutan seketika (butir 3) | store dibaca per jabat tangan (`Arc<Mutex<Vec<CertificateDer>>>`); setelah jabat tangan `ServerConnection::peer_certificates()[0]` dicocokkan lagi | `pencabutan_langsung_dengan_resumption_mati`, `acceptor_memilih...` |
-| Resumption mati | klien: `ClientConfig.resumption = rustls::client::Resumption::disabled()`; server: `session_storage = Arc::new(rustls::server::NoServerSessionStorage {})` dan `send_tls13_tickets = 0` (nama bidang BUKAN `send_tickets`); `ticketer` bawaan tidak menghasilkan tiket | `resumption_mati_di_klien_dan_server`: tiga jabat tangan berturut dengan konfigurasi yang sama, `handshake_kind() == Some(HandshakeKind::Full)` di kedua ujung, untuk (klien mati, server mati), (klien mati, server hidup), (klien hidup, server mati) |
-| Kontrol negatif resumption | bawaan rustls | `kontrol_resumption_menyala_menembus_pencabutan`: dengan resumption hidup jabat tangan kedua `Resumed` MESKIPUN peer sudah dicabut dari store (verifier klien tidak dipanggil ulang). Ini alasan butir 2 D-07 wajib |
-| `pair/1`: tak dikenal hanya saat jendela terbuka; 1 sertifikat; <= `MAX_CERTIFICATE_BYTES` | `ClientCertVerifier` kedua (`PairVerifier`) membaca `AtomicBool` jendela per jabat tangan; `intermediates` kosong; `end_entity.len()` | `pair_menerima_tak_dikenal_hanya_saat_jendela_terbuka` (tertutup: `unknown_ca`; terbuka: lolos; ditutup lagi: `unknown_ca`), `pair_menolak_rantai_dan_sertifikat_terlalu_besar` (server `InvalidCertificate(BadEncoding)`, klien `AlertReceived(BadCertificate)`) |
-| Pemrakarsa `pair/1` menerima server tak dikenal | `ClientConfig::builder_with_protocol_versions(..).dangerous().with_custom_certificate_verifier(Arc<dyn ServerCertVerifier>)` | `pair_kontak_pertama_kedua_sisi_tak_saling_kenal_dan_exporter_sama`: exporter `EXPORTER-Tetituts-Pair-v1` (32 byte) identik di kedua ujung, sertifikat lawan benar di kedua ujung |
+| Select a configuration by ALPN | `rustls::server::Acceptor::default()`, `read_tls`, `accept() -> Result<Option<Accepted>, (Error, AcceptedAlert)>`, `Accepted::client_hello().alpn()`, `Accepted::into_connection(Arc<ServerConfig>) -> Result<ServerConnection, (Error, AcceptedAlert)>`, and `AcceptedAlert::write_all` | `acceptor_memilih_konfigurasi_menurut_alpn` maps control/2, data/1, and pair/1 to separate `ServerConfig` values. Each config has one entry in `alpn_protocols`. Selecting the wrong config causes the handshake to fail. |
+| Reject an offered ALPN that the server does not recognize | Use the strictest configuration (control). Rustls rejects the offer because the server's `alpn_protocols` list is nonempty and none of the values match. See the `if let Some(their_protocols)` branch in `hs.rs`. | In `alpn_tak_dikenal_ditolak_dengan_alert`, the server receives `Error::NoApplicationProtocol` and the client receives `AlertReceived(NoApplicationProtocol)`. |
+| Reject a ClientHello without an ALPN extension | Rustls can complete a TLS handshake with `alpn_protocol() == None`. If `accepted.client_hello().alpn()` returns `None`, the `Acceptor` selection logic must write the fatal `no_application_protocol` alert and close. The plaintext alert record is `15 03 03 00 02 02 78`. Rustls 0.23.46 has no public API to write it directly. `send_fatal_alert` is private and `AcceptedAlert` is available on the error path. Skip `into_connection` in this case. As a second check, require `alpn_protocol()` to return `Some` and match the selected configuration after the handshake. | In `tanpa_alpn_ditolak`, a client with `alpn_protocols = vec![]` receives `AlertReceived(NoApplicationProtocol)` and the server never constructs a `ServerConnection`. `Run::established()` requires `alpn_protocol().is_some()` in all successful tests. |
+| Reject input outside TLS | `accept()` returns an `AcceptedAlert`. | `bukan_tls_ditolak_acceptor_dengan_alert` verifies that the server writes the alert. |
+| Verify client certificates against the current trust store, including deny-all | Implement `rustls::server::danger::ClientCertVerifier`. Return `&[]` from `root_hint_subjects`, match the exact DER in the live store in `verify_client_cert`, and delegate `verify_tls1{2,3}_signature` to `rustls::crypto::verify_tls1{2,3}_signature` using `provider.signature_verification_algorithms`. Implement `supported_verify_schemes` and install the verifier through `ServerConfig::builder_with_protocol_versions(..).with_client_cert_verifier(Arc<dyn ClientCertVerifier>)`. An unrecognized certificate returns `Error::InvalidCertificate(CertificateError::UnknownIssuer)`. | `tak_dikenal_menerima_unknown_ca_di_control_dan_data` and `trust_store_kosong_menerima_unknown_ca` |
+| Surface the `unknown_ca` alert to the client | Rustls maps `UnknownIssuer` to `AlertDescription::UnknownCA`. On the client, `process_new_packets` surfaces `rustls::Error::AlertReceived(AlertDescription::UnknownCA)`. Through `read_tls` or `complete_io`, the error can surface as an `io::Error` of kind `InvalidData`, with the rustls error accessible from `get_ref()`. | In both tests above, `client_err == Some(AlertReceived(UnknownCA))` and the server reports `InvalidCertificate(UnknownIssuer)`. |
+| Support an empty trust store (F-12) | `WebPkiClientVerifier::builder(Arc<empty RootCertStore>).build()` returns `Err`. The custom verifier does not construct a root store. | `trust_store_kosong_...` confirms that a previously trusted peer is rejected after the store is emptied. |
+| Apply revocation immediately (item 3) | Read the store (`Arc<Mutex<Vec<CertificateDer>>>`) for each handshake. Afterward, check `ServerConnection::peer_certificates()[0]` against the store again. | `pencabutan_langsung_dengan_resumption_mati` and `acceptor_memilih...` |
+| Disable session resumption | On the client, set `ClientConfig.resumption = rustls::client::Resumption::disabled()`. On the server, set `session_storage = Arc::new(rustls::server::NoServerSessionStorage {})` and `send_tls13_tickets = 0`. The default `ticketer` does not issue tickets. | `resumption_mati_di_klien_dan_server` repeats three handshakes with the same configuration. Both ends report `handshake_kind() == Some(HandshakeKind::Full)` with resumption disabled on both ends, on the client only, or on the server only. |
+| Confirm what happens with resumption enabled | Use the rustls defaults as a negative control. | In `kontrol_resumption_menyala_menembus_pencabutan`, the second handshake is `Resumed` even after the peer is removed from the store, because the client certificate verifier does not run again. D-07 item 2 therefore requires disabling resumption. |
+| Allow an unknown client in `pair/1` only while the pairing window is open, with one certificate of at most `MAX_CERTIFICATE_BYTES` | A second `ClientCertVerifier` implementation (`PairVerifier`) reads the pairing-window `AtomicBool` during each handshake and checks that `intermediates` is empty and `end_entity.len()` is within the limit. | `pair_menerima_tak_dikenal_hanya_saat_jendela_terbuka` gets `unknown_ca` while closed, succeeds while open, and gets `unknown_ca` again after closing. `pair_menolak_rantai_dan_sertifikat_terlalu_besar` gets `InvalidCertificate(BadEncoding)` on the server and `AlertReceived(BadCertificate)` on the client. |
+| Allow the `pair/1` initiator to connect to an unknown server | `ClientConfig::builder_with_protocol_versions(..).dangerous().with_custom_certificate_verifier(Arc<dyn ServerCertVerifier>)` | `pair_kontak_pertama_kedua_sisi_tak_saling_kenal_dan_exporter_sama` confirms that both ends obtain the peer's certificate and the same 32-byte `EXPORTER-Tetituts-Pair-v1` value. |
 
-## Keterbatasan (tidak terbukti oleh tes ini)
+## Limits of the evidence
 
-- Semua di atas lewat `MemDuplex`. Di TCP nyata server yang menutup soket segera setelah menulis alert
-  dapat menyebabkan RST dan klien kehilangan alert sebelum membacanya. Server harus: tulis alert sampai tuntas
-  (`wants_write()` false), `shutdown(Write)`, lalu kuras/baca sebentar dengan tenggat, baru `close`. Perlu tes TCP
-  loopback di WS-10/WS-12 sebelum D-08 bergantung pada `unknown_ca`.
-- TLS 1.3: klien memandang jabat tangan SELESAI sebelum server memverifikasi sertifikat kliennya; penolakan
-  tiba sebagai alert pada bacaan pertama sesudahnya (dalam tes: tiba saat `pump` berikutnya). Pembukaan
-  yang sukses bukan bukti diterima. Kode penghubung harus membaca (setidaknya satu putaran) sebelum
-  menganggap sambungan kendali sah, dan memetakan `AlertReceived(UnknownCA)` itu ke "ditolak".
-  (Sifat TLS 1.3; tes menegaskan hasil akhir, bukan urutan.)
-- `pump_tls` (testkit) tidak menulis alert setelah galat; pembantu `pump` di tes menulisnya. `transport.rs`
-  (`complete_io`) menulis alert secara otomatis, tetapi jalur non-blocking (mux) harus melakukannya sendiri.
-- Verifier tidak menguji masa berlaku sertifikat (identik dengan perilaku sekarang: pin DER persis).
-  `rustls::crypto::ring::default_provider()` dipakai eksplisit untuk algoritma tanda tangan; `transport.rs`
-  memakai penyedia bawaan lewat fitur crate (sama: ring).
-- Batas ukuran sertifikat di `pair/1` dicek oleh verifier SETELAH rustls menyangga pesan `Certificate`;
-  rustls sendiri membatasi pesan handshake sekitar 64 KiB, jadi memori terbatas; pesan lebih besar ditolak rustls
-  sebelum verifier (galat rustls, bukan `BadEncoding`).
+- The tests use `MemDuplex`. On real TCP, closing a socket immediately after writing an alert can cause a reset before the client reads the alert. The server must finish writing until `wants_write()` is false, call `shutdown(Write)`, and drain briefly with a deadline before closing. WS-10 or WS-12 needs a TCP loopback test before D-08 relies on `unknown_ca`.
+- In TLS 1.3, the client's handshake can appear complete before the server verifies the client certificate. The first read afterward can deliver the rejection alert, which arrived on the next `pump` in the test. Read for at least one round before accepting the control connection as valid and interpret `AlertReceived(UnknownCA)` as a rejection. The test establishes the final outcome, while the ordering comes from TLS 1.3 behavior.
+- The testkit's `pump_tls` does not write an alert after an error. The test's `pump` helper writes it. `complete_io` in `transport.rs` writes it automatically. The nonblocking multiplexer path must write it explicitly.
+- The verifier pins the exact DER and does not check expiration, matching the current implementation. The test explicitly selects `rustls::crypto::ring::default_provider()` for the signature algorithms. The `transport.rs` build selects the same provider through the crate feature.
+- The `pair/1` verifier checks the certificate size after rustls has buffered the `Certificate` message. Rustls caps handshake messages at approximately 64 KiB. Larger messages fail with a rustls error before reaching the verifier's `BadEncoding` check.
 
-## Tinjauan terhadap D-07
+## D-07 review
 
-Dapat dijalankan apa adanya untuk butir (1), (2), (3), (4). Catatan/usulan (plan tidak diubah):
+The evidence supports implementing all four requirements. The following points supplement the plan.
 
-0. **ALPN absen tidak ditolak rustls (koreksi m-3).** Klaim "ALPN tak dikenal -> rustls sendiri menolak" hanya benar
-   bila klien MENAWARKAN ALPN lain (`hs.rs:96-120`: penolakan `NoApplicationProtocol` ada di dalam
-   `if let Some(their_protocols) = &hello.protocols` dan hanya bila `our_protocols` tidak kosong; pemeriksaan ketat
-   untuk ALPN absen hanya di cabang `is_quic()`, baris 122-135). ClientHello tanpa ekstensi ALPN tersambung dengan
-   `alpn_protocol() == None`. WS-10 WAJIB: (i) di pemilih `Acceptor`, `client_hello().alpn() == None` ->
-   alert `no_application_protocol` + tutup, tanpa `into_connection`; (ii) setelah jabat tangan, `alpn_protocol()`
-   harus `Some` dan sama dengan konfigurasi yang dipilih (seperti `Channel::from_protocol`). Jangan mengandalkan
-   rustls untuk (i).
+0. **Rustls permits missing ALPN in TLS (correction m-3).** Rustls rejects a mismatched offer when the client includes an ALPN extension. In `hs.rs:96-120`, the `NoApplicationProtocol` check is inside `if let Some(their_protocols) = &hello.protocols` and applies when `our_protocols` is nonempty. The mandatory-ALPN check for an absent extension is in `is_quic()` at lines 122–135. For WS-10, the `Acceptor` must send `no_application_protocol` and close when `client_hello().alpn() == None`. It must do so before `into_connection`. After the handshake, require `alpn_protocol()` to be `Some` and match the selected configuration, as in `Channel::from_protocol`.
+1. **Specify the `pair/1` initiator in item 4.** The initiator does not have the responder's certificate yet, so `with_root_certificates` cannot establish trust. Configure a custom `ServerCertVerifier` through `dangerous()` to accept one certificate within the size limit and verify the CertificateVerify signature. The pairing path does not use `Credentials::connect`, the single-root verifier.
+2. **Keep resumption disabled on both sides (item 2).** The negative control shows that revocation otherwise fails to apply to resumed handshakes. Disabling resumption on either end produces a `Full` handshake, but each end should enforce the policy independently. WS-10 can assert the result with `handshake_kind()`.
+3. **Keep both DER checks (item 3).** The custom verifier reads the live store and enforces the DER pin during the handshake. The post-handshake match independently confirms the pin and obtains the `DeviceId`.
+4. **A rejected pairing certificate yields `bad_certificate` (item 4).** The initiator cannot distinguish the invalid chain or size from other errors with the same alert. This is acceptable because the peer controls what chain and certificate size it sends.
+5. **Check the pairing window in the verifier on every handshake.** This closes the race between `ClientHello` and `Certificate`. D-08 still counts attempts atomically at `Commit`. After the third attempt closes the window, a new `pair/1` connection receives `unknown_ca`.
+6. **Use the exact resumption API names in WS-10.** The names are `send_tls13_tickets`, `Resumption::disabled()`, and `NoServerSessionStorage`.
 
-1. **Sisi pemrakarsa `pair/1` tidak disebut di D-07.** Pemrakarsa belum memegang sertifikat penjawab, jadi
-   `with_root_certificates` tidak dapat dipakai; perlu `ServerCertVerifier` kustom (`dangerous()`),
-   yang menerima satu sertifikat <= batas ukuran dan tetap memverifikasi tanda tangan CertificateVerify.
-   Usul: tambahkan kalimat ini ke D-07 butir (4) dan catat bahwa `Credentials::connect` (verifier akar tunggal)
-   tidak dipakai di jalur pairing.
-2. **Butir (2) dapat dibuktikan perlu**: tanpa mematikan resumption, pencabutan tidak berlaku pada sesi lanjutan
-   (tes kontrol). Disarankan mematikan di KEDUA sisi (cukup salah satu untuk hasil `Full`, tetapi sisi lawan
-   tak terkendali); `handshake_kind()` dapat dipakai sebagai pernyataan di tes WS-10.
-3. **Butir (3)**: dengan verifier kustom yang membaca store hidup per jabat tangan, pin DER sudah ditegakkan DI DALAM
-   jabat tangan. Pencocokan ulang pasca-jabat-tangan tetap berguna sebagai pertahanan berlapis dan untuk
-   mengambil `DeviceId`, tetapi bukan satu-satunya penjaga. Usul: nyatakan keduanya.
-4. **Alert untuk butir (4)** adalah `bad_certificate` (bukan `unknown_ca`); pemrakarsa tidak dapat membedakannya dari
-   gangguan lain, yang wajar (hanya peer berniat buruk yang mengirim rantai/ukuran salah).
-5. **Jendela dicek di verifier (per jabat tangan)**, bukan hanya saat memilih konfigurasi: menutup race antara
-   `ClientHello` dan `Certificate`. Pembebanan percobaan atomik D-08 tetap di `Commit`; jendela yang ditutup oleh
-   percobaan ketiga membuat sambungan `pair/1` baru ditolak dengan `unknown_ca`.
-6. Nama bidang: `send_tls13_tickets`; `Resumption::disabled()`; `NoServerSessionStorage`. Perlu dicatat di WS-10 agar tidak salah ketik.
+## D-08 review
 
-## Tinjauan terhadap D-08
-
-- Protokol (commit-reveal di atas `pair/1`) memakai exporter `EXPORTER-Tetituts-Pair-v1`: terbukti identik di
-  kedua ujung pada kontak pertama dua sisi yang tidak saling kenal (`pair_kontak_pertama_...`), tanpa
-  `ClientHello` resumption.
-- Aturan "koneksi kendali ditolak dengan `unknown_ca` -> hapus entri menunggu" dapat dijalankan: sinyalnya
-  `Error::AlertReceived(AlertDescription::UnknownCA)`, dan terbukti hanya muncul untuk sertifikat tak dikenal
-  atau trust store kosong (butir 4 menghasilkan `BadCertificate`, ALPN salah `NoApplicationProtocol`, jadi tidak
-  tercampur). Syarat tambahan: lihat keterbatasan TLS 1.3 dan RST di atas; tanpa membaca setelah jabat tangan,
-  pemrakarsa tidak akan melihat alert itu. Alert dikirim peer yang terotentikasi (terenkripsi), bukan pihak di jaringan,
-  jadi pihak ketiga tidak bisa memicu penghapusan entri; peer itu sendiri bisa, dan itu dapat diterima (entri hanya untuk peer itu).
-- Tidak ada perubahan D-08 yang diperlukan dari bukti ini. Risiko yang tersisa ada di jalur TCP (alert hilang karena RST),
-  yang harus diuji WS-10/WS-12.
+- The commit-reveal protocol over `pair/1` uses `EXPORTER-Tetituts-Pair-v1`. `pair_kontak_pertama_...` confirms the same value at both ends on first contact, when the peers have no prior trust relationship and the connection does not resume.
+- D-08 can remove a waiting entry when an authenticated peer rejects the control connection with `Error::AlertReceived(AlertDescription::UnknownCA)`. The tests associate that alert with an unknown certificate or an empty trust store. The separate cases above yield `BadCertificate` for the pairing certificate checks or `NoApplicationProtocol` for the ALPN checks. The initiator must read after the handshake, and TCP must deliver the alert as described above. The peer's alert arrives over an authenticated, encrypted connection, so only that peer can trigger removal of its own entry.
+- The evidence requires no D-08 protocol change. WS-10 or WS-12 still needs to verify the TCP alert-delivery case.

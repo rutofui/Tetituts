@@ -76,7 +76,7 @@
 //! * `ConnectionAborted`: lawan menutup bersih (`close_notify`).
 //! * `UnexpectedEof`: lawan menutup soket tanpa `close_notify`.
 //! * `TimedOut`: keepalive mati.
-//! * `InvalidData`: pelanggaran protokol atau galat TLS (termasuk alert lawan).
+//! * `InvalidData`: protocol violation or a TLS error, including alerts from the other device.
 //! * `NotConnected`: kita sendiri menutup (`close()` atau handle terakhir
 //!   dijatuhkan), apa pun cara lawan merespons.
 //! * jenis galat I/O soket lain (`ConnectionReset`, `BrokenPipe`, ...) apa adanya.
@@ -308,7 +308,7 @@ impl MuxConfig {
             return bad("send_buffer_bytes melebihi 64 KiB");
         }
         if c.dead_after <= c.keepalive_interval {
-            return bad("dead_after harus lebih besar dari keepalive_interval");
+            return bad("dead_after must be greater than keepalive_interval");
         }
         Ok(c)
     }
@@ -945,7 +945,7 @@ impl Engine {
             };
             let len = u32::from_be_bytes(*len) as usize;
             if len == 0 || len > MAX_FRAME_BYTES {
-                return Err(invalid("panjang frame di luar batas"));
+                return Err(invalid("Frame length is out of range"));
             }
             if avail.len() < 4 + len {
                 break;
@@ -964,7 +964,7 @@ impl Engine {
     fn dispatch(&mut self, payload: &[u8]) -> io::Result<()> {
         let (tag, body) = payload
             .split_first()
-            .ok_or_else(|| invalid("frame kosong"))?;
+            .ok_or_else(|| invalid("Empty frame"))?;
         let item = match FrameTag::try_from(*tag) {
             Ok(FrameTag::Msg) => self.on_msg(decode_msg_frame(body)?),
             Ok(FrameTag::Part) => match self.parts.push(body)? {
@@ -972,7 +972,7 @@ impl Engine {
                 None => None,
             },
             Ok(_) => Some(Inbound::Frame(Frame::decode(payload)?)),
-            Err(_) => return Err(invalid("tag tak dikenal")),
+            Err(_) => return Err(invalid("Unknown tag")),
         };
         if let Some(i) = item {
             self.deliver(i);
@@ -1578,7 +1578,7 @@ mod tests {
             p
         };
         let cases: Vec<(&str, Vec<u8>)> = vec![
-            ("tag tak dikenal", {
+            ("Unknown tag", {
                 let mut v = 1u32.to_be_bytes().to_vec();
                 v.push(99);
                 v

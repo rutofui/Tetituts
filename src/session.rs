@@ -271,9 +271,9 @@ impl SessionCore {
                         self.phase = Phase::Ready;
                         vec![Action::Up(Upward::Hello(info))]
                     }
-                    None => self.close(CloseWhy::Protocol("pesan sebelum Hello")),
+                    None => self.close(CloseWhy::Protocol("message before Hello")),
                 },
-                _ => self.close(CloseWhy::Protocol("frame sebelum Hello")),
+                _ => self.close(CloseWhy::Protocol("frame before Hello")),
             };
         }
         match inbound {

@@ -20,9 +20,12 @@ use tetituts::engine::api::{codes, EngineCommand, EngineError, Reply, Settings};
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn settings_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
-    let state = rt
-        .state()
-        .ok_or_else(|| EngineError::new(codes::NOT_AVAILABLE, "engine belum menerbitkan state"))?;
+    let state = rt.state().ok_or_else(|| {
+        EngineError::new(
+            codes::NOT_AVAILABLE,
+            "The engine has not published its state yet.",
+        )
+    })?;
     to_json(&state.settings)
 }
 
@@ -33,21 +36,23 @@ fn validate_for(s: &Settings, allow_empty_receive_dir: bool) -> Result<(), Engin
         || s.name.len() > tetituts::proto::MAX_NAME_BYTES
         || s.name.chars().any(char::is_control)
     {
-        return Err(invalid("name: 1..=63 byte tanpa karakter kontrol"));
+        return Err(invalid(
+            "The device name must contain 1 to 63 bytes and no control characters.",
+        ));
     }
     if s.port == 0 {
-        return Err(invalid("port: harus 1..=65535"));
+        return Err(invalid("The port must be between 1 and 65535."));
     }
     let dir = s
         .receive_dir
         .to_str()
-        .ok_or_else(|| invalid("receive_dir: bukan UTF-8"))?;
+        .ok_or_else(|| invalid("The receive folder path must be valid UTF-8."))?;
     if !(allow_empty_receive_dir && dir.is_empty()) {
         check_abs_path("receive_dir", dir)?;
     }
     if !s.chord.is_valid() {
         return Err(invalid(
-            "chord: tuts tidak dikenal atau tanpa Ctrl, Alt, atau Meta",
+            "Use a recognized key and at least one of Ctrl, Alt, or Meta.",
         ));
     }
     Ok(())
@@ -90,10 +95,10 @@ fn picked(path: Option<std::path::PathBuf>) -> Result<Value, EngineError> {
     };
     let text = path
         .to_str()
-        .ok_or_else(|| invalid("jalur terpilih bukan UTF-8"))?;
-    check_abs_path("jalur terpilih", text)?;
+        .ok_or_else(|| invalid("The selected path must be valid UTF-8."))?;
+    check_abs_path("Selected path", text)?;
     if !Path::new(text).is_dir() {
-        return Err(invalid("jalur terpilih bukan direktori"));
+        return Err(invalid("The selected path is not a folder."));
     }
     let label = path
         .file_name()
@@ -111,7 +116,7 @@ pub fn pick_receive_dir<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<V
         None => None,
         Some(p) => Some(
             p.into_path()
-                .map_err(|e| invalid(format!("jalur terpilih tidak sah: {e}")))?,
+                .map_err(|e| invalid(format!("Invalid selected path: {e}")))?,
         ),
     };
     picked(path)

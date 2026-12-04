@@ -115,47 +115,47 @@ fn code_for(step: Step, err: &io::Error) -> DiagCode {
 }
 
 fn advice_for(code: DiagCode, tailscale: bool) -> String {
-    const TS: &str = "Periksa Tailscale aktif di kedua perangkat, firewall perangkat tujuan, \
-        dan izin tailnet (ACL) ke port aplikasi.";
-    const LAN: &str = "Pastikan Tetituts berjalan dan mendengarkan di perangkat tujuan, \
-        firewall mengizinkan port aplikasi, dan alamat serta port benar; coba IP langsung.";
+    const TS: &str = "Make sure Tailscale is running on both devices and check the destination \
+        firewall and tailnet ACL for the app's port.";
+    const LAN: &str = "Make sure Tetituts is running and listening on the destination device, \
+        the firewall allows the app's port, and the address and port are correct. Try using the IP address directly.";
     let tail = if tailscale { TS } else { LAN };
     match code {
         DiagCode::InvalidEndpoint => {
-            "Alamat tidak sah. Tulis IP atau nama host, dengan port bila perlu (mis. 192.168.1.10:24832)."
+            "Invalid address. Enter an IP address or hostname, with a port if needed (for example, 192.168.1.10:24832)."
                 .to_string()
         }
         DiagCode::NameNotResolved => {
-            "Nama tidak dapat diurai. Periksa ejaan, pastikan MagicDNS aktif bila memakai nama \
-             Tailscale, atau gunakan alamat IP."
+            "The name could not be resolved. Check the spelling, make sure MagicDNS is \
+             enabled for Tailscale names, or use the IP address."
                 .to_string()
         }
         DiagCode::NoAddresses => {
-            "Nama diurai tetapi tidak memiliki alamat. Periksa catatan DNS atau gunakan alamat IP."
+            "The name resolved to no addresses. Check the DNS records or use the IP address."
                 .to_string()
         }
-        DiagCode::Timeout => format!("Koneksi habis waktu; tujuan tidak menjawab. {tail}"),
+        DiagCode::Timeout => format!("The connection timed out. The destination did not respond. {tail}"),
         DiagCode::Refused => format!(
-            "Tujuan menolak koneksi: layanan Tetituts belum aktif atau port tertutup. {tail}"
+            "The destination refused the connection. Tetituts may be stopped or the port may be closed. {tail}"
         ),
-        DiagCode::Unreachable => format!("Tidak ada rute ke tujuan. {tail}"),
-        DiagCode::Reset => format!("Koneksi diputus oleh tujuan. {tail}"),
+        DiagCode::Unreachable => format!("There is no route to the destination. {tail}"),
+        DiagCode::Reset => format!("The destination reset the connection. {tail}"),
         DiagCode::PermissionDenied => {
-            "Koneksi diblokir kebijakan lokal atau firewall. Periksa izin jaringan aplikasi dan \
-             firewall perangkat ini."
+            "A local policy or firewall blocked the connection. Check the app's network \
+             permissions and the firewall on this device."
                 .to_string()
         }
         DiagCode::HandshakeFailed => {
-            "Jabat tangan aman gagal. Pastikan tujuan menjalankan Tetituts versi yang cocok di \
-             port ini (bukan layanan lain)."
+            "The secure handshake failed. Make sure a compatible version of Tetituts is \
+             listening on this port."
                 .to_string()
         }
         DiagCode::UntrustedPeer => {
-            "Identitas perangkat tujuan tidak cocok atau belum dipasangkan. Pasangkan perangkat \
-             lebih dulu atau pasangkan ulang bila identitasnya berubah."
+            "The destination device's identity is unrecognized. Pair it, or pair it again \
+             if its identity changed."
                 .to_string()
         }
-        DiagCode::Other => format!("Galat tak dikenal. {tail}"),
+        DiagCode::Other => format!("Unknown error. {tail}"),
     }
 }
 
@@ -233,18 +233,18 @@ fn tcp_attempts(
     for addr in addrs.iter().take(MAX_TCP_ATTEMPTS) {
         match connect(addr) {
             Ok(s) => {
-                log.push(format!("{addr}: tersambung"));
+                log.push(format!("{addr}: connected"));
                 return (log, Some((s, *addr)), last_err);
             }
             Err(e) => {
-                log.push(format!("{addr}: gagal ({e})"));
+                log.push(format!("{addr}: failed ({e})"));
                 last_err = Some((e, *addr));
             }
         }
     }
     if addrs.len() > MAX_TCP_ATTEMPTS {
         log.push(format!(
-            "{} alamat lainnya dilewati (batas {MAX_TCP_ATTEMPTS} percobaan)",
+            "{} additional addresses skipped (maximum {MAX_TCP_ATTEMPTS} attempts)",
             addrs.len() - MAX_TCP_ATTEMPTS
         ));
     }
@@ -267,7 +267,7 @@ fn resolve_with_timeout(
         Ok(result) => result,
         Err(_) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "resolver tidak menjawab",
+            "The resolver did not respond",
         )),
     }
 }
@@ -293,7 +293,7 @@ pub fn diagnose_detailed(
             out.push(step(
                 "resolve",
                 DiagStatus::Ok,
-                format!("Alamat: {list}"),
+                format!("Addresses: {list}"),
                 t,
                 None,
             ));
@@ -303,12 +303,12 @@ pub fn diagnose_detailed(
             let d = classify(Step::Resolve, &e, None);
             out.push(failed(
                 "resolve",
-                &format!("Gagal mengurai alamat ({e})"),
+                &format!("Could not resolve the address ({e})"),
                 &d,
                 t,
             ));
-            out.push(skipped("tcp", "Dilewati: urai nama gagal"));
-            out.push(skipped("tls", "Dilewati: urai nama gagal"));
+            out.push(skipped("tcp", "Skipped because address lookup failed"));
+            out.push(skipped("tls", "Skipped because address lookup failed"));
             return out;
         }
     };
@@ -321,18 +321,18 @@ pub fn diagnose_detailed(
     let Some((stream, addr)) = connected else {
         let (e, a) = last_err.unwrap_or_else(|| {
             (
-                io::Error::new(io::ErrorKind::AddrNotAvailable, "tanpa alamat"),
+                io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses"),
                 SocketAddr::from(([0, 0, 0, 0], 0)),
             )
         });
         let d = classify(Step::Tcp, &e, Some(a.ip()));
         out.push(failed(
             "tcp",
-            &format!("Gagal tersambung: {}", log.join("; ")),
+            &format!("Could not connect: {}", log.join("; ")),
             &d,
             t,
         ));
-        out.push(skipped("tls", "Dilewati: sambungan TCP gagal"));
+        out.push(skipped("tls", "Skipped because the TCP connection failed"));
         return out;
     };
     out.push(step("tcp", DiagStatus::Ok, log.join("; "), t, None));
@@ -343,13 +343,18 @@ pub fn diagnose_detailed(
         Ok(()) => out.push(step(
             "tls",
             DiagStatus::Ok,
-            format!("Jabat tangan berhasil dengan {addr}"),
+            format!("Secure handshake completed with {addr}"),
             t,
             None,
         )),
         Err(e) => {
             let d = classify(Step::Tls, &e, Some(addr.ip()));
-            out.push(failed("tls", &format!("Jabat tangan gagal ({e})"), &d, t));
+            out.push(failed(
+                "tls",
+                &format!("Secure handshake failed ({e})"),
+                &d,
+                t,
+            ));
         }
     }
     out
@@ -428,7 +433,7 @@ mod tests {
             }
             let d = cls(Step::Tcp, kind, LAN);
             assert!(!d.advice.contains("Tailscale"), "{kind:?}: {}", d.advice);
-            assert!(d.advice.contains("Tetituts berjalan"));
+            assert!(d.advice.contains("Tetituts is running"));
         }
         let d = classify(Step::Tcp, &io::Error::from(K::TimedOut), None);
         assert!(!d.advice.contains("Tailscale"));
@@ -438,7 +443,9 @@ mod tests {
     fn name_advice_mentions_spelling_magicdns_ip() {
         let d = classify(Step::Resolve, &io::Error::from(K::NotFound), None);
         assert!(
-            d.advice.contains("ejaan") && d.advice.contains("MagicDNS") && d.advice.contains("IP")
+            d.advice.contains("spelling")
+                && d.advice.contains("MagicDNS")
+                && d.advice.contains("IP")
         );
     }
 
@@ -556,7 +563,7 @@ mod tests {
         assert!(connected.is_none());
         assert_eq!(last.unwrap().1, addrs[3]);
         assert_eq!(log.len(), 5);
-        assert!(log[4].contains("3 alamat lainnya dilewati"), "{log:?}");
+        assert!(log[4].contains("3 additional addresses skipped"), "{log:?}");
         // Tepat 4 alamat: tidak ada catatan dilewati.
         let (log, _, _) = tcp_attempts(&addrs[..4], &mut |_| Err(io::Error::from(K::TimedOut)));
         assert_eq!(log.len(), 4);

@@ -231,7 +231,7 @@ test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan 
     await Promise.resolve();
     assert.ok(visible("devices") && !visible("connect"), "tab Perangkat tidak terbuka");
     const dlg = doc.querySelector('[data-panel="devices"]').querySelector('[role="dialog"]');
-    assert.ok(dlg, "dialog tidak dirender");
+    assert.ok(dlg, "dialog did not render");
     assert.ok(focused.at(-1) === dlg, "fokus tidak pindah ke dialog");
     assert.ok(doc.querySelector('[data-panel="devices"]').querySelector('[data-field="code"]'));
     assert.equal(doc.querySelector("[data-notice]").querySelector('[data-action="notice-open"]'), null);
@@ -255,7 +255,7 @@ test("ctx.notify(text, {panel}): teks tampil, tombol Buka membuka panel; tanpa p
   assert.equal(notice.textContent, "Ada permintaan");
   assert.ok(visible("settings") && !visible("layout"), "notify tidak boleh merebut navigasi");
   const open = notice.querySelector('[data-action="notice-open"]');
-  assert.ok(open && open.textContent === "Buka");
+  assert.ok(open && open.textContent === "Open");
   open.click();
   assert.ok(visible("layout") && !visible("settings"));
   // panel tak dikenal diabaikan; textContent membuang tombol lama (harness meniru DOM)
@@ -289,7 +289,7 @@ test("versi baru ditandai di navigasi dan tombol pemberitahuan memfokuskan kartu
     finishCheck("0.1.5");
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.match(doc.querySelector('[data-nav="settings"]').getAttribute("aria-label"), /0.1.5/);
-    assert.equal(notice.textContent, "Pembaruan Tetituts 0.1.5 tersedia.");
+    assert.equal(notice.textContent, "Tetituts 0.1.5 is available.");
     notice.querySelector('[data-action="notice-open"]').click();
     assert.ok(!doc.querySelector('[data-panel="settings"]').hidden);
     assert.ok(focused.at(-1) === doc.querySelector("[data-app-updates]"));
@@ -307,10 +307,10 @@ test("versi baru ditandai di navigasi dan tombol pemberitahuan memfokuskan kartu
 
 test("event tetituts://notice tampil di wilayah notice", async () => {
   const { env, shell, doc } = await boot();
-  env.ipc.emit("tetituts://notice", { type: "notice", code: "belum_tersedia", message: "Berbagi belum tersedia." });
-  assert.equal(doc.querySelector("[data-notice]").textContent, "Berbagi belum tersedia.");
+  env.ipc.emit("tetituts://notice", { type: "notice", code: "belum_tersedia", message: "Berbagi unavailable." });
+  assert.equal(doc.querySelector("[data-notice]").textContent, "Berbagi unavailable.");
   env.ipc.emit("tetituts://notice", { type: "notice", code: "x" }); // tanpa pesan: diabaikan
-  assert.equal(doc.querySelector("[data-notice]").textContent, "Berbagi belum tersedia.");
+  assert.equal(doc.querySelector("[data-notice]").textContent, "Berbagi unavailable.");
   shell.stop();
   const before = doc.querySelector("[data-notice]").textContent;
   env.ipc.emit("tetituts://notice", { message: "setelah stop" });
@@ -478,9 +478,9 @@ test("notifikasi dan navigasi tetap di bawah dialog pemasangan", async () => {
   const { env, shell, doc, visible } = await boot();
   try {
     env.ipc.emit("tetituts://pairing", env.raw.events.event_pairing_prompt);
-    shell.ctx.notify("Ada kiriman", {panel: "transfer", label: "Lihat kiriman"});
+    shell.ctx.notify("Ada kiriman", {panel: "transfer", label: "View transfer"});
     const open = doc.querySelector('[data-action="notice-open"]');
-    assert.equal(open.textContent, "Lihat kiriman");
+    assert.equal(open.textContent, "View transfer");
     open.click();
     env.ipc.emit("tetituts://open-transfers", {});
     assert.ok(visible("devices"));
@@ -497,7 +497,7 @@ test("indikator kiriman dan pemberitahuan berakhir mengikuti status permintaan",
     const nav = doc.querySelector('[data-nav="transfer"]');
     env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: [t]});
     assert.equal(nav.getAttribute("data-pending"), "1");
-    assert.equal(nav.getAttribute("aria-label"), "Berkas, 1 kiriman menunggu");
+    assert.equal(nav.getAttribute("aria-label"), "Files, 1 pending transfer");
     env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: []});
     assert.equal(nav.hasAttribute("data-pending"), false);
     assert.equal(doc.querySelector("[data-notice]").textContent, "");
@@ -524,7 +524,7 @@ test("notifikasi kiriman bersih saat membuka Berkas dari sidebar atau sistem", a
   try {
     for (const via of ["sidebar", "system"]) {
       doc.querySelector('[data-nav="devices"]').click();
-      shell.ctx.notify("Lihat kiriman", {panel: "transfer"});
+      shell.ctx.notify("View transfer", {panel: "transfer"});
       if (via === "sidebar") doc.querySelector('[data-nav="transfer"]').click();
       else env.ipc.emit("tetituts://open-transfers", null);
       assert.equal(doc.querySelector("[data-notice]").textContent, "");

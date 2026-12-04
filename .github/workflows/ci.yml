@@ -1,10 +1,11 @@
-# Jalur ini membuktikan status `aplikasi-terkompilasi` untuk macOS dan Windows tanpa perangkat.
-# Pengujian Linux (termasuk Wayland) tersedia lewat opsi include_linux.
-# Tanpa rahasia. Tanpa bundler/signing (itu skrip desktop/packaging, dijalankan lokal). Fitur `ble`
-# (eksperimental) hanya dibangun di job `ble` (macOS: tes ble_gate + clippy). Build desktop biasa TANPA `dev-hooks`.
-# Aksi pihak ketiga dipin ke SHA komit (versi di komentar). Toolchain Rust dipin ke 1.99.1 = versi lokal
-# yang dipakai proyek (rustc/cargo 1.99.1; tidak ada rust-toolchain.toml) agar `cargo fmt --check` stabil.
-# Saat menaikkan versi: perbarui SHA dan komentar bersama-sama.
+# This workflow verifies that the macOS and Windows apps compile without physical devices.
+# Enable include_linux to run the Linux and Wayland checks.
+# It uses no secrets. The desktop/packaging scripts handle local bundling and signing.
+# The macOS `ble` job builds the experimental feature, runs ble_gate, and runs Clippy.
+# Standard desktop builds omit `dev-hooks`.
+# Third-party actions are pinned to commit SHAs, with versions in comments. Rust is pinned to the
+# project's local rustc and Cargo version (1.99.1) so `cargo fmt --check` stays consistent.
+# There is no rust-toolchain.toml. Update the SHA and its comment together when raising a version.
 name: CI
 
 on:
@@ -15,11 +16,11 @@ on:
   workflow_dispatch:
     inputs:
       include_linux:
-        description: Sertakan build eksperimental Linux
+        description: Include experimental Linux builds
         type: boolean
         default: false
       include_link_performance:
-        description: Jalankan juga pengukuran latensi dan antrean tautan
+        description: Include link latency and queue measurements
         type: boolean
         default: false
 
@@ -40,7 +41,7 @@ defaults:
     shell: bash
 
 jobs:
-  # Matriks utama: build aplikasi desktop (tanpa dev-hooks) + tes crate akar, desktop, dan platform OS.
+  # Main matrix builds the desktop app without dev-hooks and tests the root, desktop, and platform crates.
   test:
     name: test (${{ matrix.platform }})
     runs-on: ${{ matrix.platform == 'macos' && 'macos-latest' || matrix.platform == 'windows' && 'windows-latest' || 'ubuntu-24.04' }}
@@ -63,37 +64,37 @@ jobs:
             desktop
             platform/${{ matrix.platform }}
 
-      - name: Dependensi sistem (Ubuntu, Tauri 2)
+      - name: System dependencies (Ubuntu, Tauri 2)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # libayatana-appindicator3-dev: K-9, tray-icon panik saat runtime bila pustaka ini tidak ada.
-          # libdbus-1-dev: keyring sync-secret-service. libxdo-dev: dependensi Tauri/tao.
-          # libx11-dev/libxcb*/libxtst/libxi: platform/linux memakai x11rb Rust murni (tanpa libxcb),
-          # paket ini hanya untuk tao/webkit (X11) dan Xvfb.
+          # libayatana-appindicator3-dev: K-9, tray-icon panics at runtime if this library is missing.
+          # libdbus-1-dev: keyring sync-secret-service. libxdo-dev: Tauri/tao dependency.
+          # platform/linux uses pure Rust x11rb without libxcb. The libx11-dev/libxcb*/libxtst/libxi packages
+          # are only for tao/webkit (X11) and Xvfb.
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libssl-dev libdbus-1-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
             libgtk-3-dev libx11-dev libxtst-dev libxi-dev \
             xvfb xauth
 
-      - name: Build aplikasi desktop (tanpa dev-hooks)
+      - name: Build the desktop app without dev-hooks
         run: cargo build --locked --manifest-path desktop/Cargo.toml
 
-      # X-DIST-NOHOOKS: biner distribusi tanpa kait uji + skrip signing (stub, tanpa kredensial).
-      - name: Tes packaging (macOS)
+      # X-DIST-NOHOOKS checks a distribution binary for test hooks and exercises signing with stubs.
+      - name: Test packaging (macOS)
         if: runner.os == 'macOS'
         run: |
           bash desktop/packaging/tests/test-dist.sh
           bash desktop/packaging/tests/test-sign-notarize.sh
 
-      - name: Tes crate akar
+      - name: Test the root crate
         env:
           INCLUDE_LINK_PERFORMANCE: ${{ inputs.include_link_performance }}
         run: |
           filters=()
           if [[ "$INCLUDE_LINK_PERFORMANCE" != true ]]; then
-            # Pengukuran kuantitatif memerlukan penjadwalan yang konsisten.
+            # Quantitative measurements require consistent scheduling.
             filters=(
               --skip link::tests::frame_tinggi_tidak_kelaparan_dan_dalam_anggaran_di_tautan_berlaju
               --skip link::tests::rute_lambat_20kib_frame_tinggi_mengalir_selama_clipdata_besar
@@ -103,22 +104,22 @@ jobs:
           fi
           cargo test --locked --all-targets -- --test-threads=1 "${filters[@]}"
 
-      - name: Tes batas SO_SNDBUF di Linux
+      - name: Test SO_SNDBUF limits on Linux
         if: runner.os == 'Linux'
         run: cargo test --locked --lib link::tests::spawn_installs_send_buffer_of_the_route_class_on_the_socket -- --exact
 
-      - name: Tes desktop (Linux di bawah Xvfb)
+      - name: Test desktop (Linux under Xvfb)
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 
-      - name: Tes desktop
+      - name: Test desktop
         if: runner.os != 'Linux'
         run: cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 
-      - name: Tes crate platform (${{ matrix.platform }})
+      - name: Test the platform crate (${{ matrix.platform }})
         run: cargo test --locked --manifest-path platform/${{ matrix.platform }}/Cargo.toml -- --test-threads=1
 
-  # Backend Wayland eksperimental (fitur `wayland`, bawaan mati) pada Ubuntu.
+  # Experimental Wayland backend on Ubuntu. The `wayland` feature is disabled by default.
   wayland:
     if: inputs.include_linux
     name: desktop --features wayland (ubuntu)
@@ -135,7 +136,7 @@ jobs:
             .
             desktop
             platform/linux
-      - name: Dependensi sistem (Ubuntu, Tauri 2)
+      - name: System dependencies (Ubuntu, Tauri 2)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -145,12 +146,12 @@ jobs:
             xvfb xauth
       - name: Build desktop --features wayland
         run: cargo build --locked --manifest-path desktop/Cargo.toml --features wayland
-      - name: Tes desktop --features wayland (Xvfb)
+      - name: Test desktop --features wayland (Xvfb)
         run: xvfb-run -a cargo test --locked --manifest-path desktop/Cargo.toml --features wayland -- --test-threads=1
-      - name: Tes platform/linux --features wayland
+      - name: Test platform/linux --features wayland
         run: cargo test --locked --manifest-path platform/linux/Cargo.toml --features wayland
 
-  # Kait uji hanya dikompilasi; biner distribusi tidak pernah memakainya. Murah: macOS saja.
+  # Compile test hooks on macOS to keep the check fast. Distribution builds never include them.
   dev-hooks:
     name: desktop --features dev-hooks (macos)
     runs-on: macos-latest
@@ -169,8 +170,8 @@ jobs:
       - name: Build desktop --features dev-hooks
         run: cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks
 
-  # K-36 (papan:406, review-WS-74 F-7): tes gerbang bendera BLE hanya bermakna dengan fitur `ble` (mutan G1 selamat
-  # tanpa fitur). Fitur `ble` eksperimental, tidak masuk matriks `test`; hanya tes `ble_gate` dan clippy di sini.
+  # K-36 (board:406, review-WS-74 F-7): the BLE feature gate test requires `ble` (mutant G1 survived
+  # without it). Experimental BLE is outside the `test` matrix. This job runs `ble_gate` and Clippy.
   ble:
     name: desktop --features ble (macos)
     runs-on: macos-latest
@@ -187,12 +188,12 @@ jobs:
             .
             desktop
             platform/macos
-      - name: Tes gerbang bendera BLE (--features ble)
+      - name: Test the BLE feature gate (--features ble)
         run: cargo test --locked --manifest-path desktop/Cargo.toml --features ble --bins ble_gate -- --test-threads=1
       - name: clippy desktop --features ble
         run: cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets --features ble -- -D warnings
 
-  # Tes UI JS (node:test, tanpa dependensi npm) dan format Rust.
+  # JavaScript UI tests (node:test without npm dependencies) and Rust formatting.
   ui-and-fmt:
     name: ui tests + rustfmt
     runs-on: ubuntu-24.04
@@ -206,9 +207,9 @@ jobs:
         with:
           toolchain: "1.99.1"
           components: rustfmt
-      - name: Tes UI
+      - name: Test the UI
         run: node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
-      - name: rustfmt (akar dan desktop)
+      - name: rustfmt (root and desktop)
         run: |
           cargo fmt --check
           cargo fmt --check --manifest-path desktop/Cargo.toml

@@ -42,7 +42,7 @@ impl ChordState {
         if !chord.is_valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture: chord tidak sah (tuts tidak dikenal atau tanpa modifier)",
+                "Input capture: the shortcut requires a recognized key and a modifier",
             ));
         }
         self.chord = chord.clone();
@@ -54,7 +54,7 @@ impl ChordState {
         if max == Some(Duration::ZERO) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "capture: watchdog nol tidak sah",
+                "Input capture: the watchdog timeout must be greater than zero",
             ));
         }
         self.watchdog = max;
@@ -789,9 +789,12 @@ impl Core {
                     }
                 }
                 self.last_pt = Some(clamped);
-                if let Some((lx, ly)) =
-                    monitor_layout::to_logical_in(&self.monitors, &self.logical, clamped.0, clamped.1)
-                {
+                if let Some((lx, ly)) = monitor_layout::to_logical_in(
+                    &self.monitors,
+                    &self.logical,
+                    clamped.0,
+                    clamped.1,
+                ) {
                     self.pump.pointer(lx, ly, now);
                 }
                 false

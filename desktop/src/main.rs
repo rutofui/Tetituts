@@ -135,7 +135,7 @@ fn self_test(args: &[String]) -> Option<i32> {
     #[cfg(not(feature = "dev-hooks"))]
     {
         let _ = (mode, rest);
-        eprintln!("Tetituts: --self-test hanya tersedia pada build dengan fitur dev-hooks");
+        eprintln!("Tetituts: --self-test is only available in builds with the dev-hooks feature");
         Some(2)
     }
     #[cfg(feature = "dev-hooks")]
@@ -157,11 +157,11 @@ fn run_self_test(mode: Option<&str>, report: Option<std::path::PathBuf>) -> i32 
         Some("ui") => selftest_ui::run(report, context()),
         Some(mode @ ("input" | "capture" | "clipboard")) => native_self_test(mode, report),
         Some(other) => {
-            eprintln!("Tetituts: mode --self-test tidak dikenal: {other}");
+            eprintln!("Tetituts: unknown --self-test mode: {other}");
             2
         }
         None => {
-            eprintln!("Tetituts: --self-test membutuhkan mode (input|capture|clipboard|ui)");
+            eprintln!("Tetituts: --self-test requires a mode (input|capture|clipboard|ui)");
             2
         }
     }
@@ -184,7 +184,7 @@ fn native_self_test(mode: &str, report: Option<std::path::PathBuf>) -> i32 {
 
 #[cfg(all(feature = "dev-hooks", not(target_os = "macos")))]
 fn native_self_test(mode: &str, _report: Option<std::path::PathBuf>) -> i32 {
-    eprintln!("Tetituts: --self-test {mode} baru tersedia di macOS");
+    eprintln!("Tetituts: --self-test {mode} is currently available only on macOS");
     2
 }
 
@@ -209,7 +209,7 @@ fn shutdown_once<R: tauri::Runtime>(handle: &tauri::AppHandle<R>) {
 /// keluar dengan kode 1, tanpa panik. Bundel tidak punya terminal, jadi pesan harus terlihat.
 fn fail_start(app: &tauri::AppHandle, detail: &str) {
     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    eprintln!("Tetituts: gagal start: {detail}");
+    eprintln!("Tetituts: could not start: {detail}");
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.hide();
     }
@@ -249,7 +249,7 @@ fn main() {
                 let base = app.path().app_config_dir()?;
                 let directory = profile.subdir(&base);
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
-                eprintln!("Tetituts: kait uji aktif, penanda {}", marker.display());
+                eprintln!("Tetituts: test hooks enabled, marker {}", marker.display());
             }
             #[cfg(feature = "dev-hooks")]
             let started = runtime::start(app.handle(), &profile, &hooks);
@@ -261,7 +261,7 @@ fn main() {
             }
             // Tray gagal tidak fatal. Dock atau taskbar dapat memulihkan jendela.
             if let Err(e) = tray::install(app.handle()) {
-                eprintln!("Tetituts: ikon tray tidak tersedia: {e}");
+                eprintln!("Tetituts: system tray icon unavailable: {e}");
                 if let Some(rt) = app.try_state::<app_rt::Rt>() {
                     rt.startup_notices
                         .lock()
@@ -282,7 +282,7 @@ fn main() {
             api.prevent_close();
             if app.tray_by_id(tray::TRAY_ID).is_some() {
                 if let Err(err) = window.hide() {
-                    eprintln!("Tetituts: jendela tidak dapat disembunyikan: {err}");
+                    eprintln!("Tetituts: could not hide the window: {err}");
                 } else {
                     #[cfg(target_os = "macos")]
                     let _ = app.set_dock_visibility(false);
@@ -295,7 +295,7 @@ fn main() {
     let app = match builder.build(context()) {
         Ok(app) => app,
         Err(e) => {
-            eprintln!("Tetituts: gagal menjalankan Tetituts: {e}");
+            eprintln!("Tetituts: could not run the application: {e}");
             std::process::exit(1);
         }
     };
@@ -317,7 +317,7 @@ fn main() {
 /// Kode dan pesan Notice bila ikon tray gagal dipasang (khusus desktop).
 const NOTICE_NO_TRAY: &str = "tray";
 const NO_TRAY_MESSAGE: &str =
-    "Ikon tray tidak tersedia. Buka kembali Tetituts dari Dock atau taskbar.";
+    "The system tray icon is unavailable. Reopen Tetituts from the Dock or taskbar.";
 
 #[cfg(test)]
 mod tests {
@@ -387,7 +387,7 @@ mod tests {
         .map_err(|mut err| {
             // Pesan `belum_tersedia` berbeda per perintah; yang dibandingkan adalah kodenya.
             if err["code"] == "belum_tersedia" {
-                err["message"] = json!("engine belum tersedia");
+                err["message"] = json!("The engine is unavailable.");
             }
             err
         })
@@ -431,7 +431,7 @@ mod tests {
     }
 
     fn not_available() -> Value {
-        json!({ "code": "belum_tersedia", "message": "engine belum tersedia" })
+        json!({ "code": "belum_tersedia", "message": "The engine is unavailable." })
     }
 
     #[test]

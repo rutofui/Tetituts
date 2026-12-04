@@ -170,7 +170,10 @@ unsafe extern "system" fn raw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 size_of::<RAWINPUTHEADER>() as u32,
             )
         };
-        if got != u32::MAX && got >= size_of::<RAWINPUTHEADER>() as u32 && raw.header.dwType == RIM_TYPEMOUSE {
+        if got != u32::MAX
+            && got >= size_of::<RAWINPUTHEADER>() as u32
+            && raw.header.dwType == RIM_TYPEMOUSE
+        {
             let m = unsafe { raw.data.mouse };
             if m.ulExtraInformation != inject::TAG as u32
                 && (m.usFlags & MOUSE_MOVE_ABSOLUTE) == 0
@@ -370,7 +373,9 @@ impl MonWatcher {
                 let (m, cv) = &*s2;
                 let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
-                    let res = cv.wait_timeout(g, MONITOR_REFRESH).unwrap_or_else(|e| e.into_inner());
+                    let res = cv
+                        .wait_timeout(g, MONITOR_REFRESH)
+                        .unwrap_or_else(|e| e.into_inner());
                     g = res.0;
                     if *g {
                         return;
@@ -454,7 +459,7 @@ impl Engine {
         if !ctx(|c| c.core.can_suppress(held))? {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "input masih tertahan",
+                "Input is still held down",
             ));
         }
         let monitors = ctx(|c| c.core.monitors().to_vec())?;
@@ -476,7 +481,7 @@ impl Engine {
             if !c.core.can_suppress(held) {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
-                    "input masih tertahan",
+                    "Input is still held down",
                 ));
             }
             c.core.enter_suppress(Instant::now(), anchor);
@@ -779,7 +784,9 @@ impl InputSource for Source {
             }
             Err(_) => {
                 let _ = handle.join();
-                Err(io::Error::other("utas capture berhenti sebelum siap"))
+                Err(io::Error::other(
+                    "The capture thread stopped before it was ready",
+                ))
             }
         }
     }
@@ -822,7 +829,7 @@ impl Control {
             CaptureMode::Observe => at.map_or(Ok(()), |(x, y)| cursor::warp_logical(x, y)),
             CaptureMode::Suppress => Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
-                "capture sudah berhenti",
+                "Input capture has stopped",
             )),
         };
         let (ack_tx, ack_rx) = mpsc::channel();
@@ -854,7 +861,7 @@ impl Control {
                 }
                 Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "utas capture tidak menjawab set_mode",
+                    "The capture thread did not respond to set_mode",
                 ))
             }
         }
@@ -875,7 +882,7 @@ impl Control {
             Err(RecvTimeoutError::Disconnected) => cursor::warp_logical(x, y),
             Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "utas capture tidak menjawab warp",
+                "The capture thread did not respond to warp",
             )),
         }
     }

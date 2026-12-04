@@ -243,7 +243,7 @@ pub struct SourceChanged {
 
 impl std::fmt::Display for SourceChanged {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "sumber berubah: {}", self.path.display())
+        write!(f, "Source changed: {}", self.path.display())
     }
 }
 
@@ -333,10 +333,10 @@ impl SourceSet {
         let item = self
             .items
             .get(index)
-            .ok_or_else(|| invalid_input(format!("indeks sumber {index} tidak dikenal")))?;
+            .ok_or_else(|| invalid_input(format!("Unknown source index {index}")))?;
         let expected = item.identity.as_ref().ok_or_else(|| {
             invalid_input(format!(
-                "indeks sumber {index} adalah direktori: {}",
+                "Source index {index} is a folder: {}",
                 item.path.display()
             ))
         })?;
@@ -414,26 +414,26 @@ impl Walker<'_> {
     ) -> io::Result<()> {
         if self.entries.len() >= MAX_ENTRIES {
             return Err(invalid_input(format!(
-                "terlalu banyak entri (batas {MAX_ENTRIES}) pada {}",
+                "Too many entries in {} (limit: {MAX_ENTRIES})",
                 abs.display()
             )));
         }
         if depth > MAX_DEPTH {
             return Err(invalid_input(format!(
-                "kedalaman melebihi {MAX_DEPTH}: {}",
+                "Path depth exceeds {MAX_DEPTH}: {}",
                 abs.display()
             )));
         }
         if rel.len() > MAX_PATH_BYTES {
             return Err(invalid_input(format!(
-                "jalur melebihi {MAX_PATH_BYTES} byte: {}",
+                "The path exceeds {MAX_PATH_BYTES} bytes: {}",
                 abs.display()
             )));
         }
         self.path_bytes += rel.len();
         if self.path_bytes > MAX_TOTAL_PATH_BYTES {
             return Err(invalid_input(format!(
-                "total panjang jalur melebihi {MAX_TOTAL_PATH_BYTES} byte pada {}",
+                "The combined path length exceeds {MAX_TOTAL_PATH_BYTES} bytes in {}",
                 abs.display()
             )));
         }
@@ -479,13 +479,13 @@ impl Walker<'_> {
             for name in names {
                 let Some(text) = name.to_str() else {
                     return Err(invalid_data(format!(
-                        "nama bukan UTF-8 di {}",
+                        "Name is not valid UTF-8 in {}",
                         abs.join(&name).display()
                     )));
                 };
                 if text.len() > MAX_COMPONENT_BYTES {
                     return Err(invalid_input(format!(
-                        "komponen melebihi {MAX_COMPONENT_BYTES} byte: {}",
+                        "Path component exceeds {MAX_COMPONENT_BYTES} bytes: {}",
                         abs.join(&name).display()
                     )));
                 }
@@ -555,14 +555,14 @@ pub(crate) fn build_manifest_checked(
             Some(name) => name,
             None => {
                 return Err(invalid_input(format!(
-                    "jalur tanpa basename: {}",
+                    "Path has no file name: {}",
                     input.display()
                 )))
             }
         };
         let Some(text) = name.to_str() else {
             return Err(invalid_data(format!(
-                "nama bukan UTF-8: {}",
+                "Name is not valid UTF-8: {}",
                 input.display()
             )));
         };
@@ -574,7 +574,7 @@ pub(crate) fn build_manifest_checked(
         }
         if text.len() > MAX_COMPONENT_BYTES {
             return Err(invalid_input(format!(
-                "komponen melebihi {MAX_COMPONENT_BYTES} byte: {}",
+                "Path component exceeds {MAX_COMPONENT_BYTES} bytes: {}",
                 input.display()
             )));
         }
@@ -587,7 +587,7 @@ pub(crate) fn build_manifest_checked(
         ..
     } = walker;
     let manifest =
-        validate(entries).map_err(|e| invalid_input(format!("manifest tidak sah: {e:?}")))?;
+        validate(entries).map_err(|e| invalid_input(format!("Invalid manifest: {e:?}")))?;
     let set = SourceSet { items, skipped };
 
     let mut hashes = Vec::new();
@@ -611,7 +611,7 @@ fn hash_source(
     let expected = item
         .identity
         .as_ref()
-        .ok_or_else(|| invalid_input("entri bukan berkas".to_owned()))?;
+        .ok_or_else(|| invalid_input("The entry is not a file".to_owned()))?;
     check(0, 0)?;
     let mut file = open_checked(&item.path, expected)?;
     let digest = hash_blocks(&mut file, expected.size, &item.path, buffer, check)?;
@@ -1116,7 +1116,7 @@ mod tests {
         // "r" (1) + MAX_DEPTH dirs + "f" melebihi MAX_DEPTH.
         let err = build_manifest(std::slice::from_ref(&root)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
-        assert!(err.to_string().contains("kedalaman"), "{err}");
+        assert!(err.to_string().contains("depth"), "{err}");
         assert!(!cannot_read(&root) || err.kind() != io::ErrorKind::PermissionDenied);
     }
 
@@ -1133,7 +1133,7 @@ mod tests {
         // 1 (r) + 1 (000) + MAX_ENTRIES > MAX_ENTRIES.
         let err = build_manifest(std::slice::from_ref(&root)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
-        assert!(err.to_string().contains("terlalu banyak"), "{err}");
+        assert!(err.to_string().contains("Too many entries"), "{err}");
         // Tanpa berkas tak terbaca dan tepat di batas: lolos.
         use std::os::unix::fs::PermissionsExt;
         let bad = root.join("000-tak-terbaca");

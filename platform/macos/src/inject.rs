@@ -164,7 +164,7 @@ fn os_location() -> io::Result<Point> {
     unsafe {
         let event = CGEventCreate(std::ptr::null());
         if event.is_null() {
-            return Err(io::Error::other("CGEventCreate gagal"));
+            return Err(io::Error::other("CGEventCreate failed"));
         }
         let point = CGEventGetLocation(event);
         CFRelease(event);
@@ -475,7 +475,7 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
     if !can_post() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "izin mengirim event input hilang",
+            "Permission to post input events was lost",
         ));
     }
     // SAFETY: event dibuat, diisi, diposting, dan dilepas di sini.
@@ -518,7 +518,7 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
             } => CGEventCreateScrollWheelEvent(std::ptr::null(), units, 2, wheel1, wheel2),
         };
         if event.is_null() {
-            return Err(io::Error::other("pembuatan event Quartz gagal"));
+            return Err(io::Error::other("Could not create the Quartz event"));
         }
         CGEventSetIntegerValueField(event, F_USER_DATA, TAG);
         let modifier_mask = keymap::MODIFIERS
@@ -576,7 +576,7 @@ impl Sink {
         if !can_post() {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                "izin mengirim event input (Accessibility/Post Event) belum diberikan",
+                "Permission to post input events (Accessibility/Post Event) has not been granted",
             ));
         }
         Ok(Sink::unarmed())
@@ -613,7 +613,7 @@ impl Sink {
             let post = Arc::clone(&self.os.post);
             self.driver = Driver::spawn(self.repeat_timing, move |usage, flags| {
                 let code = keymap::keycode(usage)
-                    .ok_or_else(|| io::Error::other("ulangan tuts tak terpetakan"))?;
+                    .ok_or_else(|| io::Error::other("Unmapped key repeat"))?;
                 post(
                     &Spec::Key {
                         code,

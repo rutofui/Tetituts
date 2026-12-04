@@ -112,8 +112,12 @@ mod tests {
 
     #[test]
     fn engine_error_codes_pass_through() {
-        let h =
-            Harness::with_reply(|_| Err(EngineError::new("bukan_pengendali", "bukan pengendali")));
+        let h = Harness::with_reply(|_| {
+            Err(EngineError::new(
+                "bukan_pengendali",
+                "This device is not a controller.",
+            ))
+        });
         assert_eq!(
             peer_connect(h.rt(), P).unwrap_err().code,
             "bukan_pengendali"

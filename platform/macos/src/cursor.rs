@@ -52,9 +52,7 @@ fn cg_result(err: i32, what: &str) -> io::Result<()> {
     if err == 0 {
         Ok(())
     } else {
-        Err(io::Error::other(format!(
-            "{what} gagal (kode CGError {err})"
-        )))
+        Err(io::Error::other(format!("{what} failed (CGError {err})")))
     }
 }
 
@@ -165,7 +163,7 @@ pub fn position() -> io::Result<(f64, f64)> {
     unsafe {
         let event = CGEventCreate(std::ptr::null());
         if event.is_null() {
-            return Err(io::Error::other("CGEventCreate gagal"));
+            return Err(io::Error::other("CGEventCreate failed"));
         }
         let p = CGEventGetLocation(event);
         CFRelease(event);

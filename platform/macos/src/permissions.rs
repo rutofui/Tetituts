@@ -139,7 +139,7 @@ fn open_settings(kind: PermKind) -> io::Result<()> {
     let unsupported = || {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("permissions: {kind:?} tidak bisa diminta dari sini"),
+            format!("System permissions: {kind:?} cannot be requested here"),
         )
     };
     let url = settings_url(kind).ok_or_else(unsupported)?;
@@ -148,7 +148,7 @@ fn open_settings(kind: PermKind) -> io::Result<()> {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "permissions: gagal membuka panel Pengaturan untuk {kind:?}"
+            "System permissions: could not open Settings for {kind:?}"
         )))
     }
 }
@@ -208,7 +208,7 @@ fn request_accessibility() -> io::Result<bool> {
         );
         if dict.is_null() {
             return Err(io::Error::other(
-                "permissions: gagal membuat opsi Accessibility",
+                "System permissions: could not create Accessibility options",
             ));
         }
         let trusted = AXIsProcessTrustedWithOptions(dict);

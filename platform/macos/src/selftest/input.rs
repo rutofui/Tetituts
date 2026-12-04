@@ -222,7 +222,7 @@ fn scroll_caps(caps: &[Captured]) -> (i64, i64) {
 /// Capture Observe masih hidup: gerak mouse tanpa tag menjadi `Pointer`.
 fn judge_alive(caps: &[Captured]) -> Result<(), Fail> {
     check(!pointers(caps).is_empty(), || {
-        "capture tidak melaporkan Pointer dari gerak mouse tanpa tag".into()
+        "Capture reported no Pointer event for untagged mouse movement".into()
     })
 }
 
@@ -234,10 +234,10 @@ fn judge_observe_tag(
 ) -> Result<(), Fail> {
     let p = pointers(caps);
     check(p.contains(&untagged), || {
-        format!("gerak tanpa tag {untagged:?} tidak terlihat di Observe (Pointer: {p:?})")
+        format!("Observe did not capture untagged movement {untagged:?} (Pointer: {p:?})")
     })?;
     check(!p.contains(&tagged), || {
-        format!("gerak bertanda keymap::TAG {tagged:?} ikut dilaporkan capture (Pointer: {p:?})")
+        format!("Capture unexpectedly reported movement {tagged:?} tagged with keymap::TAG (Pointer: {p:?})")
     })
 }
 
@@ -245,9 +245,9 @@ fn judge_observe_tag(
 fn judge_key_seen(caps: &[Captured], usage: u16, want: bool) -> Result<(), Fail> {
     check(has_key_down(caps, usage) == want, || {
         if want {
-            format!("capture tidak melaporkan Down {usage:#x} di Suppress")
+            format!("Capture did not report Down {usage:#x} in Suppress mode")
         } else {
-            format!("capture melaporkan Down {usage:#x} yang seharusnya tidak terlihat")
+            format!("Capture unexpectedly reported Down {usage:#x}")
         }
     })
 }
@@ -257,7 +257,7 @@ fn judge_key_seen(caps: &[Captured], usage: u16, want: bool) -> Result<(), Fail>
 fn judge_scroll(caps: &[Captured], sx: i32, sy: i32) -> Result<(), Fail> {
     let (dx, dy) = scroll_caps(caps);
     check(scroll_dir_ok(sx, sy, dx as f64, dy as f64), || {
-        format!("Scroll capture ({dx},{dy}) tidak cocok dengan tanda K-1 dikirim ({sx},{sy})")
+        format!("Captured scroll ({dx},{dy}) did not match the sent K-1 polarity ({sx},{sy})")
     })
 }
 
@@ -278,16 +278,17 @@ fn first_motion(caps: &[Captured]) -> Option<(i32, i32)> {
 fn kt1_label(delta_seen: bool, delta_nonzero: bool, post_moved: bool, warp_ok: bool) -> String {
     let mut l = Vec::new();
     if !delta_seen || !delta_nonzero {
-        l.push("H2 (delta hilang/nol saat terputus)");
+        l.push("H2 (delta missing or zero while disassociated)");
     }
     if post_moved {
-        l.push("H5 (event posting menggerakkan kursor saat terputus)");
+        l.push("H5 (posted events move the cursor while disassociated)");
     }
     if !warp_ok {
-        l.push("H6 (warp diabaikan saat terputus)");
+        l.push("H6 (warp is ignored while disassociated)");
     }
     if l.is_empty() {
-        "H1 (baseline: delta ada, event posting tidak menggerakkan, warp berlaku)".to_string()
+        "H1 (baseline: delta is present, posted events leave the cursor still, and warp works)"
+            .to_string()
     } else {
         l.join("; ")
     }
@@ -343,12 +344,12 @@ extern "C" {
 /// Memposting event tuts mentah (bukan lewat `inject::Sink`): untuk sumber sintetis capture dan
 /// probe KT-7. `tagged` = diberi `keymap::TAG` (dianggap buatan Tetituts).
 fn post_key(usage: u16, down: bool, flags: u64, tagged: bool) -> Result<(), String> {
-    let code = keymap::keycode(usage).ok_or_else(|| format!("usage {usage:#x} tak terpetakan"))?;
+    let code = keymap::keycode(usage).ok_or_else(|| format!("Unmapped HID usage {usage:#x}"))?;
     // SAFETY: event dibuat, dikonfigurasi, diposting, lalu dilepas (aturan Create).
     unsafe {
         let e = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
         if e.is_null() {
-            return Err("CGEventCreateKeyboardEvent gagal".into());
+            return Err("CGEventCreateKeyboardEvent failed".into());
         }
         if tagged {
             CGEventSetIntegerValueField(e, 42, keymap::TAG);
@@ -366,7 +367,7 @@ fn post_mouse_moved(x: f64, y: f64, dx: i64, dy: i64, tagged: bool) -> Result<()
     unsafe {
         let e = CGEventCreateMouseEvent(std::ptr::null(), 5, CGPoint { x, y }, 0);
         if e.is_null() {
-            return Err("CGEventCreateMouseEvent gagal".into());
+            return Err("CGEventCreateMouseEvent failed".into());
         }
         CGEventSetIntegerValueField(e, 4, dx);
         CGEventSetIntegerValueField(e, 5, dy);
@@ -387,7 +388,7 @@ fn post_scroll(pixel: bool, wheel1: i32, wheel2: i32) -> Result<(), String> {
         let e =
             CGEventCreateScrollWheelEvent(std::ptr::null(), u32::from(!pixel), 2, wheel1, wheel2);
         if e.is_null() {
-            return Err("CGEventCreateScrollWheelEvent gagal".into());
+            return Err("CGEventCreateScrollWheelEvent failed".into());
         }
         CGEventPost(0, e);
         CFRelease(e);
@@ -402,7 +403,7 @@ fn build_monitors() -> Result<Vec<MonitorInfo>, String> {
     // SAFETY: `ids` punya 32 elemen; `n` diisi sistem.
     let err = unsafe { CGGetActiveDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut n) };
     if err != 0 {
-        return Err(format!("CGGetActiveDisplayList gagal (kode {err})"));
+        return Err(format!("CGGetActiveDisplayList failed (code {err})"));
     }
     let main = display::main_display();
     let mut ids: Vec<u32> = ids[..n as usize].to_vec();
@@ -412,7 +413,7 @@ fn build_monitors() -> Result<Vec<MonitorInfo>, String> {
             // SAFETY: panggilan tanpa penunjuk.
             let b = unsafe { CGDisplayBounds(id) };
             Ok(MonitorInfo {
-                id: display::uuid_for(id).ok_or_else(|| format!("uuid layar {id} tak ada"))?,
+                id: display::uuid_for(id).ok_or_else(|| format!("Display {id} has no UUID"))?,
                 x: b.origin.x.round() as i32,
                 y: b.origin.y.round() as i32,
                 w: b.size.x.round() as u32,
@@ -488,7 +489,7 @@ impl Ui {
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
-        window.setTitle(&NSString::from_str("Tetituts uji-diri (jangan disentuh)"));
+        window.setTitle(&NSString::from_str("Tetituts Self-Test (Do Not Interact)"));
         let tv = NSTextView::initWithFrame(NSTextView::alloc(mtm), frame);
         window.setContentView(Some(&tv));
         window.makeKeyAndOrderFront(None);
@@ -497,13 +498,13 @@ impl Ui {
         let primary_h = {
             let screens = objc2_app_kit::NSScreen::screens(mtm);
             if screens.is_empty() {
-                return Err("tidak ada layar".into());
+                return Err("No displays found".into());
             }
             screens.objectAtIndex(0).frame().size.height
         };
         let monitors = build_monitors()?;
         if monitors.is_empty() {
-            return Err("tidak ada layar aktif".into());
+            return Err("No active displays found".into());
         }
         let mut ui = Ui {
             mtm,
@@ -524,7 +525,9 @@ impl Ui {
         let end = Instant::now() + Duration::from_secs(5);
         while !(ui.app.isActive() && ui.window.isKeyWindow()) {
             if Instant::now() >= end {
-                return Err("jendela uji tidak menjadi key/frontmost dalam 5 detik".into());
+                return Err(
+                    "The test window did not become the active key window within 5 seconds".into(),
+                );
             }
             ui.pump(Duration::from_millis(50));
         }
@@ -635,16 +638,16 @@ impl Ui {
 
     /// Pengaman K-9 sebelum tiap aksi (`need_point` = juga titik kursor di dalam jendela).
     fn guard(&mut self, need_point: bool) -> Result<(), Fail> {
-        let abort = |m: String| Err(Fail::Abort(format!("pengaman K-9: {m}")));
+        let abort = |m: String| Err(Fail::Abort(format!("K-9 safety check: {m}")));
         if Instant::now() > self.deadline {
-            return abort("batas waktu total uji habis".into());
+            return abort("The test exceeded its total time limit".into());
         }
         self.pump(Duration::from_millis(1));
         if !self.app.isActive() {
-            return abort("aplikasi uji tidak aktif".into());
+            return abort("The test application is inactive".into());
         }
         if !self.window.isKeyWindow() {
-            return abort("jendela uji bukan key window".into());
+            return abort("The test window is not the key window".into());
         }
         let front: Option<i32> = NSWorkspace::sharedWorkspace()
             .frontmostApplication()
@@ -653,13 +656,15 @@ impl Ui {
             .map(|a| unsafe { msg_send![&*a, processIdentifier] });
         if front != Some(std::process::id() as i32) {
             return abort(format!(
-                "aplikasi frontmost pid {front:?}, bukan proses ini"
+                "The frontmost application has PID {front:?}, which does not match the test process"
             ));
         }
         if need_point {
             let (x, y) = cursor::position().map_err(|e| Fail::Abort(e.to_string()))?;
             if !self.frame_q().shrink(8.0).contains(x, y) {
-                return abort(format!("titik kursor ({x:.0},{y:.0}) di luar jendela uji"));
+                return abort(format!(
+                    "The cursor at ({x:.0},{y:.0}) is outside the test window"
+                ));
             }
             let (cx, cy) = quartz_to_cocoa_point(x, y, self.primary_h);
             let top = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(
@@ -669,7 +674,7 @@ impl Ui {
             );
             if top != self.window.windowNumber() {
                 return abort(format!(
-                    "jendela teratas di titik klik #{top}, bukan jendela uji"
+                    "The click position is over window #{top}, which does not match the test window"
                 ));
             }
         }
@@ -679,7 +684,7 @@ impl Ui {
     fn sink(&mut self) -> Result<&mut inject::Sink, Fail> {
         self.sink
             .as_mut()
-            .ok_or_else(|| Fail::Check("sink belum siap".into()))
+            .ok_or_else(|| Fail::Check("The input sink is not ready".into()))
     }
 
     fn dispatch(&mut self, input: Input) -> Result<(), Fail> {
@@ -689,7 +694,7 @@ impl Ui {
     /// Mengirim `MoveTo` ke titik Quartz dan menunggu kursor tiba (<= 1 px dari harapan).
     fn move_to(&mut self, x: f64, y: f64) -> Result<(f64, f64), Fail> {
         let idx = monitor_for(&self.monitors, x, y)
-            .ok_or_else(|| Fail::Check(format!("titik ({x:.0},{y:.0}) di luar semua layar")))?;
+            .ok_or_else(|| Fail::Check(format!("Point ({x:.0},{y:.0}) is outside all displays")))?;
         let mon = self.monitors[idx].clone();
         let input = moveto_for(idx, &mon, x, y);
         let Input::MoveTo { x: nx, y: ny, .. } = input else {
@@ -707,7 +712,7 @@ impl Ui {
             Ok(got)
         } else {
             Err(Fail::Check(format!(
-                "MoveTo ke ({:.0},{:.0}) terbaca ({:.1},{:.1}), selisih > 1 px",
+                "MoveTo requested ({:.0},{:.0}) and reached ({:.1},{:.1}), more than 1 px away",
                 want.0, want.1, got.0, got.1
             )))
         }
@@ -752,7 +757,7 @@ fn act(report: &mut Report, name: &str, f: impl FnOnce() -> Res) -> bool {
             true
         }
         Err(Fail::Abort(m)) => {
-            eprintln!("selftest {name}: FAIL, uji berhenti ({m})");
+            eprintln!("Self-test {name}: FAIL, test stopped ({m})");
             report.fail(name, m);
             false
         }
@@ -762,7 +767,7 @@ fn act(report: &mut Report, name: &str, f: impl FnOnce() -> Res) -> bool {
 /// Menyiapkan jendela (dipakai kedua mode). Gagal -> satu aksi `fail` dan `None`.
 fn open_ui(report: &mut Report) -> Option<Ui> {
     let Some(mtm) = MainThreadMarker::new() else {
-        report.fail("window", "uji-diri harus berjalan di thread utama");
+        report.fail("window", "The self-test must run on the main thread");
         return None;
     };
     match Ui::new(mtm) {
@@ -771,7 +776,7 @@ fn open_ui(report: &mut Report) -> Option<Ui> {
             report.pass(
                 "window",
                 format!(
-                    "jendela uji key+frontmost di Quartz ({:.0},{:.0}) {:.0}x{:.0}; {} layar",
+                    "Active key window at Quartz ({:.0},{:.0}), size {:.0}x{:.0}, across {} displays",
                     f.x,
                     f.y,
                     f.w,
@@ -795,7 +800,7 @@ pub fn run_input(report: &mut Report) {
     if !inject::can_post() {
         report.missing_permission(
             "input",
-            "izin mengirim event input (Accessibility/Post Event) belum diberikan",
+            "Permission to post input events (Accessibility/Post Event) has not been granted",
         );
         return;
     }
@@ -808,7 +813,7 @@ pub fn run_input(report: &mut Report) {
             ui.sink = Some(s);
         }
         Err(e) => {
-            report.fail("arm", format!("Sink::arm gagal: {e}"));
+            report.fail("arm", format!("Sink::arm failed: {e}"));
             return;
         }
     }
@@ -823,7 +828,7 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let (cx, cy) = ui.center();
         let got = ui.move_to(cx, cy)?;
         Ok(format!(
-            "MoveTo tengah jendela ({cx:.0},{cy:.0}) terbaca ({:.1},{:.1}), selisih <= 1 px",
+            "MoveTo requested the window center ({cx:.0},{cy:.0}) and reached ({:.1},{:.1}) within 1 px",
             got.0, got.1
         ))
     }) {
@@ -841,7 +846,7 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let e = &ui.evs[m.0..];
         check(ok, || {
             format!(
-                "jendela tidak menerima klik (down={}, up={})",
+                "The window did not receive a click (down={}, up={})",
                 count_kind(e, EV_LDOWN),
                 count_kind(e, EV_LUP)
             )
@@ -851,9 +856,9 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
             .find(|x| x.kind == EV_LDOWN && x.in_window)
             .unwrap();
         check(first.click == 1, || {
-            format!("clickCount klik pertama {} (diharapkan 1)", first.click)
+            format!("First clickCount was {} (expected 1)", first.click)
         })?;
-        Ok("leftMouseDown+Up diterima jendela, clickCount=1".into())
+        Ok("The window received leftMouseDown and leftMouseUp with clickCount=1".into())
     }) {
         return false;
     }
@@ -876,9 +881,9 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
             .map(|x| x.click)
             .collect();
         check(ok, || {
-            format!("clickCount mouse-down yang diterima: {seen:?}, tak ada 2")
+            format!("Mouse-down clickCount values were {seen:?}, with no double-click value")
         })?;
-        Ok(format!("clickCount mouse-down diterima: {seen:?}"))
+        Ok(format!("Received mouse-down clickCount values: {seen:?}"))
     }) {
         return false;
     }
@@ -900,11 +905,11 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let text = ui.tv.string().to_string();
         check(text == "hello", || {
             format!(
-                "NSTextView berisi {text:?} (diharapkan \"hello\"); keyDown: {:?}",
+                "NSTextView contained {text:?} (expected \"hello\"). keyDown events: {:?}",
                 typed_text(&ui.evs[m.0..])
             )
         })?;
-        Ok("NSTextView menerima \"hello\"".into())
+        Ok("NSTextView received \"hello\"".into())
     }) {
         return false;
     }
@@ -924,10 +929,10 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
             .filter(|e| e.kind == EV_KDOWN && e.repeat)
             .count();
         check(downs == 1 && reps == 0, || {
-            format!("OS mengulang event posting: keyDown={downs}, isARepeat={reps} (R2, bukan R1)")
+            format!("macOS repeated the posted event (R2). keyDown={downs}, isARepeat={reps}")
         })?;
         Ok(format!(
-            "KT-7 R1 terkonfirmasi: ditahan {} ms, OS menyampaikan 1 keyDown tanpa ulangan",
+            "KT-7 R1 confirmed. A {} ms hold resulted in one keyDown with no repeat",
             hold.as_millis()
         ))
     }) {
@@ -950,15 +955,17 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
             .count();
         check(during >= 2, || {
             format!(
-                "tahan {} ms hanya menghasilkan {during} keyDown (sink tidak mengulang)",
+                "A {} ms hold resulted in only {during} keyDown events (the sink did not repeat the key)",
                 hold.as_millis()
             )
         })?;
         check(total == during, || {
-            format!("ulangan berlanjut sesudah Up: {during} -> {total} keyDown")
+            format!(
+                "Repeats continued after Up, increasing from {during} to {total} keyDown events"
+            )
         })?;
         Ok(format!(
-            "ditahan {} ms: {during} keyDown ({reps} bertanda isARepeat), berhenti pada Up",
+            "A {} ms hold resulted in {during} keyDown events ({reps} marked isARepeat). Repeats stopped on Up",
             hold.as_millis()
         ))
     }) {
@@ -967,7 +974,7 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
     // 6. Scroll: arah K-1 dan ukuran piksel yang diterima (validasi faktor scroll).
     if !act(report, "scroll", || {
         let mut out = Vec::new();
-        for (dx, dy, label) in [(0, 120, "atas"), (120, 0, "kiri"), (0, -120, "bawah")] {
+        for (dx, dy, label) in [(0, 120, "up"), (120, 0, "left"), (0, -120, "down")] {
             ui.guard(true)?;
             let m = ui.mark();
             ui.dispatch(Input::Scroll { dx, dy })?;
@@ -976,7 +983,7 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
             });
             let e = &ui.evs[m.0..];
             check(count_kind(e, EV_SCROLL) >= 1, || {
-                format!("scroll {label} tidak diterima jendela")
+                format!("The window did not receive the {label} scroll")
             })?;
             ui.pump(Duration::from_millis(200)); // tampung ekor/momentum
             let e = &ui.evs[m.0..];
@@ -987,10 +994,10 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
                 .map(|x| (x.precise, x.inverted))
                 .unwrap_or_default();
             check(scroll_dir_ok(dx, dy, sx, sy), || {
-                format!("arah scroll {label} salah: dikirim ({dx},{dy}) -> scrollingDelta ({sx:.1},{sy:.1})")
+                format!("Incorrect scroll direction for {label}. Sent ({dx},{dy}), received scrollingDelta ({sx:.1},{sy:.1})")
             })?;
             out.push(format!(
-                "{label}: scrollingDelta=({sx:.1},{sy:.1}) px per takik, precise={precise}, invertedFromDevice={inverted}"
+                "{label}: scrollingDelta=({sx:.1},{sy:.1}) px per notch, precise={precise}, invertedFromDevice={inverted}"
             ));
         }
         Ok(out.join("; "))
@@ -1012,7 +1019,7 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
     let (tl, br) = corners(ui);
     let go = act(report, "corner-readback", || {
         let mut out = Vec::new();
-        for (name, (x, y)) in [("kiri-atas", tl), ("kanan-bawah", br)] {
+        for (name, (x, y)) in [("top left", tl), ("bottom right", br)] {
             ui.guard(false)?; // tanpa klik: titik berada di luar jendela
             let m = ui.mark();
             let r = ui.move_to(x, y);
@@ -1020,14 +1027,17 @@ fn input_actions(report: &mut Report, ui: &mut Ui) -> bool {
             ui.recenter();
             let got = r?;
             check(count_kind(&ui.evs[m.0..], EV_LDOWN) == 0, || {
-                "klik terjadi di sudut".into()
+                "A click occurred at the corner".into()
             })?;
             out.push(format!(
-                "{name} ({x:.0},{y:.0}) terbaca ({:.1},{:.1})",
+                "{name} ({x:.0},{y:.0}) read back as ({:.1},{:.1})",
                 got.0, got.1
             ));
         }
-        Ok(format!("MoveTo saja tanpa klik: {}", out.join("; ")))
+        Ok(format!(
+            "MoveTo completed without clicks: {}",
+            out.join("; ")
+        ))
     });
     go
 }
@@ -1040,14 +1050,14 @@ pub fn run_capture(report: &mut Report) {
     if !capture::can_listen() {
         report.missing_permission(
             "capture-tap",
-            "izin pemantauan input (Input Monitoring) belum diberikan",
+            "Input Monitoring permission has not been granted",
         );
         return;
     }
     if !inject::can_post() {
         report.missing_permission(
             "capture-synthetic",
-            "izin mengirim event (Post Event) untuk sumber sintetis belum diberikan",
+            "Post Event permission is required to generate synthetic input events",
         );
         return;
     }
@@ -1061,10 +1071,13 @@ pub fn run_capture(report: &mut Report) {
         Ok(c) => {
             let _ = c.set_watchdog(Some(SAFETY_WATCHDOG));
             ui.control = Some(c);
-            report.pass("capture-start", "tap capture terpasang (mode Observe)");
+            report.pass(
+                "capture-start",
+                "The capture event tap is active in Observe mode",
+            );
         }
         Err(e) => {
-            report.fail("capture-start", format!("Source::start gagal: {e}"));
+            report.fail("capture-start", format!("Source::start failed: {e}"));
             return;
         }
     }
@@ -1074,7 +1087,7 @@ pub fn run_capture(report: &mut Report) {
 fn ctl(ui: &Ui) -> Result<&dyn CaptureControl, Fail> {
     ui.control
         .as_deref()
-        .ok_or_else(|| Fail::Check("capture belum berjalan".into()))
+        .ok_or_else(|| Fail::Check("Input capture is not running".into()))
 }
 
 /// Masuk `Suppress` dengan jaring pengaman watchdog yang di-arm ulang.
@@ -1108,7 +1121,7 @@ fn local_input_ok(ui: &mut Ui, cap: bool) -> Result<(), Fail> {
     }
     check(ok, || {
         format!(
-            "input lokal belum pulih: jendela menerima {keys} keyDown, capture hidup={}",
+            "Local input did not recover. The window received {keys} keyDown events. Capture active={}",
             alive.is_ok()
         )
     })
@@ -1132,9 +1145,12 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         ui.pump(Duration::from_millis(150));
         let r = judge_observe_tag(&ui.caps[m.1..], tagged, untagged);
         ui.recenter();
-        check(ok, || "gerak tanpa tag tidak terlihat di Observe".into())?;
+        check(ok, || "Observe did not capture untagged movement".into())?;
         r?;
-        Ok("gerak tanpa tag terlihat (Pointer); bertanda TAG tidak dilaporkan".into())
+        Ok(
+            "Observe reported untagged movement as Pointer and ignored events marked with TAG"
+                .into(),
+        )
     }) {
         return false;
     }
@@ -1147,7 +1163,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
             c.iter().any(|x| matches!(x, Captured::Pointer { .. }))
         });
         check(ok, || {
-            "gerak mouse tanpa tag tidak terlihat sebagai Pointer".into()
+            "Untagged mouse movement did not produce a Pointer event".into()
         })?;
         let (px, py) = ui.caps[m.1..]
             .iter()
@@ -1158,7 +1174,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
             .unwrap();
         ui.recenter();
         Ok(format!(
-            "Pointer ({px},{py}) terlihat; delta pertama {:?}",
+            "Observed Pointer ({px},{py}) with first delta {:?}",
             first_motion(&ui.caps[m.1..])
         ))
     }) {
@@ -1180,12 +1196,12 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let back = ctl(ui)?.set_mode(CaptureMode::Observe);
         back?;
         check(reached == 0, || {
-            format!("Suppress tidak menelan: jendela menerima {reached} keyDown")
+            format!("Suppress let {reached} keyDown events reach the window")
         })?;
         check(seen, || {
-            "Suppress menelan tetapi capture tidak melaporkan Down".into()
+            "Suppress blocked the key, but capture did not report Down".into()
         })?;
-        Ok("jendela 0 keyDown, capture melihat Down 'c'".into())
+        Ok("The window received no keyDown events and capture reported Down for 'c'".into())
     }) {
         return false;
     }
@@ -1197,7 +1213,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let mut out = Vec::new();
         let mut res: Result<(), Fail> = Ok(());
         // (label, piksel?, wheel1 vertikal, wheel2 horizontal)
-        for (label, pixel, w1, w2) in [("baris", false, 2, -1), ("piksel", true, 20, -10)] {
+        for (label, pixel, w1, w2) in [("line", false, 2, -1), ("pixel", true, 20, -10)] {
             let m = ui.mark();
             if let Err(e) = post_scroll(pixel, w1, w2) {
                 res = Err(e.into());
@@ -1210,7 +1226,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
             let reached = count_kind(&ui.evs[m.0..], EV_SCROLL);
             let r = judge_scroll(&ui.caps[m.1..], w2.signum(), w1.signum()).and_then(|()| {
                 check(reached == 0, || {
-                    format!("Suppress tidak menelan scroll {label}: jendela menerima {reached}")
+                    format!("Suppress let {reached} {label} scroll events reach the window")
                 })
             });
             out.push(format!(
@@ -1226,7 +1242,10 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let back = ctl(ui)?.set_mode(CaptureMode::Observe);
         back?;
         res?;
-        Ok(format!("{}; jendela 0 scroll", out.join("; ")))
+        Ok(format!(
+            "{}. The window received no scroll events",
+            out.join("; ")
+        ))
     }) {
         return false;
     }
@@ -1242,9 +1261,9 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         ui.pump(Duration::from_millis(150));
         let back = ctl(ui)?.set_mode(CaptureMode::Observe);
         back?;
-        check(ok, || "event bertanda TAG tertelan di Suppress".into())?;
+        check(ok, || "Suppress blocked an event marked with TAG".into())?;
         judge_key_seen(&ui.caps[m.1..], 0x19, false)?;
-        Ok("event bertanda diteruskan ke jendela dan tidak dilaporkan".into())
+        Ok("The tagged event reached the window without a capture report".into())
     }) {
         return false;
     }
@@ -1256,7 +1275,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         ctl(ui)?.set_mode(CaptureMode::Observe)?;
         local_input_ok(ui, true)?;
         Ok(
-            "Observe-Suppress-Observe-Suppress-Observe; input lokal pulih (jendela + capture)"
+            "After Observe-Suppress-Observe-Suppress-Observe, local input recovered for the window and capture"
                 .into(),
         )
     }) {
@@ -1278,7 +1297,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         }
         fallback?;
         check(ok, || {
-            "chord Ctrl+Option+Shift+Escape tidak terdeteksi di Suppress".into()
+            "Suppress did not detect the Ctrl+Option+Shift+Escape shortcut".into()
         })?;
         // Up tuts chord segera (selagi tap ekor <= CHORD_TAIL 3 s aktif): ditelan,
         // tidak sampai ke jendela lokal. Tuts lain lewat tap ekor dikunci tes `Decoder`.
@@ -1287,10 +1306,10 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         ui.pump(Duration::from_millis(300));
         let ups = count_kind(&ui.evs[m2.0..], EV_KUP);
         check(ups == 0, || {
-            format!("Up tuts chord bocor ke jendela lokal ({ups} keyUp), K-3 meminta ditelan")
+            format!("{ups} shortcut keyUp events reached the local window. K-3 requires them to be suppressed")
         })?;
         local_input_ok(ui, true)?;
-        Ok("Chord(ReturnLocal) diterima; Up chord tertelan; input lokal pulih".into())
+        Ok("Chord(ReturnLocal) arrived, the shortcut Up event was suppressed, and local input recovered".into())
     }) {
         return false;
     }
@@ -1311,10 +1330,10 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         let _ = ctl(ui)?.set_mode(CaptureMode::Observe);
         let _ = ctl(ui)?.set_watchdog(Some(SAFETY_WATCHDOG));
         check(ok, || {
-            "watchdog 1,5 s tidak menghasilkan ForceLocal(Watchdog) dalam 8 s".into()
+            "The 1.5-second watchdog did not emit ForceLocal(Watchdog) within 8 seconds".into()
         })?;
         local_input_ok(ui, true)?;
-        Ok("ForceLocal(Watchdog) diterima; input lokal pulih (mode Observe)".into())
+        Ok("ForceLocal(Watchdog) arrived and local input recovered in Observe mode".into())
     }) {
         return false;
     }
@@ -1338,13 +1357,13 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         ui.recenter();
         check(near(got, want, 1.0), || {
             format!(
-                "release(None, {at:?}) meninggalkan kursor di ({:.1},{:.1})",
+                "release(None, {at:?}) left the cursor at ({:.1},{:.1})",
                 got.0, got.1
             )
         })?;
         local_input_ok(ui, true)?;
         Ok(format!(
-            "release(None,{at:?}): Observe + warp tiba <= 1 px; input lokal pulih"
+            "release(None, {at:?}) restored Observe, moved the cursor within 1 px, and restored local input"
         ))
     }) {
         return false;
@@ -1358,7 +1377,7 @@ fn capture_actions(report: &mut Report, ui: &mut Ui) -> bool {
         // any_held hanya dicatat: tuts uji bisa sedang turun saat dibaca.
         local_input_ok(ui, false)?;
         Ok(format!(
-            "stop(): tap dilepas, input lokal pulih; any_held sebelum stop={held}"
+            "stop() removed the event tap and restored local input. any_held before stop={held}"
         ))
     })
 }
@@ -1404,7 +1423,7 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
     let mut guard = match freeze {
         Ok(g) => g,
         Err(e) => {
-            let m = format!("freeze gagal: {e}");
+            let m = format!("Cursor freeze failed: {e}");
             return act(report, "probe-kt1-a-freeze", || Err(Fail::Check(m)));
         }
     };
@@ -1413,7 +1432,7 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
     notes.push((
         "probe-kt1-a-freeze",
         Ok(format!(
-            "PROBE KT-1 (a): CGAssociate(false) Ok; posisi diam {:.1} px setelah freeze. Pembekuan terhadap mouse FISIK tidak teramati dari event sintetis (butuh uji manual L-05/L-06); kendali: sebelum freeze event posting menggerakkan kursor={control}",
+            "KT-1 (a): CGAssociate(false) succeeded. The cursor moved {:.1} px after freezing. Run manual tests L-05/L-06 to check freezing with a physical mouse. Before freezing, posted events moved the cursor={control}",
             dist(pos_after_freeze, start)
         )),
     ));
@@ -1428,13 +1447,13 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
     notes.push((
         "probe-kt1-b-delta",
         Ok(format!(
-            "PROBE KT-1 (b): saat terputus tap melihat delta {delta:?} dari event sintetis dengan delta (7?) = ({SHIFT},0); delta mouse FISIK tidak teramati tanpa perangkat"
+            "KT-1 (b): While disassociated, the tap reported delta {delta:?} for a synthetic event with delta (7?) = ({SHIFT},0). Measuring the physical mouse delta requires a device"
         )),
     ));
     notes.push((
         "probe-kt1-c-post",
         post_moved
-            .map(|v| format!("PROBE KT-1 (c): event posting saat terputus menggerakkan kursor={v}"))
+            .map(|v| format!("KT-1 (c): Posted events moved the cursor while disassociated={v}"))
             .map_err(|e| match e {
                 Fail::Check(s) | Fail::Abort(s) => Fail::Check(s),
             }),
@@ -1448,7 +1467,7 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
     notes.push((
         "probe-kt1-d-warp",
         Ok(format!(
-            "PROBE KT-1 (d): warp({:.0},{:.0}) saat terputus -> {:?}, kursor di ({:.1},{:.1}), berlaku={warp_ok}",
+            "KT-1 (d): warp({:.0},{:.0}) while disassociated returned {:?}. The cursor is at ({:.1},{:.1}). Reached target={warp_ok}",
             target.0,
             target.1,
             warp.as_ref().map(|_| "Ok").map_err(|e| e.to_string()),
@@ -1462,7 +1481,7 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
     notes.push((
         "probe-kt1-e-hide",
         Ok(format!(
-            "PROBE KT-1 (e): hide() -> {:?}; CGCursorIsVisible setelah hide={visible_hidden} (diuji dari proses DEPAN; penyembunyian dari latar tidak diuji, KT-1 H4)",
+            "KT-1 (e): hide() returned {:?}. CGCursorIsVisible after hide={visible_hidden}. This covers the foreground process. KT-1 H4 covers background hiding",
             hide.as_ref().map(|_| "Ok").map_err(|e| e.to_string())
         )),
     ));
@@ -1483,18 +1502,18 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
         go &= act(report, name, || r);
     }
     go &= act(report, "probe-kt1-summary", || {
-        Ok(format!("PROBE KT-1 hasil dipetakan ke: {label}"))
+        Ok(format!("KT-1 result: {label}"))
     });
     go &= act(report, "probe-kt1-restore", || {
         let moves = restore?;
         check(moves, || {
-            "sesudah Drop CursorGuard event posting tidak lagi menggerakkan kursor (asosiasi belum pulih)".into()
+            "Posted events still could not move the cursor after dropping CursorGuard. Association was not restored".into()
         })?;
         check(visible_after, || {
-            "kursor masih tersembunyi sesudah Drop".into()
+            "The cursor was still hidden after dropping CursorGuard".into()
         })?;
         Ok(format!(
-            "Drop memulihkan: asosiasi (event posting menggerakkan kursor) dan visibilitas (visible={visible_after}); hide dikembalikan dengan satu show"
+            "Dropping CursorGuard restored cursor association and visibility (visible={visible_after}). One show call reversed the hide"
         ))
     });
     go
@@ -1698,14 +1717,14 @@ mod input_tests {
 
     #[test]
     fn input_judge_local_input_alive_uses_pointer_not_keys_in_observe() {
-        // local_input_ok: keyDown 'b' + gerak tanpa tag. Observe tidak melihat tuts.
+        // local_input_ok: keyDown 'b' + gerak tanpa tag. Observe ignores key events.
         let both = [
             key_ev(0x05, true, false),
             key_ev(0x05, false, false),
             move_ev(102.0, 50.0, false),
         ];
         let caps = sim(CaptureMode::Observe, &both);
-        assert!(!has_key_down(&caps, 0x05), "Observe tidak melihat tuts");
+        assert!(!has_key_down(&caps, 0x05), "Observe ignores key events");
         assert!(judge_alive(&caps).is_ok());
         // Hanya tuts (versi lama yang menunggu keyDown) tidak membuktikan capture hidup.
         let keys = sim(CaptureMode::Observe, &both[..2]);
@@ -1719,7 +1738,7 @@ mod input_tests {
     fn input_judge_observe_tag_pair() {
         let evs = [move_ev(103.0, 50.0, true), move_ev(106.0, 50.0, false)];
         let caps = sim(CaptureMode::Observe, &evs);
-        assert_eq!(pointers(&caps), [(106, 50)], "hanya yang tanpa tag");
+        assert_eq!(pointers(&caps), [(106, 50)], "Only untagged events");
         assert!(judge_observe_tag(&caps, (103, 50), (106, 50)).is_ok());
         // Hanya yang bertanda: yang tanpa tag hilang.
         let only_tagged = sim(CaptureMode::Observe, &evs[..1]);
@@ -1762,8 +1781,14 @@ mod input_tests {
         let line = sim(CaptureMode::Suppress, &[scroll_ev(vec![(11, 2), (12, -1)])]);
         assert_eq!(scroll_caps(&line), (-120, 240));
         assert!(judge_scroll(&line, -1, 1).is_ok());
-        assert!(judge_scroll(&line, 1, 1).is_err(), "tanda horizontal salah");
-        assert!(judge_scroll(&line, -1, -1).is_err(), "tanda vertikal salah");
+        assert!(
+            judge_scroll(&line, 1, 1).is_err(),
+            "Unexpected horizontal polarity"
+        );
+        assert!(
+            judge_scroll(&line, -1, -1).is_err(),
+            "Unexpected vertical polarity"
+        );
         // Piksel (kontinu): field 88 = 1, titik 96/97; baris diabaikan.
         let px = sim(
             CaptureMode::Suppress,
@@ -1790,7 +1815,7 @@ mod input_tests {
         assert!(has_chord(&caps));
         assert!(
             !has_key_down(&caps, 0x29),
-            "chord tidak diteruskan sebagai Down"
+            "The shortcut should not be forwarded as a Down event"
         );
     }
 

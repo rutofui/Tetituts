@@ -304,7 +304,7 @@ mod tests {
         assert!(end.try_recv().unwrap().is_none());
         assert!(drv.deliver(b"x".to_vec()));
         assert!(drv.deliver(b"y".to_vec()));
-        assert!(!drv.deliver(b"z".to_vec()), "antrean masuk penuh");
+        assert!(!drv.deliver(b"z".to_vec()), "The inbound queue is full");
         assert_eq!(n.load(Ordering::SeqCst), 2);
         assert_eq!(end.try_recv().unwrap().unwrap(), b"x");
         assert_eq!(end.try_recv().unwrap().unwrap(), b"y");

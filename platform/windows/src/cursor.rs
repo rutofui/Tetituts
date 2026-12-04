@@ -91,7 +91,9 @@ pub(crate) fn warp_physical_verified(x: i32, y: i32) -> io::Result<(i32, i32)> {
                 return Ok((x, y));
             }
         }
-        Err(io::Error::other("kursor tidak mencapai jangkar fisik"))
+        Err(io::Error::other(
+            "The cursor did not reach the physical anchor",
+        ))
     })
 }
 

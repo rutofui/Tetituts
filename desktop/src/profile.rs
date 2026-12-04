@@ -43,18 +43,20 @@ pub struct ProfileDirs {
 fn validate_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_NAME_LEN {
         return Err(format!(
-            "nama profil harus 1..={MAX_NAME_LEN} karakter (diterima {})",
+            "The profile name must contain 1 to {MAX_NAME_LEN} characters (received {}).",
             name.len()
         ));
     }
     if name.eq_ignore_ascii_case("default") {
-        return Err("nama profil \"default\" dicadangkan untuk profil bawaan".into());
+        return Err("The name \"default\" is reserved for the default profile.".into());
     }
     if name.starts_with('-') {
-        return Err(format!("nama profil \"{name}\" tidak boleh diawali '-'"));
+        return Err(format!(
+            "The profile name \"{name}\" must not start with '-'."
+        ));
     }
     if name == "." || name == ".." {
-        return Err(format!("nama profil \"{name}\" tidak boleh"));
+        return Err(format!("The profile name \"{name}\" is not allowed."));
     }
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
     if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -63,14 +65,16 @@ fn validate_name(name: &str) -> Result<(), String> {
             [b'C', b'O', b'M', b'0'..=b'9'] | [b'L', b'P', b'T', b'0'..=b'9']
         )
     {
-        return Err(format!("nama profil \"{name}\" dicadangkan sistem"));
+        return Err(format!(
+            "The profile name \"{name}\" is reserved by the system."
+        ));
     }
     if !name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
     {
         return Err(format!(
-            "nama profil \"{name}\" hanya boleh berisi huruf A-Z/a-z, angka, '.', '_', dan '-'"
+            "The profile name \"{name}\" can contain only ASCII letters, digits, '.', '_', and '-'."
         ));
     }
     Ok(())
@@ -80,7 +84,7 @@ fn parse_port(value: &str) -> Result<u16, String> {
     match value.parse::<u32>() {
         Ok(n) if (1..=65535).contains(&n) => Ok(n as u16),
         _ => Err(format!(
-            "--port harus bilangan bulat 1..=65535 (diterima \"{value}\")"
+            "--port requires an integer between 1 and 65535 (received \"{value}\")."
         )),
     }
 }
@@ -102,7 +106,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Profile, St
             "--profile" => {
                 let value = match inline {
                     Some(v) => v,
-                    None => iter.next().ok_or("--profile membutuhkan nama")?,
+                    None => iter.next().ok_or("--profile requires a name.")?,
                 };
                 validate_name(&value)?;
                 // APFS tak peka huruf, Keychain peka: kanonikkan supaya `Uji`
@@ -112,7 +116,7 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Profile, St
             "--port" => {
                 let value = match inline {
                     Some(v) => v,
-                    None => iter.next().ok_or("--port membutuhkan nomor")?,
+                    None => iter.next().ok_or("--port requires a number.")?,
                 };
                 profile.port = parse_port(&value)?;
             }

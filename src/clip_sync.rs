@@ -434,13 +434,13 @@ pub(crate) struct PermissionIssue {
 
 fn missing_permission(sender: Perms, receiver: Perms, files: bool) -> Option<&'static str> {
     if !sender.clip_read {
-        Some("sisi pengirim memerlukan clip_read")
+        Some("The sending device needs clipboard read permission")
     } else if !receiver.clip_write {
-        Some("sisi penerima memerlukan clip_write")
+        Some("The receiving device needs clipboard write permission")
     } else if files && !sender.files_send {
-        Some("sisi pengirim memerlukan files_send")
+        Some("The sending device needs permission to send files")
     } else if files && !receiver.files_receive {
-        Some("sisi penerima memerlukan files_receive")
+        Some("The receiving device needs permission to receive files")
     } else {
         None
     }
@@ -864,9 +864,9 @@ impl ClipSync {
         let files = matches!(kind, ClipKind::Files { .. });
         if !info.mine.clip_read || (files && !info.mine.files_send) {
             let reason = if !info.mine.clip_read {
-                "sumber lokal memerlukan clip_read"
+                "This device needs clipboard read permission"
             } else {
-                "sumber lokal memerlukan files_send"
+                "This device needs permission to send files"
             };
             self.permission_issue = Some(PermissionIssue {
                 source: Endpoint::Local,
@@ -1015,9 +1015,9 @@ impl ClipSync {
                 dest_generation: 0,
                 files: matches!(kind, ClipKind::Files { .. }),
                 reason: if ps.info.mine.clip_write {
-                    "sumber peer memerlukan clip_read"
+                    "The source device needs clipboard read permission"
                 } else {
-                    "hub memerlukan clip_write"
+                    "The controller needs clipboard write permission"
                 },
             });
             out.push(Output::Status(ClipboardStatus::Failed));

@@ -189,7 +189,7 @@ fn transfers() -> Vec<TransferView> {
             offer: OFFER_A,
             peer: WIN,
             direction: TransferDirection::Send,
-            label: "laporan.pdf dan 2 berkas lain".into(),
+            label: "report.pdf and 2 other files".into(),
             done: 52_428_800,
             total: 157_286_400,
             state: TransferState::Running,
@@ -204,11 +204,11 @@ fn transfers() -> Vec<TransferView> {
             offer: OFFER_B,
             peer: MAC,
             direction: TransferDirection::Receive,
-            label: "foto".into(),
+            label: "photos".into(),
             done: 0,
             total: 4_096_000,
             state: TransferState::Conflict {
-                entries: vec!["foto/a.jpg".into()],
+                entries: vec!["photos/a.jpg".into()],
             },
             origin: None,
             relay: false,
@@ -238,7 +238,7 @@ fn app_state() -> AppState {
     st.peers = vec![
         PeerView {
             id: WIN,
-            name: "PC Kantor".into(),
+            name: "Office PC".into(),
             online: true,
             pending_pair: false,
             route: Some(PeerRoute {
@@ -261,7 +261,7 @@ fn app_state() -> AppState {
                 monitor("win-1", 0, 1920, 1080, 1250, true),
                 monitor("win-2", 1920, 1280, 1024, 1000, false),
             ],
-            receive_label: "Unduhan".into(),
+            receive_label: "Downloads".into(),
             last_error: None,
             os: Some(tetituts::proto::Os::Windows),
             connecting: false,
@@ -282,7 +282,7 @@ fn app_state() -> AppState {
             caps: Caps::empty(),
             monitors: vec![],
             receive_label: String::new(),
-            last_error: Some("koneksi ditolak".into()),
+            last_error: Some("connection refused".into()),
             os: None,
             connecting: false,
         },
@@ -295,14 +295,14 @@ fn app_state() -> AppState {
     }];
     st.candidates = vec![
         CandidateView {
-            name: "Laptop Linux".into(),
+            name: "Linux Laptop".into(),
             addresses: vec!["192.168.1.31:24832".into()],
             source: CandidateSource::Lan,
             paired_hint: false,
             ble_id: None,
         },
         CandidateView {
-            name: "Ponsel".into(),
+            name: "Phone".into(),
             addresses: vec![],
             source: CandidateSource::Ble,
             paired_hint: true,
@@ -353,14 +353,14 @@ fn app_state() -> AppState {
             role: "controller".into(),
             feature: "capture".into(),
             route: "lan".into(),
-            status: "menunggu-gerbang".into(),
+            status: "pending-validation".into(),
         },
         SupportCell {
             os: "linux".into(),
             role: "target".into(),
             feature: "inject".into(),
             route: "ble".into(),
-            status: "menunggu-gerbang".into(),
+            status: "pending-validation".into(),
         },
     ];
     st
@@ -383,7 +383,7 @@ fn app_state_g3() -> AppState {
     st.clipboard.origin = Some(mac);
     st.clipboard.recipient = Some(PeerName {
         device: WIN,
-        name: "PC Kantor".into(),
+        name: "Office PC".into(),
     });
     st.focus.evicted = vec![MAC];
     st
@@ -396,7 +396,7 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
             "pairing_prompt",
             EngineEvent::PairingPrompt {
                 attempt: 3,
-                name: "PC Kantor".into(),
+                name: "Office PC".into(),
                 code: "482913".into(),
                 fingerprint: "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890".into(),
                 initiator: false,
@@ -428,18 +428,18 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
                 state: TransferState::Done {
                     entries: vec![
                         EntryResult {
-                            entry: "laporan.pdf".into(),
+                            entry: "report.pdf".into(),
                             outcome: EntryOutcome::Published {
-                                renamed: Some("laporan (2).pdf".into()),
+                                renamed: Some("report (2).pdf".into()),
                             }
                             .into(),
                         },
                         EntryResult {
-                            entry: "catatan.txt".into(),
+                            entry: "notes.txt".into(),
                             outcome: EntryOutcome::Skipped.into(),
                         },
                         EntryResult {
-                            entry: "besar.iso".into(),
+                            entry: "large.iso".into(),
                             outcome: EntryOutcome::Failed.into(),
                         },
                     ],
@@ -454,13 +454,13 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
                     DiagStep {
                         name: "tcp".into(),
                         status: DiagStatus::Ok,
-                        detail: "tersambung".into(),
+                        detail: "connected".into(),
                         elapsed_ms: 3,
                     },
                     DiagStep {
                         name: "tls".into(),
                         status: DiagStatus::Failed,
-                        detail: "sertifikat tidak dikenal".into(),
+                        detail: "unknown certificate".into(),
                         elapsed_ms: 41,
                     },
                     DiagStep {
@@ -476,7 +476,7 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
             "notice",
             EngineEvent::Notice {
                 code: "file_terlalu_besar_rute_lambat",
-                message: "Berkas melebihi 5 MiB; pindahkan ke rute IP.".into(),
+                message: "The files exceed 5 MiB. Use an IP route instead.".into(),
             },
         ),
     ]
@@ -566,7 +566,7 @@ fn snapshot_settings() {
     check_snapshot(
         "settings_default.json",
         &render(&Settings::secure_defaults(
-            "Perangkat Baru",
+            "New Device",
             DEFAULT_PORT,
             PathBuf::from("/Users/ahmad/Tetituts"),
         )),
@@ -596,7 +596,7 @@ fn snapshot_replies_and_error() {
         "error.json",
         &render(&EngineError::new(
             codes::NOT_CONTROLLER,
-            "perangkat ini bukan pengendali",
+            "This device is not a controller.",
         )),
     );
 }
@@ -604,8 +604,8 @@ fn snapshot_replies_and_error() {
 #[test]
 fn snapshot_resolve_action_arg() {
     let a = ResolveAction {
-        entry: "docs/laporan.txt".into(),
-        action: EntryAction::Rename("laporan (2).txt".into()),
+        entry: "docs/report.txt".into(),
+        action: EntryAction::Rename("report (2).txt".into()),
     };
     check_snapshot("arg_resolve_action.json", &render(&a));
     let back: ResolveAction = serde_json::from_value(to_json(&a)).unwrap();
@@ -613,12 +613,12 @@ fn snapshot_resolve_action_arg() {
     assert_eq!(
         to_json(&a),
         serde_json::json!({
-            "entry": "docs/laporan.txt",
-            "action": { "type": "rename", "name": "laporan (2).txt" }
+            "entry": "docs/report.txt",
+            "action": { "type": "rename", "name": "report (2).txt" }
         })
     );
     let pair: (String, EntryAction) = a.clone().into();
-    assert_eq!(pair, ("docs/laporan.txt".into(), a.action.clone()));
+    assert_eq!(pair, ("docs/report.txt".into(), a.action.clone()));
     assert_eq!(ResolveAction::from(pair), a);
     let skip: ResolveAction =
         serde_json::from_str(r#"{"entry":"x","action":{"type":"skip"}}"#).unwrap();

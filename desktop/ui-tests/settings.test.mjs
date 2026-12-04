@@ -54,18 +54,18 @@ test("pemeriksaan saat aplikasi dibuka membutuhkan klik untuk memasang dan kemba
     }
   } } } });
   const button = q(m, '[data-action="app-update"]');
-  assert.equal(q(m, '[data-role="app-version"]').textContent, "Versi terpasang 0.1.4");
+  assert.equal(q(m, '[data-role="app-version"]').textContent, "Installed version 0.1.4");
   assert.equal(button.hidden, false);
-  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.equal(button.textContent, "Install version 0.1.5");
   assert.deepEqual(attempts, []);
   button.click();
   await tick();
   assert.deepEqual(attempts, ["0.1.5"]);
-  assert.equal(button.textContent, "Periksa pembaruan");
+  assert.equal(button.textContent, "Check for updates");
   assert.equal(button.hasAttribute("aria-disabled"), false);
   button.click();
   await tick();
-  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.equal(button.textContent, "Install version 0.1.5");
   assert.deepEqual(attempts, ["0.1.5"]);
 });
 
@@ -116,13 +116,13 @@ test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka 
   releaseCheck("0.1.5");
   await tick();
   assert.deepEqual(attempts, []);
-  assert.match(q(next, '[data-role="app-update-status"]').textContent, /Simpan perubahan/);
+  assert.match(q(next, '[data-role="app-update-status"]').textContent, /Save your settings changes/);
   next.panel.unmount();
 
   const clean = startSettings();
   await tick();
   assert.deepEqual(attempts, ["0.1.5"]);
-  assert.match(q(clean, '[data-role="app-update-status"]').textContent, /Memulai ulang/);
+  assert.match(q(clean, '[data-role="app-update-status"]').textContent, /Restarting/);
 });
 
 test("progres unduhan ditampilkan dan pengaturan kembali dapat disunting jika pemasangan gagal", async () => {
@@ -160,13 +160,13 @@ test("progres unduhan ditampilkan dan pengaturan kembali dapat disunting jika pe
   env.ipc.emit("tetituts://app-update-progress", { phase: "downloading", downloaded: 50, total: 100 });
   assert.equal(progress.getAttribute("value"), "50");
   env.ipc.emit("tetituts://app-update-progress", { phase: "installing", downloaded: 100, total: 100 });
-  assert.match(status.textContent, /Memasang versi 0.1.5/);
+  assert.match(status.textContent, /Installing version 0.1.5/);
   assert.ok(progress.parent.hidden);
   fail(new Error("Koneksi terputus."));
   await tick();
-  assert.match(status.textContent, /Gagal memasang/);
+  assert.match(status.textContent, /Could not install/);
   assert.equal(button.getAttribute("aria-disabled"), null);
-  assert.equal(button.textContent, "Pasang versi 0.1.5");
+  assert.equal(button.textContent, "Install version 0.1.5");
   assert.ok(!name.hasAttribute("disabled"));
   assert.ok(field(env, "exp_drag_native").hasAttribute("disabled"));
   panel.unmount();
@@ -202,7 +202,7 @@ test("simpan mengirim objek lengkap dengan perubahan", async () => {
       experimental: { drag_native: false, ble: true, wayland: true },
     },
   });
-  assert.deepEqual(m.notes, ["Pengaturan disimpan"]);
+  assert.deepEqual(m.notes, ["Settings saved"]);
 });
 
 test("validasi: nama kosong, port tak sah, chord tak sah, tanpa invoke", async () => {
@@ -210,29 +210,29 @@ test("validasi: nama kosong, port tak sah, chord tak sah, tanpa invoke", async (
   const save = () => { q(m, '[data-action="save"]').click(); return tick(); };
   edit(m, "name", "   ");
   await save();
-  assert.match(err(m, "name"), /kosong/);
+  assert.match(err(m, "name"), /Enter a device name/);
   edit(m, "name", "x".repeat(64));
   await save();
-  assert.match(err(m, "name"), /panjang/);
+  assert.match(err(m, "name"), /63 bytes or less/);
   edit(m, "name", "ok");
   for (const p of ["0", "65536", "abc", "", "80.5"]) {
     edit(m, "port", p);
     await save();
-    assert.match(err(m, "port"), /1 sampai 65535/, p);
+    assert.match(err(m, "port"), /1 to 65535/, p);
   }
   edit(m, "port", "80");
   for (const k of ["ctrl", "alt", "shift", "meta"]) edit(m, `chord_${k}`, false);
   await save();
-  assert.match(err(m, "chord"), /Ctrl, Alt\/Option, atau Cmd\/Win/);
+  assert.match(err(m, "chord"), /Ctrl, Alt\/Option, or Cmd\/Win/);
   // Shift saja akan memakan ketikan huruf besar di perangkat tujuan.
   edit(m, "chord_shift", true);
   await save();
-  assert.match(err(m, "chord"), /Shift saja/);
+  assert.match(err(m, "chord"), /Shift alone/);
   edit(m, "chord_shift", false);
   edit(m, "chord_ctrl", true);
   edit(m, "chord_key", "Foo");
   await save();
-  assert.match(err(m, "chord"), /tombol utama/);
+  assert.match(err(m, "chord"), /main key/);
   assert.equal(setCalls(m).length, 0);
   assert.deepEqual(m.notes, []);
 });
@@ -248,19 +248,19 @@ test("fungsi murni validateSettings dan chordValid", () => {
   for (const k of ["Escape", "KeyA", "Digit0", "F1", "F12", "F24", "Space", "ArrowUp", "Minus"]) assert.equal(chordValid(c(k)), true, k);
   for (const k of ["F0", "F25", "F01", "Digit10", "Keya", "KeyAB", "Esc", "", "Foo", "ShiftLeft"]) assert.equal(chordValid(c(k)), false, k);
   assert.equal(chordValid(c("Escape", false)), false);
-  assert.equal(chordValid({ ...c("KeyA", false), shift: true }), false, "Shift saja");
+  assert.equal(chordValid({ ...c("KeyA", false), shift: true }), false, "Shift alone");
   assert.equal(chordValid({ ...c("KeyA", false), shift: true, alt: true }), true);
   assert.equal(chordValid({ ...c("KeyA", false), meta: true }), true);
   assert.equal(chordValid(null), false);
 });
 
 test("pick_receive_dir sukses mengubah folder, batal tidak berubah", async () => {
-  let reply = { path: "/tmp/terima", label: "Terima" };
+  let reply = { path: "/tmp/terima", label: "Accept" };
   const m2 = await open();
   m2.ipc.useFake({ state: m2.raw.state, handlers: { ...m2.fake.handlers, pick_receive_dir: () => reply } });
   q(m2, '[data-action="pick-dir"]').click();
   await tick();
-  assert.match(field(m2, "receive_dir").textContent, /Terima.*\/tmp\/terima/);
+  assert.match(field(m2, "receive_dir").textContent, /Accept.*\/tmp\/terima/);
   q(m2, '[data-action="save"]').click();
   await tick();
   assert.equal(setCalls(m2)[0].args.settings.receive_dir, "/tmp/terima");
@@ -300,22 +300,22 @@ test("label status dukungan mengikuti state.support", async () => {
   const m = await open();
   const lbl = (k) => q(m, `[data-support="${k}"]`).textContent;
   // fixture app_state: hanya dua sel -> tidak ada sel cocok = belum terverifikasi
-  assert.equal(lbl("controller"), "Belum terverifikasi pada perangkat nyata");
-  assert.equal(lbl("ble"), "Belum terverifikasi pada perangkat nyata");
+  assert.equal(lbl("controller"), "Unverified on physical devices");
+  assert.equal(lbl("ble"), "Unverified on physical devices");
   const cell = (feature, status, extra = {}) => ({ os: "macos", role: "both", feature, route: "lan", status, ...extra });
   m.panel.update({
     ...m.raw.state,
     support: [
-      { os: "macos", role: "controller", feature: "capture", route: "lan", status: "menunggu-gerbang" },
-      cell("file_transfer", "adaptor-terkompilasi"),
-      cell("drag_native", "belum dikerjakan"),
-      cell("clipboard_text", "lulus", { route: "ble" }),
-      { os: "linux_wayland", role: "both", feature: "file_transfer", route: "lan", status: "lulus" },
+      { os: "macos", role: "controller", feature: "capture", route: "lan", status: "pending-validation" },
+      cell("file_transfer", "adapter-compiled"),
+      cell("drag_native", "not-implemented"),
+      cell("clipboard_text", "passed", { route: "ble" }),
+      { os: "linux_wayland", role: "both", feature: "file_transfer", route: "lan", status: "passed" },
     ],
   });
-  assert.equal(lbl("controller"), "Belum terverifikasi pada perangkat nyata");
-  assert.equal(lbl("auto_accept_files"), "Belum pernah dibangun untuk OS ini");
-  assert.equal(lbl("drag_native"), "Belum tersedia untuk OS ini");
+  assert.equal(lbl("controller"), "Unverified on physical devices");
+  assert.equal(lbl("auto_accept_files"), "No verified build for this operating system");
+  assert.equal(lbl("drag_native"), "Unavailable on this operating system");
   assert.equal(lbl("ble"), ""); // satu-satunya sel route ble lulus
   assert.equal(lbl("wayland"), ""); // sel lulus saja
   assert.ok(q(m, '[data-support="ble"]').hidden);
@@ -389,7 +389,7 @@ test("W-3: tiap kontrol [data-field] punya nama aksesibel dan id unik", async ()
     const aria = (n.getAttribute("aria-label") ?? "").trim() !== "";
     assert.ok(wrapped || forLabel || aria, `${f} tanpa label`);
   }
-  assert.equal(field(m, "chord_key").getAttribute("aria-label"), "Tombol utama pintasan kembali");
+  assert.equal(field(m, "chord_key").getAttribute("aria-label"), "Main key for the return shortcut");
 });
 
 // settings_set yang ditahan sampai release() dipanggil.
@@ -430,7 +430,7 @@ test("R-2: suntingan selama settings_set berjalan tidak hilang", async () => {
   await tick();
   assert.equal(field(m, "name").value, "Y");
   assert.equal(field(m, "autostart").checked, true);
-  assert.match(m.notes.at(-1), /masih perlu disimpan/);
+  assert.match(m.notes.at(-1), /still have unsaved changes/);
   q(m, '[data-action="save"]').click();
   await tick();
   assert.equal(m.sent[1].autostart, true);
@@ -450,7 +450,7 @@ test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () =>
 test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang; tersimpan lewat settings_set", async () => {
   const m = await open();
   for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);
-  assert.match(q(m, '[data-role="experimental_restart"]').textContent, /mulai ulang aplikasi/);
+  assert.match(q(m, '[data-role="experimental_restart"]').textContent, /restart the app/);
   edit(m, "exp_wayland", true);
   edit(m, "exp_ble", false);
   q(m, '[data-action="save"]').click();
@@ -466,45 +466,45 @@ test("C-4: drag_native selalu nonaktif; ble nonaktif hanya bila tidak ada di bui
   assert.ok(!off("ble"));
   assert.ok(!off("wayland"));
   const bleCell = (status) => ({ os: "macos", role: "both", feature: "clipboard_text", route: "ble", status });
-  m.panel.update({ ...m.raw.state, support: [bleCell("tidak-ada-di-build")] });
+  m.panel.update({ ...m.raw.state, support: [bleCell("not-in-build")] });
   assert.ok(off("ble"));
-  assert.equal(q(m, '[data-support="ble"]').textContent, "Tidak disertakan di build ini");
-  m.panel.update({ ...m.raw.state, support: [bleCell("menunggu-gerbang")] });
+  assert.equal(q(m, '[data-support="ble"]').textContent, "Unavailable in this build");
+  m.panel.update({ ...m.raw.state, support: [bleCell("pending-validation")] });
   assert.ok(!off("ble"));
   assert.ok(!field(m, "exp_ble").hasAttribute("aria-disabled"));
   assert.ok(off("drag_native"));
 });
 
-// U-1 (review akhir ulang 1): sel BLE `tidak-ada-di-build` tidak boleh mencemari label fitur lain.
+// U-1 (review akhir ulang 1): sel BLE `not-in-build` tidak boleh mencemari label fitur lain.
 test("U-1: tidak-ada-di-build hanya memengaruhi label rute ble", async () => {
   const m = await open();
   const label = (k) => q(m, `[data-support="${k}"]`).textContent;
   const cap = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
-  m.panel.update({ ...m.raw.state, support: [cap("lan", "menunggu-gerbang"), cap("ble", "tidak-ada-di-build")] });
-  assert.equal(label("controller"), "Belum terverifikasi pada perangkat nyata");
-  assert.equal(label("ble"), "Tidak disertakan di build ini");
+  m.panel.update({ ...m.raw.state, support: [cap("lan", "pending-validation"), cap("ble", "not-in-build")] });
+  assert.equal(label("controller"), "Unverified on physical devices");
+  assert.equal(label("ble"), "Unavailable in this build");
 });
 
-test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Tidak disertakan di build ini'", async () => {
+test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Unavailable in this build'", async () => {
   // Turunan sama dengan desktop/src/cmd_state.rs support_matrix() tanpa fitur `ble`.
   const ipc = (e) =>
-    e.code_status === "belum dikerjakan" ? "belum dikerjakan"
-      : e.gate_status.startsWith("lulus-gerbang ") ? "lulus"
-      : ["adaptor-terkompilasi", "belum dikompilasi"].includes(e.code_status) ? e.code_status
-      : "menunggu-gerbang";
+    e.code_status === "not-implemented" ? "not-implemented"
+      : e.gate_status.startsWith("validation-passed ") ? "passed"
+      : ["adapter-compiled", "not-compiled"].includes(e.code_status) ? e.code_status
+      : "pending-validation";
   const entries = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
   const support = entries.map((e) => ({
     os: e.os, role: e.role, feature: e.feature, route: e.route,
-    status: e.route === "ble" ? "tidak-ada-di-build" : ipc(e),
+    status: e.route === "ble" ? "not-in-build" : ipc(e),
   }));
   for (const os of ["macos", "windows", "linux"]) {
     const m = await mountPanel("settings", { ctx: { os } });
     await tick();
     m.panel.update({ ...m.raw.state, support });
     for (const k of ["controller", "auto_accept_files", "drag_native", "wayland"]) {
-      assert.notEqual(q(m, `[data-support="${k}"]`).textContent, "Tidak disertakan di build ini", `${os}/${k}`);
+      assert.notEqual(q(m, `[data-support="${k}"]`).textContent, "Unavailable in this build", `${os}/${k}`);
     }
-    assert.equal(q(m, '[data-support="ble"]').textContent, "Tidak disertakan di build ini", os);
+    assert.equal(q(m, '[data-support="ble"]').textContent, "Unavailable in this build", os);
   }
 });
 
@@ -526,7 +526,7 @@ test("perubahan belum disimpan dan pergantian port terlihat di dekat kontrolnya"
   const dirty = q(m, '[data-role="dirty-note"]');
   const portNote = q(m, '[data-role="port-note"]');
   assert.ok(dirty.hidden && portNote.hidden);
-  edit(m, "name", "Nama baru");
+  edit(m, "name", "New name");
   assert.ok(!dirty.hidden);
   assert.equal(q(m, '[data-action="save"]').getAttribute("aria-describedby"), "settings-dirty-note");
   assert.ok(portNote.hidden, "port tidak disentuh");
@@ -546,7 +546,7 @@ test("perubahan belum disimpan dan pergantian port terlihat di dekat kontrolnya"
   edit(m, "port", "030112");
   assert.ok(portNote.hidden && dirty.hidden);
   edit(m, "port", "30112");
-  edit(m, "name", "Nama baru");
+  edit(m, "name", "New name");
   q(m, '[data-action="save"]').click();
   await tick();
   assert.ok(dirty.hidden);
@@ -575,13 +575,13 @@ test("memilih kembali folder tersimpan selama Simpan berjalan tidak menimpa fold
     pick_receive_dir: () => ({ path: saved, label: "x" }),
     settings_set: () => (release ? undefined : new Promise((r) => { release = r; })),
   } });
-  edit(m, "name", "Nama baru");
+  edit(m, "name", "New name");
   q(m, '[data-action="save"]').click();
   q(m, '[data-action="pick-dir"]').click();
   await tick();
   release();
   await tick();
-  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), name: "Nama baru", receive_dir: "/review/new" } });
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), name: "New name", receive_dir: "/review/new" } });
   edit(m, "name", "Nama lain");
   q(m, '[data-action="save"]').click();
   await tick();
@@ -631,7 +631,7 @@ test("snapshot lama selama Simpan tidak membuat pilihan baru dianggap tersimpan 
   await tick();
   // Sebelum snapshot B tiba: A tetap perubahan yang belum disimpan.
   assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
-  assert.ok(m.notes.some((t) => /masih perlu disimpan/.test(t)), m.notes.join(" | "));
+  assert.ok(m.notes.some((t) => /still have unsaved changes/.test(t)), m.notes.join(" | "));
 });
 
 // IPC palsu untuk skenario Simpan + pemasangan pembaruan; `hold.settings` menunda settings_set.
@@ -677,7 +677,7 @@ test("Simpan tidak membuang suntingan bidang lain yang dibuat selama IPC", async
   let release;
   const hold = { settings: new Promise((r) => { release = r; }) };
   const m = await open({ ctx: { os: "macos", ipc: updateIpc([], hold) } });
-  edit(m, "name", "Nama baru");
+  edit(m, "name", "New name");
   q(m, '[data-action="save"]').click();
   // Snapshot menyalakan pengendali; pengguna mematikannya lagi sebelum balasan Simpan.
   m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), controller: true } });

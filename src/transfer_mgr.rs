@@ -536,7 +536,7 @@ fn label_of(names: &[String]) -> String {
     match names {
         [] => String::new(),
         [one] => one.clone(),
-        many => format!("{} berkas", many.len()),
+        many => format!("{} files", many.len()),
     }
 }
 
@@ -720,14 +720,14 @@ impl TransferMgr {
         let Some(env) = self.peers.get(&peer).filter(|e| e.connected).cloned() else {
             out.push(notice(
                 "files_peer_offline",
-                "Perangkat tujuan tidak tersambung.",
+                "The destination device is not connected.",
             ));
             return out;
         };
         if !send_allowed(&env.perms, purpose) {
             out.push(notice(
                 "files_no_permission",
-                "Mengirim file ke perangkat ini tidak diizinkan.",
+                "You do not have permission to send files to this device.",
             ));
             return out;
         }
@@ -882,7 +882,7 @@ impl TransferMgr {
         for n in invalid {
             out.push(notice(
                 "invalid_name",
-                &format!("Nama \"{n}\" tidak sah untuk berkas terima; pilih nama lain."),
+                &format!("\"{n}\" is not a valid name for the received file. Choose another name."),
             ));
         }
         if chosen.is_empty() {
@@ -1014,7 +1014,7 @@ impl TransferMgr {
             ManifestOutcome::SourceChanged => {
                 out.push(notice(
                     "source_changed",
-                    "Berkas sumber berubah saat dipindai.",
+                    "The source file changed during the scan.",
                 ));
                 self.end(
                     now,
@@ -1062,7 +1062,7 @@ impl TransferMgr {
         if entries.is_empty() {
             out.push(notice(
                 "nothing_to_send",
-                "Tidak ada berkas yang dapat dikirim.",
+                "There are no files that can be sent.",
             ));
             self.end(
                 now,
@@ -1084,11 +1084,11 @@ impl TransferMgr {
         {
             let msg = if env.route == RouteClass::Slow {
                 format!(
-                    "\"{}\" melebihi batas ukuran rute lambat; pindahkan ke rute IP.",
+                    "\"{}\" is too large for this route. Use an IP route instead.",
                     big.path
                 )
             } else {
-                format!("\"{}\" melebihi batas ukuran berkas.", big.path)
+                format!("\"{}\" exceeds the file size limit.", big.path)
             };
             out.push(notice("file_too_large", &msg));
             self.end(
@@ -1399,7 +1399,7 @@ impl TransferMgr {
             DataFailure::SourceChanged => {
                 out.push(notice(
                     "source_changed",
-                    "Berkas sumber berubah selama pengiriman.",
+                    "The source file changed during the transfer.",
                 ));
                 self.end(
                     now,
@@ -3521,7 +3521,7 @@ mod tests {
         });
         let (code, message) = notice_msg.expect("Notice");
         assert_eq!(code, "file_too_large");
-        assert!(message.contains("rute IP"), "{message}");
+        assert!(message.contains("IP route"), "{message}");
         assert_eq!(count(&e, is_cleanup), 1);
         assert!(matches!(state_of(&m, OFFER), TransferState::Failed { .. }));
         // Rute cepat: berkas sama lolos.
@@ -4491,7 +4491,7 @@ mod tests {
             &offer_to(ME, B, vec![dw("dir"), fw("dir/x", 3), fw("solo.txt", 4)]),
         );
         let v = view(&m);
-        assert_eq!((v.label.as_str(), v.total), ("2 berkas", 7));
+        assert_eq!((v.label.as_str(), v.total), ("2 files", 7));
         assert_eq!((v.peer, v.direction), (B, TransferDirection::Receive));
     }
 

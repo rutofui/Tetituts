@@ -7,20 +7,20 @@
     "type": "done",
     "entries": [
       {
-        "entry": "laporan.pdf",
+        "entry": "report.pdf",
         "outcome": {
           "type": "published",
-          "renamed": "laporan (2).pdf"
+          "renamed": "report (2).pdf"
         }
       },
       {
-        "entry": "catatan.txt",
+        "entry": "notes.txt",
         "outcome": {
           "type": "skipped"
         }
       },
       {
-        "entry": "besar.iso",
+        "entry": "large.iso",
         "outcome": {
           "type": "failed"
         }

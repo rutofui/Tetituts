@@ -141,7 +141,7 @@ test("peer jadi offline antara pratinjau dan Terapkan: gambar = jawaban layout_a
   assert.equal(m.applies.length, 1);
   assert.deepEqual(drawn(m.root), [], "rute pratinjau lama tidak dipakai");
   assert.deepEqual(conflictsShown(m.root).map((e) => e.getAttribute("data-conflict")), ["monitor_unplaced"]);
-  assert.match(statusText(m.root), /diterapkan/);
+  assert.match(statusText(m.root), /applied/);
   await tick(DEBOUNCE);
   assert.equal(m.previews.length, 1, "Terapkan tidak memicu pratinjau baru");
   m.panel.unmount();
@@ -161,11 +161,11 @@ test("benturan lewat panah ditolak: kembali ke draf valid, tanpa pratinjau", asy
   key(card(m.root, "self", "a"), "ArrowRight");
   assert.equal(card(m.root, "self", "a").getAttribute("data-x"), "0");
   assert.equal(m.root.querySelector("[data-status]").hasAttribute("data-error"), true);
-  assert.match(statusText(m.root), /bertumpuk/);
+  assert.match(statusText(m.root), /overlap/);
   await tick(DEBOUNCE);
   assert.equal(m.previews.length, 0);
   button(m.root, "apply"); // tombol berlabel
-  assert.equal(button(m.root, "apply").textContent, "Terapkan");
+  assert.equal(button(m.root, "apply").textContent, "Apply");
   m.panel.unmount();
 });
 
@@ -252,7 +252,7 @@ test("konflik tak dikenal tetap ditampilkan generik; aksesibilitas dasar", async
   const r = twoDevs();
   r.conflicts = [{ type: "tipe_baru" }];
   const m = await boot({ reply: r });
-  assert.equal(conflictsShown(m.root)[0].textContent, "Susunan monitor perlu diperiksa.");
+  assert.equal(conflictsShown(m.root)[0].textContent, "Check the monitor arrangement.");
   assert.equal(m.root.querySelector("[data-status]").getAttribute("aria-live"), "polite");
   for (const c of cards(m.root)) { assert.equal(c.getAttribute("tabindex"), "0"); assert.ok(c.getAttribute("aria-label")); }
   m.panel.unmount();
@@ -265,7 +265,7 @@ test("label Pengendali dan Offline pada kartu", async () => {
   st.peers = [{ ...clone(st.peers[0]), id: "b".repeat(64), name: "PC B", online: false }];
   const m = await boot({ reply: r, state: st });
   const badges = (dev) => card(m.root, dev, dev === "self" ? "a" : "b").querySelectorAll("[data-badge]").map((b) => b.textContent);
-  assert.deepEqual(badges("self"), ["Pengendali"]);
+  assert.deepEqual(badges("self"), ["Controller"]);
   assert.deepEqual(badges("b".repeat(64)), ["Offline"]);
   m.panel.unmount();
 });
@@ -286,7 +286,7 @@ test("baki Belum ditempatkan berisi unplaced dari app_state.json; Tempatkan memi
   // perangkat tanpa monitor terdeteksi: tetap di baki, ada pesan galat
   m.root.querySelector("[data-unplaced-device]").querySelector("button").click();
   assert.equal(m.root.querySelectorAll("[data-unplaced-device]").length, L.unplaced.length);
-  assert.match(statusText(m.root), /belum terdeteksi/);
+  assert.match(statusText(m.root), /No monitors detected/);
   m.panel.unmount();
 });
 
@@ -429,7 +429,7 @@ test("dokumen yang sudah bentrok: Terapkan tidak memanggil layout_apply", async 
   button(m.root, "apply").click();
   await tick();
   assert.equal(m.applies.length, 0);
-  assert.match(statusText(m.root), /benturan/);
+  assert.match(statusText(m.root), /overlap/);
   m.panel.unmount();
 });
 
@@ -493,7 +493,7 @@ test("Tempatkan ditolak dan tombolnya nonaktif selama Terapkan berjalan", async 
   m.panel.unmount();
 });
 
-test("Terapkan/Batal saat sibuk: aria-disabled (bukan atribut disabled), klik tidak memanggil apa pun", async () => {
+test("Apply/Batal saat sibuk: aria-disabled (bukan atribut disabled), klik tidak memanggil apa pun", async () => {
   const done = deferred();
   let calls = 0;
   const m = await boot({ reply: twoDevs(), handlers: { layout_apply: (a) => { calls++; return done.p.then(() => ({ doc: a.doc, routes: [], conflicts: [] })); } } });
@@ -672,7 +672,7 @@ test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & m
   const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
   const syncEl = m.root.querySelector("[data-sync-status]");
   assert.equal(syncEl.hasAttribute("hidden"), false);
-  assert.match(syncEl.textContent, /otomatis/);
+  assert.match(syncEl.textContent, /Automatically/);
   assert.doesNotMatch(syncEl.textContent, /rev/, "nomor revisi internal tidak ditampilkan");
 
   button(m.root, "auto-arrange").click();
@@ -720,7 +720,7 @@ test("Susun otomatis menyimpan posisi offline dan menempatkan layar aktif baru t
   button(m.root, "auto-arrange").click();
   // Hasil identik dengan susunan tersimpan (posisi offline utuh): tidak ada yang perlu diterapkan.
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
-  assert.match(statusText(m.root), /sudah sesuai/);
+  assert.match(statusText(m.root), /already matches/);
   button(m.root, "apply").click();
   await tick();
   assert.equal(m.applies.length, 0);
@@ -762,7 +762,7 @@ test("Susun otomatis yang menghasilkan susunan identik (sync otomatis) bukan per
   const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
   button(m.root, "auto-arrange").click();
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
-  assert.match(statusText(m.root), /sudah sesuai/);
+  assert.match(statusText(m.root), /already matches/);
   button(m.root, "apply").click();
   await tick();
   assert.equal(m.applies.length, 0, "tidak mengirim layout_apply");
@@ -772,9 +772,9 @@ test("Susun otomatis yang menghasilkan susunan identik (sync otomatis) bukan per
 test("gerakan yang kembali ke posisi tersimpan tidak diumumkan sebagai perubahan", async () => {
   const m = await boot({ reply: twoDevs() });
   key(card(m.root, "self", "a"), "ArrowUp");
-  assert.equal(statusText(m.root), "Perubahan belum disimpan.");
+  assert.equal(statusText(m.root), "Changes are unsaved.");
   key(card(m.root, "self", "a"), "ArrowDown");
-  assert.equal(statusText(m.root), "Kembali ke susunan tersimpan.");
+  assert.equal(statusText(m.root), "Restored the saved layout.");
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
   m.panel.unmount();
 });

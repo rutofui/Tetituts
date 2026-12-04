@@ -2061,13 +2061,13 @@ pub(crate) fn resolve_broadcast_input(
     let monitor = if monitor == BROADCAST_WIRE_MONITOR {
         match chosen {
             Some(m) => m,
-            None => return bad("MoveTo 0xFFFF di luar Broadcast"),
+            None => return bad("MoveTo 0xFFFF is only valid during Broadcast"),
         }
     } else {
         monitor
     };
     if usize::from(monitor) >= monitor_count {
-        return bad("indeks monitor di luar daftar");
+        return bad("The monitor index is out of range");
     }
     Ok(Input::MoveTo { monitor, x, y })
 }

@@ -141,7 +141,7 @@ fn storage_err(e: &io::Error) -> EngineError {
     // Hanya jenis galat: pesan OS dapat memuat path pribadi (aturan 7).
     EngineError::new(
         api::codes::STORAGE,
-        format!("gagal menyimpan: {:?}", e.kind()),
+        format!("Could not save: {:?}", e.kind()),
     )
 }
 
@@ -331,7 +331,7 @@ fn build(
     if dropped > 0 {
         let _ = out_tx.send(EngineEvent::Notice {
             code: notice::PEERS_CORRUPT,
-            message: format!("{dropped} entri perangkat rusak dibuang dari daftar tepercaya"),
+            message: format!("Removed {dropped} invalid device entries from the trusted list."),
         });
     }
     let settings = effective_settings(persisted.settings, &cfg);
@@ -454,7 +454,10 @@ fn build(
             Err(e) => {
                 let _ = out_tx.send(EngineEvent::Notice {
                     code: notice::LISTEN_FAILED,
-                    message: format!("pendengar gagal diikat: {:?}", e.kind()),
+                    message: format!(
+                        "Could not start listening on the configured port: {:?}",
+                        e.kind()
+                    ),
                 });
             }
         }
@@ -1117,13 +1120,15 @@ pub(crate) fn identify_plan(local: usize, peers: &[(DeviceId, usize)]) -> Identi
 /// Validasi `Settings` dari UI sebelum dipakai.
 pub(crate) fn validate_settings(s: &Settings) -> Result<(), EngineError> {
     if s.name.trim().is_empty() {
-        return Err(invalid("nama perangkat tidak boleh kosong"));
+        return Err(invalid("The device name cannot be empty."));
     }
     if s.name.len() > MAX_NAME_BYTES {
-        return Err(invalid("nama perangkat terlalu panjang"));
+        return Err(invalid("The device name is too long."));
     }
     if !s.chord.is_valid() {
-        return Err(invalid("kombinasi tuts kembali-ke-lokal tidak sah"));
+        return Err(invalid(
+            "The shortcut for returning control here is invalid.",
+        ));
     }
     Ok(())
 }
@@ -1140,37 +1145,37 @@ fn local_os() -> Os {
 
 fn deny_text(why: DenyReason) -> &'static str {
     match why {
-        DenyReason::NoPermission => "tidak ada izin",
-        DenyReason::Busy => "sedang sibuk",
-        DenyReason::Locked => "layar terkunci",
-        DenyReason::TakenOver => "baru diambil alih",
-        DenyReason::Unsupported => "tidak didukung",
+        DenyReason::NoPermission => "permission denied",
+        DenyReason::Busy => "device is busy",
+        DenyReason::Locked => "screen is locked",
+        DenyReason::TakenOver => "control was recently taken back",
+        DenyReason::Unsupported => "unsupported",
     }
 }
 
 fn unavailable_text(reason: crate::router::UnavailableReason) -> &'static str {
     use crate::router::UnavailableReason as R;
     match reason {
-        R::NoSource => "sumber capture tidak mendukung perpindahan",
-        R::NoActivation => "belum ada aktivasi compositor",
-        R::PeerOffline => "perangkat tujuan sedang luring",
-        R::NoGeometry => "perangkat tujuan belum ada di tata letak",
-        R::Held => "tuts atau tombol masih tertahan; perpindahan dibatalkan",
-        R::Busy => "perpindahan atau Broadcast sedang berjalan",
-        R::NoMembers => "tidak ada anggota Broadcast yang siap",
+        R::NoSource => "The input capture source does not support switching devices.",
+        R::NoActivation => "The compositor has not activated input capture yet.",
+        R::PeerOffline => "The destination device is offline.",
+        R::NoGeometry => "The destination device is not in the layout yet.",
+        R::Held => "A key or mouse button is still held down, so control did not switch.",
+        R::Busy => "A device switch or broadcast is already in progress.",
+        R::NoMembers => "No devices are ready to join Broadcast.",
     }
 }
 
 fn end_text(why: EndReason) -> &'static str {
     match why {
-        EndReason::Released => "dilepas",
-        EndReason::Takeover => "diambil alih",
-        EndReason::Locked => "layar terkunci",
-        EndReason::Sleep => "perangkat tidur",
-        EndReason::MonitorsChanged => "susunan monitor berubah",
-        EndReason::Revoked => "izin dicabut",
-        EndReason::Expired => "tenggat lease habis",
-        EndReason::Error => "galat penerapan input",
+        EndReason::Released => "control was released",
+        EndReason::Takeover => "control was taken back",
+        EndReason::Locked => "screen is locked",
+        EndReason::Sleep => "device went to sleep",
+        EndReason::MonitorsChanged => "monitor arrangement changed",
+        EndReason::Revoked => "permission was revoked",
+        EndReason::Expired => "control lease expired",
+        EndReason::Error => "could not apply input",
     }
 }
 
@@ -1179,15 +1184,15 @@ fn end_text(why: EndReason) -> &'static str {
 fn close_error(why: &CloseWhy) -> Option<String> {
     match why {
         CloseWhy::Local => None,
-        CloseWhy::PeerBye(ByeReason::Shutdown) => Some("lawan berhenti".into()),
+        CloseWhy::PeerBye(ByeReason::Shutdown) => Some("the other device shut down".into()),
         CloseWhy::PeerBye(ByeReason::Duplicate) => None,
-        CloseWhy::PeerBye(ByeReason::Revoked) => Some("lawan mencabut kepercayaan".into()),
+        CloseWhy::PeerBye(ByeReason::Revoked) => Some("the other device revoked trust".into()),
         CloseWhy::PeerBye(ByeReason::VersionMismatch) | CloseWhy::VersionMismatch(_) => {
-            Some("versi protokol berbeda".into())
+            Some("protocol versions differ".into())
         }
-        CloseWhy::Transport(kind) => Some(format!("koneksi putus ({kind:?})")),
-        CloseWhy::HelloTimeout => Some("lawan tidak mengirim Hello".into()),
-        CloseWhy::Protocol(_) => Some("pelanggaran protokol".into()),
+        CloseWhy::Transport(kind) => Some(format!("connection dropped ({kind:?})")),
+        CloseWhy::HelloTimeout => Some("the other device did not send a Hello message".into()),
+        CloseWhy::Protocol(_) => Some("protocol violation".into()),
     }
 }
 
@@ -1394,7 +1399,7 @@ impl Engine {
         self.core.trust.get(peer).ok_or_else(|| {
             engine_err(
                 api::codes::UNKNOWN_PEER,
-                "perangkat tidak dikenal atau sudah dilupakan",
+                "This device is unknown or has been forgotten.",
             )
         })
     }
@@ -1410,10 +1415,7 @@ impl Engine {
         if up {
             Ok(())
         } else {
-            Err(engine_err(
-                err::OFFLINE,
-                "perangkat sedang tidak tersambung",
-            ))
+            Err(engine_err(err::OFFLINE, "The device is not connected."))
         }
     }
 
@@ -1423,7 +1425,7 @@ impl Engine {
         } else {
             Err(engine_err(
                 api::codes::NOT_CONTROLLER,
-                "perangkat ini bukan pengendali",
+                "This device is not a controller.",
             ))
         }
     }
@@ -1639,7 +1641,7 @@ impl Engine {
             auto: !had_manual_devices,
         });
         if self.core.store.save_layout(&next).is_err() {
-            self.notice(notice::STORE_FAILED, "tata letak tidak dapat disimpan");
+            self.notice(notice::STORE_FAILED, "Could not save the layout.");
         }
         self.core.layout = next;
         self.push_layout();
@@ -1684,7 +1686,7 @@ impl Engine {
     fn cmd_open_pairing(&mut self) -> Result<Reply, EngineError> {
         if !self.core.settings.listening || self.core.net.listening_port().is_none() {
             return Err(invalid(
-                "pendengar mati; nyalakan dulu untuk membuka pairing",
+                "Enable incoming connections before allowing pairing.",
             ));
         }
         let now = self.now();
@@ -1777,7 +1779,7 @@ impl Engine {
             self.apply_pairing(outs);
             return Err(engine_err(
                 err::MANUAL_FULL,
-                "perangkat ini sudah punya 8 alamat Manual; hapus salah satu sebelum menambah",
+                "This device already has 8 manual addresses. Remove one before adding another.",
             ));
         }
         let outs = self
@@ -2024,7 +2026,7 @@ impl Engine {
     ) -> Result<Reply, EngineError> {
         self.require_controller()?;
         if members.is_empty() {
-            return Err(invalid("Broadcast butuh sedikitnya satu anggota"));
+            return Err(invalid("Select at least one device to start Broadcast."));
         }
         for (p, _) in &members {
             self.require_peer(p)?;
@@ -2065,7 +2067,7 @@ impl Engine {
 
     fn cmd_diagnose(&mut self, endpoint: String) -> Result<Reply, EngineError> {
         if endpoint.trim().is_empty() {
-            return Err(invalid("alamat diagnosis kosong"));
+            return Err(invalid("Enter an address to check the connection."));
         }
         // Diteruskan apa adanya: `Diagnosis.endpoint` memantulkan string yang sama.
         self.core.net.diagnose(endpoint);
@@ -2111,7 +2113,7 @@ impl Engine {
             }
             Cmd::SendFiles { peer, paths } => {
                 if paths.is_empty() {
-                    return Err(invalid("tidak ada berkas untuk dikirim"));
+                    return Err(invalid("There are no files to send."));
                 }
                 // T4: peer yang hanya ada di roster hub = zona drop B -> C lewat hub.
                 if !self.core.roster.iter().any(|r| r.id == *peer) {
@@ -2121,7 +2123,7 @@ impl Engine {
             Cmd::AnswerTransfer { .. }
             | Cmd::ResolveTransfer { .. }
             | Cmd::CancelTransfer { .. } => {}
-            _ => return Err(invalid("bukan perintah berbagi")),
+            _ => return Err(invalid("This is not a sharing command.")),
         }
         let offer = self.forward_to_hooks(&cmd);
         match cmd {
@@ -2129,7 +2131,7 @@ impl Engine {
                 Some(offer) => Ok(Reply::Offer { offer }),
                 None => Err(engine_err(
                     api::codes::NOT_AVAILABLE,
-                    "pengiriman berkas belum tersedia atau ditolak",
+                    "File transfer is unavailable or was declined.",
                 )),
             },
             _ => Ok(Reply::Done),
@@ -2224,7 +2226,10 @@ impl Engine {
             }
             Err(e) => Err(engine_err(
                 err::LISTEN,
-                format!("pendengar gagal diikat: {:?}", e.kind()),
+                format!(
+                    "Could not start listening on the configured port: {:?}",
+                    e.kind()
+                ),
             )),
         }
     }
@@ -2300,18 +2305,16 @@ impl Engine {
     fn store_paired(&mut self, p: PairedPeer, now: Instant) -> Result<(), EngineError> {
         let id = p.paired.fingerprint;
         if id == self.core.id {
-            return Err(invalid(
-                "tidak dapat memasangkan perangkat dengan dirinya sendiri",
-            ));
+            return Err(invalid("You cannot pair this device with itself."));
         }
         let mut tp = TrustedPeer::new(
             p.paired.peer_cert.clone(),
             clamp_bytes(&p.paired.name, MAX_NAME_BYTES),
             p.perms,
         )
-        .map_err(|e| invalid(format!("sertifikat tidak sah: {:?}", e.kind())))?;
+        .map_err(|e| invalid(format!("Invalid certificate: {:?}", e.kind())))?;
         if tp.id != id {
-            return Err(invalid("sidik jari tidak cocok dengan sertifikat"));
+            return Err(invalid("The fingerprint does not match the certificate."));
         }
         tp.pending = p.paired.pending;
         tp.added_at = self.unix_secs();
@@ -2339,7 +2342,7 @@ impl Engine {
             } else {
                 self.notice(
                     notice::MANUAL_FULL,
-                    "alamat Manual perangkat ini sudah penuh; alamat baru tidak ditambahkan",
+                    "This device has reached its manual address limit. The new address was not added.",
                 );
             }
             tp.addresses = self.core.net.persisted_addresses(id);
@@ -2378,7 +2381,7 @@ impl Engine {
                 // Upaya terbaik: kembalikan peers.json ke keadaan sebelum pairing.
                 let _ = self.persist_peers();
             }
-            self.notice(notice::STORE_FAILED, "pairing tidak dapat disimpan");
+            self.notice(notice::STORE_FAILED, "Could not save the pairing.");
             return Err(err);
         }
         self.core
@@ -2415,7 +2418,7 @@ impl Engine {
         if self.core.store.save_peers(&remaining).is_err() {
             self.notice(
                 notice::STORE_FAILED,
-                "penghapusan pairing tertunda tidak tersimpan",
+                "Could not save the removal of the pending pairing.",
             );
         }
         self.remove_peer_state(peer, ByeReason::Revoked);
@@ -2435,7 +2438,7 @@ impl Engine {
         for id in expired {
             self.remove_pending(
                 id,
-                "pairing belum terkonfirmasi dalam 10 menit; entri dihapus",
+                "Pairing was not confirmed within 10 minutes. The entry was removed.",
             );
         }
     }
@@ -2450,7 +2453,7 @@ impl Engine {
             NetEvent::ListenFailed { error, detail } => {
                 self.notice(
                     notice::LISTEN_FAILED,
-                    format!("pendengar gagal ({error:?}): {detail}"),
+                    format!("The connection listener failed ({error:?}): {detail}"),
                 );
                 // Pendengar sudah berhenti: status harus jujur dan pengaktifan ulang harus
                 // mengikat ulang, bukan menganggap port lama masih hidup.
@@ -2601,12 +2604,12 @@ impl Engine {
                 ByeReason::VersionMismatch => {
                     self.notice(
                         notice::VERSION_MISMATCH,
-                        "versi protokol perangkat lawan berbeda",
+                        "The other device uses a different protocol version.",
                     );
-                    Some("versi protokol berbeda".to_string())
+                    Some("protocol versions differ".to_string())
                 }
-                ByeReason::Revoked => Some("lawan mencabut kepercayaan".to_string()),
-                ByeReason::Shutdown => Some("lawan berhenti".to_string()),
+                ByeReason::Revoked => Some("the other device revoked trust".to_string()),
+                ByeReason::Shutdown => Some("the other device shut down".to_string()),
                 ByeReason::Duplicate => None,
             };
             let e = self.entry_mut(peer);
@@ -2641,19 +2644,19 @@ impl Engine {
             if pending {
                 self.remove_pending(
                     peer,
-                    "perangkat lawan menolak pairing (sertifikat tidak dikenal); entri dihapus",
+                    "The other device rejected the pairing because it did not recognize the certificate. The pairing entry was removed.",
                 );
                 return;
             }
             self.entry_mut(peer).last_error =
-                Some("ditolak lawan (sertifikat tidak dikenal)".into());
+                Some("rejected by the other device (unknown certificate)".into());
         } else if errors.iter().all(|(_, e)| e.duplicate) && !errors.is_empty() {
             self.entry_mut(peer).last_error = None;
         } else {
             let text = errors
                 .last()
                 .map(|(_, e)| e.detail.clone())
-                .unwrap_or_else(|| "tidak ada alamat yang dapat dijangkau".to_string());
+                .unwrap_or_else(|| "no reachable addresses".to_string());
             self.entry_mut(peer).last_error = Some(text);
         }
         self.entry_mut(peer).dial.backoff.on_failure(now);
@@ -2758,7 +2761,7 @@ impl Engine {
         let now = self.now();
         self.core.net.note_disconnected(peer, dialed);
         let e = self.entry_mut(peer);
-        e.last_error = Some(format!("sesi gagal dibuat ({kind:?})"));
+        e.last_error = Some(format!("could not establish the session ({kind:?})"));
         e.dial.backoff.on_failure(now);
         self.dirty();
     }
@@ -2813,7 +2816,7 @@ impl Engine {
         ) {
             self.notice(
                 notice::VERSION_MISMATCH,
-                "versi protokol perangkat lawan berbeda",
+                "The other device uses a different protocol version.",
             );
         }
         let lived = now.saturating_duration_since(live.started);
@@ -2895,10 +2898,7 @@ impl Engine {
             changed = true;
         }
         if changed && self.persist_peers().is_err() {
-            self.notice(
-                notice::STORE_FAILED,
-                "daftar perangkat tidak dapat disimpan",
-            );
+            self.notice(notice::STORE_FAILED, "Could not save the device list.");
         }
         let up = self.core.peers.get(&peer).and_then(|e| {
             let h = e.last_hello.as_ref()?;
@@ -3023,7 +3023,7 @@ impl Engine {
                     );
                     let new_rank = layout_sync::layout_rank(&merged, self.core.id);
                     if self.core.store.save_layout(&merged).is_err() {
-                        self.notice(notice::STORE_FAILED, "tata letak tidak dapat disimpan");
+                        self.notice(notice::STORE_FAILED, "Could not save the layout.");
                     }
                     self.core.layout = merged;
                     if new_rank == in_rank {
@@ -3137,7 +3137,7 @@ impl Engine {
                         self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::FOCUS_UNAVAILABLE,
-                            format!("perangkat tujuan menolak kendali: {}", deny_text(why)),
+                            format!("The destination device denied control: {}.", deny_text(why)),
                         );
                     }
                     LeaseOutcome::Expired => {
@@ -3147,7 +3147,7 @@ impl Engine {
                         self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::LEASE_ENDED,
-                            "kendali berakhir: perangkat tujuan berhenti membalas",
+                            "Control ended because the destination device stopped responding.",
                         );
                     }
                     LeaseOutcome::Ended(why) => {
@@ -3158,7 +3158,7 @@ impl Engine {
                             self.note_broadcast_evicted(peer);
                             self.notice(
                                 notice::LEASE_ENDED,
-                                format!("kendali berakhir: {}", end_text(why)),
+                                format!("Control ended: {}.", end_text(why)),
                             );
                         }
                     }
@@ -3181,7 +3181,7 @@ impl Engine {
                 }
                 SourceState::Stopped(reason) => {
                     self.core.source_perm_lost = reason == StopReason::PermissionLost;
-                    self.notice(notice::SOURCE_STOPPED, "capture input berhenti");
+                    self.notice(notice::SOURCE_STOPPED, "Input capture stopped.");
                     self.dirty();
                 }
                 SourceState::StartFailed(kind) => {
@@ -3189,9 +3189,9 @@ impl Engine {
                         self.core.source_perm_lost = true;
                     }
                     let msg = if kind == io::ErrorKind::PermissionDenied {
-                        "izin Pemantauan Input belum aktif; aktifkan di Izin sistem".to_string()
+                        "Enable Input Monitoring in System permissions.".to_string()
                     } else {
-                        format!("capture input gagal dimulai ({kind:?})")
+                        format!("Could not start input capture ({kind:?}).")
                     };
                     self.notice(notice::SOURCE_STOPPED, msg);
                     self.dirty();
@@ -3215,7 +3215,7 @@ impl Engine {
                     LinkFault::Overflow => {
                         self.notice(
                             notice::LINK_STALLED,
-                            "tautan ke perangkat tujuan macet; kendali diakhiri",
+                            "Control ended because the connection to the destination device stalled.",
                         );
                     }
                 }
@@ -3255,7 +3255,10 @@ impl Engine {
                     if why != EndReason::Released {
                         self.notice(
                             notice::LEASE_ENDED,
-                            format!("perangkat ini tidak lagi dikendalikan: {}", end_text(why)),
+                            format!(
+                                "This device is no longer controlled remotely: {}.",
+                                end_text(why)
+                            ),
                         );
                     }
                 }
@@ -3263,13 +3266,13 @@ impl Engine {
             TargetEvent::ApplyFailed(kind) => {
                 self.notice(
                     notice::LEASE_ENDED,
-                    format!("input dari pengendali gagal diterapkan ({kind:?})"),
+                    format!("Could not apply input from the controller ({kind:?})."),
                 );
             }
             TargetEvent::ReleaseFailed(kind) => {
                 self.notice(
                     notice::LEASE_ENDED,
-                    format!("tuts tertahan gagal dilepas ({kind:?}); akan dicoba lagi"),
+                    format!("Could not release held keys ({kind:?}). Tetituts will retry."),
                 );
             }
         }
@@ -3607,7 +3610,8 @@ impl Engine {
             || !self.core.outgoing.is_empty();
         match (want, self.core.power_guard.is_some()) {
             (true, false) => {
-                self.core.power_guard = Some(self.core.power.hold_active("sesi Tetituts aktif"));
+                self.core.power_guard =
+                    Some(self.core.power.hold_active("Active Tetituts session"));
             }
             (false, true) => self.core.power_guard = None,
             _ => {}
@@ -4076,8 +4080,8 @@ mod tests {
         assert!(close_error(&CloseWhy::Transport(io::ErrorKind::TimedOut))
             .unwrap()
             .contains("TimedOut"));
-        assert_eq!(deny_text(DenyReason::Locked), "layar terkunci");
-        assert_eq!(end_text(EndReason::Revoked), "izin dicabut");
+        assert_eq!(deny_text(DenyReason::Locked), "screen is locked");
+        assert_eq!(end_text(EndReason::Revoked), "permission was revoked");
     }
 
     #[test]

@@ -287,7 +287,10 @@ impl ClipPart {
                                     peer: Endpoint::Peer(to),
                                     offer,
                                 });
-                                file_notice(cx, "tawaran clipboard gagal dikirim ke tujuan");
+                                file_notice(
+                                    cx,
+                                    "Could not send the clipboard offer to the destination",
+                                );
                             }
                         }
                     }
@@ -409,11 +412,11 @@ impl ClipPart {
         (self.origin, self.recipient) = (Some(name(issue.source)), Some(name(issue.dest)));
         self.status = ClipboardStatus::Failed;
         if self.last_denial.insert(issue.dest, issue) != Some(issue) || explicit {
-            let kind = if issue.files { "berkas" } else { "teks" };
+            let kind = if issue.files { "files" } else { "text" };
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_PERMITTED,
                 message: format!(
-                    "Clipboard {kind}: {}. Periksa izin pada panel Perangkat.",
+                    "Clipboard {kind}: {}. Check permissions in Devices.",
                     issue.reason
                 ),
             });
@@ -446,25 +449,27 @@ impl ClipPart {
 
     fn read_files(cx: &mut HookCtx<'_>, token: u64) -> ReadState {
         if cx.clipboard().change_token() != token {
-            return ReadState::Failed("salinan sumber berubah");
+            return ReadState::Failed("The source clipboard content changed");
         }
         let r = match cx.clipboard().read() {
             Ok(r) => r,
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return ReadState::PendingRetry,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                return ReadState::Failed("sistem operasi menolak akses baca clipboard sumber")
+                return ReadState::Failed(
+                    "The operating system denied read access to the source clipboard",
+                )
             }
-            Err(_) => return ReadState::Failed("gagal membaca berkas dari clipboard sumber"),
+            Err(_) => return ReadState::Failed("Could not read files from the source clipboard"),
         };
         if r.token != token || cx.clipboard().change_token() != token {
-            return ReadState::Failed("salinan sumber berubah");
+            return ReadState::Failed("The source clipboard content changed");
         }
         if r.sensitive {
-            return ReadState::Failed("isi clipboard sumber sensitif");
+            return ReadState::Failed("The source clipboard contains sensitive content");
         }
         match r.content {
             ClipContent::Files(paths) if !paths.is_empty() => ReadState::Ready(paths),
-            _ => ReadState::Failed("clipboard sumber tidak berisi berkas"),
+            _ => ReadState::Failed("The source clipboard contains no files"),
         }
     }
 
@@ -639,7 +644,7 @@ impl ClipPart {
         {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_AVAILABLE,
-                message: "Peer gagal menerapkan clipboard. Periksa izin peer pada panel Perangkat."
+                message: "The other device could not update its clipboard. Check its permissions in Devices."
                     .into(),
             });
         }
@@ -671,7 +676,7 @@ impl ClipPart {
                         self.recipient = Some(self.peer_name(*peer));
                         cx.emit(EngineEvent::Notice {
                             code: codes::NOT_AVAILABLE,
-                            message: "papan klip lokal tidak dapat dibaca".to_owned(),
+                            message: "Could not read the local clipboard.".to_owned(),
                         });
                         return reqs;
                     };
@@ -751,7 +756,7 @@ impl ClipPart {
         if expired.contains(&Output::Status(SyncStatus::Failed)) {
             file_notice(
                 cx,
-                "kemajuan berkas atau hasil publikasi clipboard tidak teramati",
+                "No file progress or clipboard publication result was received",
             );
         }
         reqs.extend(self.run(cx, expired));
@@ -827,22 +832,24 @@ impl ClipPart {
         self.peers
             .get(&key.hub)
             .filter(|p| p.role == Role::Controller && p.generation == key.generation)
-            .ok_or("sesi pengendali telah berubah")?;
+            .ok_or("The controller session changed")?;
         if self.paused {
-            return Err("clipboard dijeda");
+            return Err("Clipboard sharing is paused");
         }
-        let (mine, theirs) = cx.perms(key.hub).ok_or("izin peer tidak tersedia")?;
+        let (mine, theirs) = cx
+            .perms(key.hub)
+            .ok_or("The other device's permissions are unavailable")?;
         if !mine.clip_read {
-            return Err("sumber memerlukan clip_read");
+            return Err("The source needs clipboard read permission");
         }
         if !mine.files_send {
-            return Err("sumber memerlukan files_send");
+            return Err("The source needs permission to send files");
         }
         if !theirs.clip_write {
-            return Err("pengendali memerlukan clip_write");
+            return Err("The controller needs clipboard write permission");
         }
         if !theirs.files_receive {
-            return Err("pengendali memerlukan files_receive");
+            return Err("The controller needs permission to receive files");
         }
         self.announced
             .get(&key.hub)
@@ -850,7 +857,7 @@ impl ClipPart {
                 *v == version && Some(*t) == self.local_token && cx.clipboard().change_token() == *t
             })
             .map(|(_, t)| *t)
-            .ok_or("versi clipboard sumber berubah")
+            .ok_or("The source clipboard version changed")
     }
 
     pub fn begin_request(
@@ -864,7 +871,7 @@ impl ClipPart {
             return if (*v, *d) == (version, dst) {
                 ReadState::PendingRetry
             } else {
-                ReadState::Failed("reservasi berkas bertentangan")
+                ReadState::Failed("File reservations conflict")
             };
         }
         let result = match self.request_token(cx, key, version) {
@@ -908,12 +915,12 @@ impl ClipPart {
 
     fn retry(cx: &mut HookCtx<'_>, now: Instant, retry: &mut Retry) -> ReadState {
         if now.saturating_duration_since(retry.since) >= FILE_IDLE {
-            return ReadState::Failed("waktu baca clipboard sumber habis");
+            return ReadState::Failed("Reading the source clipboard timed out");
         }
         retry.remaining -= 1;
         match Self::read_files(cx, retry.token) {
             ReadState::PendingRetry if retry.remaining == 0 => {
-                ReadState::Failed("clipboard sumber masih sibuk setelah tiga percobaan ulang")
+                ReadState::Failed("The source clipboard is still busy after three retries")
             }
             result => result,
         }
@@ -936,7 +943,7 @@ impl ClipPart {
         for (key, (version, dst, mut retry)) in std::mem::take(&mut self.pending_requests) {
             let result = match self.request_token(cx, key, version) {
                 Ok(t) if t == retry.token => Self::retry(cx, now, &mut retry),
-                Ok(_) => ReadState::Failed("salinan sumber berubah"),
+                Ok(_) => ReadState::Failed("The source clipboard content changed"),
                 Err(reason) => ReadState::Failed(reason),
             };
             match result {
@@ -966,7 +973,7 @@ impl ClipPart {
 fn file_notice(cx: &mut HookCtx<'_>, reason: &str) {
     cx.emit(EngineEvent::Notice {
         code: codes::NOT_AVAILABLE,
-        message: format!("Berkas clipboard: {reason}"),
+        message: format!("Clipboard files: {reason}"),
     });
 }
 
@@ -974,19 +981,22 @@ fn send_notice(e: SendError) -> EngineEvent {
     let (code, message) = match e {
         SendError::NotController => (
             codes::NOT_CONTROLLER,
-            "hanya pengendali yang dapat mengirim clipboard",
+            "Only the controller can send clipboard content.",
         ),
-        SendError::UnknownPeer => (codes::UNKNOWN_PEER, "perangkat tujuan tidak dikenal"),
+        SendError::UnknownPeer => (codes::UNKNOWN_PEER, "The destination device is unknown."),
         SendError::Permission => (
             codes::NOT_PERMITTED,
-            "izin clipboard tidak mengizinkan pengiriman",
+            "Clipboard permissions do not allow sending.",
         ),
         SendError::NothingToSend => (
             codes::NOT_AVAILABLE,
-            "belum ada isi clipboard untuk dikirim",
+            "There is no clipboard content to send.",
         ),
-        SendError::Paused => (codes::NOT_AVAILABLE, "clipboard dijeda"),
-        SendError::Unsupported => (codes::NOT_AVAILABLE, "tujuan tidak mendukung jenis isi ini"),
+        SendError::Paused => (codes::NOT_AVAILABLE, "Clipboard sharing is paused"),
+        SendError::Unsupported => (
+            codes::NOT_AVAILABLE,
+            "The destination does not support this content type.",
+        ),
     };
     EngineEvent::Notice {
         code,
@@ -1846,7 +1856,7 @@ mod tests {
         assert!(r.tick(300).is_empty());
         assert_eq!(r.part.status, ClipboardStatus::Failed);
         assert!(r.host.events.iter().any(
-            |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("files_send"))
+            |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("permission to send files"))
         ));
         r.host.perms.insert(T1, (all(), all()));
         assert!(matches!(&r.tick(600)[..], [ClipReqK2::NeedFiles { .. }]));
@@ -1941,7 +1951,7 @@ mod tests {
         assert!(r.h.writes().is_empty());
         assert_eq!(r.part.status, ClipboardStatus::Failed);
         assert!(r.host.events.iter().any(
-            |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("files_receive"))
+            |e| matches!(e,EngineEvent::Notice {message,..} if message.contains("permission to receive files"))
         ));
     }
 

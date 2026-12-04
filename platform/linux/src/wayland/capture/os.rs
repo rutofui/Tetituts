@@ -68,7 +68,7 @@ pub(super) struct Link {
 fn gone() -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
-        "wayland::capture: sesi capture sudah berhenti",
+        "wayland::capture: the capture session has stopped",
     )
 }
 
@@ -125,7 +125,7 @@ fn wait_reply(rx: &Receiver<io::Result<()>>, timeout: Duration) -> io::Result<()
         Ok(r) => r,
         Err(RecvTimeoutError::Timeout) => Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "wayland::capture: portal tidak menjawab",
+            "wayland::capture: the portal did not respond",
         )),
         Err(RecvTimeoutError::Disconnected) => Err(gone()),
     }
@@ -223,7 +223,7 @@ pub(super) fn start(events: SyncSender<Captured>) -> io::Result<(Arc<Mutex<Core>
         Err(_) => {
             let _ = portal.join();
             return Err(io::Error::other(
-                "wayland::capture: utas portal berhenti tak terduga",
+                "wayland::capture: the portal thread stopped unexpectedly",
             ));
         }
     };
@@ -297,7 +297,7 @@ fn ei_main(
     let ty = ei::handshake::ContextType::Receiver;
     let resp = match ei_io::handshake(&ctx, ty, HANDSHAKE_TIMEOUT, || false) {
         Ok(Some(r)) => r,
-        Ok(None) => return fail("handshake dihentikan".into()),
+        Ok(None) => return fail("Handshake aborted".into()),
         Err(e) => return fail(e.to_string()),
     };
     let mut conv = EiEventConverter::new(&ctx, resp);
@@ -472,7 +472,7 @@ async fn serve(
     if !caps_ok {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "wayland::capture: compositor tidak memberi Keyboard+Pointer pada InputCapture",
+            "wayland::capture: the compositor did not grant keyboard and pointer access to InputCapture",
         ));
     }
     // Langganan sinyal SEBELUM enable agar tak ada yang terlewat.
@@ -498,7 +498,7 @@ async fn serve(
         Err(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                "wayland::capture: handshake libei tak dijawab compositor",
+                "wayland::capture: the compositor did not respond to the libei handshake",
             ))
         }
     }
@@ -600,7 +600,7 @@ async fn serve(
             | Ev::Closed(false) => {
                 return Err(io::Error::new(
                     io::ErrorKind::BrokenPipe,
-                    "wayland::capture: aliran sinyal portal berakhir",
+                    "wayland::capture: the portal signal stream ended",
                 ));
             }
         }

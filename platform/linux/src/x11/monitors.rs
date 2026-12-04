@@ -93,9 +93,9 @@ mod rr {
     }
 
     pub fn connect() -> io::Result<(RustConnection, Window, String)> {
-        let display = std::env::var("DISPLAY").map_err(|_| err("DISPLAY tidak ada"))?;
+        let display = std::env::var("DISPLAY").map_err(|_| err("DISPLAY is unset"))?;
         let display = crate::x11::local_display(&display)
-            .ok_or_else(|| err("hanya display Unix lokal yang didukung"))?;
+            .ok_or_else(|| err("Only local Unix displays are supported"))?;
         let (conn, screen) = x11rb::connect(Some(&display)).map_err(err)?;
         let root = conn.setup().roots[screen].root;
         Ok((conn, root, display))
@@ -369,7 +369,7 @@ mod tests {
     fn xvfb_monitors_single_1920x1080() {
         assert!(
             std::env::var_os("DISPLAY").is_some(),
-            "DISPLAY tidak ada: tes ini wajib dijalankan di Xvfb"
+            "DISPLAY is unset: tes ini wajib dijalankan di Xvfb"
         );
         let p = Provider::new().unwrap();
         let m = p.monitors().unwrap();
@@ -389,7 +389,7 @@ mod tests {
     fn xvfb_monitors_watch_does_not_panic() {
         assert!(
             std::env::var_os("DISPLAY").is_some(),
-            "DISPLAY tidak ada: tes ini wajib dijalankan di Xvfb"
+            "DISPLAY is unset: tes ini wajib dijalankan di Xvfb"
         );
         let p = Provider::new().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();

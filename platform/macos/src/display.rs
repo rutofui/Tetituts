@@ -50,7 +50,7 @@ pub fn online_displays() -> io::Result<Vec<DisplayId>> {
     let err = unsafe { CGGetOnlineDisplayList(0, std::ptr::null_mut(), &mut count) };
     if err != 0 {
         return Err(io::Error::other(format!(
-            "CGGetOnlineDisplayList gagal (kode {err})"
+            "CGGetOnlineDisplayList failed (code {err})"
         )));
     }
     // Beri ruang lebih bila daftar bertambah di antara dua panggilan.
@@ -61,7 +61,7 @@ pub fn online_displays() -> io::Result<Vec<DisplayId>> {
     let err = unsafe { CGGetOnlineDisplayList(cap as u32, ids.as_mut_ptr(), &mut got) };
     if err != 0 {
         return Err(io::Error::other(format!(
-            "CGGetOnlineDisplayList gagal (kode {err})"
+            "CGGetOnlineDisplayList failed (code {err})"
         )));
     }
     ids.truncate(got as usize);

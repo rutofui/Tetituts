@@ -50,7 +50,7 @@ export async function runUiSelfTest(env) {
     try {
       const r = await fn();
       const fresh = errors.slice(before);
-      if (fresh.length) add(name, false, `galat konsol: ${fresh[0]}`);
+      if (fresh.length) add(name, false, `Console error: ${fresh[0]}`);
       else add(name, r?.ok !== false, r?.detail ?? "");
     } catch (e) {
       add(name, false, e?.stack || e?.message || e);
@@ -62,7 +62,7 @@ export async function runUiSelfTest(env) {
     raw = await ipc.invoke("dev_fixtures"); // sebelum useFake: satu-satunya panggilan nyata
     const ok = !!raw?.state && Object.keys(raw?.events ?? {}).length > 0;
     if (ok) ipc.useFake(fixtures.toFake(raw));
-    return { ok, detail: ok ? `${Object.keys(raw.events).length} event` : "dev_fixtures tidak lengkap" };
+    return { ok, detail: ok ? `${Object.keys(raw.events).length} eventss` : "dev_fixtures is incomplete" };
   });
   if (!raw?.state) return actions;
 
@@ -77,23 +77,23 @@ export async function runUiSelfTest(env) {
   for (const name of names) {
     await step(`mount:${name}`, async () => {
       const ok = !!shell.mounted[name];
-      return { ok, detail: ok ? "" : "panel tidak terpasang" };
+      return { ok, detail: ok ? "" : "panel did not mount" };
     });
   }
   await step("state-snapshot", async () => {
     const ok = JSON.stringify(stateMod.get()) === JSON.stringify(raw.state);
-    return { ok, detail: ok ? "" : "state cangkang berbeda dari fixture app_state" };
+    return { ok, detail: ok ? "" : "shell state differs from the app_state fixture" };
   });
   for (const name of names) {
     await step(`nav:${name}`, async () => {
       doc.querySelector(`[data-nav="${name}"]`).click();
       await tick();
       const shown = [...doc.querySelectorAll("[data-panel]")].filter((s) => !s.hasAttribute("hidden")).map((s) => s.getAttribute("data-panel"));
-      return { ok: shown.length === 1 && shown[0] === name, detail: `terlihat: ${shown.join(",")}` };
+      return { ok: shown.length === 1 && shown[0] === name, detail: `visible: ${shown.join(",")}` };
     });
   }
   for (const [file, channel] of EVENT_MAP) {
-    if (!raw.events[file]) { actions.push({ name: `event:${file}`, status: "skip", detail: "tidak ada di fixture" }); continue; }
+    if (!raw.events[file]) { actions.push({ name: `event:${file}`, status: "skip", detail: "missing from fixture" }); continue; }
     await step(`event:${file}`, async () => {
       ipc.emit(ipc.EVENTS[channel], structuredClone(raw.events[file]));
       await tick();
@@ -101,18 +101,18 @@ export async function runUiSelfTest(env) {
   }
   // pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
   await step("pairing-prompt-from-connect", async () => {
-    if (!raw.events.event_pairing_prompt) return { ok: false, detail: "fixture event_pairing_prompt hilang" };
+    if (!raw.events.event_pairing_prompt) return { ok: false, detail: "event_pairing_prompt fixture is missing" };
     doc.querySelector('[data-nav="connect"]').click();
     ipc.emit(ipc.EVENTS.pairing, structuredClone(raw.events.event_pairing_prompt));
     await tick();
     const devices = doc.querySelector('[data-panel="devices"]');
     const dlg = devices.querySelector('[role="dialog"]');
-    if (devices.hasAttribute("hidden")) return { ok: false, detail: "section Perangkat tidak terlihat" };
-    if (!dlg) return { ok: false, detail: "dialog tidak dirender" };
-    return { ok: !!isFocused(dlg), detail: isFocused(dlg) ? "dialog berfokus" : "dialog tidak berfokus" };
+    if (devices.hasAttribute("hidden")) return { ok: false, detail: "Devices panel is hidden" };
+    if (!dlg) return { ok: false, detail: "dialog did not render" };
+    return { ok: !!isFocused(dlg), detail: isFocused(dlg) ? "dialog has focus" : "dialog lacks focus" };
   });
   await step("unmount", async () => { shell.stop(); });
-  add("console-errors", errors.length === 0, errors.length ? errors.slice(0, 5).join(" | ") : "tidak ada galat konsol");
+  add("console-errors", errors.length === 0, errors.length ? errors.slice(0, 5).join(" | ") : "no console errors");
   return actions;
 }
 
@@ -122,7 +122,7 @@ export function buildReport(actions, errors = []) {
 }
 
 function buildShell(doc, app) {
-  const labels = { devices: "Perangkat", onboarding: "Izin sistem", layout: "Tata letak", transfer: "Berkas", broadcast: "Siaran", connect: "Koneksi", settings: "Pengaturan" };
+  const labels = { devices: "Devices", onboarding: "System permissions", layout: "Layout", transfer: "Files", broadcast: "Broadcast", connect: "Connections", settings: "Settings" };
   const nav = doc.createElement("nav");
   nav.className = "shell-nav";
   const main = doc.createElement("main");
@@ -160,7 +160,7 @@ async function main() {
   try {
     await ipc.invoke("selftest_ui_report", { report });
   } catch (e) {
-    console.error(`selftest_ui_report gagal: ${e?.message ?? e}`); // eslint-disable-line no-console
+    console.error(`selftest_ui_report failed: ${e?.message ?? e}`); // eslint-disable-line no-console
   }
 }
 

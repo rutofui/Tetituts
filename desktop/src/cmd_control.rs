@@ -31,7 +31,7 @@ pub fn broadcast_start(
     mode: BroadcastModeView,
 ) -> Result<(), EngineError> {
     if members.is_empty() || members.len() > MAX_MEMBERS {
-        return Err(invalid(format!("members: harus 1..={MAX_MEMBERS} anggota")));
+        return Err(invalid(format!("Select 1 to {MAX_MEMBERS} members.")));
     }
     done(
         &rt,

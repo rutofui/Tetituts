@@ -103,19 +103,14 @@ fn from_buffer(b: &IBuffer) -> windows::core::Result<Vec<u8>> {
 
 /// Adaptor bawaan yang mendukung BLE dan peran `need_peripheral`; galat jelas bila tidak.
 fn check_adapter(need_peripheral: bool) -> io::Result<()> {
-    let no_adapter = || {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "ble: tidak ada adaptor Bluetooth",
-        )
-    };
+    let no_adapter = || io::Error::new(io::ErrorKind::Unsupported, "No Bluetooth adapter found");
     let a = BluetoothAdapter::GetDefaultAsync()
         .and_then(|op| op.join())
         .map_err(|_| no_adapter())?;
     if !a.IsLowEnergySupported().map_err(win)? {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "ble: adaptor tidak mendukung Bluetooth LE",
+            "The adapter does not support Bluetooth LE",
         ));
     }
     let (ok, role) = if need_peripheral {
@@ -126,7 +121,7 @@ fn check_adapter(need_peripheral: bool) -> io::Result<()> {
     if !ok {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            format!("ble: adaptor tidak mendukung peran {role}"),
+            format!("The adapter does not support the {role} role"),
         ));
     }
     Ok(())
@@ -285,7 +280,9 @@ impl Central {
                 scan.stop();
                 return Err(match code.map(bluetooth_error) {
                     Some(Err(e)) => e,
-                    _ => other("pemindaian tidak dapat dimulai (Bluetooth mati atau izin ditolak)"),
+                    _ => other(
+                        "Scanning could not start (Bluetooth is off or permission was denied)",
+                    ),
                 });
             }
             thread::sleep(Duration::from_millis(50));
@@ -325,7 +322,7 @@ fn find_char(
     if v.Size().map_err(win)? == 0 {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            format!("ble: karakteristik {what} Tetituts tidak ditemukan"),
+            format!("BLE: the Tetituts {what} characteristic was not found"),
         ));
     }
     v.GetAt(0).map_err(win)
@@ -338,7 +335,10 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
             let e = win(e);
             io::Error::new(
                 e.kind(),
-                format!("{e} (perangkat {} belum terlihat?)", format_addr(addr)),
+                format!(
+                    "{e} (device {} may not have been discovered)",
+                    format_addr(addr)
+                ),
             )
         })?;
     let result = (|| {
@@ -354,7 +354,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
         if svcs.Size().map_err(win)? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                "ble: layanan Tetituts tidak ditemukan di perangkat",
+                "The Tetituts service was not found on the device",
             ));
         }
         let svc = svcs.GetAt(0).map_err(win)?;

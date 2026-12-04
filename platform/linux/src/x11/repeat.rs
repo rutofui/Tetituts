@@ -36,7 +36,7 @@ pub(crate) fn timing_from_xkb(delay_ms: u16, interval_ms: u16) -> io::Result<Rep
     if delay_ms == 0 || interval_ms == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "repeat: XKB melaporkan jeda/interval 0",
+            "Key repeat: XKB reported a zero delay or interval",
         ));
     }
     Ok(RepeatTiming {
@@ -54,7 +54,9 @@ pub fn system_timing() -> io::Result<RepeatTiming> {
     let display = std::env::var("DISPLAY")
         .ok()
         .and_then(|d| super::local_display(&d))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "repeat: tanpa DISPLAY lokal"))?;
+        .ok_or_else(|| {
+            io::Error::new(io::ErrorKind::Unsupported, "Key repeat: no local DISPLAY")
+        })?;
     let (connection, _) = x11rb::connect(Some(&display)).map_err(|e| other(&e))?;
     let xkb = connection
         .xkb_use_extension(1, 0)
@@ -64,7 +66,7 @@ pub fn system_timing() -> io::Result<RepeatTiming> {
     if !xkb.supported {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "repeat: tanpa XKB",
+            "Key repeat: XKB is unavailable",
         ));
     }
     let controls = connection

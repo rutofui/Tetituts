@@ -1,101 +1,114 @@
-# GF-PERF: latensi input, pelepasan saat kabel dicabut, dan rute lambat
+# GF-PERF: Input latency, release after cable disconnection, and slow routes
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
-## Tujuan
+## Objective
 
-Mengukur pada dua perangkat nyata di LAN kabel: (1) p95 latensi input ≤ 20 ms tanpa beban; (2) p95 ≤ 40 ms saat file 1 GiB mengalir; (3) semua tuts/tombol milik sesi dilepas ≤ 2 detik saat kabel dicabut; (4) perilaku latensi input di rute lambat saat pesan besar mengalir; (5) latensi input di Wi-Fi dan Tailscale direct (GF-PERF.6). Target adalah target awal dari `BUILDING_PLAN.md` bagian 8 (baris "Respons input" dan "Putus sambungan"). Bukti lokal L-14 (loopback, satu jam monotonik host: p95 ≤ 5 ms tanpa beban, ≤ 10 ms saat 1 GiB) dan L-07 bukan pengganti: tidak ada jaringan, adaptor OS tujuan, atau jam terpisah di dalamnya.
+Measure the following on two physical devices over wired LAN.
 
-## Perangkat dan prasyarat
+1. Input latency p95 ≤ 20 ms under no load.
+2. Input latency p95 ≤ 40 ms during a 1 GiB file transfer.
+3. All session keys and buttons released within 2 seconds of cable disconnection.
+4. Input latency on slow routes while large messages are in flight.
+5. Input latency on Wi-Fi and Tailscale direct (GF-PERF.6).
 
-- 2 perangkat berkabel Ethernet (gigabit), langsung atau lewat satu switch, tanpa Wi-Fi aktif, tanpa VPN/Tailscale pada jalur uji LAN (berlaku untuk GF-PERF.1-.4; GF-PERF.6 sengaja memakai Wi-Fi dan Tailscale direct). Satu pengendali dan satu tujuan; catat OS+versi dan model NIC. OS tidak menaikkan sel grid (lihat "Sel matriks yang ditutup"), tetapi hasil dicatat per pasangan OS.
-- Untuk GF-PERF.5: jalur rute lambat dari GF-TS (Tailscale relay terbukti) dan/atau GF-BLE (BLE tanpa IP). Prasyarat tiap rute mengikuti runbook itu.
-- Untuk GF-PERF.6: satu AP Wi-Fi (kedua perangkat lewat Wi-Fi, Ethernet dicabut; standar Wi-Fi, pita, dan kekuatan sinyal dicatat) dan tailnet dengan jalur direct terbukti (`tailscale ping` melaporkan direct; prasyarat GF-TS).
-- Build ukur: fitur `dev-hooks` (K-9) diperlukan untuk sumber berskrip (`TETITUTS_SOURCE=script`, `TETITUTS_SCRIPT_PATH`), `TETITUTS_LATENCY_LOG`, dan perekam (`TETITUTS_SINK=record`, `TETITUTS_RECORD_PATH`). Build ini bukan build distribusi (GF-DIST); biaya pencatatan ikut terukur dan dicatat. Sumber berskrip mengirim input sintetis ke tujuan: jalankan di area uji tanpa dokumen penting, dan pakai sink `native` (bukan `record`) untuk GF-PERF.2-.3, karena target mengukur sampai adaptor tujuan menyerahkan ke OS; hasil dengan sink `record` dicatat terpisah dan tidak dihitung lulus.
-- Pairing selesai (kode 6 digit). Berkas uji 1 GiB (acak) dan SHA-256 sumbernya.
-- Akses firewall/jaringan untuk menjatuhkan paket diam-diam (GF-PERF.4b): `pfctl`/`iptables`/`New-NetFirewallRule` dengan hak admin di tujuan. Tanpa itu variasi b `terblokir-manusia`.
-- Sumber waktu: lihat "Sumber waktu dan lintas host" di bawah; perlu NTP/PTP atau alat yang setara pada kedua host.
+These are the initial targets from the “Input response” and “Disconnection” rows in Section 8 of `BUILDING_PLAN.md`. L-14 (loopback using one host's monotonic clock, p95 ≤ 5 ms idle and ≤ 10 ms during a 1 GiB transfer) and L-07 provide separate local evidence. The physical test uses a network, the target's OS adapter, and separate host clocks.
 
-## Sumber waktu dan lintas host (baca sebelum mengukur)
+## Devices and prerequisites
 
-Jam dua host berbeda. K-9 (plan) mendefinisikan cap waktu `TETITUTS_LATENCY_LOG` sebagai jam monotonik sistem **per host**: nilainya tidak dapat dikurangkan lintas host, dan satu jam tunggal hanya ada pada pengukuran di satu host (L-14). Konsekuensinya:
+- For GF-PERF.1–.4, connect two devices over Gigabit Ethernet, directly or through a single switch. Disable Wi-Fi and keep VPN and Tailscale traffic off the LAN test route. GF-PERF.6 tests Wi-Fi and Tailscale direct separately. Designate one controller and one target. Record each OS, version, and NIC model. Record the results by operating system pair. GF-PERF covers Table B items.
+- For GF-PERF.5, follow the prerequisites for GF-TS (confirmed Tailscale relay) and/or GF-BLE (BLE without IP).
+- For GF-PERF.6, use one Wi-Fi access point. Connect both devices over Wi-Fi, disconnect Ethernet, and record the Wi-Fi standard, band, and signal strength. For the tailnet test, follow GF-TS and verify a direct route with `tailscale ping`.
+- Build with `dev-hooks` (K-9) to enable the scripted source (`TETITUTS_SOURCE=script` and `TETITUTS_SCRIPT_PATH`), latency logging (`TETITUTS_LATENCY_LOG`), and recording sink (`TETITUTS_SINK=record` and `TETITUTS_RECORD_PATH`). GF-DIST uses the distribution build. Report logging overhead as part of the measurement. The scripted source sends synthetic input to the target. Work in a test area without important documents open. Run GF-PERF.2–.3 with the `native` sink so measurement includes delivery to the target OS. Record `record` sink results separately as supplementary evidence.
+- Complete six-digit pairing. Prepare a random 1 GiB test file and record its source SHA-256.
+- For GF-PERF.4b, you need administrative access to drop packets silently at the target with `pfctl`, `iptables`, or `New-NetFirewallRule`. If access is unavailable, mark variant b `blocked-on-manual-step`.
+- Both hosts need NTP, PTP, or equivalent clock synchronization. Follow the cross-host timing requirements below.
 
-- **Pengukuran satu host (sah apa adanya).** Selisih dua cap pada host yang sama: pelepasan tuts di tujuan (GF-PERF.4), kembali ke mode lokal di pengendali, dan peristiwa lease (`granted`, `expired`, `ended`).
-- **Latensi input lintas host (GF-PERF.2, .3, .5): metode A, diwajibkan untuk lulus.** Pengendali dan tujuan disinkronkan ke satu sumber (PTP, atau NTP dengan satu host/server LAN sebagai acuan bagi yang lain). Galat sinkronisasi ε diukur sebelum dan sesudah tiap sesi (mis. `chronyc tracking`/`sntp -d`/`w32tm /stripchart`, offset dan jitter), dicatat, dan hasil dilaporkan sebagai p95 beserta ε; lulus hanya bila p95 + ε ≤ ambang. Syarat tambahan yang BELUM ada di kode: cap pada log harus berasal dari jam dinding yang disinkronkan, bukan monotonik. Status: menunggu WS-30/WS-40 (pemilik kait engine) menambah cap jam dinding atau titik pencatatan lintas host; sampai ada, GF-PERF.2, .3, dan .5 tidak dapat dinyatakan lulus. Nama kait/flag tidak dikarang di sini.
-- **Metode B, perkiraan pembanding (tidak cukup untuk lulus).** Dekomposisi: waktu lokal pengendali (diterima router sampai frame ditulis ke soket) + satu arah jaringan + waktu lokal tujuan (frame diterima sampai dispatch selesai), dengan satu arah jaringan paling banyak satu RTT aplikasi (`Ping`/`Pong`) per kejadian (batas atas tanpa asumsi simetri; RTT/2 hanya perkiraan bila jalur simetris). Titik pencatatan "frame ditulis ke soket" dan "frame diterima" belum dijanjikan plan; status: menunggu WS-30. Hasil metode B dicatat sebagai pembanding, tidak sebagai bukti lulus.
-- Tidak boleh: mengurangkan cap monotonik dua host, atau menyebut latensi "dari RTT/2" sebagai p95 tanpa label metode dan galatnya.
+## Cross-host timing
 
-## Langkah 0: bangun dan luncurkan
+K-9 defines `TETITUTS_LATENCY_LOG` timestamps from the system monotonic clock on each host. Two devices use separate clocks. The one-host L-14 benchmark uses one clock throughout.
 
-1. Di TIAP perangkat bangun aplikasi desktop di perangkat itu dengan fitur `dev-hooks`: `cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks` (rincian per OS: Langkah 0 runbook OS-nya, yaitu [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), [GF-WL](GF-WL.md); tambahkan `--features dev-hooks`; macOS: bundel lewat `desktop/packaging/install-dev.sh`).
-2. Luncurkan dengan port bawaan (`24832`, `desktop/src/profile.rs:16`) dan variabel kait yang dibutuhkan (`TETITUTS_SINK=native`, `TETITUTS_SOURCE=script` di pengendali, `TETITUTS_LATENCY_LOG=<berkas>`). Cara memberi variabel per OS: macOS lewat `desktop/packaging/run-profile.sh <profil> <port> TETITUTS_SINK=native ...` (bundel diluncurkan LaunchServices); Windows (PowerShell, jendela yang sama): `$env:TETITUTS_SINK='native'; $env:TETITUTS_LATENCY_LOG='C:\gf\lat.log'; desktop\target\debug\tetituts-desktop.exe`; Linux: `TETITUTS_SINK=native TETITUTS_LATENCY_LOG=/tmp/gf-lat.log desktop/target/debug/tetituts-desktop`. Periksa `dev-hooks-active.json` di direktori profil (pid + kait aktif, K-9) di tiap perangkat.
-3. Pastikan adaptor native terpilih: menunggu WS-40; belum ada diagnostik adaptor di plan, jadi nama flag tidak dikarang. Catat apa yang tampil dan hasil gerbang fungsi OS terkait. Bila sink yang aktif ternyata perekam atau adaptor tidak dapat dibuktikan native, tulis "tidak dapat dibuktikan"; GF-PERF.2-.3 tidak lulus.
-4. Catat: OS+versi, NIC, kecepatan tautan (`1000Mb/s full-duplex`), tanpa Wi-Fi aktif, sinkronisasi jam (offset awal ε).
+- **Single-host measurement.** Compute elapsed time from timestamps recorded on the same host. This works for target key release in GF-PERF.4, return to local control on the controller, and lease events (`granted`, `expired`, `ended`).
+- **Method A, required for cross-host input latency passes in GF-PERF.2, .3, and .5.** Synchronize both hosts to a common source, using PTP or NTP with one LAN host or server as the reference. Measure and record offset and jitter before and after each session, for example with `chronyc tracking`, `sntp -d`, or `w32tm /stripchart`. Record the synchronization error ε and report p95 alongside it. A pass requires p95 + ε ≤ the threshold. The log needs synchronized wall-clock timestamps. WS-30/WS-40 must add them or provide equivalent cross-host instrumentation before these tests can pass.
+- **Method B, a comparison estimate.** Add the controller's local elapsed time (router intake to socket write), one-way network time, and the target's local elapsed time (frame receive to dispatch complete). A full application RTT from `Ping`/`Pong` bounds each one-way interval without assuming symmetry. RTT/2 estimates one-way latency only when the route is symmetric. The building plan does not specify logging points for socket write and frame receive. Those points await WS-30. Report Method B separately for comparison.
+- Use synchronized wall-clock measurements for cross-host subtraction. Label any RTT/2 estimate with the method and error.
 
-## Langkah uji
+## Step 0. Build and launch
 
-- **GF-PERF.1 dasar jaringan.** `ping`/RTT aplikasi 100 sampel tanpa beban; catat min/median/p95/maks. Ukur throughput mentah TCP bila alat ada (mis. `iperf3`) sebagai acuan transfer.
-- **GF-PERF.2 p95 tanpa beban.** Fokus pada tujuan. Sumber berskrip mengirim sekurangnya 10.000 event tekan/lepas (jumlah sama dengan L-14) campur gerak mouse. Hitung p95 latensi per kejadian (metode A), catat ε. Periksa `seq` hilang atau ganda (harus nol). Target ≤ 20 ms.
-- **GF-PERF.3 p95 saat 1 GiB.** Mulai pengiriman berkas 1 GiB lewat LAN (jalur `both/file_transfer`) dan, selama transfer berjalan, ulangi aliran event GF-PERF.2. Target p95 ≤ 40 ms. Setelah selesai: SHA-256 sumber = tujuan; catat durasi dan laju transfer; periksa nol `seq` hilang atau ganda dan nol `expired`.
-- **GF-PERF.4 pelepasan saat kabel dicabut.** Satu host sebagai pengukur waktu per percobaan (jam tunggal): rujukan awal = waktu tautan turun yang tercatat OS di host yang kabelnya dicabut (`log stream --predicate 'subsystem == "com.apple.network"'`/`journalctl -k`/Peristiwa Windows, tulis perintah yang dipakai), lalu waktu pelepasan di host yang sama. Tahan Ctrl dan satu tombol mouse di fokus tujuan:
-  a. cabut kabel TUJUAN: ukur di tujuan, dari tautan turun sampai semua tuts/tombol milik sesi dilepas (peristiwa pelepasan pada log lease/perekam; K-9);
-  b. jatuhkan paket diam-diam di tujuan tanpa menutup TCP (aturan firewall DROP masuk dan keluar), rujukan awal = waktu aturan diterapkan di tujuan, ukur sampai pelepasan;
-  b1. penghentian paket SATU arah (plan asal bagian 8): DROP hanya paket MASUK ke tujuan dari pengendali (tujuan masih dapat mengirim), lalu terpisah DROP hanya paket KELUAR dari tujuan ke pengendali; rujukan awal = waktu aturan diterapkan; ukur pelepasan di tujuan DAN kembali lokal di pengendali (masing-masing di host-nya sendiri);
-  c. cabut kabel PENGENDALI: ukur di pengendali, dari tautan turun sampai kembali ke mode lokal (log capture/fokus, K-9; ≤ 2 detik, tenggat lease lokal pengendali, D-05 butir 1);
-  Catatan sink: pelepasan terlihat di log hanya lewat perekam (`TETITUTS_SINK=record`, event lepas tercatat dengan `seq` dan cap waktu); lakukan varian a-b dengan sink record dan ulangi sekali dengan sink native sambil memeriksa visual (tuts/tombol tidak tertahan di OS), dan catat sink tiap percobaan.
-  d. pada tiap a-c (termasuk b1), setelah kabel dipasang atau aturan dicabut: input lama tidak boleh dieksekusi (nol klik/ketikan sesudah lease mati) dan peer kembali online tanpa pairing ulang.
-  Ulangi tiap variasi minimal 10 kali (usulan runbook; ubah bila pemilik produk menetapkan lain). Catatan batas bukti: rujukan awal adalah saat tautan turun, bukan "pertukaran terakhir yang dapat memperbarui masa kendali" (BUILDING_PLAN.md bagian 8); selisihnya paling banyak satu heartbeat (200 ms, `LEASE_FAST_DEFAULT`, `src/proto.rs:1099-1103`) di rute cepat. Karena itu lulus bila nilai terukur + 200 ms ≤ 2 detik; angka mentah dan angka tambahan dicatat terpisah. Aturan ini sama dengan AP ([README.md](README.md), "Aturan ukur pelepasan") yang dipakai semua runbook lain; bedanya hanya di sini waktu diambil dari log (build `dev-hooks`), di runbook lain dari rekaman.
-- **GF-PERF.5 rute lambat saat pesan besar mengalir.** Jalankan pada Tailscale relay (GF-TS, jalur relay terbukti) dan pada BLE (GF-BLE), masing-masing terpisah. Parameter rute lambat: lease 1500 ms, heartbeat 400 ms, tenggat grant 1500 ms (`src/proto.rs:1105-1109`); `Part` 2 KiB (`src/proto.rs:38`); buffer kirim TCP kendali 8 KiB (`src/link.rs:221`, dipasang lewat `MuxConfig::for_route`, `src/link.rs:260-278`); batas berkas 5 MiB (`src/proto.rs:1077`). Ketentuan: (a) aliran event input GF-PERF.2 (metode A) saat ClipData ~1 MiB dikirim berulang; (b) saat berkas ~5 MiB (dan TransferOffer ≤ 2 MiB bila fitur menyajikannya) dikirim; (c) tanpa beban sebagai pembanding. Catat: p95/maks latensi input per kondisi, jumlah `expired`, laju efektif ClipData/berkas (KiB/s). Rujukan hitungan (papan, ERATA R-3): buffer kirim 8 KiB memberi muatan efektif sekitar 4-6 KiB per RTT di Linux dan pada RTT 250-300 ms ClipData/TransferOffer lewat relay bisa turun hingga ≤ 20 KiB/s. Angka terukur menjadi angka akhir yang ditetapkan GF-PERF; bila laju tidak dapat diterima, catat sebagai masukan keputusan (mis. `TCP_NOTSENT_LOWAT`, D-04), bukan diubah di runbook ini.
-  Ambang latensi input untuk rute lambat belum ditetapkan di plan (plan hanya menyatakan "batas latensi nyata pada rute lambat baru terbukti di GF-PERF"). Pemilik produk menetapkan dan menulis ambangnya di lembar hasil sebelum run; tanpa ambang tertulis X-PERF-SLOW-ROUTE tidak dapat dinyatakan lulus. Syarat tanpa ambang yang berlaku tetap: nol `expired` selama pesan besar mengalir, dan input tetap sampai tanpa hilang atau ganda.
-- **GF-PERF.6 Wi-Fi dan Tailscale direct.** Ulangi GF-PERF.2 (tanpa beban) dan GF-PERF.3 (saat berkas mengalir; di Wi-Fi 1 GiB, di Tailscale direct 1 GiB) dengan metode A dan ε tercatat, pada dua jalur terpisah: (a) kedua perangkat lewat Wi-Fi pada satu AP; (b) Tailscale direct antara dua jaringan fisik (jalur direct dibuktikan `tailscale ping` sebelum dan sesudah). Catat RTT (GF-PERF.1) di tiap jalur. Plan menetapkan ambang hanya untuk LAN kabel; pemilik produk menetapkan dan menulis ambang p95 Wi-Fi dan Tailscale direct di lembar hasil sebelum run. Tanpa ambang tertulis, GF-PERF.6 hanya mencatat angka dan tidak dapat dinyatakan lulus. Syarat yang berlaku tanpa ambang: nol `seq` hilang/ganda dan nol `expired`.
+1. Build the desktop app separately on each test device with `cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks`. Follow each platform runbook's Step 0 and add `--features dev-hooks`. On macOS, bundle the app with `desktop/packaging/install-dev.sh`. [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), [GF-WL](GF-WL.md)
+2. Launch on the default port (`24832`, `desktop/src/profile.rs:16`). Set `TETITUTS_SINK=native`, use `TETITUTS_SOURCE=script` on the controller, and set `TETITUTS_LATENCY_LOG` to the log file path. On macOS, use `desktop/packaging/run-profile.sh <profile> <port> TETITUTS_SINK=native ...` to launch the bundle through LaunchServices. On Windows, use the same PowerShell window for `$env:TETITUTS_SINK='native'; $env:TETITUTS_LATENCY_LOG='C:\gf\lat.log'; desktop\target\debug\tetituts-desktop.exe`. On Linux, use `TETITUTS_SINK=native TETITUTS_LATENCY_LOG=/tmp/gf-lat.log desktop/target/debug/tetituts-desktop`. On each device, check `dev-hooks-active.json` in the profile directory for the PID and active hooks (K-9).
+3. Verify that the native adapter is selected. Record what the app reports and the results of the relevant OS functional gate. Adapter diagnostics are pending under WS-40. If the recording sink is active or you cannot verify the native adapter, record “unverified” and leave GF-PERF.2–.3 pending.
+4. Record the OS and version, NIC, link speed (`1000Mb/s full-duplex`), whether Wi-Fi is disabled, and the initial clock offset ε.
 
-## Nilai yang dicatat
+## Test steps
 
-| Nilai | Satuan/format | Langkah |
+- **GF-PERF.1. Network baseline.** Collect 100 idle `ping` or application RTT samples and report min, median, p95, and max. Measure raw TCP throughput if a tool such as `iperf3` is available.
+- **GF-PERF.2. Idle p95.** Focus on the target. Send at least 10,000 scripted key press and release events interleaved with mouse motion, matching the event count in L-14. Calculate p95 per-event latency using Method A and record ε. Check that no `seq` values are missing or duplicated. The target is ≤ 20 ms.
+- **GF-PERF.3. p95 during a 1 GiB transfer.** Start a 1 GiB transfer over LAN using `both/file_transfer`. Repeat the GF-PERF.2 input stream while the transfer runs. Require p95 ≤ 40 ms. When the transfer completes, compare the source and destination SHA-256, record duration and throughput, and verify that no `seq` values are missing or duplicated and there were zero `expired` events.
+- **GF-PERF.4. Input release after disconnection.** Measure each interval on a single host. For a cable disconnection, use the OS link-down event on the disconnected host as the starting timestamp. Use `log stream --predicate 'subsystem == "com.apple.network"'`, `journalctl -k`, or Windows events. Record the command used and measure release on that same host. Hold Ctrl and one mouse button while the target has focus.
+  - **a. Target cable disconnection.** Measure from target link-down to release of all session keys and buttons on the target, using release events in the lease log or recorder (K-9).
+  - **b. Silent bidirectional drop.** Configure the target firewall to drop incoming and outgoing packets without closing TCP. Measure from applying the rules on the target until input release.
+  - **b1. Silent one-way drop.** First drop only packets arriving at the target from the controller. The target can still send. Run a separate trial dropping only outgoing packets from the target to the controller. The reference time is rule application. Measure release at the target and return to local control at the controller, using the respective host clock for each measurement (building plan Section 8).
+  - **c. Controller cable disconnection.** Measure from link-down at the controller to its return to local mode. Use capture and focus logs (K-9), with a 2-second limit from the local controller lease deadline (D-05 item 1).
+  - **Recording sink.** Only the recording sink logs release events with `seq` and timestamps (`TETITUTS_SINK=record`). Run variants a and b with that sink, then repeat once with the native sink and confirm visually that no keys or mouse buttons remain held in the OS. Record the sink for each trial.
+  - **d. Recovery.** After reconnecting the cable or removing the firewall rule in each a–c trial, including b1, verify that no stale clicks or keystrokes execute after the lease ends. The peer must come online without pairing again.
+
+  Run each variant at least 10 times, unless the product owner sets a different count. The link-down event follows the last exchange that could renew the lease by at most one heartbeat under the criterion in Section 8 of `BUILDING_PLAN.md`. Use 200 ms for a fast route (`LEASE_FAST_DEFAULT`, `src/proto.rs:1099-1103`). A trial passes when measured time + 200 ms ≤ 2 seconds. Record raw and adjusted times separately. GF-PERF uses logs from the `dev-hooks` build, and other runbooks use video for the same AP method. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- **GF-PERF.5. Slow routes carrying large messages.** Run Tailscale relay and BLE as separate tests. Verify the relay using GF-TS and BLE using GF-BLE. The slow route parameters are a 1,500 ms lease, 400 ms heartbeat, and 1,500 ms grant deadline (`src/proto.rs:1105-1109`), 2 KiB `Part` size (`src/proto.rs:38`), 8 KiB TCP control send buffer (`src/link.rs:221` through `MuxConfig::for_route`, `src/link.rs:260-278`), and 5 MiB file limit (`src/proto.rs:1077`). Use the GF-PERF.2 input stream and Method A (a) while sending repeated ~1 MiB ClipData messages, (b) while sending a ~5 MiB file and, if the feature produces one, a TransferOffer ≤ 2 MiB, and (c) while idle for comparison. Record input latency p95 and max, `expired` count, and effective ClipData and file throughput in KiB/s for each condition.
+
+  Under R-3 of the design errata, an 8 KiB send buffer yields roughly 4–6 KiB of effective payload per RTT on Linux. At 250–300 ms RTT, ClipData and TransferOffer throughput through a relay can fall to ≤ 20 KiB/s. Use measured figures as the final GF-PERF results. Report unacceptable throughput as evidence for a design decision such as `TCP_NOTSENT_LOWAT` in D-04.
+
+  The product owner must record the slow-route latency threshold on the results sheet before the run. The building plan defers measured slow-route latency to GF-PERF. X-PERF-SLOW-ROUTE requires the written threshold to pass. In every run, require zero `expired` events while large messages are in flight and input delivery without missing or duplicated events.
+- **GF-PERF.6. Wi-Fi and Tailscale direct.** Repeat the idle GF-PERF.2 test and 1 GiB GF-PERF.3 test using Method A. Record ε and the GF-PERF.1 RTT for each separate route. For Wi-Fi, connect both devices to one access point. For Tailscale direct, use two physical networks and verify the direct route with `tailscale ping` before and after. The plan gives thresholds only for wired LAN. The product owner must write the Wi-Fi and Tailscale direct p95 thresholds on the results sheet before the run. Without thresholds, record the measurements and leave GF-PERF.6 pending. In every run, check for zero missing or duplicate `seq` values and zero `expired` events.
+
+## Measurements to record
+
+| Measurement | Units or format | Step |
 |---|---|---|
-| OS+versi, NIC, kecepatan tautan, build (dev-hooks), sink aktif | teks | 0 |
-| Metode waktu (A/B), sumber sinkronisasi, ε sebelum dan sesudah | teks, ms | semua |
-| RTT LAN: min/median/p95/maks; throughput mentah | ms; Mbit/s | GF-PERF.1 |
-| p95 dan maks latensi input tanpa beban; jumlah event; seq hilang/ganda | ms; bilangan | GF-PERF.2 |
-| p95 dan maks latensi input saat 1 GiB; laju transfer; SHA-256 cocok | ms; MB/s; ya/tidak | GF-PERF.3 |
-| Waktu pelepasan per percobaan (varian a, b, b1), kembali lokal (b1, c); jumlah percobaan; maksimum | ms | GF-PERF.4 |
-| Input lama dieksekusi setelah lease mati | bilangan | GF-PERF.4d |
-| Rute lambat: p95/maks latensi per kondisi; `expired`; laju efektif; ambang yang ditetapkan | ms; bilangan; KiB/s | GF-PERF.5 |
-| Wi-Fi dan Tailscale direct: RTT, p95 + ε tanpa beban dan saat berkas; ambang yang ditetapkan; standar/pita Wi-Fi | ms; teks | GF-PERF.6 |
+| OS and version, NIC, link speed, `dev-hooks` build, active sink | Text | 0 |
+| Timing method (A or B), synchronization source, ε before and after | Text and ms | All |
+| LAN RTT min, median, p95, max, and raw throughput | ms and Mbit/s | GF-PERF.1 |
+| Idle p95 and maximum input latency, event count, missing or duplicate sequence numbers | ms and count | GF-PERF.2 |
+| Input latency p95 and max during 1 GiB transfer, transfer throughput, and SHA-256 match | ms, MB/s, yes/no | GF-PERF.3 |
+| Input release times by trial (a, b, b1), return to local control (b1, c), trial count, and maximum | ms and count | GF-PERF.4 |
+| Stale input applied after the lease ended | Count | GF-PERF.4d |
+| Slow routes: latency p95 and max by condition, `expired` count, throughput, and agreed threshold | ms, count, KiB/s | GF-PERF.5 |
+| Wi-Fi and Tailscale direct: RTT, p95 + ε idle and during file transfer, thresholds, Wi-Fi standard and band | ms and text | GF-PERF.6 |
 
-## Kriteria lulus
+## Pass criteria
 
-1. X-PERF-P95-LAN: p95 + ε ≤ 20 ms (GF-PERF.2) dengan metode A, sink native terbukti, nol `seq` hilang/ganda, ≥ 10.000 event.
-2. X-PERF-P95-1GIB: p95 + ε ≤ 40 ms (GF-PERF.3), hash berkas cocok, nol `expired`.
-3. X-PERF-RELEASE-CABLE: tiap percobaan GF-PERF.4a, b, b1 (kedua arah), dan c: nilai terukur + 200 ms ≤ 2 detik, pada semua percobaan (bukan rata-rata); nol input lama dieksekusi.
-4. X-PERF-SLOW-ROUTE: ambang tertulis ada dan terpenuhi pada metode A; nol `expired`; nol input hilang/ganda; angka laju efektif tercatat.
-5. X-PERF-WIFI-TS (GF-PERF.6, Wi-Fi satu AP dan Tailscale direct): ambang p95 tertulis pemilik produk ada sebelum run dan p95 + ε ≤ ambang pada kedua jalur dengan metode A; jalur direct terbukti `tailscale ping` sebelum dan sesudah; nol `seq` hilang/ganda; nol `expired`; hash berkas cocok saat berkas mengalir. Tanpa ambang tertulis X-PERF-WIFI-TS tidak dapat dinyatakan lulus.
-Tes otomatis atau L-14/L-07 tidak dihitung.
+1. X-PERF-P95-LAN (GF-PERF.2) requires p95 + ε ≤ 20 ms under Method A, a confirmed native sink, zero missing or duplicate `seq` values, and at least 10,000 events.
+2. X-PERF-P95-1GIB (GF-PERF.3) requires p95 + ε ≤ 40 ms, matching file hashes, and zero `expired` events.
+3. X-PERF-RELEASE-CABLE requires measured time + 200 ms ≤ 2 seconds in every GF-PERF.4a, b, b1 (both directions), and c trial, and zero stale input events.
+4. X-PERF-SLOW-ROUTE requires a written threshold met under Method A, zero `expired` events, zero missing or duplicate input events, and a recorded effective throughput.
+5. X-PERF-WIFI-TS (GF-PERF.6) requires a product-owner p95 threshold recorded before the run and p95 + ε within the applicable threshold on both routes under Method A. `tailscale ping` must confirm a direct route before and after the run. Require zero missing or duplicate `seq` values, zero `expired` events, and matching file hashes after the transfer. X-PERF-WIFI-TS cannot pass without written thresholds.
 
-## Sel matriks yang ditutup
+This gate requires the physical runs above. Automated tests and L-14/L-07 provide separate evidence.
 
-Tidak ada sel grid yang ditutup gerbang ini (GF-PERF tidak menutup `os/role/feature/route` mana pun). Butir Tabel B: X-PERF-P95-LAN (GF-PERF.2), X-PERF-P95-1GIB (GF-PERF.3), X-PERF-RELEASE-CABLE (GF-PERF.4), X-PERF-SLOW-ROUTE (GF-PERF.5), X-PERF-WIFI-TS (GF-PERF.6). Rujuk `docs/matriks-kemampuan.md`.
+## Matrix cells covered
 
-## Bila gagal
+GF-PERF covers these Table B items and no `os/role/feature/route` grid cells: X-PERF-P95-LAN (GF-PERF.2), X-PERF-P95-1GIB (GF-PERF.3), X-PERF-RELEASE-CABLE (GF-PERF.4), X-PERF-SLOW-ROUTE (GF-PERF.5), and X-PERF-WIFI-TS (GF-PERF.6). [Capability matrix](../matriks-kemampuan.md)
 
-Catat percobaan yang gagal dengan nilai mentah, log, versi, dan ε; butir terkait `gagal` (tanpa klaim parsial). Jangan menyetel ulang target atau menghapus percobaan lambat; bila pengukuran tidak sah karena metode waktu belum tersedia, status `belum dikerjakan` atau `terblokir-manusia` sesuai penyebab, bukan `lulus`. Target adalah "target awal": mengubah ambang adalah keputusan pemilik produk dan harus tertulis sebelum run berikutnya.
+## If a test fails
 
-## Lembar hasil
+Record the failed trials with raw data, logs, versions, and ε. Mark the relevant item `failed`. Retain slow trials and the original targets. If the timing method is unavailable and the measurement is invalid, mark the item `not-implemented` or `blocked-on-manual-step`, as applicable. The product owner must document any change to these initial thresholds before the next run.
+
+## Results sheet
 
 ```
-Tanggal:                Commit:               Penguji:
-Pengendali: OS+versi:      NIC/tautan:          Tujuan: OS+versi:      NIC/tautan:
-Build (dev-hooks):        Sink aktif (native/record):      Adaptor (bukti atau "tidak dapat dibuktikan"):
-Metode waktu: A | B     Sumber sinkronisasi:      epsilon awal=  ms  akhir=  ms
-GF-PERF.1 : RTT min/med/p95/maks=          throughput=
-GF-PERF.2 : event=    p95=  ms   maks=  ms   seq hilang/ganda=      -> X-PERF-P95-LAN:
-GF-PERF.3 : p95=  ms   maks=  ms   laju=  MB/s  SHA cocok?  expired=   -> X-PERF-P95-1GIB:
-GF-PERF.4 : (a) n=  maks=  ms   (b) n=  maks=  ms   (b1 masuk) n=  maks=  ms   (b1 keluar) n=  maks=  ms   (c) n=  maks=  ms   input lama=
-            perintah rujukan awal:                -> X-PERF-RELEASE-CABLE:
-GF-PERF.5 : rute= Tailscale relay | BLE    RTT=
-            ambang input ditetapkan pemilik (ms):           
-            tanpa beban p95=   ClipData p95=   berkas p95=   expired=   laju=  KiB/s   -> X-PERF-SLOW-ROUTE:
-GF-PERF.6 : ambang Wi-Fi=  ms  ambang TS direct=  ms (ditetapkan pemilik sebelum run)   -> X-PERF-WIFI-TS:
-            Wi-Fi: RTT=   p95+eps tanpa beban=   saat berkas=   seq hilang/ganda=   expired=
-            TS direct (tailscale ping direct?): RTT=   p95+eps tanpa beban=   saat berkas=   seq hilang/ganda=   expired=
+Date:                   Commit:               Tester:
+Controller: OS/version:      NIC/link:          Target: OS/version:      NIC/link:
+Build (dev-hooks):        Active sink (native/record):      Adapter (evidence or "unverified"):
+Timing method: A | B     Synchronization source:      initial epsilon=  ms  final epsilon=  ms
+GF-PERF.1 : RTT min/median/p95/max=          throughput=
+GF-PERF.2 : event=    p95=  ms   max=  ms   missing/duplicate sequence numbers=      -> X-PERF-P95-LAN:
+GF-PERF.3 : p95=  ms   max=  ms   throughput=  MB/s  SHA match?  expired=   -> X-PERF-P95-1GIB:
+GF-PERF.4 : (a) n=  max=  ms   (b) n=  max=  ms   (b1 incoming) n=  max=  ms   (b1 outgoing) n=  max=  ms   (c) n=  max=  ms   stale input=
+            initial reference command:                -> X-PERF-RELEASE-CABLE:
+GF-PERF.5 : route= Tailscale relay | BLE    RTT=
+            input latency threshold set by the owner (ms):
+            idle p95=   ClipData p95=   file transfer p95=   expired=   throughput=  KiB/s   -> X-PERF-SLOW-ROUTE:
+GF-PERF.6 : Wi-Fi threshold=  ms  direct Tailscale threshold=  ms (set by the owner before the run)   -> X-PERF-WIFI-TS:
+            Wi-Fi: RTT=   idle p95+eps=   during file transfer=   missing/duplicate sequence numbers=   expired=
+            Tailscale direct (did tailscale ping show a direct connection?): RTT=   idle p95+eps=   during file transfer=   missing/duplicate sequence numbers=   expired=
 ```

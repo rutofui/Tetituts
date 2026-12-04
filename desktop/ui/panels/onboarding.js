@@ -2,24 +2,24 @@
 import { localOs } from "../lib/support.js";
 
 const PERMS = [
-  ["post_events", "Kontrol mouse dan keyboard", "Meneruskan gerakan mouse dan ketikan dari perangkat lain ke komputer ini."],
-  ["listen_events", "Pemantauan input", "Membaca gerakan mouse dan ketikan Anda untuk mengendalikan perangkat lain."],
-  ["accessibility", "Aksesibilitas", "Memberi Tetituts akses ke kontrol aplikasi lain di macOS."],
-  ["local_network", "Jaringan lokal", "Menemukan dan menghubungkan komputer di jaringan yang sama."],
-  ["bluetooth", "Bluetooth", "Menemukan perangkat terdekat lewat Bluetooth."],
-  ["pasteboard", "Papan klip", "Menyinkronkan salinan teks dan berkas antarperangkat."],
+  ["post_events", "Mouse and keyboard control", "Lets other devices use their mouse and keyboard on this computer."],
+  ["listen_events", "Input Monitoring", "Reads your mouse and keyboard input to control other devices."],
+  ["accessibility", "Accessibility", "Lets Tetituts control other apps on macOS."],
+  ["local_network", "Local Network", "Finds and connects to computers on the same network."],
+  ["bluetooth", "Bluetooth", "Finds nearby devices over Bluetooth."],
+  ["pasteboard", "Clipboard", "Syncs copied text and files between devices."],
 ];
 const SETTINGS_ONLY = new Set(["local_network", "bluetooth", "pasteboard"]);
 const REQUIRED_MAC_INPUT = ["accessibility", "listen_events", "post_events"];
 const LABEL = {
-  granted: "Diizinkan",
-  denied: "Belum diizinkan",
-  not_determined: "Belum ditanyakan",
-  not_applicable: "Tidak berlaku di sistem ini",
-  unknown: "Tidak diketahui",
+  granted: "Granted",
+  denied: "Permission needed",
+  not_determined: "Not requested",
+  not_applicable: "Not applicable on this system",
+  unknown: "Unknown",
 };
 
-const BTN = { denied: "Izinkan", not_determined: "Minta izin" };
+const BTN = { denied: "Allow", not_determined: "Request permission" };
 const POLL_MS = 2500;
 
 export function mount(root, ctx) {
@@ -44,22 +44,22 @@ export function mount(root, ctx) {
     return e;
   };
 
-  const heading = el("h2", {}, "Izin sistem");
+  const heading = el("h2", {}, "System permissions");
   const summary = el("p", { "data-role": "summary", "aria-live": "polite" });
   const message = el("p", { role: "status", "aria-live": "polite", "data-role": "message" });
   const guide = el("section", { class: "onb-macos-guide", "data-macos-guide": true, hidden: true });
   const network = el("section", { class: "onb-network", "aria-labelledby": "onb-network-title", hidden: true });
   const networkTitle = el("h3", { id: "onb-network-title" });
   const networkDesc = el("p", { "data-role": "network-instruction" });
-  const networkSettings = el("button", { type: "button", "data-action": "network-settings" }, "Buka pengaturan Jaringan Lokal");
-  const networkDevices = el("button", { type: "button", "data-action": "network-devices" }, "Lihat perangkat di Koneksi");
+  const networkSettings = el("button", { type: "button", "data-action": "network-settings" }, "Open Local Network settings");
+  const networkDevices = el("button", { type: "button", "data-action": "network-devices" }, "View devices in Connections");
   const networkActions = el("div", { class: "onb-macos-actions" });
   networkActions.append(networkSettings, networkDevices);
   const networkHelp = el("details", { class: "onb-macos-help" });
   networkHelp.append(
-    el("summary", {}, "Tetituts belum muncul di daftar?"),
-    el("p", {}, "Buka Tetituts di kedua komputer dan sambungkan keduanya ke Wi-Fi atau jaringan kabel yang sama. Di Koneksi, Anda juga bisa memasukkan alamat IP komputer tujuan lalu memilih Periksa koneksi. Jika macOS meminta akses jaringan lokal, pilih Izinkan."),
-    el("p", {}, "Jika ada tombol + di pengaturan Jaringan Lokal, Anda juga bisa memilih Tetituts dari folder Aplikasi."),
+    el("summary", {}, "Tetituts missing from the list?"),
+    el("p", {}, "Open Tetituts on both computers and connect them to the same Wi-Fi or wired network. In Connections, you can also enter the target computer’s IP address and select Check connection. If macOS asks for local network access, choose Allow."),
+    el("p", {}, "If the Local Network settings show a + button, use it to select Tetituts from the Applications folder."),
   );
   let openedNetworkSettings = false;
   const networkMessage = el("p", { role: "status", "data-role": "network-message" });
@@ -72,18 +72,18 @@ export function mount(root, ctx) {
       networkMessage.textContent = "";
       renderNetwork();
     } catch {
-      if (!dead) networkMessage.textContent = "Buka Pengaturan Sistem → Privasi & Keamanan → Jaringan Lokal secara manual, lalu aktifkan Tetituts.";
+      if (!dead) networkMessage.textContent = "Open System Settings → Privacy & Security → Local Network and turn on Tetituts.";
     }
   });
   networkDevices.addEventListener("click", () => ctx.show("connect"));
   const otherTitle = el("div", { class: "onb-actions onb-other", hidden: true });
-  otherTitle.append(el("h3", {}, "Izin lainnya"));
+  otherTitle.append(el("h3", {}, "Other permissions"));
   const list = el("ul", { class: "onb-list", "data-role": "list" });
   const actions = el("div", { class: "onb-actions" });
-  const recheckBtn = el("button", { type: "button", "data-action": "recheck" }, "Periksa ulang");
+  const recheckBtn = el("button", { type: "button", "data-action": "recheck" }, "Recheck");
   actions.append(heading);
   if (isMac) {
-    recheckBtn.textContent = "Periksa ulang izin lainnya";
+    recheckBtn.textContent = "Recheck other permissions";
     otherTitle.append(recheckBtn);
   } else {
     actions.append(recheckBtn);
@@ -105,13 +105,13 @@ export function mount(root, ctx) {
 
   function fail(e) {
     if (dead) return;
-    message.textContent = (e && typeof e.message === "string" && e.message) || "Terjadi kesalahan.";
+    message.textContent = (e && typeof e.message === "string" && e.message) || "Something went wrong.";
   }
 
   function request(k, name) {
     message.textContent = "";
     call("os_permissions_request", { which: k }).then(
-      () => { if (!dead) message.textContent = `Permintaan izin ${name} dikirim.`; },
+      () => { if (!dead) message.textContent = `Requested permission for ${name}.`; },
       fail,
     );
   }
@@ -170,30 +170,30 @@ export function mount(root, ctx) {
     const help = el("details", { class: "onb-macos-help", "data-role": "macos-help" });
     if (helpOpen) help.setAttribute("open", "");
     help.append(
-      el("summary", {}, "Mouse atau keyboard belum bisa dikendalikan?"),
-      el("p", {}, "Di Pengaturan Sistem → Privasi & Keamanan, aktifkan Tetituts di Aksesibilitas dan Pemantauan Input. Jika Tetituts belum tercantum di salah satu daftar ini, gunakan tombol + untuk menambahkannya dari folder Aplikasi."),
-      el("p", {}, "Jika kontrol masih belum bekerja setelah izin input diubah, mulai ulang Tetituts."),
+      el("summary", {}, "Mouse or keyboard control isn’t working?"),
+      el("p", {}, "In System Settings → Privacy & Security, turn on Tetituts under Accessibility and Input Monitoring. If Tetituts is missing from either list, use the + button to add it from the Applications folder."),
+      el("p", {}, "If control still fails after you change input permissions, restart Tetituts."),
     );
     const inputActions = el("div", { class: "onb-macos-actions" });
     if (accMissing) {
-      const b = el("button", { type: "button", "data-action": "guide-accessibility" }, "Buka Aksesibilitas");
-      b.addEventListener("click", () => request(isMissing(stateOf("accessibility")) ? "accessibility" : "post_events", "Aksesibilitas"));
+      const b = el("button", { type: "button", "data-action": "guide-accessibility" }, "Open Accessibility");
+      b.addEventListener("click", () => request(isMissing(stateOf("accessibility")) ? "accessibility" : "post_events", "Accessibility"));
       inputActions.append(b);
     }
     if (listenMissing) {
-      const b = el("button", { type: "button", "data-action": "guide-listen" }, "Buka Pemantauan Input");
-      b.addEventListener("click", () => request("listen_events", "Pemantauan input"));
+      const b = el("button", { type: "button", "data-action": "guide-listen" }, "Open Input Monitoring");
+      b.addEventListener("click", () => request("listen_events", "Input Monitoring"));
       inputActions.append(b);
     }
-    const revealBtn = el("button", { type: "button", "data-action": "reveal-app" }, "Tampilkan aplikasi di Finder");
+    const revealBtn = el("button", { type: "button", "data-action": "reveal-app" }, "Show app in Finder");
     revealBtn.addEventListener("click", () => {
       message.textContent = "";
       call("app_reveal_location").then(
-        (p) => { if (!dead) message.textContent = p ? `Lokasi aplikasi dibuka: ${p}` : "Lokasi aplikasi dibuka."; },
+        (p) => { if (!dead) message.textContent = p ? `Opened app location: ${p}` : "Opened the app location."; },
         fail,
       );
     });
-    const relaunchBtn = el("button", { type: "button", "data-action": "relaunch-app" }, "Mulai ulang aplikasi");
+    const relaunchBtn = el("button", { type: "button", "data-action": "relaunch-app" }, "Restart app");
     relaunchBtn.addEventListener("click", () => {
       message.textContent = "";
       call("app_relaunch").then(() => {}, fail);
@@ -202,7 +202,7 @@ export function mount(root, ctx) {
     helpActions.append(revealBtn, relaunchBtn);
     help.append(helpActions);
     guide.replaceChildren();
-    if (accMissing || listenMissing) guide.append(el("h3", {}, "Aktifkan izin untuk mouse dan keyboard"), inputActions);
+    if (accMissing || listenMissing) guide.append(el("h3", {}, "Enable mouse and keyboard permissions"), inputActions);
     guide.append(help);
   }
 
@@ -213,12 +213,12 @@ export function mount(root, ctx) {
     if (network.hidden) return;
     const detected = lanVisible && status !== "denied";
     const ready = detected || status === "granted";
-    if (detected) networkTitle.textContent = "Perangkat ditemukan di jaringan lokal";
-    else if (ready) networkTitle.textContent = "Akses jaringan lokal diizinkan";
-    else networkTitle.textContent = "Hubungkan lewat jaringan lokal";
-    if (ready) networkDesc.textContent = "Buka Koneksi untuk melihat komputer yang tersedia dan memilih perangkat tujuan.";
-    else if (openedNetworkSettings) networkDesc.textContent = "Di Privasi & Keamanan → Jaringan Lokal, aktifkan Tetituts. Kemudian pilih Lihat perangkat di Koneksi untuk menemukan komputer tujuan.";
-    else networkDesc.textContent = "Di pengaturan Jaringan Lokal, aktifkan sakelar Tetituts. Jika sudah aktif, pilih Lihat perangkat di Koneksi.";
+    if (detected) networkTitle.textContent = "Devices found on the local network";
+    else if (ready) networkTitle.textContent = "Local network access granted";
+    else networkTitle.textContent = "Connect over the local network";
+    if (ready) networkDesc.textContent = "Open Connections to see available computers and choose a target device.";
+    else if (openedNetworkSettings) networkDesc.textContent = "In Privacy & Security → Local Network, turn on Tetituts. Then select “View devices in Connections” to find the target computer.";
+    else networkDesc.textContent = "Turn on Tetituts in Local Network settings. If it’s already on, select “View devices in Connections”.";
     networkSettings.hidden = ready;
     networkHelp.hidden = ready;
     networkMessage.hidden = ready;
@@ -229,7 +229,7 @@ export function mount(root, ctx) {
 
   function btnTextFor(k, s) {
     if (isMac && SETTINGS_ONLY.has(k) && (isMissing(s) || s === "unknown")) {
-      return "Buka Pengaturan";
+      return "Open System Settings";
     }
     return BTN[s];
   }
@@ -242,7 +242,7 @@ export function mount(root, ctx) {
     const keepPerm = act && root.contains(act) ? act?.closest?.("[data-perm]")?.getAttribute?.("data-perm") : null;
     const keepAction = keepPerm ? act.getAttribute("data-action") : null;
     if (!perms || typeof perms !== "object") {
-      summary.textContent = "Memuat status izin…";
+      summary.textContent = "Loading permission status…";
       guide.hidden = true;
       network.hidden = true;
       otherTitle.hidden = true;
@@ -269,9 +269,9 @@ export function mount(root, ctx) {
       const info = el("div");
       info.append(
         el("strong", { "data-role": "name" }, name),
-        el("p", { "data-role": "why" }, portal ? "Wayland akan meminta persetujuan saat sesi kendali dimulai." : isMac && k === "bluetooth" ? "Opsional untuk koneksi Bluetooth." : why),
+        el("p", { "data-role": "why" }, portal ? "Wayland asks for approval when a control session starts." : isMac && k === "bluetooth" ? "Optional for Bluetooth connections." : why),
       );
-      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, portal ? "Saat sesi dimulai" : LABEL[s]));
+      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, portal ? "When a session starts" : LABEL[s]));
       if (btnText) {
         const b = el("button", {
           type: "button",
@@ -292,10 +292,10 @@ export function mount(root, ctx) {
       (again ?? guide.querySelector('[data-action="guide-accessibility"]') ?? guide.querySelector('[data-action="guide-listen"]') ?? guide.querySelector("summary"))?.focus?.();
     }
     const notes = [];
-    if (need) notes.push(`${need} izin belum diberikan.`);
-    if (unknown) notes.push(`Periksa status ${unknown} izin di pengaturan sistem.`);
+    if (need) notes.push(`${need} permission${need === 1 ? "" : "s"} still needed.`);
+    if (unknown) notes.push(`Check ${unknown} permission${unknown === 1 ? "" : "s"} in system settings.`);
     const sessionPermission = os === "linux" && ["listen_events", "post_events"].some(k => stateOf(k) === "not_determined");
-    summary.textContent = notes.join(" ") || (sessionPermission ? "Izin input diminta saat sesi kendali dimulai." : granted ? `${granted} izin diberikan.` : "Sistem ini tidak memerlukan izin tersebut.");
+    summary.textContent = notes.join(" ") || (sessionPermission ? "Input permissions are requested when a control session starts." : granted ? `${granted} permission${granted === 1 ? "" : "s"} granted.` : "This system requires no additional permissions.");
     updatePoll();
   }
 

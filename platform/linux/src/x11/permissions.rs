@@ -69,7 +69,7 @@ impl OsPermissions for Os {
             PermKind::PostEvents | PermKind::ListenEvents | PermKind::Accessibility => Ok(()),
             _ => Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "permissions: tidak berlaku di X11",
+                "System permissions: this permission does not apply to X11",
             )),
         }
     }
@@ -106,7 +106,7 @@ mod tests {
     fn xvfb_permissions_reports_extensions() {
         assert!(
             std::env::var_os("DISPLAY").is_some(),
-            "DISPLAY tidak ada: tes ini wajib dijalankan di Xvfb"
+            "DISPLAY is unset: tes ini wajib dijalankan di Xvfb"
         );
         let s = Os::new().unwrap().status();
         assert_eq!(s.post_events, PermState::Granted, "{s:?}");

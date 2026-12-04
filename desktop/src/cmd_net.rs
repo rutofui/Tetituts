@@ -59,7 +59,7 @@ pub fn tailscale_probe(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn diagnose(rt: tauri::State<'_, Rt>, endpoint: String) -> Result<(), EngineError> {
     if endpoint.trim().is_empty() || endpoint.len() > 255 {
-        return Err(invalid("endpoint: kosong atau lebih dari 255 karakter"));
+        return Err(invalid("The endpoint must contain 1 to 255 characters."));
     }
     done(&rt, EngineCommand::Diagnose { endpoint })
 }

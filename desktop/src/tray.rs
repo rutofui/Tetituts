@@ -40,7 +40,7 @@ pub enum TrayGlyph {
     Idle,
     /// Setidaknya satu tautan hidup.
     Connected,
-    /// Mouse dan keyboard sedang berada di perangkat lain: tambahan titik.
+    /// The mouse and keyboard are active on another device, indicated by an extra dot.
     Controlling,
     /// Berbagi dijeda: tambahan dua batang.
     Paused,
@@ -98,32 +98,33 @@ fn peer_name(state: &AppState, id: &tetituts::proto::DeviceId) -> String {
         .peers
         .iter()
         .find(|p| &p.id == id)
-        .map_or_else(|| "perangkat lain".to_string(), |p| p.name.clone())
+        .map_or_else(|| "another device".to_string(), |p| p.name.clone())
 }
 
 pub fn status_text(state: &AppState) -> String {
     if let Some(by) = &state.controlled_by {
-        return format!("Dikendalikan oleh {}", peer_name(state, &by.peer));
+        return format!("Controlled by {}", peer_name(state, &by.peer));
     }
     match (state.focus.mode, &state.focus.peer) {
-        (FocusMode::Remote, Some(p)) => return format!("Mengendalikan {}", peer_name(state, p)),
+        (FocusMode::Remote, Some(p)) => return format!("Controlling {}", peer_name(state, p)),
         (FocusMode::Broadcast, _) => {
             let n = state.focus.members.as_ref().map_or(0, Vec::len);
-            return format!("Mengendalikan {n} perangkat");
+            return format!("Controlling {n} devices");
         }
         _ => {}
     }
     match state.peers.iter().filter(|p| p.online).count() {
-        0 => "Tidak terhubung".to_string(),
-        n => format!("Terhubung ke {n} perangkat"),
+        0 => "Not connected".to_string(),
+        1 => "Connected to 1 device".to_string(),
+        n => format!("Connected to {n} devices"),
     }
 }
 
 pub fn pair_label(open: bool) -> &'static str {
     if open {
-        "Pemasangan terbuka\u{2026}"
+        "Pairing is open"
     } else {
-        "Izinkan pemasangan (60 detik)"
+        "Allow pairing (60 seconds)"
     }
 }
 
@@ -195,28 +196,22 @@ struct TrayCtl<R: Runtime> {
 }
 
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
-    let status = MenuItem::with_id(app, "status", "Tidak terhubung", false, None::<&str>)?;
-    let show = MenuItem::with_id(app, ID_SHOW, "Tampilkan Tetituts", true, None::<&str>)?;
-    let local = MenuItem::with_id(
-        app,
-        ID_LOCAL,
-        "Kembali ke komputer ini",
-        false,
-        None::<&str>,
-    )?;
-    let takeover = MenuItem::with_id(app, ID_TAKEOVER, "Ambil alih", false, None::<&str>)?;
+    let status = MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
+    let show = MenuItem::with_id(app, ID_SHOW, "Open Tetituts", true, None::<&str>)?;
+    let local = MenuItem::with_id(app, ID_LOCAL, "Return control here", false, None::<&str>)?;
+    let takeover = MenuItem::with_id(app, ID_TAKEOVER, "Take control", false, None::<&str>)?;
     let pair = MenuItem::with_id(app, ID_PAIR, pair_label(false), true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
     let sharing = app.try_state::<Rt>().is_some_and(|rt| rt.sharing);
     let pause = CheckMenuItem::with_id(
         app,
         ID_PAUSE,
-        "Jeda papan klip",
+        "Pause clipboard sharing",
         sharing,
         false,
         None::<&str>,
     )?;
-    let quit = MenuItem::with_id(app, ID_QUIT, "Keluar", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, ID_QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
         &[
@@ -292,7 +287,7 @@ pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
     if changed {
         let handle = app.clone();
         if let Err(e) = app.run_on_main_thread(move || apply_view(&handle, &v)) {
-            eprintln!("Tetituts: tray tidak dapat diperbarui: {e}");
+            eprintln!("Tetituts: could not update the system tray: {e}");
         }
     }
 }
@@ -302,15 +297,15 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
     if let Some(ctl) = app.try_state::<TrayCtl<R>>() {
         let log = |what: &str, r: tauri::Result<()>| {
             if let Err(e) = r {
-                eprintln!("Tetituts: tray {what} gagal: {e}");
+                eprintln!("Tetituts: could not update tray item {what}: {e}");
             }
         };
         log("status", ctl.status.set_text(&v.status));
-        log("kembali", ctl.local.set_enabled(v.can_return_local));
-        log("ambil alih", ctl.takeover.set_enabled(v.can_take_over));
-        log("pemasangan", ctl.pair.set_text(pair_label(v.pairing_open)));
-        log("pemasangan", ctl.pair.set_enabled(v.pairing_enabled));
-        log("jeda", ctl.pause.set_checked(v.pause_checked));
+        log("return control", ctl.local.set_enabled(v.can_return_local));
+        log("take control", ctl.takeover.set_enabled(v.can_take_over));
+        log("pairing", ctl.pair.set_text(pair_label(v.pairing_open)));
+        log("pairing", ctl.pair.set_enabled(v.pairing_enabled));
+        log("pause", ctl.pause.set_checked(v.pause_checked));
     }
     if let Some(tray) = app.tray_by_id(TRAY_ID) {
         let _ = tray.set_tooltip(Some(format!("Tetituts: {}", v.status)));
@@ -325,7 +320,7 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
         });
         if glyph_changed {
             if let Err(e) = tray.set_icon_templated(Some(tray_image(v.glyph))) {
-                eprintln!("Tetituts: ikon tray gagal diperbarui: {e}");
+                eprintln!("Tetituts: could not update the system tray icon: {e}");
             }
         }
     }
@@ -347,7 +342,7 @@ fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: bo
     }
     let r = if want { mgr.enable() } else { mgr.disable() };
     if let Err(e) = r {
-        eprintln!("Tetituts: autostart gagal diubah: {e}");
+        eprintln!("Tetituts: could not change startup settings: {e}");
     }
 }
 
@@ -371,7 +366,7 @@ fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Opt
         };
         if let Some(old) = old {
             if let Err(e) = gs.unregister(old.as_str()) {
-                eprintln!("Tetituts: pintasan {old} gagal dilepas: {e}");
+                eprintln!("Tetituts: could not unregister shortcut {old}: {e}");
             }
         }
         if let Some(new) = new_opt {
@@ -381,11 +376,11 @@ fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Opt
                 }
             });
             if let Err(e) = r {
-                eprintln!("Tetituts: pintasan ambil alih {new} gagal didaftarkan: {e}");
+                eprintln!("Tetituts: could not register the take-control shortcut {new}: {e}");
             }
         }
     }) {
-        eprintln!("Tetituts: pintasan tidak dapat dijadwalkan: {e}");
+        eprintln!("Tetituts: could not schedule the shortcut update: {e}");
     }
 }
 
@@ -397,15 +392,15 @@ fn engine<R: Runtime>(app: &AppHandle<R>, what: &'static str, cmd: EngineCommand
     std::thread::spawn(move || match app.try_state::<Rt>() {
         Some(rt) => {
             if let Err(e) = rt.call(cmd) {
-                eprintln!("Tetituts: {what} gagal: {e}");
+                eprintln!("Tetituts: {what} failed: {e}");
             }
         }
-        None => eprintln!("Tetituts: {what} gagal: runtime belum siap"),
+        None => eprintln!("Tetituts: {what} failed because the runtime is not ready"),
     });
 }
 
 fn take_over<R: Runtime>(app: &AppHandle<R>) {
-    engine(app, "ambil alih", EngineCommand::TakeOver);
+    engine(app, "take control", EngineCommand::TakeOver);
 }
 
 /// Alasan memunculkan jendela utama.
@@ -512,11 +507,11 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         ID_SHOW => {}
         ID_LOCAL => engine(
             app,
-            "kembali ke komputer ini",
+            "return control here",
             EngineCommand::Focus(FocusTarget::Local),
         ),
         ID_TAKEOVER => take_over(app),
-        ID_PAIR => engine(app, "buka pemasangan", EngineCommand::OpenPairing),
+        ID_PAIR => engine(app, "open pairing", EngineCommand::OpenPairing),
         ID_PAUSE => toggle_pause(app),
         ID_QUIT => app.exit(0),
         _ => {}
@@ -530,7 +525,7 @@ fn toggle_pause<R: Runtime>(app: &AppHandle<R>) {
             return;
         };
         if let Err(e) = toggle_pause_guarded(&rt) {
-            eprintln!("Tetituts: jeda berbagi gagal: {e}");
+            eprintln!("Tetituts: could not pause clipboard sharing: {e}");
             // Paksa tampilan menyelaraskan centang dengan state hanya saat engine menolak.
             if let Some(ctl) = app.try_state::<TrayCtl<R>>() {
                 *ctl.last.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -586,29 +581,29 @@ mod tests {
     #[test]
     fn status_covers_every_mode() {
         let mut s = fixture();
-        assert_eq!(status_text(&s), "Terhubung ke 1 perangkat"); // PC Kantor online
+        assert_eq!(status_text(&s), "Connected to 1 device"); // Office PC online
         for p in &mut s.peers {
             p.online = false;
         }
-        assert_eq!(status_text(&s), "Tidak terhubung");
+        assert_eq!(status_text(&s), "Not connected");
         let mac = peer_id(&s, "Mac Mini");
         s.controlled_by = Some(ControlledBy {
             peer: mac,
             broadcast: false,
         });
-        assert_eq!(status_text(&s), "Dikendalikan oleh Mac Mini");
+        assert_eq!(status_text(&s), "Controlled by Mac Mini");
         s.controlled_by = Some(ControlledBy {
             peer: [0u8; 32],
             broadcast: false,
         });
-        assert_eq!(status_text(&s), "Dikendalikan oleh perangkat lain");
+        assert_eq!(status_text(&s), "Controlled by another device");
         s.controlled_by = None;
         s.focus.mode = FocusMode::Remote;
-        s.focus.peer = Some(peer_id(&s, "PC Kantor"));
-        assert_eq!(status_text(&s), "Mengendalikan PC Kantor");
+        s.focus.peer = Some(peer_id(&s, "Office PC"));
+        assert_eq!(status_text(&s), "Controlling Office PC");
         s.focus.mode = FocusMode::Broadcast;
         s.focus.members = Some(Vec::new());
-        assert_eq!(status_text(&s), "Mengendalikan 0 perangkat");
+        assert_eq!(status_text(&s), "Controlling 0 devices");
     }
 
     #[test]
@@ -635,8 +630,8 @@ mod tests {
         s.clipboard.paused = true;
         let v = view(&s);
         assert!(v.pairing_open && !v.pairing_enabled && v.pause_checked);
-        assert_eq!(pair_label(true), "Pemasangan terbuka\u{2026}");
-        assert_eq!(pair_label(false), "Izinkan pemasangan (60 detik)");
+        assert_eq!(pair_label(true), "Pairing is open");
+        assert_eq!(pair_label(false), "Allow pairing (60 seconds)");
 
         s.pairing.open_until = None;
         s.me.listening = false;
@@ -646,7 +641,7 @@ mod tests {
     #[test]
     fn glyph_follows_state_by_priority() {
         let mut s = fixture();
-        assert_eq!(glyph(&s), TrayGlyph::Connected); // PC Kantor online
+        assert_eq!(glyph(&s), TrayGlyph::Connected); // Office PC online
         assert_eq!(view(&s).glyph, TrayGlyph::Connected);
         for p in &mut s.peers {
             p.online = false;

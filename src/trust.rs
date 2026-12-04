@@ -85,7 +85,9 @@ impl TrustedPeer {
         check_cert_len(der.len(), io::ErrorKind::InvalidData)?;
         let cert = CertificateDer::from(der);
         if fingerprint(&cert) != record.id {
-            return Err(bad_data("id peer tidak cocok dengan sidik jari sertifikat"));
+            return Err(bad_data(
+                "The peer ID does not match the certificate fingerprint",
+            ));
         }
         Ok(Self {
             id: record.id,
@@ -164,7 +166,7 @@ fn b64_encode(data: &[u8]) -> String {
 fn b64_decode(text: &str) -> io::Result<Vec<u8>> {
     let src = text.as_bytes();
     if !src.len().is_multiple_of(4) {
-        return Err(bad_data("panjang base64 bukan kelipatan 4"));
+        return Err(bad_data("The base64 length is not a multiple of 4"));
     }
     let mut out = Vec::with_capacity(src.len() / 4 * 3);
     let quads = src.len() / 4;
@@ -172,7 +174,7 @@ fn b64_decode(text: &str) -> io::Result<Vec<u8>> {
         let last = qi + 1 == quads;
         let pad = q.iter().rev().take_while(|&&c| c == b'=').count();
         if pad > 2 || (pad > 0 && !last) {
-            return Err(bad_data("padding base64 salah"));
+            return Err(bad_data("Invalid base64 padding"));
         }
         let mut n: u32 = 0;
         for &c in &q[..4 - pad] {
@@ -182,7 +184,7 @@ fn b64_decode(text: &str) -> io::Result<Vec<u8>> {
                 b'0'..=b'9' => c - b'0' + 52,
                 b'+' => 62,
                 b'/' => 63,
-                _ => return Err(bad_data("karakter base64 tidak sah")),
+                _ => return Err(bad_data("Invalid base64 character")),
             };
             n = (n << 6) | u32::from(v);
         }
@@ -190,7 +192,7 @@ fn b64_decode(text: &str) -> io::Result<Vec<u8>> {
         let bytes = [(n >> 16) as u8, (n >> 8) as u8, n as u8];
         let keep = 3 - pad;
         if bytes[keep..].iter().any(|&b| b != 0) {
-            return Err(bad_data("bit sisa base64 tidak nol"));
+            return Err(bad_data("The remaining base64 bits are not zero"));
         }
         out.extend_from_slice(&bytes[..keep]);
     }
@@ -281,12 +283,12 @@ impl TrustStore {
         let mut peer = guard
             .get(id)
             .cloned()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "peer tidak ada"))?;
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Peer not found"))?;
         f(&mut peer);
         if peer.id != *id || peer.cert != guard[id].cert {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "update tidak boleh mengubah id atau sertifikat",
+                "An update cannot change the ID or certificate",
             ));
         }
         Arc::make_mut(&mut guard).insert(*id, peer);

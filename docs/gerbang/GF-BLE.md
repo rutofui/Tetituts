@@ -1,97 +1,100 @@
-# GF-BLE: Bluetooth tanpa IP, BLE + IP, dan pengukuran lease rute lambat
+# GF-BLE — Bluetooth without IP, Bluetooth with IP, and slow-route lease measurements
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status is pending. No hardware runs are recorded. Leave capability-matrix cell statuses pending when only local evidence is available.
 
-## Tujuan
+## Objective
 
-Membuktikan pada dua perangkat dengan adaptor BLE nyata bahwa: pairing, input, teks, dan file sampai batas ukuran bekerja tanpa jalur IP (D-18: TLS yang sama di atas pipa GATT berkanal logis); bahwa pemilihan rute benar saat BLE dan IP tersedia bersamaan; dan mengukur apakah parameter lease rute lambat bertahan di BLE. Kriteria sumber: `BUILDING_PLAN.md` bagian 2 (baris "Hanya Bluetooth tersedia") dan bagian 8 (baris "Bluetooth"). Bukti lokal L-16(d) (TLS + kendali + kanal data di atas tautan BLE tiruan satu pipa) hanya membuktikan logika; tidak ada radio, adaptor, atau perangkat nyata di dalamnya.
+Use two devices with physical BLE adapters to verify pairing, input, clipboard text, and files up to the size limit without an IP route. Under D-18, the same TLS transport runs over a GATT pipe with logical channels. Verify route selection when BLE and IP are both available, and measure whether the slow-route lease parameters work over BLE.
 
-## Perangkat dan prasyarat
+The source criteria are the Bluetooth-only row in `BUILDING_PLAN.md` section 2 and the Bluetooth row in section 8. Local evidence L-16(d) verifies TLS, control, and the data channel over a simulated single-pipe BLE link. Physical radios, adapters, and devices are required for this gate.
 
-- Minimal 2 perangkat dengan adaptor Bluetooth LE. Catat OS+versi, model adaptor, dan peran radio yang didukung (central, peripheral, atau keduanya); gerbang ini menutup sel `<os>/*/*/ble` hanya untuk OS yang ikut. Sel BLE per OS juga bergantung pada adaptor BLE OS itu (`platform/ble`, matriks Aturan 3b).
-- Build desktop dengan fitur Cargo `ble` (bawaan mati) dan `experimental.ble` dinyalakan di pengaturan (`settings.json`) di kedua perangkat (WS-74, plan "Rencana rollout"). Tanpa keduanya pilihan Bluetooth tidak tampil dan butir ini tidak dapat dijalankan.
-- Izin Bluetooth diberikan ke aplikasi (H-2; macOS: bundel `local.tetituts.desktop`; Windows/Linux: izin/BlueZ sesuai OS, dicatat).
-- Kemampuan mematikan jalur IP di kedua sisi (Wi-Fi/Ethernet/Tailscale dimatikan atau mode pesawat dengan Bluetooth tetap hidup) untuk GF-BLE.2-.6; satu jalur IP yang bisa dinyalakan kembali untuk GF-BLE.7.
-- Jarak, gangguan radio, dan mouse Bluetooth fisik (untuk GF-BLE.8) tercatat. Jarak awal: kedua perangkat berdekatan (di bawah 1 m); jarak dan hambatan dicatat bila diubah.
-- Pairing kode 6 digit (jendela 60 detik lewat aksi eksplisit).
-- Build ukur (GF-BLE.9): fitur `dev-hooks` (K-9) hanya untuk pengukuran; cap waktu `TETITUTS_LATENCY_LOG` monotonik per host dan tidak dapat dibandingkan lintas host.
+## Devices and prerequisites
 
-## Langkah 0: bangun dan luncurkan
+- Use at least two devices with Bluetooth LE adapters. Record OS and version, adapter model, and supported radio roles (central, peripheral, or both). This gate can cover `<os>/*/*/ble` only for participating operating systems. Each OS requires a working BLE adapter implementation in `platform/ble` under matrix rule 3b.
+- Use a desktop build with the Cargo feature `ble`, which is off by default. Enable `experimental.ble` in `settings.json` on both devices. See WS-74 and the rollout plan. Both are required for the Bluetooth option to appear and for the checks to run.
+- Grant Bluetooth permission to the app (H-2). On macOS, this is the `local.tetituts.desktop` bundle. On Windows and Linux, follow and record the OS permission or BlueZ requirements.
+- For GF-BLE.2–.6, have a way to disable every IP route on both sides. Turn off Wi-Fi, Ethernet, and Tailscale, or use airplane mode with Bluetooth still active. Have one IP route you can restore for GF-BLE.7.
+- Record distance, radio interference, and the physical Bluetooth mouse used for GF-BLE.8. Start with the devices less than 1 m apart. Record changes to distance and obstructions.
+- Use six-digit pairing and explicitly open the 60-second pairing window.
+- For GF-BLE.9, use a build with `dev-hooks` under K-9 only for measurement. The `TETITUTS_LATENCY_LOG` timestamps use a monotonic clock per host. Compare timestamps only within the same host.
 
-1. Di TIAP perangkat, bangun aplikasi desktop di perangkat itu dengan fitur `ble`: `cargo build --locked --manifest-path desktop/Cargo.toml --features ble` (rincian per OS: Langkah 0 runbook OS-nya, yaitu [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), [GF-WL](GF-WL.md); tambahkan `--features ble`).
-2. Luncurkan; nyalakan `experimental.ble`; berikan izin Bluetooth (H-2). Pilihan Bluetooth tampil di panel koneksi berlabel eksperimental (WS-74 sub-tugas 6).
-3. Pastikan adaptor native terpilih: menunggu WS-74 (`runtime.rs` mengisi `Adapters.ble` dari `platform/ble` bila fitur `ble` aktif) dan WS-40; belum ada diagnostik adaptor yang ditetapkan plan, jadi nama flag tidak dikarang. Catat apa yang tampil (status adaptor dan izin dari aplikasi, label `AppState.support`, peran radio yang dilaporkan). Bila adaptor terpilih tidak dapat dibuktikan (mis. hanya tautan tiruan yang tersedia), tulis "tidak dapat dibuktikan"; gerbang tidak lulus.
+## Step 0. Build and launch
 
-## Langkah uji
+1. Build the desktop application on each participating device with `cargo build --locked --manifest-path desktop/Cargo.toml --features ble`. Follow Step 0 in [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), or [GF-WL](GF-WL.md) for OS-specific details, using `--features ble`.
+2. Launch Tetituts, enable `experimental.ble`, and grant Bluetooth permission (H-2). The Bluetooth option should appear in Connections and be labeled Experimental (WS-74 subtask 6).
+3. Confirm the native adapter is selected. With `ble` enabled, `runtime.rs` fills `Adapters.ble` from `platform/ble` under WS-74. WS-40 also tracks adapter verification, and the plan defines no adapter diagnostic flag. Record the app's adapter and permission status, `AppState.support` labels, and reported radio roles. If you cannot establish adapter selection, for example because only a simulated link is available, record “not verified” and leave the gate pending.
 
-- **GF-BLE.1 deteksi kemampuan dan penemuan.** Jalankan penemuan Bluetooth di kedua perangkat. Harapan: peran radio tiap perangkat terdeteksi dan tampil sebelum pairing; perangkat lain muncul sebagai kandidat bersumber `ble`; fitur yang tidak didukung pasangan adaptor ditampilkan keterbatasannya (bukan gagal diam-diam). Alamat BLE berbentuk `ble://<id>` (`src/routes.rs:70`, pengenal ≤ 64 byte).
-- **GF-BLE.2 pairing tanpa IP.** Matikan jalur IP di kedua sisi. Pasangkan lewat Bluetooth (kode 6 digit cocok di kedua layar). Harapan: sukses; pairing di kanal 0; peer tersimpan dengan alamat `ble://<id>`.
-- **GF-BLE.3 input.** Pindahkan fokus ke tujuan. Ketik dan gerakkan mouse di area uji tujuan; tahan tuts lalu lepas fokus. Harapan: input diterima benar tanpa tuts/klik ganda atau hilang; tuts tertahan dilepas saat lease berakhir. Ulangi dengan peran berlawanan (pengendali sebagai peripheral dan sebagai central) bila adaptor mendukung kedua peran; catat pasangan peran yang lulus.
-- **GF-BLE.4 teks.** Salin teks pendek dan teks sekitar 1 MiB (batas `max_clip_text_bytes`, `src/proto.rs:1081`) di satu sisi; tempel di sisi lain. Harapan: sampai utuh (hash/panjang sama). Catat durasi.
-- **GF-BLE.5 file sampai batas.** Kirim berkas kecil, lalu berkas mendekati batas rute lambat 5 MiB (`max_file_bytes_slow`, `src/proto.rs:1077`), lalu berkas sedikit di atas batas. Harapan: yang ≤ batas sampai dengan SHA-256 sumber = tujuan; yang di atas batas ditolak dengan pesan yang jelas; karena jalur IP sengaja dimatikan di langkah ini, pesan menyebut batas ukuran rute Bluetooth dan tidak menawarkan jalur yang tidak ada. Tawaran pindah ke jalur IP (D-18) diuji di GF-BLE.7 saat IP hidup: kirim berkas di atas batas ketika rute aktif `ble` dan IP tersedia, harapan aplikasi menawarkan jalur IP. Catat laju (KiB/s) dan jumlah koneksi data yang berhasil.
-- **GF-BLE.6 koneksi serentak.** Selama berkas mengalir di kanal data, minta lease dan gerakkan input; kirim teks. Harapan: input tidak kelaparan, tidak ada `expired` (kanal 0 didahulukan, D-18).
-- **GF-BLE.7 BLE + IP bersamaan.** Nyalakan jalur IP dan Bluetooth di kedua sisi untuk peer yang sudah dipasangkan. Harapan: urutan coba LAN, manual, Tailscale, lalu Bluetooth (D-14): koneksi memakai IP dan kelas rute cepat. Matikan IP saat sesi aktif, lalu mulai ulang pemilihan: aplikasi boleh tersambung kembali lewat BLE setelah memeriksa ulang identitas; pengguna memilih ulang tujuan untuk memulai kendali (`BUILDING_PLAN.md` bagian 2). Nyalakan IP lagi: rute kembali ke IP. Catat rute aktif di tiap tahap. Tidak boleh ada dua entri untuk satu perangkat (disatukan per fingerprint).
-- **GF-BLE.8 mouse Bluetooth fisik dan gangguan.** Ulangi GF-BLE.3 dengan mouse Bluetooth fisik aktif di pengendali, lalu dengan gangguan radio (mis. banyak perangkat 2,4 GHz di dekatnya atau jarak lebih jauh; catat kondisi). Harapan: input tetap benar; bila terputus, tuts dilepas saat lease habis dan peer pulih tanpa pairing ulang.
-- **GF-BLE.9 pengukuran lease rute lambat (BLE).** Nilai bawaan yang diuji: masa lease 1500 ms, heartbeat 400 ms, tenggat grant 1500 ms (`LEASE_SLOW_DEFAULT`, `src/proto.rs:1105-1109`; rute BLE selalu kelas lambat, `src/routes.rs:397-401`; parameter lewat `routes::params`, `src/routes.rs:426-433`); potongan `Part` 2 KiB (`src/proto.rs:38`); tenggat I/O data 120 s (`src/routes.rs:50`). Buffer kirim 8 KiB (`src/link.rs:221`) berlaku untuk soket TCP; BLE tanpa `SO_SNDBUF` (papan, ERATA R-3), jadi anggaran in-flight BLE memakai batas satu record pada kanal 0 (D-04/D-18). Kondisi jaminan lease: RTT < separuh masa lease, yaitu < 750 ms. Ukur:
-  1. RTT aplikasi atau BLE: catat sebagai distribusi (min/median/p95/maks) dari log `Ping`/`Pong` (build `dev-hooks`) atau cara lain yang dicatat penguji; tulis cara yang dipakai.
-  2. Pertahankan lease aktif sekurangnya 30 menit (usulan runbook; ubah bila pemilik produk menetapkan lain): hitung `expired`/`ended` (log `TETITUTS_LATENCY_LOG`, K-9).
-  3. Selama itu kirim ClipData ~1 MiB dan berkas ~5 MiB; catat `expired` dan laju.
-  4. Waktu dari permintaan lease sampai `Grant` terhadap tenggat grant 1500 ms.
-  5. Matikan Bluetooth di salah satu sisi atau bekukan proses tujuan tanpa pemutusan bersih: waktu pengendali kembali ke mode lokal dan pelepasan tuts di tujuan, diukur menurut AP ([README.md](README.md), "Aturan ukur pelepasan"; acuan = saat Bluetooth dimatikan atau proses dibekukan; rute lambat: lulus bila waktu terukur + 400 ms ≤ 2 detik).
-  Nilai yang melanggar batas dicatat apa adanya dan butir dinyatakan gagal; mengubah parameter (batas atas masa lease 1500 ms, D-05) adalah keputusan desain di luar gerbang ini.
-- **GF-BLE.10 ulang fitur per OS peserta.** Untuk setiap OS yang ikut, ulangi pada rute `ble` subset fitur minimum: `controller/capture`, `target/inject`, `both/clipboard_text`, `both/file_transfer` (sampai batas 5 MiB), `both/drop_zone`, `both/clipboard_files` (hanya bila ukuran isi di bawah batas rute lambat). `controller/broadcast` hanya bila diulang dengan bukti subset (≥ 3 perangkat, matriks Aturan 3c) dan `both/drag_native` hanya bila blok GF-DRAG diulang di rute ini (lembar terpisah); `drag_native` tetap membutuhkan GF-DRAG.
+## Test steps
 
-## Nilai yang dicatat
+- **GF-BLE.1. Adapter capabilities and discovery.** Start Bluetooth discovery on both devices. Before pairing, verify that each device reports its radio roles and the other device appears as a candidate from `ble`. Unsupported combinations of adapter roles must display their limitation. BLE addresses use `ble://<id>` with an identifier of at most 64 bytes (`src/routes.rs:70`).
+- **GF-BLE.2. Pairing without IP.** Disable IP routes on both devices. Pair over Bluetooth and verify the same six-digit code appears on both screens. Pairing must succeed on channel 0, and the peer must be saved with a `ble://<id>` address.
+- **GF-BLE.3. Input.** Move focus to the target. Type and move the mouse in the target's test area, then hold a key and leave the target's focus. Input must arrive without duplicate or missing keystrokes or clicks. Held keys must release when the lease ends. When both roles are supported, repeat with the controller as peripheral and as central. Record which role combinations pass.
+- **GF-BLE.4. Clipboard text.** Copy short text and then about 1 MiB of text on one device and paste on the other. See `max_clip_text_bytes` in `src/proto.rs:1081`. Record transfer durations and verify the text arrives intact with matching hash or length.
+- **GF-BLE.5. Files up to the size limit.** Send a small file, a file near the 5 MiB slow-route limit, and a file just over it. See `max_file_bytes_slow` in `src/proto.rs:1077`. Files at or below the limit must arrive with a matching SHA-256. The larger file must be rejected with a clear Bluetooth route size-limit message. IP routes are deliberately off for this step, so the app should only offer routes that are available. Test the D-18 offer to switch to IP during GF-BLE.7. With IP available and `ble` still the active route, send an oversized file and check whether the app offers an IP route. Record throughput in KiB/s and successful data connections.
+- **GF-BLE.6. Concurrent control and transfer.** While a file is transferring on the data channel, request a lease, move the input, and send text. Input must keep working with no `expired` events. D-18 gives channel 0 priority.
+- **GF-BLE.7. Bluetooth and IP together.** Enable IP and Bluetooth on both sides for a paired peer. Under D-14, Tetituts tries LAN, manual addresses, Tailscale, then Bluetooth. It should connect via IP with a fast route. Disable IP during the session and start route selection again. The app may reconnect over BLE after verifying identity again. Select the target again to start control, as described in `BUILDING_PLAN.md` section 2. Restore IP and confirm the route returns to IP. Record the active route at each stage. One fingerprint must correspond to a single device entry.
+- **GF-BLE.8. Physical Bluetooth mouse and interference.** Repeat GF-BLE.3 with a physical Bluetooth mouse active on the controller. Then repeat under radio interference, for example with many nearby 2.4 GHz devices or at greater distance. Record the conditions. Input must remain correct. If the link drops, held keys must release at lease expiry and the peer must recover without pairing again.
+- **GF-BLE.9. Measure the slow-route lease over BLE.** Test the default 1500 ms lease, 400 ms heartbeat, and 1500 ms grant deadline. See `LEASE_SLOW_DEFAULT` in `src/proto.rs:1105-1109`, the slow BLE class in `src/routes.rs:397-401`, and `routes::params` in `src/routes.rs:426-433`. Data uses 2 KiB `Part` chunks (`src/proto.rs:38`) and a 120 s I/O deadline (`src/routes.rs:50`). The 8 KiB send buffer in `src/link.rs:221` applies to TCP sockets. BLE has no `SO_SNDBUF` under the R-3 erratum, so its in-flight budget uses the one-record limit on channel 0 (D-04/D-18). The lease guarantee requires RTT below half the lease duration, or < 750 ms.
+  1. Measure app or BLE RTT and record minimum, median, p95, and maximum. Use `Ping` and `Pong` logs from the `dev-hooks` build or another method documented by the tester. Record the method.
+  2. Keep a lease active for at least 30 minutes, the runbook's proposed duration unless the product owner sets a different duration. Count `expired` and `ended` events in `TETITUTS_LATENCY_LOG` under K-9.
+  3. During that interval, send about 1 MiB of ClipData and a file of about 5 MiB. Record expired leases and throughput.
+  4. Measure the time from lease request to `Grant` against the 1500 ms grant deadline.
+  5. Disable Bluetooth on one device or suspend the target process without a clean disconnect. Measure when the controller returns to local control and when keys release on the target. Begin AP timing at Bluetooth shutdown or process suspension. The slow-route criterion is measured time + 400 ms ≤ 2 seconds. See [Measuring release timing](README.md#measuring-release-timing-ap).
 
-| Nilai | Satuan/format | Langkah |
+  Record any measurement outside the limit and mark the check `failed`. Parameter changes, including D-05's 1500 ms lease limit, belong outside this gate.
+- **GF-BLE.10. Repeat features by OS.** For each participating operating system, test at least `controller/capture`, `target/inject`, `both/clipboard_text`, `both/file_transfer` (up to 5 MiB), `both/drop_zone`, and `both/clipboard_files` on the `ble` route. Test clipboard files only when the payload fits the slow-route limit. Test `controller/broadcast` only when repeating it with subset evidence from at least three devices under matrix rule 3c. Test `both/drag_native` only when repeating GF-DRAG on this route with a separate results sheet. The feature still requires GF-DRAG.
+
+## Measurements to record
+
+| Measurement | Format | Step |
 |---|---|---|
-| OS+versi, model adaptor, peran radio yang didukung | teks | 0, GF-BLE.1 |
-| Pasangan peran (central/peripheral) yang lulus | teks | GF-BLE.3 |
-| Hasil pairing, input, teks (1 MiB) | lulus/gagal + durasi | GF-BLE.2-.4 |
-| Hasil berkas ≤ 5 MiB (hash cocok) dan di atas batas (pesan batas) | ya/tidak + teks | GF-BLE.5 |
-| Tawaran jalur IP untuk berkas di atas batas saat IP hidup | ya/tidak | GF-BLE.7 |
-| Laju transfer, jumlah koneksi data yang lulus | KiB/s, bilangan | GF-BLE.5 |
-| Rute aktif tiap tahap BLE + IP | lan/ble/... | GF-BLE.7 |
-| Kondisi gangguan radio, jarak | teks | GF-BLE.8 |
-| RTT: min/median/p95/maks dan cara ukur | ms + teks | GF-BLE.9.1 |
-| `expired`/`ended` selama pengukuran; durasi | bilangan, menit | GF-BLE.9.2-.3 |
-| Waktu request sampai Grant | ms | GF-BLE.9.4 |
-| Waktu kembali lokal; pelepasan tuts | ms | GF-BLE.9.5 |
-| Hasil per fitur per OS pada rute ble | lulus/gagal | GF-BLE.10 |
+| OS and version, adapter model, and supported radio roles | Text | 0, GF-BLE.1 |
+| Passing combinations of central and peripheral roles | Text | GF-BLE.3 |
+| Pairing, input, and 1 MiB text results | Passed/failed and duration | GF-BLE.2–.4 |
+| Files ≤ 5 MiB and matching hash, and oversized-file message | Yes/no and text | GF-BLE.5 |
+| Whether the app offers an IP route for an oversized file when IP is available | Yes/no | GF-BLE.7 |
+| Throughput and number of successful data connections | KiB/s and count | GF-BLE.5 |
+| Active route at each Bluetooth and IP stage | lan/ble/... | GF-BLE.7 |
+| Radio interference conditions and distance | Text | GF-BLE.8 |
+| RTT minimum, median, p95, maximum, and measurement method | ms and text | GF-BLE.9.1 |
+| `expired` and `ended` events during measurement | Count and duration in minutes | GF-BLE.9.2–.3 |
+| Time from request to Grant | ms | GF-BLE.9.4 |
+| Time to return to local control and release held keys | ms | GF-BLE.9.5 |
+| Results by feature and OS on the BLE route | Passed/failed | GF-BLE.10 |
 
-## Kriteria lulus
+## Pass criteria
 
-1. GF-BLE.1: peran radio tiap perangkat tampil sebelum pairing; perangkat lain muncul sebagai kandidat bersumber `ble` dalam 60 detik pada 3 dari 3 percobaan; pasangan peran yang tidak didukung adaptor menampilkan keterbatasan (0 kegagalan diam-diam).
-2. GF-BLE.2-.5: pairing, input (0 tuts hilang/ganda dari 200 karakter), teks 1 MiB (hash/panjang sama), dan berkas sampai batas 5 MiB (SHA-256 sumber = tujuan) berhasil tanpa jalur IP aktif (terbukti: IP dimatikan di kedua sisi dan rute aktif tercatat `ble`); berkas di atas batas ditolak dengan pesan batas ukuran yang jelas (tanpa menawarkan jalur yang tidak ada).
-3. GF-BLE.6: nol `expired` selama transfer; input tidak kelaparan (0 tuts hilang/ganda dari 200 karakter yang diketik selama transfer).
-4. GF-BLE.7: pemilihan rute sesuai urutan D-14; satu entri per perangkat; berkas di atas batas saat rute aktif `ble` dan IP tersedia memunculkan tawaran jalur IP.
-5. GF-BLE.8: dengan mouse Bluetooth fisik aktif dan dengan gangguan radio, 0 tuts hilang/ganda dari 200 karakter; bila tautan putus, pelepasan menurut AP (+ 400 ms ≤ 2 detik) dan peer pulih tanpa pairing ulang.
-6. GF-BLE.9: nol `expired` selama pengukuran pada RTT p95 < 750 ms termasuk saat ClipData ~1 MiB dan berkas ~5 MiB; request → `Grant` ≤ 1500 ms; kembali lokal dan pelepasan dengan waktu terukur + 400 ms ≤ 2 detik (AP); nilai terukur dicatat sebagai angka akhir rute lambat BLE. Target latensi input saat transfer BLE: ambang p95 belum ditetapkan di plan ("target input tetap memenuhi ambang yang ditetapkan", `BUILDING_PLAN.md` bagian 8); pemilik produk menetapkannya sebelum run dan menulisnya di lembar hasil. Tanpa ambang tertulis butir ini tidak dapat dinyatakan lulus. RTT p95 ≥ 750 ms: X-LEASE-SLOW-BLE tidak dinilai pada run itu (GF-BLE.9 `belum dikerjakan` dengan catatan kondisi RTT; ulangi dengan jarak/gangguan lebih kecil), bukan lulus.
-7. GF-BLE.10: untuk tiap fitur × OS yang diulang, kriteria terukur langkah runbook OS yang sama terpenuhi (mis. 0 tuts hilang/ganda dari 200 karakter, hash sumber = tujuan), dengan berkas ≤ 5 MiB dan pelepasan menurut AP + 400 ms. Sel `<os>/<role>/<feature>/ble` naik hanya untuk fitur × OS yang `lulus` di sini dan di gerbang fungsi OS-nya.
+1. GF-BLE.1 reports each device's radio roles before pairing. Devices appear as `ble` candidates within 60 seconds in 3 of 3 attempts. Unsupported role combinations display their limitation, with zero silent failures.
+2. GF-BLE.2–.5 succeed without an active IP route. Confirm IP is off on both devices and the active route is `ble`. Pairing works, input has zero lost or duplicate keystrokes out of 200 characters, 1 MiB text has matching hash or length, and files up to 5 MiB have matching SHA-256. Larger files are rejected with a clear size-limit message and only available routes can be offered.
+3. GF-BLE.6 has zero `expired` events during transfer and zero lost or duplicate keystrokes out of 200 characters typed during transfer.
+4. GF-BLE.7 follows D-14 route selection, keeps one entry per device, and offers an IP route for oversized files when `ble` is active and IP is available.
+5. GF-BLE.8 has zero lost or duplicate keystrokes out of 200 characters with the physical Bluetooth mouse active and under interference. If the link drops, AP release timing is measured time + 400 ms ≤ 2 seconds and the peer recovers without pairing again.
+6. GF-BLE.9 achieves zero `expired` events at RTT p95 < 750 ms, including while sending about 1 MiB of ClipData and a file of about 5 MiB. Request to `Grant` is ≤ 1500 ms. Return to local control and key release each satisfy AP measured time + 400 ms ≤ 2 seconds. Record the measured values as the final BLE slow-route results. The plan in `BUILDING_PLAN.md` section 8 specifies that input must meet a latency target during BLE transfer and leaves the p95 threshold open. Before the run, the product owner must set a threshold and record it on the results sheet. A run with no written threshold cannot pass. At RTT p95 ≥ 750 ms, leave X-LEASE-SLOW-BLE unassessed. Mark GF-BLE.9 `not-implemented`, record the RTT conditions, and repeat at a shorter distance or with less interference.
+7. For GF-BLE.10, each repeated feature and OS meets the measurable criteria in the same OS runbook step, such as zero lost or duplicate keystrokes in 200 characters and matching file hashes. Apply the 5 MiB file limit and the AP adjustment of + 400 ms. Advance `<os>/<role>/<feature>/ble` only if the feature passes here and in the relevant OS functionality gate.
 
-## Sel matriks yang ditutup
+## Matrix cells covered
 
-Sel grid (matriks, Aturan 3): `macos/*/*/ble`, `windows/*/*/ble`, `linux/*/*/ble`, `linux_wayland/*/*/ble`, masing-masing hanya untuk OS yang ikut dan fitur yang diulang (GF-BLE.10) dan lulus; syarat kedua: gerbang fungsi OS terkait lulus, dan adaptor BLE OS itu terbukti (Langkah 0). Butir Tabel B: X-BLE-NOIP (GF-BLE.2-.6), X-BLE-PLUS-IP (GF-BLE.7), X-LEASE-SLOW-BLE (GF-BLE.9). Rujuk `docs/matriks-kemampuan.md`.
+Under matrix rule 3, this gate covers `macos/*/*/ble`, `windows/*/*/ble`, `linux/*/*/ble`, and `linux_wayland/*/*/ble` for participating operating systems and features repeated and passed in GF-BLE.10. The relevant OS functionality gate must also pass and Step 0 must verify the OS's BLE adapter. Table B items are X-BLE-NOIP (GF-BLE.2–.6), X-BLE-PLUS-IP (GF-BLE.7), and X-LEASE-SLOW-BLE (GF-BLE.9). See [the capability matrix](../matriks-kemampuan.md).
 
-## Bila gagal
+## If a test fails
 
-Catat langkah, peran radio, kondisi radio, log, dan versi OS/adaptor; butir `gagal` tanpa klaim parsial; Status gerbang sel `…/ble` terkait tetap `menunggu-gerbang` (peran radio yang tidak didukung dicatat sebagai keterbatasan, bukan dihapus dari sel). Bila izin atau adaptor tidak tersedia: `terblokir-manusia (H-2)`. Bila X-LEASE-SLOW-BLE gagal, laporkan angka terukur ke pemilik keputusan D-05; jangan mengubah parameter di runbook ini.
+Record the step, radio roles and conditions, logs, and OS and adapter versions. Mark the check `failed` without a partial claim and keep the affected BLE cells `pending-validation`. Record unsupported radio roles as limitations and retain the cells. If permission or an adapter is unavailable, mark the check `blocked-on-manual-step (H-2)`. If X-LEASE-SLOW-BLE fails, report measurements to the D-05 decision owner without changing parameters in this runbook.
 
-## Lembar hasil
+## Results sheet
 
 ```
-Tanggal:                Commit:               Penguji:
-Perangkat 1: OS+versi:      adaptor:      peran radio:
-Perangkat 2: OS+versi:      adaptor:      peran radio:
-Build (fitur ble? dev-hooks untuk ukur?):   experimental.ble dinyalakan?   Izin H-2:
-Adaptor terpilih (bukti atau "tidak dapat dibuktikan"):
-GF-BLE.1 :       GF-BLE.2 (IP mati terbukti?) :       GF-BLE.3 (pasangan peran) :
-GF-BLE.4 : durasi=      GF-BLE.5 : <=5 MiB hash=  laju=  KiB/s   >batas: pesan=
-GF-BLE.6 :       GF-BLE.7 : rute tahap1=  tahap2=  tahap3=      GF-BLE.8 : kondisi=  hasil=
-GF-BLE.9 : RTT min/med/p95/maks=   cara=     durasi=  menit  expired=    request->Grant=  ms
-           ClipData ~1 MiB: expired=    berkas ~5 MiB: expired=    kembali lokal=  ms
-           Ambang p95 input saat transfer (ditetapkan pemilik sebelum run):      hasil:
-GF-BLE.7 : berkas > batas saat IP hidup: tawaran IP muncul?
-GF-BLE.10 : fitur x OS -> lulus | gagal | belum dikerjakan (tidak diulang)
-Butir Tabel B: X-BLE-NOIP=   X-BLE-PLUS-IP=   X-LEASE-SLOW-BLE=
+Date:                   Commit:               Tester:
+Device 1: OS/version:      adapter:      radio role:
+Device 2: OS/version:      adapter:      radio role:
+Build (ble enabled? dev-hooks for timing?):   experimental.ble enabled?   H-2 permissions:
+Selected adapter (evidence or "unverified"):
+GF-BLE.1 :       GF-BLE.2 (IP confirmed unavailable?) :       GF-BLE.3 (role pairing) :
+GF-BLE.4 : duration=      GF-BLE.5 : <=5 MiB hash=  throughput=  KiB/s   over limit: message=
+GF-BLE.6 :       GF-BLE.7 : route stage 1=  stage 2=  stage 3=      GF-BLE.8 : condition=  result=
+GF-BLE.9 : RTT min/median/p95/max=   method=     duration=  min  expired=    request->Grant=  ms
+           ClipData ~1 MiB: expired=    file ~5 MiB: expired=    returned to local control in=  ms
+           Input latency p95 threshold during transfer (set by the owner before the run):      result:
+GF-BLE.7 : file over the limit with IP available: did the IP offer appear?
+GF-BLE.10 : feature x OS -> passed | failed | not-implemented (without rerunning the test)
+Table B items: X-BLE-NOIP=   X-BLE-PLUS-IP=   X-LEASE-SLOW-BLE=
 ```

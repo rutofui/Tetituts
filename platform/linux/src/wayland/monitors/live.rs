@@ -121,7 +121,7 @@ impl Dispatch<WlOutput, u32> for App {
                 if o.st.name.is_none() {
                     let pos = o.st.logical_pos.unwrap_or(o.st.geo_pos);
                     eprintln!(
-                        "wayland monitors: keluaran tanpa nama, id fallback {:?} (tidak stabil, T-11)",
+                        "Wayland monitors: unnamed output, using fallback ID {:?} (unstable, T-11)",
                         output_id(&o.st, pos).0
                     );
                 }
@@ -191,7 +191,7 @@ pub(super) fn start(shared: Arc<Shared>) -> io::Result<()> {
         .bind::<ZxdgOutputManagerV1, _, _>(&qh, 1..=3, ())
         .ok();
     if mgr.is_none() {
-        eprintln!("wayland monitors: tanpa zxdg_output_manager_v1, memakai geometri wl_output (bukan ruang logis)");
+        eprintln!("Wayland monitors: zxdg_output_manager_v1 is unavailable, falling back to wl_output geometry");
     }
     let mut app = App {
         outs: Vec::new(),
@@ -214,7 +214,9 @@ pub(super) fn start(shared: Arc<Shared>) -> io::Result<()> {
         .spawn(move || {
             let _conn = conn; // jaga koneksi tetap hidup
             while queue.blocking_dispatch(&mut app).is_ok() {}
-            eprintln!("wayland monitors: koneksi putus, snapshot tidak diperbarui lagi");
+            eprintln!(
+                "Wayland monitors: the connection closed, so the snapshot is no longer updated"
+            );
         })?;
     Ok(())
 }

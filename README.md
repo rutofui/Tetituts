@@ -9,7 +9,7 @@ Share one keyboard and mouse across your computers. Tetituts also shares your cl
 
 ## What it does
 
-- Move the pointer between paired computers by crossing a configured screen edge. Arrange their displays in **Tata Letak**.
+- Move the pointer between paired computers by crossing a configured screen edge. Arrange their displays in **Layout**.
 - Share clipboard content and send files with per-device permissions. Pairing prompts show a verification code to compare on both computers.
 - Find devices on the local network, connect by address, or use an existing Tailscale network. Paired devices reconnect when reachable if automatic connection is enabled.
 - Keep connections running when the window is closed. Reopen Tetituts from the macOS menu bar or Windows notification area.
@@ -20,10 +20,10 @@ The current targets are **macOS** and **Windows x64**. Linux support is experime
 
 1. Run the same Tetituts version on both computers. Look for packages in [Releases](https://github.com/rutofui/Tetituts/releases), or follow the [packaging guide](desktop/packaging/README.md) to build from source.
 2. On macOS, grant the Accessibility and Input Monitoring permissions requested for keyboard and mouse control. Allow Local Network access for LAN discovery. Windows requires WebView2. [System prerequisites](https://v2.tauri.app/start/prerequisites/).
-3. On the receiving computer, open **Perangkat → Izinkan pemasangan**. On the other computer, select **Pasangkan** next to the device and confirm that both pairing codes match.
-4. Enable **Kendalikan perangkat lain** in **Pengaturan** on the computer with the keyboard and mouse. Arrange the displays in **Tata Letak**, then move the pointer across the shared edge.
+3. On the receiving computer, open **Devices → Allow pairing**. On the other computer, select **Pair** next to the device and confirm that both pairing codes match.
+4. Enable **Control other devices** in **Settings** on the computer with the keyboard and mouse. Arrange the displays in **Layout**, then move the pointer across the shared edge.
 
-Signed release builds for macOS, Windows x64, and Linux x64 (AppImage) check for updates at startup. Install a new version from **Pengaturan → Pembaruan aplikasi**. [Release and update setup](desktop/packaging/README.md#rilis-desktop-dan-pembaruan).
+Signed release builds for macOS, Windows x64, and Linux x64 (AppImage) check for updates at startup. Install a new version from **Settings → App updates**. [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates).
 
 ## Build from source
 
@@ -34,10 +34,6 @@ cargo build --locked --manifest-path desktop/Cargo.toml
 ```
 
 The Rust engine is in [src/](src/). The Tauri application and web UI are in [desktop/](desktop/), and native keyboard, mouse, and clipboard adapters are in [platform/](platform/). The [contribution guide](CONTRIBUTING.md) lists test commands and how to submit changes. [Security policy](SECURITY.md) explains how to report vulnerabilities privately.
-
-## Ringkasan Bahasa Indonesia
-
-Tetituts berbagi mouse, keyboard, papan klip, dan berkas antarkomputer. Mulai dari **Perangkat → Izinkan pemasangan** di komputer tujuan. Di komputer pengendali, pilih **Pasangkan**, cocokkan kode pada kedua komputer, lalu susun layar di **Tata Letak**. Fokus pengembangan saat ini macOS dan Windows x64. [Panduan instalasi, izin, dan build](desktop/packaging/README.md).
 
 ## License
 

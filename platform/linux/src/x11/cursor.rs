@@ -34,7 +34,7 @@ pub(crate) fn connect_local() -> io::Result<(RustConnection, usize)> {
     let display = std::env::var("DISPLAY").map_err(|_| {
         io::Error::new(
             io::ErrorKind::Unsupported,
-            "DISPLAY tidak diatur (bukan sesi X11)",
+            "DISPLAY is unset (no X11 session)",
         )
     })?;
     let display = super::local_display(&display).ok_or_else(|| {
@@ -53,11 +53,11 @@ pub(crate) fn connect_local() -> io::Result<(RustConnection, usize)> {
                 last = Some(e);
                 std::thread::sleep(std::time::Duration::from_millis(50 * (attempt + 1)));
             }
-            Err(e) => return Err(x_err("koneksi X gagal", e)),
+            Err(e) => return Err(x_err("X connection failed", e)),
         }
     }
     Err(x_err(
-        "koneksi X gagal",
+        "X connection failed",
         last.expect("minimal satu percobaan"),
     ))
 }
@@ -123,7 +123,7 @@ impl CursorGuard {
             .xfixes_query_version(4, 0)
             .map_err(|e| x_err("XFixes", e))?
             .reply()
-            .map_err(|e| x_err("XFixes tidak tersedia", e))?;
+            .map_err(|e| x_err("XFixes is unavailable", e))?;
         self.conn
             .xfixes_hide_cursor(self.root)
             .map_err(|e| x_err("HideCursor", e))?
@@ -201,7 +201,7 @@ pub(super) fn query(conn: &RustConnection, root: Window) -> io::Result<(i32, i32
         .reply()
         .map_err(|e| x_err("QueryPointer", e))?;
     if !r.same_screen {
-        return Err(x_err("QueryPointer", "pointer pada layar lain"));
+        return Err(x_err("QueryPointer", "The pointer is on another screen"));
     }
     Ok((i32::from(r.root_x), i32::from(r.root_y)))
 }

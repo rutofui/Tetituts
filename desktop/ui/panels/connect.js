@@ -5,16 +5,16 @@ import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, localOs, supportFor } from "../li
 export const DEFAULT_PORT = 24832;
 export const MAX_MANUAL_TARGETS = 8;
 export const LIMIT_MESSAGE =
-  "Perangkat ini sudah punya 8 alamat manual. Alamat baru tidak disimpan. Hapus satu alamat lama lalu coba lagi.";
+  "This device already has 8 manual addresses. Remove one before adding another.";
 
-// Teks = Display RouteParseError di Rust (bahasa Indonesia).
+// Report each RouteParseError in terms of what the user can enter.
 const PARSE_MESSAGES = {
-  Empty: "alamat kosong",
-  MissingPort: "port tidak ada (format host:port)",
-  BadPort: "port harus angka 1..65535",
-  BadHost: "nama host tidak sah (IPv6 harus dalam kurung siku, mis. [::1]:24832)",
-  BadAddress: "alamat IP berkurung siku tidak sah",
-  BadBleId: "pengenal BLE tidak sah (1..64 byte tanpa spasi/kontrol)",
+  Empty: "Enter an address",
+  MissingPort: "Include a port in host:port format",
+  BadPort: "Enter a port from 1 to 65535",
+  BadHost: "Enter a valid hostname. Put IPv6 addresses in square brackets, as in [::1]:24832",
+  BadAddress: "Enter a valid IP address in square brackets",
+  BadBleId: "Enter a BLE ID from 1 to 64 bytes without spaces or control characters",
 };
 const bad = (code) => ({ ok: false, code, message: PARSE_MESSAGES[code] });
 
@@ -196,21 +196,21 @@ export function manualLimitReached(peer, canonical) {
 }
 
 // Teks saran persis netdiag::advice_for (src/netdiag.rs); tes menjaga kesamaannya dengan Rust.
-const ADV_TS = "Periksa Tailscale aktif di kedua perangkat, firewall perangkat tujuan, dan izin tailnet (ACL) ke port aplikasi.";
-const ADV_LAN = "Pastikan Tetituts berjalan dan mendengarkan di perangkat tujuan, firewall mengizinkan port aplikasi, dan alamat serta port benar; coba IP langsung.";
+const ADV_TS = "Make sure Tailscale is running on both devices and check the destination firewall and tailnet ACL for the app's port.";
+const ADV_LAN = "Make sure Tetituts is running and listening on the destination device, the firewall allows the app's port, and the address and port are correct. Try using the IP address directly.";
 const withTail = (head) => [`${head} ${ADV_LAN}`, `${head} ${ADV_TS}`];
 export const NETDIAG_ADVICE = [
-  "Alamat tidak sah. Tulis IP atau nama host, dengan port bila perlu (mis. 192.168.1.10:24832).",
-  "Nama tidak dapat diurai. Periksa ejaan, pastikan MagicDNS aktif bila memakai nama Tailscale, atau gunakan alamat IP.",
-  "Nama diurai tetapi tidak memiliki alamat. Periksa catatan DNS atau gunakan alamat IP.",
-  ...withTail("Koneksi habis waktu; tujuan tidak menjawab."),
-  ...withTail("Tujuan menolak koneksi: layanan Tetituts belum aktif atau port tertutup."),
-  ...withTail("Tidak ada rute ke tujuan."),
-  ...withTail("Koneksi diputus oleh tujuan."),
-  "Koneksi diblokir kebijakan lokal atau firewall. Periksa izin jaringan aplikasi dan firewall perangkat ini.",
-  "Jabat tangan aman gagal. Pastikan tujuan menjalankan Tetituts versi yang cocok di port ini (bukan layanan lain).",
-  "Identitas perangkat tujuan tidak cocok atau belum dipasangkan. Pasangkan perangkat lebih dulu atau pasangkan ulang bila identitasnya berubah.",
-  ...withTail("Galat tak dikenal."),
+  "Invalid address. Enter an IP address or hostname, with a port if needed (for example, 192.168.1.10:24832).",
+  "The name could not be resolved. Check the spelling, make sure MagicDNS is enabled for Tailscale names, or use the IP address.",
+  "The name resolved to no addresses. Check the DNS records or use the IP address.",
+  ...withTail("The connection timed out. The destination did not respond."),
+  ...withTail("The destination refused the connection. Tetituts may be stopped or the port may be closed."),
+  ...withTail("There is no route to the destination."),
+  ...withTail("The destination reset the connection."),
+  "A local policy or firewall blocked the connection. Check the app's network permissions and the firewall on this device.",
+  "The secure handshake failed. Make sure a compatible version of Tetituts is listening on this port.",
+  "The destination device's identity is unrecognized. Pair it, or pair it again if its identity changed.",
+  ...withTail("Unknown error."),
 ];
 
 /** Pisah detail langkah gagal "<ringkasan>. <saran>" (netdiag::failed). Ringkasan bisa memuat ". "
@@ -230,11 +230,11 @@ export function splitDetail(detail) {
 // ---- Galat invoke ----
 const ERROR_TEXT = {
   alamat_manual_penuh: LIMIT_MESSAGE,
-  belum_tersedia: "Fitur ini belum tersedia di versi ini.",
+  belum_tersedia: "This feature is unavailable in this version.",
 };
 export function errorText(e) {
   if (e && ERROR_TEXT[e.code]) return ERROR_TEXT[e.code];
-  return String(e?.message ?? e ?? "Galat tak dikenal");
+  return String(e?.message ?? e ?? "Unknown error");
 }
 
 // Perangkat dan Koneksi mengamati satu pencarian LAN milik shell.
@@ -246,7 +246,7 @@ export function localAddressList(doc, notify) {
   const root = doc.createElement("div");
   root.setAttribute("class", "local-addresses");
   const title = doc.createElement("strong");
-  title.textContent = "Alamat komputer ini";
+  title.textContent = "This computer’s addresses";
   let previous = null;
   function update(me) {
     const addresses = new Set();
@@ -264,12 +264,12 @@ export function localAddressList(doc, notify) {
       const input = doc.createElement("input");
       input.setAttribute("type", "text");
       input.setAttribute("readonly", "");
-      input.setAttribute("aria-label", "Alamat LAN komputer ini");
+      input.setAttribute("aria-label", "This computer’s LAN address");
       input.value = address;
       const copy = doc.createElement("button");
       copy.setAttribute("type", "button");
-      copy.setAttribute("aria-label", `Salin alamat komputer ini ${address}`);
-      copy.textContent = "Salin alamat";
+      copy.setAttribute("aria-label", `Copy address ${address}`);
+      copy.textContent = "Copy address";
       copy.addEventListener("click", async () => {
         try {
           await doc.defaultView.navigator.clipboard.writeText(address);
@@ -278,14 +278,14 @@ export function localAddressList(doc, notify) {
           input.select();
           try {
             if (doc.execCommand?.("copy")) {
-              notify?.("Alamat komputer ini disalin.");
+              notify?.("This computer’s address was copied.");
               return;
             }
           } catch { /* WebView membatasi akses papan klip; alamat tetap terpilih. */ }
-          notify?.("Alamat dipilih. Gunakan pintasan Salin untuk menyalinnya.");
+          notify?.("Address selected. Use the Copy shortcut to copy it.");
           return;
         }
-        notify?.("Alamat komputer ini disalin.");
+        notify?.("This computer’s address was copied.");
       });
       row.append(input, copy);
       root.append(row);
@@ -296,17 +296,17 @@ export function localAddressList(doc, notify) {
 
 // ---- Tailscale ----
 const TS_TEXT = {
-  running: "Tailscale aktif",
-  stopped: "Tailscale berhenti atau belum masuk",
-  absent: "Tailscale tidak ditemukan",
-  unknown: "Status Tailscale belum diketahui",
+  running: "Tailscale is running",
+  stopped: "Tailscale is stopped or signed out",
+  absent: "Tailscale was not found",
+  unknown: "Tailscale status is unknown",
 };
-const TS_ABSENT_ADVICE = "Pasang Tailscale dari tailscale.com/download, lalu masuk ke jaringan Tailscale Anda.";
-const TS_EXPLAIN = "Pasangkan kedua perangkat di Tetituts setelah keduanya terhubung ke jaringan Tailscale yang sama.";
+const TS_ABSENT_ADVICE = "Install Tailscale from tailscale.com/download, then sign in to your Tailscale network.";
+const TS_EXPLAIN = "Connect both devices to the same Tailscale network, then pair them in Tetituts.";
 const isIpLiteral = (s) => parseV4(s) !== null || parseV6(s) !== null;
 
-const STEP_LABEL = { resolve: "Pencarian alamat", tcp: "Koneksi TCP", tls: "Koneksi aman (TLS)", trust: "Identitas perangkat" };
-const STATUS_TEXT = { ok: "Berhasil", failed: "Gagal", skipped: "Dilewati" };
+const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Device identity" };
+const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
@@ -353,22 +353,22 @@ export function mount(root, ctx) {
     s.append(h("h3", { tabindex: "-1" }, title), support);
     return { s, support };
   }
-  const lan = section("lan", "Perangkat di jaringan lokal");
+  const lan = section("lan", "Devices on the local network");
   const discovery = lanDiscovery(ctx);
   const addresses = localAddressList(doc, ctx.notify);
   const lanError = h("p", { "data-role": "lan-error", role: "alert" });
   lanError.hidden = true;
-  const lanRetry = button("lan-retry", "Coba lagi", () => startLan());
+  const lanRetry = button("lan-retry", "Try again", () => startLan());
   lanRetry.hidden = true;
   const lanErrBox = h("div", { class: "connect-lan-err" });
   lanErrBox.append(lanError, lanRetry);
   lanErrBox.hidden = true;
   const lanList = h("ul", { "data-role": "lan-list" });
   const lanEmpty = h("p", { "data-role": "lan-empty" },
-    "Belum ada komputer yang ditemukan. Hubungkan kedua komputer ke jaringan yang sama melalui Wi-Fi atau kabel. Di komputer tujuan, buka Tetituts dan pastikan “Terima koneksi masuk” aktif di Pengaturan. Daftar ini diperbarui otomatis.");
+    "No computers found yet. Connect both computers to the same Wi-Fi or wired network. On the target computer, open Tetituts and turn on “Accept incoming connections” in Settings. This list refreshes automatically.");
   lan.s.append(lanErrBox, lanEmpty, lanList, addresses.root);
 
-  const manual = section("manual", "Alamat manual");
+  const manual = section("manual", "Manual address");
   const hostInput = h("input", { type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none" });
   const portInput = h("input", { type: "text", "data-field": "port", inputmode: "numeric" });
   hostInput.value = "";
@@ -378,16 +378,16 @@ export function mount(root, ctx) {
   on(portInput, "keydown", onManualKey);
   const peerSelect = h("select", {
     "data-field": "peer",
-    title: "Pilih perangkat terpasang untuk memeriksa batas 8 alamat manual",
+    title: "Select a paired device to check whether it has reached the 8-address limit",
   });
   peerSelect.value = "";
   const field = (label, el) => { const l = h("label", {}, label); l.append(el); return l; };
   const fields = h("div", { class: "connect-fields" });
-  fields.append(field("IP atau nama host", hostInput), field("Port", portInput), field("Perangkat tujuan", peerSelect));
+  fields.append(field("IP address or hostname", hostInput), field("Port", portInput), field("Target device", peerSelect));
   const actions = h("div", { class: "connect-actions" });
   actions.append(
-    button("pair", "Pasangkan", () => act(pairManual)),
-    button("check", "Periksa koneksi", () => act(checkManual)),
+    button("pair", "Pair", () => act(pairManual)),
+    button("check", "Check connection", () => act(checkManual)),
   );
   manual.s.append(fields, actions);
 
@@ -395,7 +395,7 @@ export function mount(root, ctx) {
   const tsStatus = h("p", { "data-role": "ts-status" });
   const tsDetail = h("p", { "data-role": "ts-detail" });
   const tsDetails = h("details");
-  tsDetails.append(h("summary", {}, "Detail pemeriksaan"), tsDetail);
+  tsDetails.append(h("summary", {}, "Check details"), tsDetail);
   const tsAdvice = h("p", { "data-role": "ts-advice" });
   const tsExplain = h("p", { "data-role": "ts-explain" }, TS_EXPLAIN);
   const tsIps = h("p", { "data-role": "ts-ips" });
@@ -405,7 +405,7 @@ export function mount(root, ctx) {
   ts.s.append(
     tsStatus, tsAdvice, tsIps, tsName, tsDetails,
     tsExplain,
-    button("ts-probe", "Periksa Tailscale", () => act(() => ipc.invoke("tailscale_probe", {}))),
+    button("ts-probe", "Check Tailscale", () => act(() => ipc.invoke("tailscale_probe", {}))),
     tsList,
   );
 
@@ -415,9 +415,9 @@ export function mount(root, ctx) {
   const bleList = h("ul", { "data-role": "ble-list" });
   bleStatus.hidden = true;
   bleError.hidden = true;
-  const bleScan = button("ble-scan", "Cari perangkat", () => toggleBle());
+  const bleScan = button("ble-scan", "Find devices", () => toggleBle());
   ble.s.append(
-    h("p", { "data-role": "experimental" }, "Fitur eksperimental"),
+    h("p", { "data-role": "experimental" }, "Experimental features"),
     bleScan, bleStatus, bleError, bleList,
   );
   ble.s.hidden = true;
@@ -426,7 +426,7 @@ export function mount(root, ctx) {
   diagEl.hidden = true;
 
   const head = h("div", { class: "connect-head" });
-  head.append(h("h2", {}, "Koneksi"), commonSupport);
+  head.append(h("h2", {}, "Connections"), commonSupport);
   const leftCol = h("div", { class: "connect-col" });
   leftCol.append(manual.s, diagEl, lan.s);
   const rightCol = h("div", { class: "connect-col" });
@@ -460,7 +460,7 @@ export function mount(root, ctx) {
 
   async function diagnose(canonical) {
     lastEndpoint = canonical;
-    diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Memeriksa ${canonical}…`));
+    diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Checking ${canonical}…`));
     diagEl.hidden = false;
     try {
       await ipc.invoke("diagnose", { endpoint: canonical }); // string, bukan objek (K-5)
@@ -473,7 +473,7 @@ export function mount(root, ctx) {
 
   async function pairEndpoint(endpoint, statusTarget = statusEl) {
     await ipc.invoke("pair_with", { endpoint });
-    if (alive) setText(statusTarget, "Permintaan pemasangan dikirim.");
+    if (alive) setText(statusTarget, "Pairing request sent.");
   }
   const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
 
@@ -482,14 +482,14 @@ export function mount(root, ctx) {
   const bleEnabled = () => !!current?.settings?.experimental?.ble;
   function bleErrorText(e) {
     if (e?.code !== "belum_tersedia") return errorText(e);
-    if (ble.support.textContent === LABEL_NOT_IN_BUILD) return "Versi Tetituts ini belum menyertakan Bluetooth.";
-    return "Bluetooth belum tersedia. Setelah mengaktifkannya di Pengaturan, mulai ulang Tetituts.";
+    if (ble.support.textContent === LABEL_NOT_IN_BUILD) return "This build of Tetituts does not include Bluetooth.";
+    return "Bluetooth is unavailable. Turn it on in Settings, then restart Tetituts.";
   }
   const visible = () => alive && !root.hasAttribute("hidden");
   function renderBleButton() {
-    bleScan.textContent = bleActive ? "Hentikan pencarian" : "Cari perangkat";
+    bleScan.textContent = bleActive ? "Stop searching" : "Find devices";
     bleScan.setAttribute("aria-pressed", String(bleActive));
-    setText(bleStatus, bleActive ? "Mencari perangkat Bluetooth…" : "");
+    setText(bleStatus, bleActive ? "Searching for Bluetooth devices…" : "");
   }
   async function setBle(on) {
     if (on === bleActive) return;
@@ -522,7 +522,7 @@ export function mount(root, ctx) {
     lanOn = true;
     reportLanError("");
     ipc.invoke("lan_browse", { on: true }).catch((e) => {
-      if (alive) reportLanError(`Pencarian jaringan lokal gagal. ${errorText(e)}`);
+      if (alive) reportLanError(`Local network discovery failed. ${errorText(e)}`);
     });
   }
   discovery.retry = startLan;
@@ -559,7 +559,7 @@ export function mount(root, ctx) {
     const list = sortAddresses(c.addresses);
     if (list.length < 2) return null;
     const key = `${c.source}|${c.name}`;
-    const sel = h("select", { "data-field": "candidate-address", "aria-label": `Alamat untuk ${c.name}` });
+    const sel = h("select", { "data-field": "candidate-address", "aria-label": `Address for ${c.name}` });
     for (const a of list) { const o = h("option", { value: a }, a); sel.append(o); }
     sel.value = (chosenAddr.get(key) ?? []).find((a) => list.includes(a)) ?? list[0];
     sel.addEventListener("change", () => chosenAddr.set(key, [...(chosenAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]));
@@ -568,7 +568,7 @@ export function mount(root, ctx) {
   function candidateAddr(c, sel) {
     const list = sortAddresses(c.addresses);
     const first = sel && list.includes(sel.value) ? sel.value : list[0];
-    if (!first) { showError("Perangkat ini belum punya alamat."); return null; }
+    if (!first) { showError("This device has no address yet."); return null; }
     const p = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (!p.ok) { showError(`${first}: ${p.message}`); return null; }
     return p.canonical;
@@ -578,8 +578,8 @@ export function mount(root, ctx) {
     const li = h("li", { "data-candidate": c.name, "data-cand-addrs": c.ble_id ?? "" });
     li.append(h("span", { "data-role": "name" }, c.name));
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
-    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Sudah dipasangkan"));
-    li.append(rowButton("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => {
+    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
+    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
       setText(bleError, "");
       return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
@@ -608,11 +608,11 @@ export function mount(root, ctx) {
     const pickAddr = addressPicker(c);
     if (pickAddr) li.append(pickAddr);
     const addrOf = () => candidateAddr(c, pickAddr);
-    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Sudah dipasangkan"));
+    if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     if (withTry) {
-      li.append(rowButton("try", "Periksa koneksi", () => act(async () => { const a = addrOf(); if (a) await diagnose(a); })));
+      li.append(rowButton("try", "Check connection", () => act(async () => { const a = addrOf(); if (a) await diagnose(a); })));
     }
-    li.append(rowButton("pair", c.paired_hint ? "Pasangkan ulang" : "Pasangkan", () => act(async () => { const a = addrOf(); if (a) await pair(a); })));
+    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => act(async () => { const a = addrOf(); if (a) await pair(a); })));
     return li;
   }
 
@@ -633,7 +633,7 @@ export function mount(root, ctx) {
       }
       return row;
     });
-    diagEl.replaceChildren(h("h3", {}, `Hasil pemeriksaan ${lastEndpoint}`), ...rows);
+    diagEl.replaceChildren(h("h3", {}, `Connection check for ${lastEndpoint}`), ...rows);
     diagEl.hidden = false;
   }
 
@@ -693,7 +693,7 @@ export function mount(root, ctx) {
       peersKey = key;
       const prev = peerSelect.value;
       const opt = (v, t) => h("option", { value: v }, t);
-      peerSelect.replaceChildren(opt("", "Perangkat baru"), ...peers.map((p) => opt(p.id, p.name)));
+      peerSelect.replaceChildren(opt("", "New device"), ...peers.map((p) => opt(p.id, p.name)));
       peerSelect.value = peers.some((p) => p.id === prev) ? prev : "";
     }
 
@@ -708,8 +708,8 @@ export function mount(root, ctx) {
     const addrs = t?.addresses ?? [];
     const ips = addrs.filter(isIpLiteral);
     const names = addrs.filter((a) => !isIpLiteral(a));
-    setText(tsIps, ips.length ? `IP Tailscale perangkat ini: ${ips.join(", ")}` : "");
-    setText(tsName, names.length ? `Nama MagicDNS: ${names.join(", ")}` : "");
+    setText(tsIps, ips.length ? `This device’s Tailscale IP addresses: ${ips.join(", ")}` : "");
+    setText(tsName, names.length ? `MagicDNS names: ${names.join(", ")}` : "");
   }
 
   // Sinyal visibilitas: shell (app.js) menyembunyikan panel lewat atribut `hidden` pada root ini.

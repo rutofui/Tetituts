@@ -152,7 +152,7 @@ fn notify_new_offers(
                     .find(|p| p.id == t.peer)
                     .map(|p| p.name.as_str())
             })
-            .unwrap_or("perangkat lain");
+            .unwrap_or("another device");
         notify(
             tetituts::engine::api::hexid::encode(&t.offer),
             sender,
@@ -180,7 +180,7 @@ fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> 
             let _ = handle.emit_to(crate::tray::MAIN_LABEL, "tetituts://open-transfers", offer);
         });
     }) {
-        eprintln!("Tetituts: tindakan notifikasi tidak tersedia: {e}");
+        eprintln!("Tetituts: notification actions are unavailable: {e}");
     }
     let mut previous = HashSet::new();
     Box::new(move |state| {
@@ -200,12 +200,12 @@ fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> 
                 if let Err(e) = app
                     .notification()
                     .builder()
-                    .title(format!("Kiriman dari {sender}"))
+                    .title(format!("Incoming transfer from {sender}"))
                     .extra("offer", offer)
-                    .body(format!("{label} · Buka Tetituts untuk meninjau."))
+                    .body(format!("{label} · Open Tetituts to review."))
                     .show()
                 {
-                    eprintln!("Tetituts: notifikasi kiriman gagal: {e}");
+                    eprintln!("Tetituts: could not show the incoming transfer notification: {e}");
                     if let Some(w) = window() {
                         let _ =
                             w.request_user_attention(Some(tauri::UserAttentionType::Informational));
@@ -346,7 +346,7 @@ pub fn saved_receive_dir(settings: Option<Settings>) -> Option<PathBuf> {
 pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Option<String>) {
     let unusable = |dir: &Path, e: io::Error, what: &str| {
         format!(
-            "Folder penerimaan {} tidak dapat dipakai ({:?}). {what}",
+            "The receive folder {} is unavailable ({:?}). {what}",
             dir.display(),
             e.kind()
         )
@@ -357,7 +357,7 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
                 unusable(
                     &dir,
                     e,
-                    "Penerimaan berkas akan gagal sampai Anda memilih folder lain di Pengaturan.",
+                    "Choose another folder in Settings to receive files.",
                 )
             });
             (default.to_path_buf(), notice)
@@ -369,7 +369,7 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
                 Some(unusable(
                     default,
                     e,
-                    "Penerimaan berkas dimatikan; pilih folder lain di Pengaturan.",
+                    "File receiving is disabled. Choose another folder in Settings.",
                 )),
             ),
         },
@@ -391,9 +391,9 @@ pub const NOTICE_RECEIVE_DIR: &str = "folder_penerimaan";
 /// Pesan dialog fatal saat start gagal (identitas di keyring, folder profil, engine).
 pub fn fatal_message(detail: &str) -> String {
     format!(
-        "Tetituts tidak dapat dimulai.\n\n{detail}\n\nBila sistem meminta akses ke Keychain \
-         (penyimpanan kredensial), izinkan, lalu buka ulang Tetituts. Pastikan juga folder \
-         konfigurasi aplikasi dapat ditulis."
+        "Tetituts could not start.\n\n{detail}\n\nIf the system asks for access to the Keychain \
+         (credential store), grant access and reopen Tetituts. Make sure the application \
+         configuration folder is writable."
     )
 }
 
@@ -435,7 +435,7 @@ pub fn os_adapters(profile: &Profile, settings: Option<&Settings>) -> io::Result
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     let adapters: io::Result<Adapters> = Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "OS tidak didukung",
+        "This operating system is not supported.",
     ));
     let mut adapters = adapters?;
     adapters.ble = None;
@@ -471,7 +471,7 @@ pub fn ble_transport(
     }
     make()
         .map(Some)
-        .map_err(|e| format!("Bluetooth tidak dapat dimulai: {e}"))
+        .map_err(|e| format!("Could not start Bluetooth: {e}"))
 }
 
 /// Titik masuk nyata: direktori profil dari Tauri, identitas dari keyring, adaptor OS
@@ -489,7 +489,7 @@ pub fn start<R: tauri::Runtime>(
         &path.app_cache_dir().map_err(|e| e.to_string())?,
     );
     std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
-    let store = FileStore::new(&dirs.config).map_err(|e| format!("penyimpanan: {:?}", e.kind()))?;
+    let store = FileStore::new(&dirs.config).map_err(|e| format!("Storage: {:?}", e.kind()))?;
     let (receive, receive_notice) = receive_from_store(&store, &dirs.receive);
     let saved_settings = store.load().ok().and_then(|p| p.settings);
     let dirs = ProfileDirs { receive, ..dirs };
@@ -497,8 +497,8 @@ pub fn start<R: tauri::Runtime>(
     #[allow(unused_mut)]
     let mut cfg = engine_config(profile, &host_name(), &dirs);
     #[allow(unused_mut)]
-    let mut adapters =
-        os_adapters(profile, saved_settings.as_ref()).map_err(|e| format!("adaptor OS: {e}"))?;
+    let mut adapters = os_adapters(profile, saved_settings.as_ref())
+        .map_err(|e| format!("System adapter: {e}"))?;
     let ble_notice = match ble_transport(saved_settings.as_ref(), || {
         #[cfg(feature = "ble")]
         return platform_ble::transport();
@@ -538,7 +538,7 @@ pub fn start<R: tauri::Runtime>(
         profile_dir: dirs.config.clone(),
         on_state,
     })
-    .map_err(|e| format!("engine gagal start: {e}"))?;
+    .map_err(|e| format!("Could not start the engine: {e}"))?;
     if let Some(message) = receive_notice {
         rt.startup_notices
             .lock()
@@ -679,7 +679,7 @@ mod tests {
         state.transfers[0].offer = [9; 16];
         assert_eq!(
             update(&state, Some((false, false, false)))[0].1,
-            "perangkat lain"
+            "another device"
         );
         state.transfers[0].offer = [10; 16];
         assert!(update(&state, None).is_empty());
@@ -796,15 +796,15 @@ mod tests {
 
         // Tanpa folder tersimpan: bawaan rusak -> kosong (terima berkas mati) + Notice.
         assert_eq!(no_saved.0, PathBuf::new());
-        assert!(no_saved.1.unwrap().contains("dimatikan"));
+        assert!(no_saved.1.unwrap().contains("disabled"));
         // Folder tersimpan rusak: engine tetap memakainya -> "akan gagal", bukan "dimatikan";
         // bawaan tidak disentuh.
         let msg = saved_bad.1.unwrap();
         assert!(
-            msg.contains("akan gagal") && msg.contains("Tetituts-b"),
+            msg.contains("Choose another folder in Settings") && msg.contains("Tetituts-b"),
             "{msg}"
         );
-        assert!(!msg.contains("dimatikan"), "{msg}");
+        assert!(!msg.contains("disabled"), "{msg}");
         assert_eq!(saved_bad.0, healthy);
         assert!(
             default_untouched,
@@ -823,8 +823,8 @@ mod tests {
 
     #[test]
     fn fatal_message_names_the_cause_and_the_remedy() {
-        let m = fatal_message("Penyimpanan kredensial terkunci");
-        assert!(m.contains("Penyimpanan kredensial terkunci") && m.contains("Keychain"));
+        let m = fatal_message("The credential store is locked");
+        assert!(m.contains("The credential store is locked") && m.contains("Keychain"));
     }
 
     /// Nama perangkat macOS = nama komputer pilihan pengguna, lewat jalur absolut (bukan PATH).

@@ -44,7 +44,7 @@ export async function start(doc = globalThis.document) {
     update_available(version) {
       if (version) {
         settingsNav?.setAttribute("data-attention", "true");
-        settingsNav?.setAttribute("aria-label", `Pengaturan, pembaruan versi ${version} tersedia`);
+        settingsNav?.setAttribute("aria-label", `Settings, version ${version} available`);
       } else {
         settingsNav?.removeAttribute("data-attention");
         settingsNav?.removeAttribute("aria-label");
@@ -65,7 +65,7 @@ export async function start(doc = globalThis.document) {
         const b = doc.createElement("button");
         b.setAttribute("type", "button");
         b.setAttribute("data-action", "notice-open");
-        b.textContent = opts?.label || "Buka";
+        b.textContent = opts?.label || "Open";
         b.addEventListener("click", () => {
           show(target, true, opts);
         });
@@ -80,7 +80,7 @@ export async function start(doc = globalThis.document) {
       const x = doc.createElement("button");
       x.setAttribute("type", "button");
       x.setAttribute("data-action", "notice-dismiss");
-      x.setAttribute("aria-label", "Tutup pemberitahuan");
+      x.setAttribute("aria-label", "Dismiss notification");
       x.textContent = "×";
       x.addEventListener("click", clearNotice);
       noticeEl.append(x);
@@ -96,7 +96,7 @@ export async function start(doc = globalThis.document) {
       const mod = await import(`./panels/${name}.js`);
       mounted[name] = mod.mount(root, ctx);
     } catch (e) {
-      ctx.notify(`${root.getAttribute("aria-label") ?? name} gagal dibuka. ${e?.message ?? e}`);
+      ctx.notify(`Could not open ${root.getAttribute("aria-label") ?? name}. ${e?.message ?? e}`);
     }
   }
 
@@ -153,7 +153,7 @@ export async function start(doc = globalThis.document) {
       onboardingNav.hidden = !!nothingToDo;
       if (needPerm) {
         onboardingNav.setAttribute("data-attention", "true");
-        onboardingNav.setAttribute("aria-label", "Izin sistem, perlu perhatian");
+        onboardingNav.setAttribute("aria-label", "System permissions need attention");
       } else {
         onboardingNav.removeAttribute("data-attention");
         onboardingNav.removeAttribute("aria-label");
@@ -165,7 +165,7 @@ export async function start(doc = globalThis.document) {
       const count = pending.length;
       if (count) {
         transferNav.setAttribute("data-pending", String(count));
-        transferNav.setAttribute("aria-label", `Berkas, ${count} kiriman menunggu`);
+        transferNav.setAttribute("aria-label", `Files, ${count} pending transfer${count === 1 ? "" : "s"}`);
       } else {
         transferNav.removeAttribute("data-pending");
         transferNav.removeAttribute("aria-label");
@@ -175,7 +175,7 @@ export async function start(doc = globalThis.document) {
       try {
         p.update(s);
       } catch (e) {
-        ctx.notify(`Pembaruan panel gagal: ${e?.message ?? e}`);
+        ctx.notify(`Could not update this panel. ${e?.message ?? e}`);
       }
     }
   };
@@ -196,7 +196,7 @@ export async function start(doc = globalThis.document) {
     if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
   });
   const stopOpenTransfers = ipc.listen("tetituts://open-transfers", (offer) => {
-    if (!show("transfer", true, {offer})) ctx.notify("Selesaikan pemasangan untuk melihat kiriman.", { panel: "transfer", label: "Lihat kiriman", offer });
+    if (!show("transfer", true, {offer})) ctx.notify("Finish pairing to view the transfer.", { panel: "transfer", label: "View transfer", offer });
   });
   const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
     if (typeof ev === "object" && ev?.code === "identify") return;

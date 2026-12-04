@@ -19,7 +19,7 @@
   "peers": [
     {
       "id": "3333333333333333333333333333333333333333333333333333333333333333",
-      "name": "PC Kantor",
+      "name": "Office PC",
       "online": true,
       "pending_pair": false,
       "route": {
@@ -76,7 +76,7 @@
           "primary": false
         }
       ],
-      "receive_label": "Unduhan",
+      "receive_label": "Downloads",
       "last_error": null,
       "os": "windows"
     },
@@ -112,7 +112,7 @@
       "caps": [],
       "monitors": [],
       "receive_label": "",
-      "last_error": "koneksi ditolak",
+      "last_error": "connection refused",
       "os": null
     }
   ],
@@ -126,7 +126,7 @@
   ],
   "candidates": [
     {
-      "name": "Laptop Linux",
+      "name": "Linux Laptop",
       "addresses": [
         "192.168.1.31:24832"
       ],
@@ -135,7 +135,7 @@
       "ble_id": null
     },
     {
-      "name": "Ponsel",
+      "name": "Phone",
       "addresses": [],
       "source": "ble",
       "paired_hint": true,
@@ -165,7 +165,7 @@
       "offer": "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
       "peer": "3333333333333333333333333333333333333333333333333333333333333333",
       "direction": "send",
-      "label": "laporan.pdf dan 2 berkas lain",
+      "label": "report.pdf and 2 other files",
       "done": 52428800,
       "total": 157286400,
       "state": {
@@ -176,13 +176,13 @@
       "offer": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
       "peer": "2222222222222222222222222222222222222222222222222222222222222222",
       "direction": "receive",
-      "label": "foto",
+      "label": "photos",
       "done": 0,
       "total": 4096000,
       "state": {
         "type": "conflict",
         "entries": [
-          "foto/a.jpg"
+          "photos/a.jpg"
         ]
       }
     }
@@ -369,14 +369,14 @@
       "role": "controller",
       "feature": "capture",
       "route": "lan",
-      "status": "menunggu-gerbang"
+      "status": "pending-validation"
     },
     {
       "os": "linux",
       "role": "target",
       "feature": "inject",
       "route": "ble",
-      "status": "menunggu-gerbang"
+      "status": "pending-validation"
     }
   ]
 }

@@ -1,101 +1,101 @@
-# Gerbang rilis fisik (DS-F)
+# Physical release gates (DS-F)
 
-Gerbang GF adalah pengujian lintas perangkat nyata yang tidak dapat ditutup dari satu Mac. Satu runbook per gerbang. Semua gerbang saat ini **belum dijalankan (tidak ada perangkat)**, dan tidak ada dukungan OS, peran, fitur, atau rute yang diklaim. Status sel ada di [../matriks-kemampuan.md](../matriks-kemampuan.md).
+The GF gates require tests across physical devices. Each gate has a runbook. All gates are pending until the required devices are available, and they currently establish no claim of support for any OS, role, feature, or route. [Capability matrix](../matriks-kemampuan.md)
 
-## Indeks
+## Index
 
-| Gerbang | Runbook | Cakupan | Perangkat minimum |
+| Gate | Runbook | Scope | Minimum equipment |
 |---|---|---|---|
-| GF-MAC2 | [GF-MAC2.md](GF-MAC2.md) | Mac ↔ Mac: kendali, tepi layar, gerak pointer rantai penuh, clipboard, file, Broadcast ke subset, sleep, lock, multi-monitor, Retina campuran | 2 Mac + 1 perangkat ketiga (OS apa pun) untuk Broadcast ke subset; layar kedua untuk multi-monitor |
-| GF-WIN | [GF-WIN.md](GF-WIN.md) | Windows sebagai pengendali dan tujuan: capture, SendInput, DPI campuran, UIPI, clipboard teks dan file, penerima file | 1 PC Windows + 1 pendamping + 1 perangkat ketiga untuk Broadcast ke subset |
-| GF-X11 | [GF-X11.md](GF-X11.md) | Linux X11 kedua peran, clipboard teks dan file | 1 PC Linux sesi X11 + 1 pendamping + 1 perangkat ketiga untuk Broadcast ke subset |
-| GF-WL | [GF-WL.md](GF-WL.md) | Linux Wayland GNOME dan KDE, kedua peran, clipboard sesuai kemampuan compositor, terpisah | 1 PC Linux dengan kedua sesi + 1 pendamping + 1 perangkat ketiga untuk Broadcast ke subset |
-| GF-LAN | [GF-LAN.md](GF-LAN.md) | mDNS pada LAN nyata, multicast aktif dan diblokir, cabut kabel; banyak tujuan `X-MULTI-3` (GF-LAN.9) | 2 perangkat pada satu segmen; 4 perangkat (1 pengendali + 3 tujuan) untuk GF-LAN.9 |
-| GF-TS | [GF-TS.md](GF-TS.md) | Tailscale dua jaringan: MagicDNS, IP tailnet, langsung dan relay, port ditolak, parameter lease rute lambat (lihat juga [../../desktop/TAILSCALE.md](../../desktop/TAILSCALE.md)) | 2 perangkat pada tailnet |
-| GF-BLE | [GF-BLE.md](GF-BLE.md) | Bluetooth tanpa IP: pairing, input, teks, file sampai batas; BLE + IP | 2 perangkat dengan adaptor BLE |
-| GF-DRAG | [GF-DRAG.md](GF-DRAG.md) | Drag native per arah; arah yang wajib sebelum rilis mengikuti Q-10 | Pasangan OS terkait |
-| GF-PERF | [GF-PERF.md](GF-PERF.md) | p95 ≤ 20 ms LAN kabel; ≤ 40 ms saat 1 GiB; pelepasan ≤ 2 detik saat kabel dicabut atau paket dijatuhkan (dua arah dan satu arah); latensi input pada rute lambat saat pesan besar mengalir; latensi Wi-Fi dan Tailscale direct (GF-PERF.6) | 2 perangkat, LAN kabel; Wi-Fi dan tailnet untuk GF-PERF.6 |
-| GF-KEY | [GF-KEY.md](GF-KEY.md) | Keyboard lintas layout: karakter mengikuti layout tujuan; IME, dead key, AltGr; batas yang didukung dicatat | Pasangan OS dengan layout berbeda |
-| GF-DIST | [GF-DIST.md](GF-DIST.md) | Installer Windows bertanda tangan, macOS Developer ID + notarization, paket Linux, upgrade mempertahankan pairing, build distribusi tanpa kait uji | Kredensial signing + mesin bersih |
+| GF-MAC2 | [GF-MAC2.md](GF-MAC2.md) | Mac ↔ Mac control, screen edges, pointer movement across the full chain, clipboard, files, Broadcast to a subset, sleep, lock, multiple monitors, and mixed Retina configurations | 2 Macs, a third device running any OS for Broadcast to a subset, and a second display for the multi-monitor test |
+| GF-WIN | [GF-WIN.md](GF-WIN.md) | Windows as controller and target, capture, SendInput, mixed DPI, UIPI, clipboard text and files, and file reception | 1 Windows PC, a companion device, and a third device for Broadcast to a subset |
+| GF-X11 | [GF-X11.md](GF-X11.md) | Linux X11 in both roles, including clipboard text and files | 1 Linux PC running X11, a companion device, and a third device for Broadcast to a subset |
+| GF-WL | [GF-WL.md](GF-WL.md) | Test Linux Wayland on GNOME and KDE separately in both roles, with clipboard support according to each compositor's capabilities | 1 Linux PC with both sessions, a companion device, and a third device for Broadcast to a subset |
+| GF-LAN | [GF-LAN.md](GF-LAN.md) | mDNS on a physical LAN with multicast allowed and blocked, cable disconnect, and multiple targets `X-MULTI-3` (GF-LAN.9) | 2 devices on the same segment. GF-LAN.9 requires 4 devices (1 controller and 3 targets) |
+| GF-TS | [GF-TS.md](GF-TS.md) | Tailscale across two networks, including MagicDNS, tailnet IPs, direct and relay connections, blocked ports, and slow-route lease settings. [Tailscale guide](../../desktop/TAILSCALE.md) | 2 devices on the tailnet |
+| GF-BLE | [GF-BLE.md](GF-BLE.md) | Bluetooth without IP, including pairing, input, text, and files up to the limit, plus mixed BLE and IP | 2 devices with BLE adapters |
+| GF-DRAG | [GF-DRAG.md](GF-DRAG.md) | Native drag and drop in each direction. Q-10 lists the directions required for release | Device pair for each relevant combination of operating systems |
+| GF-PERF | [GF-PERF.md](GF-PERF.md) | p95 ≤ 20 ms on wired LAN, ≤ 40 ms during a 1 GiB transfer, release in ≤ 2 seconds when a cable is disconnected or packets are dropped (both directions and one direction), input latency on slow routes carrying large messages, and Wi-Fi and Tailscale direct latency (GF-PERF.6) | 2 devices and wired LAN. GF-PERF.6 also requires Wi-Fi and a tailnet |
+| GF-KEY | [GF-KEY.md](GF-KEY.md) | Keyboard input follows the target layout, including IME, dead keys, and AltGr. Record supported limits | Device pair with different keyboard layouts |
+| GF-DIST | [GF-DIST.md](GF-DIST.md) | Signed Windows installer, macOS Developer ID signing and notarization, Linux packages, preservation of pairing after upgrade, and distribution builds with test hooks disabled | Signing credentials and a clean machine |
 
-Langkah pertama tiap runbook OS: bangun dan luncurkan aplikasi desktop di target, lalu pastikan adaptor native terpilih.
+The first step of each OS runbook is to build and launch the desktop app on the target device, then confirm that the app selected the native adapter.
 
-## Template runbook
+## Runbook template
 
-Tiap `docs/gerbang/GF-XXX.md` memakai kerangka ini:
+Every `docs/gerbang/GF-XXX.md` uses this outline.
 
+```md
+# GF-XXX: <title>
+
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
+
+## Objective
+## Devices and prerequisites      (minimum hardware, OS versions, network, account, any H steps, build)
+## Step 0. Build and launch       (build on the target device, launch, and explain how to verify the native adapter)
+## Test steps                     (GF-XXX.1, GF-XXX.2, and so on; action and expected outcome for each step)
+## Measurements to record         (name, unit or format, and step)
+## Pass criteria                  (measurable outcomes; a skipped test cannot pass)
+## Matrix cells covered           (grid patterns and Table B IDs; see docs/matriks-kemampuan.md)
+## If a test fails                (record failure; keep the gate status at pending-validation with evidence "GF failed <date>"; no partial claims)
+## Results sheet                  (date, commit, each device's OS and version, route, results by step, evidence and logs)
 ```
-# GF-XXX: <judul>
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+## Status values
 
-## Tujuan
-## Perangkat dan prasyarat        (perangkat minimum, OS/versi, jaringan, akun, langkah H bila ada, build yang dipakai)
-## Langkah 0: bangun dan luncurkan  (bangun aplikasi desktop DI TARGET, luncurkan, pastikan adaptor native terpilih: cara memeriksanya)
-## Langkah uji                    (bernomor GF-XXX.1, GF-XXX.2, …; tiap langkah: aksi, hasil yang diharapkan)
-## Nilai yang dicatat             (tabel: nilai, satuan/format, langkah)
-## Kriteria lulus                 (terukur; tes yang melewati dirinya ≠ lulus)
-## Sel matriks yang ditutup       (pola sel grid + ID Tabel B; rujuk docs/matriks-kemampuan.md)
-## Bila gagal                     (apa yang dicatat; butir gerbang `gagal`; Status gerbang sel tetap `menunggu-gerbang` dengan Bukti "GF gagal <tanggal>"; tidak ada klaim parsial)
-## Lembar hasil                   (blok templat yang diisi penguji: tanggal, commit, OS+versi tiap perangkat, rute, hasil per langkah, bukti/log)
-```
+Record one of these statuses for each gate item on the results sheet.
 
-## Taksonomi status
-
-Butir gerbang (di lembar hasil) hanya salah satu dari:
-
-| Status | Arti |
+| Status | Meaning |
 |---|---|
-| `lulus` | Ada bukti dari perintah atau skenario yang tercantum. |
-| `gagal` | Kriteria tidak terpenuhi. |
-| `terblokir-manusia (H-n)` | Langkah manusia H-n belum dilakukan. |
-| `ditunda (Q-n)` | Pengguna memilih menunda. |
-| `belum dikerjakan` | Belum ada kode atau belum dijalankan. |
+| `passed` | The listed command or scenario produced supporting evidence. |
+| `failed` | The result did not meet the criteria. |
+| `blocked-on-manual-step (H-n)` | The required manual step H-n is pending. |
+| `deferred (Q-n)` | The user chose to defer the item. |
+| `not-implemented` | The code is missing or the test run is pending. |
 
-Baris matriks punya dua kolom status (format lengkap di [../matriks-kemampuan.md](../matriks-kemampuan.md), "Format kolom status"): **Status kode** (`terverifikasi-lokal`, `aplikasi-terkompilasi`, `adaptor-terkompilasi`, `belum dikompilasi`, `belum dikerjakan`; diisi WS-80 dengan bukti) dan **Status gerbang** (`menunggu-gerbang` atau `lulus-gerbang <ID> <YYYY-MM-DD>`; diisi penguji gerbang). Tidak ada nilai lain. `desktop/support-matrix.json` sudah memakai dua bidang `code_status` dan `gate_status` (rekonsiliasi WS-80; lihat matriks "Format kolom status").
+The matrix has two status columns. WS-80 records evidence for **Code status**, which accepts `verified-locally`, `app-compiled`, `adapter-compiled`, `not-compiled`, or `not-implemented`. The test operator records **Gate status**, which accepts `pending-validation` or `validation-passed <ID> <YYYY-MM-DD>`. The corresponding fields in `desktop/support-matrix.json` are `code_status` and `gate_status`. [Status column formats](../matriks-kemampuan.md#status-column-formats)
 
-## Aturan klaim
+## Rules for support claims
 
-- Dukungan OS, peran, fitur, atau rute hanya diklaim setelah gerbangnya lulus.
-- Bukti lokal (satu Mac, tes otomatis, cek kompilasi) tidak pernah menutup GF.
-- Tes yang melewati dirinya (`skip`, tes tanpa perangkat) bukan `lulus`.
-- Gagal berarti `gagal` untuk seluruh langkah terkait; tidak ada klaim parsial.
-- Sel grid hanya tertutup bila gerbang fungsi (menurut OS; `drag_native` → GF-DRAG) dan gerbang rute (`lan` → GF-LAN, `tailscale` → GF-TS, `ble` → GF-BLE) sama-sama lulus. Aturan lengkap (termasuk Broadcast ke subset, Wayland dua compositor, dan agregasi `drag_native`) di [../matriks-kemampuan.md](../matriks-kemampuan.md), "Aturan" butir 3.
-- **Batas tercatat TIDAK PERNAH menaikkan sel atau baris.** Batas yang ditemukan (compositor, OS, pengelola berkas, IME, UIPI) dicatat sebagai langkah `gagal` dengan catatan "batas: …" (bukan P1 bila tidak ada kerusakan keadaan) dan ditulis di kolom Bukti; baris tetap `menunggu-gerbang` (matriks, Aturan 4).
-- Setiap langkah yang dirujuk tabel "Sel matriks yang ditutup" sebuah runbook punya baris kriteria terukur di "Kriteria lulus" runbook itu; sel naik hanya bila semua langkah itu `lulus`.
+- Claim support for an OS, role, feature, or route only after its gate passes.
+- A single Mac, automated tests, and compilation checks provide local evidence. Physical gates require separate test runs.
+- A test that skips itself (`skip` or unavailable hardware) cannot pass.
+- Mark a failed step `failed` for all affected items and record no partial claims.
+- A grid cell can pass only when both the functional gate (by OS, with GF-DRAG for `drag_native`) and the route gate (`lan` → GF-LAN, `tailscale` → GF-TS, `ble` → GF-BLE) pass. The capability matrix includes the full criteria for Broadcast to a subset, the two Wayland compositors, and how to combine `drag_native` results. [Rule 3 in the capability matrix](../matriks-kemampuan.md#rules)
+- Record compositor, OS, file manager, IME, and UIPI limitations as `failed` with a note beginning `limit:`. Record them in the Evidence column and keep the row at `pending-validation`. Classify a limitation as P1 only if it leaves the application in a bad state. [Rule 4 in the capability matrix](../matriks-kemampuan.md#rules)
+- Each step cited under “Matrix cells covered” must have a measurable criterion under “Pass criteria.” All cited steps must pass for the cell to advance.
 
-## Aturan ukur pelepasan (AP)
+## Measuring release timing (AP)
 
-Dipakai semua runbook untuk kriteria "semua tuts/tombol milik sesi dilepas ≤ 2 detik" dan "pengendali kembali lokal ≤ 2 detik"; aturannya sama dengan GF-PERF.4.
+Use the same rules as GF-PERF.4 when checking that all session keys and buttons are released within 2 seconds and that the controller returns to local input within 2 seconds.
 
-1. **Titik acuan** = saat aksi pemicu: chord darurat, Ambil alih, `kill`, cabut kabel atau matikan Wi-Fi/Bluetooth, kunci layar, tidur, aturan DROP, membekukan proses. Bukan "pertukaran terakhir yang dapat memperbarui masa lease": titik itu tidak teramati pada build tanpa `dev-hooks`. Aksi selalu terjadi sesudah pertukaran terakhir, dan selisihnya paling banyak satu heartbeat.
-2. **Cara mencatat pada build tanpa `dev-hooks`:** satu rekaman video (kamera yang merekam kedua layar, atau perekam layar di kedua sisi dengan jam yang sama terlihat di kedua rekaman; ≥ 30 fps, 60 fps disarankan) yang memuat aksi pemicu, penampil input mentah di tujuan, dan indikator mode di pengendali. Penampil input mentah: halaman HTML lokal yang mencetak `keydown`/`keyup`/`mousedown`/`mouseup` dengan cap waktu (berlaku di semua OS), atau `xev` (X11), `wev` (Wayland), Keyboard Viewer (macOS, tuts saja); nama alat dicatat.
-3. **Waktu terukur** = selang dari bingkai aksi sampai bingkai pelepasan tampak (`keyup`/`mouseup` untuk SEMUA tuts dan tombol yang ditahan) atau, untuk "kembali lokal", sampai input lokal pengendali kembali mengenai aplikasi lokal.
-4. **Lulus** bila waktu terukur + satu heartbeat ≤ 2 detik: + 200 ms di rute cepat (`lan`, Tailscale direct; `LEASE_FAST_DEFAULT`, `src/proto.rs:1099-1103`), + 400 ms di rute lambat (Tailscale relay, BLE; `LEASE_SLOW_DEFAULT`, `src/proto.rs:1105-1109`). Tiap percobaan dinilai sendiri (bukan rata-rata); angka mentah dan angka tambahan dicatat terpisah.
-5. Log lease (`TETITUTS_LATENCY_LOG`, K-9) hanya ada di build `dev-hooks` dan hanya dipakai di GF-PERF, GF-TS.7, dan GF-BLE.9; runbook lain tidak membutuhkannya.
+1. Use the trigger action as the **reference point**. Triggers include the emergency shortcut, **Take control**, `kill`, disconnecting the Ethernet cable, disabling Wi-Fi or Bluetooth, locking the screen, sleep, a DROP rule, or freezing the process. The last exchange that could renew the lease is invisible in builds without `dev-hooks`. The trigger follows that exchange by at most one heartbeat interval.
+2. For builds without `dev-hooks`, record the trigger, a raw input viewer on the target, and the mode indicator on the controller. Use a single camera recording of both screens or record both screens separately with the same visible clock. Require at least 30 fps, preferably 60 fps. Record the raw input viewer used. Suitable viewers include a local HTML page that timestamps `keydown`, `keyup`, `mousedown`, and `mouseup` on any OS, `xev` on X11, `wev` on Wayland, or Keyboard Viewer on macOS for keys only.
+3. The measured interval starts at the frame containing the trigger and ends at the frame showing `keyup` or `mouseup` for every held key and button. To time the return to local control, end at the frame where the controller's local app receives local input again.
+4. Each trial passes if the measured interval plus one heartbeat interval is ≤ 2 seconds. Add 200 ms for fast routes (`lan`, Tailscale direct, `LEASE_FAST_DEFAULT` in `src/proto.rs:1099-1103`) or 400 ms for slow routes (Tailscale relay or BLE, `LEASE_SLOW_DEFAULT` in `src/proto.rs:1105-1109`). Record raw and adjusted times separately for each trial.
+5. Lease logging (`TETITUTS_LATENCY_LOG`, K-9) requires `dev-hooks`. Only GF-PERF, GF-TS.7, and GF-BLE.9 use it.
 
-## Pasangan berarah (plan: "Kompatibilitas", sembilan pasangan berarah, semua backend Linux)
+## Directional pairs
 
-Diisi dari lembar hasil GF-MAC2, GF-WIN, GF-X11, dan GF-WL (pendamping P boleh ber-OS apa pun, termasuk OS yang sama, supaya semua pasangan terisi). Satu pasangan `lulus` bila langkah kendali dasar (capture di pengendali, injeksi di tujuan) runbook terkait `lulus` untuk arah itu. Kolom Linux diisi per backend: X11, Wayland GNOME, Wayland KDE. Isi tiap sel dengan status butir gerbang + tanggal + lembar hasil; awal semua `belum dikerjakan`.
+The “Compatibility” section of the building plan covers nine directional pairs and all Linux backends. Use the GF-MAC2, GF-WIN, GF-X11, and GF-WL results sheets. Companion P can run any OS, including the same OS as the controller, to cover all pairs. A pair passes when its runbook verifies input capture on the controller and input injection on the target in that direction. For Linux, record results separately for X11, GNOME Wayland, and KDE Wayland. Include the gate item status, date, and results sheet in each cell. All pairs start at `not-implemented`.
 
-| Pengendali → tujuan | Runbook | Status (Linux: X11 / GNOME / KDE) |
+| Controller → target | Runbook | Status (Linux: X11 / GNOME / KDE) |
 |---|---|---|
-| macOS → macOS | GF-MAC2 | `belum dikerjakan` |
-| macOS → Windows | GF-WIN (P = Mac) | `belum dikerjakan` |
-| macOS → Linux | GF-X11, GF-WL (P = Mac) | `belum dikerjakan` / `belum dikerjakan` / `belum dikerjakan` |
-| Windows → macOS | GF-WIN (P = Mac) | `belum dikerjakan` |
-| Windows → Windows | GF-WIN (P = PC Windows kedua) | `belum dikerjakan` |
-| Windows → Linux | GF-WIN (P = Linux) atau GF-X11/GF-WL (P = Windows) | `belum dikerjakan` / `belum dikerjakan` / `belum dikerjakan` |
-| Linux → macOS | GF-X11, GF-WL (P = Mac) | `belum dikerjakan` / `belum dikerjakan` / `belum dikerjakan` |
-| Linux → Windows | GF-X11, GF-WL (P = Windows) | `belum dikerjakan` / `belum dikerjakan` / `belum dikerjakan` |
-| Linux → Linux | GF-X11, GF-WL (P = PC Linux kedua) | `belum dikerjakan` / `belum dikerjakan` / `belum dikerjakan` |
+| macOS → macOS | GF-MAC2 | `not-implemented` |
+| macOS → Windows | GF-WIN (P = Mac) | `not-implemented` |
+| macOS → Linux | GF-X11, GF-WL (P = Mac) | `not-implemented` / `not-implemented` / `not-implemented` |
+| Windows → macOS | GF-WIN (P = Mac) | `not-implemented` |
+| Windows → Windows | GF-WIN (P = second Windows PC) | `not-implemented` |
+| Windows → Linux | GF-WIN (P = Linux) or GF-X11/GF-WL (P = Windows) | `not-implemented` / `not-implemented` / `not-implemented` |
+| Linux → macOS | GF-X11, GF-WL (P = Mac) | `not-implemented` / `not-implemented` / `not-implemented` |
+| Linux → Windows | GF-X11, GF-WL (P = Windows) | `not-implemented` / `not-implemented` / `not-implemented` |
+| Linux → Linux | GF-X11, GF-WL (P = second Linux PC) | `not-implemented` / `not-implemented` / `not-implemented` |
 
-Baris "Kompatibilitas" plan terpenuhi hanya bila kesembilan baris `lulus` untuk semua backend Linux. Tabel ini catatan pelacakan; ia tidak menaikkan sel matriks sendiri.
+The building plan's compatibility criterion requires a pass in all nine rows for every applicable Linux backend. Update matrix cells separately using the functional and route gate results.
 
-## Mengisi lembar hasil dan memperbarui matriks
+## Completing results sheets and updating the matrix
 
-1. Jalankan runbook di perangkat nyata, isi **Lembar hasil** di berkas runbook: tanggal, commit, OS+versi tiap perangkat, rute, hasil per langkah, bukti/log.
-2. Beri status butir gerbang dari taksonomi di atas. Tanpa bukti, jangan isi `lulus`.
-3. Bila gerbang lulus, untuk tiap sel/baris yang ditutupnya (dan hanya bila semua gerbang penutupnya sudah lulus): kolom **Status gerbang** diganti `lulus-gerbang <ID> <YYYY-MM-DD>`, kolom **Status kode** tidak diubah, kolom **Bukti** ditambah jalur lembar hasil. Ubah `docs/matriks-kemampuan.md` **dan** `desktop/support-matrix.json` pada commit yang sama. Tulis `lulus-gerbang <ID> <tanggal>` hanya ke bidang `gate_status`; `code_status` tidak diubah. UI membaca JSON untuk melabeli fitur yang belum terverifikasi.
-4. Bila gagal, catat apa yang gagal di lembar hasil; Status gerbang tetap `menunggu-gerbang` dengan Bukti "GF-xx gagal <tanggal>, lembar hasil".
-5. Isi tabel "Pasangan berarah" di atas dari lembar hasil runbook OS.
+1. Run the procedure on physical devices and complete the runbook's **Results sheet** with the date, commit, each device's OS and version, route, outcomes by step, and links to evidence and logs.
+2. Assign each gate item one of the statuses above. A `passed` result requires evidence.
+3. For each cell or row that has passed every applicable gate, set **Gate status** to `validation-passed <ID> <YYYY-MM-DD>` and add the results sheet path in **Evidence**. Update `docs/matriks-kemampuan.md` and `desktop/support-matrix.json` in the same commit. Write the new value to `gate_status` in JSON and preserve `code_status`. The UI uses the JSON to label unverified features.
+4. For failed steps, record the details on the results sheet. Keep the cell at `pending-validation` and record “GF-xx failed <date>” plus the results sheet in **Evidence**.
+5. Update the directional pairs table using the OS runbook results.

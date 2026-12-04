@@ -4,767 +4,767 @@
     "role": "controller",
     "feature": "capture",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "controller",
     "feature": "capture",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "controller",
     "feature": "capture",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "target",
     "feature": "inject",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "target",
     "feature": "inject",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "target",
     "feature": "inject",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "clipboard_text",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "clipboard_text",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "clipboard_text",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "clipboard_files",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "clipboard_files",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "clipboard_files",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "file_transfer",
     "route": "lan",
-    "code_status": "terverifikasi-lokal",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "verified-locally",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "file_transfer",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "file_transfer",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "controller",
     "feature": "broadcast",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "controller",
     "feature": "broadcast",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "controller",
     "feature": "broadcast",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "controller",
     "feature": "capture",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "controller",
     "feature": "capture",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "controller",
     "feature": "capture",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "target",
     "feature": "inject",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "target",
     "feature": "inject",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "target",
     "feature": "inject",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "clipboard_text",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "clipboard_text",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "clipboard_text",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "clipboard_files",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "clipboard_files",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "clipboard_files",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "file_transfer",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "file_transfer",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "file_transfer",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "controller",
     "feature": "broadcast",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "controller",
     "feature": "broadcast",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "controller",
     "feature": "broadcast",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "controller",
     "feature": "capture",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "controller",
     "feature": "capture",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "controller",
     "feature": "capture",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "target",
     "feature": "inject",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "target",
     "feature": "inject",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "target",
     "feature": "inject",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "clipboard_text",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "clipboard_text",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "clipboard_text",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "clipboard_files",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "clipboard_files",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "clipboard_files",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "file_transfer",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "file_transfer",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "file_transfer",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "controller",
     "feature": "broadcast",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "controller",
     "feature": "broadcast",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "controller",
     "feature": "broadcast",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "controller",
     "feature": "capture",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "controller",
     "feature": "capture",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "controller",
     "feature": "capture",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "target",
     "feature": "inject",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "target",
     "feature": "inject",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "target",
     "feature": "inject",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "clipboard_text",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "clipboard_text",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "clipboard_text",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "clipboard_files",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "clipboard_files",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "clipboard_files",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "file_transfer",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "file_transfer",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "file_transfer",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "controller",
     "feature": "broadcast",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "controller",
     "feature": "broadcast",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "controller",
     "feature": "broadcast",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "drag_native",
     "route": "lan",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "drag_native",
     "route": "tailscale",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "drag_native",
     "route": "ble",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "drag_native",
     "route": "lan",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "drag_native",
     "route": "tailscale",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "drag_native",
     "route": "ble",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "drag_native",
     "route": "lan",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "drag_native",
     "route": "tailscale",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "drag_native",
     "route": "ble",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "drag_native",
     "route": "lan",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "drag_native",
     "route": "tailscale",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "drag_native",
     "route": "ble",
-    "code_status": "belum dikerjakan",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "not-implemented",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "drop_zone",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "drop_zone",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "macos",
     "role": "both",
     "feature": "drop_zone",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "drop_zone",
     "route": "lan",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "drop_zone",
     "route": "tailscale",
-    "code_status": "aplikasi-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "app-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "windows",
     "role": "both",
     "feature": "drop_zone",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "drop_zone",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "drop_zone",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux",
     "role": "both",
     "feature": "drop_zone",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "drop_zone",
     "route": "lan",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "drop_zone",
     "route": "tailscale",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   },
   {
     "os": "linux_wayland",
     "role": "both",
     "feature": "drop_zone",
     "route": "ble",
-    "code_status": "adaptor-terkompilasi",
-    "gate_status": "menunggu-gerbang"
+    "code_status": "adapter-compiled",
+    "gate_status": "pending-validation"
   }
 ]

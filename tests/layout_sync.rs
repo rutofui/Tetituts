@@ -467,7 +467,7 @@ fn capture_start_failed_permission_denied_auto_recovers_on_grant() {
         next_matching(&rx, |ev| matches!(
             ev,
             EngineEvent::Notice { code, message }
-                if *code == "capture_berhenti" && message.contains("Pemantauan Input")
+                if *code == "capture_berhenti" && message.contains("Input Monitoring")
         )),
         "kegagalan izin saat start harus memunculkan notice ramah pengguna"
     );

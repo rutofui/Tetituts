@@ -139,7 +139,7 @@ fn write_steps(
     }
     if !write() {
         return Err(ClipWriteError::Io(io::Error::other(
-            "clipboard: writeObjects gagal",
+            "Clipboard: writeObjects failed",
         )));
     }
     Ok(n)
@@ -260,7 +260,7 @@ impl ClipboardBackend for System {
             if access_denied(&pb) {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "clipboard: akses pasteboard ditolak (Pengaturan Sistem > Privasi > Pasteboard)",
+                    "clipboard: Pasteboard access was denied (System Settings > Privacy & Security > Pasteboard)",
                 ));
             }
             // Token dibaca SEBELUM isi: bila isi berubah selama membaca, token sudah basi.
@@ -291,7 +291,7 @@ impl ClipboardBackend for System {
         let item = marker_item(&self.profile);
         if !item.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString }) {
             return Err(ClipWriteError::Io(io::Error::other(
-                "clipboard: setString gagal",
+                "Clipboard: setString failed",
             )));
         }
         self.write_items(vec![item], expect)
@@ -301,7 +301,7 @@ impl ClipboardBackend for System {
         if paths.is_empty() {
             return Err(ClipWriteError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "clipboard: daftar berkas kosong",
+                "Clipboard: the file list is empty",
             )));
         }
         let mut items = Vec::with_capacity(paths.len());
@@ -309,14 +309,17 @@ impl ClipboardBackend for System {
             let s = p.to_str().filter(|_| p.is_absolute()).ok_or_else(|| {
                 ClipWriteError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("clipboard: path harus absolut dan UTF-8: {}", p.display()),
+                    format!(
+                        "Clipboard: expected an absolute path in UTF-8: {}",
+                        p.display()
+                    ),
                 ))
             })?;
             let url = NSURL::fileURLWithPath(&NSString::from_str(s));
             let Some(abs) = url.absoluteString() else {
                 return Err(ClipWriteError::Io(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "clipboard: path tidak bisa menjadi URL",
+                    "Clipboard: the path could not be converted to a URL",
                 )));
             };
             // Penanda asal di item pertama saja: `types` menggabungkan semua item.
@@ -327,7 +330,7 @@ impl ClipboardBackend for System {
             };
             if !item.setString_forType(&abs, unsafe { NSPasteboardTypeFileURL }) {
                 return Err(ClipWriteError::Io(io::Error::other(
-                    "clipboard: setString (file-url) gagal",
+                    "Clipboard: setString for a file URL failed",
                 )));
             }
             items.push(item);

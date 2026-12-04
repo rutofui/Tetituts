@@ -176,7 +176,7 @@ pub fn keyring_identity(account: &str) -> Result<tetituts::identity::Identity, S
             Ok(identity)
         }
         Err(error) => Err(format!(
-            "Penyimpanan kredensial terkunci atau tidak tersedia: {error}"
+            "The credential store is locked or unavailable: {error}"
         )),
     }
 }

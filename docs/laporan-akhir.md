@@ -1,266 +1,270 @@
-# Laporan akhir Tetituts (WS-80, gelombang 6)
+# Tetituts final report (WS-80, wave 6)
 
-Tanggal: 2026-12-01. Dasar: HEAD `e45235f` (`orchestrator: gelombang 5`) ditambah perubahan WS-80 (47 berkas; di-commit konduktor sebagai 51ded94 dan digabung di 74f0394). Mesin: satu Mac Apple Silicon (macOS 27.3). Semua perintah berat dijalankan lewat `jalankan-aman.sh`; laporan ini ditulis dari log yang sudah ada dan tidak menjalankan perintah baru. Perbaikan 1 (review WS-80, bagian 10) menjalankan ulang tes yang terdampak; log di `RUN/rincian/WS-80-verifikasi/fix1/`. Berkas koordinasi (RUN): `<folder-log-lokal>`, disingkat `RUN`.
+This report records the verification state on 2026-12-01. The baseline was HEAD `e45235f` (wave 5 of orchestration) plus WS-80 changes across 47 files. The coordinator committed them as `51ded94` and merged them in `74f0394`. Tests ran on one Apple Silicon Mac with macOS 27.3. All resource-intensive commands ran through `jalankan-aman.sh`. The report was written from existing logs. Fix 1, from the WS-80 review in section 10, reran affected tests and saved logs under `RUN/rincian/WS-80-verifikasi/fix1/`. `RUN` denotes the local coordination and log directory, `<folder-log-lokal>`.
 
-## 1. Ringkasan dan pernyataan DS-L
+Status labels in the prose and tables use their English equivalents. Historical script output, identifiers, and log paths retain the values recorded at the time.
 
-**DS-L belum tercapai (laporan lokal parsial).**
+## 1. Summary and DS-L status
 
-Butir L wajib yang belum `lulus` (10 dari 18):
+**DS-L remained incomplete. This report covers partial local verification.**
 
-| Butir | Status | Langkah manusia |
+Ten of the 18 required L items had yet to pass.
+
+| Item | Status | Manual step |
 |---|---|---|
-| L-03 | `terblokir-manusia (H-3)` | H-3 (bagian UI); bagian otomatis lulus |
-| L-04 | `terblokir-manusia (H-1a, H-1b)` | H-1a, H-1b |
-| L-05 | `terblokir-manusia (H-1a, H-1b, H-3)` | H-1a, H-1b, H-3 |
-| L-06 | `terblokir-manusia (H-1a, H-1b, H-3)` | H-1a, H-1b, H-3 |
-| L-08 | `terblokir-manusia (H-3, H-1b)` | H-1b, H-3 |
-| L-09 | `terblokir-manusia (H-1b)` | H-1b |
-| L-11 | `terblokir-manusia (H-3, H-1b)` | H-1b, H-3 |
-| L-12 | `terblokir-manusia (H-1b)` | H-1b |
-| L-15 | `terblokir-manusia (H-3, H-1b)` | H-1b, H-3 |
-| L-18 | `terblokir-manusia (H-1a, H-1b, H-4)` | H-1a, H-1b, H-4 |
+| L-03 | `blocked-on-manual-step (H-3)` | H-3 remains for the UI portion. The automated portion passed. |
+| L-04 | `blocked-on-manual-step (H-1a, H-1b)` | H-1a, H-1b |
+| L-05 | `blocked-on-manual-step (H-1a, H-1b, H-3)` | H-1a, H-1b, H-3 |
+| L-06 | `blocked-on-manual-step (H-1a, H-1b, H-3)` | H-1a, H-1b, H-3 |
+| L-08 | `blocked-on-manual-step (H-3, H-1b)` | H-1b, H-3 |
+| L-09 | `blocked-on-manual-step (H-1b)` | H-1b |
+| L-11 | `blocked-on-manual-step (H-3, H-1b)` | H-1b, H-3 |
+| L-12 | `blocked-on-manual-step (H-1b)` | H-1b |
+| L-15 | `blocked-on-manual-step (H-3, H-1b)` | H-1b, H-3 |
+| L-18 | `blocked-on-manual-step (H-1a, H-1b, H-4)` | H-1a, H-1b, H-4 |
 
-Delapan butir `lulus`: L-01, L-02, L-07, L-10, L-13, L-14, L-16, L-17. Tidak ada butir `gagal`. Semua butir di atas yang `terblokir-manusia` juga butuh H-3b setelah langkah H-nya dikerjakan, karena jalur macOS berubah sejak G-4 (bagian 3).
+Eight items passed: L-01, L-02, L-07, L-10, L-13, L-14, L-16, and L-17. Zero items failed. All blocked items also require H-3b after their listed manual steps because the macOS path changed after G-4 (section 3).
 
-Pernyataan lain yang berlaku:
+- No physical gate (GF-*) passed. The project claimed no support for any OS, role, feature, or route (sections 4 and 5).
+- Q-10 used option (b). At least one direction of cross-OS native drag and drop must pass GF-DRAG before release to other users. Native drag and drop remains `not-implemented` on every OS after WS-75 stopped, so **an external release remained blocked**. The drop zone is a temporary substitute for the requested cross-screen drag and drop.
+- Windows, Linux (X11 and Wayland), and Bluetooth remained outside the support claims. Their adapters were cross-checked (`adapter-compiled`) and physical validation remained pending (`pending-validation`). Neither the Windows nor Linux desktop application had been built.
+- The final adversarial review in `RUN/rincian/WS-80-review-akhir.md` found no critical or high-severity issues. Tests covered the fixes for R-1 and R-2 (`RUN/rincian/WS-80-S-F.md`). Fix 1 resolved R-5 for both new and existing peers, covered by `engine::tests::failed_pairing_save_restores_manual_addresses`. R-3 became a K-2 contract erratum and R-4 became a documented limitation (section 7).
 
-- Tidak ada gerbang fisik (GF-*) yang lulus. Tidak ada dukungan OS, peran, fitur, atau rute yang diklaim (bagian 4 dan 5).
-- Q-10 dijawab (b): minimal satu arah drag native lintas OS wajib lulus GF-DRAG sebelum rilis ke orang lain. Drag native `belum dikerjakan` di semua OS (WS-75 berhenti), jadi **tidak ada rilis ke orang lain sekarang**. Zona drop hanya pengganti sementara, bukan pemenuhan permintaan "drag lintas layar".
-- Windows, Linux (X11 dan Wayland), dan Bluetooth tidak diklaim. Statusnya `adaptor-terkompilasi` (cek silang) dan `menunggu-gerbang`; aplikasi desktop untuk OS itu belum pernah dibangun.
-- Review adversarial akhir (`RUN/rincian/WS-80-review-akhir.md`): tidak ada temuan kritis atau tinggi. R-1, R-2 diperbaiki dan ditutup tes (`RUN/rincian/WS-80-S-F.md`); R-5 diperbaiki penuh (kasus peer baru dan peer lama) dan ditutup tes `engine::tests::failed_pairing_save_restores_manual_addresses` di Perbaikan 1; R-3 dicatat sebagai ERATA kontrak K-2 dan R-4 sebagai keterbatasan (bagian 7).
+## 2. Workstream status
 
-## 2. Status tiap workstream
+The first-line STATUS entries in `RUN/laporan-WS-<nn>.md` and the reviews in `RUN/review-WS-<nn>*.md` are the sources. Every workstream that ran passed adversarial review after fixes. The notes list remaining work dependent on manual steps or physical devices.
 
-Sumber: `RUN/laporan-WS-<nn>.md` (STATUS di baris awal) dan `RUN/review-WS-<nn>*.md`. Semua WS yang dijalankan lulus review adversarial setelah perbaikan; kolom "Catatan" memuat sisa yang bergantung pada manusia atau perangkat.
-
-| WS | Status | Catatan | Rujukan |
+| WS | Status | Notes | Reference |
 |---|---|---|---|
-| WS-00 | TUNTAS | Baseline dan kontrak inti | `laporan-WS-00.md` |
-| WS-01 | TUNTAS | Kerangka paket platform | `laporan-WS-01.md` |
-| WS-02 | TUNTAS | Kerangka desktop dan relokasi UI | `laporan-WS-02.md` |
-| WS-03 | TUNTAS | Jalur ad-hoc dan identitas uji terbukti; jalur `--identity "Tetituts Local Dev"` terblokir-manusia (H-1a) | `laporan-WS-03.md` |
-| WS-04 | TUNTAS | Irisan tipis; tag `kontrak-beku` | `laporan-WS-04.md` |
-| WS-10 | TUNTAS | Transport multi-peer dan trust store | `laporan-WS-10.md` |
-| WS-11 | TUNTAS | Pairing kode 6 digit | `laporan-WS-11.md` |
-| WS-12 | TUNTAS | Lease tanpa I/O dan mux tautan | `laporan-WS-12.md` |
-| WS-13 | TUNTAS | Router, tata letak, Broadcast | `laporan-WS-13.md` |
-| WS-14 | TUNTAS | Sinkronisasi clipboard | `laporan-WS-14.md` |
-| WS-15 | TUNTAS | Manajer transfer | `laporan-WS-15.md` |
-| WS-16 | TUNTAS | Discovery, Tailscale, diagnostik rute | `laporan-WS-16.md` |
-| WS-20 | TUNTAS (bagian murni) | Uji berizin menunggu H-1a, H-1b | `laporan-WS-20.md` |
-| WS-21 | TUNTAS (bagian tanpa izin) | Uji-diri clipboard dari bundel terblokir-manusia (H-1a, H-1b) | `laporan-WS-21.md` |
-| WS-30 | TUNTAS | Engine, sesi, jaringan, kendali, Broadcast | `laporan-WS-30.md` |
-| WS-31 | TUNTAS (bagian kait) | Tiket hunk `src/engine/mod.rs` ditangani konduktor di G3 | `laporan-WS-31.md` |
-| WS-40 | TUNTAS | Runtime desktop | `laporan-WS-40.md` |
-| WS-50 | TUNTAS | UI perangkat, pairing, onboarding izin | `laporan-WS-50.md` |
-| WS-51 | TUNTAS | UI tata letak multi-perangkat | `laporan-WS-51.md` |
-| WS-52 | TUNTAS | UI transfer, zona drop, clipboard, Broadcast | `laporan-WS-52.md` |
-| WS-53 | TUNTAS | UI koneksi manual, Tailscale, pengaturan | `laporan-WS-53.md` |
-| WS-60 | TUNTAS | Verifikasi lokal; DS-L belum tercapai karena butir terblokir-manusia | `laporan-WS-60.md`, `docs/uji-lokal.md` |
-| WS-70 | TUNTAS | Windows, `adaptor-terkompilasi`, `menunggu-gerbang` GF-WIN | `laporan-WS-70.md` |
-| WS-71 | TUNTAS | Linux X11, `adaptor-terkompilasi` (uji Xvfb di Docker bukan bukti L), `menunggu-gerbang` GF-X11 | `laporan-WS-71.md` |
-| WS-72 | TUNTAS | Linux Wayland, `adaptor-terkompilasi`, `menunggu-gerbang` GF-WL | `laporan-WS-72.md` |
-| WS-74 | TUNTAS | Lapisan inti BLE dengan tautan tiruan; adaptor `adaptor-terkompilasi`; uji asap macOS terblokir-manusia (H-2) | `laporan-WS-74.md` |
-| WS-75 | TUNTAS (bagian tanpa izin); spike BERHENTI | H-4 belum dilakukan, keputusan bawaan "berhenti"; L-18 `terblokir-manusia (H-4)` | `laporan-WS-75.md`, `docs/spike-drag-macos.md` |
-| WS-76 | TIDAK DIJALANKAN | Bersyarat pada WS-75 "lanjut"; WS-75 berhenti | - |
-| WS-77 | TUNTAS (bagian lokal) | Berkas CI dan bundler ditulis, belum pernah dijalankan (Q-2); `test-dist.sh` lulus; signing terblokir-manusia (H-DIST) | `laporan-WS-77.md` |
-| WS-78 | TUNTAS | 11 runbook gerbang dan kerangka matriks | `laporan-WS-78.md` |
-| WS-79 | TIDAK DIJALANKAN | Tertunda: menunggu perangkat dan Q-9; Q-9 diperlakukan (b) karena WS-75 berhenti | - |
-| WS-80 | TUNTAS (belum di-commit) | Dokumen ini; kewajiban: `RUN/rincian/WS-80-kewajiban-status.md`; status sub-tugas: `RUN/status-WS-80.md` | `RUN/laporan-WS-80.md` (ditulis Opus) |
+| WS-00 | Complete | Baseline and core contract | `laporan-WS-00.md` |
+| WS-01 | Complete | Platform crate scaffolding | `laporan-WS-01.md` |
+| WS-02 | Complete | Desktop scaffolding and UI relocation | `laporan-WS-02.md` |
+| WS-03 | Complete | The ad-hoc path and test identity were verified. The `--identity "Tetituts Local Dev"` path remains blocked on H-1a. | `laporan-WS-03.md` |
+| WS-04 | Complete | Thin end-to-end slice and tag `kontrak-beku` | `laporan-WS-04.md` |
+| WS-10 | Complete | Multi-peer transport and trust store | `laporan-WS-10.md` |
+| WS-11 | Complete | Six-digit pairing | `laporan-WS-11.md` |
+| WS-12 | Complete | I/O-free lease logic and link multiplexing | `laporan-WS-12.md` |
+| WS-13 | Complete | Router, layout, and Broadcast | `laporan-WS-13.md` |
+| WS-14 | Complete | Clipboard synchronization | `laporan-WS-14.md` |
+| WS-15 | Complete | Transfer manager | `laporan-WS-15.md` |
+| WS-16 | Complete | Discovery, Tailscale, and route diagnostics | `laporan-WS-16.md` |
+| WS-20 | Complete for pure logic | Tests requiring permissions await H-1a and H-1b. | `laporan-WS-20.md` |
+| WS-21 | Complete for tests without permissions | Clipboard self-test from the signed bundle awaits H-1a and H-1b. | `laporan-WS-21.md` |
+| WS-30 | Complete | Engine, sessions, networking, control, and Broadcast | `laporan-WS-30.md` |
+| WS-31 | Complete for hooks | The coordinator handled the `src/engine/mod.rs` patch ticket in G3. | `laporan-WS-31.md` |
+| WS-40 | Complete | Desktop runtime | `laporan-WS-40.md` |
+| WS-50 | Complete | Devices UI, pairing, and permission onboarding | `laporan-WS-50.md` |
+| WS-51 | Complete | Multi-device layout UI | `laporan-WS-51.md` |
+| WS-52 | Complete | Transfer UI, drop zone, clipboard, and Broadcast | `laporan-WS-52.md` |
+| WS-53 | Complete | Manual connections, Tailscale, and settings UI | `laporan-WS-53.md` |
+| WS-60 | Complete | Local verification. DS-L remained incomplete due to manual blockers. | `laporan-WS-60.md`, `docs/uji-lokal.md` |
+| WS-70 | Complete | Windows adapter compiled. GF-WIN remains pending. | `laporan-WS-70.md` |
+| WS-71 | Complete | Linux X11 adapter compiled. GF-X11 remains pending. Xvfb in Docker does not count as L evidence. | `laporan-WS-71.md` |
+| WS-72 | Complete | Linux Wayland adapter compiled. GF-WL remains pending. | `laporan-WS-72.md` |
+| WS-74 | Complete | BLE core layer ran over a simulated link and adapters compiled. The macOS smoke test awaits H-2. | `laporan-WS-74.md` |
+| WS-75 | Complete for tests without permissions. Experiment stopped. | H-4 remained pending and the default decision was to stop. L-18 is `blocked-on-manual-step (H-4)`. | `laporan-WS-75.md`, `docs/spike-drag-macos.md` |
+| WS-76 | Did not run | Required WS-75 to continue. WS-75 stopped. | — |
+| WS-77 | Complete for local work | CI and bundler files were written and had yet to run (Q-2). `test-dist.sh` passed. Signing awaits H-DIST. | `laporan-WS-77.md` |
+| WS-78 | Complete | 11 gate runbooks and the matrix structure | `laporan-WS-78.md` |
+| WS-79 | Did not run | Deferred pending hardware and Q-9. Q-9 was treated as (b) because WS-75 stopped. | — |
+| WS-80 | Complete and uncommitted at the time of writing | This report. Obligations in `RUN/rincian/WS-80-kewajiban-status.md` and subtask status in `RUN/status-WS-80.md`. | `RUN/laporan-WS-80.md` (written by Opus) |
 
-## 3. Status tiap butir L
+## 3. L item status
 
-Taksonomi plan: `lulus`, `gagal`, `terblokir-manusia (H-n)`, `ditunda (Q-n)`, `belum dikerjakan`. Q-3 tidak ditunda (G-5 dijalankan), jadi L-16 dinilai penuh.
+The plan uses `passed`, `failed`, `blocked-on-manual-step (H-n)`, `deferred (Q-n)`, and `not-implemented`. G-5 ran under Q-3, so L-16 was assessed in full.
 
-### 3.1 Perbandingan build dengan WS-60 (H-3b)
+### 3.1 Build comparison with WS-60 (H-3b)
 
-HEAD sekarang `e45235f` + perubahan kerja; WS-60 menguji `5f8d14d` + perubahan kerja. `git diff --stat 5f8d14d -- platform/macos desktop/src src/engine` = 10 berkas, 1637 sisipan, 97 hapusan (`desktop/src/{cmd_net,cmd_state,runtime}.rs`, `platform/macos/src/{capture,permissions}.rs`, `platform/macos/tests/system_permissions.rs`, `src/engine/{control,mod,net,sharing}.rs`). **Jalur macOS berubah sejak G-4: ya.** Hash berbeda dari WS-60, jadi bukti manual WS-60 tidak berlaku untuk build ini (sumber: `RUN/rincian/WS-80-V2.md`).
+The report's HEAD was `e45235f` plus working changes. WS-60 had tested `5f8d14d` plus working changes. `git diff --stat 5f8d14d -- platform/macos desktop/src src/engine` showed 10 files, 1637 insertions, and 97 deletions across `desktop/src/{cmd_net,cmd_state,runtime}.rs`, `platform/macos/src/{capture,permissions}.rs`, `platform/macos/tests/system_permissions.rs`, and `src/engine/{control,mod,net,sharing}.rs`. **The macOS path changed after G-4.** Because the hashes differ from WS-60, its manual evidence does not apply to this build. See `RUN/rincian/WS-80-V2.md`.
 
-| Artefak | sha256 build ini (WS-80, 2026-12-01) | Catatan WS-60 |
+| Artifact | SHA-256 for this build (WS-80, 2026-12-01) | WS-60 notes |
 |---|---|---|
-| Biner rilis `dist-release` (tanpa dev-hooks) | `6cfdd01c185a0932ef22b2aa834a9b1871e70215fe7833744930e3f1a575a2f7`; penanda hook di `strings` = 0 | tidak diukur WS-60 |
-| Biner dev-hooks debug (`devhooks-debug`) | `a092a3bee2ebd55835c91ac5f9b5b1bab0a0c12b6c0433fa38e5e1ca25953986`; penanda = 3 | `c741772d…` (dibangun ulang kemudian menjadi `bbae86ee…`) |
-| Executable dalam bundel ad-hoc | `e404f3b57fb90090f68fcc2eaf42fba49b94543ab95b30b0c8db4e21db4ad7d1` (`codesign -dv`: `Identifier=local.tetituts.desktop`, arm64, `flags=0x2(adhoc)`, tanpa TeamIdentifier) | `a203383d…` (selftest ui), `7d6d9b49…` (`--check` terakhir) |
+| Release binary `dist-release` without dev-hooks | `6cfdd01c185a0932ef22b2aa834a9b1871e70215fe7833744930e3f1a575a2f7`. `strings` found zero hook markers. | WS-60 did not measure it. |
+| Dev-hooks debug binary `devhooks-debug` | `a092a3bee2ebd55835c91ac5f9b5b1bab0a0c12b6c0433fa38e5e1ca25953986`. Three hook markers. | `c741772d…`, later rebuilt as `bbae86ee…` |
+| Executable inside the ad-hoc bundle | `e404f3b57fb90090f68fcc2eaf42fba49b94543ab95b30b0c8db4e21db4ad7d1`. `codesign -dv` reported `Identifier=local.tetituts.desktop`, arm64, `flags=0x2(adhoc)`, and no TeamIdentifier. | `a203383d…` (UI self-test), `7d6d9b49…` (last `--check`) |
 
-Akibat: butir L manual yang jalur macOS-nya berubah tetap `terblokir-manusia`, dan H-3b ditambahkan ke syaratnya. Butir otomatis diukur ulang pada build ini (3.2). Tidak ada butir yang berstatus `lulus` di WS-60 turun status.
+Manual L items affected by the macOS changes remained blocked and gained H-3b as a prerequisite. Automated items were measured again on this build (section 3.2). All items that passed in WS-60 retained their status.
 
-### 3.2 Tabel butir
+### 3.2 Item results
 
-| Butir | Status | Bukti (angka aktual) | Dibanding WS-60 / sisa |
+| Item | Status | Evidence and measured results | WS-60 comparison and remaining work |
 |---|---|---|---|
-| L-01 | `lulus` | Seluruh perintah bagian Regresi `rc=0` (`RUN/rincian/WS-80-verifikasi/ringkasan.md`): inti 987 passed / 0 failed / 2 ignored (setelah S-F; sebelum S-F 982; 989 setelah Perbaikan 1); `one_gib` 1 passed; platform macOS 172 (+2 ignored), windows 92, linux 85, ble 17 lulus; clippy bersih di semua paket; cek silang windows/linux (dengan dan tanpa `wayland`)/ble bersih; desktop 110 (tanpa) dan 129 (`dev-hooks`) lulus (111 dan 130 setelah Perbaikan 1); `node --test` 296 lulus / 0 gagal (297 setelah Perbaikan 1); uji Xvfb Linux di Docker 132 lulus / 0 gagal (`fix1/xvfb-linux.log`, bukan bukti L); prototipe linux/macOS/windows lulus; build desktop bawaan, `dev-hooks`, `dev-hooks,ble` selesai; 6 tes lama inti dihapus dengan pengganti setara tercatat di `RUN/rincian/WS-80-S-A-pemetaan-tes.md` | WS-60: inti 936, platform 170/25/41/3, desktop 108/125, node 289. Dua perintah "alat tambahan" (`cargo check` aplikasi inti dan desktop ke `x86_64-pc-windows-gnu`) gagal karena tidak ada `x86_64-w64-mingw32-gcc` (galat toolchain `cc-rs`/`ring`, bukan galat kode); plan menaruhnya di bagian "hanya bila alat tambahan tersedia", sehingga tidak menggagalkan L-01 tetapi membuat status aplikasi Windows tidak naik |
-| L-02 | `lulus` | Tes integrasi dalam-proses (TLS loopback, adaptor palsu) `engine_pairing` 22, `engine_control` 15, `engine_broadcast` 7 dalam 987 lulus | Sama dengan WS-60 (`docs/uji-lokal.md` L-02); bukan bukti adaptor macOS nyata |
-| L-03 | `terblokir-manusia (H-3)` (+H-3b) | Bagian otomatis lulus: `engine_pairing` 22 tes; `pair-restart.sh` `result=lulus` (pairing, `peers.json`, stop, trust bertahan, input diterima 359,6 ms setelah restart, identitas baru diblokir). `RUN/rincian/WS-80-verifikasi/v2-09-pair-restart.log` | WS-60: 327,5-368,8 ms; sebanding. Bagian UI (panel Sambung) butuh manusia |
-| L-04 | `terblokir-manusia (H-1a, H-1b)` (+H-3b) | Tidak dijalankan: identitas "Tetituts Local Dev" belum dibuat; `--self-test input` dengan `TETITUTS_REQUIRE_TCC=1` butuh bundel bertanda tangan dan izin Accessibility | sama |
-| L-05 | `terblokir-manusia (H-1a, H-1b, H-3)` (+H-3b) | Tidak dijalankan | sama; tuts media dan gesture trackpad tidak ditelan di Suppress (batas T-27, `docs/kontrak/kecocokan-port.md`) |
-| L-06 | `terblokir-manusia (H-1a, H-1b, H-3)` (+H-3b) | Tidak dijalankan | sama |
-| L-07 | `lulus` | `freeze.sh --report` `result=lulus`: A melepas tuts 468,3 ms, lease berakhir 468,4 ms; B beku, pengendali kembali lokal 894,2 ms (batas 2000 ms). `v2-06-freeze.log` | WS-60: 485,8-517,6 / 885,9-900,9 ms; sebanding. SIGSTOP, bukan cabut kabel (itu GF-PERF) |
-| L-08 | `terblokir-manusia (H-3, H-1b)` (+H-3b) | `run-pair.sh --check` berhenti `rc=3` di gerbang H-1b sebelum meluncurkan bundel (bundel dibangun, tanpa kunci GUI atau proses sisa). `v2-05-run-pair-check.log` | sama (kode 3) |
-| L-09 | `terblokir-manusia (H-1b)` (+H-3b) | Bagian lulus: clipboard teks dua arah dan B→C lewat hub (clipboard memori), adaptor `NSPasteboard` pasteboard bernama. Uji-diri pasteboard umum butuh bundel bertanda tangan | sama |
-| L-10 | `lulus` | `big-transfer.sh` `result=lulus`, 24 baris lulus, termasuk `one_gib` (SHA-256 sumber = tujuan, loopback); log `v2-10-big-transfer.log`; juga `inti-onegib.log` | WS-60: `one_gib` 159 s, lulus. Laju ~8,4 MB/s (lihat keterbatasan K-16) |
-| L-11 | `terblokir-manusia (H-3, H-1b)` (+H-3b) | Tidak dijalankan (`paste-files.sh --check-prereqs` memberi `rc=3`) | sama |
-| L-12 | `terblokir-manusia (H-1b)` (+H-3b) | Bagian lulus lewat tes (alamat manual, galat yang membedakan, abaikan iklan sendiri tingkat unit). Dua instans mDNS nyata memicu dialog Jaringan Lokal macOS | sama; `TETITUTS_NO_DISCOVERY=1` dipakai skrip uji tanpa pengawasan (K-36/K-43) tetapi gerbang H-1b `run-pair` dipertahankan |
-| L-13 | `lulus` | `tailscale-local.sh` `result=lulus`: tailscale ada, `BackendState` Running, IP `<IP-Tailscale>`, `paired_a=1 paired_b=1`, `traffic_via_tailnet=tidak` (Mac yang sama). `v2-11-tailscale.log` | sama (IP sama). Hanya penguraian, pemilihan alamat, dan bind; lalu lintas tidak melewati tailnet |
-| L-14 | `lulus` | Tanpa beban: 10000/10000 event, p50 0,3 / p95 0,7 / p99 1,1 / maks 3,5 ms (ambang p95 5 ms), seq hilang/ganda/gap 0 (`v2-07-latency.log`). Saat 1 GiB (`--under-load --events 60000`): 60000/60000, 24661 event dalam jendela transfer (tumpang tindih 24660 ms), p50 0,1 / p95 0,2 / p99 0,2 / maks 13,8 ms (ambang p95 10 ms), transfer 1073741824 B dalam 127,9 s, seq hilang/ganda/gap 0 (`v2-08c-latency-underload-60k.log`) | WS-60 debug: p95 0,6-0,7 dan 0,2 (maks 4,2). Maks tunggal 13,8 ms melebihi 10 ms, seperti catatan rilis WS-60 (12,4); ambang mengatur p95. Dua percobaan under-load dengan 10000 event bawaan lama gagal (pertama: transfer tidak selesai, `xfer_bytes=560287173`, `xfer_complete=0`, diduga disk penuh, dan jendela event tidak tumpang tindih; kedua: jendela event tidak tumpang tindih dengan transfer) dan BUKAN bukti; `latency.sh --under-load` kini bawaan 60000 event (lihat 7) |
-| L-15 | `terblokir-manusia (H-3, H-1b)` (+H-3b) | Tidak dijalankan; prasyarat `run-pair.sh --check` terblokir H-1b | sama |
-| L-16 | `lulus` | (a) cek silang bersih: `platform/windows` ke `x86_64-pc-windows-gnu`, `platform/linux` ke `x86_64-unknown-linux-gnu` dengan dan tanpa `--features wayland`, `platform/ble` ke windows-gnu dan linux-gnu; (b) `cargo check --no-default-features` host dan `--target x86_64-pc-windows-gnu` bersih; (c) tes logika murni di host lulus (windows 92, linux 85, ble 17); (d) TLS + kendali + kanal data di atas tautan BLE tiruan: `tests/ble_link.rs` 10 lulus; (e) `desktop/src/runtime.rs:309-315` memilih adaptor lewat `cfg(target_os)`. Log: `plat-*.log`, `inti-win.log`, `inti-nodefault.log`, `plat-ble-*.log` | Status tingkat aplikasi dicatat terpisah: aplikasi Windows dan Linux belum pernah dibangun. Cabang `cfg` Windows/Linux di desktop belum pernah dikompilasi (app-win-desk gagal lingkungan); butir (e) dinilai dari kode, bukan dari kompilasi |
-| L-17 | `lulus` | 11 runbook `docs/gerbang/GF-*.md` ada; `docs/matriks-kemampuan.md` dan `desktop/support-matrix.json` sama persis (bagian 5); UI membaca JSON dan melabeli fitur macOS "belum terverifikasi", Windows/Linux/BLE "belum pernah dibangun untuk OS ini", drag native "belum tersedia" (`desktop/src/cmd_state.rs`, `desktop/ui/panels/connect.js`; tes desktop 111/130 dan `node --test` 297 lulus setelah Perbaikan 1) | Direkonsiliasi pada bukti akhir ini |
-| L-18 | `terblokir-manusia (H-1a, H-1b, H-4)` | Keputusan spike tercatat: BERHENTI (`docs/spike-drag-macos.md`, `laporan-WS-75.md`); skrip H-4 `platform/macos/examples/drag_probe_h4.sh` belum dijalankan | Q-9 diperlakukan (b) |
+| L-01 | `passed` | Every command in the regression section returned `rc=0` (`RUN/rincian/WS-80-verifikasi/ringkasan.md`). Core tests recorded 987 passed, 0 failed, and 2 ignored after S-F (982 before S-F, 989 after Fix 1). `one_gib` passed once. Platform tests passed on macOS (172 plus 2 ignored), Windows (92), Linux (85), and BLE (17). Clippy was clean in every crate. Cross-checks passed for Windows, Linux with and without `wayland`, and BLE. Desktop tests passed 110 without features and 129 with `dev-hooks` (111 and 130 after Fix 1). `node --test` passed 296 with zero failures (297 after Fix 1). Linux Xvfb in Docker passed 132 with zero failures (`fix1/xvfb-linux.log`), outside the L evidence. Linux, macOS, and Windows prototypes passed. Desktop builds completed with default features, `dev-hooks`, and `dev-hooks,ble`. Six old core tests were removed, with equivalent replacements documented in `RUN/rincian/WS-80-S-A-pemetaan-tes.md`. | WS-60 totals were 936 core, 170/25/41/3 platform, 108/125 desktop, and 289 Node. Two additional-tool commands failed due to missing `x86_64-w64-mingw32-gcc` (a `cc-rs`/`ring` toolchain error). They cross-checked the core and desktop applications against `x86_64-pc-windows-gnu`. The plan makes these commands conditional on the tool being available. L-01 passed, while Windows application status stayed unchanged. |
+| L-02 | `passed` | The in-process integration tests used loopback TLS and simulated adapters. The 987 passes included `engine_pairing` (22), `engine_control` (15), and `engine_broadcast` (7). | Same as WS-60 (`docs/uji-lokal.md`, L-02). A real macOS adapter run remains unverified. |
+| L-03 | `blocked-on-manual-step (H-3)` (+H-3b) | The automated portion passed 22 `engine_pairing` tests. `pair-restart.sh` recorded `result=lulus` after pairing, writing `peers.json`, stopping, preserving trust, accepting input 359.6 ms after restart, and blocking a new identity. See `RUN/rincian/WS-80-verifikasi/v2-09-pair-restart.log`. | Comparable to WS-60 at 327.5–368.8 ms. The Connections-panel portion still needs a manual run. |
+| L-04 | `blocked-on-manual-step (H-1a, H-1b)` (+H-3b) | Did not run because the “Tetituts Local Dev” identity had yet to be created. `--self-test input` with `TETITUTS_REQUIRE_TCC=1` requires a signed bundle and Accessibility permission. | Same as WS-60. |
+| L-05 | `blocked-on-manual-step (H-1a, H-1b, H-3)` (+H-3b) | Did not run. | Same as WS-60. Media keys and trackpad gestures pass through in Suppress mode (T-27 in `docs/kontrak/kecocokan-port.md`). |
+| L-06 | `blocked-on-manual-step (H-1a, H-1b, H-3)` (+H-3b) | Did not run. | Same as WS-60. |
+| L-07 | `passed` | `freeze.sh --report` recorded `result=lulus`. A released its keys in 468.3 ms and the lease ended in 468.4 ms. When B froze, the controller returned to local control in 894.2 ms (limit 2000 ms). See `v2-06-freeze.log`. | Comparable to WS-60 at 485.8–517.6 ms and 885.9–900.9 ms. The test used SIGSTOP. GF-PERF covers unplugging a cable. |
+| L-08 | `blocked-on-manual-step (H-3, H-1b)` (+H-3b) | `run-pair.sh --check` stopped at H-1b with `rc=3` before launching the bundle. The bundle built successfully and left no GUI lock or residual process. See `v2-05-run-pair-check.log`. | Same as WS-60 (code 3). |
+| L-09 | `blocked-on-manual-step (H-1b)` (+H-3b) | Bidirectional clipboard text and B→C through the hub passed with an in-memory clipboard. The `NSPasteboard` adapter passed on a named pasteboard. The general pasteboard self-test requires a signed bundle. | Same as WS-60. |
+| L-10 | `passed` | `big-transfer.sh` recorded `result=lulus` with 24 passing rows, including `one_gib` over loopback with matching source and destination SHA-256. See `v2-10-big-transfer.log` and `inti-onegib.log`. | WS-60 also passed `one_gib`, in 159 s. Throughput was about 8.4 MB/s (limitation K-16). |
+| L-11 | `blocked-on-manual-step (H-3, H-1b)` (+H-3b) | Did not run. `paste-files.sh --check-prereqs` returned `rc=3`. | Same as WS-60. |
+| L-12 | `blocked-on-manual-step (H-1b)` (+H-3b) | Tests passed for manual addresses, distinguishing errors, and ignoring the app's own advertisement at unit-test level. Starting two real mDNS instances triggers the macOS Local Network prompt. | Same as WS-60. Unattended scripts used `TETITUTS_NO_DISCOVERY=1` (K-36/K-43). The `run-pair` H-1b gate remains. |
+| L-13 | `passed` | `tailscale-local.sh` recorded `result=lulus`. Tailscale was present, `BackendState` was Running, the IP was `<IP-Tailscale>`, and `paired_a=1 paired_b=1`. Both profiles were on the same Mac (`traffic_via_tailnet=tidak`). See `v2-11-tailscale.log`. | Same IP as WS-60. Only parsing, address selection, and bind were verified. Traffic stayed off the tailnet. |
+| L-14 | `passed` | Unloaded, 10000/10000 events, p50 0.3 ms, p95 0.7 ms, p99 1.1 ms, max 3.5 ms, p95 threshold 5 ms, zero missing, duplicate, or gapped sequence values (`v2-07-latency.log`). Under a 1 GiB transfer with `--under-load --events 60000`, 60000/60000 events, with 24661 within the transfer window (24660 ms overlap). p50 0.1 ms, p95 0.2 ms, p99 0.2 ms, max 13.8 ms, p95 threshold 10 ms. The transfer moved 1073741824 B in 127.9 s with zero missing, duplicate, or gapped sequence values. See `v2-08c-latency-underload-60k.log`. | WS-60 debug p95 was 0.6–0.7 ms unloaded and 0.2 ms loaded, with max 4.2 ms. The 13.8 ms maximum exceeded 10 ms, as did the 12.4 ms maximum noted for the WS-60 release build. The threshold applies to p95. Two under-load attempts with the old 10000-event default failed and do not count as evidence. In the first, the transfer did not complete (`xfer_bytes=560287173`, `xfer_complete=0`, likely a full disk), and the event window did not overlap. In the second, the event window did not overlap the transfer. `latency.sh --under-load` now defaults to 60000 events (section 7). |
+| L-15 | `blocked-on-manual-step (H-3, H-1b)` (+H-3b) | Did not run. The `run-pair.sh --check` prerequisite stopped at H-1b. | Same as WS-60. |
+| L-16 | `passed` | (a) Cross-checks passed for `platform/windows` to `x86_64-pc-windows-gnu`, `platform/linux` to `x86_64-unknown-linux-gnu` with and without `--features wayland`, and `platform/ble` to Windows GNU and Linux GNU. (b) `cargo check --no-default-features` passed on the host and with `--target x86_64-pc-windows-gnu`. (c) Pure logic tests on the host passed for Windows (92), Linux (85), and BLE (17). (d) TLS, control, and the data channel over simulated BLE passed 10 tests in `tests/ble_link.rs`. (e) `desktop/src/runtime.rs:309-315` selected the adapter via `cfg(target_os)`. Logs: `plat-*.log`, `inti-win.log`, `inti-nodefault.log`, `plat-ble-*.log`. | Application status was recorded separately. The Windows and Linux applications had never built. The desktop's Windows and Linux `cfg` branches had yet to compile. `app-win-desk` failed for an environment reason. Item (e) was assessed by reading the code. |
+| L-17 | `passed` | The 11 `docs/gerbang/GF-*.md` runbooks existed. `docs/matriks-kemampuan.md` and `desktop/support-matrix.json` matched exactly (section 5). The UI read JSON and labeled macOS features as unverified, Windows, Linux, and BLE as never built for that OS, and native drag and drop as unavailable. See `desktop/src/cmd_state.rs` and `desktop/ui/panels/connect.js`. After Fix 1, desktop tests passed 111/130 and `node --test` passed 297. | Reconciled in this report's final evidence. |
+| L-18 | `blocked-on-manual-step (H-1a, H-1b, H-4)` | The recorded experiment decision was to stop (`docs/spike-drag-macos.md` and `laporan-WS-75.md`). The H-4 script `platform/macos/examples/drag_probe_h4.sh` had yet to run. | Q-9 was treated as (b). |
 
-## 4. Status tiap gerbang fisik (GF-*)
+## 4. Physical gate status (GF-*)
 
-Semua gerbang membutuhkan perangkat nyata yang tidak ada pada putaran lokal ini. Runbook semuanya tersedia di `docs/gerbang/`. Plan tidak menetapkan langkah H-n untuk gerbang selain GF-DIST; karena itu gerbang tanpa bukti fisik berstatus `belum dikerjakan`. Bukti lokal tidak pernah menutup GF.
+All gates require physical devices that were unavailable for this local round. The runbooks are in `docs/gerbang/`. The plan assigns no H-n step to gates outside GF-DIST, so gates without physical evidence are marked `not-implemented`. Local evidence does not close a physical gate.
 
-| Gerbang | Status | Alasan dan syarat |
+| Gate | Status | Reason and prerequisites |
 |---|---|---|
-| GF-MAC2 | `belum dikerjakan` | Butuh 2 Mac (+ perangkat ketiga untuk Broadcast ke subset); prasyarat H-1a, H-1b, H-3, H-3b |
-| GF-WIN | `belum dikerjakan` | Butuh 1 PC Windows; aplikasi Windows belum pernah dibangun |
-| GF-X11 | `belum dikerjakan` | Butuh 1 PC Linux sesi X11; bukti Xvfb Docker bukan bukti gerbang |
-| GF-WL | `belum dikerjakan` | Butuh PC Linux dengan sesi GNOME dan KDE |
-| GF-LAN | `belum dikerjakan` | Butuh 2 perangkat pada satu segmen (4 untuk GF-LAN.9) |
-| GF-TS | `belum dikerjakan` | Butuh 2 perangkat pada tailnet; H-5 sudah (IP tailnet ada) tetapi L-13 tidak melewati tailnet |
-| GF-BLE | `belum dikerjakan` | Butuh 2 perangkat berpenyesuai BLE; H-2 (izin Bluetooth) belum dilakukan |
-| GF-DRAG | `belum dikerjakan` | Tidak ada kode drag native (WS-75 berhenti, WS-76 dan WS-79 tidak dijalankan). Q-10 (b): minimal satu arah lintas OS wajib lulus sebelum rilis ke orang lain |
-| GF-PERF | `belum dikerjakan` | Butuh 2 perangkat, LAN kabel. Angka loopback L-14 dan L-07 bukan bukti gerbang |
-| GF-KEY | `belum dikerjakan` | Butuh pasangan OS dengan layout berbeda |
-| GF-DIST | `terblokir-manusia (H-DIST)` | Butuh kredensial signing dan mesin bersih; bukti lokal parsial hanya `desktop/packaging/tests/test-dist.sh` ALL PASS |
+| GF-MAC2 | `not-implemented` | Requires two Macs and a third device for subset Broadcast. Prerequisites are H-1a, H-1b, H-3, and H-3b. |
+| GF-WIN | `not-implemented` | Requires a Windows PC. The Windows application had not been built. |
+| GF-X11 | `not-implemented` | Requires a Linux PC in an X11 session. Xvfb in Docker does not count as gate evidence. |
+| GF-WL | `not-implemented` | Requires a Linux PC with GNOME and KDE sessions. |
+| GF-LAN | `not-implemented` | Requires two devices on one segment and four for GF-LAN.9. |
+| GF-TS | `not-implemented` | Requires two devices on a tailnet. H-5 was complete and a tailnet IP was present. L-13 traffic stayed off the tailnet. |
+| GF-BLE | `not-implemented` | Requires two devices with BLE adapters. H-2 Bluetooth permissions had yet to be granted. |
+| GF-DRAG | `not-implemented` | Native drag and drop had no implementation. WS-75 stopped, and WS-76 and WS-79 did not run. Under Q-10(b), at least one cross-OS direction must pass before release to other users. |
+| GF-PERF | `not-implemented` | Requires two devices on a wired LAN. L-14 and L-07 loopback measurements do not count as physical gate evidence. |
+| GF-KEY | `not-implemented` | Requires OS pairs with different keyboard layouts. |
+| GF-DIST | `blocked-on-manual-step (H-DIST)` | Requires signing credentials and clean machines. Partial local evidence is the ALL PASS result from `desktop/packaging/tests/test-dist.sh`. |
 
-## 5. Matriks kemampuan
+## 5. Capability matrix
 
-`docs/matriks-kemampuan.md` memuat Tabel A (96 sel: 4 OS x 8 (peran, fitur) x 3 rute) dan Tabel B (48 butir di luar grid), tiap baris dengan dua kolom: Status kode dan Status gerbang. `desktop/support-matrix.json` memuat 96 entri dengan bidang `code_status` dan `gate_status` (keputusan M-6). Semua baris `menunggu-gerbang`; tidak ada `lulus-gerbang`.
+`docs/matriks-kemampuan.md` contains Table A with 96 cells (4 OS × 8 role/feature combinations × 3 routes) and Table B with 48 entries outside the grid. Each row has a code status and a gate status. Under decision M-6, `desktop/support-matrix.json` contains 96 entries with `code_status` and `gate_status` fields. All rows remained `pending-validation`. Zero rows reached `validation-passed`.
 
-| Status kode | Tabel A (96 sel) | Tabel B (48 butir) |
+| Code status | Table A (96 cells) | Table B (48 items) |
 |---|---|---|
-| `terverifikasi-lokal` | 1 (`macos/both/file_transfer/lan`, L-10) | 0 (L-14/L-07 hanya loopback/SIGSTOP, bukan jalur baris; Perbaikan 1, C-1) |
-| `aplikasi-terkompilasi` | 13 (macOS, bundel ad-hoc) | 19 (termasuk `X-PERF-P95-LAN`, `X-PERF-P95-1GIB`, `X-PERF-RELEASE-CABLE`) |
-| `adaptor-terkompilasi` | 70 (7 macOS BLE, 21 Windows, 21 Linux X11, 21 Wayland) | 17 |
-| `belum dikompilasi` | 0 | 3 (`X-DIST-WIN`, `X-DIST-LINUX`, `X-DIST-UPGRADE`) |
-| `belum dikerjakan` | 12 (`drag_native`, 4 OS x 3 rute) | 9 (`X-DRAG-*`) |
+| `verified-locally` | 1 (`macos/both/file_transfer/lan`, L-10) | 0 (L-14/L-07 used only loopback and SIGSTOP, separate from the rows' target paths. See Fix 1, C-1.) |
+| `app-compiled` | 13 (macOS, ad-hoc bundle) | 19, including `X-PERF-P95-LAN`, `X-PERF-P95-1GIB`, and `X-PERF-RELEASE-CABLE` |
+| `adapter-compiled` | 70 (7 macOS BLE, 21 Windows, 21 Linux X11, 21 Wayland) | 17 |
+| `not-compiled` | 0 | 3 (`X-DIST-WIN`, `X-DIST-LINUX`, `X-DIST-UPGRADE`) |
+| `not-implemented` | 12 (`drag_native`, 4 OS × 3 routes) | 9 (`X-DRAG-*`) |
 
-**Pemeriksaan kecocokan (dilakukan saat menulis laporan ini, hanya membaca):** 96 baris Tabel A di markdown dicocokkan dengan 96 entri JSON (urutan, sel, `code_status`, `gate_status`): identik. Hitungan Status kode (1 / 13 / 70 / 12) sama di markdown, JSON, dan tabel keputusan `RUN/rincian/WS-80-S-E-matriks.md`. Hitungan Tabel B (0 / 19 / 17 / 3 / 9, setelah Perbaikan 1) sama dengan tabel keputusan yang sama. Laporan ini memakai angka yang sama. Satu-satunya sel `terverifikasi-lokal` diukur pada `5f8d14d` dan diulang WS-80 V2 (`big-transfer.sh` lulus); H-3b menguatkannya setelah komit akhir. UI (Perbaikan 1, C-2): `cmd_state::ipc_status` meneruskan `adaptor-terkompilasi`/`belum dikompilasi` apa adanya, sehingga sel Windows, Linux X11, Wayland, dan BLE macOS berlabel "Belum pernah dibangun untuk OS ini"; sel macOS lain "Belum terverifikasi pada perangkat nyata"; `drag_native` "Belum tersedia untuk OS ini". Bentuk IPC tidak berubah (`SupportCell.status` tetap string; `src/engine/api.rs` dan fixture IPC tidak disentuh). Label rute/OS tidak lagi ikut `drag_native` (sebelumnya sel `drag_native` `belum dikerjakan` membuat label LAN macOS menjadi "Belum tersedia untuk OS ini").
+**Read-only reconciliation performed during report writing.** The 96 Markdown rows in Table A matched the 96 JSON entries in order, cell, `code_status`, and `gate_status`. The code-status counts (1 / 13 / 70 / 12) agreed across Markdown, JSON, and the decision table in `RUN/rincian/WS-80-S-E-matriks.md`. Table B counts (0 / 19 / 17 / 3 / 9 after Fix 1) matched the same decision table. This report uses those counts. The only `verified-locally` cell was measured on `5f8d14d` and repeated in WS-80 V2, when `big-transfer.sh` passed. H-3b revalidates the evidence after the final commit.
 
-Selisih yang ditemukan di luar tiga berkas ini dicatat di bagian 7 (butir "Selisih dokumen lain").
+Fix 1 (C-2) made `cmd_state::ipc_status` pass through the adapter-compiled and not-compiled statuses unchanged. The UI then described Windows, Linux X11, Wayland, and macOS BLE as never built for the OS. It described other macOS cells as unverified on physical devices and native drag and drop as unavailable on that OS. The IPC shape stayed the same during WS-80. `SupportCell.status` remained a string, and WS-80 left `src/engine/api.rs` and the IPC fixtures untouched. When computing labels by route or OS, the UI no longer includes `drag_native`. Previously its unimplemented status made macOS LAN appear unavailable on the OS.
 
-## 6. Kewajiban WS-80
+Section 7, “Other documentation differences,” records discrepancies outside the three reconciled files.
 
-`RUN/rincian/WS-80-kewajiban-status.md` memetakan 45 entri kewajiban (K-01..K-45) ke bukti. Ringkasan: 42 selesai penuh, 1 selesai sebagian (K-44: tes Xvfb selesai; cek silang `desktop/src/runtime.rs` ke linux tidak dikerjakan, bisa lewat Docker dengan citra GTK/WebKit: `cargo check --manifest-path desktop/Cargo.toml --features wayland` di dalam wadah Linux), 2 keterbatasan (K-15, K-16). Penghapusan API lama (`run_authorized`, `run_controller`, `credentials_for`, `bind_data` lama, `LanAdvertisement::start` lama) selesai: grep akhir pada `src tests desktop/src platform/*/src` = 0 hasil, 6 tes lama dihapus dan dipetakan (`RUN/rincian/WS-80-S-A.md`, `-S-A-pemetaan-tes.md`). `Credentials::{connect,accept}` dipertahankan sebagai infrastruktur tes.
+## 6. WS-80 obligations
 
-## 7. Keterbatasan
+`RUN/rincian/WS-80-kewajiban-status.md` maps all 45 obligations (K-01 through K-45) to evidence. Of these, 42 were complete, one was partially complete, and two were limitations (K-15 and K-16). For the partially completed K-44, Xvfb tests passed. Cross-checking `desktop/src/runtime.rs` for Linux remained outstanding. A Docker container with GTK and WebKit can run `cargo check --manifest-path desktop/Cargo.toml --features wayland`.
 
-- **K-15**: crate `unicode-normalization` tidak ditambahkan (dependensi baru). Normalisasi NFC di `src/engine/sharing/xfer.rs` (`nfc`, baris 300) tetap komposisi minimal (huruf Latin + satu tanda U+0300..U+036F); tanpa Vietnam, Hangul, kana, urutan kanonik. Butuh keputusan menambah dependensi.
-- **K-16**: laju transfer 1 GiB loopback ~8,4 MB/s (127,9 s) dengan jeda ~35 s sebelum byte pertama (P3); tidak diperbaiki. Tidak memblokir L-10 (hash cocok).
-- **R-3 (ERATA K-2, Perbaikan 1 C-9)**: `ClipOffer` dari non-pengendali (origin asing atau `explicit:true`) ditolak per pesan (`ClipResult{applied:false}`, staging dibatalkan), bukan menutup koneksi seperti tertulis di K-2 (`src/clip_sync.rs:838-841`). `TransferOffer` dengan origin palsu juga hanya menghasilkan `Effect::CloseConnection` yang diterjemahkan menjadi Notice `transfer_protocol_violation` (`src/engine/sharing/xfer.rs:1324`), karena `HookCtx` (kontrak beku `src/engine/api.rs`) tidak punya penutup koneksi. Peer nakal tidak diputus. Erata tertulis di `docs/kontrak/perubahan-g0b.md` dan papan; menutup koneksi butuh perubahan kontrak `HookCtx`.
-- **R-4**: log latensi di-flush per baris (`src/engine/control.rs:581`) di jalur input; hanya build `dev-hooks`, menggeser sedikit ukuran dan bisa menahan thread bila berkas log macet. Angka L-14 yang dilaporkan sudah memuat bias ini.
-- **Aplikasi Windows**: `app-win-core` dan `app-win-desk` (cek silang aplikasi inti dan desktop ke `x86_64-pc-windows-gnu`) gagal karena tidak ada `x86_64-w64-mingw32-gcc`; status aplikasi Windows dan Linux tetap tidak naik ke `aplikasi-terkompilasi`. Jalan lokal: A-10 (`brew install mingw-w64`, lalu `langkah.sh app-win-core app-win-desk`) untuk Windows, dan Docker (Q-1 disetujui) dengan citra GTK/WebKit untuk cek aplikasi Linux; keduanya hanya menaikkan ke `aplikasi-terkompilasi` (biner dibangun), bukan bukti berjalan di OS itu.
-- **`latency.sh --under-load`** kini bawaan 60000 event (sebelumnya 10000 yang tidak tumpang tindih dengan jendela transfer). Bukti L-14 memakai `--events 60000` eksplisit; tidak ada log terpisah untuk bawaan baru.
-- **Ambang latensi** rute lambat dan Wi-Fi/Tailscale p95 belum ditetapkan pemilik produk. Angka tanpa vonis: loopback p95 0,7 ms (tanpa beban) dan 0,2 ms (saat 1 GiB); transfer ~8,4 MB/s; L-13 tidak melewati tailnet sehingga tidak ada p95 Tailscale. Vonis menunggu GF-PERF dan keputusan ambang.
-- **L-13**: Tailscale di Mac yang sama; `traffic_via_tailnet=tidak`. Hanya penguraian, pemilihan alamat, dan bind yang dibuktikan.
-- **Fallback Tailscale otomatis (perbaikan akhir 1, C-1)**: kini terpasang (probe saat start dan tiap 60 s dengan backoff; rute `Tailscale` per peer tepercaya; node diikat ke peer hanya setelah sesi TLS ter-pin berhasil). Hanya dibuktikan dengan tes otomatis berstatus tiruan dan alamat tailnet yang dialihkan ke loopback; belum pernah dijalankan di tailnet nyata (GF-TS.5b). Batas rancangan: port tujuan ditebak dari alamat IP lain peer (cadangan 24832); sebelum terikat, tiap probe hanya mencoba 4 node (nama cocok lebih dulu, sisanya bergilir), jadi di tailnet besar node yang benar bisa baru dicoba setelah beberapa menit; butuh CLI `tailscale`. Aturan D-14 "Cari di Tailscale hanya atas permintaan" diganti probe otomatis atas keputusan konduktor.
-- **Pengerasan transfer berkas yang tersisa (C-7)**: cek ruang disk sebelum menerima hanya di Unix (`statvfs`); di Windows ENOSPC saat menulis tetap gagal bersih dengan `no_space`, tanpa penolakan awal. Xattr `com.apple.quarantine` (flag `0081`, agen `Tetituts`) dipasang pada berkas yang diterima di macOS; efek Gatekeeper belum diuji manual.
-- **`pub mod testkit` dan `transport::Credentials` tanpa gerbang `cfg` (C-7)**: tidak dikerjakan. Menggerbanginya butuh fitur Cargo baru di `Cargo.toml` akar (kontrak beku) atau mengubah semua perintah verifikasi tes integrasi menjadi `--features dev-hooks`; tidak ada pemanggil produksi (grep), jadi risikonya hanya bila API itu dipakai lagi.
-- **Disk penuh selama verifikasi V2** (100%, 185 MiB bebas di awal): satu link dev-hooks gagal karenanya (`No space left on device`) dan satu percobaan under-load tidak selesai (diduga karena disk penuh; log tanpa pesan ENOSPC); yang dihapus hanya cache build yang di-ignore di worktree ini (`desktop/target/release`, `desktop/target/debug/incremental`, `target/debug/incremental`). Sisa disk ~2,6 GiB; pembersihan worktree lain butuh konduktor atau pengguna.
-- **Bundler Tauri dan CI belum dijalankan**: berkas CI (`.github/workflows/ci.yml`, termasuk job `ble` baru) ditulis tetapi tidak diaktifkan (Q-2: bawaan, tidak ada repo GitHub, orchestrator tidak pernah push). `X-DIST-WIN`, `X-DIST-LINUX`, `X-DIST-UPGRADE` = `belum dikompilasi`.
-- **Drag**: hanya zona drop yang ada. Drag native `belum dikerjakan` di semua OS; WS-75 berhenti, WS-76 dan WS-79 tidak dijalankan.
-- **Run-pair**: gerbang H-1b `run-pair.sh` dipertahankan karena iklan mDNS belum terbukti bebas dialog Jaringan Lokal; `TETITUTS_NO_DISCOVERY=1` hanya untuk bundel dev-hooks dan harus diteruskan lewat `open --env` atau biner langsung.
-- **Hash**: bukti diukur pada `e45235f` + perubahan kerja belum di-commit; setelah penggabungan hash berubah. Jalur macOS berubah sejak G-4 (3.1), jadi H-3b wajib untuk butir manual.
-- **Selisih dokumen lain**: `docs/uji-lokal.md` adalah catatan pengukuran WS-60; WS-80 menambahkan catatan rujukan ke laporan ini di kepala berkas dan memperbarui status tiket flush log latensi (K-17, selesai) dan laju 1 GiB (K-16, keterbatasan). Angka akhir ada di laporan ini.
+Removal of the old APIs was complete: `run_authorized`, `run_controller`, `credentials_for`, the old `bind_data`, and the old `LanAdvertisement::start`. A final search across `src tests desktop/src platform/*/src` found zero matches. Six obsolete tests were removed and mapped to replacements in `RUN/rincian/WS-80-S-A.md` and `-S-A-pemetaan-tes.md`. `Credentials::{connect,accept}` was retained as test infrastructure.
 
-## 8. Langkah manusia yang belum dilakukan
+## 7. Limitations
 
-| ID | Yang harus dilakukan pengguna | Menutup / memblokir |
+- **K-15.** The project did not add the `unicode-normalization` dependency. NFC normalization in `src/engine/sharing/xfer.rs` (`nfc`, line 300) performs minimal composition of Latin letters with a single U+0300–U+036F combining mark. Coverage excludes Vietnamese, Hangul, kana, and canonical ordering. Adding the dependency requires a decision.
+- **K-16.** The 1 GiB loopback transfer ran at about 8.4 MB/s (127.9 s) with about 35 s before the first byte (P3). This remained unresolved. L-10 passed because the hashes matched.
+- **R-3 (K-2 erratum, Fix 1 C-9).** A `ClipOffer` from a non-controller with a foreign origin or `explicit:true` is rejected at message level using `ClipResult{applied:false}` and staging is canceled (`src/clip_sync.rs:838-841`). K-2 had specified closing the connection. A `TransferOffer` with a spoofed origin produces `Effect::CloseConnection`, which becomes a `transfer_protocol_violation` notice (`src/engine/sharing/xfer.rs:1324`). The frozen `HookCtx` API in `src/engine/api.rs` lacks a connection-close operation, so the offending peer stays connected. The erratum is recorded in `docs/kontrak/perubahan-g0b.md` and the coordination board. Disconnecting the peer requires a `HookCtx` contract change.
+- **R-4.** The `dev-hooks` input path flushes the latency log after each line (`src/engine/control.rs:581`). This slightly biases timing and may block the thread if log writes stall. The reported L-14 measurements include that bias.
+- **Windows application.** `app-win-core` and `app-win-desk` cross-check the core and desktop applications against `x86_64-pc-windows-gnu`. They failed due to missing `x86_64-w64-mingw32-gcc`. Neither Windows nor Linux application status advanced to `app-compiled`. For local Windows builds, A-10 specifies `brew install mingw-w64` followed by `langkah.sh app-win-core app-win-desk`. For Linux, Docker was approved under Q-1, using an image with GTK and WebKit. These checks can establish `app-compiled` status once a binary builds. Runtime evidence still requires the target OS.
+- **`latency.sh --under-load`.** The default now sends 60000 events. The previous 10000-event load did not overlap the transfer window. L-14 explicitly used `--events 60000`, and the new default was not logged separately.
+- **Latency thresholds.** The product owner had yet to set p95 thresholds for slow routes, Wi-Fi, and Tailscale. Unscored measurements were loopback p95 0.7 ms without load, 0.2 ms during the 1 GiB transfer, and throughput about 8.4 MB/s. L-13 stayed off the tailnet, so it produced no Tailscale p95. A determination awaits GF-PERF and the threshold decision.
+- **L-13.** Tailscale ran on the same Mac (`traffic_via_tailnet=tidak`). It verified parsing, address selection, and bind only.
+- **Automatic Tailscale fallback (Final Fix 1, C-1).** The app probes at startup and every 60 s with backoff, supplies a `Tailscale` route for each trusted peer, and binds a node to a peer only after a pinned TLS session succeeds. Evidence was limited to automated tests with simulated status and tailnet addresses redirected to loopback. A real tailnet run under GF-TS.5b remained outstanding. The target port is inferred from another IP address for the peer and falls back to 24832. Until binding, each probe tries up to four nodes, preferring a matching name and rotating through the rest. On a large tailnet, the right node may be tried only after several minutes. The `tailscale` CLI is required. The coordinator replaced D-14's on-demand Tailscale discovery rule with automatic probing.
+- **Remaining file transfer hardening (C-7).** Pre-acceptance free-space checks use `statvfs` on Unix only. On Windows, an ENOSPC response during writing still fails cleanly with `no_space`, with no early rejection. The app adds the `com.apple.quarantine` xattr to received files on macOS, with flag `0081` and agent `Tetituts`. Gatekeeper behavior had yet to be tested manually.
+- **Ungated `pub mod testkit` and `transport::Credentials` (C-7).** Adding a `cfg` gate would require a new Cargo feature in the frozen root `Cargo.toml` or running all integration verification commands with `--features dev-hooks`. The search found no production callers. The risk is limited to future use of those APIs.
+- **Full disk during V2 verification.** The disk was at 100% with 185 MiB free at the start. One dev-hooks link failed with `No space left on device`. An under-load trial also failed to finish, likely because the disk was full, although its log had no ENOSPC message. Cleanup removed only ignored build caches in this worktree (`desktop/target/release`, `desktop/target/debug/incremental`, and `target/debug/incremental`), leaving about 2.6 GiB free. Cleanup in other worktrees requires the coordinator or user.
+- **Tauri bundler and CI had yet to run.** The workflow `.github/workflows/ci.yml`, including the new `ble` job, existed without being enabled. Q-2 retained the default because at the time there was no GitHub repository and the orchestrator had never pushed. `X-DIST-WIN`, `X-DIST-LINUX`, and `X-DIST-UPGRADE` were `not-compiled`.
+- **Drag and drop.** The drop zone is available. Native drag and drop remained `not-implemented` on every OS. WS-75 stopped, and WS-76 and WS-79 did not run.
+- **Run-pair.** The H-1b gate in `run-pair.sh` stayed in place because mDNS advertisements had yet to be shown to avoid the Local Network prompt. `TETITUTS_NO_DISCOVERY=1` works only with dev-hooks bundles. Pass it through `open --env` or run the executable directly.
+- **Build hashes.** Tests measured `e45235f` plus uncommitted work. The hash changed after the merge. The macOS path changed after G-4 (section 3.1), so manual items require H-3b.
+- **Other documentation differences.** `docs/uji-lokal.md` records WS-60 measurements. WS-80 added a reference to this report near the top of that document and updated the latency log flush ticket (K-17, complete) and 1 GiB throughput ticket (K-16, limitation). Final measurements are in this report.
+
+## 8. Remaining manual steps
+
+| ID | User action | What it completes or blocks |
 |---|---|---|
-| H-1a | Jalankan `sh desktop/packaging/create-dev-identity.sh` (mulai dengan `--dry-run`, lalu tanpa opsi, lalu `--check`) untuk membuat identitas signing "Tetituts Local Dev" | Jalur `--identity` WS-03; syarat L-04, L-05, L-06, L-18 |
-| H-1b | Pasang bundel bertanda tangan lewat `desktop/packaging/install-dev.sh`, lalu beri izin Accessibility, Input Monitoring, dan Jaringan Lokal ke `local.tetituts.desktop` (plus akses pasteboard bila macOS memintanya); setujui dialog Keychain pada peluncuran pertama | L-04, L-05, L-06, L-08, L-09 (pasteboard umum), L-11, L-12, L-15, L-18; uji berizin WS-20, WS-21, WS-75 |
-| H-2 | Beri izin Bluetooth ke bundel | Uji asap BLE macOS; prasyarat GF-BLE |
-| H-3 | Jalankan daftar periksa manual WS-60 (`docs/uji-lokal.md`, bagian "H-3"): pairing lewat panel Sambung, tahan huruf lalu lintasi tepi, ketik ke TextEdit di profil `b`, editor tata letak dengan monitor nyata, salin/tempel berkas ke Finder (`scripts/local/paste-files.sh`), tray/indikator/Ambil alih, kunci layar | L-03 (UI), L-05, L-06, L-08, L-11, L-15 |
-| H-3b | Ulangi ringkas butir L manual pada build akhir setelah H-1a/H-1b/H-3, karena jalur macOS berubah sejak G-4 dan hash berbeda dari WS-60 | Keabsahan bukti semua butir manual di atas |
-| H-4 | Jalankan `bash platform/macos/examples/drag_probe_h4.sh --replace` (10 percobaan per langkah); jalankan `sh scripts/local/berizin.sh` lagi sesudahnya untuk memulihkan bundel | L-18; keputusan lanjut/berhenti WS-75 (dan pembukaan WS-76) |
-| H-DIST | Dengan akun Apple Developer, set `APPLE_SIGNING_IDENTITY` dan (`APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_API_KEY_PATH`), lalu `desktop/packaging/sign-notarize.sh <Tetituts.app>`; siapkan sertifikat Windows dan mesin bersih | GF-DIST |
-| A-10 | `brew install mingw-w64`, lalu `bash RUN/rincian/WS-80-verifikasi/langkah.sh app-win-core` dan `... app-win-desk` | Cek silang aplikasi Windows (inti + desktop) secara lokal; dengan biner terbangun, sel Windows bisa naik ke `aplikasi-terkompilasi` (belum bukti berjalan) |
-| Docker (Q-1, sudah disetujui) | Citra Linux dengan GTK/WebKit dev, lalu `cargo check --manifest-path desktop/Cargo.toml` (dan `--features wayland`) di dalam wadah | K-44 (cek silang `desktop/src/runtime.rs` ke linux); jalan lokal ke `aplikasi-terkompilasi` Linux tanpa GitHub |
-| Q-2 (repo GitHub) | Buat repo GitHub privat dan aktifkan `.github/workflows/ci.yml` (`workflow_dispatch`) bila ingin build aplikasi di runner Windows dan Ubuntu | Naik ke `aplikasi-terkompilasi` untuk Windows dan Linux; mengubah `X-DIST-*` dari `belum dikompilasi` |
+| H-1a | Run `sh desktop/packaging/create-dev-identity.sh` with `--dry-run` first, then without options, then with `--check`, to create the “Tetituts Local Dev” signing identity. | WS-03 `--identity` path. Required by L-04, L-05, L-06, and L-18. |
+| H-1b | Install the signed bundle through `desktop/packaging/install-dev.sh`. Grant Accessibility, Input Monitoring, and Local Network permissions to `local.tetituts.desktop`. Allow pasteboard access if macOS asks, and approve the Keychain dialog at first launch. | L-04, L-05, L-06, L-08, L-09 general pasteboard, L-11, L-12, L-15, L-18, and the WS-20, WS-21, and WS-75 permission-dependent tests. |
+| H-2 | Grant the bundle Bluetooth permission. | macOS BLE smoke test and GF-BLE prerequisite. |
+| H-3 | Follow the WS-60 manual checklist in the H-3 section of `docs/uji-lokal.md`. Pair through Connections, hold a letter and cross an edge, type into TextEdit in profile `b`, use the layout editor with real displays, copy and paste files into Finder (`scripts/local/paste-files.sh`), verify the tray and indicator and use Take control, and lock the screen. | L-03 UI, L-05, L-06, L-08, L-11, L-15. |
+| H-3b | After H-1a/H-1b/H-3, rerun a shorter set of manual L items on the final build. The macOS path changed after G-4 and the hash differs from WS-60. | Validates evidence for all affected manual items above. |
+| H-4 | Run `bash platform/macos/examples/drag_probe_h4.sh --replace` with 10 trials per step. Then rerun `sh scripts/local/berizin.sh` to restore the bundle. | L-18 and the WS-75 continue/stop decision, which determines whether WS-76 opens. |
+| H-DIST | With an Apple Developer account, set `APPLE_SIGNING_IDENTITY` and `APPLE_API_KEY`, `APPLE_API_ISSUER`, and `APPLE_API_KEY_PATH`. Run `desktop/packaging/sign-notarize.sh <Tetituts.app>`. Have a Windows certificate and clean machines ready. | GF-DIST. |
+| A-10 | Run `brew install mingw-w64`, then `bash RUN/rincian/WS-80-verifikasi/langkah.sh app-win-core` and `... app-win-desk`. | Local Windows core and desktop cross-checks. Built binaries can advance Windows to `app-compiled`. Runtime evidence remains separate. |
+| Docker (Q-1, approved) | Use a Linux image with GTK and WebKit development libraries. In the container, run `cargo check --manifest-path desktop/Cargo.toml` and repeat with `--features wayland`. | K-44 cross-check of `desktop/src/runtime.rs` for Linux. Provides a local path to Linux `app-compiled` without GitHub. |
+| Q-2 (GitHub repository) | The proposed step was to create a private GitHub repository and enable `.github/workflows/ci.yml` with `workflow_dispatch` if builds on Windows and Ubuntu runners were needed. | Allows Windows and Linux to advance to `app-compiled` and changes the relevant `X-DIST-*` entries from `not-compiled`. |
 
-H-0 (A-1, Q-1, Q-9, Q-10) dan H-5 sudah selesai (jawaban di `RUN/tugas.md`, "Keputusan pengguna"; H-5: `tailscale ip -4` = `<IP-Tailscale>`). Setelah semua langkah H ada, DS-L baru boleh dinyatakan tercapai bila semua butir di bagian 1 berstatus `lulus`; GF-* tetap hanya lewat perangkat nyata.
+H-0 (A-1, Q-1, Q-9, Q-10) and H-5 were complete, with answers under user decisions in `RUN/tugas.md`. For H-5, `tailscale ip -4` returned `<IP-Tailscale>`. Once the H steps are complete, DS-L can be declared only after every item in section 1 passes. GF-* still requires physical devices.
 
-## 9. Bukti verifikasi
+## 9. Verification evidence
 
-Log: `RUN/rincian/WS-80-verifikasi/` (nama berkas = nama langkah; `langkah.sh --daftar` mendaftar 33 langkah). Ringkasan: `ringkasan.md`. Re-run setelah S-F ada di `akhir/*.log`.
+Logs are under `RUN/rincian/WS-80-verifikasi/`, with file names matching the step names. `langkah.sh --daftar` lists 33 steps. The summary is `ringkasan.md`. Reruns after S-F are in `akhir/*.log`.
 
-| Perintah (singkat) | Hasil | Log |
+| Command or check | Result | Log |
 |---|---|---|
-| `cargo test --all-targets --locked -- --test-threads=1` (inti) | 982 passed (V1); **987 passed**, 0 failed, 2 ignored setelah S-F | `inti-test.log`, `akhir/inti-test.log` |
-| `cargo clippy --all-targets --locked -D warnings` (juga `--features dev-hooks`) | bersih | `inti-clippy.log`, `akhir/inti-clippy*.log` |
-| `cargo check --locked --no-default-features` (host dan `x86_64-pc-windows-gnu`) | bersih | `inti-nodefault.log`, `inti-win.log` |
+| `cargo test --all-targets --locked -- --test-threads=1` (core) | 982 passed in V1. **987 passed**, 0 failed, 2 ignored after S-F. | `inti-test.log`, `akhir/inti-test.log` |
+| `cargo clippy --all-targets --locked -D warnings`, also with `--features dev-hooks` | Clean | `inti-clippy.log`, `akhir/inti-clippy*.log` |
+| `cargo check --locked --no-default-features` (host and `x86_64-pc-windows-gnu`) | Clean | `inti-nodefault.log`, `inti-win.log` |
 | `cargo test ... one_gib` | 1 passed | `inti-onegib.log` |
-| platform macOS / windows / linux / ble: test | 172 (+2 ignored) / 92 / 85 / 17 passed | `plat-*-test.log` |
-| platform: clippy dan cek silang (windows, linux, linux+wayland, ble ke windows dan linux) | semua `rc=0` | `plat-*-clippy.log`, `plat-win-x.log`, `plat-linux-x.log`, `plat-linux-wl.log`, `plat-ble-win.log`, `plat-ble-linux.log` |
-| desktop test (tanpa dan dengan `dev-hooks`) | 110 dan 129 passed (juga setelah S-F) | `desk-test*.log`, `akhir/desk-test*.log` |
-| desktop clippy, build, build `dev-hooks`, build/test/clippy `ble` | `rc=0` | `desk-*.log`, `akhir/desk-*.log` |
-| `node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs` | 296 pass, 0 fail; 297/0 setelah Perbaikan 1 | `ui-test.log`, `fix1/ui-test.log` |
-| prototipe linux, macOS, windows (cek silang dan tes) | lulus | `proto-*.log` |
-| cek silang aplikasi inti dan desktop ke `x86_64-pc-windows-gnu` | **gagal lingkungan** (`rc=101`, tidak ada `x86_64-w64-mingw32-gcc`) | `app-win-core.log`, `app-win-desk.log` |
-| `cargo build --release --locked` desktop + `test-dist.sh dist-release` | build 51 s; `test-dist.sh` ALL PASS (kontrol "dev-hooks binary fails 7 checks" tidak di-SKIP) | `v2-01-build-release.log`, `v2-03-test-dist.log` |
-| build `dev-hooks` debug | `rc=0` pada percobaan kedua (percobaan pertama gagal: disk penuh) | `v2-02-build-devhooks.log`, `v2-02b-build-devhooks.log` |
-| `build-macos-app.sh devhooks-debug <dir>` (ad-hoc) | `rc=0`, `codesign -dv` ad-hoc | `v2-04-bundel.log` |
-| `run-pair.sh --check` | `rc=3`, `terblokir-manusia (H-1b)` (sama dengan WS-60) | `v2-05-run-pair-check.log` |
+| Platform tests for macOS, Windows, Linux, and BLE | 172 (plus 2 ignored), 92, 85, and 17 passed respectively. | `plat-*-test.log` |
+| Platform Clippy and cross-checks for Windows, Linux, Linux with Wayland, and BLE for Windows and Linux | All returned `rc=0`. | `plat-*-clippy.log`, `plat-win-x.log`, `plat-linux-x.log`, `plat-linux-wl.log`, `plat-ble-win.log`, `plat-ble-linux.log` |
+| Desktop tests with and without `dev-hooks` | 110 without `dev-hooks` and 129 with it, including after S-F. | `desk-test*.log`, `akhir/desk-test*.log` |
+| Desktop Clippy and build, `dev-hooks` build, and `ble` build, tests, and Clippy | `rc=0` | `desk-*.log`, `akhir/desk-*.log` |
+| `node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs` | 296 passed, 0 failed. After Fix 1, 297 passed, 0 failed. | `ui-test.log`, `fix1/ui-test.log` |
+| Linux, macOS, and Windows prototype cross-checks and tests | Passed | `proto-*.log` |
+| Core and desktop application cross-check for `x86_64-pc-windows-gnu` | **Environment failure** (`rc=101`, missing `x86_64-w64-mingw32-gcc`). | `app-win-core.log`, `app-win-desk.log` |
+| Desktop `cargo build --release --locked` and `test-dist.sh dist-release` | Build 51 s. `test-dist.sh` ALL PASS, and the control “dev-hooks binary fails 7 checks” ran. | `v2-01-build-release.log`, `v2-03-test-dist.log` |
+| Debug build with `dev-hooks` | `rc=0` on the second attempt. The first failed due to a full disk. | `v2-02-build-devhooks.log`, `v2-02b-build-devhooks.log` |
+| `build-macos-app.sh devhooks-debug <dir>` (ad-hoc) | `rc=0`, with ad-hoc signing reported by `codesign -dv`. | `v2-04-bundel.log` |
+| `run-pair.sh --check` | `rc=3`, `blocked-on-manual-step (H-1b)`, same as WS-60. | `v2-05-run-pair-check.log` |
 | `freeze.sh --report` (L-07) | `result=lulus` | `v2-06-freeze.log` |
-| `latency.sh --report` (L-14) | `result=lulus`, p95 0,7 ms | `v2-07-latency.log` |
-| `latency.sh --under-load` (10000 event) | `rc=1` dua kali; bukan bukti | `v2-08*.log` |
-| `latency.sh --under-load --events 60000` (L-14) | `result=lulus`, p95 0,2 ms | `v2-08c-latency-underload-60k.log` |
-| `pair-restart.sh` (L-03 otomatis) | `result=lulus` | `v2-09-pair-restart.log` |
+| `latency.sh --report` (L-14) | `result=lulus`, p95 0.7 ms. | `v2-07-latency.log` |
+| `latency.sh --under-load` (10000 events) | `rc=1` twice. Excluded from evidence. | `v2-08*.log` |
+| `latency.sh --under-load --events 60000` (L-14) | `result=lulus`, p95 0.2 ms. | `v2-08c-latency-underload-60k.log` |
+| `pair-restart.sh` (automated L-03) | `result=lulus` | `v2-09-pair-restart.log` |
 | `big-transfer.sh` (L-10) | `result=lulus` | `v2-10-big-transfer.log` |
-| `tailscale-local.sh` (L-13) | `result=lulus`, `traffic_via_tailnet=tidak` | `v2-11-tailscale.log` |
+| `tailscale-local.sh` (L-13) | `result=lulus`, `traffic_via_tailnet=tidak`. | `v2-11-tailscale.log` |
 
-Tidak ada langkah yang dihentikan dengan kode 75/96/97/98/99/143. Tidak ada rollout, migrasi, deploy, atau perubahan lingkungan di luar repo.
+At this stage, no step was stopped with code 75/96/97/98/99/143. No rollout, migration, deployment, or environment change outside the repository took place.
 
-## 10. Perbaikan 1 (review adversarial WS-80, C-1..C-10)
+## 10. Fix 1 (WS-80 adversarial review, C-1 through C-10)
 
-Sumber: `RUN/review-WS-80.md`; rincian per cacat di `RUN/laporan-WS-80.md` ("Perbaikan 1"). Mutan dijalankan pada salinan pohon di scratchpad, bukan di worktree.
+The source is `RUN/review-WS-80.md`. The “Fix 1” section of `RUN/laporan-WS-80.md` records each defect. Mutation tests ran on a scratchpad copy of the source tree so the worktree stayed untouched.
 
-| Cacat | Perbaikan | Bukti |
+| Finding | Fix | Evidence |
 |---|---|---|
-| C-1 | Tiga baris Tabel B PERF turun dari `terverifikasi-lokal` ke `aplikasi-terkompilasi`; hitungan Tabel B 0 / 19 / 17 / 3 / 9 | `docs/matriks-kemampuan.md` Tabel B; bagian 5 |
-| C-2 | `ipc_status` meneruskan `adaptor-terkompilasi`/`belum dikompilasi`; `supportFor` (UI) tidak lagi membiarkan `drag_native` menentukan label rute/OS | tes Rust `ipc_status_keeps_not_built_and_gate_wins` + asersi Windows di tes matriks; tes UI "matriks nyata"; mutan `ipc_status` lama dan mutan `supportFor` lama terbunuh |
-| C-3 | Tes izin Bluetooth macOS mensyaratkan bukan `Unknown`/`NotApplicable` | mutan `bluetooth: PermState::Unknown` terbunuh (tes unit dan `tests/system_permissions.rs`) |
-| C-4 | Bukti matriks: Xvfb 132 tes, bundel V2 `e404f3b5…`, angka V2 untuk PERF, `freeze.sh` sekali, `drag.rs:47` | `fix1/xvfb-linux.log`; diff Tabel A vs JSON kosong |
-| C-5 | `engine_pairing` 22; "3x" dihapus; Q-9 (a) diperlakukan (b); penyebab under-load pertama "diduga disk penuh" | bagian 3, `BUILDING_PLAN.md` |
-| C-6 | R-5 penuh: buku rute di-checkpoint sebelum `add_manual` dan dipulihkan bila simpan gagal (peer baru dan lama) | tes `failed_pairing_save_restores_manual_addresses`; kode sebelum perbaikan gagal tes (alamat `10.0.0.2` bocor) |
-| C-7 | Jembatan capture dipisah ke `bridge()`; tes langsung bendera `stop` | mutan "selalu Fatal saat Disconnected" terbunuh |
-| C-8 | A-10 dan Docker dicantumkan (bagian 7, 8); K-44 dikoreksi | bagian 6-8 |
-| C-9 | ERATA K-2 (bukan perubahan kode; menutup koneksi butuh perubahan `HookCtx` beku) | `docs/kontrak/perubahan-g0b.md`, papan |
-| C-10 | Tes `SO_SNDBUF` lambat = 8192 persis di macOS | mutan 12 KiB terbunuh |
+| C-1 | Lowered three PERF rows in Table B from `verified-locally` to `app-compiled`. Table B counts became 0 / 19 / 17 / 3 / 9. | Table B in `docs/matriks-kemampuan.md` and section 5. |
+| C-2 | `ipc_status` passed through adapter-compiled and not-compiled statuses. The UI's `supportFor` excluded `drag_native` from route and OS labels. | Rust test `ipc_status_keeps_not_built_and_gate_wins`, Windows assertions in the matrix tests, and the UI suite for the real support matrix. Tests caught mutants with the old `ipc_status` and `supportFor`. |
+| C-3 | The macOS Bluetooth permission test rejects `Unknown` and `NotApplicable`. | Unit tests and `tests/system_permissions.rs` caught the `bluetooth: PermState::Unknown` mutant. |
+| C-4 | Matrix evidence recorded 132 Xvfb tests, V2 bundle `e404f3b5…`, V2 PERF measurements, one `freeze.sh` run, and `drag.rs:47`. | `fix1/xvfb-linux.log`. Table A and JSON had zero differences. |
+| C-5 | Recorded 22 `engine_pairing` tests, removed the “3x” wording, treated Q-9(a) as (b), and qualified the first under-load failure as likely due to a full disk. | Section 3 and `BUILDING_PLAN.md`. |
+| C-6 | Resolved all of R-5 by saving the route book before `add_manual` and restoring it on a save failure, for new and existing peers. | `failed_pairing_save_restores_manual_addresses` failed against the pre-fix code, which leaked address `10.0.0.2`. |
+| C-7 | Moved the capture bridge into `bridge()` and added a direct test of the `stop` flag. | The test caught the mutant that always returned Fatal on Disconnected. |
+| C-8 | Added A-10 and the Docker path in sections 7 and 8, and corrected K-44. | Sections 6–8. |
+| C-9 | Recorded a K-2 erratum. Closing the connection requires a change to the frozen `HookCtx`. This fix changed the documented contract behavior only. | `docs/kontrak/perubahan-g0b.md` and the coordination board. |
+| C-10 | The macOS slow-route test requires `SO_SNDBUF` to equal exactly 8192. | The test caught the 12 KiB mutant. |
 
-Verifikasi ulang setelah Perbaikan 1 (log `fix1/`): inti test 989 lulus / 0 gagal; clippy inti dan desktop bersih; `cargo fmt --check` akar dan desktop bersih; `--no-default-features` host dan `x86_64-pc-windows-gnu` bersih; desktop 111 dan 130 (`dev-hooks`) lulus; UI 297 lulus; platform macOS 172 lulus + clippy bersih; Xvfb Linux 132 lulus.
+Rerun after Fix 1 (`fix1/` logs): 989 core tests passed with zero failures. Core and desktop Clippy passed, and `cargo fmt --check` passed at the root and in desktop. `--no-default-features` passed on the host and `x86_64-pc-windows-gnu`. Desktop passed 111 tests without dev-hooks and 130 with `dev-hooks`. The UI passed 297. macOS platform tests passed 172 and Clippy was clean. Linux Xvfb passed 132.
 
-Batas: build rilis, `test-dist.sh`, bundel ad-hoc, dan butir L otomatis (V2) dijalankan SEBELUM Perbaikan 1. Perubahan Perbaikan 1 menyentuh `src/engine/{mod,control,net}.rs`, `src/link.rs` (tes), `desktop/src/cmd_state.rs`, `desktop/ui/panels/connect.js`, dan tes; tidak menyentuh gerbang `dev-hooks`. Hash biner V2 (`e404f3b5…`, rilis `6cfdd01c…`) tidak lagi sama dengan pohon akhir; build ulang dan H-3b setelah komit akhir menutup selisih ini.
+The release build, `test-dist.sh`, ad-hoc bundle, and V2 automated L items ran before Fix 1. Fix 1 changed `src/engine/{mod,control,net}.rs`, `src/link.rs` tests, `desktop/src/cmd_state.rs`, `desktop/ui/panels/connect.js`, and tests. It left `dev-hooks` gating in place. V2 binary hashes (`e404f3b5…` for the bundle and `6cfdd01c…` for release) therefore differ from the final source tree. A rebuild and H-3b after the final commit resolve the evidence gap.
 
-## 11. Perbaikan akhir 1 (review akhir, C-1..C-7)
+## 11. Final Fix 1 (final review, C-1 through C-7)
 
-Sumber: `RUN/review-akhir.md`; rincian per cacat dan bukti mutasi di `RUN/laporan-perbaikan-akhir-1.md`. Tiap tes regresi baru dibuktikan gagal tanpa perubahannya (mutasi pada berkas, salinan asli di scratchpad, lalu dipulihkan).
+The source is `RUN/review-akhir.md`. Per-defect details and mutation evidence are in `RUN/laporan-perbaikan-akhir-1.md`. Each new regression test was shown to fail when its fix was removed. Mutations changed files temporarily while the originals were copied to the scratchpad and subsequently restored.
 
-| Cacat | Perbaikan | Tes regresi |
+| Finding | Fix | Regression test |
 |---|---|---|
-| C-1 (D-14 Tailscale) | Probe otomatis saat start dan berkala; `Net::apply_tailscale` mengisi `RouteSource::Tailscale` per peer tepercaya; ikatan node hanya dari sesi TLS ter-pin; `paired_hint` diisi engine | `lan_fails_then_dial_succeeds_via_tailnet_and_binds_the_node`, `unbound_peers_skip_nodes_bound_to_other_peers_and_prefer_matching_names` (`src/engine/net.rs`), `tailscale_is_probed_at_start_and_periodically` (`tests/engine_pairing.rs`) |
-| C-2 (memori penerima) | `end()` membuang manifest; `MAX_XFERS_PER_PEER` = 32 (gusur catatan berakhir tertua, `Busy` bila semua aktif) | `offer_cancel_berulang_catatan_dan_memori_terbatas` (1000x), `catatan_peer_penuh_aktif_semua_ditolak_busy` |
-| C-3 (DoS `unknown_ca`) | Galat jabat tangan `connect_trusted` tidak lagi ditandai `unknown_ca`; hanya bacaan pertama setelah server terverifikasi | `plaintext_unknown_ca_before_server_auth_is_not_trusted` (server palsu) |
-| C-4 (toggle tanpa efek) | `drag_native` selalu nonaktif; `ble` nonaktif bila desktop tanpa fitur `ble` (status sel `tidak-ada-di-build`, hanya memengaruhi label rute `ble`; lihat U-1 di bawah) | tes UI "C-4" dan "U-1", `ble_cells_follow_the_ble_build_feature` |
-| C-5 (jendela tujuan tertutup) | `PairingResult.why = "target_window_closed"` bila tujuan menolak dengan `unknown_ca`; UI: "buka 'Izinkan pemasangan' di perangkat tujuan, lalu coba lagi" | `pairing_to_a_closed_window_reports_target_window_closed`, tes UI "pairing gagal diterjemahkan" |
-| C-6 (relay B-1) | Tes relay 32 s memakai `ManualClock` di hub; `#[ignore]` dicabut (±2,4 s) | mutan B-1 (`!r.finished` dihapus) terbunuh |
-| C-7 | README:3 jujur; pairing ulang tidak turun ke `pending`; nama berkas ber-bidi/pemisah baris ditolak; xattr karantina macOS; cek ruang disk + ENOSPC = `no_space`; penyimpanan pairing atomik bersama peran pengendali (D-08). Tidak dikerjakan: gerbang `cfg` testkit/`Credentials` (bagian 7) | `repairing_a_confirmed_peer_does_not_downgrade_it_to_pending`, `controller_role_save_failure_rolls_back_the_trust_entry`, `rejects_traversal_absolute_and_bad_components` (kasus bidi), `received_files_are_quarantined_on_macos`, `free_space_check_rejects_offers_larger_than_the_disk` |
+| C-1 (D-14 Tailscale) | Added automatic probes at startup and at intervals. `Net::apply_tailscale` sets `RouteSource::Tailscale` for each trusted peer. Only a pinned TLS session can bind a node. The engine sets `paired_hint`. | `lan_fails_then_dial_succeeds_via_tailnet_and_binds_the_node`, `unbound_peers_skip_nodes_bound_to_other_peers_and_prefer_matching_names` (`src/engine/net.rs`), and `tailscale_is_probed_at_start_and_periodically` (`tests/engine_pairing.rs`). |
+| C-2 (receiver memory) | `end()` discards the manifest. `MAX_XFERS_PER_PEER` is 32. The oldest finished record is evicted, and if all are active the response is `Busy`. | `offer_cancel_berulang_catatan_dan_memori_terbatas` (1000 repetitions), `catatan_peer_penuh_aktif_semua_ditolak_busy`. |
+| C-3 (`unknown_ca` denial of service) | Stopped labeling `connect_trusted` handshake errors `unknown_ca`. The label applies only to the first read after server verification. | `plaintext_unknown_ca_before_server_auth_is_not_trusted` with a simulated server. |
+| C-4 (ineffective toggles) | `drag_native` is always disabled. `ble` is disabled when the desktop build lacks the `ble` feature. Its cell status at the time was `tidak-ada-di-build` (English equivalent `not-in-build`), which affects only the `ble` route label. See U-1 below. | UI tests C-4 and U-1, and `ble_cells_follow_the_ble_build_feature`. |
+| C-5 (target pairing window closed) | `PairingResult.why = "target_window_closed"` when the target rejects with `unknown_ca`. The UI advises allowing pairing on the target device and trying again. | `pairing_to_a_closed_window_reports_target_window_closed` and the UI pairing failure text test. |
+| C-6 (B-1 relay) | The 32 s relay test uses `ManualClock` on the hub. `#[ignore]` was removed and the test runs in about 2.4 s. | The test caught the B-1 mutant that removed `!r.finished`. |
+| C-7 | Corrected the claim in README line 3. Pairing again does not downgrade an existing peer to `pending`. File names containing bidirectional or line separator characters are rejected. macOS received files get a quarantine xattr. A free-space check and ENOSPC bring the `no_space` result. Pairing and the controller role are saved atomically (D-08). `cfg` gating for testkit and `Credentials` remained outstanding (section 7). | `repairing_a_confirmed_peer_does_not_downgrade_it_to_pending`, `controller_role_save_failure_rolls_back_the_trust_entry`, `rejects_traversal_absolute_and_bad_components` (bidirectional character case), `received_files_are_quarantined_on_macos`, and `free_space_check_rejects_offers_larger_than_the_disk`. |
 
-Kontrak beku tidak diubah (`src/engine/api.rs`, fixture IPC, `tests/ipc_snapshot.rs`, proto/ports/lease/lib, `Cargo.toml` akar). Nilai string baru `PairingResult.why = "target_window_closed"` dan `SupportCell.status = "tidak-ada-di-build"` memakai bidang `String` yang sudah ada. `NetTuning` (bukan kontrak) mendapat `tailscale_auto` dan `tailscale_cli`; testkit mendapat `fail_next_settings_save`.
+The frozen contract stayed intact during these fixes: `src/engine/api.rs`, IPC fixtures, `tests/ipc_snapshot.rs`, proto/ports/lease/lib, and the root `Cargo.toml`. The new values `PairingResult.why = "target_window_closed"` and `SupportCell.status = "tidak-ada-di-build"` used existing `String` fields. `NetTuning` is outside the contract and gained `tailscale_auto` and `tailscale_cli`. The testkit gained `fail_next_settings_save`.
 
-Verifikasi setelah perbaikan (lewat `jalankan-aman.sh`): inti 848 unit + 153 integrasi lulus, 0 gagal, 1 ignored (`one_gib`); perintah `--all-targets` tunggal berhenti di batas 300 s skrip pengaman (rc=98) saat `engine_sharing`, lalu target sisanya dijalankan terpisah dan lulus. clippy inti (dengan/tanpa `dev-hooks`) bersih; `cargo fmt --check` akar dan desktop bersih; `--no-default-features` host dan `x86_64-pc-windows-gnu` bersih; desktop 112 / 131 (`dev-hooks`) / 112 (`ble`) lulus; clippy desktop (tanpa fitur, `dev-hooks`, `ble`) bersih; build desktop dengan/tanpa `dev-hooks` bersih; UI 298 lulus. `platform/*` tidak disentuh. Batas yang sama dengan bagian 10: build rilis, bundel, dan butir L V2 tidak diulang; hash biner berubah lagi.
+Verification after the fix used `jalankan-aman.sh`. Core passed 848 unit and 153 integration tests, with zero failures and one ignored test (`one_gib`). The single `--all-targets` command hit the script's 300 s limit (rc=98) during `engine_sharing`. Running the remaining targets separately passed. Core Clippy was clean with and without `dev-hooks`. `cargo fmt --check` passed at the root and in desktop. `--no-default-features` passed on the host and `x86_64-pc-windows-gnu`. Desktop tests passed 112 with no additional feature, 131 with `dev-hooks`, and 112 with `ble`. Clippy passed for all three desktop feature selections. Desktop builds passed with and without `dev-hooks`. UI passed 298. `platform/*` remained unchanged. The same limitation from section 10 applies. The release build, bundle, and V2 L items were not repeated and binary hashes changed again.
 
-### Perbaikan akhir 2 (review akhir ulang 1, U-1/U-2 + opsional)
+### Final Fix 2 (first final re-review, U-1/U-2 and optional work)
 
-Rincian dan bukti mutasi ada di `RUN/laporan-perbaikan-akhir-1.md`, bagian "Putaran 2".
+Details and mutation evidence are in round 2 of `RUN/laporan-perbaikan-akhir-1.md`.
 
-| Butir | Perbaikan | Tes regresi |
+| Item | Fix | Regression test |
 |---|---|---|
-| U-1 (regresi C-4) | `supportFor` (`desktop/ui/panels/connect.js`) hanya menghitung sel `tidak-ada-di-build` bila yang ditanya rute `ble`. Label `controller`, `auto_accept_files`, `drag_native`, dan `wayland` tidak lagi menulis "Tidak disertakan di build ini". Status itu kini tercantum di `docs/matriks-kemampuan.md` | dua tes UI "U-1" (sel `macos/controller/capture` rute `lan` dan `ble`; matriks asli tanpa fitur `ble` untuk macOS, Windows, Linux) |
-| U-2 (tes flaky) | CLI tiruan di `tailscale_is_probed_at_start_and_periodically` membaca `mode` sebelum mencatat hitungan | berkas `engine_pairing` 4x lulus; mutan urutan lama + jeda 0,3 s gagal deterministik |
-| Opsional | `Meta.entries` relay dikosongkan saat cleanup dan diisi ulang bila tawaran ber-id sama datang lagi (`src/engine/sharing/xfer.rs`); tes batas per peer jalur `offer_relay`; `examples/headless_peer.rs` tanpa probe Tailscale otomatis | `relay_entries_dilepas_saat_cleanup_dan_diisi_ulang`, asersi di `forget_relay_membatalkan_kedua_kaki`, `relay_catatan_per_peer_terbatas` |
+| U-1 (C-4 regression) | `supportFor` (`desktop/ui/panels/connect.js`) considers cells with the historical `tidak-ada-di-build` status only when the requested route is `ble`. `controller`, `auto_accept_files`, `drag_native`, and `wayland` no longer display “Unavailable in this build” from that BLE status. The status was added to `docs/matriks-kemampuan.md`. | Two U-1 UI tests cover `macos/controller/capture` cells for `lan` and `ble`, and the actual no-BLE matrix for macOS, Windows, and Linux. |
+| U-2 (flaky test) | The simulated CLI in `tailscale_is_probed_at_start_and_periodically` reads `mode` before recording the count. | The `engine_pairing` test binary passed four times. Tests caught the old-order mutant deterministically with a 0.3 s delay. |
+| Optional | Clear relay `Meta.entries` during cleanup and refill them when an offer with the same ID returns (`src/engine/sharing/xfer.rs`). Test the per-peer limit along `offer_relay`. Disable automatic Tailscale probing in `examples/headless_peer.rs`. | `relay_entries_dilepas_saat_cleanup_dan_diisi_ulang`, the assertion in `forget_relay_membatalkan_kedua_kaki`, and `relay_catatan_per_peer_terbatas`. |
 
-Verifikasi (lewat `jalankan-aman.sh`): UI 300 lulus; inti lib 850, `engine_pairing` 25 (4x), `engine_sharing` 32 + 1 ignored; clippy inti dengan/tanpa `dev-hooks` bersih; `cargo fmt --check` akar dan desktop bersih; desktop 112 / 131 (`dev-hooks`) / 112 (`ble`) lulus dan clippy ketiganya bersih; contoh `headless_peer` terbangun (dengan dan tanpa `dev-hooks`). Kontrak beku tidak diubah.
+Verification used `jalankan-aman.sh`. UI passed 300. The core library passed 850, `engine_pairing` passed 25 in each of four runs, and `engine_sharing` passed 32 with one ignored. Core Clippy passed with and without `dev-hooks`. `cargo fmt --check` passed at the root and in desktop. Desktop tests passed 112 with no additional feature, 131 with `dev-hooks`, and 112 with `ble`. Desktop Clippy passed for all three. The `headless_peer` example built with and without `dev-hooks`. The frozen contract stayed intact.

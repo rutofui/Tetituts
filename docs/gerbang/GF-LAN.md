@@ -1,110 +1,115 @@
-# GF-LAN: mDNS pada LAN nyata, multicast diblokir, cabut kabel, banyak tujuan
+# GF-LAN: mDNS, blocked multicast, cable disconnection, and multiple targets on a physical LAN
 
-Status gerbang: belum dijalankan (tidak ada perangkat). Jangan ubah status sel matriks dari bukti lokal.
+Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
-## Tujuan
+## Objective
 
-Membuktikan di jaringan nyata (bukan loopback atau dua profil satu Mac) bahwa: (a) dua perangkat saling menemukan lewat mDNS/DNS-SD `_tetituts._tcp.local.` (`src/discovery.rs:13`); (b) saat multicast diblokir, koneksi lewat IP/hostname manual tetap berhasil dan galat dibedakan dengan benar; (c) cabut kabel/putus jaringan melepas input dan pulih; (d) satu pengendali mengendalikan tiga tujuan fisik (`X-MULTI-3`, WAJIB; plan "Pemetaan kriteria plan asal bagian 8", baris "Banyak perangkat": "Tiga tujuan fisik"). Kriteria sumber: `BUILDING_PLAN.md` bagian 2 dan bagian 8 (baris "Persetujuan dan rute" dan "Putus sambungan"). Bukti lokal L-12 (dua profil satu host) bukan pengganti.
+Use a physical network to verify that two devices discover one another with mDNS/DNS-SD (`_tetituts._tcp.local.`, `src/discovery.rs:13`), manual IP and hostname connections still work with multicast blocked and report distinct errors, cable or network disconnection releases input and recovers, and one controller controls three physical targets (required for `X-MULTI-3` under “Multiple devices” in Section 8 of the building plan). The source criteria appear in Sections 2 and 8 of `BUILDING_PLAN.md`, including the “Consent and routes” and “Disconnection” rows. L-12 covers two local profiles on one host. This gate requires separate devices.
 
-## Perangkat dan prasyarat
+## Devices and prerequisites
 
-- Minimal 2 perangkat pada satu segmen L2/L3 yang sama (kabel Ethernet untuk langkah cabut kabel; satu perangkat boleh Wi-Fi untuk langkah mDNS). GF-LAN.9 WAJIB 4 perangkat nyata (1 pengendali + 3 tujuan; campur OS disarankan); tanpa itu GF-LAN.9 `belum dikerjakan` dan GF-LAN tidak lulus. Catat OS dan versi tiap perangkat di lembar hasil: gerbang ini memenuhi syarat rute `lan` hanya untuk OS peserta (definisi di "Sel matriks yang ditutup"). Untuk mencakup lebih dari dua OS, satu run boleh memuat beberapa blok Perangkat 1/2: satu blok GF-LAN.1-.8 per pasangan (mis. blok 1 macOS + Windows, blok 2 Linux X11 + Linux Wayland).
-- Akses ke router/AP atau switch yang dapat memblokir multicast (mis. "AP/client isolation", IGMP snooping tanpa querier, VLAN terpisah, atau aturan firewall UDP 5353). Bila tidak ada, GF-LAN.4 berstatus `terblokir-manusia` (bukan lulus).
-- Pairing kode 6 digit antar dua perangkat (jendela pemasangan hanya dibuka aksi eksplisit, 60 detik; aksi UI "Izinkan pemasangan (60 detik)" per plan WS-50). Kedua perangkat sudah dipasangkan sebelum langkah GF-LAN.5.
-- Izin OS yang relevan: macOS "Jaringan Lokal" (H-1b); firewall OS membolehkan TCP masuk pada port aplikasi (bawaan `24832`, `desktop/src/profile.rs:16`, `desktop/src/peer.rs:27`) dan UDP 5353 mDNS.
-- Build: aplikasi desktop tanpa `dev-hooks` untuk SEMUA langkah GF-LAN (tidak ada log lease di build ini, dan GF-LAN tidak membutuhkannya). Waktu pelepasan di GF-LAN.6, .8, dan .9 diukur menurut AP ([README.md](README.md), "Aturan ukur pelepasan": rekaman dengan jam tampil + penampil input mentah di tujuan). Angka latensi dan pelepasan dengan log (build `dev-hooks`) hanya di GF-PERF.
-- Alat: perekam layar/kamera (≥ 30 fps, 60 fps disarankan) dan penampil input mentah di tiap tujuan (lihat AP).
+- Use at least two devices on the same L2/L3 segment. Use wired Ethernet for the cable disconnection steps. One device can use Wi-Fi for mDNS. GF-LAN.9 requires four physical devices, one controller and three targets. A mix of operating systems is recommended. If any required device is unavailable, mark GF-LAN.9 `not-implemented` and leave GF-LAN pending. Record each device's OS and version. To cover more than two operating systems, use a separate Device 1/2 block for each pair and run GF-LAN.1–.8 in each block, for example macOS and Windows in the first block and Linux X11 and Wayland in the second.
+- Use a router, access point, or switch that can block multicast, for example via AP or client isolation, IGMP snooping without a querier, separate VLANs, or a firewall rule for UDP 5353. If these controls are unavailable, mark GF-LAN.4 `blocked-on-manual-step`.
+- Pair the two devices using the six-digit code before GF-LAN.5. The pairing window opens for 60 seconds after the explicit **Allow pairing (60 seconds)** action (WS-50).
+- Grant macOS **Local Network** permission (H-1b). The OS firewall must permit incoming TCP on the app port (default `24832`, `desktop/src/profile.rs:16` and `desktop/src/peer.rs:27`) and UDP 5353 for mDNS.
+- Run every GF-LAN step with a desktop build without `dev-hooks`. GF-LAN.6, .8, and .9 use AP release measurements with a visible clock and a raw input viewer at the target. Use GF-PERF for measurements that require lease logs from a `dev-hooks` build. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- Use a screen recorder or camera at ≥ 30 fps (60 fps recommended) and a raw input viewer on each target.
 
-## Langkah 0: bangun dan luncurkan
+## Step 0. Build and launch
 
-1. Di TIAP perangkat, bangun aplikasi desktop di perangkat itu sendiri: `cargo build --locked --manifest-path desktop/Cargo.toml` (rincian per OS: Langkah 0 runbook OS-nya, yaitu [GF-MAC2](GF-MAC2.md) (bundel bertanda tangan lewat `desktop/packaging/install-dev.sh`), [GF-WIN](GF-WIN.md) (MSVC, WebView2), [GF-X11](GF-X11.md) (paket Tauri Linux), [GF-WL](GF-WL.md) (fitur `wayland`, `experimental.wayland`)). Build tanpa `dev-hooks`.
-2. Luncurkan dengan port bawaan. Satu instans per perangkat (tanpa `--profile` ekstra), supaya hasil tidak tercampur dengan instans lain.
-3. Pastikan adaptor native terpilih: menunggu WS-40 (pemilihan adaptor per OS lewat `cfg` di `desktop/src`). Plan tidak menetapkan diagnostik yang melaporkan adaptor terpilih, jadi nama diagnostik/flag tidak dikarang di sini. Catat apa yang tampil di aplikasi (label dukungan dari `AppState.support`, WS-53) dan hasil gerbang fungsi OS terkait (GF-MAC2/GF-WIN/GF-X11/GF-WL). Bila adaptor yang terpilih tidak dapat dibuktikan, tulis "tidak dapat dibuktikan"; gerbang tidak lulus.
-4. Catat: OS+versi, nama host, alamat IP (`ipconfig`/`ip addr`/`ifconfig`), jenis antarmuka (kabel/Wi-Fi).
+1. Build the desktop app on each device with `cargo build --locked --manifest-path desktop/Cargo.toml`, without `dev-hooks`. Follow Step 0 in each OS runbook for additional requirements: a signed macOS bundle via `desktop/packaging/install-dev.sh`, MSVC and WebView2 on Windows, Linux Tauri packages for X11, and the `wayland` feature and `experimental.wayland` setting for Wayland. [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), [GF-WL](GF-WL.md)
+2. Launch one instance per device on the default port. Leave additional `--profile` instances closed so that their sessions cannot affect the result.
+3. Verify native adapter selection. WS-40 covers platform selection through `cfg` in `desktop/src`, and the plan did not specify a diagnostic flag. Record the app's report, including the `AppState.support` labels (WS-53), and the relevant OS functional gate result (GF-MAC2, GF-WIN, GF-X11, or GF-WL). If you cannot verify the native adapter, record “unverified” and leave the gate pending.
+4. Record OS and version, hostname, addresses (`ipconfig`, `ip addr`, or `ifconfig`), and whether the interface is Ethernet or Wi-Fi.
 
-## Langkah uji
+## Test steps
 
-- **GF-LAN.1 mDNS aktif, kedua arah.** Dua perangkat pada segmen yang sama, multicast normal. Di tiap perangkat, buka daftar penemuan. Harapan: perangkat lain muncul dengan nama perangkatnya; perangkat sendiri tidak muncul sebagai kandidat (iklan ber-`id` sendiri diabaikan, D-14); alamat Tailscale tidak ikut diiklankan (`src/discovery.rs:280,302`, rentang `100.64.0.0/10` dan `fd7a:115c:a1e0::/48`). Dari luar aplikasi, bila alat tersedia, `dns-sd -B _tetituts._tcp` (macOS) / `avahi-browse -r _tetituts._tcp` (Linux) menunjukkan layanan yang sama; catat keluarannya.
-- **GF-LAN.2 hubungkan dari hasil penemuan.** Pasangkan (kode 6 digit cocok di kedua layar, setuju di kedua sisi), lalu pindahkan fokus ke tujuan. Harapan: input mencapai tujuan; indikator rute `lan`.
-- **GF-LAN.3 dua instans nama sama.** Beri dua perangkat nama perangkat yang sama (atau catat bila hostname sama). Harapan: keduanya tetap tampil sebagai dua entri terpisah (nama host unik `tetituts-<id8>.local.`, D-14), tanpa saling menimpa.
-- **GF-LAN.4 multicast diblokir.** Blokir multicast antar kedua perangkat (client isolation/aturan firewall), mulai ulang penemuan. Harapan: kandidat tidak muncul (bukan galat aplikasi). Lalu masukkan alamat manual: (a) IP numerik + port; (b) hostname + port; (c) IP tanpa port (port bawaan). Harapan: koneksi dan pairing berhasil lewat jalur manual; peer yang sudah dipasangkan mengingat alamat terakhir (`last:<alamat>`, `src/routes.rs:64`). Catat bahwa pembedaan "sudah dipasangkan" vs "ditemukan" tampil benar.
-- **GF-LAN.5 pesan galat dibedakan.** Dari pengendali, jalankan aksi diagnosis di panel koneksi (WS-53; nama tombol menunggu WS-53, jangan dikarang) untuk tiap kondisi. Aksi itu memanggil perintah IPC `diagnose` (`desktop/src/cmd_net.rs:35`), yang pada commit dasar 761a8b1 masih kerangka dan selalu mengembalikan `not_available`; sampai WS-40/WS-53 mengisinya, langkah ini `belum dikerjakan` (bukan `gagal`). harapan kode (`src/netdiag.rs:32`, `DiagCode`) dan saran yang berbeda:
-  1. nama tidak ada (mis. `tidak-ada.invalid:24832`) → `NameNotResolved` (atau `NoAddresses`);
-  2. IP tak ada rute/tidak menjawab (mis. alamat tak terpakai di subnet, paket jatuh) → `Timeout` (batas 3 s resolve dan 3 s sambung, `src/netdiag.rs:79-84`);
-  3. perangkat hidup tetapi aplikasi tujuan tidak berjalan/port salah → `Refused`;
-  4. tujuan berjalan tetapi identitas belum dipasangkan/tak dipercaya (hapus kepercayaan di tujuan, atau pakai perangkat tak dipasangkan) → `UntrustedPeer` atau `HandshakeFailed`;
-  5. firewall menolak aktif → `PermissionDenied`/`Refused` menurut OS: catat kode yang muncul, jangan memaksa ke satu penyebab.
-  Catat teks saran yang tampil di UI untuk tiap kasus.
-- **GF-LAN.6 cabut kabel.** Pasangan sudah dipasangkan; kabel Ethernet salah satu sisi (pilih pengendali, lalu ulangi dengan tujuan). Tahan satu tuts modifier dan satu tombol mouse di fokus tujuan, lalu cabut kabel. Harapan: tujuan melepas semua tuts dan tombol milik sesi dan pengendali kembali ke mode lokal, masing-masing dengan waktu terukur + 200 ms ≤ 2 detik menurut AP (acuan = saat kabel dicabut, terlihat di rekaman yang sama dengan penampil input mentah di tujuan). 5 percobaan per sisi. Angka dengan log lease ada di GF-PERF.4, bukan di sini.
-- **GF-LAN.7 pulih.** Pasang kembali kabel. Harapan: status peer kembali online tanpa pairing ulang; fokus tidak otomatis kembali ke tujuan (lease tidak diminta ulang otomatis, D-05); pengguna melintas lagi dan input diterima; tidak ada input lama yang terkirim.
-- **GF-LAN.8 pencabutan Wi-Fi.** Ulangi GF-LAN.6 memutus Wi-Fi (bukan kabel) pada satu perangkat Wi-Fi. Harapan sama.
-- **GF-LAN.9 Banyak tujuan (`X-MULTI-3`, WAJIB).** Pengendali A + tiga tujuan fisik B, C, D (4 perangkat nyata; OS tiap perangkat dicatat), semua di rute `lan`. B, C, dan D masing-masing hanya dipasangkan ke A (tidak saling dipasangkan; buktikan dari daftar peer di B dan C). Tata letak di A berderet: A | B | C | D. Siapkan penampil input mentah dan editor di tiap tujuan, dan rekam (60 fps) layar semua perangkat.
-  a. **Fokus berantai.** Dari A lintasi tepi ke B, lalu langsung B → C → D, lalu D → C → B → A, tanpa kembali ke A di antaranya; di tiap tujuan ketik 50 karakter acak. 5 putaran. Ukur dari rekaman selang dari kursor menyentuh tepi sampai kursor tampil di tujuan berikutnya.
-  b. **Clipboard dan file lewat hub.** Salin teks Unicode ~1 KiB (beraksen, CJK, emoji) di B, tempel di C. Salin tiga berkas (satu ~10 MiB, satu folder bertingkat, satu bernama Unicode) di B, tempel di C. Lalu dari B, jatuhkan berkas ~10 MiB lain (nama unik, mis. `gflan9b-<tanggal>.bin`) ke zona drop dengan tujuan C (dipilih dari Roster di B); hitung SHA-256 di B dan C, lalu cari nama berkas itu di seluruh disk A (macOS/Linux: `find / -name 'gflan9b-*' 2>/dev/null`; Windows: `where /r C:\ gflan9b-*`) termasuk direktori data aplikasi. B dan C hanya terhubung lewat A. **Bukti kuat (kriteria 6b):** pencarian nama berkas sesudah transfer hanya menangkap sisa yang tidak dihapus; berkas sementara yang sudah dihapus lolos. Karena itu, SEBELUM menjatuhkan berkas, mulai pantau penulisan berkas di A dan hentikan setelah transfer selesai: macOS `sudo fs_usage -w -f filesystem` disaring ke proses aplikasi (nama proses atau PID); Linux `sudo inotifywait -m -r -e create,modify,moved_to` pada direktori data aplikasi, direktori sementara (`$TMPDIR`, `/tmp`) dan folder penerimaan A; Windows Process Monitor dengan filter Process Name = proses aplikasi dan Operation `CreateFile`/`WriteFile`. Simpan log pantauan. Jalankan juga pencarian nama berkas dengan hak admin/root (`sudo`; Windows: shell "Run as administrator") agar direktori yang dilindungi ikut terperiksa.
-  c. **Broadcast ke subset.** Broadcast ke {B, C}, ketik 100 karakter acak; lalu Broadcast ke {C, D}, ketik 100 karakter.
-  d. **Satu tujuan lambat/putus.** (1) Broadcast ke {B, C, D} sambil mengetik 100 karakter; di tengahnya cabut kabel D selama 10 detik, lalu pasang lagi. (2) Ulangi dengan membekukan aplikasi di D (`kill -STOP <pid>` di macOS/Linux; Windows: `PsSuspend` Sysinternals atau Resource Monitor → Suspend Process) selama 10 detik, lalu lanjutkan. (3) Fokus pada D (bukan Broadcast), bekukan D, lalu pindahkan fokus ke C lewat pemilih perangkat dan ketik 50 karakter.
+- **GF-LAN.1. Bidirectional discovery with mDNS enabled.** Connect two devices to the same segment with multicast enabled. Open device discovery on both. Each must show the other by device name and omit itself (self-advertisements with its own `id` are ignored, D-14). Advertisements must omit Tailscale addresses in `100.64.0.0/10` and `fd7a:115c:a1e0::/48` (`src/discovery.rs:280,302`). If available, run `dns-sd -B _tetituts._tcp` on macOS or `avahi-browse -r _tetituts._tcp` on Linux to confirm the same service from outside the app. Record the output.
+- **GF-LAN.2. Connect from discovery.** Pair from the discovery list. Confirm that the six-digit code matches on both screens and accept on both devices. Switch focus to the target. Confirm that it receives input and that the route is `lan`.
+- **GF-LAN.3. Devices with the same name.** Give two devices the same name, or record matching hostnames. Expect two distinct entries with unique hostnames of the form `tetituts-<id8>.local.` (D-14), with neither entry replacing the other.
+- **GF-LAN.4. Block multicast.** Block multicast between the devices using client isolation or a firewall rule, then restart discovery. Confirm that the candidate is absent as expected. Try manual connection with (a) a numeric IP and port, (b) a hostname and port, and (c) an IP alone, using the default port. Pair and connect by each manual route. A paired device must remember the last address (`last:<address>`, `src/routes.rs:64`). Check that the app distinguishes paired and discovered devices.
+- **GF-LAN.5. Distinct connection errors.** On the controller, use **Check connection** in Connections for each condition below. It calls the IPC command `diagnose` (`desktop/src/cmd_net.rs:35`). At base commit 761a8b1 it was a stub returning `not_available`. A build that still has the stub cannot exercise the step. Mark it `not-implemented` until the WS-40 and WS-53 diagnosis paths are available. Record each code (`DiagCode` in `src/netdiag.rs:32`) and the advice the UI displays.
+  1. Unresolvable name such as `tidak-ada.invalid:24832`. Expect `NameNotResolved` or `NoAddresses`.
+  2. An unreachable or unresponsive IP, for example an unused subnet address with packets dropped. Expect `Timeout` (3-second resolve and 3-second connect deadlines, `src/netdiag.rs:79-84`).
+  3. A reachable device with the app stopped or the wrong port. Expect `Refused`.
+  4. The target is listening but uses an unpaired or untrusted identity. Remove trust at the target or use an unpaired device. Expect `UntrustedPeer` or `HandshakeFailed`.
+  5. A firewall actively rejects traffic. Expect `PermissionDenied` or `Refused`, depending on the OS. Record the observed code.
+- **GF-LAN.6. Disconnect Ethernet.** Pair the devices and establish control. Hold one modifier and one mouse button while the target has focus, then disconnect the controller's Ethernet cable. Repeat with the target's cable. Record five trials per side. Confirm release of every session key and button at the target, and return to local control on the controller. Both measurements must meet measured time + 200 ms ≤ 2 seconds under AP. Use cable disconnection as the reference, visible in the same recording as the target's raw input viewer. GF-PERF.4 records the equivalent lease-log measurements.
+- **GF-LAN.7. Reconnect.** Reconnect Ethernet. Confirm that the peer comes online without pairing again and focus remains local until the user crosses the edge again (D-05). Confirm input arrives after the user crosses and no stale input executes.
+- **GF-LAN.8. Disconnect Wi-Fi.** Repeat GF-LAN.6 by turning off Wi-Fi on a wireless device. Apply the same expected results.
+- **GF-LAN.9. Three targets (required for `X-MULTI-3`).** Connect controller A and physical targets B, C, and D over LAN. Record the OS of each. Pair B, C, and D only with A, and check the peer lists on B and C to confirm that they are not paired with each other. Arrange A, B, C, and D in that order in A's layout. Open a raw input viewer and editor on each target and record all screens at 60 fps.
+  - **a. Chained focus.** Cross from A to B, then directly from B to C to D, and back from D to C to B to A. Avoid returning to A midway through the chain. Type 50 random characters at each target. Repeat for five rounds. Measure from the frame where the cursor touches the edge to the frame where it appears on the next device.
+  - **b. Relay clipboard and files via A.** Copy about 1 KiB of Unicode text with accents, CJK, and emoji on B and paste on C. Copy three files on B and paste on C. Include a ~10 MiB file, a nested directory, and a Unicode name. Then drop another ~10 MiB file with a unique name such as `gflan9b-<date>.bin` into B's drop zone and select C from Devices. Compare SHA-256 on B and C. Search A's entire disk, including the app data directory, under administrator or root permissions. Use `find / -name 'gflan9b-*' 2>/dev/null` under `sudo` on macOS/Linux or `where /r C:\ gflan9b-*` in a Windows administrator shell.
 
-## Nilai yang dicatat
+    A file search after the transfer detects only files left behind. Start monitoring writes on A before the drop and stop after delivery. On macOS, use `sudo fs_usage -w -f filesystem` filtered by the app process name or PID. On Linux, use `sudo inotifywait -m -r -e create,modify,moved_to` on app data, temporary paths (`$TMPDIR` and `/tmp`), and A's receive folder. On Windows, use Process Monitor with Process Name set to the app and Operation filtered to `CreateFile` and `WriteFile`. Save the log. B and C must communicate only through A.
+  - **c. Broadcast to subsets.** Select {B, C} and type 100 random characters. Then select {C, D} and type 100 characters.
+  - **d. Slow or disconnected target.** (1) Broadcast to {B, C, D} and type 100 characters. Partway through, disconnect D's Ethernet cable for 10 seconds and reconnect it. (2) Repeat, this time freezing D's app for 10 seconds before resuming, using `kill -STOP <pid>` on macOS/Linux or Sysinternals `PsSuspend` or Resource Monitor → Suspend Process on Windows. (3) With focus on D outside Broadcast, freeze D, switch focus to C using the device selector, and type 50 characters.
 
-| Nilai | Satuan/format | Langkah |
+## Measurements to record
+
+| Measurement | Units or format | Step |
 |---|---|---|
-| OS+versi, jenis antarmuka, IP tiap perangkat | teks | 0 |
-| Kandidat terlihat tiap sisi (ya/tidak), nama tampil | teks | GF-LAN.1, .3 |
-| Keluaran `dns-sd`/`avahi-browse` (bila ada) | teks | GF-LAN.1 |
-| Cara multicast diblokir (perangkat/aturan) | teks | GF-LAN.4 |
-| Koneksi manual berhasil: IP / hostname / IP tanpa port | ya/tidak | GF-LAN.4 |
-| `DiagCode` dan saran per kasus galat | kode + teks | GF-LAN.5 |
-| Waktu pelepasan tuts, waktu kembali lokal (mentah dan + 200 ms) | ms, menurut AP (rekaman, bukan log) | GF-LAN.6, .8 |
-| Pulih tanpa pairing ulang | ya/tidak | GF-LAN.7 |
-| OS tiap peserta (syarat rute `lan` per OS; hanya dari blok Perangkat 1/2) | teks | 0, GF-LAN.1-.5 |
-| Karakter hilang/ganda per tujuan; selang perpindahan tujuan-ke-tujuan | bilangan; ms | GF-LAN.9a |
-| Hash teks dan berkas B → C (clipboard dan zona drop); daftar peer B dan C; berkas zona drop ditemukan di disk A (ya/tidak, pencarian dengan hak admin/root); jumlah penulisan berkas oleh proses aplikasi di A selama transfer zona drop menurut log pantauan (alat, jalur log) | hex; teks | GF-LAN.9b |
-| Karakter diterima per tujuan saat Broadcast | bilangan | GF-LAN.9c, .9d |
-| Input lama di D, tuts tersangkut di D, waktu pelepasan D dan kembali lokal A (AP) | bilangan; ms | GF-LAN.9d |
+| OS and version, interface type, and IP of each device | Text | 0 |
+| Whether the other device appears on each side and the displayed name | Yes/no and text | GF-LAN.1, .3 |
+| `dns-sd` or `avahi-browse` output, if available | Text | GF-LAN.1 |
+| Multicast blocking method, including device or rule | Text | GF-LAN.4 |
+| Success for manual IP, hostname, and IP without a port | Yes/no | GF-LAN.4 |
+| `DiagCode` and advice for each error | Code and text | GF-LAN.5 |
+| Key release and return to local control, raw and +200 ms under AP using video | ms | GF-LAN.6, .8 |
+| Recovery without pairing again | Yes/no | GF-LAN.7 |
+| Each participating OS that qualifies for the LAN route, from the Device 1/2 blocks | Text | 0, GF-LAN.1–.5 |
+| Missing and duplicate characters per target and target-to-target switch time | Count and ms | GF-LAN.9a |
+| Hashes of B-to-C text and files (clipboard and drop zone), peer lists for B and C, whether the drop-zone file appeared on A during an admin/root search, app file writes during the transfer, and monitoring tool and log path | Hex, text, and count | GF-LAN.9b |
+| Characters received by each target during Broadcast | Count | GF-LAN.9c, .9d |
+| Stale input and stuck keys at D, release time at D, and return to local control at A (AP) | Count and ms | GF-LAN.9d |
 
-## Kriteria lulus
+## Pass criteria
 
-Semua berikut harus terpenuhi pada run yang dicatat; satu gagal = gerbang `gagal`. Butir 1-5 dinilai per blok Perangkat 1/2 (tiap blok yang dicatat harus memenuhinya); butir 6 sekali per run:
-1. GF-LAN.1-.3: kedua perangkat saling terlihat; tidak ada entri diri sendiri; koneksi dari hasil penemuan berhasil dengan indikator rute `lan` (.2); dua perangkat bernama sama tampil sebagai dua entri terpisah (.3).
-2. GF-LAN.4: dengan multicast terbukti terblokir (kandidat tidak muncul), koneksi manual IP dan hostname berhasil.
-3. GF-LAN.5: lima kasus galat menghasilkan kode yang membedakan minimal: nama gagal diurai, habis waktu, ditolak, dan TLS tidak dipercaya; saran berbeda dan tidak menyimpulkan satu penyebab tunggal bila tidak pasti.
-4. GF-LAN.6 dan .8: pada tiap percobaan, pelepasan tuts/tombol dan kembali lokal dengan waktu terukur + 200 ms ≤ 2 detik menurut AP; nol input lama sesudah lease mati.
-5. GF-LAN.7: pulih tanpa pairing ulang dan tanpa kendali otomatis.
-6. GF-LAN.9 (`X-MULTI-3`), semua sub-langkah:
-   - a: 0 karakter hilang/ganda di tiap tujuan; tiap perpindahan tujuan-ke-tujuan < 500 ms sejak kursor menyentuh tepi (alasan ambang: bila perpindahan menunggu lease tujuan lama habis, tunggu itu = masa lease 750 ms dikurangi waktu sejak heartbeat terakhir, heartbeat 200 ms, yaitu 550-750 ms, `src/proto.rs:1099-1103`; < 500 ms berada di bawah tunggu minimum 550 ms dengan sisa > 30 ms untuk resolusi rekaman 60 fps, jadi selang < 500 ms membuktikan perpindahan tidak menunggu lease tujuan lama habis; di LAN, grant normal jauh di bawah ini); 0 tuts tersangkut di tujuan yang ditinggalkan.
-   - b: teks identik; SHA-256 ketiga berkas sumber = tujuan; zona drop B → C: SHA-256 sumber = tujuan dan berkas itu tidak ditemukan di disk A (relay tanpa staging, D-13) oleh pencarian yang dijalankan dengan hak admin/root; DAN log pantauan penulisan berkas di A selama transfer (lihat GF-LAN.9b) tidak memuat penulisan berkas data transfer oleh proses aplikasi (tidak ada berkas baru bernama `gflan9b-*` atau berkas baru sebesar data transfer di direktori data aplikasi, direktori sementara, atau folder penerimaan A; berkas log/status kecil dicatat tetapi tidak dihitung); B dan C tidak saling dipasangkan. Pencarian tanpa log pantauan bukan bukti cukup.
-   - c: anggota terpilih 100/100 karakter identik; anggota tidak terpilih 0.
-   - d: B dan C 100/100 karakter tanpa hilang/ganda selama D lambat/putus; UI A tetap dapat mengubah fokus/Broadcast; D ditampilkan tidak tersedia; (1) pelepasan di D dengan waktu terukur + 200 ms ≤ 2 detik menurut AP; (2) setelah D dilanjutkan, 0 input lama diterapkan di D dan 0 tuts tersangkut; (3) A kembali dapat mengirim ke C dengan waktu terukur + 200 ms ≤ 2 detik menurut AP dan C 50/50 karakter.
-Tes otomatis yang lulus bukan bukti gerbang ini.
+All criteria must pass. Apply criteria 1–5 to each Device 1/2 block and criterion 6 once per run.
 
-## Sel matriks yang ditutup
+1. GF-LAN.1–.3. Both devices discover the other, omit their own entry, connect from discovery via the `lan` route in .2, and remain separate entries when they share a name in .3.
+2. GF-LAN.4. With multicast blocked (the candidate is absent), manual IP and hostname connections succeed.
+3. GF-LAN.5. The five scenarios distinguish name resolution failure, timeout, refusal, and untrusted TLS at a minimum. Advice varies with the failure and reflects uncertainty where the cause is ambiguous.
+4. GF-LAN.6 and .8. In every trial, measured key and button release time and return to local control time each meet measured time + 200 ms ≤ 2 seconds under AP. Zero stale inputs execute after the lease ends.
+5. GF-LAN.7. The connection recovers without pairing again or automatically resuming remote control.
+6. GF-LAN.9 (`X-MULTI-3`). All four substeps pass.
+   - **a.** Zero missing or duplicate characters at each target and zero stuck keys at the previous target. Each target-to-target switch takes < 500 ms from the first frame where the cursor touches the edge. Waiting for the previous 750 ms lease to expire, with a heartbeat every 200 ms, would take 550–750 ms (`src/proto.rs:1099-1103`). A result below 500 ms demonstrates that switching precedes lease expiry even allowing more than 30 ms for the resolution of the 60 fps recording. The normal LAN grant arrives well within this interval.
+   - **b.** Text matches and the three clipboard files have identical source and destination SHA-256. The drop-zone file also matches. An administrator or root search finds no copy on A, and the write log shows that A did not stage the transfer data (D-13). Check for any new `gflan9b-*` or transfer-sized file in app data, temporary paths, and the receive folder. Record small log and status writes separately. B and C are not paired. The disk search and live monitoring are both required.
+   - **c.** Selected targets receive 100/100 identical characters, and unselected targets receive zero.
+   - **d.** B and C each receive 100/100 characters with none missing or duplicated while D is slow or disconnected. A can still change focus or Broadcast, and the UI shows D as unavailable. In (1), input at D releases within measured time + 200 ms ≤ 2 seconds under AP. After resuming in (2), D applies zero stale inputs and leaves zero keys stuck. In (3), A resumes sending to C within measured time + 200 ms ≤ 2 seconds under AP, and C receives 50/50 characters.
 
-Syarat rute `lan` (matriks, Aturan 3b) untuk sel `macos/*/*/lan`, `windows/*/*/lan`, `linux/*/*/lan`, `linux_wayland/*/*/lan`: GF-LAN lulus dengan sekurangnya satu perangkat ber-OS itu sebagai peserta. Peserta untuk syarat rute `lan` = perangkat yang menjalankan GF-LAN.1-.5 sebagai Perangkat 1 atau 2 dengan hasil `lulus`, dengan nilai `os` matriks yang sama (`macos`, `windows`, `linux` = sesi X11, `linux_wayland` = sesi Wayland yang diuji). Keikutsertaan hanya di GF-LAN.9 tidak dihitung. Fitur tidak diulang di sini: gerbang fungsi OS (GF-MAC2, GF-WIN, GF-X11, GF-WL; `drag_native` memakai GF-DRAG) berjalan di rute `lan` dan membuktikan fiturnya; sel naik hanya bila gerbang fungsi itu juga lulus untuk langkah sel tersebut. Gerbang ini sendirian tidak menaikkan sel mana pun. Butir Tabel B: X-LAN-MDNS (GF-LAN.1-.3), X-LAN-MCAST-BLOCKED (GF-LAN.4-.5), X-LAN-CABLE (GF-LAN.6-.8), X-MULTI-3 (GF-LAN.9). Rujuk `docs/matriks-kemampuan.md`.
+Automated tests provide separate evidence from this physical gate.
 
-## Bila gagal
+## Matrix cells covered
 
-Catat langkah, kode galat, tangkapan layar dan log; tulis butir `gagal` (bukan parsial); Status gerbang sel `…/lan` untuk OS yang bersangkutan tetap `menunggu-gerbang` dan butir Tabel B terkait juga tetap `menunggu-gerbang` dengan Bukti "GF gagal <tanggal>, lembar hasil". Pisahkan penyebab lingkungan (AP/firewall) dari cacat aplikasi: hasil yang disebabkan lingkungan diulang di segmen lain, bukan dinyatakan lulus. Tidak ada klaim parsial.
+Under matrix rule 3b, a GF-LAN pass can satisfy the LAN route requirement for `macos/*/*/lan`, `windows/*/*/lan`, `linux/*/*/lan`, and `linux_wayland/*/*/lan`. At least one device of the corresponding OS must pass GF-LAN.1–.5 as Device 1 or 2. The environment must match the matrix OS, including X11 for `linux` and the tested compositor for `linux_wayland`. Participation only in GF-LAN.9 does not count. The OS functional gates (GF-MAC2, GF-WIN, GF-X11, and GF-WL, or GF-DRAG for `drag_native`) verify each feature over LAN. Each grid cell also requires the relevant functional gate to pass.
 
-## Lembar hasil
+Table B items covered are X-LAN-MDNS (GF-LAN.1–.3), X-LAN-MCAST-BLOCKED (GF-LAN.4–.5), X-LAN-CABLE (GF-LAN.6–.8), and X-MULTI-3 (GF-LAN.9). [Capability matrix](../matriks-kemampuan.md)
+
+## If a test fails
+
+Record the failing step, error code, screenshots, and logs. Mark the item `failed`. Retain `pending-validation` for the affected OS's `…/lan` cells and for the relevant Table B items. Add “GF failed <date>” and the results sheet to Evidence. Identify access point and firewall issues separately from application defects. Repeat an environment-related failure on another segment before claiming a pass.
+
+## Results sheet
 
 ```
-Tanggal:                Commit:               Penguji:
-Build: tanpa dev-hooks [ ]
---- Blok k (salin blok ini per pasangan; satu blok GF-LAN.1-.8 per pasangan) ---
-Blok k: Perangkat 1: os (matriks)=        OS+versi:        antarmuka:        IP:        nama:
-        Perangkat 2: os (matriks)=        OS+versi:        antarmuka:        IP:        nama:
-        Adaptor terpilih (bukti atau "tidak dapat dibuktikan"):
-GF-LAN.1 : lulus|gagal|terblokir-manusia (H-n)   bukti:
+Date:                   Commit:               Tester:
+Build: no dev-hooks [ ]
+--- Block k (copy once per pair; one block per pair for GF-LAN.1–.8) ---
+Block k: Device 1: os (matrix)=        OS/version:        interface:        IP:        name:
+         Device 2: os (matrix)=        OS/version:        interface:        IP:        name:
+         Selected adapter (evidence or "unverified"):
+GF-LAN.1 : passed | failed | blocked-on-manual-step (H-n)   evidence:
 GF-LAN.2 :     GF-LAN.3 :     GF-LAN.4 (a/b/c) :
-GF-LAN.5 : kasus1 kode=   kasus2 kode=   kasus3 kode=   kasus4 kode=   kasus5 kode=
-GF-LAN.6 : per percobaan (AP, mentah / +200 ms): lepas tuts=  ms  kembali lokal=  ms  sisi yang dicabut:
+GF-LAN.5 : case 1 code=   case 2 code=   case 3 code=   case 4 code=   case 5 code=
+GF-LAN.6 : per trial (AP, raw / +200 ms): key release=  ms  returned to local control in=  ms  disconnected side:
 GF-LAN.7 :     GF-LAN.8 :
---- akhir blok k ---
-GF-LAN.9 : A: OS=     B: OS=     C: OS=     D: OS=     B,C tidak saling dipasangkan [ ]
-           a: hilang/ganda per tujuan=      selang tepi maks=  ms
-           b: hash teks=   hash berkas (3)=   zona drop B->C hash cocok=   ada di disk A? (harus tidak; pencarian admin/root)=   log pantauan tulis di A (alat/jalur; berkas data transfer ditulis? harus tidak)=
+--- End block k ---
+GF-LAN.9 : A: OS=     B: OS=     C: OS=     D: OS=     B and C are unpaired with each other [ ]
+           a: missing/duplicate characters by target=      max edge-crossing time=  ms
+           b: text hash=   hashes for the 3 files=   B->C drop zone hashes match=   found on disk A? (must be no; search with admin/root access)=   file write log on A (tool/path; transfer data files written? must be no)=
            c: {B,C}= / D=     {C,D}= / B=
-           d: (1) B/C=   lepas D (AP)=  ms   (2) input lama D=   tersangkut D=   (3) A->C (AP)=  ms  C=
-OS peserta run ini (syarat rute lan per OS; hanya os dari blok Perangkat 1/2 dengan GF-LAN.1-.5 lulus; perangkat GF-LAN.9 saja tidak dihitung):
-Butir Tabel B: X-LAN-MDNS=   X-LAN-MCAST-BLOCKED=   X-LAN-CABLE=   X-MULTI-3=
+           d: (1) B/C=   release D (AP)=  ms   (2) stale input at D=   stuck input at D=   (3) A->C (AP)=  ms  C=
+Participating OSes in this run (LAN route requirement per OS; count only devices 1/2 from blocks where GF-LAN.1–.5 passed; devices used only for GF-LAN.9 do not count):
+Table B items: X-LAN-MDNS=   X-LAN-MCAST-BLOCKED=   X-LAN-CABLE=   X-MULTI-3=
 ```
