@@ -451,6 +451,117 @@ test("layout state berubah saat draf kotor: draf dipertahankan, Batal kembali ke
   m.panel.unmount();
 });
 
+// --- Layar berubah saat draf kotor ---
+const DISPLAYS_CHANGED = "Displays changed. The layout was updated; unapplied changes were discarded.";
+const mon = (id, x = 0, w = 100) => ({ id, x, y: 0, w, h: 100 });
+/** twoDevs dengan detected terisi. */
+const seen = () => ({ ...twoDevs(), detected: [{ device: "self", monitors: [mon("a")] }, { device: B, monitors: [mon("b")] }] });
+const pushLayout = (m, layout, peers) => {
+  const st = clone(readRawFixtures().state);
+  st.layout = layout;
+  if (peers) st.peers = peers.map((p) => ({ ...st.peers[0], ...p }));
+  m.panel.update(st);
+};
+
+test("draf kotor + monitor lokal berubah ukuran: draf diganti susunan backend", async () => {
+  const m = await boot({ reply: seen() });
+  up(m);
+  const next = seen();
+  next.doc.devices[0].monitors[0].w = 200;
+  next.doc.devices[1].x = 200;
+  next.detected[0].monitors[0].w = 200;
+  pushLayout(m, next);
+  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "200", "ukuran baru");
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "0", "draf dibuang");
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 0, "pratinjau draf lama dibatalkan");
+  m.panel.unmount();
+});
+
+test("draf kotor + monitor baru pada perangkat yang sudah ditempatkan: kartunya muncul", async () => {
+  const m = await boot({ reply: seen() });
+  up(m);
+  const next = seen();
+  next.doc.devices[1].monitors.push(mon("b2", 100));
+  next.detected[1].monitors.push(mon("b2", 100));
+  pushLayout(m, next);
+  assert.ok(card(m.root, B, "b2"), "kartu monitor baru");
+  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  m.panel.unmount();
+});
+
+test("draf kotor + peer luring lalu daring lagi: draf dipertahankan", async () => {
+  const m = await boot({ reply: seen() });
+  up(m);
+  const off = seen();
+  off.detected.pop();
+  off.routes = [];
+  pushLayout(m, off, [{ id: B, online: false }]);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10");
+  pushLayout(m, seen(), [{ id: B, online: true }]);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10", "draf pengguna tidak ditimpa");
+  assert.equal(statusText(m.root), "Changes are unsaved.");
+  m.panel.unmount();
+});
+
+test("layar berubah saat Terapkan berjalan lalu gagal: draf diganti setelah Terapkan selesai", async () => {
+  const done = deferred();
+  const m = await boot({ reply: seen(), handlers: { layout_apply: () => done.p.then(() => { throw new Error("gagal"); }) } });
+  up(m);
+  button(m.root, "apply").click();
+  const next = seen();
+  next.doc.devices[0].monitors[0].w = 200;
+  next.doc.devices[1].x = 200;
+  next.detected[0].monitors[0].w = 200;
+  pushLayout(m, next);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "100", "draf tidak disentuh selama sibuk");
+  done.resolve();
+  await tick();
+  assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "200");
+  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  assert.deepEqual(m.notes, ["gagal"]);
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  m.panel.unmount();
+});
+
+test("draf kotor + peer luring lalu daring lagi dengan monitor berbeda: draf diganti", async () => {
+  const m = await boot({ reply: seen() });
+  up(m);
+  const off = seen();
+  off.detected.pop();
+  off.routes = [];
+  pushLayout(m, off, [{ id: B, online: false }]);
+  const back = seen();
+  back.doc.devices[1].monitors[0].w = 300;
+  back.detected[1].monitors[0].w = 300;
+  pushLayout(m, back, [{ id: B, online: true }]);
+  assert.equal(card(m.root, B, "b").getAttribute("data-w"), "300");
+  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  m.panel.unmount();
+});
+
+test("Terapkan gagal setelah dua state: yang dimuat susunan backend TERBARU", async () => {
+  const done = deferred();
+  const m = await boot({ reply: seen(), handlers: { layout_apply: () => done.p.then(() => { throw new Error("gagal"); }) } });
+  up(m);
+  button(m.root, "apply").click();
+  const a = seen();
+  a.doc.devices[0].monitors[0].w = 200;
+  a.doc.devices[1].x = 200;
+  a.detected[0].monitors[0].w = 200;
+  pushLayout(m, a);
+  const b = clone(a);
+  b.doc.devices[1].x = 500; // layar sama, susunan berbeda
+  pushLayout(m, b);
+  done.resolve();
+  await tick();
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "500");
+  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  m.panel.unmount();
+});
+
 test("layout_get tiba saat draf kotor: detected tetap tersimpan untuk Tempatkan", async () => {
   const P = "c".repeat(64);
   const r = twoDevs();

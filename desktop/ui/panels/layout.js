@@ -35,6 +35,8 @@ export function mount(root, ctx) {
   let cardNodes = new Map();
   let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
   let loaded = false;
+  let staleDisplays = false; // layar berubah saat Terapkan berjalan
+  const lastSig = new Map(); // deviceKey -> monSig terakhir yang tidak kosong
 
   const status = h("p", { role: "status", "aria-live": "polite", "data-status": true, text: "Loading layout…" });
   const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, hidden: true });
@@ -327,6 +329,7 @@ export function mount(root, ctx) {
   // Susunan aktif selalu mengikuti backend; draf pengguna hanya diganti lewat load().
   function setActive(l) {
     active = { doc: l.doc ?? emptyDoc(), detected: l.detected ?? active.detected, routes: l.routes ?? [], conflicts: l.conflicts ?? [] };
+    for (const d of active.detected) if (d.monitors?.length) lastSig.set(deviceKey(d.device), monSig(d));
   }
   function load(l) {
     if (dead) return;
@@ -337,6 +340,20 @@ export function mount(root, ctx) {
     shown = { routes: active.routes, conflicts: active.conflicts };
     invalidatePreviews();
     render();
+  }
+
+  // Layar perangkat yang sama berubah (monitor dicolok/dicabut, resolusi): draf lama tidak lagi
+  // cocok dengan monitor nyata. Perangkat yang hanya muncul/hilang (peer daring/luring, daftar
+  // kosong) bukan perubahan layar, kecuali ia kembali dengan monitor yang berbeda.
+  const monSig = (d) => JSON.stringify(d.monitors.map((m) => [m.id, m.x, m.y, m.w, m.h]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))));
+  const displaysChanged = (l) => (l.detected ?? []).some((d) => {
+    const old = lastSig.get(deviceKey(d.device));
+    return !!old && !!d.monitors?.length && old !== monSig(d);
+  });
+  function loadDisplays(l) {
+    if (drag) finishDrag(true);
+    load(l);
+    say("Displays changed. The layout was updated; unapplied changes were discarded.");
   }
 
   // --- drag kelompok (hanya pointer pertama yang memiliki drag) ---
@@ -525,6 +542,7 @@ export function mount(root, ctx) {
     if (drag || collisions(rectsNow())) return say("Finish moving the monitor without overlaps before applying changes.", true);
     if (!dirty()) return say("No changes to apply.");
     busy = true;
+    staleDisplays = false;
     invalidatePreviews();
     render();
     try {
@@ -534,6 +552,8 @@ export function mount(root, ctx) {
       say("Layout applied.");
     } catch (e) {
       fail(e);
+      // Terapkan gagal: draf masih memuat bentuk layar lama, ganti dengan susunan backend.
+      if (staleDisplays) loadDisplays(active);
     } finally {
       if (!dead) {
         busy = false;
@@ -581,7 +601,11 @@ export function mount(root, ctx) {
       const key = state?.layout ? JSON.stringify(state.layout) : null;
       if (key && key !== lastStateLayout) {
         lastStateLayout = key;
+        const changed = displaysChanged(state.layout);
         if (!drag && !busy && !timer && !dirty()) return load(state.layout);
+        // Terapkan sedang berjalan: hasilnya (atau kegagalannya) yang menggantikan draf.
+        if (changed && busy) staleDisplays = true;
+        else if (changed) return loadDisplays(state.layout);
         setActive(state.layout);
       }
       render();

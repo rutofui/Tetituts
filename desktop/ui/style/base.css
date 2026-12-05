@@ -266,7 +266,8 @@ button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; bo
 button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--fill); color: var(--accent); box-shadow: none; }
 /* One Soft Clay action per view, labelled in Ink. */
 .onb-network [data-primary],
-.connect-actions [data-action="pair"],
+[data-panel="connect"] [data-section="lan"] li:not(:has([data-role="paired"])) [data-action="pair"],
+[data-panel="connect"] [data-action="connect"],
 .layout-toolbar [data-action="apply"]:not([aria-disabled="true"]),
 [data-panel="broadcast"] [data-action="start"]:not([aria-disabled="true"]),
 .settings-form [data-action="save"],

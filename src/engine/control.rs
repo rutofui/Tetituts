@@ -201,7 +201,8 @@ pub(crate) enum TgtCmd {
         peer: DeviceId,
         why: EndReason,
     },
-    /// Monitor lokal berubah: akhiri lease (`MonitorsChanged`), lalu `set_monitors`.
+    /// Monitor lokal berubah: akhiri lease (`MonitorsChanged`) bila daftar id
+    /// berubah, lalu `set_monitors`.
     MonitorsChanged(Vec<MonitorInfo>),
     Shutdown,
 }
@@ -1831,8 +1832,16 @@ impl Tgt {
                 }
             }
             TgtCmd::MonitorsChanged(monitors) => {
-                // Indeks `MoveTo.monitor` lawan menjadi basi: akhiri lease dulu.
-                self.end_active(EndReason::MonitorsChanged);
+                // Indeks `MoveTo.monitor` lawan menjadi basi hanya bila daftar id
+                // berurutan berubah; perubahan geometri murni mempertahankan lease.
+                if !self
+                    .monitors
+                    .iter()
+                    .map(|m| &m.id)
+                    .eq(monitors.iter().map(|m| &m.id))
+                {
+                    self.end_active(EndReason::MonitorsChanged);
+                }
                 self.sink.set_monitors(&monitors);
                 self.monitors = monitors;
             }
@@ -2817,7 +2826,22 @@ mod tests {
                 KEY
             ]
         );
-        // Monitor lokal berubah: lease berakhir, tuts dilepas, daftar baru dipasang.
+        // Geometri berubah dengan id yang sama: lease bertahan, daftar baru dipasang.
+        let before = n.sink.inputs().len();
+        n.tgt.on_in(
+            TgtIn::Cmd(TgtCmd::MonitorsChanged(vec![
+                info("t0", 0, 0, 2560, 1440, true),
+                info("t1", 2560, 0, 1280, 720, false),
+            ])),
+            now,
+        );
+        assert_eq!(n.tgt.lease.active_id(), Some(id));
+        assert_eq!(n.sink.inputs().len(), before, "tuts tidak dilepas");
+        assert_eq!(
+            n.sink.last_monitors().map(|m| (m.len(), m[0].w, m[1].x)),
+            Some((2, 2560, 2560))
+        );
+        // Daftar id berubah: lease berakhir, tuts dilepas, daftar baru dipasang.
         n.tgt.on_in(
             TgtIn::Cmd(TgtCmd::MonitorsChanged(vec![info(
                 "t0", 0, 0, 1920, 1080, true,

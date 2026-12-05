@@ -511,10 +511,12 @@ fn infer_relation(u: BBox, v: BBox, touched_side: Option<Side>) -> Relation {
     }
 }
 
+/// Tepi yang bersentuhan per pasangan perangkat: sisi beserta id monitor sumber
+/// dan tujuan yang saling menempel.
 fn intended_touched_edges(
     doc: &LayoutDoc,
     self_id: DeviceId,
-) -> BTreeMap<(DeviceId, DeviceId), Side> {
+) -> BTreeMap<(DeviceId, DeviceId), (Side, String, String)> {
     let all_online: BTreeSet<DeviceId> = doc
         .devices
         .iter()
@@ -529,9 +531,45 @@ fn intended_touched_edges(
         let Ok(dst) = crate::layout_doc::hexid::decode::<32>(&edge.destination().device) else {
             continue;
         };
-        map.entry((src, dst)).or_insert(edge.side());
+        map.entry((src, dst)).or_insert_with(|| {
+            (
+                edge.side(),
+                edge.source().monitor.clone(),
+                edge.destination().monitor.clone(),
+            )
+        });
     }
     map
+}
+
+/// Indeks monitor jangkar pada `side`, urut prioritas: monitor `touched_id`
+/// bila masih ada, lalu monitor terluar pada sisi itu yang paling dekat dengan
+/// rentang tangensial `near`.
+fn anchor_order(
+    monitors: &[LayoutMonitor],
+    rects: &[BBox],
+    touched_id: Option<&str>,
+    side: Side,
+    near: (i64, i64),
+) -> Vec<usize> {
+    let mut order: Vec<usize> = touched_id
+        .and_then(|id| monitors.iter().position(|m| m.id == id))
+        .into_iter()
+        .collect();
+    let outermost = (0..rects.len()).min_by_key(|&i| {
+        let r = rects[i];
+        let (outer, t0, t1) = match side {
+            Side::Right => (-r.right, r.top, r.bottom),
+            Side::Left => (r.left, r.top, r.bottom),
+            Side::Bottom => (-r.bottom, r.left, r.right),
+            Side::Top => (r.top, r.left, r.right),
+        };
+        (outer, (near.0 - t1).max(t0 - near.1).max(0))
+    });
+    if let Some(i) = outermost.filter(|i| !order.contains(i)) {
+        order.push(i);
+    }
+    order
 }
 
 fn flush_primary_coord(parent: BBox, child: BBox, side: Side, gap: i64) -> i64 {
@@ -905,7 +943,7 @@ pub fn smart_reconcile(
                 let child_old = spec_map[&child_id].old_bbox.expect("old_bbox");
                 for &(parent_id, _, _) in &placed {
                     let parent_old = spec_map[&parent_id].old_bbox.expect("old_bbox");
-                    let t_side = touched_edges.get(&(parent_id, child_id)).copied();
+                    let t_side = touched_edges.get(&(parent_id, child_id)).map(|t| t.0);
                     let rel = infer_relation(parent_old, child_old, t_side);
                     let replace = match best {
                         None => true,
@@ -923,10 +961,10 @@ pub fn smart_reconcile(
             let child_id = remaining.remove(idx);
             let parent_old = spec_map[&parent_id].old_bbox.expect("old_bbox");
             let child_old = spec_map[&child_id].old_bbox.expect("old_bbox");
-            let parent_cur = placed
+            let (parent_cur, parent_rects) = placed
                 .iter()
                 .find(|(id, _, _)| *id == parent_id)
-                .map(|(_, b, _)| *b)
+                .map(|(_, b, rects)| (*b, rects.clone()))
                 .expect("parent placed");
             let child = spec_map[&child_id];
 
@@ -947,17 +985,126 @@ pub fn smart_reconcile(
                 1
             };
 
-            let (cx, cy, c_bbox, c_rects) = place_relative_to(
-                parent_cur,
-                &child.monitors,
-                child.rel_bbox,
-                rel.side,
-                desired_tan,
-                gap,
-                must_touch,
-                min_overlap,
-                &placed,
-            );
+            // Tempel ke MONITOR induk (bukan kotak pembatas perangkat) supaya tepi
+            // bersama tetap ada saat susunan monitor tidak lagi persegi: coba dulu
+            // pasangan monitor jangkar, dan hanya terima hasil yang benar-benar
+            // menyentuh induk tanpa tumpang tindih.
+            let horizontal = matches!(rel.side, Side::Left | Side::Right);
+            let tan = |b: BBox| {
+                if horizontal {
+                    (b.top, b.bottom)
+                } else {
+                    (b.left, b.right)
+                }
+            };
+            let mut anchored = None;
+            if must_touch {
+                let touched = touched_edges.get(&(parent_id, child_id));
+                let child_rel_rects = global_monitor_rects(0, 0, &child.monitors);
+                let (c_tan0, c_tan1) = tan(child_old);
+                let child_side = match rel.side {
+                    Side::Left => Side::Right,
+                    Side::Right => Side::Left,
+                    Side::Top => Side::Bottom,
+                    Side::Bottom => Side::Top,
+                };
+                let p_order = anchor_order(
+                    &spec_map[&parent_id].monitors,
+                    &parent_rects,
+                    touched.map(|t| t.1.as_str()),
+                    rel.side,
+                    (desired_tan, desired_tan + (c_tan1 - c_tan0)),
+                );
+                let (p_tan0, p_tan1) = tan(parent_old);
+                let rel_tan0 = tan(child.rel_bbox).0;
+                let c_order = anchor_order(
+                    &child.monitors,
+                    &child_rel_rects,
+                    touched.map(|t| t.2.as_str()),
+                    child_side,
+                    (rel_tan0 + p_tan0 - c_tan0, rel_tan0 + p_tan1 - c_tan0),
+                );
+                // Posisi global lama sebuah monitor menurut dokumen.
+                let old_rect = |dev: DeviceId, id: &str| {
+                    let ld = doc
+                        .devices
+                        .iter()
+                        .find(|d| d.device.resolve(self_id) == dev)?;
+                    let m = ld.monitors.iter().find(|m| m.id == id)?;
+                    global_monitor_rects(ld.x, ld.y, std::slice::from_ref(m)).pop()
+                };
+                let parent_mons = &spec_map[&parent_id].monitors;
+                // Menempel pada sisi yang SAMA; sentuhan di sisi lain berarti anak
+                // tergeser melewati induk dan pindah sisi.
+                let flush = |c: BBox, p: BBox| match rel.side {
+                    Side::Right => {
+                        p.right == c.left && shared_len(p.top, p.bottom, c.top, c.bottom) > 0
+                    }
+                    Side::Left => {
+                        p.left == c.right && shared_len(p.top, p.bottom, c.top, c.bottom) > 0
+                    }
+                    Side::Bottom => {
+                        p.bottom == c.top && shared_len(p.left, p.right, c.left, c.right) > 0
+                    }
+                    Side::Top => {
+                        p.top == c.bottom && shared_len(p.left, p.right, c.left, c.right) > 0
+                    }
+                };
+                'anchors: for &pi in &p_order {
+                    for &ci in &c_order {
+                        // Monitor yang dulu bersentuhan sudah dicabut: posisi lamanya
+                        // tetap menjadi acuan offset, bukan monitor pengganti yang tidak
+                        // pernah berbagi tepi.
+                        let p_old = touched
+                            .filter(|t| !parent_mons.iter().any(|m| m.id == t.1))
+                            .and_then(|t| old_rect(parent_id, &t.1))
+                            .or_else(|| old_rect(parent_id, &parent_mons[pi].id))
+                            .unwrap_or(parent_old);
+                        let c_old = touched
+                            .filter(|t| !child.monitors.iter().any(|m| m.id == t.2))
+                            .and_then(|t| old_rect(child_id, &t.2))
+                            .or_else(|| old_rect(child_id, &child.monitors[ci].id))
+                            .unwrap_or(child_old);
+                        let (po0, po1) = tan(p_old);
+                        let (co0, co1) = tan(c_old);
+                        let cand = place_relative_to(
+                            parent_rects[pi],
+                            &child.monitors,
+                            child_rel_rects[ci],
+                            rel.side,
+                            tan(parent_rects[pi]).0 + (co0 - po0),
+                            0,
+                            true,
+                            shared_len(po0, po1, co0, co1).max(1),
+                            &placed,
+                        );
+                        if !has_collision(&cand.3, &placed)
+                            && cand
+                                .3
+                                .iter()
+                                .any(|c| parent_rects.iter().any(|p| flush(*c, *p)))
+                        {
+                            anchored = Some(cand);
+                            break 'anchors;
+                        }
+                    }
+                }
+            }
+            // Jaring pengaman: perilaku lama, menempel ke kotak pembatas induk.
+            let (cx, cy, _, c_rects) = anchored.unwrap_or_else(|| {
+                place_relative_to(
+                    parent_cur,
+                    &child.monitors,
+                    child.rel_bbox,
+                    rel.side,
+                    desired_tan,
+                    gap,
+                    must_touch,
+                    min_overlap,
+                    &placed,
+                )
+            });
+            let c_bbox = child.rel_bbox.translated(i64::from(cx), i64::from(cy));
             placed.push((child_id, c_bbox, c_rects));
             placed_coords.insert(child_id, (cx, cy));
         }
@@ -1007,7 +1154,7 @@ pub fn smart_reconcile(
             .iter()
             .filter_map(|(pid, pb, _)| {
                 let p_old = spec_map[pid].old_bbox?;
-                let t_side = touched_edges.get(&(*pid, dev_id)).copied();
+                let t_side = touched_edges.get(&(*pid, dev_id)).map(|t| t.0);
                 let rel = infer_relation(p_old, old_bbox, t_side);
                 Some(((!rel.touched, rel.dist2), *pb, *pid))
             })
@@ -1015,7 +1162,7 @@ pub fn smart_reconcile(
             .map(|(_, pb, pid)| (pid, pb, pid))
         {
             let p_old = spec_map[&parent_id].old_bbox.expect("old_bbox");
-            let t_side = touched_edges.get(&(parent_id, dev_id)).copied();
+            let t_side = touched_edges.get(&(parent_id, dev_id)).map(|t| t.0);
             let rel = infer_relation(p_old, old_bbox, t_side);
             let desired_tan = if matches!(rel.side, Side::Left | Side::Right) {
                 parent_cur.top + (old_bbox.top - p_old.top)
@@ -1188,7 +1335,7 @@ pub fn smart_merge_incoming(
                 .filter_map(|(pid, pb, _)| {
                     let p_old = local_boxes.get(pid).copied()?;
                     let c_old = old_child?;
-                    let t_side = local_touched.get(&(*pid, dev)).copied();
+                    let t_side = local_touched.get(&(*pid, dev)).map(|t| t.0);
                     let rel = infer_relation(p_old, c_old, t_side);
                     Some(((!rel.touched, rel.dist2), *pid, *pb, p_old, c_old, rel))
                 })
@@ -1466,6 +1613,160 @@ mod tests {
         let (g2, c2) = doc_narrow.to_geometry(A, &online, &narrower);
         assert!(c2.is_empty(), "{c2:?}");
         assert_eq!(route_views(&g2, A).len(), 2);
+    }
+
+    fn base_a_left_of_b() -> LayoutDoc {
+        LayoutDoc {
+            devices: vec![
+                ldev(
+                    DeviceRef::SelfDevice,
+                    0,
+                    0,
+                    vec![lmon("mac", 0, 0, 1512, 982)],
+                ),
+                ldev(
+                    DeviceRef::Peer(B),
+                    1512,
+                    0,
+                    vec![lmon("win", 0, 0, 1920, 1080)],
+                ),
+            ],
+            ..LayoutDoc::empty()
+        }
+    }
+
+    /// Rekonsiliasi `doc`, lalu pastikan hasilnya stabil, tanpa konflik, dan
+    /// punya rute A->B serta B->A. Mengembalikan dokumen hasil dan rutenya.
+    fn reconcile_keeps_cross_routes(
+        doc: &LayoutDoc,
+        a_mons: Vec<MonitorInfo>,
+        b_mons: Vec<MonitorInfo>,
+    ) -> (LayoutDoc, Vec<crate::layout_doc::RouteView>) {
+        let online = BTreeSet::from([A, B]);
+        let detected = BTreeMap::from([(A, a_mons), (B, b_mons)]);
+        let healed = smart_reconcile(doc, A, &online, &detected).expect("should heal");
+        let (geom, conflicts) = healed.to_geometry(A, &online, &detected);
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+        let routes = route_views(&geom, A);
+        let peer = DeviceRef::Peer(B);
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.from.0 == DeviceRef::SelfDevice && r.to.0 == peer),
+            "no A->B route: {healed:?}"
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|r| r.from.0 == peer && r.to.0 == DeviceRef::SelfDevice),
+            "no B->A route: {healed:?}"
+        );
+        assert_eq!(smart_reconcile(&healed, A, &online, &detected), None);
+        (healed, routes)
+    }
+
+    fn win() -> Vec<MonitorInfo> {
+        vec![mon("win", 0, 0, 1920, 1080)]
+    }
+
+    #[test]
+    fn smart_reconcile_keeps_routes_when_self_adds_non_rectangular_monitor() {
+        let doc = base_a_left_of_b();
+        // Eksternal besar di kiri, layar bawaan rata bawah.
+        reconcile_keeps_cross_routes(
+            &doc,
+            vec![
+                mon("ext", -3840, -1178, 3840, 2160),
+                mon("mac", 0, 0, 1512, 982),
+            ],
+            win(),
+        );
+        // Eksternal potret di kiri, layar bawaan dekat bagian bawahnya.
+        reconcile_keeps_cross_routes(
+            &doc,
+            vec![
+                mon("ext", -1080, -1100, 1080, 1920),
+                mon("mac", 0, 0, 1512, 982),
+            ],
+            win(),
+        );
+        // Eksternal di atas, digeser ke kiri.
+        reconcile_keeps_cross_routes(
+            &doc,
+            vec![
+                mon("ext", -3000, -2160, 3840, 2160),
+                mon("mac", 0, 0, 1512, 982),
+            ],
+            win(),
+        );
+    }
+
+    #[test]
+    fn smart_reconcile_keeps_routes_when_peer_adds_monitor_above_shifted_right() {
+        reconcile_keeps_cross_routes(
+            &base_a_left_of_b(),
+            vec![mon("mac", 0, 0, 1512, 982)],
+            vec![
+                mon("win", 0, 0, 1920, 1080),
+                mon("top", 960, -1080, 1920, 1080),
+            ],
+        );
+    }
+
+    #[test]
+    fn smart_reconcile_keeps_builtin_route_when_external_is_above_or_below() {
+        let builtin_to_b = |routes: &[crate::layout_doc::RouteView]| -> i64 {
+            routes
+                .iter()
+                .filter(|r| {
+                    r.from == crate::layout_doc::MonitorRef(DeviceRef::SelfDevice, "mac".into())
+                        && r.to.0 == DeviceRef::Peer(B)
+                })
+                .map(|r| r.end - r.start)
+                .sum()
+        };
+        for ext_y in [-2160, 982] {
+            let (healed, routes) = reconcile_keeps_cross_routes(
+                &base_a_left_of_b(),
+                vec![
+                    mon("ext", -1164, ext_y, 3840, 2160),
+                    mon("mac", 0, 0, 1512, 982),
+                ],
+                win(),
+            );
+            assert_eq!(builtin_to_b(&routes), 982, "ext_y={ext_y}: {healed:?}");
+        }
+    }
+
+    #[test]
+    fn smart_reconcile_plug_then_unplug_returns_peer_next_to_builtin() {
+        let doc = base_a_left_of_b();
+        let (plugged, _) = reconcile_keeps_cross_routes(
+            &doc,
+            vec![
+                mon("ext", -3840, -1178, 3840, 2160),
+                mon("mac", 0, 0, 1512, 982),
+            ],
+            win(),
+        );
+        let (unplugged, _) =
+            reconcile_keeps_cross_routes(&plugged, vec![mon("mac", 0, 0, 1512, 982)], win());
+        assert_eq!(unplugged.devices, doc.devices);
+    }
+
+    #[test]
+    fn smart_reconcile_external_on_peer_side_keeps_side_and_unplug_restores_route() {
+        let doc = base_a_left_of_b();
+        // Eksternal di KANAN laptop (sisi peer) menutup tepi kanan layar bawaan:
+        // peer tetap di kanan (kini di kanan eksternal), lalu kembali saat dicabut.
+        for (x, y, w, h) in [(1512, -1178, 3840, 2160), (1512, -1100, 1080, 1920)] {
+            let a_mons = vec![mon("mac", 0, 0, 1512, 982), mon("ext", x, y, w, h)];
+            let (plugged, _) = reconcile_keeps_cross_routes(&doc, a_mons, win());
+            assert_eq!(plugged.devices[1].x, x + w as i32, "peer pindah sisi");
+            let (unplugged, _) =
+                reconcile_keeps_cross_routes(&plugged, vec![mon("mac", 0, 0, 1512, 982)], win());
+            assert_eq!(unplugged.devices, doc.devices, "ext=({x},{y})");
+        }
     }
 
     #[test]

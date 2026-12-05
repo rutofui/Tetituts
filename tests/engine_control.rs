@@ -535,7 +535,7 @@ fn target_sleep_ends_the_lease() {
 fn target_monitor_change_ends_the_lease() {
     lease_ends_when(|t| {
         assert!(poll_until(WAIT, || t.monitors.watcher_count() > 0));
-        t.monitors.set(vec![monitor("m0", 0, 0, 1280, 720, true)]);
+        t.monitors.set(vec![monitor("m1", 0, 0, 1280, 720, true)]);
     });
 }
 

@@ -3,7 +3,6 @@ import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, localOs, supportFor } from "../li
 
 // ---- Validasi alamat: port JS setia dari src/routes.rs (valid_host, RouteTarget::parse_input). ----
 export const DEFAULT_PORT = 24832;
-export const MAX_MANUAL_TARGETS = 8;
 export const LIMIT_MESSAGE =
   "This device already has 8 manual addresses. Remove one before adding another.";
 
@@ -186,15 +185,6 @@ export function parseManual(input, defaultPort = DEFAULT_PORT) {
   return done(host, port, `${host}:${port}`);
 }
 
-/** Alamat Manual peer = addresses tanpa awalan "last:" (WS-16 r1-5). */
-const manualAddresses = (peer) => (peer?.addresses ?? []).filter((a) => !a.startsWith("last:"));
-
-/** True bila peer sudah punya >= 8 alamat Manual dan `canonical` belum termasuk (alamat ke-9 mengusir diam-diam). */
-export function manualLimitReached(peer, canonical) {
-  const m = manualAddresses(peer);
-  return m.length >= MAX_MANUAL_TARGETS && !m.includes(canonical);
-}
-
 // Teks saran persis netdiag::advice_for (src/netdiag.rs); tes menjaga kesamaannya dengan Rust.
 const ADV_TS = "Make sure Tailscale is running on both devices and check the destination firewall and tailnet ACL for the app's port.";
 const ADV_LAN = "Make sure Tetituts is running and listening on the destination device, the firewall allows the app's port, and the address and port are correct. Try using the IP address directly.";
@@ -307,6 +297,14 @@ const isIpLiteral = (s) => parseV4(s) !== null || parseV6(s) !== null;
 
 const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Device identity" };
 const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
+const OWN_ADDRESS = "That is this computer’s own address. Enter the other computer’s address.";
+const PAIR_SENT = "Pairing request sent. If no code appears, select Allow pairing on the other computer and try again.";
+const PAIR_CLOSED = "Select Allow pairing on the other computer, then select Pair again.";
+const STEPS = [
+  "Open Tetituts on both computers, on the same Wi-Fi or wired network.",
+  "On the computer you want to add, select Allow pairing.",
+  "Here, select Pair next to its name and check that both screens show the same code.",
+];
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
@@ -315,7 +313,7 @@ export function mount(root, ctx) {
   let alive = true;
   let current = null; // AppState terakhir
   let lastEndpoint = null; // endpoint diagnosis terakhir diminta
-  let peersKey = null;
+  let pairedSig = null;
   let lanSig = null;
   let tsSig = null;
   let bleSig = null;
@@ -353,7 +351,7 @@ export function mount(root, ctx) {
     s.append(h("h3", { tabindex: "-1" }, title), support);
     return { s, support };
   }
-  const lan = section("lan", "Devices on the local network");
+  const lan = section("lan", "Computers on this network");
   const discovery = lanDiscovery(ctx);
   const addresses = localAddressList(doc, ctx.notify);
   const lanError = h("p", { "data-role": "lan-error", role: "alert" });
@@ -365,31 +363,54 @@ export function mount(root, ctx) {
   lanErrBox.hidden = true;
   const lanList = h("ul", { "data-role": "lan-list" });
   const lanEmpty = h("p", { "data-role": "lan-empty" },
-    "No computers found yet. Connect both computers to the same Wi-Fi or wired network. On the target computer, open Tetituts and turn on “Accept incoming connections” in Settings. This list refreshes automatically.");
-  lan.s.append(lanErrBox, lanEmpty, lanList, addresses.root);
+    "Searching for computers on this network… Nothing yet? Connect both computers to the same Wi-Fi or wired network. On the target computer, open Tetituts and turn on “Accept incoming connections” in Settings.");
+  const lanManual = button("show-manual", "Enter address instead", () => { showManual(); hostInput.focus?.(); });
+  const showLanEmpty = (show) => { lanEmpty.hidden = lanManual.hidden = !show; };
+  lan.s.append(lanErrBox, lanEmpty, lanManual, lanList);
 
-  const manual = section("manual", "Manual address");
-  const hostInput = h("input", { type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none" });
-  const portInput = h("input", { type: "text", "data-field": "port", inputmode: "numeric" });
-  hostInput.value = "";
-  portInput.value = String(DEFAULT_PORT);
-  const onManualKey = (e) => { if (e.key === "Enter") { e.preventDefault?.(); act(pairManual); } };
-  on(hostInput, "keydown", onManualKey);
-  on(portInput, "keydown", onManualKey);
-  const peerSelect = h("select", {
-    "data-field": "peer",
-    title: "Select a paired device to check whether it has reached the 8-address limit",
+  // Peer terpasang yang sedang luring: sambungkan lagi tanpa memasangkan ulang.
+  const paired = h("section", { "data-section": "paired" });
+  const pairedList = h("ul", { "data-role": "paired-list" });
+  paired.append(h("h3", { tabindex: "-1" }, "Paired computers"), pairedList);
+  paired.hidden = true;
+
+  // Komputer ini: tanpa label dukungan, tidak ikut logika label bersama.
+  const me = h("section", { "data-section": "me" });
+  const meName = h("p", { "data-role": "me-name" });
+  const meHint = h("p", { "data-role": "pairing-hint" }, "To add this computer from another one, select Allow pairing here first.");
+  const meOpen = h("p", { "data-role": "pairing-open", role: "status" });
+  const meOff = h("p", { "data-role": "listening-off" }, "Incoming connections are off.");
+  const allowBtn = button("pairing-open", "Allow pairing", () => act(() => ipc.invoke("pairing_open", undefined)));
+  const stopBtn = button("pairing-close", "Stop", () => act(() => ipc.invoke("pairing_close", undefined)));
+  const settingsBtn = button("settings", "Open Settings", () => ctx.show("settings"));
+  const meActions = h("div", { class: "connect-actions" });
+  meActions.append(allowBtn, stopBtn, settingsBtn);
+  me.append(h("h3", {}, "This computer"), meName, meHint, meOpen, meOff, meActions, addresses.root);
+
+  // Alamat manual: tanpa <h3>; <summary> menjadi judulnya.
+  const manual = { s: h("section", { "data-section": "manual" }), support: h("p", { "data-role": "support" }) };
+  manual.support.hidden = true;
+  const manualBox = h("details");
+  const showManual = () => manualBox.setAttribute("open", "");
+  const hostInput = h("input", {
+    type: "text", "data-field": "host", placeholder: "192.168.1.20", spellcheck: "false", autocapitalize: "none",
+    "aria-describedby": "connect-host-hint",
   });
-  peerSelect.value = "";
-  const field = (label, el) => { const l = h("label", {}, label); l.append(el); return l; };
+  hostInput.value = "";
+  on(hostInput, "keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); act(pairManual, manualBox); } });
+  on(hostInput, "input", () => hostInput.removeAttribute("aria-invalid"));
+  const hostLabel = h("label", {}, "Address of the other computer");
+  hostLabel.append(hostInput);
   const fields = h("div", { class: "connect-fields" });
-  fields.append(field("IP address or hostname", hostInput), field("Port", portInput), field("Target device", peerSelect));
+  fields.append(hostLabel);
+  const hostHint = h("p", { "data-role": "host-hint", id: "connect-host-hint" });
   const actions = h("div", { class: "connect-actions" });
   actions.append(
-    button("pair", "Pair", () => act(pairManual)),
-    button("check", "Check connection", () => act(checkManual)),
+    button("pair", "Pair", () => act(pairManual, manualBox)),
+    button("check", "Check connection", () => act(checkManual, manualBox)),
   );
-  manual.s.append(fields, actions);
+  manualBox.append(h("summary", {}, "Not listed? Connect by address"), fields, hostHint, actions);
+  manual.s.append(manual.support, manualBox);
 
   const ts = section("tailscale", "Tailscale");
   const tsStatus = h("p", { "data-role": "ts-status" });
@@ -427,17 +448,24 @@ export function mount(root, ctx) {
 
   const head = h("div", { class: "connect-head" });
   head.append(h("h2", {}, "Connections"), commonSupport);
+  const steps = h("ol", { "data-role": "steps" });
+  steps.append(...STEPS.map((t) => h("li", {}, t)));
   const leftCol = h("div", { class: "connect-col" });
-  leftCol.append(manual.s, diagEl, lan.s);
+  leftCol.append(lan.s, paired, diagEl, manual.s);
   const rightCol = h("div", { class: "connect-col" });
-  rightCol.append(ts.s, ble.s);
+  rightCol.append(me, ts.s, ble.s);
   const grid = h("div", { class: "connect-grid" });
   grid.append(leftCol, rightCol);
-  root.append(head, errorEl, statusEl, grid);
+  const messages = h("div", { class: "connect-messages" });
+  messages.append(errorEl, statusEl);
+  root.append(head, steps, messages, grid);
 
   // ---- aksi ----
   function showError(msg) { setText(errorEl, msg); }
-  async function act(fn) {
+  // Galat dan status tampil di atas kisi; aksi formulir manual (di dasar kolom) menampilkannya
+  // di bawah tombolnya sendiri (`where`).
+  async function act(fn, where = messages) {
+    where.append(errorEl, statusEl);
     showError("");
     setText(statusEl, "");
     try {
@@ -447,21 +475,23 @@ export function mount(root, ctx) {
     }
   }
 
-  function readManual() {
-    const raw = String(portInput.value ?? "").trim();
-    let port = DEFAULT_PORT;
-    if (raw !== "") {
-      port = parsePort(raw);
-      if (port === null) return bad("BadPort");
-    }
-    // Port di kolom alamat ("host:port") menang atas kolom port, seperti parse_input.
-    return parseManual(hostInput.value, port);
+  /** Alamat kanonis dari kolom manual, atau null setelah menampilkan galat (tanpa invoke). */
+  function manualTarget() {
+    const self = current?.me;
+    let p = parseManual(hostInput.value, self?.port || DEFAULT_PORT);
+    const own = [...(self?.addresses ?? []), ...(self?.tailscale?.addresses ?? [])];
+    if (p.ok && own.some((a) => parseManual(a, self.port || DEFAULT_PORT).canonical === p.canonical)) p = { ok: false, message: OWN_ADDRESS };
+    if (p.ok) { hostInput.removeAttribute("aria-invalid"); return p.canonical; }
+    hostInput.setAttribute("aria-invalid", "true");
+    showError(p.message);
+    return null;
   }
 
   async function diagnose(canonical) {
     lastEndpoint = canonical;
     diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Checking ${canonical}…`));
     diagEl.hidden = false;
+    showManual();
     try {
       await ipc.invoke("diagnose", { endpoint: canonical }); // string, bukan objek (K-5)
     } catch (e) {
@@ -471,11 +501,43 @@ export function mount(root, ctx) {
     }
   }
 
-  async function pairEndpoint(endpoint, statusTarget = statusEl) {
-    await ipc.invoke("pair_with", { endpoint });
-    if (alive) setText(statusTarget, "Pairing request sent.");
+  // Percobaan pairing terakhir dari panel ini; hasilnya datang lewat event pairing_result.
+  let pairing = null; // { attempt, address (null untuk BLE), statusTarget, errorTarget }
+  let pairWait = 0; // pair_with yang belum dijawab
+  const early = []; // hasil yang tiba sebelum jawaban pair_with membawa nomor percobaannya
+  async function pairEndpoint(endpoint, statusTarget = statusEl, errorTarget = errorEl) {
+    pairWait++;
+    let reply;
+    try {
+      reply = await ipc.invoke("pair_with", { endpoint });
+    } finally {
+      pairWait--;
+    }
+    if (!alive) return;
+    setText(statusTarget, PAIR_SENT);
+    pairing = { attempt: reply?.attempt, address: endpoint.type === "ip" ? endpoint.value : null, statusTarget, errorTarget };
+    const seen = early.find((ev) => ev.attempt === pairing.attempt);
+    if (!pairWait) early.length = 0;
+    if (seen) onPairing(seen);
   }
   const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
+  function onPairing(ev) {
+    if (!alive || ev?.type !== "pairing_result") return;
+    if (pairWait) early.push(ev);
+    if (!pairing || ev.attempt !== pairing.attempt) return;
+    const { address, statusTarget, errorTarget } = pairing;
+    pairing = null;
+    // Hasil untuk formulir manual yang sempat dilipat: buka lagi agar terlihat.
+    if (manualBox.contains(statusTarget)) showManual();
+    if (ev.ok) return setText(statusTarget, "Paired.");
+    setText(statusTarget, "");
+    if (ev.why === "target_window_closed") return setText(errorTarget, PAIR_CLOSED);
+    // Ditolak pengguna: jaringannya baik, diagnosis hanya akan menyesatkan.
+    if (ev.why === "rejected") return setText(errorTarget, "Pairing was declined.");
+    setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");
+    if (address) diagnose(address).catch(() => {});
+  }
+  const offPairing = ipc.listen(ipc.EVENTS.pairing, onPairing);
 
   // ---- BLE: pindai hanya selagi panel terlihat dan experimental.ble hidup ----
   let bleActive = false; // ble_browse(true) sudah diterima engine
@@ -515,7 +577,8 @@ export function mount(root, ctx) {
     setText(lanError, message);
     lanRetry.hidden = lanError.hidden;
     lanErrBox.hidden = lanError.hidden;
-    lanEmpty.hidden = !current || lanList.children.length > 0 || !!message;
+    showLanEmpty(current && lanList.children.length === 0 && !message);
+    if (message) showManual();
     discovery.dispatchEvent(new Event("change"));
   }
   function startLan() {
@@ -535,17 +598,13 @@ export function mount(root, ctx) {
   }
 
   async function checkManual() {
-    const p = readManual();
-    if (!p.ok) return showError(p.message);
-    await diagnose(p.canonical);
+    const a = manualTarget();
+    if (a) await diagnose(a);
   }
 
   async function pairManual() {
-    const p = readManual();
-    if (!p.ok) return showError(p.message);
-    const peer = (current?.peers ?? []).find((x) => x.id === peerSelect.value);
-    if (peer && manualLimitReached(peer, p.canonical)) return showError(LIMIT_MESSAGE);
-    await pair(p.canonical);
+    const a = manualTarget();
+    if (a) await pair(a);
   }
 
   // Alamat kandidat -> bentuk kanonis; tidak sah = galat tanpa invoke.
@@ -581,13 +640,14 @@ export function mount(root, ctx) {
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
       setText(bleError, "");
-      return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
+      return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus, bleError).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
     return li;
   }
 
   // Daftar kandidat dibangun ulang saat discovery berubah: kembalikan fokus ke kontrol yang
-  // sama pada kandidat yang sama (nama sama dan masih berbagi alamat/ID BLE, tepat satu).
+  // sama pada kandidat yang sama (nama sama dan masih berbagi alamat/ID BLE, tepat satu);
+  // baris peer terpasang dikenali dari data-peer.
   function keepFocus(list, rebuild) {
     const a = doc.activeElement;
     const row = a && list.contains(a) ? Array.from(list.children).find((r) => r.contains(a)) : null;
@@ -596,8 +656,10 @@ export function mount(root, ctx) {
     rebuild();
     if (!ctl) return;
     const was = new Set((row.getAttribute("data-cand-addrs") ?? "").split(",").filter(Boolean));
-    const hits = Array.from(list.children).filter((r) => r.getAttribute("data-candidate") === row.getAttribute("data-candidate")
-      && (r.getAttribute("data-cand-addrs") ?? "").split(",").some((x) => was.has(x)));
+    const peer = row.getAttribute("data-peer");
+    const hits = Array.from(list.children).filter((r) => (peer ? r.getAttribute("data-peer") === peer
+      : r.getAttribute("data-candidate") === row.getAttribute("data-candidate")
+        && (r.getAttribute("data-cand-addrs") ?? "").split(",").some((x) => was.has(x))));
     const next = hits.length === 1 ? hits[0].querySelector(`[${ctl[0]}="${ctl[1]}"]`) : null;
     (next && !next.hasAttribute("disabled") ? next : list.closest?.("section")?.querySelector("h3"))?.focus?.();
   }
@@ -616,9 +678,25 @@ export function mount(root, ctx) {
     return li;
   }
 
+  function pairedRow(p) {
+    const li = h("li", { "data-peer": p.id });
+    li.append(
+      h("span", { "data-role": "name" }, p.name),
+      h("span", { "data-role": "peer-status" }, p.connecting ? "Trying to connect…" : p.last_error || "Offline"),
+    );
+    // Alamat pertama yang bukan BLE; awalan "last:" (alamat ingatan) dibuang.
+    const first = (p.addresses ?? []).map((a) => a.replace(/^last:/, "")).find((a) => !a.startsWith("ble://"));
+    const addr = parseManual(first, current?.me?.port || DEFAULT_PORT);
+    if (addr.ok) li.append(rowButton("try", "Check connection", () => act(() => diagnose(addr.canonical))));
+    li.append(rowButton("connect", "Connect", () => act(() => ipc.invoke("peer_connect", { peer: p.id }))));
+    return li;
+  }
+
   // ---- diagnosis bertahap ----
+  let recheckFocus = false; // "Check again" diklik: kembalikan fokus ke tombol hasil berikutnya
   function renderDiagnosis(steps) {
-    const rows = (steps ?? []).map((s) => {
+    steps = steps ?? [];
+    const rows = steps.map((s) => {
       const row = h("div", { "data-step": s.name, "data-status": s.status });
       row.append(
         h("span", { "data-role": "label" }, STEP_LABEL[s.name] ?? s.name),
@@ -628,13 +706,24 @@ export function mount(root, ctx) {
         const { message, advice } = splitDetail(s.detail);
         row.append(h("p", { "data-role": "message" }, message));
         if (advice) row.append(h("p", { "data-role": "advice" }, advice));
-      } else if (s.detail) {
+      } else if (s.detail && s.status !== "skipped") { // detail langkah dilewati hanya mengulang "Skipped"
         row.append(h("span", { "data-role": "detail" }, ` ${s.detail}`));
       }
       return row;
     });
-    diagEl.replaceChildren(h("h3", {}, `Connection check for ${lastEndpoint}`), ...rows);
+    const endpoint = lastEndpoint;
+    const failed = steps.find((s) => s.status === "failed");
+    const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : "ok" },
+      failed ? `Could not reach ${endpoint}.` : `${endpoint} is reachable. You can pair.`)];
+    const advice = failed ? splitDetail(failed.detail).advice : "";
+    if (advice) kids.push(h("p", { "data-role": "verdict-advice" }, advice));
+    const tech = h("details");
+    tech.append(h("summary", {}, "Technical details"), ...rows);
+    const again = rowButton("recheck", "Check again", () => { recheckFocus = true; return act(() => diagnose(endpoint)); });
+    diagEl.replaceChildren(...kids, tech, again);
     diagEl.hidden = false;
+    if (recheckFocus) again.focus?.();
+    recheckFocus = false;
   }
 
   const offDiag = ipc.listen(ipc.EVENTS.diagnosis, (p) => {
@@ -649,9 +738,38 @@ export function mount(root, ctx) {
     setText(el, os ? supportFor(current?.support, { os, route }) : LABEL_UNVERIFIED);
   }
 
+  // Jendela pairing komputer ini (cermin winOpen di devices.js). Kontrolnya tetap, hanya
+  // disembunyikan bergantian, supaya fokus bisa dipindahkan ke tombol penggantinya.
+  let openTimer = null;
+  function renderMe() {
+    const s = current;
+    const until = s?.pairing?.open_until;
+    const open = until != null && until > Date.now();
+    const listening = s?.me?.listening !== false;
+    const swap = doc.activeElement === (open ? allowBtn : stopBtn);
+    setText(meName, s?.me?.name);
+    const ready = open ? `Ready to pair. On the other computer, select Pair next to ${s?.me?.name || "this computer’s name"}.` : "";
+    if (meOpen.textContent !== ready || meOpen.hidden !== !ready) setText(meOpen, ready);
+    meHint.hidden = open || !listening;
+    meOff.hidden = settingsBtn.hidden = open || listening;
+    allowBtn.hidden = open;
+    stopBtn.hidden = !open;
+    if (listening) allowBtn.removeAttribute("disabled");
+    else allowBtn.setAttribute("disabled", "");
+    if (swap) (open ? stopBtn : allowBtn).focus?.();
+    // Jendela berakhir tanpa snapshot baru: render ulang saat waktunya habis.
+    clearTimeout(openTimer);
+    openTimer = null;
+    if (open) {
+      openTimer = setTimeout(() => { if (alive) renderMe(); }, Math.min(until - Date.now() + 50, 2 ** 31 - 1));
+      openTimer.unref?.();
+    }
+  }
+
   function render() {
     const s = current;
     addresses.update(s?.me);
+    renderMe();
     renderSupport(lan.support, "lan");
     renderSupport(manual.support, "lan");
     renderSupport(ts.support, "tailscale");
@@ -671,7 +789,16 @@ export function mount(root, ctx) {
       keepFocus(lanList, () => lanList.replaceChildren(...lanCandidates.map((c) => candidateRow(c, false))));
       if (discovery.error && lanCandidates.length) reportLanError("");
     }
-    lanEmpty.hidden = !s || lanCandidates.length > 0 || !lanError.hidden;
+    showLanEmpty(s && lanCandidates.length === 0 && lanError.hidden);
+    const offline = (s?.peers ?? []).filter((p) => !p.online);
+    const nextPairedSig = JSON.stringify(offline.map((p) => [p.id, p.name, !!p.connecting, p.last_error ?? "", p.addresses ?? [], s?.me?.port ?? 0]));
+    if (nextPairedSig !== pairedSig) {
+      pairedSig = nextPairedSig;
+      keepFocus(pairedList, () => pairedList.replaceChildren(...offline.map(pairedRow)));
+    }
+    paired.hidden = offline.length === 0;
+    // Baris terakhir hilang: fokus yang dipindah keepFocus ke judul kini tersembunyi.
+    if (paired.hidden && paired.contains(doc.activeElement)) lan.s.querySelector("[tabindex]")?.focus?.();
     const tsCandidates = cands.filter((c) => c.source === "tailscale");
     const nextTsSig = JSON.stringify(tsCandidates);
     if (nextTsSig !== tsSig) {
@@ -686,16 +813,7 @@ export function mount(root, ctx) {
     }
     syncVisibility();
 
-    // pilihan perangkat: bangun ulang hanya bila daftar berubah, pertahankan pilihan.
-    const peers = s?.peers ?? [];
-    const key = peers.map((p) => `${p.id}|${p.name}`).join("\n");
-    if (key !== peersKey) {
-      peersKey = key;
-      const prev = peerSelect.value;
-      const opt = (v, t) => h("option", { value: v }, t);
-      peerSelect.replaceChildren(opt("", "New device"), ...peers.map((p) => opt(p.id, p.name)));
-      peerSelect.value = peers.some((p) => p.id === prev) ? prev : "";
-    }
+    hostHint.textContent = `Shown under This computer on the other PC. Port ${s?.me?.port || DEFAULT_PORT} is used unless you add :port.`;
 
     const t = s?.me?.tailscale;
     const st = t?.state ?? "unknown";
@@ -745,6 +863,8 @@ export function mount(root, ctx) {
       delete discovery.retry;
       stopWatch();
       offDiag();
+      offPairing();
+      clearTimeout(openTimer);
       for (const [el, type, fn] of bound) el.removeEventListener(type, fn);
       bound.length = 0;
       if (wasLan) ipc.invoke("lan_browse", { on: false }).catch(() => {});

@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { UI_DIR, Element, createDocument, lib, mountPanel, setupFake } from "./harness.mjs";
 
 const connect = await import(pathToFileURL(path.join(UI_DIR, "panels", "connect.js")).href);
-const { parseManual, manualLimitReached, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE } = connect;
+const { parseManual, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE } = connect;
 const { LABEL_UNVERIFIED, LABEL_NOT_BUILT, LABEL_NOT_DONE, supportFor } = await lib("support");
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -134,17 +134,6 @@ test("parseManual: kanonis, host, port; IPv6, titik akhir, spasi", () => {
   assert.equal(parseManual("　host ", 80).canonical, "host:80"); // spasi Unicode dipangkas
 });
 
-// ---- manualLimitReached ----
-test("manualLimitReached: abaikan last:, izinkan alamat yang sudah ada", () => {
-  const eight = Array.from({ length: 8 }, (_, i) => `10.0.0.${i + 1}:24832`);
-  const peer = { addresses: [...eight, "last:192.168.1.5:24832"] };
-  assert.equal(manualLimitReached(peer, "10.0.0.99:24832"), true);
-  assert.equal(manualLimitReached(peer, "10.0.0.3:24832"), false);
-  assert.equal(manualLimitReached({ addresses: [...eight.slice(0, 7), "last:1.1.1.1:1"] }, "10.0.0.99:24832"), false);
-  assert.equal(manualLimitReached(null, "x:1"), false);
-  assert.equal(manualLimitReached({ addresses: [] }, "x:1"), false);
-});
-
 // ---- formulir manual ----
 test("manual: alamat tidak sah -> pesan galat, tanpa invoke", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
@@ -155,81 +144,38 @@ test("manual: alamat tidak sah -> pesan galat, tanpa invoke", async () => {
     await tick();
     assert.match(txt(m.root.querySelector('[data-role="error"]')), /Enter a valid hostname/);
   }
-  man.querySelector('[data-field="host"]').value = "10.0.0.2";
-  man.querySelector('[data-field="port"]').value = "0";
+  const host = man.querySelector('[data-field="host"]');
+  assert.equal(host.getAttribute("aria-invalid"), "true");
+  host.dispatch("input");
+  assert.equal(host.getAttribute("aria-invalid"), null);
+  host.value = "10.0.0.2:0";
   man.querySelector('[data-action="pair"]').click();
   assert.match(txt(m.root.querySelector('[data-role="error"]')), /Enter a port from 1 to 65535/);
-  man.querySelector('[data-field="port"]').value = "abc";
+  host.value = "10.0.0.2:abc";
   man.querySelector('[data-action="check"]').click();
   assert.match(txt(m.root.querySelector('[data-role="error"]')), /Enter a port from 1 to 65535/);
   assert.equal(cmds(m, "diagnose").length + cmds(m, "pair_with").length, 0);
+  assert.equal(man.querySelector('[data-field="port"]'), null);
+  assert.equal(man.querySelector('[data-field="peer"]'), null);
 });
 
 test("manual: port bawaan 24832; Periksa koneksi mengirim STRING; Pasangkan mengirim {type:ip,value}", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   const man = sec(m, "manual");
-  assert.equal(man.querySelector('[data-field="port"]').value, "24832");
   man.querySelector('[data-field="host"]').value = " Mac.Local ";
   man.querySelector('[data-action="check"]').click();
   await tick();
   assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "mac.local:24832" } }]);
   assert.equal(typeof cmds(m, "diagnose")[0].args.endpoint, "string");
   man.querySelector('[data-field="host"]').value = "fe80::1";
-  man.querySelector('[data-field="port"]').value = "";
   man.querySelector('[data-action="pair"]').click();
   await tick();
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "[fe80::1]:24832" } } }]);
   assert.match(txt(m.root.querySelector('[data-role="status"]')), /Pairing request sent/);
-  // port di kolom alamat menang atas kolom port
   man.querySelector('[data-field="host"]').value = "10.0.0.2:8080";
-  man.querySelector('[data-field="port"]').value = "9999";
   man.querySelector('[data-action="pair"]').click();
   await tick();
   assert.equal(cmds(m, "pair_with")[1].args.endpoint.value, "10.0.0.2:8080");
-});
-
-test("manual: alamat Manual ke-9 ditolak tanpa invoke; galat engine alamat_manual_penuh dipetakan", async () => {
-  const eight = Array.from({ length: 8 }, (_, i) => `10.0.0.${i + 1}:24832`);
-  let full = false;
-  const m = await mountWith({ pair_with: () => { if (full) throw { code: "alamat_manual_penuh", message: "mentah" }; return { attempt: 1 }; } });
-  const state = structuredClone((await m.ipc.invoke("app_state")));
-  state.peers[0].addresses = [...eight, "last:192.168.1.5:24832"];
-  m.panel.update(state);
-  const man = sec(m, "manual");
-  const sel = man.querySelector('[data-field="peer"]');
-  assert.equal(sel.value, "");
-  assert.equal(sel.children[0].textContent, "New device");
-  assert.equal(sel.children.length, 1 + state.peers.length);
-  sel.value = state.peers[0].id;
-  const host = man.querySelector('[data-field="host"]');
-  const err = () => txt(m.root.querySelector('[data-role="error"]'));
-
-  host.value = "10.0.0.99";
-  man.querySelector('[data-action="pair"]').click();
-  await tick();
-  assert.equal(err(), LIMIT_MESSAGE);
-  assert.equal(cmds(m, "pair_with").length, 0, "engine tidak boleh dipanggil");
-
-  host.value = "10.0.0.3"; // sudah ada: bukan alamat baru
-  man.querySelector('[data-action="pair"]').click();
-  await tick();
-  assert.equal(cmds(m, "pair_with").length, 1);
-  assert.ok(!err());
-
-  // pilihan bertahan lewat update; perangkat baru tidak dibatasi
-  m.panel.update(state);
-  assert.equal(sel.value, state.peers[0].id);
-  sel.value = "";
-  host.value = "10.0.0.99";
-  man.querySelector('[data-action="pair"]').click();
-  await tick();
-  assert.equal(cmds(m, "pair_with").length, 2);
-
-  // galat engine dipetakan ke pesan yang sama, tidak melempar
-  full = true;
-  man.querySelector('[data-action="pair"]').click();
-  await tick();
-  assert.equal(err(), LIMIT_MESSAGE);
 });
 
 // ---- galat invoke ----
@@ -592,14 +538,11 @@ test("update me-render tanpa menghapus isi input", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   const man = sec(m, "manual");
   const host = man.querySelector('[data-field="host"]');
-  const port = man.querySelector('[data-field="port"]');
   host.value = "ketikan.saya";
-  port.value = "1234";
   m.panel.update(m.raw.state);
   m.panel.update(m.raw.state);
   assert.equal(sec(m, "manual").querySelector('[data-field="host"]'), host); // elemen sama
   assert.equal(host.value, "ketikan.saya");
-  assert.equal(port.value, "1234");
 });
 
 test("ctx.os kosong: label belum terverifikasi, tidak melempar", async () => {
@@ -609,11 +552,10 @@ test("ctx.os kosong: label belum terverifikasi, tidak melempar", async () => {
 });
 
 // ---- W-4: celah mutan ----
-test("manual: port kustom di kolom Port sampai ke diagnose dan pair_with", async () => {
+test("manual: port kustom host:port sampai ke diagnose dan pair_with", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   const man = sec(m, "manual");
-  man.querySelector('[data-field="host"]').value = "10.0.0.2";
-  man.querySelector('[data-field="port"]').value = "30000";
+  man.querySelector('[data-field="host"]').value = "10.0.0.2:30000";
   man.querySelector('[data-action="check"]').click();
   await tick();
   assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "10.0.0.2:30000" } }]);
@@ -927,4 +869,257 @@ test("LAN: tombol baris kandidat yang sudah dilepas tidak bereaksi sesudah unmou
   pair.click();
   await tick();
   assert.equal(cmds(m, "pair_with").length, 0);
+});
+
+// ---- menemukan dan memulai koneksi ----
+const role = (m, r) => m.root.querySelector(`[data-role="${r}"]`);
+const diagStart = async (m, host = "192.168.1.20") => {
+  sec(m, "manual").querySelector('[data-field="host"]').value = host;
+  sec(m, "manual").querySelector('[data-action="check"]').click();
+  await tick();
+};
+
+test("urutan: langkah, lalu LAN -> terpasang -> diagnosis -> manual; kanan: komputer ini lebih dulu", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  assert.equal(role(m, "steps").children.length, 3);
+  const [left, right] = m.root.children.at(-1).children;
+  const names = (col) => col.children.map((c) => c.getAttribute("data-section") ?? c.getAttribute("data-role"));
+  assert.deepEqual(names(left), ["lan", "paired", "diagnosis", "manual"]);
+  assert.deepEqual(names(right), ["me", "tailscale", "ble"]);
+  assert.equal(sec(m, "me").querySelector('[data-role="support"]'), null);
+  m.panel.update(m.raw.state);
+  assert.ok(sec(m, "me").querySelector('[aria-label="This computer’s LAN address"]'));
+});
+
+test("LAN kosong: Enter address instead membuka formulir manual dan memfokus kolom alamat", async () => {
+  const focused = [];
+  Element.prototype.focus = function () { focused.push(this); };
+  try {
+    const m = await mountVis();
+    m.panel.update({ ...m.s, candidates: [] });
+    const box = sec(m, "manual").querySelector("details");
+    assert.equal(box.hasAttribute("open"), false);
+    assert.match(txt(sec(m, "lan").querySelector('[data-role="lan-empty"]')), /^Searching for computers on this network…/);
+    sec(m, "lan").querySelector('[data-action="show-manual"]').click();
+    assert.equal(box.hasAttribute("open"), true);
+    assert.ok(focused.at(-1) === sec(m, "manual").querySelector('[data-field="host"]'));
+    m.panel.update(m.s);
+    assert.equal(sec(m, "lan").querySelector('[data-action="show-manual"]').hidden, true);
+    m.panel.unmount();
+  } finally {
+    delete Element.prototype.focus;
+  }
+});
+
+test("manual: alamat komputer ini sendiri ditolak tanpa invoke", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  m.panel.update(m.raw.state); // me.addresses: 192.168.1.10, port 24832
+  const man = sec(m, "manual");
+  for (const [own, action] of [["192.168.1.10", "pair"], ["192.168.1.10:24832", "check"], ["100.101.102.103", "pair"]]) {
+    man.querySelector('[data-field="host"]').value = own;
+    man.querySelector(`[data-action="${action}"]`).click();
+    await tick();
+    assert.equal(txt(role(m, "error")), "That is this computer’s own address. Enter the other computer’s address.");
+  }
+  assert.equal(cmds(m, "pair_with").length + cmds(m, "diagnose").length, 0);
+  man.querySelector('[data-field="host"]').value = "192.168.1.10:9"; // port lain: bukan alamat ini
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 1);
+});
+
+test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa detail ganda, periksa lagi", async () => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  await diagStart(m);
+  const ep = "192.168.1.20:24832";
+  const advice = A("The destination refused the connection", "lan");
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: ep, steps: [
+    { name: "resolve", status: "ok", detail: "1 address", elapsed_ms: 1 },
+    { name: "tcp", status: "failed", detail: `Gagal tersambung. ${advice}`, elapsed_ms: 2 },
+    { name: "tls", status: "skipped", detail: "Skipped because the TCP connection failed", elapsed_ms: 0 },
+  ] });
+  const diag = role(m, "diagnosis");
+  assert.ok(diag.children[0] === role(m, "verdict"));
+  assert.equal(txt(role(m, "verdict")), `Could not reach ${ep}.`);
+  assert.equal(role(m, "verdict").getAttribute("data-state"), "failed");
+  assert.equal(txt(diag.children[1]), advice);
+  const tech = diag.querySelector("details");
+  assert.equal(txt(tech.querySelector("summary")), "Technical details");
+  assert.equal(tech.querySelectorAll("[data-step]").length, 3);
+  const skipped = tech.querySelector('[data-step="tls"]');
+  assert.equal(txt(skipped.querySelector('[data-role="result"]')).trim(), "Skipped");
+  assert.equal(skipped.querySelector('[data-role="detail"]'), null);
+  diag.querySelector('[data-action="recheck"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "diagnose").map((c) => c.args.endpoint), [ep, ep]);
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: ep, steps: [
+    { name: "tcp", status: "ok", detail: "connected", elapsed_ms: 1 },
+    { name: "tls", status: "ok", detail: "", elapsed_ms: 1 },
+  ] });
+  assert.equal(txt(role(m, "verdict")), `${ep} is reachable. You can pair.`);
+  assert.notEqual(role(m, "verdict").getAttribute("data-state"), "failed");
+  assert.equal(role(m, "verdict-advice"), null);
+});
+
+test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection mendiagnosis alamat tanpa last:", async () => {
+  const m = await mountWith({ diagnose: () => ({}), peer_connect: () => ({}) });
+  const s = structuredClone(m.raw.state); // Office PC daring, Mac Mini luring
+  const mini = s.peers.find((p) => !p.online);
+  mini.addresses = ["ble://abc", "last:100.64.0.9:24832"];
+  m.panel.update(s);
+  const section = sec(m, "paired");
+  assert.equal(section.hidden, false);
+  assert.deepEqual(section.querySelectorAll("li").map((r) => r.getAttribute("data-peer")), [mini.id]);
+  const row = section.querySelector("li");
+  assert.equal(txt(row.querySelector('[data-role="peer-status"]')), "connection refused");
+  row.querySelector('[data-action="connect"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "peer_connect"), [{ cmd: "peer_connect", args: { peer: mini.id } }]);
+  row.querySelector('[data-action="try"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "100.64.0.9:24832" } }]);
+  // baris yang tidak berubah tidak dibangun ulang
+  m.panel.update(structuredClone(s));
+  assert.ok(sec(m, "paired").querySelector("li") === row);
+  const s2 = structuredClone(s);
+  Object.assign(s2.peers.find((p) => !p.online), { connecting: true, addresses: [] });
+  m.panel.update(s2);
+  const row2 = sec(m, "paired").querySelector("li");
+  assert.equal(txt(row2.querySelector('[data-role="peer-status"]')), "Trying to connect…");
+  assert.equal(row2.querySelector('[data-action="try"]'), null);
+  Object.assign(s2.peers.find((p) => !p.online), { connecting: false, last_error: null });
+  m.panel.update(structuredClone(s2));
+  assert.equal(txt(sec(m, "paired").querySelector('[data-role="peer-status"]')), "Offline");
+  // semua daring: section disembunyikan
+  for (const p of s2.peers) p.online = true;
+  m.panel.update(structuredClone(s2));
+  assert.equal(sec(m, "paired").hidden, true);
+});
+
+test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tambahan saat dipasang", async () => {
+  const shown = [];
+  const m = await mountWith({ lan_browse: () => ({}), pairing_open: () => ({}), pairing_close: () => ({}) }, { os: "macos", show: (p) => shown.push(p) });
+  await tick();
+  assert.deepEqual(m.ipc.calls(), [{ cmd: "lan_browse", args: { on: true } }]);
+  const s = structuredClone(m.raw.state);
+  s.pairing = { open_until: null, attempts_left: 0, closed_reason: null };
+  m.panel.update(s);
+  const me = sec(m, "me");
+  const allow = me.querySelector('[data-action="pairing-open"]');
+  const stop = me.querySelector('[data-action="pairing-close"]');
+  assert.equal(txt(me.querySelector('[data-role="me-name"]')), s.me.name);
+  assert.equal(me.querySelector('[data-role="pairing-hint"]').hidden, false);
+  assert.equal(me.querySelector('[data-role="pairing-open"]').hidden, true);
+  assert.ok(!allow.hidden && stop.hidden && !allow.hasAttribute("disabled"));
+  allow.click();
+  await tick();
+  assert.deepEqual(cmds(m, "pairing_open"), [{ cmd: "pairing_open", args: undefined }]);
+  // jendela terbuka
+  s.pairing.open_until = Date.now() + 60_000;
+  m.panel.update(structuredClone(s));
+  assert.equal(txt(me.querySelector('[data-role="pairing-open"]')), `Ready to pair. On the other computer, select Pair next to ${s.me.name}.`);
+  assert.ok(allow.hidden && !stop.hidden);
+  assert.equal(txt(stop), "Stop");
+  stop.click();
+  await tick();
+  assert.equal(cmds(m, "pairing_close").length, 1);
+  // koneksi masuk mati
+  s.pairing.open_until = null;
+  s.me.listening = false;
+  m.panel.update(structuredClone(s));
+  assert.equal(txt(me.querySelector('[data-role="listening-off"]')), "Incoming connections are off.");
+  assert.equal(me.querySelector('[data-role="listening-off"]').hidden, false);
+  assert.ok(allow.hasAttribute("disabled"));
+  me.querySelector('[data-action="settings"]').click();
+  assert.deepEqual(shown, ["settings"]);
+  m.panel.unmount();
+});
+
+test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu diagnosis", async () => {
+  let attempt = 10;
+  const m = await mountWith({ diagnose: () => ({}), pair_with: () => ({ attempt: ++attempt }) });
+  const man = sec(m, "manual");
+  const result = (extra) => m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: false, peer: null, why: "failed", ...extra });
+  const pairNow = async () => { man.querySelector('[data-action="pair"]').click(); await tick(); };
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+
+  await pairNow();
+  assert.match(txt(role(m, "status")), /^Pairing request sent\. If no code appears, select Allow pairing on the other computer/);
+  result({ attempt: 999 }); // percobaan lain (mis. dari panel Devices): diabaikan
+  assert.equal(role(m, "error").hidden, true);
+  result({ why: "target_window_closed" });
+  assert.equal(txt(role(m, "error")), "Select Allow pairing on the other computer, then select Pair again.");
+  assert.equal(role(m, "status").hidden, true);
+  assert.equal(cmds(m, "diagnose").length, 0);
+
+  await pairNow();
+  result({});
+  assert.equal(txt(role(m, "error")), "Could not pair with 10.0.0.2:24832.");
+  assert.equal(role(m, "status").hidden, true);
+  assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "10.0.0.2:24832" } }]);
+  assert.equal(sec(m, "manual").querySelector("details").hasAttribute("open"), true);
+  result({}); // hasil ganda untuk percobaan yang sama: tidak mendiagnosis lagi
+  assert.equal(cmds(m, "diagnose").length, 1);
+
+  await pairNow();
+  result({ ok: true, why: null });
+  assert.equal(txt(role(m, "status")), "Paired.");
+  assert.equal(role(m, "error").hidden, true);
+
+  // sesudah unmount pendengar dilepas
+  await pairNow();
+  m.panel.unmount();
+  result({});
+  assert.equal(cmds(m, "diagnose").length, 1);
+});
+
+test("pairing_result untuk formulir manual yang dilipat membukanya kembali", async () => {
+  const m = await mountWith({ pair_with: () => ({ attempt: 3 }) });
+  const man = sec(m, "manual");
+  man.querySelector('[data-field="host"]').value = "10.0.0.2";
+  man.querySelector('[data-action="pair"]').click();
+  await tick();
+  man.querySelector("details").removeAttribute("open");
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 3, ok: false, peer: null, why: "rejected" });
+  assert.equal(txt(role(m, "error")), "Pairing was declined.");
+  assert.equal(man.querySelector("details").hasAttribute("open"), true);
+});
+
+test("terpasang: peer terakhir daring saat fokus di barisnya -> fokus pindah ke judul LAN yang terlihat", async () => {
+  Element.prototype.focus = function () { this.ownerDocument.activeElement = this; };
+  try {
+    const m = await mountWith({});
+    const s = structuredClone(m.raw.state);
+    m.panel.update(s);
+    const doc = m.root.ownerDocument;
+    doc.activeElement = sec(m, "paired").querySelector('[data-action="connect"]');
+    for (const p of s.peers) p.online = true;
+    m.panel.update(structuredClone(s));
+    assert.equal(sec(m, "paired").hidden, true);
+    assert.equal(doc.activeElement?.textContent, "Computers on this network");
+    m.panel.unmount();
+  } finally {
+    delete Element.prototype.focus;
+  }
+});
+
+test("pairing_result yang tiba sebelum jawaban pair_with tetap diproses", async () => {
+  let release;
+  const m = await mountWith({ pair_with: () => new Promise((r) => { release = () => r({ attempt: 7 }); }) });
+  sec(m, "manual").querySelector('[data-field="host"]').value = "10.0.0.2";
+  sec(m, "manual").querySelector('[data-action="pair"]').click();
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 7, ok: false, peer: null, why: "target_window_closed" });
+  release();
+  await tick();
+  assert.match(txt(role(m, "error")), /^Select Allow pairing on the other computer/);
+  assert.equal(role(m, "status").hidden, true);
+});
+
+test("pair_with menolak alamat_manual_penuh dari baris LAN -> LIMIT_MESSAGE", async () => {
+  const m = await mountWith({ pair_with: () => { throw { code: "alamat_manual_penuh", message: "mentah" }; } });
+  m.panel.update(m.raw.state);
+  sec(m, "lan").querySelector('[data-action="pair"]').click();
+  await tick();
+  assert.equal(txt(role(m, "error")), LIMIT_MESSAGE);
 });

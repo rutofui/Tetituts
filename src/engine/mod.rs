@@ -703,6 +703,8 @@ pub(crate) struct LiveSession {
     pub pump: Option<JoinHandle<()>>,
     /// `Hello.caps` yang KITA kirim di sesi ini (K30-43: sambung ulang bila berubah).
     pub sent_caps: Caps,
+    /// `Hello.monitors` (lalu `MonitorsChanged`) terakhir yang KITA kirim di sesi ini.
+    pub sent_monitors: Vec<MonitorInfo>,
     pub sent_controller: bool,
     /// Peringkat `LayoutSync` terakhir yang dikirim pada sesi ini (hindari loop/duplikat).
     pub layout_sent: Option<layout_sync::LayoutRank>,
@@ -1628,15 +1630,22 @@ impl Engine {
         let now_ms = self.core.clock.unix_ms();
         let had_manual_devices = !self.core.layout.devices.is_empty()
             && !self.core.layout.sync.as_ref().is_some_and(|s| s.auto);
-        let next_rev = self
-            .core
-            .layout
-            .sync
-            .as_ref()
-            .map_or(1, |s| s.revision.saturating_add(1).max(1));
+        // Pemulihan otomatis tata letak MANUAL (tier 3) bukan suntingan pengguna:
+        // revisi tetap, hanya `updated_at_ms` yang maju, supaya suntingan sengaja
+        // di perangkat lain (revisi + 1) selalu menang atas berapa pun pemulihan.
+        let (revision, updated_at_ms) = match &self.core.layout.sync {
+            Some(s) if had_manual_devices && s.revision > 0 => {
+                (s.revision, now_ms.max(s.updated_at_ms.saturating_add(1)))
+            }
+            s => (
+                s.as_ref()
+                    .map_or(1, |s| s.revision.saturating_add(1).max(1)),
+                now_ms,
+            ),
+        };
         next.sync = Some(LayoutSyncMeta {
-            revision: next_rev,
-            updated_at_ms: now_ms,
+            revision,
+            updated_at_ms,
             origin: self.core.id,
             auto: !had_manual_devices,
         });
@@ -2712,6 +2721,7 @@ impl Engine {
         };
         let hello = self.hello_info(peer);
         let sent_caps = hello.caps;
+        let sent_monitors = hello.monitors.clone();
         let sent_controller = hello.controller;
         let host = Arc::new(Wiring {
             ev: self.core.ev.clone(),
@@ -2745,6 +2755,7 @@ impl Engine {
             exposed: false,
             pump: Some(pump),
             sent_caps,
+            sent_monitors,
             sent_controller,
             layout_sent: None,
         });
@@ -2879,6 +2890,14 @@ impl Engine {
                 return;
             }
             live.exposed = true;
+            // Monitor berubah antara `Hello` terkirim dan sesi terbuka: `handle_os`
+            // melewatkan sesi ini, jadi susulkan daftar terbaru sekarang.
+            if live.sent_monitors != self.core.local_monitors {
+                live.sent_monitors = self.core.local_monitors.clone();
+                let _ = live.mux.send_msg(Message::MonitorsChanged {
+                    monitors: live.sent_monitors.clone(),
+                });
+            }
             e.last_hello = Some(info);
             e.last_error = None;
             e.dial.backoff.reset();
@@ -4260,6 +4279,98 @@ mod tests {
         );
         assert_eq!(a.call(Cmd::Shutdown), Ok(Reply::Done));
         assert_eq!(b.call(Cmd::Shutdown), Ok(Reply::Done));
+    }
+
+    /// Pemulihan otomatis tata letak manual mempertahankan revisi (hanya
+    /// `updated_at_ms` yang maju); suntingan pengguna tetap menaikkannya.
+    #[test]
+    fn auto_heal_of_manual_layout_keeps_revision_but_advances_rank() {
+        use crate::engine::api::Persisted;
+        use crate::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
+        use crate::testkit::misc::monitor;
+        let lmon = |w, h| LayoutMonitor {
+            id: "m0".into(),
+            x: 0,
+            y: 0,
+            w,
+            h,
+        };
+        // `updated_at_ms` di masa depan: cabang `old + 1` yang teruji, bukan jam.
+        let t0 = u64::MAX / 2;
+        let manual = LayoutDoc {
+            devices: vec![LayoutDevice {
+                device: DeviceRef::SelfDevice,
+                x: 0,
+                y: 0,
+                monitors: vec![lmon(1920, 1080)],
+            }],
+            sync: Some(LayoutSyncMeta {
+                revision: 5,
+                updated_at_ms: t0,
+                origin: [9; 32],
+                auto: false,
+            }),
+            ..LayoutDoc::empty()
+        };
+        let (store, saved) = MemoryStore::pair(Persisted {
+            layout: Some(manual.clone()),
+            ..Persisted::default()
+        });
+        let monitors = FixedMonitors::single();
+        let mon = monitors.handle();
+        let env = EngineEnv {
+            net: NetTuning {
+                bind: BindMode::Loopback,
+                advertise: false,
+                tailscale_auto: None,
+                ..NetTuning::default()
+            },
+            ..EngineEnv::default()
+        };
+        let (h, rx) = start_with(
+            EngineConfig::new(
+                "Uji",
+                0,
+                "default",
+                std::path::PathBuf::from("/tmp/terima"),
+                std::path::PathBuf::new(),
+            ),
+            Identity::generate().unwrap(),
+            Adapters {
+                monitors: Box::new(monitors),
+                ..fake_adapters()
+            },
+            Box::new(store),
+            env,
+        )
+        .expect("start");
+        let me = next_state(&rx).me.id;
+        let mut rank = layout_sync::layout_rank(&manual, me);
+        for (i, (w, hgt)) in [(1280, 800), (2560, 1440)].into_iter().enumerate() {
+            mon.set(vec![monitor("m0", 0, 0, w, hgt, true)]);
+            let doc = wait_for(&rx, |_| {
+                saved
+                    .layout()
+                    .filter(|d| d.devices[0].monitors == vec![lmon(w, hgt)])
+            });
+            let sync = doc.sync.clone().expect("sync");
+            assert_eq!(
+                (sync.revision, sync.updated_at_ms, sync.auto),
+                (5, t0 + 1 + i as u64, false)
+            );
+            let healed = layout_sync::layout_rank(&doc, me);
+            assert!(healed > rank, "peringkat maju: LayoutSync tetap terkirim");
+            rank = healed;
+        }
+        // Suntingan pengguna (revisi + 1) mengalahkan berapa pun pemulihan.
+        match h.call(Cmd::ApplyLayout(manual.clone())).expect("apply") {
+            Reply::Layout { doc, .. } => {
+                assert_eq!(doc.sync.as_ref().map(|s| s.revision), Some(6));
+                assert!(layout_sync::layout_rank(&doc, me) > rank);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(h.call(Cmd::Shutdown), Ok(Reply::Done));
     }
 
     /// `start` jalan dengan adaptor palsu dan perintah non-berbagi dibalas `Reply`

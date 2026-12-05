@@ -334,7 +334,7 @@ export function mount(root, ctx) {
       info.append(el("p", { "data-field": "attempts" }, `Attempts remaining: ${pv.attempts_left}`));
       kids.push(btn("pairing-close", "Close pairing", () => run("pairing_close", undefined)));
     } else {
-      info.append(el("p", {}, "Give other devices 60 seconds to request pairing with this computer."));
+      info.append(el("p", {}, "Select this on the computer you want to add, then select Pair next to it on the other computer. Stays open for 60 seconds."));
       if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
       const listening = state?.me?.listening !== false;
       kids.push(btn("pairing-open", "Allow pairing", () => run("pairing_open", undefined, "Accepting pairing requests."),
@@ -589,7 +589,10 @@ export function mount(root, ctx) {
     const away = f && f.mode !== "local";
     if (chord && away) back.append(shortcut);
     peersEl.replaceChildren(header, ...(chord && canControl && !away ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" },
-      state ? "No paired devices yet." : "Loading devices…"));
+      state ? "No paired devices yet. Select Allow pairing on the other computer, then select Pair next to it under Nearby devices." : "Loading devices…"));
+    // Tanpa peer: daftar perangkat terdekat tampil lebih dulu (CSS order).
+    if (peers.length) grid.removeAttribute("data-empty");
+    else grid.setAttribute("data-empty", "");
     const cands = state?.candidates ?? [];
     // Daftar kandidat dibangun ulang hanya bila isinya berubah: snapshot lain (mis. progres
     // transfer) tidak boleh melepas pemilih alamat yang sedang terbuka.

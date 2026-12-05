@@ -12,6 +12,10 @@
 //! - `Suppress`: tap AKTIF (`kCGEventTapOptionDefault`) yang mengembalikan NULL untuk semua
 //!   event non-`TAG` (event lokal dijatuhkan), ditambah tap keyboard penuh. `CursorGuard`
 //!   memisahkan kursor dari gerak mouse fisik agar kursor tetap diam dan terlihat.
+//!   Aplikasi TIDAK perlu berada di depan (jendela tersembunyi/baki, atau aplikasi lain
+//!   aktif): Quartz dapat mengabaikan pemisahan itu untuk proses latar, jadi kursor yang
+//!   bergeser dikembalikan ke jangkar lewat warp tanpa jeda (callback + putaran utas) dan
+//!   dibaca ulang. Hanya jangkar yang TIDAK bisa dipulihkan yang menurunkan ke `Observe`.
 //!   Delta mentah dari field `kCGMouseEventDeltaX/Y`. Event bertanda `keymap::TAG`
 //!   selalu dilewatkan.
 //!
@@ -944,21 +948,42 @@ fn warp_without_pause(x: f64, y: f64) -> io::Result<()> {
     cursor::warp_cursor(x, y)
 }
 
+/// Batas percobaan warp + baca ulang. Untuk proses latar, gerak fisik bisa menyelip di
+/// antara warp dan baca ulang; itu sementara dan diulang, bukan alasan turun.
+const ANCHOR_TRIES: usize = 8;
+
+/// Warp ke jangkar lalu WAJIB terbaca di jangkar. Galat warp langsung gagal.
 fn park_at(
     anchor: (f64, f64),
-    warp: impl FnOnce(f64, f64) -> io::Result<()>,
-    read: impl FnOnce() -> io::Result<(f64, f64)>,
+    mut warp: impl FnMut(f64, f64) -> io::Result<()>,
+    mut read: impl FnMut() -> io::Result<(f64, f64)>,
 ) -> io::Result<()> {
-    warp(anchor.0, anchor.1)?;
-    check_anchor(anchor, read())
+    let mut held = Ok(());
+    for _ in 0..ANCHOR_TRIES {
+        warp(anchor.0, anchor.1)?;
+        held = check_anchor(anchor, read());
+        if held.is_ok() {
+            break;
+        }
+    }
+    held
 }
 
-fn verify_anchor(anchor: (f64, f64)) -> io::Result<()> {
-    check_anchor(anchor, cursor::position())
+/// Kursor sudah di jangkar -> tanpa warp. Bergeser (pemisahan diabaikan untuk proses
+/// latar) -> kembalikan lewat `park_at`. Galat hanya bila jangkar tak bisa dipulihkan.
+fn hold_at(
+    anchor: (f64, f64),
+    warp: impl FnMut(f64, f64) -> io::Result<()>,
+    mut read: impl FnMut() -> io::Result<(f64, f64)>,
+) -> io::Result<()> {
+    if check_anchor(anchor, read()).is_ok() {
+        return Ok(());
+    }
+    park_at(anchor, warp, read)
 }
 
-fn foreground() -> bool {
-    objc2_app_kit::NSRunningApplication::currentApplication().isActive()
+fn hold_anchor(anchor: (f64, f64)) -> io::Result<()> {
+    hold_at(anchor, warp_without_pause, cursor::position)
 }
 
 /// Keadaan callback; dimiliki pointer mentah oleh `Engine` dan hanya disentuh utas capture
@@ -1017,7 +1042,8 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
         return event;
     };
     if let Some(anchor) = cb.anchor {
-        if cb.pending.is_none() && (!foreground() || verify_anchor(anchor).is_err()) {
+        // Lokasi event = posisi kursor: bila sama dengan jangkar tidak perlu syscall.
+        if cb.pending.is_none() && (loc.x, loc.y) != anchor && hold_anchor(anchor).is_err() {
             *lock(&cb.shared.suppress_since) = None;
             cb.pending = Some(Demote::Watchdog);
             unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
@@ -1179,10 +1205,9 @@ impl Engine {
         self.cursor.take();
         self.cb().anchor = None;
         if let Some(at) = self.origin.take() {
-            // Saat park belum menggeser posisi, lepas asosiasi saja sudah cukup.
-            if verify_anchor(at).is_err() {
-                park_at(at, warp_without_pause, cursor::position)?;
-            }
+            // Asosiasi sudah pulih. Layar bisa berubah selama kendali (monitor dicabut, layar
+            // utama berganti) sehingga titik asal tak lagi ada: kursor tetap di tempat OS.
+            let _ = hold_anchor(at);
         }
         Ok(())
     }
@@ -1227,12 +1252,10 @@ impl Engine {
     }
 
     fn verify_hold(&mut self) -> io::Result<()> {
-        if !foreground() || !self.tap.as_ref().is_some_and(Tap::enabled) {
-            return Err(io::Error::other(
-                "The event tap or cursor disassociation is unavailable",
-            ));
+        if !self.tap.as_ref().is_some_and(Tap::enabled) {
+            return Err(io::Error::other("The event tap is unavailable"));
         }
-        verify_anchor(
+        hold_anchor(
             self.cb()
                 .anchor
                 .ok_or_else(|| io::Error::other("The anchor is inactive"))?,
@@ -1256,29 +1279,26 @@ impl Engine {
             accessibility_trusted(),
             can_listen(),
         )?;
-        if !foreground() {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Background cursor disassociation is unverified",
-            ));
-        }
         let tap = Tap::install(self.cb, true)?;
         if !tap.enabled() {
             return Err(io::Error::other("The active event tap is disabled"));
         }
-        let anchor = cursor::position()?;
-        let cursor = CursorGuard::freeze().map_err(|e| {
-            io::Error::new(e.kind(), format!("tap {} di {anchor:?}: {e}", tap.location))
-        })?;
-        verify_anchor(anchor)?;
+        // Jangkar titik bulat (seperti `park`): warp ke posisi pecahan belum tentu terbaca
+        // persis sama. `floor` menjaga titik tetap di dalam layar.
+        let (x, y) = cursor::position()?;
+        let anchor = (x.floor(), y.floor());
+        // Proses latar: pemisahan bisa ditolak atau diabaikan dan mouse sedang bergerak;
+        // penahan lewat warp di bawah yang menjadi bukti.
+        let cursor = CursorGuard::freeze().ok();
+        hold_anchor(anchor)?;
         self.cb().owners.allow_suppress(physical_held())?;
         eprintln!(
-            "macOS capture: tap={}, disassociation active, anchor={anchor:?}",
+            "macOS capture: tap={}, anchor held, anchor={anchor:?}",
             tap.location
         );
         self.swap(tap, true);
         self.tail = false;
-        self.cursor = Some(cursor);
+        self.cursor = cursor;
         self.origin = Some(anchor);
         self.cb().anchor = Some(anchor);
         self.cb().decoder = Decoder::default();
@@ -2792,6 +2812,49 @@ mod input_tests {
             || Ok(anchor),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn k1_hold_warps_only_a_drifted_cursor_and_fails_when_it_cannot_be_restored() {
+        use std::cell::Cell;
+        let anchor = (-4., 23.);
+        hold_at(anchor, |_, _| panic!("sudah di jangkar"), || Ok(anchor)).unwrap();
+
+        // Bergeser, dan satu gerak fisik menyelip sesudah warp pertama: diulang, tetap ok.
+        let (warps, reads) = (Cell::new(0), Cell::new(0));
+        hold_at(
+            anchor,
+            |x, y| {
+                assert_eq!((x, y), anchor);
+                warps.set(warps.get() + 1);
+                Ok(())
+            },
+            || {
+                reads.set(reads.get() + 1);
+                Ok(if reads.get() < 3 { (9., 23.) } else { anchor })
+            },
+        )
+        .unwrap();
+        assert_eq!(warps.get(), 2);
+
+        // Warp tidak berpengaruh: gagal sesudah batas percobaan, tidak berputar selamanya.
+        warps.set(0);
+        assert!(hold_at(
+            anchor,
+            |_, _| {
+                warps.set(warps.get() + 1);
+                Ok(())
+            },
+            || Ok((9., 23.))
+        )
+        .is_err());
+        assert_eq!(warps.get(), ANCHOR_TRIES);
+        assert!(hold_at(
+            anchor,
+            |_, _| Err(io::Error::other("warp")),
+            || Ok((9., 23.))
+        )
+        .is_err());
     }
 
     #[test]

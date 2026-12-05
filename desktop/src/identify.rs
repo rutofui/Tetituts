@@ -8,10 +8,7 @@ use crate::app_rt::Rt;
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tauri::{
-    AppHandle, PhysicalPosition, PhysicalSize, Runtime, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder,
-};
+use tauri::{AppHandle, Runtime, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tetituts::engine::api::{DeviceRef, EngineCommand, EngineError, Reply};
 use tetituts::proto::MonitorInfo;
 
@@ -159,10 +156,26 @@ fn open_overlay<R: Runtime>(
     .visible(false)
     .build()?;
     let (x, y, side) = overlay_rect(screen);
+    // macOS: posisi/ukuran fisik tao = titik x skala monitor ITU, tetapi set_size/set_position
+    // membaginya dengan skala jendela saat ini (monitor lain pada DPI campuran). Kirim titik
+    // (logis) memakai skala monitor tujuan supaya tidak dikonversi ulang.
+    #[cfg(target_os = "macos")]
+    let (size, position) = {
+        let side = f64::from(side) / screen.scale;
+        (
+            tauri::LogicalSize::new(side, side),
+            tauri::LogicalPosition::new(f64::from(x) / screen.scale, f64::from(y) / screen.scale),
+        )
+    };
+    #[cfg(not(target_os = "macos"))]
+    let (size, position) = (
+        tauri::PhysicalSize::new(side, side),
+        tauri::PhysicalPosition::new(x, y),
+    );
     let setup = overlay
         .set_ignore_cursor_events(true)
-        .and_then(|_| overlay.set_size(PhysicalSize::new(side, side)))
-        .and_then(|_| overlay.set_position(PhysicalPosition::new(x, y)))
+        .and_then(|_| overlay.set_size(size))
+        .and_then(|_| overlay.set_position(position))
         .and_then(|_| overlay.show());
     if let Err(error) = setup {
         let _ = overlay.destroy();

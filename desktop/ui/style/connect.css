@@ -7,9 +7,21 @@
   margin-bottom: 8px;
 }
 .connect-head h2 { margin: 0; }
+/* Rata kiri dengan lebar terbatas: kartu tidak melar di jendela lebar. */
+[data-panel="connect"] > * { max-width: 1040px; }
+[data-panel="connect"] [data-role="steps"] {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px 28px;
+  margin: 0 0 12px;
+  padding: 0 0 0 1.3em;
+  color: var(--muted);
+  font-size: .88em;
+}
+[data-panel="connect"] [data-role="steps"] li::marker { color: var(--ink); font-weight: 600; }
 .connect-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 1.6fr) minmax(240px, 1fr);
   gap: 12px;
   align-items: start;
 }
@@ -35,7 +47,7 @@
   color: var(--muted);
   font-size: 0.8em;
 }
-[data-panel="connect"] :is([data-role="experimental"], [data-role="ts-explain"], [data-role="lan-empty"]) {
+[data-panel="connect"] :is([data-role="experimental"], [data-role="ts-explain"], [data-role="lan-empty"], [data-role="host-hint"], [data-role="pairing-hint"], [data-role="peer-status"]) {
   color: var(--muted);
   font-size: 0.88em;
 }
@@ -50,12 +62,12 @@
 [data-panel="connect"] [data-status="failed"] [data-role="result"] { color: var(--danger); }
 .connect-fields { display: flex; gap: 8px; flex-wrap: wrap; align-items: end; }
 .connect-fields label { display: grid; gap: 3px; min-width: 0; font-size: .9em; }
-.connect-fields label:first-child { flex: 1 1 11em; }
-.connect-fields input, .connect-fields select { width: 100%; }
-.connect-fields [data-field="port"] { width: 5.5em; }
+.connect-fields label { flex: 1 1 11em; }
+.connect-fields input { width: 100%; }
+[data-panel="connect"] input[aria-invalid="true"] { border-color: var(--danger); }
 .connect-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 [data-panel="connect"] ul { list-style: none; padding: 0; margin: 0; }
-[data-panel="connect"] li {
+[data-panel="connect"] ul li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -70,15 +82,26 @@
 [data-panel="connect"] [data-role="name"] { font-weight: 600; }
 [data-panel="connect"] [data-role="addr"], [data-panel="connect"] [data-role="paired"],
 [data-panel="connect"] [data-role="rssi"] { font-size: 0.88em; color: var(--muted); }
-[data-panel="connect"] [data-candidate] > span { overflow-wrap: anywhere; }
-[data-panel="connect"] [data-candidate] > button:first-of-type { margin-inline-start: auto; }
+[data-panel="connect"] ul li > span { overflow-wrap: anywhere; }
+[data-panel="connect"] ul li > button:first-of-type { margin-inline-start: auto; }
 [data-panel="connect"] summary { cursor: pointer; width: fit-content; }
+[data-section="manual"] > details > summary { font-weight: 600; }
+[data-section="manual"] > details[open] > summary { margin-bottom: 8px; }
+[data-panel="connect"] [data-role="me-name"] { font-weight: 600; }
+[data-panel="connect"] [data-role="verdict"] { font-weight: 700; }
+[data-panel="connect"] [data-role="verdict"][data-state="failed"] { color: var(--danger); }
+[data-panel="connect"] [data-action="recheck"] { margin-top: 8px; }
 [data-panel="connect"] [data-step] { padding: 4px 0; overflow-wrap: anywhere; }
 [data-panel="connect"] [data-role="result"] { margin-inline-start: 6px; font-weight: 600; }
 [data-panel="connect"] [data-role="paired"] { font-weight: 600; }
-[data-panel="connect"] [data-field="host"], [data-panel="connect"] [data-field="port"], [data-panel="connect"] [data-role="addr"] { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+[data-panel="connect"] [data-field="host"], [data-panel="connect"] [data-role="addr"] { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 [data-panel="connect"] [data-role="advice"] { color: var(--muted); font-size: .88em; }
 
 @media (max-width: 820px) {
-  .connect-grid { grid-template-columns: minmax(0, 1fr); }
+  .connect-grid { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  [data-panel="connect"] [data-role="steps"] { grid-template-columns: minmax(0, 1fr); }
+  /* Satu kolom: "This computer" tepat di bawah daftar LAN, bukan di dasar halaman. */
+  .connect-col { display: contents; }
+  [data-panel="connect"] [data-section="lan"] { order: -2; }
+  [data-panel="connect"] [data-section="me"] { order: -1; }
 }

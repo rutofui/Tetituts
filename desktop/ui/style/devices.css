@@ -15,6 +15,7 @@
   align-items: start;
   margin-top: 10px;
 }
+.dev-grid[data-empty] [data-section="candidates"] { order: -1; }
 .dev-section {
   margin: 0;
   padding: 12px 14px;
