@@ -548,3 +548,89 @@ fn focus_on_a_non_controller_device_fails_with_not_controller() {
         .expect_err("harus ditolak");
     assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
 }
+
+/// Tahap 1 pointer bersama: pengaturan menyalakan sumber tanpa peran pengendali,
+/// meneruskan `set_hide_cursor`, dan mengizinkan `Focus(Local)`; mematikannya
+/// menghentikan sumber lagi.
+#[test]
+#[cfg(not(target_os = "linux"))] // Linux: setelan ini tidak menyalakan sumber.
+fn shared_pointer_setting_runs_the_source_without_the_controller_role() {
+    let plain = TestPeer::new("biasa");
+    let err = plain
+        .call(Cmd::Focus(FocusTarget::Local))
+        .expect_err("mati: tetap ditolak");
+    assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
+    assert_eq!(plain.source.start_count(), 0);
+
+    let mut s = plain.state().settings;
+    s.shared_pointer = true;
+    plain.call_ok(Cmd::UpdateSettings(s.clone()));
+    assert!(poll_until(TWO_SECONDS, || {
+        plain.source.start_count() == 1 && plain.source.hide_cursor_calls() == [true]
+    }));
+    assert!(!plain.state().settings.controller);
+    plain.call_ok(Cmd::Focus(FocusTarget::Local));
+    let err = plain
+        .call(Cmd::Focus(FocusTarget::Peer([7; 32])))
+        .expect_err("fokus ke peer tetap butuh pengendali");
+    assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
+
+    s.shared_pointer = false;
+    plain.call_ok(Cmd::UpdateSettings(s));
+    assert!(poll_until(TWO_SECONDS, || plain.source.is_stopped()));
+}
+
+/// Linux tidak menjalankan mode pointer bersama: setelannya tidak mengubah apa pun,
+/// juga tidak melonggarkan `Focus(Local)` bagi non-pengendali.
+#[test]
+#[cfg(target_os = "linux")]
+fn shared_pointer_setting_changes_nothing_on_linux() {
+    let plain = TestPeer::new("biasa");
+    let mut s = plain.state().settings;
+    s.shared_pointer = true;
+    plain.call_ok(Cmd::UpdateSettings(s));
+    let err = plain
+        .call(Cmd::Focus(FocusTarget::Local))
+        .expect_err("tetap ditolak");
+    assert_eq!(err.code, codes::NOT_CONTROLLER, "{err}");
+    assert_eq!(plain.source.start_count(), 0);
+}
+
+/// `Caps::SHARED_POINTER` hanya diiklankan selagi pengaturan hidup; mengubahnya
+/// menyambung ulang sesi (jalur caps berubah), jadi lawan tak pernah melihat cap
+/// itu dari perangkat yang pengaturannya mati.
+#[test]
+#[cfg(not(target_os = "linux"))] // Linux belum mengiklankan cap ini.
+fn shared_pointer_cap_is_advertised_only_while_the_setting_is_on() {
+    let f = Fleet::new(1, control());
+    let (c, t) = (&f.controller, &f.targets[0]);
+    let online_with_cap = |s: &AppState, want: bool| {
+        s.peers.iter().any(|p| {
+            p.id == c.id
+                && p.online
+                && p.caps.contains(tetituts::proto::Caps::SHARED_POINTER) == want
+        })
+    };
+    assert!(online_with_cap(&t.state(), false));
+
+    let mut s = c.state().settings;
+    s.shared_pointer = true;
+    c.call_ok(Cmd::UpdateSettings(s.clone()));
+    t.expect_state("cap pointer bersama terlihat", |s| online_with_cap(s, true));
+
+    s.shared_pointer = false;
+    c.call_ok(Cmd::UpdateSettings(s.clone()));
+    t.expect_state("cap pointer bersama hilang", |s| online_with_cap(s, false));
+
+    // Izin capture hilang: host ini tak bisa mengikuti maupun menyerahkan pointer
+    // kembali, jadi ia berhenti mengaku peer bersama walau setelannya hidup.
+    s.shared_pointer = true;
+    c.call_ok(Cmd::UpdateSettings(s));
+    t.expect_state("cap terlihat lagi", |s| online_with_cap(s, true));
+    c.source.emit(Captured::Stopped(
+        tetituts::ports::StopReason::PermissionLost,
+    ));
+    t.expect_state("cap hilang tanpa izin capture", |s| {
+        online_with_cap(s, false)
+    });
+}

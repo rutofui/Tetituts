@@ -98,6 +98,10 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn busy_reason(state: &AppState) -> Option<&'static str> {
+    // Pengikut pointer bersama tidak sedang "mengendalikan": sebut tindakan yang benar.
+    if state.pointer_on.is_some_and(|h| h != state.me.id) {
+        return Some("Bring the pointer to this computer before installing updates.");
+    }
     if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
         return Some("End the device control or broadcast session before installing updates.");
     }
@@ -262,5 +266,14 @@ mod tests {
             broadcast: false,
         });
         assert!(busy_reason(&state).is_some());
+        // Pengikut pointer bersama: alasan menyebut pointer, bukan sesi kendali.
+        state.controlled_by = None;
+        state.focus.mode = FocusMode::Remote;
+        state.focus.peer = Some(state.peers[0].id);
+        state.pointer_on = state.focus.peer;
+        assert!(busy_reason(&state).unwrap().contains("Bring the pointer"));
+        state.focus = FocusState::local();
+        state.pointer_on = Some(state.me.id);
+        assert_eq!(busy_reason(&state), None);
     }
 }

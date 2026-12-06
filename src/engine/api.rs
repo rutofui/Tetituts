@@ -196,12 +196,16 @@ pub struct Settings {
     pub auto_accept_files: bool,
     pub autostart: bool,
     pub experimental: Experimental,
+    /// Mode pointer bersama: satu kursor terlihat di seluruh perangkat.
+    /// Tidak diserialkan selagi mati agar berkas/fixture lama tetap identik.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shared_pointer: bool,
 }
 
 impl Settings {
     /// Nilai bawaan keamanan: `listening` hidup; `controller`,
-    /// `auto_accept_files`, `autostart`, `clipboard_paused` dan semua
-    /// `experimental` mati.
+    /// `auto_accept_files`, `autostart`, `clipboard_paused`, `shared_pointer`
+    /// dan semua `experimental` mati.
     pub fn secure_defaults(name: impl Into<String>, port: u16, receive_dir: PathBuf) -> Self {
         Settings {
             version: SETTINGS_VERSION,
@@ -215,6 +219,7 @@ impl Settings {
             auto_accept_files: false,
             autostart: false,
             experimental: Experimental::default(),
+            shared_pointer: false,
         }
     }
 }
@@ -921,6 +926,11 @@ pub struct AppState {
     /// Aditif; dihilangkan bila 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub settings_rev: u64,
+    /// Pointer bersama: perangkat yang layarnya sedang menampilkan pointer (id
+    /// sendiri atau peer). `None` bila mode pointer bersama tidak aktif atau
+    /// pemegangnya belum pasti. Aditif; dihilangkan bila `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pointer_on: Option<DeviceId>,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -959,6 +969,7 @@ impl AppState {
             settings,
             support: Vec::new(),
             settings_rev: 0,
+            pointer_on: None,
         }
     }
 }
@@ -1342,6 +1353,17 @@ mod tests {
         assert!(!s.auto_accept_files);
         assert!(!s.autostart);
         assert!(!s.clipboard_paused);
+        assert!(!s.shared_pointer);
+        // Mati = tidak diserialkan (fixture lama tetap identik); hidup = bolak-balik.
+        assert!(!serde_json::to_string(&s)
+            .unwrap()
+            .contains("shared_pointer"));
+        let on = Settings {
+            shared_pointer: true,
+            ..s.clone()
+        };
+        let json = serde_json::to_string(&on).unwrap();
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), on);
         assert_eq!(s.experimental, Experimental::default());
         assert!(!s.experimental.drag_native && !s.experimental.ble && !s.experimental.wayland);
         assert_eq!(Settings::default().port, 24832);

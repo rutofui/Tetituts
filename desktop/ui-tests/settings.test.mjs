@@ -371,6 +371,40 @@ test("W-1: bidang yang disunting tidak tertimpa, bidang lain mengikuti", async (
   assert.equal(field(m, "name").value, "Dari Backend 2");
 });
 
+test("pointer bersama: mati bila bidang tak ada, berlabel dan berketerangan, tersimpan hanya saat disunting", async () => {
+  const m = await open();
+  const cb = field(m, "shared_pointer");
+  assert.equal(cb.checked, false);
+  assert.equal(q(m, 'label[for="settings-shared_pointer"]').textContent, "Share one pointer across devices");
+  const note = q(m, '[data-role="shared-pointer-note"]');
+  assert.equal(cb.getAttribute("aria-describedby"), note.getAttribute("id"));
+  assert.match(note.textContent, /^Only one cursor stays visible/);
+  assert.match(note.textContent, /every device, pair every device with every other, and allow control in both directions\.$/);
+  assert.ok(!cb.hasAttribute("disabled"));
+  edit(m, "shared_pointer", true);
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.deepEqual(setCalls(m)[0].args, { settings: { ...rawSettings(), shared_pointer: true } });
+  // Snapshot yang memuat bidang itu mengisi sakelar pada panel yang belum disunting.
+  const other = await open();
+  other.panel.update({ ...other.raw.state, settings: { ...rawSettings(), shared_pointer: true } });
+  assert.equal(field(other, "shared_pointer").checked, true);
+});
+
+test("pointer bersama di Linux: sakelar nonaktif dengan keterangan, kecuali sudah menyala", async () => {
+  const m = await mountPanel("settings", { ctx: { os: "linux" } });
+  await tick();
+  const cb = field(m, "shared_pointer");
+  assert.ok(cb.hasAttribute("disabled"));
+  const note = q(m, '[data-role="shared-pointer-note"]');
+  assert.equal(note.textContent, "Not supported on Linux yet.");
+  assert.equal(cb.getAttribute("aria-describedby"), note.getAttribute("id"));
+  // Sudah menyala (berkas setelan dari OS lain): tetap bisa dimatikan.
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), shared_pointer: true } });
+  assert.equal(cb.checked, true);
+  assert.ok(!cb.hasAttribute("disabled"));
+});
+
 test("W-3: tiap kontrol [data-field] punya nama aksesibel dan id unik", async () => {
   const m = await open();
   const labels = m.root.querySelectorAll("label");

@@ -16,7 +16,12 @@
 //!   bawah kursor (`SetCursorPos`) dan disembunyikan; delta = `pt` hook - jangkar, karena event gerak
 //!   ditelan. Raw Input memberi delta fisik bila tersedia, dengan delta hook sebagai cadangan.
 //!   Tiap tick (25 ms) memeriksa posisi. Galat baca atau drift mengakhiri Suppress.
-//! - Event hasil injeksi sendiri (`dwExtraInfo == inject::TAG`) selalu lolos dan tak dilaporkan.
+//! - Event hasil injeksi sendiri (`dwExtraInfo == inject::TAG`) lolos dan tak dilaporkan.
+//! - Mode pointer bersama (`set_hide_cursor(true)`; kursor memang selalu disembunyikan saat
+//!   `Suppress`, jadi panggilan itu di sini hanya saklar mode; mati sejak tiap `start`): gerak
+//!   suntikan sendiri ditelan saat `Suppress` (lihat `Core::mouse`), dan `Suppress` ditolak
+//!   (`WouldBlock`) selama jendela depan berintegritas lebih tinggi (hook buta di sana, jadi
+//!   jangkar pasti bergeser). Di luar mode itu keduanya seperti dulu.
 //!   Event injeksi proses lain (`LLKHF_INJECTED`/`LLMHF_INJECTED`) diperlakukan sebagai input biasa
 //!   (kecocokan-port.md hanya menetapkan pengecualian `TAG`).
 //! - Hook dicopot sistem tanpa kabar: tiap 250 ms utas membandingkan `GetLastInputInfo` dengan
@@ -149,7 +154,12 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         if !ev.tagged && h.scanCode == 0x21d && (h.flags & chord_state::LLKHF_UP) != 0 {
             with_ctx(|c| c.core.clear_local_lctrl());
         }
-        if decide(h.time, |core| core.key(ev, Instant::now())) {
+        // Mode bersama: tuts media/volume/browser/launch tak terpetakan bekerja lokal (lihat
+        // `local_only_key`); tetap lewat `decide` agar `last_hook` tercatat.
+        let local = chord_state::local_only_key(h.vkCode, ev);
+        if decide(h.time, |core| {
+            !(local && core.shared()) && core.key(ev, Instant::now())
+        }) {
             return 1;
         }
     }
@@ -454,6 +464,14 @@ impl Engine {
             ctx(|c| c.core.demote(Demote::Watchdog, Instant::now()))?;
             self.enter_observe(None)?;
             return Err(io::Error::other("jangkar fisik hilang"));
+        }
+        // Hook LL buta di atas jendela ber-elevasi: gerak pertama menggeser jangkar (`Watchdog`).
+        // Tolak di muka agar pengikut pointer bersama tidak berkedip tiap percobaan ulang.
+        if ctx(|c| c.core.shared())? && Self::foreground_is_elevated() {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "An elevated window is in the foreground",
+            ));
         }
         let held = physical_held();
         if !ctx(|c| c.core.can_suppress(held))? {
@@ -925,6 +943,10 @@ impl CaptureControl for Control {
 
     fn any_held(&self) -> io::Result<bool> {
         Ok(physical_held())
+    }
+
+    fn set_hide_cursor(&self, on: bool) {
+        lock(&self.state).shared = on; // saklar mode pointer bersama (lihat dokumentasi modul)
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {

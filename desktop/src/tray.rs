@@ -30,6 +30,7 @@ const ID_TAKEOVER: &str = "takeover";
 const ID_PAIR: &str = "pair";
 const ID_PAUSE: &str = "pause";
 const ID_QUIT: &str = "quit";
+const LOCAL_LABEL: &str = "Return control here";
 
 // ---------------------------------------------------------------- logika murni
 
@@ -87,6 +88,7 @@ pub struct TrayView {
     pub status: String,
     pub glyph: TrayGlyph,
     pub can_return_local: bool,
+    pub local_label: &'static str,
     pub can_take_over: bool,
     pub pairing_open: bool,
     pub pairing_enabled: bool,
@@ -105,6 +107,15 @@ pub fn status_text(state: &AppState) -> String {
     if let Some(by) = &state.controlled_by {
         return format!("Controlled by {}", peer_name(state, &by.peer));
     }
+    // Pointer bersama: pengikut tidak "mengendalikan" pemegang; semua perangkat
+    // menyebut hal yang sama, yaitu di layar mana pointer berada.
+    if let Some(holder) = &state.pointer_on {
+        return if *holder == state.me.id {
+            "Pointer is on this computer".to_string()
+        } else {
+            format!("Pointer is on {}", peer_name(state, holder))
+        };
+    }
     match (state.focus.mode, &state.focus.peer) {
         (FocusMode::Remote, Some(p)) => return format!("Controlling {}", peer_name(state, p)),
         (FocusMode::Broadcast, _) => {
@@ -117,6 +128,16 @@ pub fn status_text(state: &AppState) -> String {
         0 => "Not connected".to_string(),
         1 => "Connected to 1 device".to_string(),
         n => format!("Connected to {n} devices"),
+    }
+}
+
+/// Label butir "kembali ke sini": saat mengikuti pemegang pointer bersama,
+/// perintah yang sama (`Focus(Local)`) berarti memindahkan pointer ke sini.
+pub fn local_label(state: &AppState) -> &'static str {
+    if state.pointer_on.is_some_and(|h| h != state.me.id) {
+        "Bring pointer here"
+    } else {
+        LOCAL_LABEL
     }
 }
 
@@ -134,6 +155,7 @@ pub fn view(state: &AppState) -> TrayView {
         status: status_text(state),
         glyph: glyph(state),
         can_return_local: state.focus.mode != FocusMode::Local,
+        local_label: local_label(state),
         can_take_over: state.controlled_by.is_some(),
         pairing_open,
         pairing_enabled: !pairing_open && state.me.listening,
@@ -198,7 +220,7 @@ struct TrayCtl<R: Runtime> {
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
     let show = MenuItem::with_id(app, ID_SHOW, "Open Tetituts", true, None::<&str>)?;
-    let local = MenuItem::with_id(app, ID_LOCAL, "Return control here", false, None::<&str>)?;
+    let local = MenuItem::with_id(app, ID_LOCAL, LOCAL_LABEL, false, None::<&str>)?;
     let takeover = MenuItem::with_id(app, ID_TAKEOVER, "Take control", false, None::<&str>)?;
     let pair = MenuItem::with_id(app, ID_PAIR, pair_label(false), true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
@@ -301,6 +323,7 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
             }
         };
         log("status", ctl.status.set_text(&v.status));
+        log("return control", ctl.local.set_text(v.local_label));
         log("return control", ctl.local.set_enabled(v.can_return_local));
         log("take control", ctl.takeover.set_enabled(v.can_take_over));
         log("pairing", ctl.pair.set_text(pair_label(v.pairing_open)));
@@ -604,6 +627,36 @@ mod tests {
         s.focus.mode = FocusMode::Broadcast;
         s.focus.members = Some(Vec::new());
         assert_eq!(status_text(&s), "Controlling 0 devices");
+    }
+
+    /// Pointer bersama: pemegang dan pengikut menyebut layar yang sama; pengikut
+    /// tidak tampil sebagai "Controlling", dan butir kembali berarti "bawa ke sini".
+    #[test]
+    fn shared_pointer_status_and_return_label() {
+        let mut s = fixture();
+        assert_eq!(local_label(&s), "Return control here");
+        // Pemegang: fokus lokal, tidak ada yang perlu dikembalikan.
+        s.pointer_on = Some(s.me.id);
+        assert_eq!(status_text(&s), "Pointer is on this computer");
+        let v = view(&s);
+        assert!(!v.can_return_local && !v.can_take_over);
+        assert_eq!(v.local_label, "Return control here");
+        assert_eq!(v.glyph, TrayGlyph::Connected);
+        // Pengikut: fokus = pemegang.
+        let pc = peer_id(&s, "Office PC");
+        s.pointer_on = Some(pc);
+        s.focus.mode = FocusMode::Remote;
+        s.focus.peer = Some(pc);
+        assert_eq!(status_text(&s), "Pointer is on Office PC");
+        let v = view(&s);
+        assert!(v.can_return_local && !v.can_take_over);
+        assert_eq!(v.local_label, "Bring pointer here");
+        // Lease klasik yang masuk tetap disebut apa adanya.
+        s.controlled_by = Some(ControlledBy {
+            peer: peer_id(&s, "Mac Mini"),
+            broadcast: false,
+        });
+        assert_eq!(status_text(&s), "Controlled by Mac Mini");
     }
 
     #[test]

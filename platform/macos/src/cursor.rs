@@ -7,7 +7,8 @@
 //! `impl Drop for CursorGuard` (memulihkan asosiasi kursor dan visibilitas);
 //! `cursor::position() -> io::Result<(f64, f64)>`.
 //! Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak. Tambahan aditif:
-//! `warp_cursor` (lompat tanpa penjaga) dan `HideState` (pembukuan murni).
+//! `warp_cursor` (lompat tanpa penjaga), `HideState` (pembukuan murni), dan untuk mode
+//! pointer bersama `CursorGuard::is_hidden` + `CursorGuard::keep_hidden` (tegaskan ulang).
 //!
 //! Perilaku:
 //! - `freeze` = `CGAssociateMouseAndMouseCursorPosition(false)`: kursor tidak lagi mengikuti
@@ -15,15 +16,22 @@
 //! - `hide` = `CGDisplayHideCursor(layar utama)`, idempoten per penjaga (satu hide, satu show
 //!   di `Drop`, jadi hitungan sembunyi OS seimbang). BATAS (KT-1 H4/(e)): OS hanya
 //!   menyembunyikan kursor untuk proses yang aktif (depan); dari latar belakang panggilan dapat
-//!   `Ok` tetapi kursor tetap terlihat. Itu kosmetik dan tidak diperiksa di sini.
+//!   `Ok` tetapi kursor tetap terlihat. Karena itu `hide` lebih dulu memasang properti koneksi
+//!   WindowServer "SetsCursorInBackground" (sekali per proses). Simbolnya privat, jadi HANYA
+//!   dicari lewat `dlsym` (tidak pernah ditautkan: simbol yang hilang di macOS baru tidak boleh
+//!   menggagalkan peluncuran). Tanpa simbol itu `hide` berperilaku seperti dulu.
+//! - `keep_hidden` (dipanggil utas capture tiap putaran): tersembunyi menurut pembukuan tetapi
+//!   OS melaporkan terlihat -> show lalu hide. Tetap terlihat -> menyerah untuk penjaga ini
+//!   (hitungan OS diseimbangkan, kursor beku dan terlihat seperti dulu) dan satu baris log.
 //! - `warp` = `CGWarpMouseCursorPosition` (titik global Quartz, kiri-atas layar utama). Tidak
 //!   mengubah `CGSetLocalEventsSuppressionInterval` (efek samping global): gerak lokal dapat
 //!   tertahan singkat sesudah warp; kosmetik.
 //! - `Drop` SELALU mengasosiasikan ulang kursor (idempoten, walau `freeze` tak pernah
 //!   berhasil sebagian) dan menampilkan kursor hanya bila penjaga ini yang menyembunyikannya.
 
-use std::ffi::c_void;
+use std::ffi::{c_char, c_void, CStr};
 use std::io;
+use std::sync::{Once, OnceLock};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -38,6 +46,7 @@ extern "C" {
     fn CGAssociateMouseAndMouseCursorPosition(connected: u32) -> i32;
     fn CGDisplayHideCursor(display: u32) -> i32;
     fn CGDisplayShowCursor(display: u32) -> i32;
+    fn CGCursorIsVisible() -> u32;
     fn CGMainDisplayID() -> u32;
     fn CGWarpMouseCursorPosition(point: Point) -> i32;
     fn CGEventCreate(source: *const c_void) -> *mut c_void;
@@ -46,6 +55,53 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     fn CFRelease(value: *const c_void);
+    static kCFBooleanTrue: *const c_void;
+    fn CFStringCreateWithCString(
+        alloc: *const c_void,
+        text: *const c_char,
+        encoding: u32,
+    ) -> *const c_void;
+}
+extern "C" {
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+}
+
+/// Izinkan proses latar menyembunyikan kursor; dicoba tepat sekali per proses. `false` bila
+/// simbol privatnya tidak ada atau WindowServer menolak (pemanggil tetap lanjut seperti dulu).
+fn allow_background_hide() -> bool {
+    static DONE: OnceLock<bool> = OnceLock::new();
+    *DONE.get_or_init(|| {
+        // SAFETY: `dlsym(RTLD_DEFAULT)` hanya mencari di image yang sudah dimuat; penunjuk
+        // non-null dipanggil dengan tanda tangan C yang diukur probe (macOS 27.3); string CF
+        // dibuat dan dilepas di sini.
+        unsafe {
+            let find = |name: &CStr| dlsym(-2isize as *mut c_void, name.as_ptr()); // RTLD_DEFAULT
+            let mut conn = find(c"_CGSDefaultConnection");
+            if conn.is_null() {
+                conn = find(c"CGSMainConnectionID");
+            }
+            let set = find(c"CGSSetConnectionProperty");
+            if conn.is_null() || set.is_null() {
+                return false;
+            }
+            let conn: extern "C" fn() -> i32 = std::mem::transmute(conn);
+            let set: extern "C" fn(i32, i32, *const c_void, *const c_void) -> i32 =
+                std::mem::transmute(set);
+            // 0x0800_0100 = kCFStringEncodingUTF8.
+            let key = CFStringCreateWithCString(
+                std::ptr::null(),
+                c"SetsCursorInBackground".as_ptr(),
+                0x0800_0100,
+            );
+            if key.is_null() {
+                return false;
+            }
+            let id = conn();
+            let err = set(id, id, key, kCFBooleanTrue);
+            CFRelease(key);
+            err == 0
+        }
+    })
 }
 
 fn cg_result(err: i32, what: &str) -> io::Result<()> {
@@ -85,19 +141,25 @@ impl HideState {
 }
 
 /// Titik sentuh OS penjaga (bisa diganti tes, seperti `inject::Os`): `associate(terhubung)`,
-/// `hide()`, `show()`; masing-masing mengembalikan `CGError` (0 = ok).
+/// `hide()`, `show()`; masing-masing mengembalikan `CGError` (0 = ok). `visible()` = kursor
+/// terlihat menurut OS.
 #[derive(Clone, Copy, Debug)]
 struct Os {
     associate: fn(bool) -> i32,
     hide: fn() -> i32,
     show: fn() -> i32,
+    visible: fn() -> bool,
 }
 
-// SAFETY (ketiganya): panggilan CoreGraphics tanpa penunjuk.
+// SAFETY (semuanya): panggilan CoreGraphics tanpa penunjuk.
 const REAL_OS: Os = Os {
     associate: |connected| unsafe { CGAssociateMouseAndMouseCursorPosition(u32::from(connected)) },
-    hide: || unsafe { CGDisplayHideCursor(CGMainDisplayID()) },
+    hide: || {
+        allow_background_hide();
+        unsafe { CGDisplayHideCursor(CGMainDisplayID()) }
+    },
     show: || unsafe { CGDisplayShowCursor(CGMainDisplayID()) },
+    visible: || unsafe { CGCursorIsVisible() != 0 },
 };
 
 #[derive(Debug)]
@@ -137,6 +199,34 @@ impl CursorGuard {
     pub fn warp(&self, x: f64, y: f64) -> io::Result<()> {
         warp_cursor(x, y)
     }
+
+    /// Penjaga ini sedang menyembunyikan kursor.
+    pub fn is_hidden(&self) -> bool {
+        self.hide.is_hidden()
+    }
+
+    /// Menegaskan ulang `hide` (lihat dokumentasi modul). Tanpa `hide` sebelumnya: tanpa efek
+    /// dan tanpa panggilan OS. `false` hanya saat menyerah (kursor tetap terlihat).
+    pub fn keep_hidden(&mut self) -> bool {
+        if !self.hide.is_hidden() || !(self.os.visible)() {
+            return true;
+        }
+        (self.os.show)(); // menyeimbangkan hide lama
+        let rehidden = (self.os.hide)() == 0;
+        if rehidden && !(self.os.visible)() {
+            return true;
+        }
+        // Menyerah: pembukuan dikosongkan dan hide kedua (bila berhasil) diseimbangkan.
+        self.hide.take_show();
+        if rehidden {
+            (self.os.show)();
+        }
+        static LOGGED: Once = Once::new();
+        LOGGED.call_once(|| {
+            eprintln!("macOS cursor: the cursor could not be hidden in the background; it stays visible while this Mac follows the shared pointer");
+        });
+        false
+    }
 }
 
 impl Drop for CursorGuard {
@@ -172,7 +262,7 @@ pub fn position() -> io::Result<(f64, f64)> {
 }
 
 #[cfg(test)]
-mod input_tests {
+pub(crate) mod input_tests {
     use super::*;
 
     #[test]
@@ -193,10 +283,8 @@ mod input_tests {
     thread_local! {
         static LOG: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
         static FAIL: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
-    }
-
-    fn log(s: &'static str) {
-        LOG.with(|l| l.borrow_mut().push(s));
+        // Berapa jawaban `visible()` berikutnya yang "terlihat".
+        static VISIBLE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     }
 
     fn fake_os() -> Os {
@@ -213,13 +301,35 @@ mod input_tests {
                 log("show");
                 0
             },
+            visible: || {
+                log("visible?");
+                let left = VISIBLE.get();
+                VISIBLE.set(left.saturating_sub(1));
+                left > 0
+            },
         }
+    }
+
+    /// Untuk tes `capture`: penjaga beku dengan OS tiruan (log per utas, lihat `take_log`).
+    pub(crate) fn fake_guard() -> CursorGuard {
+        FAIL.set((false, false));
+        VISIBLE.set(0);
+        CursorGuard::freeze_with(fake_os()).unwrap()
+    }
+
+    pub(crate) fn log(s: &'static str) {
+        LOG.with(|l| l.borrow_mut().push(s));
+    }
+
+    pub(crate) fn take_log() -> Vec<&'static str> {
+        LOG.with(|l| std::mem::take(&mut *l.borrow_mut()))
     }
 
     /// Jalankan `f` dengan OS tiruan (`fail` = (freeze gagal, hide gagal)); kembalikan log.
     fn run(fail: (bool, bool), f: impl FnOnce(Os)) -> Vec<&'static str> {
         LOG.with(|l| l.borrow_mut().clear());
         FAIL.set(fail);
+        VISIBLE.set(0);
         f(fake_os());
         LOG.with(|l| l.borrow().clone())
     }
@@ -261,6 +371,58 @@ mod input_tests {
             assert!(CursorGuard::freeze_with(os).is_err());
         });
         assert_eq!(l, ["assoc0", "assoc1"]);
+    }
+
+    #[test]
+    fn input_keep_hidden_reasserts_only_a_hidden_cursor_that_reappeared() {
+        let l = run((false, false), |os| {
+            let mut g = CursorGuard::freeze_with(os).unwrap();
+            assert!(g.keep_hidden(), "tanpa hide: tanpa panggilan OS");
+            g.hide().unwrap();
+            assert!(g.keep_hidden(), "masih tersembunyi: hanya dibaca");
+            VISIBLE.set(1); // muncul lagi, hide ulang berhasil
+            assert!(g.keep_hidden() && g.is_hidden());
+        });
+        assert_eq!(
+            l,
+            [
+                "assoc0", "hide", "visible?", "visible?", "show", "hide", "visible?", "show",
+                "assoc1"
+            ],
+            "hitungan hide/show OS tetap seimbang"
+        );
+    }
+
+    #[test]
+    fn input_keep_hidden_gives_up_balanced_when_hide_is_ineffective() {
+        let l = run((false, false), |os| {
+            let mut g = CursorGuard::freeze_with(os).unwrap();
+            g.hide().unwrap();
+            VISIBLE.set(u32::MAX); // hide tidak berpengaruh (mis. simbol privat hilang)
+            assert!(!g.keep_hidden() && !g.is_hidden());
+            assert!(g.keep_hidden(), "sesudah menyerah: tanpa panggilan OS lagi");
+        });
+        assert_eq!(
+            l,
+            ["assoc0", "hide", "visible?", "show", "hide", "visible?", "show", "assoc1"],
+            "dua hide, dua show, tanpa show di Drop"
+        );
+    }
+
+    /// Probe OS nyata (manual: `-- --ignored system_background_hide`): kursor tersembunyi
+    /// <= ~50 ms dari proses latar, lalu dipulihkan `Drop`.
+    #[test]
+    #[ignore = "menyembunyikan kursor nyata sekejap"]
+    fn system_background_hide_is_effective_and_restored() {
+        let mut g = CursorGuard::freeze().unwrap();
+        g.hide().unwrap();
+        let kept = g.keep_hidden();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let hidden = !(REAL_OS.visible)();
+        drop(g);
+        assert!(allow_background_hide(), "simbol privat CGS tidak tersedia");
+        assert!(kept && hidden, "hide latar tidak berpengaruh");
+        assert!((REAL_OS.visible)(), "Drop harus menampilkan kursor lagi");
     }
 
     #[test]

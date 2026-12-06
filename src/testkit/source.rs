@@ -43,6 +43,7 @@ struct State {
     modes: Vec<CaptureMode>,
     reject_suppress: bool,
     reject_park: bool,
+    reject_release: bool,
     down_before_ack: Option<crate::lease::Control>,
     inputs_at_switch: Option<crate::lease::Control>,
     suppress_started_at: Option<Instant>,
@@ -53,6 +54,8 @@ struct State {
     releases: Vec<Release>,
     ignored_releases: Vec<Release>,
     warps: Vec<(i32, i32)>,
+    parks: Vec<(i32, i32)>,
+    hide_cursor: Vec<bool>,
     any_held: bool,
     chords: Vec<Chord>,
     watchdogs: Vec<Option<Duration>>,
@@ -137,6 +140,7 @@ impl ScriptedSource {
                 modes: Vec::new(),
                 reject_suppress: false,
                 reject_park: false,
+                reject_release: false,
                 down_before_ack: None,
                 inputs_at_switch: None,
                 suppress_started_at: None,
@@ -147,6 +151,8 @@ impl ScriptedSource {
                 releases: Vec::new(),
                 ignored_releases: Vec::new(),
                 warps: Vec::new(),
+                parks: Vec::new(),
+                hide_cursor: Vec::new(),
                 any_held: false,
                 chords: Vec::new(),
                 watchdogs: Vec::new(),
@@ -268,6 +274,9 @@ impl CaptureControl for Control {
 
     fn release(&self, activation: Option<u64>, at: Option<(i32, i32)>) -> io::Result<()> {
         let mut s = lock(&self.shared);
+        if s.reject_release {
+            return Err(io::Error::other("release failed"));
+        }
         if let Some(a) = activation {
             if s.current_activation != Some(a) {
                 s.ignored_releases.push((activation, at));
@@ -288,12 +297,18 @@ impl CaptureControl for Control {
         Ok(())
     }
 
-    fn park_cursor(&self, _x: i32, _y: i32) -> io::Result<()> {
-        if lock(&self.shared).reject_park {
+    fn park_cursor(&self, x: i32, y: i32) -> io::Result<()> {
+        let mut s = lock(&self.shared);
+        if s.reject_park {
             Err(io::Error::other("park failed"))
         } else {
+            s.parks.push((x, y));
             Ok(())
         }
+    }
+
+    fn set_hide_cursor(&self, on: bool) {
+        lock(&self.shared).hide_cursor.push(on);
     }
 
     fn any_held(&self) -> io::Result<bool> {
@@ -385,6 +400,11 @@ impl SourceHandle {
         lock(&self.shared).reject_park = reject;
     }
 
+    /// `release` gagal tanpa mengubah mode (input lokal tetap tertahan).
+    pub fn reject_release(&self, reject: bool) {
+        lock(&self.shared).reject_release = reject;
+    }
+
     pub fn start_count(&self) -> u32 {
         lock(&self.shared).starts
     }
@@ -422,6 +442,16 @@ impl SourceHandle {
 
     pub fn warps(&self) -> Vec<(i32, i32)> {
         lock(&self.shared).warps.clone()
+    }
+
+    /// Argumen `park_cursor` yang berhasil.
+    pub fn parks(&self) -> Vec<(i32, i32)> {
+        lock(&self.shared).parks.clone()
+    }
+
+    /// Riwayat panggilan `set_hide_cursor`.
+    pub fn hide_cursor_calls(&self) -> Vec<bool> {
+        lock(&self.shared).hide_cursor.clone()
     }
 
     /// Aktivasi yang sedang berlaku (terakhir terkirim dan belum dilepas).
@@ -672,5 +702,16 @@ mod tests {
         ctl.set_watchdog(Some(Duration::from_secs(20))).unwrap();
         ctl.set_watchdog(None).unwrap();
         assert_eq!(h.watchdogs(), [Some(Duration::from_secs(20)), None]);
+        ctl.park_cursor(3, 4).unwrap();
+        h.reject_park(true);
+        assert!(ctl.park_cursor(5, 6).is_err());
+        assert_eq!(h.parks(), [(3, 4)]);
+        h.reject_release(true);
+        assert!(ctl.release(None, None).is_err());
+        h.reject_release(false);
+        ctl.release(None, None).unwrap();
+        ctl.set_hide_cursor(true);
+        ctl.set_hide_cursor(false);
+        assert_eq!(h.hide_cursor_calls(), [true, false]);
     }
 }

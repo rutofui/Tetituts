@@ -81,6 +81,9 @@ pub struct PeerParams {
     pub swap_ctrl_cmd: bool,
     /// Izin Broadcast terpisah untuk tujuan ini.
     pub broadcast_approved: bool,
+    /// Peer ini anggota pointer bersama (`Caps::SHARED_POINTER` + izin kendali
+    /// dua arah). `false` = perilaku lama.
+    pub shared: bool,
 }
 
 /// Hasil lease untuk satu `req`, dari `ControllerLease` di engine.
@@ -126,6 +129,24 @@ pub enum RouterIn {
         mode: Mode,
     },
     BroadcastStop,
+    /// Pointer bersama: teruskan input lokal ke `peer` (pemegang pointer) lewat
+    /// lease `Follow`. Diam (tanpa `Unavailable`) bila tidak dapat dilakukan.
+    Follow {
+        peer: DeviceId,
+    },
+    /// Pointer bersama: pengikut baru saja menggerakkan kursor layar ini ke
+    /// (`x`, `y`) OS dengan delta kawat (`dx`, `dy`). Hanya untuk deteksi tepi
+    /// saat `Local`; tidak pernah diteruskan. Lintas dinilai dari delta kawat
+    /// dan hanya ke peer `shared`; delta nol (`MoveTo` masuk) = penempatan saja.
+    Injected {
+        x: i32,
+        y: i32,
+        dx: i32,
+        dy: i32,
+    },
+    /// `true` = setelan pengendali mati: lintas tepi, fokus manual, dan
+    /// Broadcast hanya ke peer `shared`.
+    SharedOnly(bool),
 }
 
 /// Aksi yang tidak dapat dilakukan, untuk `RouterOut::Unavailable`.
@@ -345,6 +366,8 @@ enum Action {
     Focus {
         to: DeviceId,
         cursor: Pt,
+        /// Lease `Follow`: masuk tanpa penempatan kursor.
+        follow: bool,
     },
     Broadcast {
         members: Vec<(DeviceId, u16)>,
@@ -369,6 +392,8 @@ enum Phase {
         edge: Option<DirectedEdge>,
         /// `Granted` sudah tiba tetapi ditunda karena ada yang tertahan.
         granted: bool,
+        /// Lease ini `Follow` (lihat `Action::Focus`).
+        follow: bool,
     },
 }
 
@@ -385,6 +410,9 @@ struct Remote {
     /// kontrol asli -> kontrol yang dikirim (setelah tukar Ctrl/Cmd), untuk
     /// Down yang benar-benar terkirim ke peer ini.
     sent: BTreeMap<Control, Control>,
+    /// Pointer bersama: kursor milik pemegang. `Motion` diteruskan mentah,
+    /// tanpa kursor virtual, jepit, atau lintas tepi.
+    follow: bool,
 }
 
 enum MemberState {
@@ -431,6 +459,8 @@ pub struct Router {
     self_hex: String,
     method: Method,
     drag_exception: bool,
+    /// Lihat `RouterIn::SharedOnly`.
+    shared_only: bool,
     peers: BTreeMap<DeviceId, PeerParams>,
     local_monitors: Vec<MonitorInfo>,
     peer_monitors: BTreeMap<DeviceId, Vec<MonitorInfo>>,
@@ -572,6 +602,7 @@ impl Router {
             self_hex: hexid::encode(&self_id),
             method,
             drag_exception: false,
+            shared_only: false,
             peers: BTreeMap::new(),
             local_monitors: Vec::new(),
             peer_monitors: BTreeMap::new(),
@@ -599,6 +630,30 @@ impl Router {
     /// Fokus terakhir yang dilaporkan (`FocusChanged`).
     pub fn focus(&self) -> FocusView {
         self.focus.clone()
+    }
+
+    /// Router diam di `Local` (bukan `Switching`, `Remote`, atau `Broadcast`).
+    pub(crate) fn is_local(&self) -> bool {
+        matches!(self.state, State::Local)
+    }
+
+    /// Peer yang sedang dikendalikan (`Remote`) atau yang dituju perpindahan
+    /// fokus (`Switching`). Pointer bersama: pengikut yang diminta menerima
+    /// pointer dari peer itu mengalah (`RouterIn::Focus(Local)`) dulu.
+    pub(crate) fn heading(&self) -> Option<DeviceId> {
+        match &self.state {
+            State::Remote(r) => Some(r.peer),
+            State::Switching(sw) => match &sw.phase {
+                Phase::Free(Action::Focus { to, .. })
+                | Phase::Ending {
+                    action: Action::Focus { to, .. },
+                    ..
+                }
+                | Phase::Granting { to, .. } => Some(*to),
+                _ => None,
+            },
+            State::Local | State::Broadcast(_) => None,
+        }
     }
 
     /// Mode capture yang diminta router terakhir (syarat H5 di engine).
@@ -688,6 +743,54 @@ impl Router {
                 },
                 &mut out,
             ),
+            RouterIn::Follow { peer } => self.on_follow(peer, now, held, &mut out),
+            RouterIn::Injected { x, y, dx, dy } => {
+                // Hanya pemegang yang diam (`Local` + `Observe`) yang menilai tepi.
+                // `visible_held` tidak disentuh: ini bukan input fisik lokal.
+                if self.is_local() && self.capture == CaptureMode::Observe {
+                    // Posisi lama bisa basi (kursor fisik host ini sebelum
+                    // pointer tiba): lintas dinilai dari delta kawat saja,
+                    // bukan dari lompatan posisi.
+                    self.last_pos = Some((x, y));
+                    if (dx, dy) == (0, 0) {
+                        // `MoveTo` masuk (pointer baru diserahkan ke sini):
+                        // penempatan saja, bukan dorongan. Seperti kembali
+                        // lokal, tepi baru aktif lagi setelah ditinggalkan.
+                        self.motion_acc = (0, 0);
+                        self.armed = !self.at_any_edge();
+                    } else {
+                        self.motion_acc.0 = self.motion_acc.0.saturating_add(i64::from(dx));
+                        self.motion_acc.1 = self.motion_acc.1.saturating_add(i64::from(dy));
+                        // Dorongan pengikut hanya menyeberang ke peer BERSAMA:
+                        // lintas ke peer klasik mengeluarkan semua pengikut
+                        // tanpa jalan menarik pointer kembali.
+                        let shared_only = std::mem::replace(&mut self.shared_only, true);
+                        self.on_pointer(x, y, now, held, &mut out);
+                        self.shared_only = shared_only;
+                    }
+                }
+            }
+            RouterIn::SharedOnly(on) if on == self.shared_only => {}
+            RouterIn::SharedOnly(on) => {
+                self.shared_only = on;
+                // Sesi ke peer yang tak lagi boleh dituju tidak dibiarkan hidup.
+                let keep = match &self.state {
+                    State::Local => true,
+                    State::Remote(r) => self.reachable(&r.peer),
+                    State::Switching(_) | State::Broadcast(_) => false,
+                };
+                if on && !keep {
+                    self.go_local(
+                        Leave {
+                            lease_alive: true,
+                            source_alive: true,
+                            at: None,
+                        },
+                        &mut out,
+                    );
+                }
+                self.apply_barriers(false, &mut out);
+            }
         }
         self.poll(now, held, &mut out);
         self.finish(now);
@@ -746,6 +849,13 @@ impl Router {
     fn blocked_visible(&self, held: &dyn HeldProbe) -> bool {
         let tracked: Vec<Control> = self.visible_held.iter().copied().collect();
         self.blocked(&tracked, held)
+    }
+
+    /// Peer online yang boleh dituju (lihat `RouterIn::SharedOnly`).
+    fn reachable(&self, peer: &DeviceId) -> bool {
+        self.peers
+            .get(peer)
+            .is_some_and(|p| p.shared || !self.shared_only)
     }
 
     // ------------------------------------------------------------ geometry
@@ -868,7 +978,7 @@ impl Router {
                 at: (to_i32(x)?, to_i32(y)?),
             });
         }
-        if !self.peers.contains_key(&e.dst_dev)
+        if !self.reachable(&e.dst_dev)
             || self
                 .monitor_index(&e.dst_dev, &e.edge.destination().monitor)
                 .is_none()
@@ -894,7 +1004,7 @@ impl Router {
                 continue;
             }
             let usable = e.dst_dev == self.self_id
-                || (self.peers.contains_key(&e.dst_dev)
+                || (self.reachable(&e.dst_dev)
                     && self
                         .monitor_index(&e.dst_dev, &e.edge.destination().monitor)
                         .is_some());
@@ -975,7 +1085,8 @@ impl Router {
             self.cancel_departed_edge(at, out);
         }
         let remote = match &self.state {
-            State::Remote(r) => Some((r.peer, r.cursor)),
+            // `follow`: kursor milik pemegang, tidak ada yang dijepit di sini.
+            State::Remote(r) if !r.follow => Some((r.peer, r.cursor)),
             _ => None,
         };
         if let Some((peer, cursor)) = remote {
@@ -1216,7 +1327,7 @@ impl Router {
         }
         let edge = e.edge.clone();
         self.home = Some((x, y));
-        self.state = self.launch_focus(to, cursor, Some(edge), now, out);
+        self.state = self.launch_focus(to, cursor, Some(edge), false, now, out);
     }
 
     fn on_input(
@@ -1253,7 +1364,12 @@ impl Router {
                     );
                 }
                 Some(Crossing::Peer { to, cursor }) => {
-                    self.state = self.begin_a_to_b(r, Action::Focus { to, cursor }, now, held, out);
+                    let action = Action::Focus {
+                        to,
+                        cursor,
+                        follow: false,
+                    };
+                    self.state = self.begin_a_to_b(r, action, now, held, out);
                 }
             },
             State::Broadcast(mut b) => {
@@ -1325,6 +1441,13 @@ impl Router {
                 None
             }
             Input::Scroll { .. } => {
+                out.push(RouterOut::Send {
+                    peer: r.peer,
+                    input,
+                });
+                None
+            }
+            Input::Motion { .. } if r.follow => {
                 out.push(RouterOut::Send {
                     peer: r.peer,
                     input,
@@ -1540,6 +1663,7 @@ impl Router {
         to: DeviceId,
         cursor: Pt,
         edge: Option<DirectedEdge>,
+        follow: bool,
         now: Instant,
         out: &mut Vec<RouterOut>,
     ) -> State {
@@ -1550,7 +1674,11 @@ impl Router {
         out.push(RouterOut::RequestLease {
             peer: to,
             req,
-            purpose: LeasePurpose::Focus,
+            purpose: if follow {
+                LeasePurpose::Follow
+            } else {
+                LeasePurpose::Focus
+            },
         });
         State::Switching(Switching {
             phase: Phase::Granting {
@@ -1559,6 +1687,7 @@ impl Router {
                 req,
                 edge,
                 granted: false,
+                follow,
             },
             deadline: add(now, params.grant_timeout),
         })
@@ -1619,17 +1748,20 @@ impl Router {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn enter_remote(
         &mut self,
         to: DeviceId,
         cursor: Pt,
         req: u64,
         park_at: Option<(i32, i32)>,
+        follow: bool,
         now: Instant,
         out: &mut Vec<RouterOut>,
     ) -> State {
         let surfaces = self.peer_surfaces(to);
-        if surfaces.is_empty() {
+        // `follow` tidak menempatkan kursor, jadi tidak butuh monitor tujuan.
+        if !follow && surfaces.is_empty() {
             out.push(RouterOut::EndLease { peer: to, req });
             return self.fail_switch(out);
         }
@@ -1642,7 +1774,7 @@ impl Router {
         }
         self.set_focus(FocusView::Peer(to), out);
         self.motion_acc = (0, 0);
-        if self.peers.get(&to).is_none_or(|p| p.pointer_absolute) {
+        if !follow && self.peers.get(&to).is_none_or(|p| p.pointer_absolute) {
             if let Some(s) = surfaces.iter().find(|s| contains(&s.rect, cursor)) {
                 let (x, y) = norm_in(&s.rect, cursor);
                 out.push(RouterOut::SendEntry {
@@ -1661,6 +1793,9 @@ impl Router {
             cursor,
             entered_at: now,
             sent: BTreeMap::new(),
+            // Masuk `Focus` ke peer bersama: sesudah `MoveTo` masuk, kursor
+            // milik pemegang dan gerakan berikutnya mentah.
+            follow: follow || self.peers.get(&to).is_some_and(|p| p.shared),
         })
     }
 
@@ -1690,15 +1825,19 @@ impl Router {
                 if self.capture == CaptureMode::Observe && self.blocked_visible(held) {
                     if now >= deadline {
                         let unavailable = match &action {
+                            // `Follow` gagal diam-diam: pengendali mencoba lagi.
+                            Action::Focus { follow: true, .. } => None,
                             Action::Focus { to, .. } => {
-                                UnavailableAction::Focus(FocusTarget::Peer(*to))
+                                Some(UnavailableAction::Focus(FocusTarget::Peer(*to)))
                             }
-                            Action::Broadcast { .. } => UnavailableAction::Broadcast,
+                            Action::Broadcast { .. } => Some(UnavailableAction::Broadcast),
                         };
-                        out.push(RouterOut::Unavailable {
-                            action: unavailable,
-                            reason: UnavailableReason::Held,
-                        });
+                        if let Some(action) = unavailable {
+                            out.push(RouterOut::Unavailable {
+                                action,
+                                reason: UnavailableReason::Held,
+                            });
+                        }
                         return self.fail_switch(out);
                     }
                     return State::Switching(Switching {
@@ -1707,7 +1846,9 @@ impl Router {
                     });
                 }
                 match action {
-                    Action::Focus { to, cursor } => self.launch_focus(to, cursor, None, now, out),
+                    Action::Focus { to, cursor, follow } => {
+                        self.launch_focus(to, cursor, None, follow, now, out)
+                    }
                     Action::Broadcast { members, mode } => {
                         self.launch_broadcast(members, mode, now, out)
                     }
@@ -1737,10 +1878,12 @@ impl Router {
                 req,
                 edge,
                 granted,
+                follow,
             } => {
                 if granted {
                     if !self.blocked_visible(held) {
-                        return self.enter_remote(to, cursor, req, edge.and(self.home), now, out);
+                        let park_at = edge.and(self.home);
+                        return self.enter_remote(to, cursor, req, park_at, follow, now, out);
                     }
                     if now >= deadline {
                         // Lease sudah ada di tujuan: akhiri, jangan `Suppress`.
@@ -1758,6 +1901,7 @@ impl Router {
                         req,
                         edge,
                         granted,
+                        follow,
                     },
                     deadline,
                 })
@@ -1786,6 +1930,7 @@ impl Router {
                         req: r,
                         edge,
                         granted,
+                        follow,
                     } if to == peer && r == req => {
                         self.state = match event {
                             LeaseEvent::Granted => {
@@ -1800,6 +1945,7 @@ impl Router {
                                             req,
                                             edge,
                                             granted: true,
+                                            follow,
                                         },
                                         deadline,
                                     })
@@ -1811,6 +1957,7 @@ impl Router {
                                             req,
                                             edge,
                                             granted,
+                                            follow,
                                         },
                                         deadline,
                                     })
@@ -1820,6 +1967,7 @@ impl Router {
                                         cursor,
                                         req,
                                         edge.and(self.home),
+                                        follow,
                                         now,
                                         out,
                                     )
@@ -2050,6 +2198,11 @@ impl Router {
             out.push(unavailable(UnavailableReason::PeerOffline));
             return;
         };
+        // Pengendali mati: ke peer non-bersama sama seperti tanpa sumber.
+        if !self.reachable(&to) {
+            out.push(unavailable(UnavailableReason::NoSource));
+            return;
+        }
         let surfaces = self.peer_surfaces(to);
         let primary = self
             .peer_monitors
@@ -2067,20 +2220,70 @@ impl Router {
             surface.rect.x + surface.rect.width / 2,
             surface.rect.y + surface.rect.height / 2,
         );
+        let action = Action::Focus {
+            to,
+            cursor,
+            follow: false,
+        };
+        self.start_focus(action, params.grant_timeout, now, held, out);
+    }
+
+    /// Dari `Local`: tunggu tidak ada yang tertahan lalu minta lease; dari
+    /// `Remote`: lewat A -> B.
+    fn start_focus(
+        &mut self,
+        action: Action,
+        grant_timeout: Duration,
+        now: Instant,
+        held: &dyn HeldProbe,
+        out: &mut Vec<RouterOut>,
+    ) {
         match self.take() {
             State::Remote(r) => {
-                self.state = self.begin_a_to_b(r, Action::Focus { to, cursor }, now, held, out);
+                self.state = self.begin_a_to_b(r, action, now, held, out);
             }
             _ => {
                 if self.home.is_none() {
                     self.home = self.last_pos;
                 }
                 self.state = State::Switching(Switching {
-                    phase: Phase::Free(Action::Focus { to, cursor }),
-                    deadline: add(now, params.grant_timeout),
+                    phase: Phase::Free(action),
+                    deadline: add(now, grant_timeout),
                 });
             }
         }
+    }
+
+    /// `RouterIn::Follow`: seperti fokus manual tetapi lease `Follow`, tanpa
+    /// penempatan kursor, dan tanpa `Unavailable` bila tidak dapat dilakukan
+    /// (pengendali mencoba lagi sendiri).
+    fn on_follow(
+        &mut self,
+        to: DeviceId,
+        now: Instant,
+        held: &dyn HeldProbe,
+        out: &mut Vec<RouterOut>,
+    ) {
+        match &self.state {
+            State::Local => {}
+            State::Remote(r) if r.peer != to => {}
+            State::Remote(_) | State::Switching(_) | State::Broadcast(_) => return,
+        }
+        if self.method == Method::None
+            || (self.method == Method::Barriers && self.activation.is_none())
+        {
+            return;
+        }
+        let Some(params) = self.peers.get(&to).copied().filter(|p| p.shared) else {
+            return;
+        };
+        // Kursor virtual tidak dipakai pada `follow`.
+        let action = Action::Focus {
+            to,
+            cursor: (0, 0),
+            follow: true,
+        };
+        self.start_focus(action, params.grant_timeout, now, held, out);
     }
 
     // --------------------------------------------------------------- barrier
@@ -2148,11 +2351,15 @@ impl Router {
         self.last_pos = Some((x, y));
         if self.blocked_visible(held) {
             self.state = State::Switching(Switching {
-                phase: Phase::Free(Action::Focus { to, cursor }),
+                phase: Phase::Free(Action::Focus {
+                    to,
+                    cursor,
+                    follow: false,
+                }),
                 deadline: add(now, params.grant_timeout),
             });
         } else {
-            self.state = self.launch_focus(to, cursor, None, now, out);
+            self.state = self.launch_focus(to, cursor, None, false, now, out);
         }
     }
 
@@ -2204,7 +2411,7 @@ impl Router {
         let mut seen = BTreeSet::new();
         let members: Vec<(DeviceId, u16)> = members
             .into_iter()
-            .filter(|(p, _)| *p != self.self_id && self.peers.contains_key(p) && seen.insert(*p))
+            .filter(|(p, _)| *p != self.self_id && self.reachable(p) && seen.insert(*p))
             .collect();
         match self.take() {
             State::Broadcast(b) => {
@@ -2649,6 +2856,7 @@ mod tests {
             lease_lifetime: LIFETIME,
             swap_ctrl_cmd: false,
             broadcast_approved: true,
+            shared: false,
         }
     }
 
@@ -3192,5 +3400,501 @@ mod tests {
         // Gerak ke kiri melewati tepi 1920 kembali dari B(b0) ke Local(A).
         let out = rig.input(Input::Motion { dx: -50, dy: 0 });
         assert_eq!(rig.r.focus(), FocusView::Local, "{out:?}");
+    }
+
+    // ------------------------------------------------------ pointer bersama
+
+    fn shared_params(connection: u64) -> PeerParams {
+        PeerParams {
+            shared: true,
+            ..params(connection)
+        }
+    }
+
+    /// `Rig::observe()` dengan B dan C sebagai peer bersama.
+    fn shared_rig() -> Rig {
+        let mut rig = Rig::observe();
+        for (peer, connection) in [(B, 1), (C, 2)] {
+            rig.send(RouterIn::PeerOnline {
+                peer,
+                params: shared_params(connection),
+            });
+        }
+        rig.pointer(100 + 600, 50 + 300);
+        rig
+    }
+
+    /// Dari Local ke Remote{follow}(peer) lewat `Follow`; mengembalikan `req`.
+    fn follow(rig: &mut Rig, peer: DeviceId) -> u64 {
+        let out = rig.send(RouterIn::Follow { peer });
+        let req = requests(&out);
+        assert_eq!(req.len(), 1, "{out:?}");
+        assert_eq!((req[0].0, req[0].2), (peer, LeasePurpose::Follow));
+        rig.lease(peer, req[0].1, LeaseEvent::Granted);
+        req[0].1
+    }
+
+    #[test]
+    fn follow_from_local_waits_for_held_then_enters_without_entry_or_warp() {
+        let mut rig = shared_rig();
+        rig.held.set_held(true);
+        assert!(rig.send(RouterIn::Follow { peer: B }).is_empty());
+        assert!(!rig.r.is_local());
+        rig.held.set_held(false);
+        rig.now += HELD_POLL;
+        let out = rig.r.tick(rig.now, &rig.held);
+        let req = requests(&out);
+        assert_eq!(req.len(), 1, "{out:?}");
+        assert_eq!((req[0].0, req[0].2), (B, LeasePurpose::Follow));
+        assert_eq!(rig.r.capture_mode(), CaptureMode::Observe);
+
+        let out = rig.lease(B, req[0].1, LeaseEvent::Granted);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    RouterOut::SetCapture(CaptureMode::Suppress),
+                    RouterOut::FocusChanged(FocusView::Peer(B)),
+                ]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(rig.r.capture_mode(), CaptureMode::Suppress);
+        assert!(!rig.r.is_local());
+    }
+
+    #[test]
+    fn follow_enters_even_when_the_holder_has_no_placed_monitor() {
+        let mut rig = shared_rig();
+        rig.send(RouterIn::LayoutApplied {
+            geometry: Geometry::new(vec![mon(A, "a0", 0, 0, 1920, 1080)]).unwrap(),
+            local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+            peer_monitors: BTreeMap::new(),
+        });
+        follow(&mut rig, B);
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+        assert_eq!(
+            sends(&rig.input(Input::Motion { dx: 4, dy: -2 })),
+            [(B, Input::Motion { dx: 4, dy: -2 })]
+        );
+    }
+
+    #[test]
+    fn follow_failures_return_local_silently() {
+        // Tuts tertahan sampai tenggat: tanpa `Unavailable`.
+        let mut rig = shared_rig();
+        rig.held.set_held(true);
+        rig.send(RouterIn::Follow { peer: B });
+        rig.now += GRANT;
+        assert!(rig.r.tick(rig.now, &rig.held).is_empty());
+        assert!(rig.r.is_local());
+
+        // Grant tak pernah datang, lalu ditolak.
+        let mut rig = shared_rig();
+        let req = requests(&rig.send(RouterIn::Follow { peer: B }))[0].1;
+        rig.now += GRANT;
+        assert!(rig.r.tick(rig.now, &rig.held).is_empty());
+        assert!(rig.r.is_local());
+        let late = rig.lease(B, req, LeaseEvent::Granted);
+        assert_eq!(ends(&late), [(B, req)]);
+        assert!(captures(&late).is_empty());
+        let req = requests(&rig.send(RouterIn::Follow { peer: B }))[0].1;
+        assert!(rig
+            .lease(B, req, LeaseEvent::Denied(DenyReason::Busy))
+            .is_empty());
+        assert!(rig.r.is_local());
+        assert_eq!(rig.r.capture_mode(), CaptureMode::Observe);
+    }
+
+    #[test]
+    fn follow_forwards_raw_motion_without_virtual_cursor_or_crossing() {
+        let mut rig = shared_rig();
+        follow(&mut rig, B);
+        // Jauh melewati tepi virtual mana pun (ke C di kanan, ke A di kiri).
+        for (dx, dy) in [(9000, -3), (9000, 0), (-30000, 5000), (0, 0)] {
+            assert_eq!(
+                sends(&rig.input(Input::Motion { dx, dy })),
+                [(B, Input::Motion { dx, dy })]
+            );
+        }
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+        assert_eq!(
+            sends(&rig.input(Input::Scroll { dx: 0, dy: 120 })),
+            [(B, Input::Scroll { dx: 0, dy: 120 })]
+        );
+    }
+
+    #[test]
+    fn follow_forwards_keys_with_swap_and_chord_releases_them() {
+        let mut rig = shared_rig();
+        rig.send(RouterIn::PeerOnline {
+            peer: B,
+            params: PeerParams {
+                swap_ctrl_cmd: true,
+                ..shared_params(1)
+            },
+        });
+        let req = follow(&mut rig, B);
+        assert_eq!(
+            sends(&rig.input(Input::Down(Control::Key(0xE0)))),
+            [(B, Input::Down(Control::Key(0xE3)))]
+        );
+        assert_eq!(
+            sends(&rig.input(Input::Down(KEY_A))),
+            [(B, Input::Down(KEY_A))]
+        );
+        assert_eq!(sends(&rig.input(Input::Up(KEY_A))), [(B, Input::Up(KEY_A))]);
+        let out = rig.send(RouterIn::Captured(Captured::Chord(
+            ChordAction::ReturnLocal,
+        )));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    RouterOut::Send {
+                        peer: B,
+                        input: Input::Up(Control::Key(0xE3)),
+                    },
+                    RouterOut::EndLease { peer: B, req: ended },
+                    RouterOut::Release {
+                        activation: None,
+                        at: Some((700, 350)),
+                    },
+                    RouterOut::FocusChanged(FocusView::Local),
+                ] if *ended == req
+            ),
+            "{out:?}"
+        );
+        assert!(rig.r.is_local());
+    }
+
+    #[test]
+    fn follow_from_another_remote_goes_a_to_b_and_ends_in_a_follow_lease() {
+        let mut rig = shared_rig();
+        let req_b = follow(&mut rig, B);
+        rig.input(Input::Down(KEY_A));
+        let out = rig.send(RouterIn::Follow { peer: C });
+        assert_eq!(sends(&out), [(B, Input::Up(KEY_A))]);
+        assert_eq!(ends(&out), [(B, req_b)]);
+        assert!(requests(&out).is_empty());
+        // Selama jeda A -> B gerakan tidak ke mana-mana.
+        assert!(rig.input(Input::Motion { dx: 5, dy: 5 }).is_empty());
+        let out = rig.lease(B, req_b, LeaseEvent::Ended(EndReason::Released));
+        let req = requests(&out);
+        assert_eq!((req[0].0, req[0].2), (C, LeasePurpose::Follow));
+        let out = rig.lease(C, req[0].1, LeaseEvent::Granted);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [RouterOut::FocusChanged(FocusView::Peer(C))]
+            ),
+            "{out:?}"
+        );
+        assert_eq!(
+            sends(&rig.input(Input::Motion { dx: 7, dy: 1 })),
+            [(C, Input::Motion { dx: 7, dy: 1 })]
+        );
+    }
+
+    #[test]
+    fn follow_is_a_silent_no_op_when_it_cannot_apply() {
+        // Sedang Switching (menunggu grant).
+        let mut rig = shared_rig();
+        let req = requests(&rig.send(RouterIn::Follow { peer: B }))[0].1;
+        assert!(rig.send(RouterIn::Follow { peer: C }).is_empty());
+        assert!(rig.send(RouterIn::Follow { peer: B }).is_empty());
+        // Sudah mengikuti peer itu.
+        rig.lease(B, req, LeaseEvent::Granted);
+        assert!(rig.send(RouterIn::Follow { peer: B }).is_empty());
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+
+        // Broadcast.
+        let mut rig = shared_rig();
+        let out = rig.send(RouterIn::BroadcastStart {
+            members: vec![(B, 0)],
+            mode: Mode::Both,
+        });
+        assert_eq!(requests(&out).len(), 1);
+        assert!(rig.send(RouterIn::Follow { peer: C }).is_empty());
+
+        // Peer non-bersama, offline, atau diri sendiri.
+        let mut rig = Rig::observe();
+        assert!(rig.send(RouterIn::Follow { peer: B }).is_empty());
+        assert!(rig.send(RouterIn::Follow { peer: [9; 32] }).is_empty());
+        assert!(rig.send(RouterIn::Follow { peer: A }).is_empty());
+        assert!(rig.r.is_local());
+    }
+
+    #[test]
+    fn follow_lease_loss_returns_local_with_release_only() {
+        for event in [
+            LeaseEvent::Ended(EndReason::Released),
+            LeaseEvent::Denied(DenyReason::Busy),
+            LeaseEvent::Expired,
+        ] {
+            let mut rig = shared_rig();
+            let req = follow(&mut rig, B);
+            rig.input(Input::Down(KEY_A));
+            let out = rig.lease(B, req, event);
+            assert!(
+                matches!(
+                    out.as_slice(),
+                    [
+                        RouterOut::Release {
+                            activation: None,
+                            at: Some((700, 350)),
+                        },
+                        RouterOut::FocusChanged(FocusView::Local),
+                    ]
+                ),
+                "{event:?}: {out:?}"
+            );
+            assert!(rig.r.is_local());
+        }
+        let mut rig = shared_rig();
+        follow(&mut rig, B);
+        let out = rig.send(RouterIn::PeerOffline { peer: B });
+        assert_eq!(releases(&out).len(), 1);
+        assert!(ends(&out).is_empty() && rig.r.is_local());
+    }
+
+    #[test]
+    fn layout_change_does_not_disturb_a_follow_remote() {
+        let mut rig = shared_rig();
+        follow(&mut rig, B);
+        // Monitor B hilang dari tata letak: Remote klasik akan kembali lokal.
+        let out = rig.send(RouterIn::LayoutApplied {
+            geometry: Geometry::new(vec![mon(A, "a0", 0, 0, 1920, 1080)]).unwrap(),
+            local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+            peer_monitors: BTreeMap::new(),
+        });
+        assert!(out.is_empty(), "{out:?}");
+        assert!(rig.send(three_in_a_row()).is_empty());
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+    }
+
+    #[test]
+    fn edge_entry_toward_a_shared_peer_sends_entry_then_raw_motion() {
+        let mut rig = shared_rig();
+        let out = rig.push_right(500);
+        let req = requests(&out);
+        assert_eq!((req[0].0, req[0].2), (B, LeasePurpose::Focus));
+        let out = rig.lease(B, req[0].1, LeaseEvent::Granted);
+        assert!(
+            matches!(
+                out.as_slice(),
+                [
+                    RouterOut::SetCapture(CaptureMode::Suppress),
+                    RouterOut::WarpLocal { x: 2019, y: 550 },
+                    RouterOut::FocusChanged(FocusView::Peer(B)),
+                    RouterOut::SendEntry {
+                        peer: B,
+                        input: Input::MoveTo {
+                            monitor: 0,
+                            x: 0,
+                            ..
+                        },
+                    },
+                ]
+            ),
+            "{out:?}"
+        );
+        // Ke kiri melewati tepi masuk: Remote klasik akan kembali lokal.
+        for (dx, dy) in [(-50, 0), (5000, 7)] {
+            assert_eq!(
+                sends(&rig.input(Input::Motion { dx, dy })),
+                [(B, Input::Motion { dx, dy })]
+            );
+        }
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+        // Tata letak menyusut: tidak ada jepit/MoveTo.
+        assert!(rig.send(three_in_a_row()).is_empty());
+    }
+
+    #[test]
+    fn injected_at_an_edge_with_outward_delta_requests_a_focus_lease() {
+        let mut rig = shared_rig();
+        // Belum di tepi: tidak melintas.
+        let at_edge = |dx| RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx,
+            dy: 0,
+        };
+        let near = RouterIn::Injected {
+            x: 100 + 1918,
+            y: 50 + 500,
+            dx: 40,
+            dy: 0,
+        };
+        assert!(rig.send(near).is_empty());
+        let out = rig.send(at_edge(5));
+        let req = requests(&out);
+        assert_eq!(req.len(), 1, "{out:?}");
+        assert_eq!((req[0].0, req[0].2), (B, LeasePurpose::Focus));
+        assert!(sends(&out).is_empty());
+
+        // Switching: diabaikan (kursor tidak dianggap meninggalkan tepi).
+        let away = RouterIn::Injected {
+            x: 100 + 900,
+            y: 50 + 500,
+            dx: -900,
+            dy: 0,
+        };
+        assert!(rig.send(away).is_empty());
+        assert!(!rig.r.is_local());
+        let out = rig.lease(B, req[0].1, LeaseEvent::Granted);
+        assert_eq!(focus_changes(&out), [FocusView::Peer(B)]);
+        // Remote: diabaikan, tidak pernah diteruskan.
+        assert!(rig.send(at_edge(5)).is_empty());
+        assert_eq!(rig.r.focus(), FocusView::Peer(B));
+    }
+
+    #[test]
+    fn injected_entry_move_to_is_placement_only_and_never_bounces_back() {
+        // Host ini mengikuti B. B menyerahkan pointer ke sini: host mengalah
+        // (`Focus(Local)`), dan mouse-nya sendiri masih bergerak (`Pointer` di
+        // tengah layar mengaktifkan tepi) sebelum `MoveTo` masuk tiba di tepi kanan.
+        let mut rig = shared_rig();
+        follow(&mut rig, B);
+        rig.send(RouterIn::Focus(FocusTarget::Local));
+        assert!(rig.r.is_local());
+        rig.pointer(100 + 600, 50 + 300);
+        let at_edge = |dx| RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx,
+            dy: 0,
+        };
+        let out = rig.send(at_edge(0));
+        assert!(out.is_empty(), "{out:?}");
+        assert!(rig.r.is_local());
+        // Seperti setelah kembali lokal: tepi baru aktif lagi setelah kursor
+        // meninggalkannya.
+        assert!(rig.send(at_edge(5)).is_empty());
+        let inward = RouterIn::Injected {
+            x: 100 + 1900,
+            y: 50 + 500,
+            dx: -19,
+            dy: 0,
+        };
+        assert!(rig.send(inward).is_empty());
+        assert_eq!(requests(&rig.send(at_edge(19))).len(), 1);
+    }
+
+    #[test]
+    fn injected_crossing_uses_the_wire_delta_not_a_stale_position() {
+        // `Local`, tepi aktif, posisi terakhir = kursor fisik lama di tengah
+        // layar. Gerakan suntikan SEPANJANG tepi: lompatan dari posisi basi itu
+        // bukan dorongan keluar.
+        let mut rig = shared_rig();
+        let along = RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx: 0,
+            dy: 5,
+        };
+        let out = rig.send(along);
+        assert!(out.is_empty(), "{out:?}");
+        // `MoveTo` masuk (delta nol) pada host yang sudah `Local`: sama.
+        let mut rig = shared_rig();
+        let entry = RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx: 0,
+            dy: 0,
+        };
+        let out = rig.send(entry);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(rig.r.is_local());
+    }
+
+    #[test]
+    fn injected_never_crosses_into_a_non_shared_peer() {
+        // B klasik di kanan, C bersama; `SharedOnly` mati (host ini pengendali).
+        let mut rig = Rig::observe();
+        rig.send(RouterIn::PeerOnline {
+            peer: C,
+            params: shared_params(2),
+        });
+        rig.pointer(100 + 600, 50 + 300);
+        let push = RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx: 5,
+            dy: 0,
+        };
+        let out = rig.send(push);
+        assert!(out.is_empty(), "{out:?}");
+        assert!(rig.r.is_local());
+        // Mouse fisik host ini sendiri tetap menyeberang klasik ke B.
+        assert_eq!(requests(&rig.push_right(500))[0].0, B);
+    }
+
+    #[test]
+    fn injected_does_not_count_as_a_locally_held_control() {
+        let mut rig = shared_rig();
+        rig.held.set_held(true);
+        let push = RouterIn::Injected {
+            x: 100 + 1919,
+            y: 50 + 500,
+            dx: 5,
+            dy: 0,
+        };
+        // Tuts lokal tertahan tetap menghalangi lintas.
+        assert!(rig.send(push).is_empty());
+        assert!(rig.r.is_local());
+        assert!(rig.r.visible_held.is_empty());
+    }
+
+    #[test]
+    fn shared_only_blocks_non_shared_peers_and_allows_shared_ones() {
+        let mut rig = Rig::observe();
+        rig.send(RouterIn::PeerOnline {
+            peer: C,
+            params: shared_params(2),
+        });
+        assert!(rig.send(RouterIn::SharedOnly(true)).is_empty());
+        assert!(requests(&rig.push_right(500)).is_empty());
+        let out = rig.send(RouterIn::Focus(FocusTarget::Peer(B)));
+        assert!(
+            matches!(
+                out.as_slice(),
+                [RouterOut::Unavailable {
+                    action: UnavailableAction::Focus(FocusTarget::Peer(B)),
+                    reason: UnavailableReason::NoSource,
+                }]
+            ),
+            "{out:?}"
+        );
+        let out = rig.send(RouterIn::BroadcastStart {
+            members: vec![(B, 0)],
+            mode: Mode::Both,
+        });
+        assert!(requests(&out).is_empty(), "{out:?}");
+        assert!(rig.r.is_local());
+        // Peer bersama tetap dapat dituju: fokus manual ke C, lintas tepi ke B
+        // setelah B menjadi bersama.
+        let out = rig.send(RouterIn::Focus(FocusTarget::Peer(C)));
+        let req = requests(&out)[0];
+        assert_eq!((req.0, req.2), (C, LeasePurpose::Focus));
+        rig.lease(C, req.1, LeaseEvent::Denied(DenyReason::Busy));
+        rig.send(RouterIn::PeerOnline {
+            peer: B,
+            params: shared_params(1),
+        });
+        assert_eq!(requests(&rig.push_right(500))[0].0, B);
+
+        // Menyalakan `SharedOnly` saat Remote ke peer non-bersama: kembali lokal.
+        let mut rig = Rig::observe();
+        let req = rig.enter_b(500);
+        let out = rig.send(RouterIn::SharedOnly(true));
+        assert_eq!(ends(&out), [(B, req)]);
+        assert_eq!(releases(&out).len(), 1);
+        assert!(rig.r.is_local());
+        // Mematikannya lagi memulihkan perilaku lama.
+        rig.send(RouterIn::SharedOnly(false));
+        rig.pointer(100 + 500, 50 + 300);
+        assert_eq!(requests(&rig.push_right(500))[0].0, B);
     }
 }

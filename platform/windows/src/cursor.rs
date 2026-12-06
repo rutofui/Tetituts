@@ -193,7 +193,8 @@ impl Drop for CursorGuard {
 }
 
 /// Satu-satunya jalur pemulihan kursor sistem (`SPI_SETCURSORS`: muat ulang dari pengaturan
-/// pengguna). Idempoten dan aman dipanggil kapan saja. Dipanggil dari `Drop` penjaga,
+/// pengguna). Idempoten dan aman dipanggil kapan saja. Dipanggil dari `Drop` penjaga, `adapters()`
+/// (saat dirakit dan dari kait panik bila tersembunyi),
 /// `capture::Source::start` (pulih dari sesi sebelumnya yang mati saat `Suppress`: `SetSystemCursor`
 /// berlaku global dan tidak ikut hilang bersama proses) dan `capture::Control::shutdown`.
 /// Tidak dikerjakan: penangan Ctrl/console/`WM_ENDSESSION` (butuh `Win32_System_Console` yang tidak

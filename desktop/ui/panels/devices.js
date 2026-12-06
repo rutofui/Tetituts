@@ -25,6 +25,7 @@ const CAPS = {
   drag_source: "Drag from this device",
   drag_target: "Drop onto this device",
   layout_sync: "Layout sync",
+  shared_pointer: "Shared pointer",
 };
 const SOURCES = { lan: "LAN", tailscale: "Tailscale", ble: "Bluetooth" };
 const CLOSED = {
@@ -37,6 +38,10 @@ const WHY = { rejected: "rejected", failed: "failed", expired: "time expired", a
   target_window_closed: "select “Allow pairing” on the target device, then try again" };
 const HINT_CONTROLLER =
   "Turn on “Control other devices” in Settings to use your mouse and keyboard on another device.";
+
+// Pointer bersama: mouse dan keyboard sudah lintas perangkat tanpa peran pengendali.
+const HINT_CONTROLLER_SHARED =
+  "The shared pointer already works across devices. Turn on “Control other devices” in Settings to also take control from this list.";
 
 const allPerms = (v) => Object.fromEntries(PERMS.map(([k]) => [k, !!v?.[k]]));
 const allOpts = (o) => ({ auto_connect: !!o?.auto_connect, swap_ctrl_cmd: !!o?.swap_ctrl_cmd });
@@ -80,6 +85,9 @@ export function mount(root, ctx) {
   };
 
   const status = el("p", { class: "dev-status", role: "status", "aria-live": "polite" });
+  // Wilayah hidup: keyboard mengetik di perangkat pemegang pointer, jadi serah-terima diumumkan.
+  const pointerNote = el("p", { class: "dev-hint", "data-role": "pointer-note", role: "status", "aria-live": "polite" });
+  pointerNote.hidden = true;
   const permBanner = el("div", { class: "dev-hint dev-perm-banner", "data-role": "macos-perm-banner" });
   permBanner.hidden = true;
   const hint = el("div", { class: "dev-hint dev-controller" });
@@ -96,7 +104,7 @@ export function mount(root, ctx) {
   const winControls = el("div", { class: "dev-window-actions" });
   winEl.append(winControls, addresses.root);
   const dlgSlot = el("div", { "data-slot": "dialog" });
-  root.replaceChildren(head, status, permBanner, hint, winEl, grid, dlgSlot);
+  root.replaceChildren(head, status, pointerNote, permBanner, hint, winEl, grid, dlgSlot);
 
   // Pemberitahuan shell untuk galat terakhir; ditarik saat pesan berikutnya menggantikannya.
   let errNotice = 0;
@@ -153,8 +161,11 @@ export function mount(root, ctx) {
     if (!(await run(cmd, args, okText)) && !dead) { onFail?.(); render(); }
   }
 
+  // Pointer bersama (`AppState.pointer_on`): pengikut tidak "mengendalikan" pemegang;
+  // semua perangkat menyebut layar yang sama.
   function focusNote(p) {
     const f = state?.focus;
+    if (state?.pointer_on === p.id) return "Pointer is on this device";
     if (f?.mode === "remote" && f.peer === p.id) return "You are controlling this device";
     if (f?.mode === "broadcast" && (f.members ?? []).some((m) => m.peer === p.id)) return "Receiving broadcast";
     return "";
@@ -582,12 +593,20 @@ export function mount(root, ctx) {
       permBanner.replaceChildren();
     }
     hint.hidden = state?.me?.controller !== false;
-    hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
+    hintText.textContent = hint.hidden ? "" : state?.settings?.shared_pointer && (ctx.os ?? localOs()) !== "linux" ? HINT_CONTROLLER_SHARED : HINT_CONTROLLER;
     const f = state?.focus;
-    back.replaceChildren(...(f && f.mode !== "local"
-      ? [btn("focus-local", "Return to this computer", () => run("focus_set", { target: { type: "local" } }))]
-      : []));
     const peers = state?.peers ?? [];
+    // Tanpa `pointer_on` (mode pointer bersama mati atau belum ada pemegang): tidak tampil.
+    const on = state?.pointer_on;
+    const here = on && on === state?.me?.id;
+    pointerNote.hidden = !on;
+    const onText = !on ? "" : here ? "Pointer is on this computer"
+      : `Pointer is on ${peers.find((p) => p.id === on)?.name || "another device"}`;
+    // Hanya saat berubah: render ulang lain tidak boleh mengumumkannya lagi.
+    if (pointerNote.textContent !== onText) pointerNote.textContent = onText;
+    back.replaceChildren(...(f && f.mode !== "local"
+      ? [btn("focus-local", on && !here ? "Bring pointer here" : "Return to this computer", () => run("focus_set", { target: { type: "local" } }))]
+      : []));
     const open = new Set(Array.from(peersEl.querySelectorAll("[data-peer]"))
       .filter((row) => row.querySelector("details[open]")).map((row) => row.getAttribute("data-peer")));
     const header = el("h3", { id: "dev-h-peers", class: "dev-list-heading" }, "Paired devices");

@@ -205,6 +205,8 @@ pub struct EngineEnv {
     pub hooks: Option<Box<dyn SharingHooks>>,
     /// Jeda grant setelah `TakeOver` (`control::TAKEOVER_PAUSE`).
     pub takeover_pause: Duration,
+    /// OS yang diumumkan di `Hello` (tes memasangkan OS berbeda); `None` = OS build ini.
+    pub os: Option<Os>,
 }
 
 impl Default for EngineEnv {
@@ -214,6 +216,7 @@ impl Default for EngineEnv {
             net: NetTuning::default(),
             hooks: None,
             takeover_pause: control::TAKEOVER_PAUSE,
+            os: None,
         }
     }
 }
@@ -410,7 +413,9 @@ fn build(
         chord: settings.chord.clone(),
         watchdog,
         latency,
-        start_source: settings.controller,
+        start_source: source_runs(&settings),
+        shared_pointer: shared_mode(&settings),
+        shared_only: shared_only(&settings),
         ev: ev.clone(),
     })?;
 
@@ -475,6 +480,9 @@ fn build(
         share: None,
         cfg,
         env_takeover_pause: env.takeover_pause,
+        os: env.os.unwrap_or_else(local_os),
+        swap_default: BTreeSet::new(),
+        holder: None,
         id,
         identity,
         clock,
@@ -499,8 +507,11 @@ fn build(
         focus: FocusView::Local,
         broadcast: None,
         incoming: None,
+        shared_incoming: BTreeMap::new(),
         controlled_by: None,
         locked: false,
+        screen_locked: false,
+        asleep: false,
         takeover_until: None,
         roster: Vec::new(),
         snapshot: SnapshotGate::default(),
@@ -748,6 +759,16 @@ pub(crate) struct Core {
     pub share: Option<(Vec<api::TransferView>, api::ClipboardView)>,
     pub cfg: EngineConfig,
     pub env_takeover_pause: Duration,
+    /// OS perangkat ini seperti diumumkan di `Hello`.
+    pub os: Os,
+    /// Peer yang BARU dipasangkan dan `swap_ctrl_cmd`-nya belum diberi bawaan:
+    /// diisi pada `Hello` pertama (OS lawan baru diketahui di sana), dibatalkan
+    /// oleh pilihan pengguna.
+    // ponytail: hanya di memori; restart sebelum `Hello` pertama = bawaan mati.
+    // Simpan penanda di `peers.json` bila itu ternyata sering terjadi.
+    pub swap_default: BTreeSet<DeviceId>,
+    /// Pemegang pointer bersama menurut thread pengendali (`CtlEvent::Holder`).
+    pub holder: Option<DeviceId>,
     pub id: DeviceId,
     pub identity: Arc<Identity>,
     pub clock: Arc<dyn EngineClock>,
@@ -774,9 +795,17 @@ pub(crate) struct Core {
     pub broadcast: Option<BroadcastInfo>,
     /// Lease masuk aktif di tujuan (peer, generasi, tujuan).
     pub incoming: Option<(DeviceId, u64, LeasePurpose)>,
+    /// Lease masuk pointer bersama (peer -> generasi, tujuan): bisa beberapa
+    /// serentak. Tidak mengisi `controlled_by` dan tidak memunculkan Notice;
+    /// dihitung untuk power guard dan `lease_active`.
+    pub shared_incoming: BTreeMap<DeviceId, (u64, LeasePurpose)>,
     pub controlled_by: Option<ControlledBy>,
     /// Layar terkunci atau tidur (dari `SessionWatch`).
     pub locked: bool,
+    /// Kunci layar dan tidur, dilacak TERPISAH untuk pointer bersama: `locked`
+    /// (klasik) dihapus `DidWake` walau layar masih terkunci.
+    pub screen_locked: bool,
+    pub asleep: bool,
     /// Grant ditolak (`TakenOver`) sampai waktu ini.
     pub takeover_until: Option<Instant>,
     /// `Roster` dari hub yang mengendalikan kita (tujuan) atau hitungan lokal (hub).
@@ -921,6 +950,7 @@ impl HookHost for HostView<'_> {
     }
     fn lease_active(&self, peer: DeviceId) -> bool {
         self.core.incoming.is_some_and(|(p, _, _)| p == peer)
+            || self.core.shared_incoming.contains_key(&peer)
             || self.core.outgoing.contains_key(&peer)
     }
     fn clipboard(&mut self) -> &mut dyn ClipboardBackend {
@@ -1010,6 +1040,34 @@ pub(crate) fn compute_caps(
         caps |= Caps::LAYOUT_SYNC;
     }
     caps
+}
+
+/// Mode pointer bersama berlaku di host ini. Linux tidak pernah mengiklankan
+/// cap-nya (lihat `shared_pointer_cap`), jadi di sana setelan itu tidak
+/// menyalakan apa pun di thread kendali.
+pub(crate) fn shared_mode(s: &Settings) -> bool {
+    s.shared_pointer && !cfg!(target_os = "linux")
+}
+
+/// Sumber capture berjalan: pengendali klasik ATAU mode pointer bersama (yang
+/// sengaja tidak mensyaratkan `controller`: dua pengendali merusak peran clipboard).
+pub(crate) fn source_runs(s: &Settings) -> bool {
+    s.controller || shared_mode(s)
+}
+
+/// Sumber berjalan HANYA karena pointer bersama: perangkat yang setelan
+/// pengendalinya mati hanya boleh menyeberang/fokus ke peer bersama.
+pub(crate) fn shared_only(s: &Settings) -> bool {
+    shared_mode(s) && !s.controller
+}
+
+/// `Caps::SHARED_POINTER` diiklankan: pengaturan hidup, sumber dapat mengamati
+/// pointer, sink dapat menempatkan pointer secara absolut.
+// ponytail: Linux dikecualikan dulu. Pengikut X11 menahan grab root tanpa batas
+// (mematikan pengunci layar); Wayland tak bisa grab sesuai permintaan. Jalur
+// naik: ScreenSaverNotify -> Locked.
+pub(crate) fn shared_pointer_cap(on: bool, sink: SinkCaps, source: SourceCaps) -> bool {
+    on && source.pointer_observe && sink.pointer_absolute && !cfg!(target_os = "linux")
 }
 
 /// Sisa umur `pending` (detik) berdasarkan `added_at` (detik epoch) dan jam dinding;
@@ -1133,6 +1191,12 @@ pub(crate) fn validate_settings(s: &Settings) -> Result<(), EngineError> {
         ));
     }
     Ok(())
+}
+
+/// Bawaan `swap_ctrl_cmd` entri peer baru: tukar hanya bila tepat satu sisi macOS
+/// (Cmd di Mac = Ctrl di Windows/Linux).
+pub(crate) fn swap_default(me: Os, peer: Os) -> bool {
+    (me == Os::Macos) != (peer == Os::Macos)
 }
 
 fn local_os() -> Os {
@@ -1450,12 +1514,42 @@ impl Engine {
 
     fn local_caps(&self) -> Caps {
         let c = &self.core;
-        compute_caps(
-            c.ctl.sink_caps(),
-            c.ctl.source_caps(),
+        let (sink, source) = (c.ctl.sink_caps(), c.ctl.source_caps());
+        let mut caps = compute_caps(
+            sink,
+            source,
             c.clipboard.caps(),
             c.sharing && !c.settings.receive_dir.as_os_str().is_empty(),
-        )
+        );
+        // Tanpa izin capture host ini tidak bisa mengikuti, dan pointer yang
+        // diserahkan ke sini tidak bisa didorong keluar lagi (tepi dinilai router
+        // pemegang, yang butuh sumber berjalan): jangan mengaku peer bersama.
+        // Izin kembali -> cap berubah -> sesi tersambung ulang (`poll_os`).
+        // ponytail: hanya kegagalan izin; sumber yang mati karena sebab lain
+        // tetap mengiklankan cap (kembali lewat chord/baki). Lacak "sumber
+        // berjalan" bila itu ternyata terjadi di lapangan.
+        if shared_pointer_cap(c.settings.shared_pointer, sink, source) && !c.source_perm_lost {
+            caps |= Caps::SHARED_POINTER;
+        }
+        caps
+    }
+
+    /// Peer ikut mode pointer bersama: setelan sendiri masih hidup, cap
+    /// ternegosiasi di sesi INI (yang kita kirim dan yang ia kirim) serta izin
+    /// kendali dua arah.
+    fn is_shared_peer(&self, peer: DeviceId) -> bool {
+        if !shared_mode(&self.core.settings) {
+            return false;
+        }
+        let Some(e) = self.core.peers.get(&peer) else {
+            return false;
+        };
+        let (Some(live), Some(h)) = (e.live.as_ref(), e.last_hello.as_ref()) else {
+            return false;
+        };
+        (live.sent_caps & h.caps).contains(Caps::SHARED_POINTER)
+            && h.perms.control
+            && self.core.trust.get(&peer).is_some_and(|t| t.perms.control)
     }
 
     /// `Hello` kita untuk `peer`; `caps()` clipboard dibaca ULANG tiap sesi (K30-43).
@@ -1470,7 +1564,7 @@ impl Engine {
             .unwrap_or_default();
         HelloInfo {
             name: clamp_bytes(&c.settings.name, MAX_NAME_BYTES),
-            os: local_os(),
+            os: c.os,
             caps: self.local_caps(),
             controller: c.settings.controller,
             monitors: c.local_monitors.clone(),
@@ -1679,6 +1773,7 @@ impl Engine {
             swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
             broadcast_approved: h.perms.broadcast && h.perms.control,
             monitors: h.monitors.clone(),
+            shared: self.is_shared_peer(peer),
         };
         self.ctl_cmd(cmd);
     }
@@ -1892,6 +1987,8 @@ impl Engine {
                 why: EndReason::Revoked,
             });
         }
+        // `perms.control` saya ikut menentukan `shared` peer ini.
+        self.push_peer_params(peer);
         // T5: kait membaca ulang izin (peer tersambung maupun terputus).
         self.forward_to_hooks(&Cmd::SetPerms { peer, perms });
         if !old.control && perms.control && !self.reconcile_layout(true) {
@@ -1914,6 +2011,8 @@ impl Engine {
             auto_connect,
             swap_ctrl_cmd,
         };
+        // Pilihan pengguna menang atas bawaan `swap_ctrl_cmd` yang masih menunggu `Hello`.
+        self.core.swap_default.remove(&peer);
         self.core
             .trust
             .update(&peer, |p| p.options = new)
@@ -2012,7 +2111,10 @@ impl Engine {
     }
 
     fn cmd_focus(&mut self, target: api::FocusTarget) -> Result<Reply, EngineError> {
-        self.require_controller()?;
+        // Pointer bersama: non-pengendali pun boleh menarik fokus kembali ke lokal.
+        if !(shared_mode(&self.core.settings) && matches!(target, api::FocusTarget::Local)) {
+            self.require_controller()?;
+        }
         if let api::FocusTarget::Peer(p) = &target {
             self.require_peer(p)?;
         }
@@ -2200,13 +2302,30 @@ impl Engine {
         if new.listening != old.listening || new.port != old.port {
             result = self.apply_listening();
         }
-        if new.controller != old.controller {
-            self.ctl_cmd(CtlCmd::SetController(new.controller));
-            if new.controller {
-                self.push_layout();
-            } else {
-                self.maybe_clear_target_roster();
+        if shared_mode(&new) != shared_mode(&old) {
+            self.ctl_cmd(CtlCmd::SetShared(shared_mode(&new)));
+            if !shared_mode(&new) {
+                // Dimatikan: lepas segera (keyakinan sudah mati, jadi ini bukan
+                // klaim); perubahan caps menyambung ulang sesi.
+                self.ctl_cmd(CtlCmd::ReturnLocal);
+                // Pemegang yang mematikan: pengikutnya dilepas sekarang juga, bukan
+                // baru saat sesi tersambung ulang (polling caps, sampai 2 s).
+                self.tgt_cmd(TgtCmd::EndShared {
+                    ack: mpsc::channel().0,
+                });
             }
+        }
+        if shared_only(&new) != shared_only(&old) {
+            self.ctl_cmd(CtlCmd::SharedOnly(shared_only(&new)));
+        }
+        if source_runs(&new) != source_runs(&old) {
+            self.ctl_cmd(CtlCmd::SetController(source_runs(&new)));
+            if source_runs(&new) {
+                self.push_layout();
+            }
+        }
+        if old.controller && !new.controller {
+            self.maybe_clear_target_roster();
         }
         // Roster tujuan memuat nama hub dan label folder terima hub (`sync_rosters`); ia
         // hanya mengirim bila daftar berubah, jadi menandai kotor tiap perubahan itu murah.
@@ -2396,12 +2515,18 @@ impl Engine {
         self.core
             .net
             .refresh_lan_routes(id, &crate::discovery::id8_of(&id));
+        if old.is_none() {
+            self.core.swap_default.insert(id);
+        }
         let e = self.entry_mut(id);
         e.pending_since = pending.then_some(now);
         e.last_error = None;
         e.dial.hold = false;
         e.dial.forced = p.initiator && e.live.is_none();
         e.dial.backoff.reset();
+        // Pairing ulang peer yang sedang tersambung mengganti izin saya: `shared`
+        // (dan parameter lain) di thread pengendali harus ikut.
+        self.push_peer_params(id);
         self.core.peers_dirty = true;
         self.dirty();
         Ok(())
@@ -2810,6 +2935,7 @@ impl Engine {
                 self.core.controlled_by = None;
                 self.call_hooks(|h, cx| h.on_target_lease_changed(cx, None));
             }
+            self.end_shared_incoming(peer, live.gen);
             if self.core.outgoing.get(&peer) == Some(&live.gen) {
                 self.core.outgoing.remove(&peer);
             }
@@ -2879,6 +3005,7 @@ impl Engine {
             return;
         }
         clamp_monitor_ids(&mut info.monitors);
+        let peer_os = info.os;
         let (mux, class) = {
             let Some(e) = self.core.peers.get_mut(&peer) else {
                 return;
@@ -2916,6 +3043,15 @@ impl Engine {
         if self.core.trust.get(&peer).map(|p| p.addresses) != Some(addrs) {
             changed = true;
         }
+        // Entri BARU: bawaan `swap_ctrl_cmd` baru bisa dihitung sekarang (OS lawan
+        // ada di `Hello`). Entri lama dan pilihan pengguna tidak pernah disentuh.
+        if self.core.swap_default.remove(&peer) && swap_default(self.core.os, peer_os) {
+            let _ = self
+                .core
+                .trust
+                .update(&peer, |p| p.options.swap_ctrl_cmd = true);
+            changed = true;
+        }
         if changed && self.persist_peers().is_err() {
             self.notice(notice::STORE_FAILED, "Could not save the device list.");
         }
@@ -2932,6 +3068,7 @@ impl Engine {
                 swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
                 broadcast_approved: h.perms.broadcast && h.perms.control,
                 monitors: h.monitors.clone(),
+                shared: self.is_shared_peer(peer),
             })
         });
         if let Some(up) = up {
@@ -3075,6 +3212,11 @@ impl Engine {
 
     fn on_lease_request(&mut self, peer: DeviceId, gen: u64, purpose: LeasePurpose) {
         let now = self.now();
+        // Peer bersama meminta `Focus`/`Follow`: aktor hanya menilai kebijakan
+        // statis; "host ini sedang Local?" diputuskan thread pengendali, pemilik
+        // router (bendera `controlling` berpacu), dan ia selalu menjawab.
+        let shared =
+            !matches!(purpose, LeasePurpose::Broadcast { .. }) && self.is_shared_peer(peer);
         let perms = self.core.trust.get(&peer).map(|t| t.perms);
         let sink = self.core.ctl.sink_caps();
         let ctx = GrantCtx {
@@ -3089,12 +3231,20 @@ impl Engine {
             purpose,
             sink_usable: sink_usable(sink),
             local_monitor_count: self.core.local_monitors.len(),
-            locked: self.core.locked,
+            // Peer bersama: bangun di layar kunci belum "terbuka" (lihat `handle_os`).
+            locked: self.core.locked || (shared && (self.core.screen_locked || self.core.asleep)),
             takeover_pause: self.core.takeover_until.is_some_and(|t| now < t),
             controlling_others: self.core.ctl.handle().is_controlling(),
+            shared,
         };
         match grant_policy(&ctx) {
-            Ok(()) => self.tgt_cmd(TgtCmd::Grant { peer, gen, purpose }),
+            Ok(()) if shared => self.ctl_cmd(CtlCmd::SharedGrant { peer, gen, purpose }),
+            Ok(()) => self.tgt_cmd(TgtCmd::Grant {
+                peer,
+                gen,
+                purpose,
+                shared: false,
+            }),
             Err(why) => {
                 if let Some(live) = self.core.peers.get(&peer).and_then(|e| e.live.as_ref()) {
                     let _ = live.mux.send_msg(Message::LeaseDenied { why });
@@ -3137,7 +3287,11 @@ impl Engine {
                 self.dirty();
             }
             CtlEvent::LeaseOutcome {
-                peer, gen, outcome, ..
+                peer,
+                gen,
+                outcome,
+                quiet,
+                ..
             } => {
                 let current = self
                     .core
@@ -3151,6 +3305,11 @@ impl Engine {
                             self.core.outgoing.insert(peer, gen);
                         }
                     }
+                    // `quiet` (pointer bersama): thread pengendali mencoba lagi
+                    // sendiri; pembukuan tetap, tanpa Notice.
+                    LeaseOutcome::Denied(_) if quiet => {
+                        self.core.outgoing.remove(&peer);
+                    }
                     LeaseOutcome::Denied(why) => {
                         self.core.outgoing.remove(&peer);
                         self.note_broadcast_evicted(peer);
@@ -3163,17 +3322,19 @@ impl Engine {
                         if self.core.outgoing.get(&peer) == Some(&gen) {
                             self.core.outgoing.remove(&peer);
                         }
-                        self.note_broadcast_evicted(peer);
-                        self.notice(
-                            notice::LEASE_ENDED,
-                            "Control ended because the destination device stopped responding.",
-                        );
+                        if !quiet {
+                            self.note_broadcast_evicted(peer);
+                            self.notice(
+                                notice::LEASE_ENDED,
+                                "Control ended because the destination device stopped responding.",
+                            );
+                        }
                     }
                     LeaseOutcome::Ended(why) => {
                         if self.core.outgoing.get(&peer) == Some(&gen) {
                             self.core.outgoing.remove(&peer);
                         }
-                        if why != EndReason::Released {
+                        if why != EndReason::Released && !quiet {
                             self.note_broadcast_evicted(peer);
                             self.notice(
                                 notice::LEASE_ENDED,
@@ -3240,12 +3401,40 @@ impl Engine {
                 }
             }
             CtlEvent::Target(t) => self.on_target_event(t),
+            // Keyakinannya milik thread pengendali; di sini hanya untuk `AppState`.
+            CtlEvent::Holder(h) => {
+                if self.core.holder != h {
+                    self.core.holder = h;
+                    self.dirty();
+                }
+            }
+        }
+    }
+
+    /// Lease bersama `peer` pada sesi `gen` berakhir (atau sesinya putus).
+    fn end_shared_incoming(&mut self, peer: DeviceId, gen: u64) {
+        if self
+            .core
+            .shared_incoming
+            .get(&peer)
+            .is_none_or(|(g, _)| *g != gen)
+        {
+            return;
+        }
+        let purpose = self.core.shared_incoming.remove(&peer).map(|(_, p)| p);
+        if purpose == Some(LeasePurpose::Focus) && self.core.incoming.is_none() {
+            self.call_hooks(|h, cx| h.on_target_lease_changed(cx, None));
         }
     }
 
     fn on_target_event(&mut self, ev: TargetEvent) {
         match ev {
-            TargetEvent::LeaseStarted { peer, gen, purpose } => {
+            TargetEvent::LeaseStarted {
+                peer,
+                gen,
+                purpose,
+                shared,
+            } => {
                 let current = self
                     .core
                     .peers
@@ -3255,6 +3444,23 @@ impl Engine {
                 if !current {
                     return;
                 }
+                if shared {
+                    // Pointer bersama: tanpa `controlled_by`, tanpa Notice.
+                    // Kait `on_target_lease_changed` berslot tunggal dan berarti
+                    // "fokus pengendali P pindah ke saya": hanya lease `Focus`
+                    // (pointer diserahkan ke sini) yang dilaporkan, dan hanya
+                    // selagi tidak ada lease klasik; lease `Follow` (N serentak)
+                    // tak terlihat kait. Pengikut tetap melihat `on_focus_changed`.
+                    self.core.shared_incoming.insert(peer, (gen, purpose));
+                    if purpose == LeasePurpose::Focus && self.core.incoming.is_none() {
+                        self.call_hooks(|h, cx| {
+                            h.on_target_lease_changed(cx, Some((peer, purpose)))
+                        });
+                    }
+                    self.update_power_guard();
+                    self.dirty();
+                    return;
+                }
                 self.core.incoming = Some((peer, gen, purpose));
                 self.core.controlled_by = Some(ControlledBy {
                     peer,
@@ -3262,7 +3468,10 @@ impl Engine {
                 });
                 self.call_hooks(|h, cx| h.on_target_lease_changed(cx, Some((peer, purpose))));
             }
-            TargetEvent::LeaseEnded { peer, gen, why } => {
+            TargetEvent::LeaseEnded {
+                peer, gen, shared, ..
+            } if shared => self.end_shared_incoming(peer, gen),
+            TargetEvent::LeaseEnded { peer, gen, why, .. } => {
                 if self
                     .core
                     .incoming
@@ -3304,8 +3513,12 @@ impl Engine {
     /// kirim `Message::MonitorsChanged` ke semua sesi `exposed`.
     fn handle_os(&mut self, ev: OsEvent) {
         match ev {
+            // `SetLocked` sebelum `ReturnLocal`: kembali lokal ini bukan klaim
+            // pemegang, dan selama terkunci/tidur tidak ada follow ulang.
             OsEvent::Session(SessionEvent::Locked) => {
                 self.core.locked = true;
+                self.core.screen_locked = true;
+                self.ctl_cmd(CtlCmd::SetLocked(true));
                 self.ctl_cmd(CtlCmd::ReturnLocal);
                 self.tgt_cmd(TgtCmd::End {
                     why: EndReason::Locked,
@@ -3313,13 +3526,26 @@ impl Engine {
             }
             OsEvent::Session(SessionEvent::WillSleep) => {
                 self.core.locked = true;
+                self.core.asleep = true;
+                self.ctl_cmd(CtlCmd::SetLocked(true));
                 self.ctl_cmd(CtlCmd::ReturnLocal);
                 self.tgt_cmd(TgtCmd::End {
                     why: EndReason::Sleep,
                 });
             }
-            OsEvent::Session(SessionEvent::Unlocked | SessionEvent::DidWake) => {
+            OsEvent::Session(ev @ (SessionEvent::Unlocked | SessionEvent::DidWake)) => {
                 self.core.locked = false;
+                // Kedua OS memancarkan tidur dan kunci terpisah, dan `DidWake`
+                // tiba selagi layar masih terkunci: pointer bersama baru
+                // "terbuka" (follow, klaim, grant) setelah KEDUANYA usai.
+                if matches!(ev, SessionEvent::Unlocked) {
+                    self.core.screen_locked = false;
+                } else {
+                    self.core.asleep = false;
+                }
+                if !(self.core.screen_locked || self.core.asleep) {
+                    self.ctl_cmd(CtlCmd::SetLocked(false));
+                }
             }
             OsEvent::MonitorsChanged => {
                 let Ok(mut list) = self.core.monitors.monitors() else {
@@ -3542,6 +3768,23 @@ impl Engine {
 
     // ---- bantuan ----
 
+    /// `AppState.pointer_on`: pemegang yang BENAR-BENAR berlaku di sini. Diri
+    /// sendiri hanya selagi fokus lokal dan ada peer bersama tersambung; peer
+    /// hanya selagi perangkat ini mengikutinya (gagal-terbuka ke lokal = `None`).
+    fn pointer_on(&self) -> Option<DeviceId> {
+        let h = self.core.holder?;
+        let ok = match &self.core.focus {
+            FocusView::Local => {
+                h == self.core.id
+                    && self.core.broadcast.is_none()
+                    && self.core.peers.keys().any(|p| self.is_shared_peer(*p))
+            }
+            FocusView::Peer(p) => *p == h && self.is_shared_peer(*p),
+            FocusView::Broadcast { .. } => false,
+        };
+        ok.then_some(h)
+    }
+
     /// `AppState` penuh dari `Core` (`peers` dari `TrustStore` + `PeerEntry`).
     fn build_state(&mut self) -> AppState {
         let now = self.now();
@@ -3597,6 +3840,7 @@ impl Engine {
         st.candidates = candidates;
         st.focus = focus_state(&self.core.focus, self.core.broadcast.as_ref());
         st.controlled_by = self.core.controlled_by;
+        st.pointer_on = self.pointer_on();
         // T2: `transfers` dan `clipboard` dari kait WS-31; `paused` tetap dari settings.
         if let Some((t, c)) = &self.core.share {
             st.transfers = t.clone();
@@ -3626,6 +3870,7 @@ impl Engine {
     fn update_power_guard(&mut self) {
         let want = self.core.peers.values().any(|e| e.live.is_some())
             || self.core.incoming.is_some()
+            || !self.core.shared_incoming.is_empty()
             || !self.core.outgoing.is_empty();
         match (want, self.core.power_guard.is_some()) {
             (true, false) => {
@@ -3791,6 +4036,14 @@ mod tests {
             assert!(caps.contains(f), "{f:?}");
         }
         assert!(!caps.contains(Caps::CLIP_FILES));
+        // Pointer bersama: butuh pengaturan, pengamatan pointer dan pointer absolut.
+        assert_eq!(
+            shared_pointer_cap(true, sink, src),
+            !cfg!(target_os = "linux")
+        );
+        assert!(!shared_pointer_cap(false, sink, src));
+        assert!(!shared_pointer_cap(true, sink, SourceCaps::default()));
+        assert!(!shared_pointer_cap(true, SinkCaps::default(), src));
         // Sink tanpa pointer absolut: tujuan Focus, bukan target Broadcast.
         let rel = SinkCaps {
             pointer_absolute: false,
@@ -3810,6 +4063,36 @@ mod tests {
             false,
         );
         assert_ne!(c, c2);
+    }
+
+    #[test]
+    fn swap_default_only_when_exactly_one_side_is_macos() {
+        for (me, peer, want) in [
+            (Os::Macos, Os::Windows, true),
+            (Os::Macos, Os::Linux, true),
+            (Os::Windows, Os::Macos, true),
+            (Os::Macos, Os::Macos, false),
+            (Os::Windows, Os::Linux, false),
+            (Os::Linux, Os::Linux, false),
+        ] {
+            assert_eq!(swap_default(me, peer), want, "{me:?} -> {peer:?}");
+        }
+    }
+
+    /// Pointer bersama menyalakan sumber tanpa peran pengendali (lalu hanya ke
+    /// peer bersama), kecuali di Linux yang tidak pernah mengiklankan cap-nya.
+    #[test]
+    fn shared_pointer_source_rules() {
+        let mut s = Settings::secure_defaults("a", 1, std::path::PathBuf::new());
+        assert!(!shared_mode(&s) && !source_runs(&s) && !shared_only(&s));
+        s.shared_pointer = true;
+        let on = !cfg!(target_os = "linux");
+        assert_eq!(
+            (shared_mode(&s), source_runs(&s), shared_only(&s)),
+            (on, on, on)
+        );
+        s.controller = true;
+        assert!(source_runs(&s) && !shared_only(&s));
     }
 
     #[test]

@@ -6,7 +6,9 @@
 //! sini (WS-70 tidak menambah modul); `drag` tetap kerangka (Q-9 (b)).
 //!
 //! `adapters(opts)`: tiap komponen mencoba konstruktor nyata; bila `Err`, dipakai komponen nol dari
-//! `mod zero` (kemampuan kosong). Di bukan-Windows semuanya komponen nol.
+//! `mod zero` (kemampuan kosong). Di bukan-Windows semuanya komponen nol. Di Windows `adapters`
+//! juga memulihkan kursor sistem (sisa proses yang mati saat `Suppress`) dan memasang kait panik
+//! yang memulihkannya.
 
 pub mod keymap;
 pub mod monitor_layout;
@@ -117,6 +119,12 @@ impl tetituts::ports::InputSink for LazySink {
             .is_some_and(tetituts::ports::InputSink::cleanup_pending)
     }
 
+    fn pointer(&self) -> Option<(i32, i32)> {
+        self.inner
+            .as_ref()
+            .and_then(tetituts::ports::InputSink::pointer)
+    }
+
     fn finish_cleanup(&mut self) -> io::Result<()> {
         if let Some(s) = &mut self.inner {
             s.finish_cleanup()
@@ -129,6 +137,19 @@ impl tetituts::ports::InputSink for LazySink {
 /// Merakit adaptor Windows. Komponen yang konstruktornya `Err` diganti komponen nol; sendiri tidak pernah `Err`.
 #[cfg(windows)]
 pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
+    // `SetSystemCursor` berlaku global dan bertahan setelah proses mati: pulihkan sisa proses
+    // sebelumnya sekarang (bukan baru saat `Source::start`), dan saat panik bila tersembunyi.
+    cursor::restore_system_cursors();
+    static PANIC_HOOK: std::sync::Once = std::sync::Once::new();
+    PANIC_HOOK.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if cursor::is_hidden() {
+                cursor::restore_system_cursors();
+            }
+            prev(info);
+        }));
+    });
     let sink: Box<dyn tetituts::ports::InputSink> = match inject::Sink::arm() {
         Ok(s) => Box::new(s),
         // Mulai saat layar terkunci / UAC: coba kembali secara malas ketika desktop input siap.

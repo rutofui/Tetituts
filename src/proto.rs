@@ -84,6 +84,8 @@ bitflags::bitflags! {
         const DRAG_TARGET      = 1 << 9;
         const LAYOUT_SYNC      = 1 << 10;
         const CLIP_PREPARE_PROGRESS = 1 << 11;
+        /// Mode pointer bersama: satu kursor terlihat di seluruh perangkat.
+        const SHARED_POINTER   = 1 << 12;
     }
 }
 
@@ -166,7 +168,12 @@ pub enum ByeReason {
 #[serde(rename_all = "snake_case")]
 pub enum LeasePurpose {
     Focus,
-    Broadcast { monitor: u16 },
+    Broadcast {
+        monitor: u16,
+    },
+    /// Pointer bersama: "masukan saya diteruskan ke kamu, si pemegang pointer".
+    /// Tanpa penempatan masuk. Hanya dikirim ke peer `Caps::SHARED_POINTER`.
+    Follow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -453,10 +460,17 @@ pub enum Message {
         entries_seen: u32,
         bytes_hashed: u64,
     },
+    /// Pointer bersama (`Caps::SHARED_POINTER`): keyakinan pengirim tentang
+    /// siapa pemegang pointer. `epoch` lebih tinggi menang.
+    Holder {
+        holder: Option<DeviceId>,
+        epoch: u64,
+    },
 }
 
 impl Message {
-    /// Tinggi: `LeaseRequest`, `LeaseDenied`, `LeaseEnded`, `Ping`, `Pong`, `Bye`.
+    /// Tinggi: `LeaseRequest`, `LeaseDenied`, `LeaseEnded`, `Ping`, `Pong`, `Bye`,
+    /// `Holder`.
     /// Lainnya Normal.
     pub fn priority(&self) -> Priority {
         match self {
@@ -465,7 +479,8 @@ impl Message {
             | Message::LeaseEnded { .. }
             | Message::Ping { .. }
             | Message::Pong { .. }
-            | Message::Bye { .. } => Priority::High,
+            | Message::Bye { .. }
+            | Message::Holder { .. } => Priority::High,
             _ => Priority::Normal,
         }
     }
@@ -609,6 +624,7 @@ impl Message {
             | Message::TransferVerified { .. }
             | Message::DragBegin { .. }
             | Message::ClipPrepareProgress { .. }
+            | Message::Holder { .. }
             | Message::DragEnd { .. } => Ok(()),
         }
     }
@@ -1327,7 +1343,7 @@ mod tests {
         }
     }
 
-    /// Satu contoh untuk SETIAP varian `Message` (26), urut sesuai deklarasi.
+    /// Satu contoh untuk SETIAP varian `Message` (27), urut sesuai deklarasi.
     pub(crate) fn samples() -> Vec<Message> {
         vec![
             Message::Hello {
@@ -1481,6 +1497,10 @@ mod tests {
                 entries_seen: 1,
                 bytes_hashed: 100,
             },
+            Message::Holder {
+                holder: Some([4; 32]),
+                epoch: u64::MAX,
+            },
         ]
     }
 
@@ -1566,7 +1586,7 @@ mod tests {
     fn samples_cover_all_variants() {
         // indeks varian postcard = byte pertama untuk varian < 128
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-        assert_eq!(idx, (0..26).collect::<Vec<u8>>());
+        assert_eq!(idx, (0..27).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1860,6 +1880,7 @@ mod tests {
             Normal, Normal, // Drag*
             Normal, // LayoutSync
             Normal, // ClipPrepareProgress
+            High,   // Holder
         ];
         let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
         assert_eq!(got, expect);

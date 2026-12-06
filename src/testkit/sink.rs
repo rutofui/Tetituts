@@ -1,8 +1,9 @@
 //! `RecordingSink`: `InputSink` perekam (murni).
 
-use super::lock;
+use super::{lock, SourceHandle};
+use crate::layout::denormalize;
 use crate::lease::{Control, Input};
-use crate::ports::{InputSink, SinkCaps};
+use crate::ports::{CaptureMode, InputSink, SinkCaps};
 use crate::proto::MonitorInfo;
 use std::io;
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,61 @@ struct State {
     cleanup_pending: bool,
     cleanup_fails: bool,
     finish_cleanup_calls: u64,
+    /// Model pointer OS; `None` sampai monitor diketahui.
+    pointer: Option<(i32, i32)>,
+    /// Sumber host yang sama (`SinkHandle::guard`).
+    guard: Option<SourceHandle>,
+    suppressed_dispatches: u64,
+}
+
+fn inside(m: &MonitorInfo, (x, y): (i32, i32)) -> bool {
+    x >= m.x && y >= m.y && x < m.x + m.w as i32 && y < m.y + m.h as i32
+}
+
+impl State {
+    /// Posisi `to`, dijepit ke gabungan monitor terakhir: titik di luar semua
+    /// monitor dijepit ke monitor yang memuat posisi lama (atau yang pertama).
+    fn clamp(&self, from: (i32, i32), to: (i32, i32)) -> (i32, i32) {
+        let mons = self.monitors.last().map_or(&[][..], Vec::as_slice);
+        if mons.iter().any(|m| inside(m, to)) {
+            return to;
+        }
+        match mons.iter().find(|m| inside(m, from)).or(mons.first()) {
+            Some(m) => (
+                to.0.clamp(m.x, m.x + m.w as i32 - 1),
+                to.1.clamp(m.y, m.y + m.h as i32 - 1),
+            ),
+            None => to,
+        }
+    }
+
+    /// Posisi awal: tengah monitor utama (atau pertama).
+    fn home(&self) -> Option<(i32, i32)> {
+        let mons = self.monitors.last()?;
+        let m = mons.iter().find(|m| m.primary).or(mons.first())?;
+        Some((m.x + m.w as i32 / 2, m.y + m.h as i32 / 2))
+    }
+
+    fn track(&mut self, input: &Input) {
+        match *input {
+            Input::Motion { dx, dy } => {
+                if let Some(p) = self.pointer.or_else(|| self.home()) {
+                    self.pointer = Some(self.clamp(p, (p.0 + dx, p.1 + dy)));
+                }
+            }
+            Input::MoveTo { monitor, x, y } => {
+                let at = self
+                    .monitors
+                    .last()
+                    .and_then(|l| l.get(usize::from(monitor)))
+                    .map(|m| (m.x + denormalize(x, m.w), m.y + denormalize(y, m.h)));
+                if at.is_some() {
+                    self.pointer = at;
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Sink yang merekam semua masukan yang diterimanya.
@@ -65,6 +121,9 @@ impl RecordingSink {
                 cleanup_pending: false,
                 cleanup_fails: false,
                 finish_cleanup_calls: 0,
+                pointer: None,
+                guard: None,
+                suppressed_dispatches: 0,
             })),
         }
     }
@@ -112,6 +171,9 @@ impl InputSink for RecordingSink {
 
     fn dispatch(&mut self, input: Input) -> io::Result<()> {
         let mut s = lock(&self.shared);
+        if s.guard.as_ref().and_then(SourceHandle::last_mode) == Some(CaptureMode::Suppress) {
+            s.suppressed_dispatches += 1;
+        }
         match s.failure {
             Failure::Always => {
                 s.dispatch_errors += 1;
@@ -131,6 +193,7 @@ impl InputSink for RecordingSink {
             Failure::None => {}
         }
         if supported(&s.caps, &input) {
+            s.track(&input);
             s.inputs.push(input);
         } else {
             s.unsupported += 1;
@@ -154,6 +217,10 @@ impl InputSink for RecordingSink {
         }
         s.cleanup_pending = false;
         Ok(())
+    }
+
+    fn pointer(&self) -> Option<(i32, i32)> {
+        self.handle().pointer()
     }
 }
 
@@ -215,6 +282,30 @@ impl SinkHandle {
 
     pub fn finish_cleanup_calls(&self) -> u64 {
         lock(&self.shared).finish_cleanup_calls
+    }
+
+    /// Pasang penjaga invarian pointer bersama: `dispatch` yang tiba selagi
+    /// `source` (sumber host yang sama) menahan input (`Suppress`) dihitung.
+    pub fn guard(&self, source: SourceHandle) {
+        lock(&self.shared).guard = Some(source);
+    }
+
+    /// Banyaknya `dispatch` (apa pun) yang tiba selagi sumber penjaga `Suppress`.
+    pub fn suppressed_dispatches(&self) -> u64 {
+        lock(&self.shared).suppressed_dispatches
+    }
+
+    /// Posisi model pointer (sama dengan `InputSink::pointer`).
+    pub fn pointer(&self) -> Option<(i32, i32)> {
+        let s = lock(&self.shared);
+        s.pointer.or_else(|| s.home())
+    }
+
+    /// Letakkan model pointer (dijepit ke gabungan monitor).
+    pub fn set_pointer(&self, x: i32, y: i32) {
+        let mut s = lock(&self.shared);
+        let from = s.pointer.or_else(|| s.home()).unwrap_or((x, y));
+        s.pointer = Some(s.clamp(from, (x, y)));
     }
 }
 
@@ -306,6 +397,65 @@ mod tests {
                 Input::Motion { dx: 5, dy: 5 }
             ]
         );
+    }
+
+    #[test]
+    fn pointer_model_integrates_and_clamps_to_monitor_union() {
+        let (mut s, h) = RecordingSink::pair();
+        assert_eq!(s.pointer(), None, "tanpa monitor belum ada posisi");
+        s.dispatch(Input::Motion { dx: 5, dy: 5 }).unwrap();
+        assert_eq!(h.pointer(), None);
+        // Dua monitor 100x50 berdampingan: a = [0,100), b = [100,200).
+        let b = MonitorInfo {
+            id: "b".into(),
+            x: 100,
+            primary: false,
+            ..mon("a")
+        };
+        s.set_monitors(&[mon("a"), b]);
+        assert_eq!(s.pointer(), Some((50, 25)), "awal: tengah monitor utama");
+        s.dispatch(Input::Motion { dx: 60, dy: -5 }).unwrap();
+        assert_eq!(h.pointer(), Some((110, 20)), "menyeberang ke monitor b");
+        s.dispatch(Input::Motion { dx: 500, dy: 500 }).unwrap();
+        assert_eq!(h.pointer(), Some((199, 49)), "dijepit ke tepi gabungan");
+        s.dispatch(Input::MoveTo {
+            monitor: 0,
+            x: 0,
+            y: u16::MAX,
+        })
+        .unwrap();
+        assert_eq!(h.pointer(), Some((0, 49)));
+        s.dispatch(Input::MoveTo {
+            monitor: 9,
+            x: 0,
+            y: 0,
+        })
+        .unwrap();
+        assert_eq!(h.pointer(), Some((0, 49)), "monitor tak dikenal diabaikan");
+        s.dispatch(Input::Motion { dx: -1, dy: 0 }).unwrap();
+        assert_eq!(h.pointer(), Some((0, 49)), "tepi luar menahan");
+        h.set_pointer(150, 10);
+        assert_eq!(s.pointer(), Some((150, 10)));
+        h.set_pointer(-7, 10);
+        assert_eq!(h.pointer(), Some((100, 10)), "dijepit ke monitor asal");
+    }
+
+    #[test]
+    fn guard_counts_dispatches_while_the_source_suppresses() {
+        use crate::ports::InputSource;
+        use crate::testkit::ScriptedSource;
+        let (mut s, h) = RecordingSink::pair();
+        let mut source = ScriptedSource::observing();
+        h.guard(source.handle());
+        let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+        let cap = source.start(tx).unwrap();
+        s.dispatch(Input::Motion { dx: 1, dy: 1 }).unwrap();
+        cap.set_mode(CaptureMode::Suppress).unwrap();
+        s.dispatch(Input::Motion { dx: 1, dy: 1 }).unwrap();
+        s.dispatch(Input::Up(Control::Key(4))).unwrap();
+        cap.set_mode(CaptureMode::Observe).unwrap();
+        s.dispatch(Input::Motion { dx: 1, dy: 1 }).unwrap();
+        assert_eq!(h.suppressed_dispatches(), 2);
     }
 
     #[test]
