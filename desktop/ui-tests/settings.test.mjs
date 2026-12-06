@@ -786,3 +786,32 @@ test("spasi yang sedang diketik di nama tidak dihapus oleh snapshot lain", async
   await tick();
   assert.equal(setCalls(m).at(-1).args.settings.name, `${base} Utama`);
 });
+
+// ---- audit UI/UX 3 ----
+test("validasi gagal: kolom salah ber-aria-invalid, fokus ke kolom salah pertama, bersih lagi saat lolos", async () => {
+  const m = await open();
+  const focused = [];
+  for (const f of ["name", "port", "chord_key"]) field(m, f).focus = () => focused.push(f);
+  const save = () => { q(m, '[data-action="save"]').click(); return tick(); };
+  const invalid = () => ["name", "port", "chord_key"].filter((f) => field(m, f).getAttribute("aria-invalid") === "true");
+  edit(m, "name", "   ");
+  edit(m, "port", "0");
+  await save();
+  assert.deepEqual(invalid(), ["name", "port"]);
+  assert.deepEqual(focused, ["name"]);
+  edit(m, "name", "ok");
+  await save();
+  assert.deepEqual(invalid(), ["port"]);
+  assert.deepEqual(focused, ["name", "port"]);
+  edit(m, "port", "80");
+  for (const k of ["ctrl", "alt", "shift", "meta"]) edit(m, `chord_${k}`, false);
+  await save();
+  assert.deepEqual(invalid(), ["chord_key"]);
+  assert.deepEqual(focused, ["name", "port", "chord_key"]);
+  assert.equal(setCalls(m).length, 0);
+  edit(m, "chord_ctrl", true);
+  await save();
+  assert.deepEqual(invalid(), []);
+  assert.deepEqual(focused, ["name", "port", "chord_key"], "simpan yang lolos tidak memindahkan fokus");
+  assert.equal(setCalls(m).length, 1);
+});

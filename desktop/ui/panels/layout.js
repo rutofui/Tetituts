@@ -176,6 +176,10 @@ export function mount(root, ctx) {
       if (entry.card.getAttribute("class") !== cls) entry.card.setAttribute("class", cls);
       const label = screenLabel(r.device, r.id);
       if (entry.title.textContent !== label) entry.title.textContent = label;
+      // Kartu sempit hanya menampilkan nomornya (CSS), bukan "Moni…".
+      entry.title.setAttribute("data-n", label.replace(/^Monitor /, ""));
+      if (v.w < 90) entry.card.setAttribute("data-narrow", "");
+      else entry.card.removeAttribute("data-narrow");
       if (entry.sub.textContent !== dName) entry.sub.textContent = dName;
       entry.card.setAttribute("data-x", String(r.x));
       entry.card.setAttribute("data-y", String(r.y));
@@ -448,7 +452,7 @@ export function mount(root, ctx) {
     const mons = (active.detected.find((d) => deviceKey(d.device) === id)?.monitors ?? [])
       .filter((m) => monitorId === undefined || m.id === monitorId)
       .map(({ id, x, y, w, h: mh }) => ({ id, x, y, w, h: mh }));
-    if (!mons.length) return say("No monitors detected for that device.", true);
+    if (!mons.length) return say(`No monitors detected on ${nameOf(id)}. Connect it, then place it.`, true);
     const next = clone(draft);
     const group = next.devices.find((d) => deviceKey(d.device) === id);
     if (group) group.monitors.push(...mons);

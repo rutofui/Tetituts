@@ -222,6 +222,8 @@ body:has(.dev-dialog) .shell-notice { visibility: hidden; }
 .shell-notice:empty { display: none; }
 .shell-notice button { margin-inline-start: 4px; flex: none; }
 .shell-notice [data-action="notice-dismiss"] {
+  min-width: 24px;
+  min-height: 24px;
   margin-inline-start: auto;
   padding: 2px 7px;
   border: 0;
@@ -266,6 +268,7 @@ button:disabled, button[aria-disabled="true"] { opacity: .5; cursor: default; bo
 button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--fill); color: var(--accent); box-shadow: none; }
 /* One Soft Clay action per view, labelled in Ink. */
 .onb-network [data-primary],
+.onb-macos-guide [data-primary],
 [data-panel="connect"] [data-section="lan"] li:not(:has([data-role="paired"])) [data-action="pair"],
 [data-panel="connect"] [data-action="connect"],
 .layout-toolbar [data-action="apply"]:not([aria-disabled="true"]),
@@ -282,7 +285,8 @@ button[aria-pressed="true"] { background: var(--accent-soft); border-color: var(
 [data-panel="broadcast"] [data-action="stop"]:not([aria-disabled="true"]) {
   border-color: color-mix(in srgb, var(--danger) 55%, transparent);
   color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 10%, var(--card));
+  background: transparent; /* a tint under danger text drops below 4.5:1 in dark mode */
+  box-shadow: none;
 }
 select, input:not([type="checkbox"]):not([type="radio"]) {
   padding: 5px 9px;
@@ -312,6 +316,17 @@ progress { accent-color: var(--fill); }
 }
 @media (prefers-contrast: more) {
   :root { --rim: color-mix(in srgb, var(--ink) 30%, transparent); --line: color-mix(in srgb, var(--ink) 30%, transparent); }
+}
+/* Windows High Contrast drops backgrounds: keep mask icons, state dots and the current page visible. */
+@media (forced-colors: active) {
+  .shell-nav button::before,
+  .shell-nav [data-attention="true"]::after,
+  .dev-meta :is([data-online="true"], [data-field="focus"], [data-field="controlling"])::before {
+    forced-color-adjust: none;
+    background: CanvasText;
+  }
+  .shell-nav button[aria-current="page"] { outline: 2px solid Highlight; outline-offset: -2px; }
+  .layout-route { forced-color-adjust: none; background: Highlight; }
 }
 @media (prefers-reduced-motion: reduce) {
   * { transition: none !important; animation: none !important; }

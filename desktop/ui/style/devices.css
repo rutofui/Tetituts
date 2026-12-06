@@ -8,6 +8,8 @@
   margin-bottom: 8px;
 }
 .dev-head h2 { margin: 0; }
+.dev-head [data-slot="back"] { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 10px; }
+.dev-head .dev-hint { order: -1; }
 .dev-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -47,6 +49,8 @@
   box-shadow: 0 2px 6px rgba(41, 38, 35, .06);
 }
 .dev-info { overflow-wrap: anywhere; }
+/* An address picker is wide: put it under the name instead of squeezing the name. */
+.dev-cand:has(select) { grid-template-columns: minmax(0, 1fr); }
 .dev-meta, .dev-actions {
   display: flex;
   flex-wrap: wrap;
@@ -57,6 +61,9 @@
   color: var(--muted);
 }
 .dev-meta { font-size: .85em; margin-top: 2px; }
+/* Notes under a device read at the same size as its status line, across the whole card. */
+.dev-peer > :is(.dev-hint, .dev-error) { grid-column: 1 / -1; }
+.dev-peer > :is(.dev-hint, .dev-error), #dev-return-shortcut { margin: 0; font-size: .85em; }
 /* Brand Guide 3.2: Muted Blue is a live link; Deep/Soft Clay marks input control; offline uses a hollow dot. */
 .dev-meta [data-online="true"] { color: var(--link); font-weight: 600; }
 .dev-meta :is([data-field="focus"], [data-field="controlling"]) { color: var(--accent); font-weight: 600; }
@@ -130,6 +137,8 @@
   backdrop-filter: blur(30px) saturate(150%);
   z-index: 10;
 }
+/* The dialog itself is only a focus parking spot, so Enter cannot accept the code by accident. */
+.dev-dialog:focus-visible { outline: none; }
 .dev-dialog h3 { margin: 0; }
 .dev-dialog code { overflow-wrap: anywhere; }
 .dev-dialog .dev-code { font-size: 2.1em; font-weight: 600; letter-spacing: .14em; color: var(--accent); }
@@ -156,7 +165,7 @@
 .onb-row button { grid-column: 2; justify-self: end; }
 .onb-row p { margin: 2px 0 0; }
 .onb-row p, .onb-state { font-size: .84em; color: var(--muted); }
-.onb-state { font-weight: 550; }
+.onb-state { font-weight: 550; justify-self: end; }
 .onb-state[data-state="granted"] { color: var(--ink); }
 .onb-state[data-state="granted"]::before { content: "✓ "; color: var(--muted); }
 .onb-state[data-state="denied"] { font-weight: 600; color: var(--ink); }

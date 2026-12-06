@@ -32,6 +32,10 @@
   align-items: center;
   padding: 5px 0;
 }
+/* A checkbox sits right after its label; the shortcut editor gets the full row. */
+.settings-row:has(> input[type="checkbox"]) { grid-template-columns: minmax(0, 1fr) auto; }
+.settings-row:has(> .settings-chord) { grid-template-columns: minmax(0, 1fr); }
+.settings-row [aria-invalid="true"] { border-color: var(--danger); }
 .settings-row > label { cursor: pointer; }
 .settings-row > input { justify-self: start; max-width: 100%; }
 .settings-row input[type="number"] { width: 7.5em; }
@@ -54,7 +58,18 @@
   align-items: center;
   justify-content: flex-end;
   gap: 12px;
+  /* Save stays in view while editing a long form. */
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  padding: 8px 12px;
+  border: 1px solid var(--rim);
+  border-radius: 14px;
+  background: linear-gradient(var(--dialog), var(--dialog)), Canvas; /* opaque: rows must not ghost through */
+  box-shadow: var(--shadow-1);
 }
+/* Keyboard focus must not land underneath the sticky Save bar. */
+html:has([data-panel="settings"]:not([hidden])), .shell-main:has(> [data-panel="settings"]:not([hidden])) { scroll-padding-bottom: 72px; }
 .settings-footer .settings-error { flex: 1; }
 .settings-form [data-action="save"][data-dirty="true"]::after {
   content: " •";
@@ -64,4 +79,8 @@
   .settings-form { grid-template-columns: minmax(0, 1fr); }
   .settings-row { grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
   .settings-row > :is(.settings-chord, .settings-folder, input:not([type="checkbox"])) { grid-column: 1 / -1; }
+}
+/* Narrow windows scroll the document, not the pane: let the sticky Save bar see that scroller. */
+@media (max-width: 780px) {
+  .shell-main:has(> [data-panel="settings"]:not([hidden])) { overflow: visible; }
 }

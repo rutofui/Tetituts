@@ -202,11 +202,13 @@ export function mount(root, ctx) {
     helpActions.append(revealBtn, relaunchBtn);
     help.append(helpActions);
     guide.replaceChildren();
+    inputActions.children[0]?.setAttribute("data-primary", ""); // izin input yang hilang adalah langkah berikutnya
     if (accMissing || listenMissing) guide.append(el("h3", {}, "Enable mouse and keyboard permissions"), inputActions);
     guide.append(help);
   }
 
   let lanVisible = false;
+  let guideFirst = false; // izin input yang hilang tampil di atas kartu jaringan
   function renderNetwork() {
     const status = stateOf("local_network");
     network.hidden = !isMac || !perms || status === "not_applicable";
@@ -223,8 +225,9 @@ export function mount(root, ctx) {
     networkHelp.hidden = ready;
     networkMessage.hidden = ready;
     const nextIsDevices = ready || openedNetworkSettings;
-    (nextIsDevices ? networkDevices : networkSettings).setAttribute("data-primary", "");
-    (nextIsDevices ? networkSettings : networkDevices).removeAttribute("data-primary");
+    networkSettings.removeAttribute("data-primary");
+    networkDevices.removeAttribute("data-primary");
+    if (!reqMissing()) (nextIsDevices ? networkDevices : networkSettings).setAttribute("data-primary", "");
   }
 
   function btnTextFor(k, s) {
@@ -254,6 +257,13 @@ export function mount(root, ctx) {
     }
     renderMacGuide();
     renderNetwork();
+    const first = !!reqMissing();
+    if (isMac && first !== guideFirst) {
+      // Hanya saat urutan berubah, agar fokus tidak lepas pada setiap pemeriksaan berkala.
+      guideFirst = first;
+      root.replaceChildren(actions, summary, ...(first ? [guide, network, otherTitle] : [network, otherTitle, guide]), message, list);
+      if (act && root.contains(act)) act.focus?.();
+    }
     otherTitle.hidden = !isMac;
     summary.hidden = isMac;
 

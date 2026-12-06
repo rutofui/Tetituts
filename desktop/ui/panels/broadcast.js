@@ -247,7 +247,10 @@ export function mount(root, ctx) {
     const why = active() || busy || state?.me?.controller !== true ? ""
       : lostSel.length ? lostSel.map(lostMonitorText).join(" ")
       : !targets.length && unavailable.length ? `The selected devices are unavailable. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
-      : !targets.length ? "Select at least one available target device." : "";
+      : targets.length ? ""
+      : !peers().length ? "Pair a device first, then select it here."
+      : peers().every(unavailableReason) ? "No device can receive a broadcast yet. See the reason next to each device."
+      : "Select at least one available target device.";
     const whyEl = el("p", why, { class: "broadcast-hint", id: "bc-start-why", "data-role": "start-why" });
     whyEl.hidden = !why;
     if (why) go.setAttribute("aria-describedby", "bc-start-why");

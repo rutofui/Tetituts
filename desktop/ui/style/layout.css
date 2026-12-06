@@ -29,7 +29,7 @@
 }
 .layout-empty { padding: 4px 10px; border-radius: 999px; background: var(--soft); color: var(--muted); }
 .layout-monitors, .layout-routes { position: absolute; inset: 0; }
-.layout-routes { pointer-events: none; }
+.layout-routes { pointer-events: none; z-index: 3; } /* crossing bars stay above a focused card, below a dragged one */
 .layout-card {
   position: absolute;
   display: flex;
@@ -68,10 +68,15 @@
 .layout-card:has([data-badge="pengendali"]) [data-badge="pengendali"] { color: var(--accent); font-weight: 650; opacity: 1; }
 .layout-card:active { cursor: grabbing; }
 .layout-card strong, .layout-card small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.layout-card small { color: var(--muted); }
+.layout-card small { color: inherit; font-size: .8rem; }
+.layout-card[data-narrow] { padding: 4px 6px; }
+.layout-card[data-narrow] strong { font-size: 0; }
+.layout-card[data-narrow] strong::after { content: attr(data-n); font-size: .84rem; }
+/* The card you are moving shows it, by pointer as well as by keyboard. */
+.layout-card:focus { outline: 2px solid var(--accent); outline-offset: 2px; z-index: 3; }
 .layout-card.offline { border: 1px dashed var(--muted); box-shadow: none; opacity: .78; }
 .layout-card.collision { border: 2px solid var(--danger); }
-.layout-card [data-badge] { font-size: .74rem; color: var(--accent); }
+.layout-card [data-badge] { font-size: .8rem; color: var(--accent); }
 .layout-card [data-badge="bentrok"] { color: var(--danger); }
 .layout-route { position: absolute; border-radius: 3px; background: var(--accent); }
 .layout-toolbar {
@@ -82,10 +87,12 @@
   margin: 0;
 }
 .layout-toolbar [data-status] {
-  margin: 0 auto 0 6px;
+  margin: 0 0 0 6px;
   font-size: .86rem;
   color: var(--muted);
 }
+/* Cancel and Apply stay put whether or not a status message is showing. */
+.layout-toolbar [data-action="cancel"] { margin-inline-start: auto; }
 .layout-toolbar [aria-disabled="true"] { opacity: .55; }
 .layout-sync-status {
   margin: 0;

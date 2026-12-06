@@ -176,7 +176,9 @@ export function mount(root, ctx) {
       meta.append(el("span", { "data-field": "controlling" }, "Controlling this computer"));
     }
     info.append(meta);
-    if (p.last_error) info.append(el("p", { class: "dev-error", "data-field": "last_error" }, p.last_error));
+    // Catatan di bawah nama memakai lebar kartu penuh, bukan kolom info yang sempit.
+    const notes = [];
+    if (p.last_error) notes.push(el("p", { class: "dev-error", "data-field": "last_error" }, `Last error: ${p.last_error}`));
 
     const acts = el("div", { class: "dev-actions" });
     const name = p.name || "this device";
@@ -194,15 +196,15 @@ export function mount(root, ctx) {
       if (notController) described.push("dev-controller-hint"); // petunjuk pengendali di atas daftar
       else if (why) {
         const whyId = `dev-why-${p.id}`;
-        info.append(el("p", { class: "dev-hint", id: whyId, "data-field": "control-why" }, why));
+        notes.push(el("p", { class: "dev-hint", id: whyId, "data-field": "control-why" }, why));
         described.push(whyId);
-      } else if (state?.me?.controller && chord) described.push("dev-return-shortcut");
+      } else if (state?.me?.controller && chord && (state.focus?.mode ?? "local") === "local") described.push("dev-return-shortcut"); // saat jauh, petunjuk itu milik tombol Kembali
       if (described.length) focus.setAttribute("aria-describedby", described.join(" "));
       acts.append(focus, disconnect);
     } else {
       acts.append(btn("connect", "Connect", () => run("peer_connect", { peer: p.id }, "Connecting…")));
     }
-    row.append(info, acts);
+    row.append(info, acts, ...notes);
 
     const details = el("details", { class: "dev-details" });
     if (expanded) details.setAttribute("open", "");
@@ -280,7 +282,10 @@ export function mount(root, ctx) {
     info.append(el("strong", { "data-field": "name" }, c.name || "Unnamed device"));
     const meta = el("div", { class: "dev-meta" });
     meta.append(el("span", { "data-field": "source" }, SOURCES[c.source] ?? c.source));
-    meta.append(el("span", { "data-field": "address" }, (c.addresses ?? []).join(", ") || c.ble_id || "Address unavailable"));
+    // Beberapa alamat sudah tampil di <select>: jangan cetak dua kali.
+    const multi = c.source !== "ble" && (c.addresses ?? []).length > 1;
+    meta.append(el("span", { "data-field": "address" },
+      multi ? `${c.addresses.length} addresses` : (c.addresses ?? []).join(", ") || c.ble_id || "Address unavailable"));
     if (c.paired_hint) meta.append(el("span", { "data-field": "paired" }, "Already paired"));
     info.append(meta);
     row.append(info);
@@ -306,14 +311,16 @@ export function mount(root, ctx) {
       sel.addEventListener("change", () => {
         candAddr.set(key, [...(candAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]);
       });
-      row.append(sel);
     }
     const b = btn("pair", c.paired_hint ? "Pair again" : "Pair", () => {
       const ep = c.source === "ble" ? endpoint : list.length ? toEndpoint(addrOf()) : null;
       if (ep) run("pair_with", { endpoint: ep }, `Pairing with ${c.name}…`);
     });
     if (!endpoint) { b.disabled = true; b.setAttribute("disabled", ""); }
-    row.append(b);
+    const acts = el("div", { class: "dev-actions" });
+    if (sel) acts.append(sel);
+    acts.append(b);
+    row.append(acts);
     return row;
   }
 
@@ -334,11 +341,14 @@ export function mount(root, ctx) {
       info.append(el("p", { "data-field": "attempts" }, `Attempts remaining: ${pv.attempts_left}`));
       kids.push(btn("pairing-close", "Close pairing", () => run("pairing_close", undefined)));
     } else {
-      info.append(el("p", {}, "Select this on the computer you want to add, then select Pair next to it on the other computer. Stays open for 60 seconds."));
-      if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
       const listening = state?.me?.listening !== false;
+      info.append(listening
+        ? el("p", {}, `To add this computer from another one, select Allow pairing here, then select Pair next to ${state?.me?.name || "this computer"} on the other computer. Pairing stays open for 60 seconds.`)
+        : el("p", { id: "dev-listen-off", "data-field": "listening-off" }, "Incoming connections are off. Turn on “Accept incoming connections” in Settings to pair from another computer."));
+      if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
+      if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
       kids.push(btn("pairing-open", "Allow pairing", () => run("pairing_open", undefined, "Accepting pairing requests."),
-        listening ? {} : { disabled: "", title: "Turn on “Accept incoming connections” in Settings" }));
+        listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", title: "Turn on “Accept incoming connections” in Settings" }));
     }
     addresses.update(state?.me);
     winControls.replaceChildren(...kids);
@@ -584,9 +594,10 @@ export function mount(root, ctx) {
     const pl = el("ul", { class: "dev-list" });
     const chord = formatChord(state?.settings?.chord, ctx.os ?? localOs());
     pl.append(...peers.map((p) => peerRow(p, open.has(p.id), chord)));
-    const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, `Return to this computer: ${chord}.`);
     const canControl = state?.me?.controller && peers.some(p => p.online);
     const away = f && f.mode !== "local";
+    // Saat jauh, petunjuk ini duduk di samping tombol berlabel sama: jangan ulangi labelnya.
+    const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, away ? `Or press ${chord}.` : `Return to this computer: ${chord}.`);
     if (chord && away) back.append(shortcut);
     peersEl.replaceChildren(header, ...(chord && canControl && !away ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" },
       state ? "No paired devices yet. Select Allow pairing on the other computer, then select Pair next to it under Nearby devices." : "Loading devices…"));

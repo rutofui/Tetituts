@@ -339,7 +339,7 @@ export function mount(root, ctx) {
     sigs.zones = sig;
     const kids = [];
     dropHint.hidden = !zs.length;
-    if (!zs.length) kids.push(text("p", {}, "No target devices yet."));
+    if (!zs.length) kids.push(text("p", {}, "No devices to send to yet. Pair or connect a computer in Devices."));
     for (const z of zs) {
       const on = selected === z.id;
       const li = h("div", { "data-zone": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
@@ -412,12 +412,13 @@ export function mount(root, ctx) {
         pick({ type: "rename", name });
       };
       input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); doRename(); } });
-      row.appendChild(btn("Rename", doRename, lock({ "data-fk": fk("rename", entry) })));
-      row.appendChild(btn("Skip", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry) })));
-      row.appendChild(btn("Retry save", () => pick({ type: "retry" }), lock({
-        "data-fk": fk("retry", entry), title: "Try saving with the same name after moving the existing file",
-      })));
       const c = ch.get(entry);
+      const on = (type) => ({ "aria-pressed": String(c?.type === type) }); // pilihan terlihat pada tombolnya
+      row.appendChild(btn("Rename", doRename, lock({ "data-fk": fk("rename", entry), ...on("rename") })));
+      row.appendChild(btn("Skip", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry), ...on("skip") })));
+      row.appendChild(btn("Retry save", () => pick({ type: "retry" }), lock({
+        "data-fk": fk("retry", entry), ...on("retry"), title: "Try saving with the same name after moving the existing file",
+      })));
       row.appendChild(text("span", { "data-choice": "" }, c ? ` Choice: ${c.type === "rename" ? `rename to ${c.name}` : c.type === "skip" ? "skip" : "retry with the same name"}` : " No action selected"));
       ul.appendChild(row);
     }

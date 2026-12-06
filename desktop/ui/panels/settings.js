@@ -272,7 +272,12 @@ export function mount(root, ctx) {
     }
   }
 
-  const clearErrors = () => { for (const n of Object.values(errs)) n.textContent = ""; formErr.textContent = ""; };
+  const invalid = { name: () => controls.name, port: () => controls.port, chord: () => controls.chord_key };
+  const clearErrors = () => {
+    for (const n of Object.values(errs)) n.textContent = "";
+    for (const c of Object.values(invalid)) c()?.removeAttribute("aria-invalid");
+    formErr.textContent = "";
+  };
 
   // ---- aksi ----
   async function doSave() {
@@ -286,6 +291,11 @@ export function mount(root, ctx) {
     const v = validateSettings(s);
     if (!v.ok) {
       for (const [k, msg] of Object.entries(v.errors)) errs[k].textContent = msg;
+      // Bawa pengguna ke kolom yang salah: di jendela kecil pesannya bisa berada di luar layar.
+      const bad = Object.keys(invalid).filter((k) => v.errors[k]);
+      for (const k of bad) invalid[k]()?.setAttribute("aria-invalid", "true");
+      invalid[bad[0]]?.()?.focus?.();
+      errs[bad[0]]?.scrollIntoView?.({ block: "center" }); // keluar dari bawah bilah Save yang menempel
       return;
     }
     s.port = Number(String(s.port).trim());

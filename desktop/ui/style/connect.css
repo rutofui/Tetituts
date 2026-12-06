@@ -105,3 +105,7 @@
   [data-panel="connect"] [data-section="lan"] { order: -2; }
   [data-panel="connect"] [data-section="me"] { order: -1; }
 }
+/* The side column is narrow: stack the address over its Copy button so IPv6 is not cut off. */
+@media (min-width: 821px) {
+  [data-panel="connect"] [data-section="me"] .local-addresses input { flex-basis: 100%; }
+}

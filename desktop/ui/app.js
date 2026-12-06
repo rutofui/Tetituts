@@ -74,7 +74,7 @@ export async function start(doc = globalThis.document) {
         noticeTimer = setTimeout(() => {
           noticeTimer = null;
           noticeEl.textContent = "";
-        }, 6000);
+        }, Math.max(6000, msg.length * 70)); // pesan panjang butuh waktu baca lebih lama
         noticeTimer?.unref?.();
       }
       const x = doc.createElement("button");
@@ -113,6 +113,7 @@ export async function start(doc = globalThis.document) {
       else b.removeAttribute("aria-current");
     }
     if (main && changed) main.scrollTop = 0;
+    if (changed) doc.scrollingElement?.scrollTo?.(0, 0); // jendela sempit: dokumen yang bergulir, bukan main
     if (focus) {
       sections[name].setAttribute("tabindex", "-1");
       let dest = sections[name];

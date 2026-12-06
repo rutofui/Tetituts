@@ -1221,3 +1221,31 @@ test("baris status yang hanya terlihat sebagian dianggap tidak terlihat", async 
   assert.equal(seen.length, 1);
   assert.equal(status.getAttribute("aria-live"), "polite");
 });
+
+// ---- audit UI/UX 3 ----
+test("koneksi masuk mati: Allow pairing nonaktif dengan alasannya dan Open Settings membuka Pengaturan", async () => {
+  const s = base();
+  s.me.listening = false;
+  s.pairing = { open_until: null, attempts_left: 0, closed_reason: null };
+  const shown = [];
+  const m = await open(s, { show: (p) => shown.push(p) });
+  const win = q(m, '[data-section="pairing-window"]');
+  const allow = win.querySelector('[data-action="pairing-open"]');
+  const note = win.querySelector('[data-field="listening-off"]');
+  assert.ok(allow.hasAttribute("disabled"));
+  assert.match(note.textContent, /Incoming connections are off/);
+  assert.equal(allow.getAttribute("aria-describedby"), note.getAttribute("id"));
+  allow.click();
+  await tick();
+  assert.equal(cmds(m, "pairing_open").length, 0);
+  win.querySelector('[data-action="settings"]').click();
+  assert.deepEqual(shown, ["settings"]);
+  // Koneksi masuk dinyalakan lagi: tombol aktif, tanpa jalan pintas dan tanpa rujukan ke catatan yang hilang.
+  m.panel.update({ ...s, me: { ...s.me, listening: true } });
+  const again = win.querySelector('[data-action="pairing-open"]');
+  assert.equal(again.hasAttribute("disabled"), false);
+  assert.ok(!again.getAttribute("aria-describedby"));
+  assert.ok(!win.querySelector('[data-action="settings"]'));
+  assert.ok(!win.querySelector('[data-field="listening-off"]'));
+  m.panel.unmount();
+});

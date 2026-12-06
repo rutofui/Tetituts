@@ -666,9 +666,10 @@ export function mount(root, ctx) {
 
   function candidateRow(c, withTry) {
     const li = h("li", { "data-candidate": c.name, "data-cand-addrs": sortAddresses(c.addresses).join(",") });
-    li.append(h("span", { "data-role": "name" }, c.name), h("span", { "data-role": "addr" }, ` ${(c.addresses ?? []).join(", ")}`));
     const pickAddr = addressPicker(c);
-    if (pickAddr) li.append(pickAddr);
+    li.append(h("span", { "data-role": "name" }, c.name));
+    // Pemilih alamat sudah menampilkan semua alamat: jangan cetak dua kali.
+    li.append(pickAddr ?? h("span", { "data-role": "addr" }, ` ${(c.addresses ?? []).join(", ")}`));
     const addrOf = () => candidateAddr(c, pickAddr);
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     if (withTry) {

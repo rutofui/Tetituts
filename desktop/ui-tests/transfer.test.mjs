@@ -1324,3 +1324,26 @@ test("snapshot tersimpan yang dipancarkan ulang tidak mengembalikan identitas at
   assert.equal(buttons(m.root, /^Show files$/).length, 1);
   m.panel.unmount();
 });
+
+// ---- audit UI/UX 3 ----
+test("konflik: aria-pressed menandai pilihan tiap nama dan pindah saat pilihan diganti", async () => {
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt"] }, { direction: "receive" }));
+  const row = (e) => m.root.querySelector(`li[data-entry="${e}"]`);
+  const pressed = (e) => Object.fromEntries(["Rename", "Skip", "Retry save"].map((t) => [t, one(row(e), new RegExp(`^${t}$`)).getAttribute("aria-pressed")]));
+  const none = { Rename: "false", Skip: "false", "Retry save": "false" };
+  assert.deepEqual(pressed("a.txt"), none);
+  one(row("a.txt"), /^Skip$/).click();
+  assert.deepEqual(pressed("a.txt"), { ...none, Skip: "true" });
+  assert.deepEqual(pressed("b.txt"), none, "pilihan satu nama tidak menandai nama lain");
+  one(row("a.txt"), /^Retry save$/).click();
+  assert.deepEqual(pressed("a.txt"), { ...none, "Retry save": "true" });
+  // Rename tanpa nama ditolak: tidak ada yang tertandai sebagai pilihan rename.
+  one(row("b.txt"), /^Rename$/).click();
+  assert.equal(pressed("b.txt").Rename, "false");
+  const input = row("b.txt").querySelector("input");
+  input.value = "c.txt";
+  input.dispatch("input");
+  one(row("b.txt"), /^Rename$/).click();
+  assert.deepEqual(pressed("b.txt"), { ...none, Rename: "true" });
+  m.panel.unmount();
+});

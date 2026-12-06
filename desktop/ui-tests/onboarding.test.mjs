@@ -227,6 +227,7 @@ test("macOS: akses jaringan lokal, bantuan input terpisah dan periksa ulang saat
     const raw = structuredClone(readRawFixtures());
     raw.state.os_permissions.local_network = "denied";
     raw.state.os_permissions.pasteboard = "not_determined";
+    raw.state.os_permissions.accessibility = "granted"; // izin input lengkap: tombol jaringan jadi aksi utama
     const all = Object.fromEntries(Object.keys(raw.state.os_permissions).map((k) => [k, "granted"]));
     const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
     m.ipc.useFake({
@@ -302,5 +303,26 @@ test("macOS: status LAN yang tak terbaca mengikuti penemuan perangkat tanpa meng
   assert.match(title.textContent, /Devices found/);
   m.panel.update(raw.state);
   assert.equal(title.textContent, "Connect over the local network");
+  m.panel.unmount();
+});
+
+// ---- audit UI/UX 3 ----
+test("macOS: izin input yang hilang tampil di atas kartu jaringan dan memegang tombol utama", async () => {
+  const raw = structuredClone(readRawFixtures());
+  Object.assign(raw.state.os_permissions, { accessibility: "denied", listen_events: "denied", local_network: "denied" });
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+  m.panel.update(raw.state);
+  const top = (n) => { while (n.parent !== m.root) n = n.parent; return m.root.children.indexOf(n); };
+  const guide = () => m.root.querySelector("[data-macos-guide]");
+  const network = () => m.root.querySelector('[data-action="network-settings"]');
+  const primary = () => m.root.querySelectorAll("[data-primary]").map((b) => b.getAttribute("data-action"));
+  assert.ok(top(guide()) < top(network()), "panduan izin input lebih dulu");
+  assert.deepEqual(primary(), ["guide-accessibility"], "hanya satu tombol utama, bukan tombol jaringan");
+  // Izin input lengkap: kartu jaringan kembali ke atas dan mengambil tombol utama.
+  const done = structuredClone(raw.state);
+  Object.assign(done.os_permissions, { accessibility: "granted", listen_events: "granted" });
+  m.panel.update(done);
+  assert.ok(top(network()) < top(guide()), "kartu jaringan lebih dulu");
+  assert.deepEqual(primary(), ["network-settings"]);
   m.panel.unmount();
 });
