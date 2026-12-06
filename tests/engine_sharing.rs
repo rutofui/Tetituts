@@ -724,7 +724,7 @@ fn permission_revoked_while_suspended_cleans_staging() {
     let src = write_file(r.scratch.path(), "dicabut.bin", 4 * MIB, 8);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
-    let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
+    let inc = wait_incoming(&r.b, &[], "B menerima data", running_with_progress);
     r.rb.refuse(true);
     r.rb.cut();
     wait_transfer(&r.b, inc.offer, "tertangguh", |t| {
@@ -1679,9 +1679,9 @@ fn forget_of_a_connected_sender_cancels_transfer_and_cleans_hub_staging() {
     let src = write_file(r.scratch.path(), "lupa.bin", 10 * MIB, 21);
     r.rb.throttle(Some(2 * MIB as u64));
     send(&r.b, r.a.id, std::slice::from_ref(&src));
-    let inc = wait_incoming(&r.a, &[], "hub menerima >= 30%", |t| {
-        progress_at_least(t, 30)
-    });
+    // Cancellation needs an active transfer with staged bytes, not a particular
+    // throughput within WAIT on a shared CI runner.
+    let inc = wait_incoming(&r.a, &[], "hub menerima data", running_with_progress);
     assert!(!leftovers(r.a.dir.path()).is_empty(), "staging ada");
     r.a.call_ok(Cmd::Forget { peer: r.b.id });
     let t = wait_transfer(&r.a, inc.offer, "hub: berakhir (bukan Suspended)", |t| {
@@ -1699,7 +1699,7 @@ fn files_receive_revoked_at_receiver_while_connected_ends_without_done_and_clean
     let src = write_file(r.scratch.path(), "dicabut.bin", 10 * MIB, 9);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
-    let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
+    let inc = wait_incoming(&r.b, &[], "B menerima data", running_with_progress);
     assert!(!leftovers(r.b.dir.path()).is_empty(), "staging ada");
     r.b.call_ok(Cmd::SetPerms {
         peer: r.a.id,

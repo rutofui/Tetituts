@@ -321,12 +321,11 @@ fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
             .manual_clock()
             .tuning(|t| t.pair_confirm_timeout = Duration::from_secs(30)),
     );
-    let relay = TcpRelay::in_front_of(&host);
     pair_with(
         &host,
         &guest,
         PairOpts {
-            via: Some(relay.endpoint()),
+            via: None,
             host_perms: Perms::default(),
             guest_perms: Perms::default(),
             make_controller: false,
@@ -336,6 +335,9 @@ fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
     assert!(first.iter().any(|p| p.id == host.id && !p.pending));
     let added_at = first.iter().find(|p| p.id == host.id).unwrap().added_at;
     guest.advance(Duration::from_secs(3600));
+    // Isolate re-pairing from the existing session: its keepalive/Hello bytes must
+    // not satisfy wait_bytes_above before the pairing Confirm has been forwarded.
+    let relay = TcpRelay::in_front_of(&host);
     // Pairing ulang; `ConfirmAck` host ditahan seperti `pending_guest`.
     let at = start_pairing(&host, &guest, Some(relay.endpoint()));
     let before = relay.bytes(Dir::ToClient);
