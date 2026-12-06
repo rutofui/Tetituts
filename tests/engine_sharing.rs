@@ -724,7 +724,7 @@ fn permission_revoked_while_suspended_cleans_staging() {
     let src = write_file(r.scratch.path(), "dicabut.bin", 4 * MIB, 8);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
-    let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
+    let inc = wait_incoming(&r.b, &[], "B menerima data", running_with_progress);
     r.rb.refuse(true);
     r.rb.cut();
     wait_transfer(&r.b, inc.offer, "tertangguh", |t| {
@@ -1095,6 +1095,7 @@ mod preparation {
         snapshots: AtomicUsize,
         legacy: bool,
         cut_data: AtomicBool,
+        cut_connections: AtomicUsize,
         held_result: AtomicBool,
     }
     // Satu kegagalan baca per injeksi. Salinan pengganti terjadi sebelum retry.
@@ -1267,7 +1268,11 @@ mod preparation {
             o: OfferId,
             n: Connection,
         ) {
-            if !self.gate.cut_data.swap(false, SeqCst) {
+            if self.gate.cut_data.load(SeqCst) {
+                // Keep the fault active through retries; a fast reconnect must
+                // not turn the failure scenario into a successful transfer.
+                self.gate.cut_connections.fetch_add(1, SeqCst);
+            } else {
                 self.call(cx, |s, c| s.on_data_connection(c, p, o, n));
             }
         }
@@ -1400,14 +1405,27 @@ mod preparation {
             }
             gate.seconds.store(80, SeqCst);
             if scenario == BrokenChannel {
-                assert!(poll_until(WAIT, || !gate.cut_data.load(SeqCst)));
-                gate.seconds.store(260, SeqCst);
-            }
-            if matches!(scenario, HashMismatch | BrokenChannel) {
+                assert!(poll_until(WAIT, || gate.cut_connections.load(SeqCst) > 0));
+                // StartSend/StartReceive and worker results arrive asynchronously.
+                // Keep advancing time until failure instead of jumping once before
+                // a delayed StartReceive has installed its data-wait deadline.
+                assert!(
+                    poll_until(WAIT, || {
+                        if target.sharing_view().clipboard.status == ClipboardStatus::Failed {
+                            return true;
+                        }
+                        gate.seconds.fetch_add(1, SeqCst);
+                        false
+                    }),
+                    "broken data channel did not fail: {:?}",
+                    target.sharing_view()
+                );
+            } else if scenario == HashMismatch {
                 target.expect_sharing("kegagalan data sampai ke clipboard", |v| {
                     v.clipboard.status == ClipboardStatus::Failed
                 });
             }
+            gate.cut_data.store(false, SeqCst);
             if scenario != Progress {
                 let next = write_file(scratch.path(), "baru", 7000, 54);
                 if replace_during_retry {
@@ -1679,9 +1697,9 @@ fn forget_of_a_connected_sender_cancels_transfer_and_cleans_hub_staging() {
     let src = write_file(r.scratch.path(), "lupa.bin", 10 * MIB, 21);
     r.rb.throttle(Some(2 * MIB as u64));
     send(&r.b, r.a.id, std::slice::from_ref(&src));
-    let inc = wait_incoming(&r.a, &[], "hub menerima >= 30%", |t| {
-        progress_at_least(t, 30)
-    });
+    // Cancellation needs an active transfer with staged bytes, not a particular
+    // throughput within WAIT on a shared CI runner.
+    let inc = wait_incoming(&r.a, &[], "hub menerima data", running_with_progress);
     assert!(!leftovers(r.a.dir.path()).is_empty(), "staging ada");
     r.a.call_ok(Cmd::Forget { peer: r.b.id });
     let t = wait_transfer(&r.a, inc.offer, "hub: berakhir (bukan Suspended)", |t| {
@@ -1699,7 +1717,7 @@ fn files_receive_revoked_at_receiver_while_connected_ends_without_done_and_clean
     let src = write_file(r.scratch.path(), "dicabut.bin", 10 * MIB, 9);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
-    let inc = wait_incoming(&r.b, &[], "B menerima >= 30%", |t| progress_at_least(t, 30));
+    let inc = wait_incoming(&r.b, &[], "B menerima data", running_with_progress);
     assert!(!leftovers(r.b.dir.path()).is_empty(), "staging ada");
     r.b.call_ok(Cmd::SetPerms {
         peer: r.a.id,

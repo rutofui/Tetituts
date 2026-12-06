@@ -12,6 +12,10 @@
 //! - `Suppress`: tap AKTIF (`kCGEventTapOptionDefault`) yang mengembalikan NULL untuk semua
 //!   event non-`TAG` (event lokal dijatuhkan), ditambah tap keyboard penuh. `CursorGuard`
 //!   memisahkan kursor dari gerak mouse fisik agar kursor tetap diam dan terlihat.
+//!   Tambahan aditif (mode pointer bersama): `set_hide_cursor(true)` membuat `Suppress`
+//!   berikutnya juga MENYEMBUNYIKAN kursor (`CursorGuard::hide`, ditegaskan ulang tiap
+//!   putaran utas); semua jalur keluar menampilkannya lagi lewat penjaga yang sama, dan
+//!   kursor dilompatkan ke titik pulih SEBELUM ditampilkan. Mati sejak tiap `start`.
 //!   Aplikasi TIDAK perlu berada di depan (jendela tersembunyi/baki, atau aplikasi lain
 //!   aktif): Quartz dapat mengabaikan pemisahan itu untuk proses latar, jadi kursor yang
 //!   bergeser dikembalikan ke jangkar lewat warp tanpa jeda (callback + putaran utas) dan
@@ -780,6 +784,8 @@ struct Shared {
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
     suppress_since: Mutex<Option<Instant>>,
     cancel: AtomicBool,
+    /// Mode pointer bersama: `Suppress` berikutnya menyembunyikan kursor (`set_hide_cursor`).
+    hide_cursor: AtomicBool,
     /// CFRunLoop milik utas capture agar `shutdown`/`set_mode` bisa membangunkannya seketika.
     runloop: Mutex<Option<usize>>,
 }
@@ -790,6 +796,7 @@ impl Shared {
             state: Mutex::new(ChordState::new()),
             suppress_since: Mutex::new(None),
             cancel: AtomicBool::new(false),
+            hide_cursor: AtomicBool::new(false),
             runloop: Mutex::new(None),
         })
     }
@@ -846,13 +853,18 @@ fn edge(raw: &Raw, decoder: &Decoder) -> Option<(Physical, bool)> {
 struct Owners {
     local: BTreeSet<Physical>,
     remote: BTreeSet<Physical>,
+    /// Mode pointer bersama (`set_hide_cursor`): pengikut berada di `Suppress` selama pointer
+    /// di perangkat lain, jadi tuts yang tak bisa diterjemahkan (tanpa HID usage, CapsLock, Fn)
+    /// dibiarkan bekerja lokal alih-alih ditelan lalu hilang. Mati: perilaku klasik persis.
+    pass_unmapped: bool,
 }
 
 impl Owners {
     // Saat Observe, snapshot HID mencakup tuts biasa dan input sebelum tap dipasang.
     fn remote_event(&mut self, raw: &Raw, decoder: &Decoder, suppress: bool) -> bool {
         let Some((control, down)) = edge(raw, decoder) else {
-            return suppress;
+            // flagsChanged tanpa sisi modifier = CapsLock/Fn: tidak pernah diteruskan.
+            return suppress && !(self.pass_unmapped && raw.kind == 12);
         };
         if !down {
             self.local.remove(&control);
@@ -865,6 +877,11 @@ impl Owners {
         }
         if self.remote.contains(&control) {
             return true;
+        }
+        // Tidak dicatat sebagai milik remote, sehingga Up-nya ikut lolos (keputusan sama
+        // dengan Down); Down yang telanjur ditelan tetap ditelan lewat cabang di atas.
+        if self.pass_unmapped && raw.kind == 10 && keymap::usage_for(raw.keycode).is_none() {
+            return false;
         }
         if self.local.contains(&control) || raw.autorepeat != 0 && raw.kind == 10 {
             return false;
@@ -1052,6 +1069,7 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     let pending_before = cb.pending.is_some();
     let suppress = cb.suppress && !pending_before;
     let chord = lock(&cb.shared.state);
+    cb.owners.pass_unmapped = cb.shared.hide_cursor.load(Ordering::Acquire);
     let remote = cb
         .owners
         .route(&raw, &mut cb.decoder, &chord.chord, suppress, |o| {
@@ -1201,15 +1219,41 @@ impl Engine {
     }
 
     fn restore_cursor(&mut self) -> io::Result<()> {
+        self.restore_cursor_with(|at| {
+            // Layar bisa berubah selama kendali (monitor dicabut, layar utama berganti)
+            // sehingga titik asal tak lagi ada: kursor tetap di tempat OS.
+            let _ = hold_anchor(at);
+        });
+        Ok(())
+    }
+
+    /// `warp` = lompat ke titik pulih (diganti tes). Kursor tersembunyi dilompatkan DULU,
+    /// baru ditampilkan, agar tidak berkedip di titik lama; tanpa hide urutannya seperti dulu
+    /// (asosiasi pulih, lalu lompat).
+    fn restore_cursor_with(&mut self, mut warp: impl FnMut((f64, f64))) {
         *lock(&self.shared.suppress_since) = None;
+        let at = self.origin.take();
+        let hidden = self.cursor.as_ref().is_some_and(CursorGuard::is_hidden);
+        if let Some(at) = at.filter(|_| hidden) {
+            warp(at);
+        }
         self.cursor.take();
         self.cb().anchor = None;
-        if let Some(at) = self.origin.take() {
-            // Asosiasi sudah pulih. Layar bisa berubah selama kendali (monitor dicabut, layar
-            // utama berganti) sehingga titik asal tak lagi ada: kursor tetap di tempat OS.
-            let _ = hold_anchor(at);
+        if let Some(at) = at.filter(|_| !hidden) {
+            warp(at);
         }
-        Ok(())
+    }
+
+    /// Simpan penjaga `Suppress`; mode pointer bersama menyembunyikan kursornya dulu. Hide
+    /// yang gagal/tak berpengaruh = seperti dulu (kursor beku dan terlihat; `keep_hidden` di
+    /// `serve` yang memeriksanya).
+    fn keep_cursor(&mut self, mut cursor: Option<CursorGuard>) {
+        if self.shared.hide_cursor.load(Ordering::Acquire) {
+            if let Some(guard) = cursor.as_mut() {
+                let _ = guard.hide();
+            }
+        }
+        self.cursor = cursor;
     }
 
     /// Input lokal kembali: kursor diasosiasikan DULU (H6), lalu tap aktif dilepas.
@@ -1298,7 +1342,7 @@ impl Engine {
         );
         self.swap(tap, true);
         self.tail = false;
-        self.cursor = cursor;
+        self.keep_cursor(cursor);
         self.origin = Some(anchor);
         self.cb().anchor = Some(anchor);
         self.cb().decoder = Decoder::default();
@@ -1448,6 +1492,9 @@ impl Engine {
                 && !self.demote(Demote::Watchdog)
             {
                 return Outcome::Lost;
+            }
+            if let Some(guard) = self.cursor.as_mut() {
+                guard.keep_hidden(); // hanya bekerja bila penjaga ini menyembunyikan
             }
             if now.saturating_duration_since(last_slow) >= Duration::from_millis(250) {
                 last_slow = now;
@@ -1627,6 +1674,8 @@ impl Control {
         self.shared.wake();
         if let Some(handle) = lock(&self.thread).take() {
             let _ = handle.join();
+            // "Mati sejak tiap `start`" juga berlaku untuk modifier lokal sink.
+            crate::inject::LOCAL_MODS.store(false, Ordering::Release);
         }
     }
 
@@ -1729,6 +1778,12 @@ impl CaptureControl for Control {
             .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "Input capture has stopped"))?;
         self.shared.wake();
         wait_cursor_ack(rx)
+    }
+
+    fn set_hide_cursor(&self, on: bool) {
+        self.shared.hide_cursor.store(on, Ordering::Release);
+        // Satu-satunya sinyal "mode pointer bersama" yang sampai ke crate ini: sink ikut.
+        crate::inject::LOCAL_MODS.store(on, Ordering::Release);
     }
 
     fn any_held(&self) -> io::Result<bool> {
@@ -2431,6 +2486,75 @@ mod input_tests {
         worker.join().unwrap();
     }
 
+    /// `Engine` tanpa tap dan tanpa utas: hanya jalur kursor yang disentuh (OS tiruan).
+    fn bare_engine(shared: &Arc<Shared>) -> Engine {
+        let (tx, _rx) = mpsc::sync_channel(1);
+        let cb = Box::into_raw(Box::new(Cb {
+            shared: Arc::clone(shared),
+            pump: Pump::new(tx),
+            decoder: Decoder::default(),
+            owners: Owners::default(),
+            anchor: None,
+            tap: std::ptr::null_mut(),
+            suppress: false,
+            pending: None,
+        }));
+        Engine {
+            shared: Arc::clone(shared),
+            cb,
+            tap: None,
+            cursor: None,
+            origin: None,
+            machine: Machine::new(),
+            tail: false,
+        }
+    }
+
+    #[test]
+    fn shared_hide_follows_the_flag_and_every_exit_path_shows_again() {
+        use crate::cursor::input_tests::{fake_guard, log, take_log};
+        let ctl = Control::detached(); // `Shared` baru seperti tiap `start`: flag mati
+        let enter = |e: &mut Engine| {
+            let guard = fake_guard();
+            take_log(); // buang "assoc0"
+            e.keep_cursor(Some(guard));
+        };
+        let mut e = bare_engine(&ctl.shared);
+
+        // Flag mati: tanpa hide, tanpa pembacaan visibilitas, urutan pulih seperti dulu.
+        enter(&mut e);
+        e.origin = Some((3.0, 4.0));
+        e.restore_cursor_with(|_| log("warp"));
+        assert_eq!(take_log(), ["assoc1", "warp"]);
+        assert_eq!(crate::inject::os_local_mods(), 0); // sink: tanpa modifier lokal
+
+        ctl.set_hide_cursor(true);
+        assert!(crate::inject::LOCAL_MODS.load(Ordering::Acquire));
+        // Titik pulih: lompat DULU, baru tampil.
+        enter(&mut e);
+        e.origin = Some((3.0, 4.0));
+        e.restore_cursor_with(|_| log("warp"));
+        assert_eq!(take_log(), ["hide", "warp", "show", "assoc1"]);
+        // Jalur keluar lain (tanpa titik pulih agar kursor nyata tak disentuh).
+        let shown = ["hide", "show", "assoc1"];
+        enter(&mut e);
+        e.restore_cursor().unwrap(); // Release / tail
+        assert_eq!(take_log(), shown);
+        enter(&mut e);
+        e.restore_local().unwrap(); // turun, izin hilang, akhir utas
+        assert_eq!(take_log(), shown);
+        enter(&mut e);
+        drop(e); // panic / Drop
+        assert_eq!(take_log(), shown);
+
+        ctl.set_hide_cursor(false);
+        assert_eq!(crate::inject::os_local_mods(), 0); // sink kembali seperti dulu
+        let mut e = bare_engine(&ctl.shared);
+        enter(&mut e);
+        drop(e);
+        assert_eq!(take_log(), ["assoc1"]);
+    }
+
     #[test]
     fn input_denied_permission_never_installs_a_tap() {
         let (tx, _rx) = mpsc::sync_channel(1);
@@ -2753,6 +2877,68 @@ mod input_tests {
             assert_eq!(seen, [Out::Input(Input::Down(control))]);
             assert!(owners.allow_suppress(false).is_ok());
         }
+    }
+
+    #[test]
+    fn shared_unmapped_keys_and_capslock_act_locally_instead_of_being_lost() {
+        const MISSION_CONTROL: i64 = 160;
+        assert_eq!(keymap::usage_for(MISSION_CONTROL), None);
+        let chord = Chord::default();
+        let caps = flags_ev(57, 1 << 16);
+        let fn_key = flags_ev(63, 1 << 23);
+        let down = key(10, MISSION_CONTROL, 0);
+        let up = key(11, MISSION_CONTROL, 0);
+        let repeat = Raw {
+            autorepeat: 1,
+            ..down
+        };
+
+        // Klasik (sakelar mati): ditelan, tidak dilaporkan.
+        let mut owners = Owners::default();
+        let mut dec = Decoder::default();
+        let mut seen = Vec::new();
+        for raw in [down, repeat, up, caps, fn_key] {
+            assert!(owners.route(&raw, &mut dec, &chord, true, |o| seen.push(o)));
+        }
+        // Down yang telanjur ditelan: Up-nya tetap ditelan walau sakelar baru dinyalakan.
+        assert!(owners.route(&down, &mut dec, &chord, true, |o| seen.push(o)));
+        owners.pass_unmapped = true;
+        assert!(owners.route(&repeat, &mut dec, &chord, true, |o| seen.push(o)));
+        assert!(owners.route(&up, &mut dec, &chord, true, |o| seen.push(o)));
+
+        // Mode bersama: lolos ke OS lokal, tidak diteruskan, tidak dicatat milik remote.
+        for raw in [down, repeat, caps, fn_key] {
+            assert!(!owners.route(&raw, &mut dec, &chord, true, |o| seen.push(o)));
+        }
+        assert!(owners.allow_suppress(false).is_ok());
+        // Up mengikuti Down, juga bila mode sudah turun ke Observe atau sakelar dimatikan.
+        assert!(!owners.route(&up, &mut dec, &chord, true, |o| seen.push(o)));
+        assert!(!owners.route(&down, &mut dec, &chord, true, |o| seen.push(o)));
+        owners.pass_unmapped = false;
+        assert!(!owners.route(&up, &mut dec, &chord, false, |o| seen.push(o)));
+        assert!(seen.is_empty());
+
+        // Pintasan biasa tetap ditelan dan diteruskan utuh: Cmd kanan + C, urutan Down/Up.
+        owners.pass_unmapped = true;
+        let cmd = keymap::FLAG_META | 0x10;
+        for raw in [
+            flags_ev(54, cmd),
+            key(10, 8, cmd),
+            key(11, 8, cmd),
+            flags_ev(54, 0),
+        ] {
+            assert!(owners.route(&raw, &mut dec, &chord, true, |o| seen.push(o)));
+        }
+        assert_eq!(
+            seen,
+            [
+                Out::Input(Input::Down(Ctl::Key(0xe7))),
+                Out::Input(Input::Down(Ctl::Key(0x06))),
+                Out::Input(Input::Up(Ctl::Key(0x06))),
+                Out::Input(Input::Up(Ctl::Key(0xe7))),
+            ]
+        );
+        assert!(owners.allow_suppress(false).is_ok());
     }
 
     #[test]

@@ -41,12 +41,18 @@
 //!   `Ok(())` + `unsupported_count`; HID usage tuts yang belum dipetakan dilaporkan lewat
 //!   `Sink::unmapped_usages`. `Err` hanya bila penyerahan ke OS gagal / izin hilang.
 //! - Posting Quartz asinkron dan tidak bisa memastikan penerimaan aplikasi.
+//! - Tambahan aditif (mode pointer bersama): `pointer()` = kursor virtual (floor), bukan
+//!   posisi Quartz (posting asinkron); selama mode itu aktif (`LOCAL_MODS`) event mouse/gulir
+//!   juga membawa modifier FISIK lokal (`CGEventSourceFlagsState(HIDSystemState)`) supaya
+//!   Shift/Cmd di keyboard Mac ini berlaku untuk klik dari mouse jarak jauh. Event tuts tetap
+//!   hanya memakai modifier sesi jarak jauh.
 
 use crate::keymap::{self, TAG};
 use crate::repeat::{self, Driver, RepeatTiming};
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tetituts::layout::denormalize;
@@ -101,6 +107,7 @@ extern "C" {
     fn CGEventSetFlags(event: Event, flags: u64);
     fn CGEventPost(tap: u32, event: Event);
     fn CGDisplayBounds(display: u32) -> CgRect;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
@@ -156,6 +163,28 @@ fn os_bounds(uuid: &str) -> Option<Rect> {
     crate::display::display_for(uuid)
         .map(display_bounds)
         .filter(|r| r.w >= 1.0 && r.h >= 1.0)
+}
+
+/// Semua bit modifier (umum + sisi) yang dikelola sink.
+fn modifier_mask() -> u64 {
+    keymap::MODIFIERS
+        .iter()
+        .fold(0, |mask, (group, bit)| mask | group | bit)
+}
+
+/// Mode pointer bersama aktif di proses ini; ditulis `capture::Control::set_hide_cursor`, mati
+/// saat sumber berhenti. Selama mati, event mouse/gulir persis seperti dulu (tanpa modifier lokal).
+// ponytail: saklar global proses karena sink tidak tahu lease mana yang "shared"; jadikan
+// metode port per-lease bila sesi klasik dan bersama harus dibedakan dalam satu proses.
+pub(crate) static LOCAL_MODS: AtomicBool = AtomicBool::new(false);
+
+/// Modifier yang secara fisik tertahan di keyboard Mac ini (0 di luar mode pointer bersama).
+pub(crate) fn os_local_mods() -> u64 {
+    if !LOCAL_MODS.load(Ordering::Acquire) {
+        return 0;
+    }
+    // SAFETY: pembacaan keadaan tanpa penunjuk; 1 = kCGEventSourceStateHIDSystemState.
+    unsafe { CGEventSourceFlagsState(1) & modifier_mask() }
 }
 
 /// Posisi kursor Quartz saat ini (titik global).
@@ -521,9 +550,7 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
             return Err(io::Error::other("Could not create the Quartz event"));
         }
         CGEventSetIntegerValueField(event, F_USER_DATA, TAG);
-        let modifier_mask = keymap::MODIFIERS
-            .iter()
-            .fold(0, |mask, (group, bit)| mask | group | bit);
+        let modifier_mask = modifier_mask();
         // Pertahankan flag bawaan event seperti keypad, tetapi gunakan modifier sesi
         // jarak jauh untuk bit umum dan sisi fisiknya.
         CGEventSetFlags(event, (CGEventGetFlags(event) & !modifier_mask) | flags);
@@ -542,6 +569,7 @@ struct Os {
     location: fn() -> io::Result<Point>,
     rects: fn() -> Vec<Rect>,
     bounds: fn(&str) -> Option<Rect>,
+    local_mods: fn() -> u64,
 }
 
 impl Os {
@@ -551,6 +579,7 @@ impl Os {
             location: os_location,
             rects: os_rects,
             bounds: os_bounds,
+            local_mods: os_local_mods,
         }
     }
 }
@@ -734,6 +763,11 @@ impl Sink {
                 d.release(k);
             }
         }
+        // Mouse/gulir: gabungkan modifier fisik lokal (lihat dokumentasi modul).
+        let flags = match spec {
+            Spec::Key { .. } => flags,
+            Spec::Mouse { .. } | Spec::Scroll { .. } => flags | (self.os.local_mods)(),
+        };
         (self.os.post)(&spec, flags)?;
         match input {
             Input::Down(control) => {
@@ -789,6 +823,11 @@ impl InputSink for Sink {
 
     fn cleanup_pending(&self) -> bool {
         !self.held.is_empty()
+    }
+
+    fn pointer(&self) -> Option<(i32, i32)> {
+        self.cursor
+            .map(|c| (c.pos.x.floor() as i32, c.pos.y.floor() as i32))
     }
 
     /// Menghentikan ulangan dan melepas semua tuts/tombol yang masih tertahan. Yang gagal tetap
@@ -880,6 +919,7 @@ mod input_tests {
             location: fake_location,
             rects: fake_rects,
             bounds: fake_bounds,
+            local_mods: || 0,
         });
         s.click_interval = Duration::from_secs(60);
         s.repeat_timing = RepeatTiming {
@@ -897,6 +937,33 @@ mod input_tests {
             Spec::Mouse { at, .. } => *at,
             other => panic!("bukan event mouse: {other:?}"),
         }
+    }
+
+    #[test]
+    fn shared_pointer_is_the_virtual_cursor_and_mouse_events_carry_local_modifiers() {
+        let (mut s, log) = fake_sink();
+        s.os.local_mods = || keymap::FLAG_SHIFT | 0x2; // Shift kiri fisik di Mac ini
+        assert_eq!(s.pointer(), None, "belum ada gerak: tidak diketahui");
+        s.dispatch(Input::Down(Control::Key(0xe3))).unwrap(); // Cmd kiri jarak jauh
+        s.dispatch(Input::Motion { dx: 2000, dy: -7 }).unwrap(); // dijepit ke tepi gabungan
+        assert_eq!(s.pointer(), Some((1499, 393)));
+        s.dispatch(Input::MoveTo {
+            monitor: 0,
+            x: 0,
+            y: 65535,
+        })
+        .unwrap();
+        assert_eq!(s.pointer(), Some((0, 799)));
+        s.dispatch(Input::Down(Control::Button(1))).unwrap();
+        s.dispatch(Input::Scroll { dx: 0, dy: 120 }).unwrap();
+        let remote = keymap::FLAG_META | 0x8;
+        let flags: Vec<u64> = log.lock().unwrap().iter().map(|e| e.1).collect();
+        let both = remote | keymap::FLAG_SHIFT | 0x2;
+        assert_eq!(
+            flags,
+            [remote, both, both, both, both],
+            "tuts hanya modifier jarak jauh; gerak/klik/gulir ditambah modifier lokal"
+        );
     }
 
     fn tr(input: Input, held: &[Control]) -> Action {
@@ -1515,6 +1582,7 @@ mod input_tests {
             location: fake_location,
             rects: fake_rects,
             bounds: fake_bounds,
+            local_mods: || 0,
         });
         s.repeat_timing = RepeatTiming {
             delay: Duration::from_millis(20),
@@ -1555,6 +1623,7 @@ mod input_tests {
             location: fake_location,
             rects: fake_rects,
             bounds: fake_bounds,
+            local_mods: || 0,
         });
         let err = s.dispatch(Input::Down(Control::Key(0x04))).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);

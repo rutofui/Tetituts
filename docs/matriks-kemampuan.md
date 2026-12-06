@@ -55,6 +55,43 @@ On December 1, 2026, the desktop release build for `x86_64-pc-windows-msvc` prod
 
 On Windows 11 Pro x64 (build 26300), after uninstalling version 0.1.0, the 0.1.1 installer registered the app and Start menu shortcut. The installed app displayed the computer name from the backend in Devices. Launching the app from the Start menu also worked with the default user profile.
 
+## Shared pointer mode
+
+The shared pointer (`Settings.shared_pointer`, “Share one pointer across devices”) is opt-in and off by default. It has no row in Table A or Table B and no gate, so it carries no support claim. This section records the code status only. [Contract additions](kontrak/perubahan-g0b.md#shared-pointer-additive)
+
+| OS | Code status | Evidence and what is unverified |
+|---|---|---|
+| macOS | Implemented | Unit tests, and integration tests with two and three engines on loopback (`tests/engine_shared.rs`), passed on one Mac. Hiding the cursor from a background process was probed on one Mac only. No run with two physical computers has taken place. |
+| Windows | Implemented | The adapter changes for this mode passed `cargo check` for `x86_64-pc-windows-gnu` only. They have never run on Windows, in a VM or on physical hardware. |
+| Linux (X11 and Wayland) | Not supported | The device never advertises `Caps::SHARED_POINTER` and the setting changes nothing. The Settings toggle is disabled with “Not supported on Linux yet.” |
+
+Unverified on physical devices for every OS: cursor hiding and restoring, edge hand-off between real displays (mixed DPI and Retina), sleep, lock, and wake, cable or Wi-Fi loss, and behavior over Tailscale and BLE routes.
+
+### Known limits
+
+- **Pair every device with every other.** A device follows the pointer only to a device it is paired with, with **Share one pointer across devices** on at both ends and control allowed in both directions. In a hub layout (A–B and B–C paired, A–C not), a device that cannot reach the current holder keeps its own cursor and local input.
+- **Local and remote mouse on the holder at the same time.** The holder's own mouse and a follower's mouse both move the one pointer. Simultaneous movement adds up, and a drag started on one mouse can be disturbed by the other.
+- **Keys and gestures that do not cross.** The list below comes from reading the code. None of it has been confirmed on physical devices.
+  - **Secure Input on a Mac** (a focused password field, some terminals). That Mac cannot capture its keyboard, so typing stays on it. The pointer cannot leave it across an edge, and as a follower it stops following, shows its cursor, and retries quietly until Secure Input ends.
+  - **Ctrl+Alt+Del** always acts on the PC whose keyboard is pressed. Windows neither lets a follower capture it nor lets a holder receive it.
+  - **Win+L** cannot be injected on a holder. On a Windows follower it probably still locks that PC, which then returns to local input.
+  - **Media, volume, and brightness keys.** On a Mac they always act on that Mac. On a Windows follower the browser, volume, media, and launch keys act on that PC.
+  - **Mission Control, Launchpad, and other Mac keys without a HID usage** act on the Mac whose keyboard is pressed.
+  - **Caps Lock** is not forwarded. On a Mac follower it toggles that Mac's Caps Lock only, so the holder still receives lowercase letters.
+  - **Fn/Globe** is not forwarded. Fn+arrow (Home, End, Page Up, Page Down) and Fn+F-keys do cross, because the keyboard translates them first. A bare Globe press (emoji picker, input source) acts on that Mac.
+  - **Trackpad gestures** (swipe between spaces, pinch, Mission Control) act locally. Only motion, buttons, and scroll cross.
+  - **Cmd+Tab and Cmd+Space from a Mac follower** are forwarded only when the HID-level event tap is granted. With the session-tap fallback the local Dock or Spotlight may take them first.
+  - **App-switch shortcuts differ per OS.** A physical Cmd+Tab arrives on Windows as Win+Tab, and Alt+Tab arrives on a Mac as Option+Tab. The per-device **Swap Ctrl and Cmd** option swaps Ctrl and Cmd only, not Alt.
+  - **Other unmapped keys on a Windows follower** (Pause, IME and Kana keys) are swallowed and reach neither computer.
+  - **An elevated window in the foreground on Windows.** The keyboard hook sees nothing there, so a Windows follower stays local and retries until another window is in front.
+- **A stale modifier can reach a pass-through key.** A key that acts locally on a Mac follower (for example Mission Control or Caps Lock) can carry a modifier that is held and forwarded at that moment.
+- **A Mac without the Input Monitoring permission is not a shared device.** It cannot follow, and a pointer handed to it could not be pushed back out, so it stops advertising the mode until the permission is granted. The other devices then treat it as a classic device. If capture stops for another reason, the pointer can still be pulled back with the return shortcut or **Bring pointer here**.
+- **A holder that cannot inject input** (for example a Mac without the Accessibility permission) ends each follow at the first input. Followers show their cursor again and retry with a growing delay, and the holder shows a notice.
+- **The first unlock event must arrive.** A device rejoins after both its lock and its sleep have ended. If the OS never reports the unlock, the device keeps its own cursor and local input until Tetituts restarts.
+- **Two followers holding the same key.** All followers share one set of held keys on the holder. When two keyboards hold the same key, the first release releases it for both.
+- **A force-killed Windows follower keeps its cursor hidden.** Windows hides the cursor system-wide while a PC follows, and a process that is killed cannot restore it. Starting Tetituts again restores the cursor; the keyboard and mouse work as soon as the process is gone. A panic inside Tetituts restores it; a hard crash does not.
+- **The cursor may stay visible on a Mac.** If macOS refuses to hide the cursor for a background app, a following Mac shows a frozen cursor instead of none. Input still goes to the holder.
+
 ## Table A. Grid cells (96)
 
 The Cell column gives `os/role/feature/route`. The order matches `desktop/support-matrix.json`, and Code status and Gate status correspond to `code_status` and `gate_status`. The generator derives Evidence and Required gates from each cell. [Regenerating Table A](#regenerating-table-a)

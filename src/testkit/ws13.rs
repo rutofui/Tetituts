@@ -61,6 +61,15 @@ pub fn peer_params(connection: u64) -> PeerParams {
         lease_lifetime: LIFETIME,
         swap_ctrl_cmd: false,
         broadcast_approved: true,
+        shared: false,
+    }
+}
+
+/// [`peer_params`] untuk peer pointer bersama.
+pub fn shared_params(connection: u64) -> PeerParams {
+    PeerParams {
+        shared: true,
+        ..peer_params(connection)
     }
 }
 
@@ -382,7 +391,17 @@ impl Invariants {
 
     fn alive_focus(&self, peer: &DeviceId) -> bool {
         self.leases.values().any(|l| {
-            l.peer == *peer && l.purpose == Some(LeasePurpose::Focus) && l.granted && !l.dead
+            l.peer == *peer
+                && matches!(l.purpose, Some(LeasePurpose::Focus | LeasePurpose::Follow))
+                && l.granted
+                && !l.dead
+        })
+    }
+
+    /// Lease `Follow` hidup: kursor milik pemegang, router tidak menempatkannya.
+    fn alive_follow(&self, peer: &DeviceId) -> bool {
+        self.leases.values().any(|l| {
+            l.peer == *peer && l.purpose == Some(LeasePurpose::Follow) && l.granted && !l.dead
         })
     }
 
@@ -478,6 +497,9 @@ impl Invariants {
                     return Err(format!(
                         "Send {input:?} ke {peer:?} tanpa lease Focus Granted yang hidup"
                     ));
+                }
+                if matches!(input, Input::MoveTo { .. }) && self.alive_follow(peer) {
+                    return Err(format!("{input:?} ke {peer:?} pada lease Follow"));
                 }
                 match input {
                     Input::Down(c) => {
@@ -1042,6 +1064,20 @@ impl RouterRig {
 
     pub fn focus_cmd(&mut self, target: FocusTarget) -> Outs {
         self.send(RouterIn::Focus(target))
+    }
+
+    /// Pointer bersama: ikuti `peer` (`RouterIn::Follow`).
+    pub fn follow(&mut self, peer: DeviceId) -> Outs {
+        self.send(RouterIn::Follow { peer })
+    }
+
+    /// Pointer bersama: pengikut menggerakkan kursor layar ini (`RouterIn::Injected`).
+    pub fn injected(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Outs {
+        self.send(RouterIn::Injected { x, y, dx, dy })
+    }
+
+    pub fn shared_only(&mut self, on: bool) -> Outs {
+        self.send(RouterIn::SharedOnly(on))
     }
 
     pub fn chord(&mut self) -> Outs {
@@ -3232,6 +3268,186 @@ mod router {
         let b = random_walk(Detect::Barriers, true, 300..364, 400);
         assert!(a.entries > 5 && b.entries > 5, "{a:?} {b:?}");
         assert!(a.sends > 20 && b.sends > 20, "{a:?} {b:?}");
+    }
+
+    // ------------------------------------------------------ pointer bersama
+
+    /// Rig cara (a) dengan B dan C sebagai peer bersama, kursor di tengah A.
+    fn shared_rig(source: bool) -> RouterRig {
+        let mut rig = if source {
+            RouterRig::with_source(Detect::Observe)
+        } else {
+            RouterRig::observe()
+        };
+        rig.online(DEV_B, shared_params(1));
+        rig.online(DEV_C, shared_params(2));
+        rig.pointer(OS_X + 700, OS_Y + 300);
+        rig
+    }
+
+    #[test]
+    fn follow_with_scripted_source_suppresses_without_park_and_fails_open() {
+        let mut rig = shared_rig(true);
+        let out = rig.follow(DEV_B);
+        assert_eq!(out.requests()[0].2, LeasePurpose::Follow);
+        assert_local(&rig, "menunggu grant");
+        let out = rig.grant(DEV_B);
+        assert_eq!(out.kinds(), ["cap", "focus"]);
+        assert_eq!(rig.source().last_mode(), Some(CaptureMode::Suppress));
+        assert!(rig.source().parks().is_empty());
+        assert_eq!(
+            rig.motion(4000, -9).sends(),
+            [(DEV_B, Input::Motion { dx: 4000, dy: -9 })]
+        );
+        assert_eq!(rig.press(KEY_A).sends(), [(DEV_B, Input::Down(KEY_A))]);
+        // Lease hilang: kursor lokal kembali di tempat semula, tanpa Up/EndLease.
+        let out = rig.expire(DEV_B);
+        assert_eq!(out.kinds(), ["rel", "focus"]);
+        assert_eq!(out.releases(), [(None, Some((OS_X + 700, OS_Y + 300)))]);
+        assert_local(&rig, "lease Follow kedaluwarsa");
+        rig.release(KEY_A);
+
+        // Suppress ditolak sumber (mis. Secure Input): batch grant gugur, lease
+        // diakhiri, tetap lokal.
+        rig.source().reject_suppress(true);
+        rig.follow(DEV_B);
+        let req = rig.pending_req(DEV_B).unwrap();
+        let out = rig.grant(DEV_B);
+        assert_eq!(out.ends(), [(DEV_B, req)]);
+        assert!(out.sends().is_empty());
+        assert_local(&rig, "Suppress ditolak");
+    }
+
+    #[test]
+    fn holder_edge_handoff_from_injected_motion_then_raw_motion() {
+        let mut rig = shared_rig(true);
+        // Pengikut mendorong kursor layar ini ke tepi kanan lalu keluar.
+        assert!(rig.injected(OS_X + 1918, OS_Y + 400, 30, 0).is_empty());
+        let out = rig.injected(OS_X + 1919, OS_Y + 400, 6, 0);
+        assert_eq!(
+            out.requests()
+                .iter()
+                .map(|r| (r.0, r.2))
+                .collect::<Vec<_>>(),
+            [(DEV_B, LeasePurpose::Focus)]
+        );
+        // Selama Switching/Remote umpan itu diabaikan.
+        assert!(rig.injected(OS_X + 5, OS_Y + 5, -1900, 0).is_empty());
+        let out = rig.grant(DEV_B);
+        assert_eq!(out.kinds(), ["cap", "warp", "focus", "send"]);
+        assert_eq!(out.sends(), [(DEV_B, move_to(0, 0, 1920, 400, 1080))]);
+        assert!(rig.injected(OS_X + 1919, OS_Y + 400, 6, 0).is_empty());
+        // Sesudah MoveTo masuk: gerakan mentah, tanpa lintas balik.
+        assert_eq!(
+            rig.motion(-300, 2).sends(),
+            [(DEV_B, Input::Motion { dx: -300, dy: 2 })]
+        );
+        assert_eq!(rig.router.focus(), FocusView::Peer(DEV_B));
+        // Pemegang baru mengambil alih (yield): fokus Local, kursor di tempat berangkat.
+        let out = rig.focus_cmd(FocusTarget::Local);
+        assert_eq!(out.kinds(), ["end", "rel", "focus"]);
+        assert_local(&rig, "yield");
+    }
+
+    #[test]
+    fn shared_only_limits_crossing_focus_and_broadcast_to_shared_peers() {
+        let mut rig = RouterRig::observe();
+        rig.online(DEV_C, shared_params(2));
+        rig.shared_only(true);
+        assert!(rig.cross_right(300).requests().is_empty());
+        assert_eq!(
+            rig.focus_cmd(FocusTarget::Peer(DEV_B)).unavailable(),
+            [UnavailableReason::NoSource]
+        );
+        assert_eq!(
+            rig.broadcast(&[(DEV_B, 0)], Mode::Both).unavailable(),
+            [UnavailableReason::NoMembers]
+        );
+        assert_eq!(
+            rig.focus_cmd(FocusTarget::Peer(DEV_C)).requests()[0].0,
+            DEV_C
+        );
+        rig.grant(DEV_C);
+        // Sudah di peer bersama: `SharedOnly` berulang tidak mengganggu.
+        assert!(rig.shared_only(true).is_empty());
+        assert_eq!(rig.router.focus(), FocusView::Peer(DEV_C));
+    }
+
+    #[test]
+    fn checker_rejects_absolute_placement_on_a_follow_lease() {
+        let none = BTreeSet::new();
+        let mut inv = Invariants::new();
+        inv.note_in(&RouterIn::PeerOnline {
+            peer: DEV_B,
+            params: shared_params(1),
+        });
+        inv.check_out(
+            &RouterOut::RequestLease {
+                peer: DEV_B,
+                req: 1,
+                purpose: LeasePurpose::Follow,
+            },
+            &none,
+        )
+        .unwrap();
+        inv.note_in(&RouterIn::Lease {
+            peer: DEV_B,
+            req: 1,
+            event: LeaseEvent::Granted,
+        });
+        let motion = RouterOut::Send {
+            peer: DEV_B,
+            input: Input::Motion { dx: 1, dy: 1 },
+        };
+        inv.check_out(&motion, &none).unwrap();
+        let entry = RouterOut::SendEntry {
+            peer: DEV_B,
+            input: move_to(0, 0, 1920, 0, 1080),
+        };
+        assert!(inv.check_out(&entry, &none).is_err());
+    }
+
+    /// Jalan acak dengan peer bersama: langkah pointer bersama diselingi
+    /// `random_step` (yang juga mengembalikan peer ke non-bersama sesekali).
+    #[test]
+    fn random_walk_shared_pointer_with_invariants() {
+        let mut follows = 0;
+        let mut total = Stats::default();
+        for (source, seeds) in [(false, 400..464), (true, 500..532)] {
+            for seed in seeds {
+                let mut rng = XorShift::new(seed);
+                let mut rig = shared_rig(source);
+                for _ in 0..400 {
+                    let peer = if rng.below(2) == 0 { DEV_B } else { DEV_C };
+                    match rng.below(12) {
+                        0 | 1 => {
+                            let out = rig.follow(peer);
+                            follows += out
+                                .requests()
+                                .iter()
+                                .filter(|r| r.2 == LeasePurpose::Follow)
+                                .count();
+                        }
+                        2 => {
+                            let (x, y) = (1900 + rng.below(20) as i32, rng.below(700) as i32);
+                            let out = rig.injected(OS_X + x, OS_Y + y, rng.below(9) as i32 - 2, 0);
+                            assert!(out.sends().is_empty(), "seed {seed}: {out:?}");
+                        }
+                        3 => {
+                            rig.shared_only(rng.below(3) == 0);
+                        }
+                        4 => {
+                            rig.online(peer, shared_params(1 + rng.below(3)));
+                        }
+                        _ => rig.random_step(&mut rng),
+                    }
+                }
+                total.sends += rig.inv.stats.sends;
+                total.entries += rig.inv.stats.entries;
+            }
+        }
+        assert!(follows > 100, "{follows}");
+        assert!(total.sends > 100 && total.entries > 50, "{total:?}");
     }
 
     // ------------------------------------------------ regresi review WS-13

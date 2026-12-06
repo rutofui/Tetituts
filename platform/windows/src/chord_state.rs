@@ -5,7 +5,9 @@
 //!   (konstanta dikunci ke `windows-sys` lewat `const` assert di capture.rs).
 //! - `Core`: mesin mode (`Observe`/`Suppress`), pelacak tuts/tombol, delta mentah, chord, watchdog,
 //!   pompa antrean (U-3(n)). Callback hook memanggil `Core::key`/`Core::mouse` dan menelan event
-//!   bila jawabannya `true`.
+//!   bila jawabannya `true`. Hanya dalam mode pointer bersama (`ChordState::shared`), gerak hasil
+//!   injeksi sendiri (`tagged`) ditelan saat `Suppress` (jangkar tak boleh bergeser) dan di
+//!   `Observe` memperbarui `last_pt`; di luar mode itu event `tagged` lolos tanpa disentuh.
 //! - `hook_stalled`: deteksi hook dicopot sistem (kecocokan-port.md, T-7).
 
 use crate::monitor_layout::{self, PhysicalMonitor};
@@ -23,15 +25,18 @@ pub(crate) struct ChordState {
     chord: Chord,
     watchdog: Option<Duration>,
     pub(crate) suppress_since: Option<Instant>,
+    /// Mode pointer bersama (`CaptureControl::set_hide_cursor`). Mati: perilaku klasik persis.
+    pub(crate) shared: bool,
 }
 
 impl Default for ChordState {
-    /// Keadaan awal tiap `start`: `Chord::default()` dan watchdog mati.
+    /// Keadaan awal tiap `start`: `Chord::default()`, watchdog mati, mode pointer bersama mati.
     fn default() -> Self {
         Self {
             chord: Chord::default(),
             watchdog: None,
             suppress_since: None,
+            shared: false,
         }
     }
 }
@@ -151,6 +156,13 @@ pub(crate) fn translate_key(vk: u32, scan: u32, flags: u32, extra: usize, tag: u
         down: flags & LLKHF_UP == 0,
         tagged: extra == tag,
     }
+}
+
+/// Mode pointer bersama: tuts browser/volume/media/launch (`VK_BROWSER_BACK..=VK_LAUNCH_APP2`)
+/// yang tak terpetakan tidak bisa diteruskan; pengikut membiarkannya bekerja lokal alih-alih
+/// ditelan lalu hilang. Ctrl palsu AltGr dan tuts tak terpetakan lain tetap ditelan.
+pub(crate) fn local_only_key(vk: u32, ev: KeyEv) -> bool {
+    !ev.tagged && ev.usage.is_none() && (0xa6..=0xb7).contains(&vk)
 }
 
 /// `msg` = wParam hook; `mouse_data` = `MSLLHOOKSTRUCT.mouseData` (delta roda di kata tinggi, bertanda).
@@ -489,6 +501,11 @@ impl Core {
         self.mode
     }
 
+    /// Mode pointer bersama aktif (`ChordState::shared`).
+    pub(crate) fn shared(&self) -> bool {
+        lock(&self.state).shared
+    }
+
     pub(crate) fn set_raw_input(&mut self, on: bool) {
         self.raw_input = on;
     }
@@ -739,10 +756,24 @@ impl Core {
 
     /// Callback mouse. `true` = telan event.
     pub(crate) fn mouse(&mut self, ev: MouseEv, now: Instant) -> bool {
+        let suppress = self.mode == CaptureMode::Suppress;
         if ev.tagged {
+            let MouseKind::Move(x, y) = ev.kind else {
+                return false;
+            };
+            if !lock(&self.state).shared {
+                return false; // klasik: event suntikan sendiri lolos tanpa disentuh
+            }
+            if suppress {
+                // Gerak suntikan yang masih antre saat kita baru masuk `Suppress` akan menggeser
+                // kursor dari jangkar (tick berikutnya: `Watchdog`): telan.
+                return true;
+            }
+            // Kursor pindah oleh suntikan: gerak fisik berikutnya tidak boleh melaporkan
+            // perpindahan itu sebagai deltanya sendiri.
+            self.last_pt = Some(clamp_to_monitors(&self.monitors, x, y));
             return false;
         }
-        let suppress = self.mode == CaptureMode::Suppress;
         match ev.kind {
             MouseKind::Move(x, y) => {
                 if suppress {
@@ -1029,6 +1060,22 @@ mod tests {
     }
 
     #[test]
+    fn local_only_key_is_untagged_unmapped_media_range_only() {
+        let ev = |vk, scan, flags, extra| translate_key(vk, scan, flags, extra, TAG);
+        for vk in 0xa6..=0xb7 {
+            assert!(local_only_key(vk, ev(vk, 0, 0, 0)), "{vk:#x}");
+            assert!(local_only_key(vk, ev(vk, 0, LLKHF_UP, 0)), "{vk:#x}");
+            assert!(!local_only_key(vk, ev(vk, 0, 0, TAG)), "{vk:#x}"); // injeksi sendiri
+        }
+        // Ctrl palsu AltGr (VK_LCONTROL, scan 0x21d), Pause, dan tetangga rentang: tetap ditelan.
+        for (vk, scan) in [(0xa2, 0x21d), (0x13, 0x45), (0xa5, 0), (0xb8, 0)] {
+            assert!(!local_only_key(vk, ev(vk, scan, 0, 0)), "{vk:#x}");
+        }
+        // Tuts terpetakan tidak pernah lolos lewat jalur ini, apa pun VK-nya.
+        assert!(!local_only_key(0xad, ev(0xad, 0x1e, 0, 0)));
+    }
+
+    #[test]
     fn usage_for_scan_inverts_keymap() {
         for u in 0..=0xffu16 {
             if let Some(s) = crate::keymap::scan_code(u) {
@@ -1265,6 +1312,45 @@ mod tests {
         assert!(!c.mouse(tm, t));
         assert!(drain(&rx).is_empty());
         assert_eq!(c.mode(), CaptureMode::Suppress);
+    }
+
+    #[test]
+    fn shared_tagged_move_is_swallowed_in_suppress() {
+        let (mut c, rx, st, t) = core(64);
+        lock(&st).shared = true;
+        c.enter_suppress(t, (500, 500));
+        let tagged = |kind| MouseEv { kind, tagged: true };
+        // Gerak suntikan ditelan (jangkar tetap) tanpa dilaporkan; tombol/roda suntikan lolos.
+        assert!(c.mouse(tagged(MouseKind::Move(900, 900)), t));
+        assert!(!c.mouse(tagged(MouseKind::Button(1, true)), t));
+        assert!(!c.mouse(tagged(MouseKind::Wheel { dx: 0, dy: 120 }), t));
+        c.tick(t);
+        assert!(drain(&rx).is_empty());
+        assert_eq!(c.mode(), CaptureMode::Suppress);
+        assert!(c.can_suppress(false)); // tombol suntikan tidak dilacak
+    }
+
+    #[test]
+    fn tagged_move_in_observe_rebases_the_next_physical_delta_only_when_shared() {
+        // (mode pointer bersama, delta gerak fisik sesudah gerak suntikan ke (999, 500))
+        for (shared, want) in [(true, (0, 3)), (false, (899, 403))] {
+            let (mut c, rx, st, t) = core(64);
+            lock(&st).shared = shared;
+            c.set_monitors(vec![mon("a", 0, 0, 1000, 1000, true)]);
+            assert!(!c.mouse(mev(MouseKind::Move(100, 100)), t));
+            c.tick(t);
+            drain(&rx);
+            let tm = MouseEv {
+                kind: MouseKind::Move(999, 500),
+                tagged: true,
+            };
+            assert!(!c.mouse(tm, t)); // lolos, tak dilaporkan
+            c.tick(t);
+            assert!(drain(&rx).is_empty());
+            assert!(!c.mouse(mev(MouseKind::Move(999, 503)), t));
+            c.tick(t);
+            assert_eq!(motions(&rx), want, "shared={shared}");
+        }
     }
 
     fn mon_dpi(dpi: u32) -> PhysicalMonitor {

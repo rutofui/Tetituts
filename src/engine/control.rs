@@ -71,6 +71,18 @@
 //!    mengakhiri lease Broadcast juga; monitor terpilih (`LeasePurpose::Broadcast
 //!    { monitor }`) disimpan thread tujuan dan dipakai [`resolve_broadcast_input`]
 //!    sebagai `apply` untuk `TargetLease::on_frame` (galat -> lease berakhir `Error`).
+//! 10. **Pointer bersama** (`settings.shared_pointer`; semua di bawah ini mati bila
+//!     setelan mati ATAU peer tidak `shared`). Thread pengendali memiliki keyakinan
+//!     pemegang ([`crate::shared::Shared`]) dan menjalankan `Act`-nya. Keputusan
+//!     grant untuk peer bersama pindah ke sini (`CtlCmd::SharedGrant`): router yang
+//!     tahu persis apakah host ini `Local`; tiap permintaan dijawab tepat satu kali
+//!     (grant lewat kanal thread tujuan, atau `LeaseDenied { Busy }` + keyakinan).
+//!     Thread tujuan menyimpan lease bersama di slot per peer (serentak), terpisah
+//!     dari lease klasik, dan menyuapkan posisi pointer setelah tiap gerakan
+//!     (`CtlIn::Injected`) agar router pemegang mendeteksi tepi. Sebelum
+//!     `set_mode(Suppress)` thread pengendali menunggu ack `TgtCmd::EndShared`:
+//!     tidak ada dispatch pointer bersama pada host yang inputnya ditahan. Thread
+//!     tujuan TIDAK pernah menunggu thread pengendali (bebas deadlock).
 #![allow(dead_code)] // bidang payload yang hanya dibaca lewat Debug
 
 use super::EvTx;
@@ -94,7 +106,9 @@ use crate::router::{
     UnavailableReason,
 };
 use crate::session::LeaseItem;
-use std::collections::{BTreeMap, VecDeque};
+use crate::shared::{hard_deny, hard_end, Act, Belief, Shared};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 #[cfg(any(test, feature = "dev-hooks"))]
@@ -111,6 +125,10 @@ pub(crate) const TAKEOVER_PAUSE: Duration = Duration::from_secs(2);
 
 /// Selang `retry_releases` selagi ada tuts yang gagal dilepas (thread tujuan).
 pub(crate) const RELEASE_RETRY: Duration = Duration::from_millis(100);
+
+/// Batas tunggu ack `TgtCmd::EndShared` (thread tujuan paling lama sibuk satu
+/// `dispatch`). Lewat = kegagalan capture: router kembali lokal.
+const END_SHARED_WAIT: Duration = Duration::from_millis(100);
 
 // ------------------------------------------------------------------ perintah aktor -> thread
 
@@ -131,6 +149,8 @@ pub(crate) struct PeerUp {
     pub broadcast_approved: bool,
     /// `Hello.monitors` peer (urutan = indeks `MoveTo.monitor`).
     pub monitors: Vec<MonitorInfo>,
+    /// Peer ikut mode pointer bersama (cap ternegosiasi + izin kendali dua arah).
+    pub shared: bool,
 }
 
 /// Aktor -> thread pengendali.
@@ -149,6 +169,7 @@ pub(crate) enum CtlCmd {
         swap_ctrl_cmd: bool,
         broadcast_approved: bool,
         monitors: Vec<MonitorInfo>,
+        shared: bool,
     },
     /// Tata letak baru atau monitor lokal berubah (`RouterIn::LayoutApplied`).
     LayoutApplied {
@@ -164,11 +185,28 @@ pub(crate) enum CtlCmd {
     BroadcastStop,
     /// Kembali lokal tanpa syarat (sesi terkunci, tidur, izin dicabut).
     ReturnLocal,
-    /// Nyalakan/matikan sumber (`SetController`, `UpdateSettings.controller`).
+    /// Nyalakan/matikan sumber (`settings.controller || settings.shared_pointer`).
     /// Menyalakan: `InputSource::start` di pekerja (boleh memblokir), lalu
     /// `set_chord` + `set_watchdog` (+ `LayoutApplied` ulang oleh aktor).
     SetController(bool),
     SetChord(Chord),
+    /// `settings.shared_pointer`: disimpan, lalu `set_hide_cursor` pada sumber
+    /// yang berjalan dan setelah tiap `start` berikutnya. Juga menyalakan/
+    /// mematikan seluruh perilaku pointer bersama di thread pengendali.
+    SetShared(bool),
+    /// Sumber berjalan HANYA karena pointer bersama (setelan pengendali mati):
+    /// lintas tepi dan fokus hanya ke peer bersama (`RouterIn::SharedOnly`).
+    SharedOnly(bool),
+    /// Layar terkunci ATAU tidur (dikirim sebelum `ReturnLocal`), dan `false`
+    /// saat terbuka/bangun: selama itu tidak ada klaim maupun follow.
+    SetLocked(bool),
+    /// `LeaseRequest` `Focus`/`Follow` dari peer bersama yang lolos kebijakan
+    /// statis aktor. Thread pengendali memutuskan dan SELALU menjawab.
+    SharedGrant {
+        peer: DeviceId,
+        gen: u64,
+        purpose: LeasePurpose,
+    },
     /// Coba `start` ulang sumber yang berhenti `PermissionLost` (izin OS pulih).
     RestartSource,
     Shutdown,
@@ -187,17 +225,31 @@ pub(crate) enum TgtCmd {
         gen: u64,
     },
     /// Kebijakan grant sudah lolos di aktor: `TargetLease::request(gen, now)`.
+    /// `shared`: lease pointer bersama (dari thread pengendali), slot per peer.
     Grant {
         peer: DeviceId,
         gen: u64,
         purpose: LeasePurpose,
+        shared: bool,
     },
-    /// Akhiri lease aktif oleh tujuan (Locked, Sleep, Takeover, Error).
+    /// Akhiri lease aktif oleh tujuan (Locked, Sleep, Takeover, Error). Lease
+    /// bersama ikut berakhir kecuali pada `Takeover` (aksi atas lease klasik).
     End {
         why: EndReason,
     },
+    /// Host ini berhenti menjadi pemegang pointer: akhiri SEMUA lease bersama
+    /// (`Released`), lalu jawab `true` bila tuntas (tak ada pelepasan tertunda).
+    EndShared {
+        ack: Sender<bool>,
+    },
     /// Akhiri hanya bila lease aktif milik `peer` (Revoked: izin/kepercayaan dicabut).
     EndPeer {
+        peer: DeviceId,
+        why: EndReason,
+    },
+    /// Akhiri hanya lease BERSAMA `peer` (ia tak lagi peer bersama); lease
+    /// klasiknya tidak disentuh.
+    EndSlot {
         peer: DeviceId,
         why: EndReason,
     },
@@ -239,15 +291,18 @@ pub(crate) enum LinkFault {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetEvent {
+    /// `shared`: lease pointer bersama (bisa beberapa serentak, satu per peer).
     LeaseStarted {
         peer: DeviceId,
         gen: u64,
         purpose: LeasePurpose,
+        shared: bool,
     },
     LeaseEnded {
         peer: DeviceId,
         gen: u64,
         why: EndReason,
+        shared: bool,
     },
     ApplyFailed(io::ErrorKind),
     ReleaseFailed(io::ErrorKind),
@@ -260,11 +315,14 @@ pub(crate) enum CtlEvent {
     /// `SharingHooks::on_focus_changed(old, new)` dan menyegarkan `AppState.focus`.
     Focus(FocusView),
     /// Hasil lease pengendali (untuk `last_error`/Notice/UI; router sudah diberi tahu).
+    /// `quiet`: hasil pointer bersama (lease `Follow`, atau lease ke peer bersama
+    /// yang sudah berjalan); dicoba ulang diam-diam, tanpa Notice.
     LeaseOutcome {
         peer: DeviceId,
         gen: u64,
         req: u64,
         outcome: LeaseOutcome,
+        quiet: bool,
     },
     /// `RouterOut::Unavailable` (mis. fokus ditolak). Aktor -> `Notice`.
     Unavailable {
@@ -278,6 +336,8 @@ pub(crate) enum CtlEvent {
         fault: LinkFault,
     },
     Target(TargetEvent),
+    /// Pemegang pointer bersama yang diyakini berubah (`None` = mode mati).
+    Holder(Option<DeviceId>),
 }
 
 // ------------------------------------------------------------------ handle dan kepemilikan
@@ -318,6 +378,18 @@ pub(crate) enum CtlIn {
         gen: u64,
         res: io::Result<Box<dyn CaptureControl>>,
     },
+    /// Thread tujuan baru saja men-dispatch gerakan lease bersama: `pos` =
+    /// `InputSink::pointer()`, (`dx`, `dy`) = delta kawat (0 untuk `MoveTo`),
+    /// `held` = ada lease bersama yang sedang menahan kontrol.
+    Injected {
+        pos: Option<(i32, i32)>,
+        dx: i32,
+        dy: i32,
+        held: bool,
+    },
+    /// Lease bersama seorang pengikut kedaluwarsa di thread tujuan (tautan
+    /// senyap): pemegang mengumumkan lagi keyakinannya (`Shared::reassert`).
+    FollowerExpired,
 }
 
 /// Masukan thread tujuan.
@@ -381,8 +453,12 @@ pub(crate) struct ControlInit {
     pub watchdog: Option<Duration>,
     /// `DevHooks.latency_log` (hanya `dev-hooks`).
     pub latency: Option<LatencyLog>,
-    /// Nyalakan sumber sejak awal (`settings.controller`).
+    /// Nyalakan sumber sejak awal (`settings.controller || settings.shared_pointer`).
     pub start_source: bool,
+    /// `settings.shared_pointer` saat start.
+    pub shared_pointer: bool,
+    /// `CtlCmd::SharedOnly` saat start.
+    pub shared_only: bool,
     pub ev: EvTx,
 }
 
@@ -409,6 +485,8 @@ impl Control {
             watchdog,
             latency,
             start_source,
+            shared_pointer,
+            shared_only,
             ev,
         } = init;
         let source_caps = source.caps();
@@ -421,21 +499,22 @@ impl Control {
         let timings: Timings = Arc::default();
         let handle = ControlHandle {
             ctl: ctl_tx.clone(),
-            tgt: tgt_tx,
+            tgt: tgt_tx.clone(),
             controlling: controlling.clone(),
             timings: timings.clone(),
         };
         let ctl = Ctl::new(
             self_id,
             ev.clone(),
-            ctl_tx,
+            ctl_tx.clone(),
+            tgt_tx,
             controlling,
             latency.clone(),
             source,
             chord,
             watchdog,
         );
-        let tgt = Tgt::new(sink, local_monitors, ev, latency, timings);
+        let tgt = Tgt::new(sink, local_monitors, ev, latency, timings, ctl_tx);
         let t_ctl = std::thread::Builder::new()
             .name("tetituts-ctl".into())
             .spawn(move || ctl_main(ctl, ctl_rx))?;
@@ -450,6 +529,12 @@ impl Control {
                 return Err(e);
             }
         };
+        if shared_pointer {
+            handle.controller(CtlCmd::SetShared(true));
+        }
+        if shared_only {
+            handle.controller(CtlCmd::SharedOnly(true));
+        }
         if start_source {
             handle.controller(CtlCmd::SetController(true));
         }
@@ -712,6 +797,10 @@ struct PeerCtl {
     pointer_absolute: bool,
     swap_ctrl_cmd: bool,
     broadcast_approved: bool,
+    /// Bendera `shared` peer dari aktor. Berlaku hanya bersama setelan sendiri
+    /// (`Ctl::is_shared`): setelah setelan diubah, bendera ini basi sampai sesi
+    /// tersambung ulang.
+    shared: bool,
     /// `Hello.monitors` peer. Router menerimanya lewat `LayoutApplied` dari aktor.
     monitors: Vec<MonitorInfo>,
     timing: LeaseTiming,
@@ -722,11 +811,12 @@ struct PeerCtl {
     want: Option<(u64, LeasePurpose)>,
     /// `end()` pada lease aktif: `LeaseEnded { id }` yang menyusul disintesis
     /// menjadi `Ended` untuk router (aturan 1).
-    ending: Option<(SessionId, u64)>,
+    ending: Option<(SessionId, (u64, LeasePurpose))>,
 }
 
 impl PeerCtl {
-    fn params(&self) -> PeerParams {
+    /// `shared_mode` = setelan pointer bersama host ini.
+    fn params(&self, shared_mode: bool) -> PeerParams {
         PeerParams {
             connection: self.gen,
             pointer_absolute: self.pointer_absolute,
@@ -734,6 +824,7 @@ impl PeerCtl {
             lease_lifetime: self.timing.0,
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             broadcast_approved: self.broadcast_approved,
+            shared: self.shared && shared_mode,
         }
     }
 }
@@ -761,6 +852,8 @@ pub(crate) struct Ctl {
     ev: EvTx,
     /// Pengirim ke kanal masukan sendiri (untuk pekerja `InputSource::start`).
     me: Sender<CtlIn>,
+    /// Kanal thread tujuan: grant lease bersama dan `EndShared` (aturan 10).
+    tgt: Sender<TgtIn>,
     controlling: Arc<AtomicBool>,
     latency: Option<Arc<LatencyLog>>,
     source: Arc<Mutex<Box<dyn InputSource>>>,
@@ -774,6 +867,14 @@ pub(crate) struct Ctl {
     captured_pending: Arc<AtomicUsize>,
     bridge_stop: Option<Arc<AtomicBool>>,
     chord: Chord,
+    /// `settings.shared_pointer` (`CtlCmd::SetShared`).
+    shared: bool,
+    /// Keyakinan pemegang pointer bersama; diam selagi `shared` mati.
+    belief: Shared,
+    /// Chord darurat/pengguna meminta kembali: klaim setelah router `Local`.
+    claim_after: bool,
+    /// `release`/`set_mode(Observe)` gagal sejak dikosongkan (lihat `yield_to`).
+    release_failed: bool,
     watchdog: Option<Duration>,
     peers: BTreeMap<DeviceId, PeerCtl>,
     /// Antrean anggota Broadcast: `peer -> (req, antrean)`.
@@ -791,6 +892,7 @@ impl Ctl {
         self_id: DeviceId,
         ev: EvTx,
         me: Sender<CtlIn>,
+        tgt: Sender<TgtIn>,
         controlling: Arc<AtomicBool>,
         latency: Option<Arc<LatencyLog>>,
         source: Box<dyn InputSource>,
@@ -801,6 +903,7 @@ impl Ctl {
         Ctl {
             ev,
             me,
+            tgt,
             controlling,
             latency,
             source: Arc::new(Mutex::new(source)),
@@ -813,6 +916,10 @@ impl Ctl {
             captured_pending: Arc::new(AtomicUsize::new(0)),
             bridge_stop: None,
             chord,
+            shared: false,
+            belief: Shared::new(self_id),
+            claim_after: false,
+            release_failed: false,
             watchdog,
             peers: BTreeMap::new(),
             members: BTreeMap::new(),
@@ -821,12 +928,13 @@ impl Ctl {
         }
     }
 
-    /// Tenggat terdekat: `ControllerLease` tiap peer dan router.
+    /// Tenggat terdekat: `ControllerLease` tiap peer, router, dan coba-ulang follow.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.peers
             .values()
             .filter_map(|p| p.lease.next_deadline())
             .chain(self.router.next_deadline())
+            .chain(self.belief.next_deadline())
             .min()
     }
 
@@ -838,13 +946,28 @@ impl Ctl {
                 self.shutdown(now);
                 return false;
             }
-            CtlIn::Cmd(c) => self.on_cmd(c, &mut q),
+            CtlIn::Cmd(c) => self.on_cmd(c, now, &mut q),
             CtlIn::Lease { peer, gen, item } => self.on_lease(peer, gen, item, now, &mut q),
             CtlIn::Captured { gen, item } => {
                 self.captured_pending.fetch_sub(1, Ordering::AcqRel);
                 self.on_captured(gen, item, &mut q);
             }
             CtlIn::SourceReady { gen, res } => self.on_source_ready(gen, res),
+            CtlIn::Injected { pos, dx, dy, held } => {
+                // Hanya pemegang yang diam yang menilai tepi; umpan yang tiba
+                // setelah host ini berhenti `Local` (atau selagi drag) dibuang.
+                let idle = self.shared
+                    && self.capture.is_some()
+                    && self.router.is_local()
+                    && self.router.capture_mode() == CaptureMode::Observe;
+                if let (Some((x, y)), false, true) = (pos, held, idle) {
+                    q.push_back(RouterIn::Injected { x, y, dx, dy });
+                }
+            }
+            CtlIn::FollowerExpired => {
+                let acts = self.belief.reassert();
+                self.act(acts, &mut q);
+            }
         }
         self.settle(&mut q, now);
         true
@@ -873,6 +996,11 @@ impl Ctl {
             self.apply(outs, false, &mut q, now);
             acted = true;
         }
+        if self.belief.next_deadline().is_some_and(|d| now >= d) {
+            let acts = self.belief.tick(now);
+            self.act(acts, &mut q);
+            acted = true;
+        }
         if acted {
             self.settle(&mut q, now);
         }
@@ -880,13 +1008,14 @@ impl Ctl {
 
     // ------------------------------------------------------------ perintah
 
-    fn on_cmd(&mut self, cmd: CtlCmd, q: &mut VecDeque<RouterIn>) {
+    fn on_cmd(&mut self, cmd: CtlCmd, now: Instant, q: &mut VecDeque<RouterIn>) {
         match cmd {
-            CtlCmd::PeerUp(up) => self.peer_up(up, q),
+            CtlCmd::PeerUp(up) => self.peer_up(up, now, q),
             CtlCmd::PeerDown { peer, gen } => {
                 if self.peers.get(&peer).is_some_and(|p| p.gen == gen) {
                     self.peers.remove(&peer);
                     self.members.remove(&peer);
+                    self.belief.peer_down(peer);
                     q.push_back(RouterIn::PeerOffline { peer });
                 }
             }
@@ -897,17 +1026,22 @@ impl Ctl {
                 swap_ctrl_cmd,
                 broadcast_approved,
                 monitors,
+                shared,
             } => {
+                let was = self.is_shared(peer);
+                let mode = self.shared;
                 if let Some(p) = self.peers.get_mut(&peer).filter(|p| p.gen == gen) {
+                    p.shared = shared;
                     p.pointer_absolute = pointer_absolute;
                     p.swap_ctrl_cmd = swap_ctrl_cmd;
                     p.broadcast_approved = broadcast_approved;
                     p.monitors = monitors;
                     q.push_back(RouterIn::PeerOnline {
                         peer,
-                        params: p.params(),
+                        params: p.params(mode),
                     });
                 }
+                self.sync_shared(peer, was, now, q);
             }
             CtlCmd::LayoutApplied {
                 geometry,
@@ -925,6 +1059,9 @@ impl Ctl {
                         reason: UnavailableReason::NoSource,
                     });
                 } else {
+                    // C3: pengguna menarik pointer ke sini selagi mengikuti.
+                    self.claim_after |=
+                        matches!(target, FocusTarget::Local) && self.belief.following().is_some();
                     q.push_back(RouterIn::Focus(target));
                 }
             }
@@ -950,6 +1087,44 @@ impl Ctl {
                 }
                 self.chord = chord;
             }
+            CtlCmd::SetShared(on) => {
+                if on != self.shared {
+                    self.shared = on;
+                    if let Some(c) = &self.capture {
+                        c.set_hide_cursor(on);
+                    }
+                    // Setelan sendiri ikut menentukan `shared` tiap peer (bendera
+                    // per peer basi sampai sesi tersambung ulang).
+                    let mut acts = self.belief.set_enabled(on, now);
+                    for (peer, p) in self.peers.iter().filter(|(_, p)| p.shared) {
+                        q.push_back(RouterIn::PeerOnline {
+                            peer: *peer,
+                            params: p.params(on),
+                        });
+                        if on {
+                            acts.extend(self.belief.peer_up(*peer, now));
+                        } else {
+                            self.belief.peer_down(*peer);
+                        }
+                    }
+                    self.act(acts, q);
+                }
+            }
+            CtlCmd::SharedOnly(on) => q.push_back(RouterIn::SharedOnly(on)),
+            CtlCmd::SetLocked(locked) => {
+                // `SharedGrant` yang antre sebelum kunci bisa dikabulkan SETELAH
+                // `End { Locked }` aktor lewat di thread tujuan: akhiri lagi dari
+                // sini, di belakang `Grant` kita sendiri (kanal FIFO).
+                if locked && self.shared {
+                    let why = EndReason::Locked;
+                    let _ = self.tgt.send(TgtIn::Cmd(TgtCmd::End { why }));
+                }
+                let acts = self.belief.set_locked(locked, now);
+                self.act(acts, q);
+            }
+            CtlCmd::SharedGrant { peer, gen, purpose } => {
+                self.shared_grant(peer, gen, purpose, now, q)
+            }
             CtlCmd::RestartSource => {
                 if self.want_source && self.capture.is_none() && !self.starting {
                     self.start_source();
@@ -959,7 +1134,7 @@ impl Ctl {
         }
     }
 
-    fn peer_up(&mut self, up: PeerUp, q: &mut VecDeque<RouterIn>) {
+    fn peer_up(&mut self, up: PeerUp, now: Instant, q: &mut VecDeque<RouterIn>) {
         // Parameter lease tak sah: peer tidak didaftarkan, sehingga fokus ke sana
         // ditolak router (`PeerOffline`) dan lease tidak pernah dimulai.
         let Some(lease) = ControllerLease::new(up.timing) else {
@@ -967,6 +1142,7 @@ impl Ctl {
         };
         if self.peers.contains_key(&up.peer) {
             self.members.remove(&up.peer);
+            self.belief.peer_down(up.peer);
             q.push_back(RouterIn::PeerOffline { peer: up.peer });
         }
         let p = PeerCtl {
@@ -976,6 +1152,7 @@ impl Ctl {
             pointer_absolute: up.pointer_absolute,
             swap_ctrl_cmd: up.swap_ctrl_cmd,
             broadcast_approved: up.broadcast_approved,
+            shared: up.shared,
             monitors: up.monitors,
             timing: up.timing,
             cur: None,
@@ -984,9 +1161,171 @@ impl Ctl {
         };
         q.push_back(RouterIn::PeerOnline {
             peer: up.peer,
-            params: p.params(),
+            params: p.params(self.shared),
         });
         self.peers.insert(up.peer, p);
+        self.sync_shared(up.peer, false, now, q);
+    }
+
+    // ------------------------------------------------------------ pointer bersama
+
+    /// Peer ikut pointer bersama: setelan sendiri DAN bendera per peer.
+    fn is_shared(&self, peer: DeviceId) -> bool {
+        self.shared && self.peers.get(&peer).is_some_and(|p| p.shared)
+    }
+
+    /// Samakan keanggotaan `peer` di keyakinan setelah `shared`-nya mungkin berubah.
+    fn sync_shared(&mut self, peer: DeviceId, was: bool, now: Instant, q: &mut VecDeque<RouterIn>) {
+        let is = self.is_shared(peer);
+        if is && !was {
+            let acts = self.belief.peer_up(peer, now);
+            self.act(acts, q);
+        } else if was && !is {
+            self.belief.peer_down(peer);
+            // Seperti pada kunci: slot yang dikabulkan dari `SharedGrant` lama
+            // setelah `EndPeer { Revoked }` aktor tidak boleh tertinggal.
+            let why = EndReason::Revoked;
+            let _ = self.tgt.send(TgtIn::Cmd(TgtCmd::EndSlot { peer, why }));
+            // Sesi follow ke peer yang tak lagi bersama tidak dibiarkan hidup.
+            if self.router.heading() == Some(peer) {
+                q.push_back(RouterIn::Focus(FocusTarget::Local));
+            }
+        }
+    }
+
+    /// Jalankan `Act` keyakinan berurutan.
+    fn act(&mut self, acts: Vec<Act>, q: &mut VecDeque<RouterIn>) {
+        for a in acts {
+            match a {
+                Act::Announce { to, belief } => {
+                    if let Some(p) = self.peers.get(&to) {
+                        // Hilang di jalan tidak apa: coba-ulang follow mengirimnya lagi.
+                        let _ = p.mux.send_msg(Message::Holder {
+                            holder: belief.holder,
+                            epoch: belief.epoch,
+                        });
+                    }
+                }
+                // Tanpa sumber berjalan tidak ada yang diteruskan, dan sesi klasik
+                // (ke peer non-bersama) tidak direbut; coba-ulang sudah terjadwal.
+                Act::Follow(peer) => {
+                    let free = self.router.heading().is_none_or(|h| self.is_shared(h));
+                    if self.capture.is_some() && free {
+                        q.push_back(RouterIn::Follow { peer });
+                    }
+                }
+                Act::Local => q.push_back(RouterIn::Focus(FocusTarget::Local)),
+                Act::HolderChanged(holder) => {
+                    self.ev.ctl(CtlEvent::Holder(holder));
+                }
+            }
+        }
+    }
+
+    /// Keputusan grant untuk peer bersama (aturan 10). `Follow`: hanya bila
+    /// router `Local`. `Focus` ("pointer pindah ke sini"): `Local`, atau mengalah
+    /// dulu bila host ini sedang mengikuti/menuju `peer` yang diyakini pemegang.
+    /// Selain itu `LeaseDenied { Busy }` + keyakinan saya. Mengalah TIDAK mengklaim.
+    fn shared_grant(
+        &mut self,
+        peer: DeviceId,
+        gen: u64,
+        purpose: LeasePurpose,
+        now: Instant,
+        q: &mut VecDeque<RouterIn>,
+    ) {
+        // Sesi itu sudah mati: tidak ada yang menunggu jawaban.
+        if self.peers.get(&peer).is_none_or(|p| p.gen != gen) {
+            return;
+        }
+        let grant = self.is_shared(peer)
+            && match purpose {
+                LeasePurpose::Follow => self.router.is_local(),
+                LeasePurpose::Focus => self.router.is_local() || self.yield_to(peer, now),
+                LeasePurpose::Broadcast { .. } => false,
+            };
+        // Kanal FIFO thread tujuan mengurutkan "lepas capture, baru terima suntikan".
+        if grant
+            && self
+                .tgt
+                .send(TgtIn::Cmd(TgtCmd::Grant {
+                    peer,
+                    gen,
+                    purpose,
+                    shared: true,
+                }))
+                .is_ok()
+        {
+            return;
+        }
+        // Jendela setelah setelan diubah (bendera per peer basi): `Follow` ke
+        // host yang tidak ikut pointer bersama tetap `Unsupported`.
+        let why = if purpose == LeasePurpose::Follow && !self.is_shared(peer) {
+            DenyReason::Unsupported
+        } else {
+            DenyReason::Busy
+        };
+        if let Some(p) = self.peers.get(&peer) {
+            let _ = p.mux.send_msg(Message::LeaseDenied { why });
+        }
+        let acts = self.belief.denied_request(peer).into_iter().collect();
+        self.act(acts, q);
+    }
+
+    /// Mengalah kepada `peer` (pemegang yang diyakini) yang menyerahkan pointer
+    /// ke sini: kembali lokal dan lepas capture secara sinkron. `false` bila
+    /// router tidak sedang mengikuti/menuju `peer` atau pelepasan gagal.
+    fn yield_to(&mut self, peer: DeviceId, now: Instant) -> bool {
+        if self.router.heading() != Some(peer) || self.belief.holder() != Some(peer) {
+            return false;
+        }
+        self.release_failed = false;
+        let mut q = VecDeque::from([RouterIn::Focus(FocusTarget::Local)]);
+        self.settle(&mut q, now);
+        self.router.is_local() && !self.release_failed
+    }
+
+    /// Akhiri semua lease bersama di thread tujuan dan tunggu ack-nya.
+    fn end_shared(&self) -> bool {
+        let (ack, done) = mpsc::channel();
+        self.tgt.send(TgtIn::Cmd(TgtCmd::EndShared { ack })).is_ok()
+            && done.recv_timeout(END_SHARED_WAIT).unwrap_or(false)
+    }
+
+    /// Laporkan hasil lease `cur` ke aktor dan, untuk peer bersama, ke keyakinan
+    /// (keras vs sementara: `hard_end`/`hard_deny`; tenggat lokal = keras).
+    #[allow(clippy::too_many_arguments)]
+    fn report(
+        ev: &EvTx,
+        belief: &mut Shared,
+        shared: bool,
+        peer: DeviceId,
+        gen: u64,
+        (req, purpose): (u64, LeasePurpose),
+        outcome: LeaseOutcome,
+        now: Instant,
+    ) {
+        // Lease Broadcast ke peer bersama tetap lease klasik: Notice dan
+        // pengeluaran anggota jalan, keyakinan tidak disentuh.
+        let shared = shared && !matches!(purpose, LeasePurpose::Broadcast { .. });
+        let quiet = purpose == LeasePurpose::Follow
+            || (shared && !matches!(outcome, LeaseOutcome::Denied(_)));
+        ev.ctl(CtlEvent::LeaseOutcome {
+            peer,
+            gen,
+            req,
+            outcome,
+            quiet,
+        });
+        if shared {
+            let hard = match outcome {
+                LeaseOutcome::Granted => return,
+                LeaseOutcome::Denied(why) => hard_deny(why),
+                LeaseOutcome::Expired => true,
+                LeaseOutcome::Ended(why) => hard_end(why),
+            };
+            belief.on_follow_ended(peer, hard, now);
+        }
     }
 
     // ------------------------------------------------------------ sumber
@@ -1071,6 +1410,7 @@ impl Ctl {
                 }
                 // Galat di sini tidak fatal: sumber memakai chord/watchdog bawaannya.
                 let _ = cap.set_chord(&self.chord);
+                cap.set_hide_cursor(self.shared);
                 let _ = cap.set_watchdog(self.watchdog);
                 self.capture = Some(cap);
                 self.ev
@@ -1089,10 +1429,22 @@ impl Ctl {
         if gen != self.source_gen || self.capture.is_none() {
             return;
         }
-        match c {
-            Captured::Input { .. } => {
+        match &c {
+            Captured::Input { input, at } => {
                 self.inputs += 1;
                 lat(&self.latency, None, LatencyEvent::InputIn, self.inputs);
+                if let (true, Input::Motion { dx, dy }) = (self.shared, *input) {
+                    // C1: hanya gerakan fisik dari jembatan capture yang boleh
+                    // mengklaim (bukan `Pointer`, bukan umpan `Injected`).
+                    let idle = self.router.is_local()
+                        && self.router.capture_mode() == CaptureMode::Observe;
+                    let acts = self.belief.on_physical_motion(dx, dy, *at, idle);
+                    self.act(acts, q);
+                }
+            }
+            Captured::Chord(_) => {
+                // C2: chord darurat selagi fokus bukan lokal.
+                self.claim_after |= self.router.focus() != FocusView::Local;
             }
             Captured::Stopped(why) => {
                 // Bendera jembatan dulu: `cap.stop()` menjatuhkan pengirim.
@@ -1100,7 +1452,7 @@ impl Ctl {
                 if let Some(cap) = self.capture.take() {
                     cap.stop();
                 }
-                self.ev.ctl(CtlEvent::Source(SourceState::Stopped(why)));
+                self.ev.ctl(CtlEvent::Source(SourceState::Stopped(*why)));
             }
             _ => {}
         }
@@ -1139,6 +1491,11 @@ impl Ctl {
                 }
             }
             self.drain_members(now, q);
+            // C2/C3 (W1): klaim baru setelah router benar-benar `Local`.
+            if std::mem::take(&mut self.claim_after) && self.router.is_local() {
+                let acts = self.belief.claim();
+                self.act(acts, q);
+            }
             if q.is_empty() {
                 break;
             }
@@ -1192,7 +1549,14 @@ impl Ctl {
                     self.end_lease(peer, req, now);
                 }
                 RouterOut::SetCapture(mode) => {
-                    let result = self.set_capture(mode);
+                    // Berhenti menjadi pemegang (aturan 10): lease bersama di
+                    // tujuan diakhiri dan diakui SEBELUM input lokal ditahan.
+                    let result =
+                        if mode == CaptureMode::Suppress && self.shared && !self.end_shared() {
+                            Err(io::Error::from(io::ErrorKind::TimedOut))
+                        } else {
+                            self.set_capture(mode)
+                        };
                     if mode == CaptureMode::Suppress {
                         match result {
                             Ok(()) => {
@@ -1205,6 +1569,8 @@ impl Ctl {
                             }
                             Err(e) => capture_failure = Some(e.kind()),
                         }
+                    } else if result.is_err() {
+                        self.release_failed = true;
                     }
                 }
                 RouterOut::SetBarriers { rev, barriers } => {
@@ -1218,8 +1584,11 @@ impl Ctl {
                         lat(&self.latency, None, LatencyEvent::CaptureMode, 0);
                     }
                     if let Some(c) = &self.capture {
-                        // Galat `release`/`warp` tidak fatal (K30-39, H6).
-                        let _ = c.release(activation, at);
+                        // Galat `release`/`warp` tidak fatal (K30-39, H6); hanya
+                        // `yield_to` yang membacanya.
+                        if c.release(activation, at).is_err() {
+                            self.release_failed = true;
+                        }
                     }
                 }
                 RouterOut::WarpLocal { x, y } => {
@@ -1233,10 +1602,25 @@ impl Ctl {
                     match &view {
                         FocusView::Local => {
                             lat(&self.latency, None, LatencyEvent::FocusLocal, 0);
+                            self.belief.on_became_local(now);
                         }
                         FocusView::Peer(p) => {
                             if self.granted_wait.is_some_and(|(gp, _)| gp == *p) {
                                 self.granted_wait = None;
+                            }
+                            if self.is_shared(*p) {
+                                let focus = self
+                                    .peers
+                                    .get(p)
+                                    .and_then(|pc| pc.cur)
+                                    .is_some_and(|(_, purpose)| purpose == LeasePurpose::Focus);
+                                if focus {
+                                    // W2: pointer baru saja diserahkan ke `p`.
+                                    let acts = self.belief.handed_off(*p, now);
+                                    self.act(acts, q);
+                                } else {
+                                    self.belief.on_following(*p, now);
+                                }
                             }
                         }
                         FocusView::Broadcast { .. } => {}
@@ -1296,6 +1680,7 @@ impl Ctl {
             p.cur = p.want.take();
         }
         let gen = p.gen;
+        let shared = self.shared && p.shared;
         let mut overflow = false;
         for o in &out.send {
             let r = match o {
@@ -1304,58 +1689,54 @@ impl Ctl {
             };
             overflow |= matches!(r, Err(SendError::Overflow | SendError::Backpressure));
         }
-        let outcome = |ev: &EvTx, req: u64, o: LeaseOutcome| {
-            ev.ctl(CtlEvent::LeaseOutcome {
-                peer,
-                gen,
-                req,
-                outcome: o,
-            });
+        let belief = &mut self.belief;
+        let mut outcome = |ev: &EvTx, cur: (u64, LeasePurpose), o: LeaseOutcome| {
+            Self::report(ev, belief, shared, peer, gen, cur, o, now);
         };
         for e in out.events {
             match e {
                 LE::Granted { id } => {
-                    if let Some((req, _)) = p.cur {
+                    if let Some(cur @ (req, _)) = p.cur {
                         lat(&self.latency, Some(id), LatencyEvent::Granted, req);
                         q.push_back(RouterIn::Lease {
                             peer,
                             req,
                             event: RLease::Granted,
                         });
-                        outcome(&self.ev, req, LeaseOutcome::Granted);
+                        outcome(&self.ev, cur, LeaseOutcome::Granted);
                     }
                 }
                 LE::Ended { id, why } => {
-                    if let Some((req, _)) = p.cur.take() {
+                    if let Some(cur @ (req, _)) = p.cur.take() {
                         lat(&self.latency, Some(id), LatencyEvent::Ended, req);
                         q.push_back(RouterIn::Lease {
                             peer,
                             req,
                             event: RLease::Ended(why),
                         });
-                        outcome(&self.ev, req, LeaseOutcome::Ended(why));
+                        outcome(&self.ev, cur, LeaseOutcome::Ended(why));
                     }
                     self.members.remove(&peer);
                 }
                 LE::Denied { why } => {
-                    if let Some((req, _)) = p.cur.take() {
+                    if let Some(cur @ (req, _)) = p.cur.take() {
                         q.push_back(RouterIn::Lease {
                             peer,
                             req,
                             event: RLease::Denied(why),
                         });
-                        outcome(&self.ev, req, LeaseOutcome::Denied(why));
+                        outcome(&self.ev, cur, LeaseOutcome::Denied(why));
                     }
                 }
                 LE::Expired(_) => {
-                    if let Some((req, _)) = p.cur.take() {
+                    if let Some(cur @ (req, _)) = p.cur.take() {
                         lat(&self.latency, None, LatencyEvent::Expired, req);
                         q.push_back(RouterIn::Lease {
                             peer,
                             req,
                             event: RLease::Expired,
                         });
-                        outcome(&self.ev, req, LeaseOutcome::Expired);
+                        outcome(&self.ev, cur, LeaseOutcome::Expired);
                     }
                     self.members.remove(&peer);
                 }
@@ -1366,24 +1747,24 @@ impl Ctl {
                         fault: LinkFault::Redial,
                     });
                     // Permintaan yang ditahan tidak akan pernah terkirim.
-                    if let Some((req, _)) = p.want.take() {
+                    if let Some(cur @ (req, _)) = p.want.take() {
                         q.push_back(RouterIn::Lease {
                             peer,
                             req,
                             event: RLease::Expired,
                         });
-                        outcome(&self.ev, req, LeaseOutcome::Expired);
+                        outcome(&self.ev, cur, LeaseOutcome::Expired);
                     }
                 }
                 LE::Held => {}
                 LE::Busy => {
-                    if let Some((req, _)) = p.want.take() {
+                    if let Some(cur @ (req, _)) = p.want.take() {
                         q.push_back(RouterIn::Lease {
                             peer,
                             req,
                             event: RLease::Denied(DenyReason::Busy),
                         });
-                        outcome(&self.ev, req, LeaseOutcome::Denied(DenyReason::Busy));
+                        outcome(&self.ev, cur, LeaseOutcome::Denied(DenyReason::Busy));
                     }
                 }
                 LE::ApplyFailed(_) | LE::ReleaseFailed(_) => {}
@@ -1416,14 +1797,14 @@ impl Ctl {
             p.lease.cancel_queued();
             return;
         }
-        if p.cur.map(|(r, _)| r) != Some(req) {
+        let Some(cur) = p.cur.filter(|(r, _)| *r == req) else {
             return;
-        }
+        };
         let was_active = p.lease.active_id();
         let out = p.lease.end(now);
         p.cur = None;
         if let Some(id) = was_active {
-            p.ending = Some((id, req));
+            p.ending = Some((id, cur));
         }
         // `End` (bila ada) hanya upaya terbaik.
         for o in &out.send {
@@ -1448,18 +1829,24 @@ impl Ctl {
         }
         p.ending = None;
         let gen = p.gen;
-        if let Some((req, _)) = p.cur.take().or_else(|| p.want.take()) {
+        let shared = self.shared && p.shared;
+        if let Some(cur @ (req, _)) = p.cur.take().or_else(|| p.want.take()) {
             q.push_back(RouterIn::Lease {
                 peer,
                 req,
                 event: RLease::Expired,
             });
-            self.ev.ctl(CtlEvent::LeaseOutcome {
+            let expired = LeaseOutcome::Expired;
+            Self::report(
+                &self.ev,
+                &mut self.belief,
+                shared,
                 peer,
                 gen,
-                req,
-                outcome: LeaseOutcome::Expired,
-            });
+                cur,
+                expired,
+                now,
+            );
         }
         self.ev.ctl(CtlEvent::LinkFault {
             peer,
@@ -1546,11 +1933,22 @@ impl Ctl {
         now: Instant,
         q: &mut VecDeque<RouterIn>,
     ) {
+        if let LeaseItem::Msg(Message::Holder { holder, epoch }) = item {
+            // Keyakinan pemegang dari peer bersama pada sesi yang masih berlaku.
+            if self.is_shared(peer) && self.peers[&peer].gen == gen {
+                let acts = self
+                    .belief
+                    .on_holder_msg(peer, Belief { epoch, holder }, now);
+                self.act(acts, q);
+            }
+            return;
+        }
+        let shared = self.is_shared(peer);
         let Some(p) = self.peers.get_mut(&peer).filter(|p| p.gen == gen) else {
             return;
         };
         if let LeaseItem::Msg(Message::LeaseEnded { id, why }) = &item {
-            if let Some((eid, req)) = p.ending {
+            if let Some((eid, cur @ (req, _))) = p.ending {
                 if eid == *id {
                     // Pengakuan atas `End` kita: `ControllerLease` mengabaikannya
                     // (sudah Idle), router (A -> B) justru menunggunya.
@@ -1561,12 +1959,17 @@ impl Ctl {
                         req,
                         event: RLease::Ended(*why),
                     });
-                    self.ev.ctl(CtlEvent::LeaseOutcome {
+                    let ended = LeaseOutcome::Ended(*why);
+                    Self::report(
+                        &self.ev,
+                        &mut self.belief,
+                        shared,
                         peer,
                         gen,
-                        req,
-                        outcome: LeaseOutcome::Ended(*why),
-                    });
+                        cur,
+                        ended,
+                        now,
+                    );
                 }
             }
         }
@@ -1642,11 +2045,28 @@ fn ctl_main(mut c: Ctl, rx: Receiver<CtlIn>) {
 
 // ------------------------------------------------------------------ thread tujuan
 
+/// Lease satu pengikut pointer bersama (aturan 10).
+struct Slot {
+    gen: u64,
+    lease: TargetLease,
+    purpose: LeasePurpose,
+    /// Kontrol yang kini ditahan lease ini (bendera `held` umpan `Injected`).
+    // ponytail: dua pengikut yang menahan tuts yang sama berbagi satu set `held`
+    // di sink (Up pertama melepasnya). Naik kelas: hitung acuan per kontrol.
+    held: BTreeSet<crate::lease::Control>,
+}
+
 /// Keadaan thread tujuan: `TargetLease` + `InputSink`. Murni terhadap waktu
 /// seperti [`Ctl`].
 pub(crate) struct Tgt {
     sink: Box<dyn InputSink>,
+    /// Lease klasik tunggal (aturan lama tak berubah).
     lease: TargetLease,
+    /// Lease bersama: satu per pengikut, serentak, waktu lease per slot. Slot
+    /// dibuang begitu lease-nya berakhir dan semua tutsnya terlepas.
+    shared: BTreeMap<DeviceId, Slot>,
+    /// Kanal thread pengendali untuk umpan `Injected` (tidak pernah ditunggu).
+    ctl: Sender<CtlIn>,
     lease_timing: LeaseTiming,
     monitors: Vec<MonitorInfo>,
     peers: BTreeMap<DeviceId, (u64, MuxHandle)>,
@@ -1672,9 +2092,12 @@ impl Tgt {
         ev: EvTx,
         latency: Option<Arc<LatencyLog>>,
         timings: Timings,
+        ctl: Sender<CtlIn>,
     ) -> Tgt {
         Tgt {
             sink,
+            shared: BTreeMap::new(),
+            ctl,
             lease: TargetLease::new(LEASE_FAST_DEFAULT).expect("LEASE_FAST_DEFAULT sah"),
             lease_timing: LEASE_FAST_DEFAULT,
             monitors,
@@ -1695,6 +2118,7 @@ impl Tgt {
         [self.lease.next_deadline(), self.next_retry]
             .into_iter()
             .flatten()
+            .chain(self.shared.values().filter_map(|s| s.lease.next_deadline()))
             .min()
     }
 
@@ -1752,16 +2176,26 @@ impl Tgt {
                         self.owner = Some((peer, gen));
                         self.chosen = match purpose {
                             LeasePurpose::Broadcast { monitor } => Some(monitor),
-                            LeasePurpose::Focus => None,
+                            LeasePurpose::Focus | LeasePurpose::Follow => None,
                         };
                         lat(&self.latency, Some(id), LatencyEvent::Granted, gen);
-                        self.emit(TargetEvent::LeaseStarted { peer, gen, purpose });
+                        self.emit(TargetEvent::LeaseStarted {
+                            peer,
+                            gen,
+                            purpose,
+                            shared: false,
+                        });
                     }
                 }
                 LE::Ended { id, why } => {
                     if let Some((peer, gen)) = self.owner {
                         lat(&self.latency, Some(id), LatencyEvent::Ended, gen);
-                        self.emit(TargetEvent::LeaseEnded { peer, gen, why });
+                        self.emit(TargetEvent::LeaseEnded {
+                            peer,
+                            gen,
+                            why,
+                            shared: false,
+                        });
                     }
                     self.chosen = None;
                 }
@@ -1769,6 +2203,135 @@ impl Tgt {
                 LE::ReleaseFailed(kind) => self.report_release_failed(kind),
                 _ => {}
             }
+        }
+    }
+
+    /// Seperti `with_apply` untuk lease bersama `peer` (`None` bila tak ada
+    /// slot): mencatat kontrol tertahan dan, setelah gerakan pointer, menyuapkan
+    /// posisi ke thread pengendali (`CtlIn::Injected`).
+    fn with_slot<R>(
+        &mut self,
+        peer: DeviceId,
+        f: impl FnOnce(&mut TargetLease, &mut dyn FnMut(Input) -> io::Result<()>) -> R,
+    ) -> Option<R> {
+        let count = self.monitors.len();
+        let Tgt { sink, shared, .. } = self;
+        let Slot { lease, held, .. } = shared.get_mut(&peer)?;
+        let mut moved = None;
+        let mut apply = |input: Input| -> io::Result<()> {
+            // Lease bersama tidak pernah Broadcast: 0xFFFF tidak sah di sini.
+            let input = resolve_broadcast_input(input, None, count)?;
+            sink.dispatch(input)?;
+            match input {
+                Input::Down(c) => drop(held.insert(c)),
+                Input::Up(c) => drop(held.remove(&c)),
+                Input::Motion { dx, dy } => moved = Some((dx, dy)),
+                Input::MoveTo { .. } => moved = Some((0, 0)),
+                Input::Scroll { .. } => {}
+            }
+            Ok(())
+        };
+        let r = f(lease, &mut apply);
+        if let Some((dx, dy)) = moved {
+            let _ = self.ctl.send(CtlIn::Injected {
+                pos: self.sink.pointer(),
+                dx,
+                dy,
+                held: self.shared.values().any(|s| !s.held.is_empty()),
+            });
+        }
+        Some(r)
+    }
+
+    /// `deliver` untuk slot `peer`: kirim ke sesi pemilik slot, terjemahkan
+    /// `events` (dengan `shared: true`), lalu buang slot yang sudah tuntas.
+    fn deliver_shared(&mut self, peer: DeviceId, out: Out) {
+        let Some(slot) = self.shared.get(&peer) else {
+            return;
+        };
+        let (gen, purpose) = (slot.gen, slot.purpose);
+        if let Some((_, mux)) = self.peers.get(&peer).filter(|(g, _)| *g == gen) {
+            for o in &out.send {
+                let _ = match o {
+                    Outbound::Frame(f) => mux.send_frame(*f),
+                    Outbound::Msg(m) => mux.send_msg(m.clone()),
+                };
+            }
+        }
+        for e in out.events {
+            match e {
+                LE::Granted { id } => {
+                    lat(&self.latency, Some(id), LatencyEvent::Granted, gen);
+                    self.emit(TargetEvent::LeaseStarted {
+                        peer,
+                        gen,
+                        purpose,
+                        shared: true,
+                    });
+                }
+                LE::Ended { id, why } => {
+                    lat(&self.latency, Some(id), LatencyEvent::Ended, gen);
+                    self.emit(TargetEvent::LeaseEnded {
+                        peer,
+                        gen,
+                        why,
+                        shared: true,
+                    });
+                    // Tautan senyap: bagi pengikut itu pemegangnya hilang keras;
+                    // pemegang mengumumkan diri lagi supaya ia ikut begitu pulih.
+                    if why == EndReason::Expired {
+                        let _ = self.ctl.send(CtlIn::FollowerExpired);
+                    }
+                }
+                LE::ApplyFailed(kind) => self.emit(TargetEvent::ApplyFailed(kind)),
+                LE::ReleaseFailed(kind) => self.report_release_failed(kind),
+                _ => {}
+            }
+        }
+        if self
+            .shared
+            .get(&peer)
+            .is_some_and(|s| s.lease.active_conn().is_none() && !s.lease.has_pending_releases())
+        {
+            self.shared.remove(&peer);
+        }
+    }
+
+    fn slot_op(
+        &mut self,
+        peer: DeviceId,
+        f: impl FnOnce(&mut TargetLease, &mut dyn FnMut(Input) -> io::Result<()>) -> Out,
+    ) {
+        if let Some(out) = self.with_slot(peer, f) {
+            self.deliver_shared(peer, out);
+        }
+    }
+
+    /// Akhiri semua lease bersama; tuts yang ditahannya dilepas seperti lease klasik.
+    fn end_shared(&mut self, why: EndReason) {
+        let peers: Vec<DeviceId> = self.shared.keys().copied().collect();
+        for peer in peers {
+            self.slot_op(peer, |l, a| l.end(why, a));
+        }
+    }
+
+    /// Sink menyimpan sisa yang harus disapu (`finish_cleanup`). Sink nyata
+    /// melaporkan `cleanup_pending` selama ada kontrol tertahan, dan kontrol
+    /// yang ditahan lease AKTIF (klasik maupun bersama) bukan sisa: tanpa
+    /// syarat menganggur, tiap tuts/tombol dilepas paksa `RELEASE_RETRY`
+    /// setelah ditekan.
+    fn sink_stale(&self) -> bool {
+        self.lease.active_conn().is_none()
+            && self
+                .shared
+                .values()
+                .all(|s| s.lease.active_conn().is_none())
+            && self.sink.cleanup_pending()
+    }
+
+    fn deny(&self, peer: DeviceId, why: DenyReason) {
+        if let Some((_, mux)) = self.peers.get(&peer) {
+            let _ = mux.send_msg(Message::LeaseDenied { why });
         }
     }
 
@@ -1808,10 +2371,14 @@ impl Tgt {
                         let owner = self.owner;
                         self.deliver(out, owner);
                     }
+                    if old_gen != gen {
+                        self.slot_op(peer, |l, a| l.end_conn(old_gen, EndReason::Error, a));
+                    }
                 }
                 self.peers.insert(peer, (gen, mux));
             }
             TgtCmd::PeerDown { peer, gen } => {
+                self.slot_op(peer, |l, a| l.end_conn(gen, EndReason::Error, a));
                 if self.owner.is_some_and(|(p, _)| p == peer) {
                     // Tuts yang ditahan sesi itu dilepas secara fisik (aturan 5);
                     // `LeaseEnded` tak terkirim karena sesinya sudah mati.
@@ -1823,14 +2390,44 @@ impl Tgt {
                     self.peers.remove(&peer);
                 }
             }
-            TgtCmd::Grant { peer, gen, purpose } => self.grant(peer, gen, purpose, now),
-            TgtCmd::End { why } => self.end_active(why),
+            TgtCmd::Grant {
+                peer,
+                gen,
+                purpose,
+                shared,
+            } => {
+                if shared {
+                    self.grant_shared(peer, gen, purpose, now);
+                } else {
+                    self.grant(peer, gen, purpose, now);
+                }
+            }
+            TgtCmd::End { why } => {
+                self.end_active(why);
+                if why != EndReason::Takeover {
+                    self.end_shared(why);
+                }
+            }
+            TgtCmd::EndShared { ack } => {
+                // Host yang masih dikendalikan lease klasik tidak boleh menahan
+                // inputnya (suntikan klasik akan jatuh di layar yang kursornya
+                // tersembunyi): tolak tanpa mengusik pengikut; pemanggil gagal
+                // diam-diam dan mencoba lagi.
+                let classic = self.lease.active_conn().is_some();
+                if !classic {
+                    self.end_shared(EndReason::Released);
+                }
+                // Slot yang tersisa = pelepasan tuts tertunda: belum tuntas.
+                let _ = ack.send(!classic && self.shared.is_empty());
+            }
             TgtCmd::EndPeer { peer, why } => {
                 if self.lease.active_conn().is_some() && self.owner.is_some_and(|(p, _)| p == peer)
                 {
                     self.end_active(why);
                 }
+                self.slot_op(peer, |l, a| l.end(why, a));
             }
+            TgtCmd::EndSlot { peer, why } => self.slot_op(peer, |l, a| l.end(why, a)),
             TgtCmd::MonitorsChanged(monitors) => {
                 // Indeks `MoveTo.monitor` lawan menjadi basi hanya bila daftar id
                 // berurutan berubah; perubahan geometri murni mempertahankan lease.
@@ -1841,6 +2438,7 @@ impl Tgt {
                     .eq(monitors.iter().map(|m| &m.id))
                 {
                     self.end_active(EndReason::MonitorsChanged);
+                    self.end_shared(EndReason::MonitorsChanged);
                 }
                 self.sink.set_monitors(&monitors);
                 self.monitors = monitors;
@@ -1849,14 +2447,19 @@ impl Tgt {
         }
     }
 
-    /// Samakan `TargetLease` dengan waktu lease sesi peer (hanya bila menganggur).
-    fn sync_timing(&mut self, peer: DeviceId, gen: u64) {
-        let wanted = lock(&self.timings)
+    /// Waktu lease sesi `gen` peer.
+    fn timing_of(&self, peer: DeviceId, gen: u64) -> LeaseTiming {
+        lock(&self.timings)
             .get(&peer)
             .filter(|(g, _)| *g == gen)
             .map(|(_, t)| *t)
             // Tak diketahui: masa terpanjang yang sah (pelepasan tetap <= 1,5 s).
-            .unwrap_or(LEASE_SLOW_DEFAULT);
+            .unwrap_or(LEASE_SLOW_DEFAULT)
+    }
+
+    /// Samakan `TargetLease` dengan waktu lease sesi peer (hanya bila menganggur).
+    fn sync_timing(&mut self, peer: DeviceId, gen: u64) {
+        let wanted = self.timing_of(peer, gen);
         if wanted != self.lease_timing
             && self.lease.active_conn().is_none()
             && !self.lease.has_pending_releases()
@@ -1877,21 +2480,13 @@ impl Tgt {
         let owner = self.owner;
         self.deliver(out, owner);
         self.retry();
-        if self.sink.cleanup_pending() {
-            if let Some((_, mux)) = self.peers.get(&peer) {
-                let _ = mux.send_msg(Message::LeaseDenied {
-                    why: DenyReason::Busy,
-                });
-            }
+        if self.sink_stale() {
+            self.deny(peer, DenyReason::Busy);
             return;
         }
         if let LeasePurpose::Broadcast { monitor } = purpose {
             if usize::from(monitor) >= self.monitors.len() {
-                if let Some((_, mux)) = self.peers.get(&peer) {
-                    let _ = mux.send_msg(Message::LeaseDenied {
-                        why: DenyReason::Unsupported,
-                    });
-                }
+                self.deny(peer, DenyReason::Unsupported);
                 return;
             }
         }
@@ -1901,11 +2496,47 @@ impl Tgt {
         self.deliver(out, Some((peer, gen)));
     }
 
+    /// `Grant` lease bersama: slot baru per pengikut dengan waktu lease sesinya.
+    /// Slot lama yang belum tuntas (masih aktif atau tutsnya belum terlepas) ->
+    /// `Busy`. Tiap permintaan dijawab tepat satu kali (grant atau tolak).
+    fn grant_shared(&mut self, peer: DeviceId, gen: u64, purpose: LeasePurpose, now: Instant) {
+        if self.peers.get(&peer).map(|(g, _)| *g) != Some(gen) {
+            return;
+        }
+        // Seperti `grant`: bereskan kedaluwarsa dan pelepasan tertunda dulu.
+        self.slot_op(peer, |l, a| l.tick(now, a));
+        self.retry();
+        let timing = self.timing_of(peer, gen);
+        let stale = self.sink_stale();
+        let slot = match self.shared.entry(peer) {
+            Entry::Vacant(e) if !stale => TargetLease::new(timing).map(|lease| {
+                e.insert(Slot {
+                    gen,
+                    lease,
+                    purpose,
+                    held: BTreeSet::new(),
+                })
+            }),
+            _ => None,
+        };
+        let Some(slot) = slot else {
+            self.deny(peer, DenyReason::Busy);
+            return;
+        };
+        let out = slot.lease.request(gen, now);
+        self.deliver_shared(peer, out);
+    }
+
     fn on_lease(&mut self, peer: DeviceId, gen: u64, item: LeaseItem, now: Instant) {
         // Aturan 1: hanya frame dari koneksi pemilik lease aktif.
         let LeaseItem::Frame(frame) = item else {
             return;
         };
+        // Lease bersama peer ini; frame ber-id lain diabaikan mesinnya sendiri,
+        // jadi frame yang sama aman diteruskan juga ke lease klasik di bawah.
+        if self.shared.get(&peer).is_some_and(|s| s.gen == gen) {
+            self.slot_op(peer, |l, a| l.on_frame(frame, now, a));
+        }
         if self.lease.active_conn() != Some(gen) || self.owner != Some((peer, gen)) {
             return;
         }
@@ -1922,6 +2553,15 @@ impl Tgt {
             let out = self.with_apply(|l, a| l.tick(now, a));
             let owner = self.owner;
             self.deliver(out, owner);
+        }
+        let due: Vec<DeviceId> = self
+            .shared
+            .iter()
+            .filter(|(_, s)| s.lease.next_deadline().is_some_and(|d| now >= d))
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in due {
+            self.slot_op(peer, |l, a| l.tick(now, a));
         }
         if self.next_retry.is_some_and(|t| now >= t) {
             self.retry();
@@ -1940,7 +2580,20 @@ impl Tgt {
                 Err(e) => self.report_release_failed(e.kind()),
             }
         }
-        if self.sink.cleanup_pending() {
+        let pending: Vec<DeviceId> = self
+            .shared
+            .iter()
+            .filter(|(_, s)| s.lease.has_pending_releases())
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in pending {
+            match self.with_slot(peer, |l, a| l.retry_releases(a)) {
+                Some(Ok(out)) => self.deliver_shared(peer, out),
+                Some(Err(e)) => self.report_release_failed(e.kind()),
+                None => {}
+            }
+        }
+        if self.sink_stale() {
             if let Err(e) = self.sink.finish_cleanup() {
                 self.report_release_failed(e.kind());
             }
@@ -1949,7 +2602,9 @@ impl Tgt {
     }
 
     fn reschedule(&mut self, now: Instant) {
-        let pending = self.lease.has_pending_releases() || self.sink.cleanup_pending();
+        let pending = self.lease.has_pending_releases()
+            || self.sink_stale()
+            || self.shared.values().any(|s| s.lease.has_pending_releases());
         if pending {
             self.next_retry.get_or_insert(now + RELEASE_RETRY);
         } else {
@@ -1960,6 +2615,7 @@ impl Tgt {
 
     fn shutdown(&mut self) {
         self.end_active(EndReason::Error);
+        self.end_shared(EndReason::Error);
         self.retry();
     }
 }
@@ -2013,20 +2669,29 @@ pub(crate) struct GrantCtx {
     pub takeover_pause: bool,
     /// Host sedang mengendalikan pihak lain ([`ControlHandle::is_controlling`]).
     pub controlling_others: bool,
+    /// Peer bersama meminta `Focus`/`Follow`: hanya kebijakan statis di sini;
+    /// "sedang mengendalikan" diputuskan thread pengendali (`CtlCmd::SharedGrant`)
+    /// dan jeda ambil alih tidak berlaku.
+    pub shared: bool,
 }
 
 /// Kebijakan grant. Urutan pemeriksaan (alasan pertama yang gagal dipakai):
-/// sesi tidak siap/sink tak dapat dipakai -> `Unsupported`; izin (`control` untuk
+/// sesi tidak siap/sink tak dapat dipakai/`Follow` dari peer yang bukan peer
+/// bersama -> `Unsupported`; izin (`control` untuk
 /// `Focus`, `control` DAN `broadcast` untuk `Broadcast`) -> `NoPermission`;
 /// `Broadcast` dengan monitor di luar daftar -> `Unsupported`; terkunci/tidur
-/// -> `Locked`; jeda ambil alih -> `TakenOver`; mengendalikan pihak lain -> `Busy`.
+/// -> `Locked`; jeda ambil alih -> `TakenOver`; mengendalikan pihak lain -> `Busy`
+/// (dua yang terakhir dilewati untuk `shared`).
 /// Lease lain yang masih aktif -> `Busy` oleh `TargetLease::request` sendiri.
 pub(crate) fn grant_policy(ctx: &GrantCtx) -> Result<(), DenyReason> {
-    if !ctx.session_ready || !ctx.sink_usable {
+    if !ctx.session_ready
+        || !ctx.sink_usable
+        || (ctx.purpose == LeasePurpose::Follow && !ctx.shared)
+    {
         return Err(DenyReason::Unsupported);
     }
     let permitted = match ctx.purpose {
-        LeasePurpose::Focus => ctx.allow_control,
+        LeasePurpose::Focus | LeasePurpose::Follow => ctx.allow_control,
         LeasePurpose::Broadcast { .. } => ctx.allow_control && ctx.allow_broadcast,
     };
     if !permitted {
@@ -2039,6 +2704,9 @@ pub(crate) fn grant_policy(ctx: &GrantCtx) -> Result<(), DenyReason> {
     }
     if ctx.locked {
         return Err(DenyReason::Locked);
+    }
+    if ctx.shared {
+        return Ok(());
     }
     if ctx.takeover_pause {
         return Err(DenyReason::TakenOver);
@@ -2114,6 +2782,7 @@ mod tests {
             locked: false,
             takeover_pause: false,
             controlling_others: false,
+            shared: false,
         }
     }
 
@@ -2135,6 +2804,22 @@ mod tests {
         c = ok_ctx();
         c.sink_usable = false;
         assert_eq!(grant_policy(&c), Err(DenyReason::Unsupported));
+        // `Follow` hanya untuk peer bersama.
+        c = ok_ctx();
+        c.purpose = LeasePurpose::Follow;
+        assert_eq!(grant_policy(&c), Err(DenyReason::Unsupported));
+        // Peer bersama: hanya kebijakan statis. "Sedang mengendalikan" dan jeda
+        // ambil alih bukan urusan aktor; terkunci dan izin tetap menolak.
+        c.shared = true;
+        c.controlling_others = true;
+        c.takeover_pause = true;
+        assert_eq!(grant_policy(&c), Ok(()));
+        c.purpose = LeasePurpose::Focus;
+        assert_eq!(grant_policy(&c), Ok(()));
+        c.locked = true;
+        assert_eq!(grant_policy(&c), Err(DenyReason::Locked));
+        c.allow_control = false;
+        assert_eq!(grant_policy(&c), Err(DenyReason::NoPermission));
         // Tanpa izin lebih dulu daripada terkunci (alasan pertama yang gagal).
         c = ok_ctx();
         c.allow_control = false;
@@ -2232,6 +2917,56 @@ mod tests {
     const KEY: Input = Input::Down(Btn::Key(4));
     const KEY_UP: Input = Input::Up(Btn::Key(4));
 
+    /// `RecordingSink` bersemantik sink NYATA (macOS/Windows): `cleanup_pending`
+    /// = masih ada kontrol tertahan, `finish_cleanup` melepas semuanya. Dengan
+    /// bendera manual `RecordingSink` saja, sapuan saat lease aktif tak terlihat.
+    struct HeldSink {
+        inner: RecordingSink,
+        held: BTreeSet<Btn>,
+    }
+
+    impl HeldSink {
+        fn new(inner: RecordingSink) -> HeldSink {
+            HeldSink {
+                inner,
+                held: BTreeSet::new(),
+            }
+        }
+    }
+
+    impl InputSink for HeldSink {
+        fn caps(&self) -> SinkCaps {
+            self.inner.caps()
+        }
+        fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
+            self.inner.set_monitors(monitors)
+        }
+        fn dispatch(&mut self, input: Input) -> io::Result<()> {
+            self.inner.dispatch(input)?;
+            match input {
+                Input::Down(c) => drop(self.held.insert(c)),
+                Input::Up(c) => drop(self.held.remove(&c)),
+                _ => {}
+            }
+            Ok(())
+        }
+        fn unsupported_count(&self) -> u64 {
+            self.inner.unsupported_count()
+        }
+        fn cleanup_pending(&self) -> bool {
+            !self.held.is_empty() || self.inner.cleanup_pending()
+        }
+        fn finish_cleanup(&mut self) -> io::Result<()> {
+            for c in std::mem::take(&mut self.held) {
+                self.inner.dispatch(Input::Up(c))?;
+            }
+            self.inner.finish_cleanup()
+        }
+        fn pointer(&self) -> Option<(i32, i32)> {
+            self.inner.pointer()
+        }
+    }
+
     fn info(id: &str, x: i32, y: i32, w: u32, h: u32, primary: bool) -> MonitorInfo {
         MonitorInfo {
             id: id.to_string(),
@@ -2310,6 +3045,9 @@ mod tests {
         events: Vec<CtlEvent>,
         timings: Timings,
         controlling: Arc<AtomicBool>,
+        /// Kanal thread tujuan milik `Ctl` rig ini: tidak pernah dikuras (rig
+        /// ini tidak punya `Tgt` sendiri), jadi `EndShared` di sini habis waktu.
+        _tgt_rx: Receiver<TgtIn>,
     }
 
     impl Rig {
@@ -2325,10 +3063,12 @@ mod tests {
                 Vec::new(),
             );
             let controlling = Arc::new(AtomicBool::new(false));
+            let (tgt, _tgt_rx) = mpsc::channel();
             let ctl = Ctl::new(
                 HOST,
                 ev,
                 me,
+                tgt,
                 controlling.clone(),
                 None,
                 Box::new(source),
@@ -2345,6 +3085,7 @@ mod tests {
                 events: Vec::new(),
                 timings: Arc::default(),
                 controlling,
+                _tgt_rx,
             };
             rig.cmd(CtlCmd::SetController(true));
             rig.pump();
@@ -2372,7 +3113,7 @@ mod tests {
             let (sink, handle) = RecordingSink::pair();
             lock(&self.timings).insert(HOST, (gen, LEASE_FAST_DEFAULT));
             let mut tgt = Tgt::new(
-                Box::new(sink),
+                Box::new(HeldSink::new(sink)),
                 vec![
                     info("t0", 0, 0, 1920, 1080, true),
                     info("t1", 1920, 0, 1920, 1080, false),
@@ -2380,6 +3121,7 @@ mod tests {
                 tev_tx,
                 None,
                 self.timings.clone(),
+                mpsc::channel().0,
             );
             tgt.on_in(
                 TgtIn::Cmd(TgtCmd::PeerUp {
@@ -2399,6 +3141,7 @@ mod tests {
                 swap_ctrl_cmd: false,
                 broadcast_approved: true,
                 monitors: Vec::new(),
+                shared: false,
             }));
             self.nodes.push(Node {
                 id,
@@ -2530,6 +3273,7 @@ mod tests {
                                             peer: HOST,
                                             gen: n.gen,
                                             purpose,
+                                            shared: false,
                                         }),
                                         now,
                                     );
@@ -2553,6 +3297,7 @@ mod tests {
                         peer: HOST,
                         gen: n.gen,
                         purpose,
+                        shared: false,
                     }),
                     now,
                 );
@@ -2676,6 +3421,7 @@ mod tests {
             swap_ctrl_cmd: false,
             broadcast_approved: true,
             monitors: Vec::new(),
+            shared: false,
         }));
         rig.focus(B);
         let now = rig.clock.now();
@@ -2761,6 +3507,7 @@ mod tests {
                 peer: HOST,
                 gen: n.gen,
                 purpose: LeasePurpose::Focus,
+                shared: false,
             }),
             now,
         );
@@ -2791,6 +3538,7 @@ mod tests {
                 peer: HOST,
                 gen,
                 purpose: LeasePurpose::Broadcast { monitor: 1 },
+                shared: false,
             }),
             now,
         );
@@ -2866,6 +3614,7 @@ mod tests {
                     peer: HOST,
                     gen,
                     purpose: LeasePurpose::Focus,
+                    shared: false,
                 }),
                 now,
             );
@@ -3101,6 +3850,41 @@ mod tests {
         )));
     }
 
+    /// `SetShared` diteruskan ke sumber saat berubah dan setelah tiap `start`;
+    /// `Holder` dari peer yang bukan peer bersama diabaikan.
+    #[test]
+    fn set_shared_reaches_the_source_and_holder_is_ignored() {
+        let mut rig = Rig::new(&[B]);
+        assert_eq!(rig.src.hide_cursor_calls(), [false]);
+        rig.cmd(CtlCmd::SetShared(true));
+        rig.cmd(CtlCmd::SetShared(true));
+        assert_eq!(rig.src.hide_cursor_calls(), [false, true]);
+        rig.cmd(CtlCmd::SetController(false));
+        rig.cmd(CtlCmd::SetController(true));
+        rig.pump();
+        assert_eq!(rig.src.hide_cursor_calls(), [false, true, true]);
+        rig.cmd(CtlCmd::SetShared(false));
+        assert_eq!(rig.src.hide_cursor_calls(), [false, true, true, false]);
+
+        rig.focus(B);
+        let before = rig.events.len();
+        let now = rig.clock.now();
+        rig.ctl.on_in(
+            CtlIn::Lease {
+                peer: B,
+                gen: 1,
+                item: LeaseItem::Msg(Message::Holder {
+                    holder: Some(B),
+                    epoch: 7,
+                }),
+            },
+            now,
+        );
+        rig.pump();
+        assert_eq!(rig.events.len(), before);
+        assert_eq!(rig.focus_now(), FocusView::Peer(B));
+    }
+
     #[test]
     fn latency_log_writes_counters_without_input_content() {
         let path = std::env::temp_dir().join(format!("tetituts-lat-{}.log", std::process::id()));
@@ -3142,6 +3926,8 @@ mod tests {
             watchdog: None,
             latency: None,
             start_source: true,
+            shared_pointer: false,
+            shared_only: false,
             ev,
         })
         .unwrap();
@@ -3219,6 +4005,8 @@ mod tests {
             watchdog: None,
             latency: None,
             start_source: true,
+            shared_pointer: false,
+            shared_only: false,
             ev,
         })
         .unwrap();
@@ -3296,5 +4084,1060 @@ mod tests {
             }
         }
         ctl.shutdown();
+    }
+
+    // ------------------------------------------------------------ rig pointer bersama
+    //
+    // Tiap perangkat utuh: `Ctl` + `Tgt` + sumber + sink di bawah jam manual.
+    // `Tgt` diputar utas pompa sendiri karena `Ctl` menunggu ack `EndShared`
+    // secara sinkron (di produksi keduanya juga utas terpisah). Pompa rig
+    // berperan sebagai pump sesi dan aktor: `LeaseRequest` dari peer bersama
+    // langsung menjadi `CtlCmd::SharedGrant`.
+
+    /// Sink penjaga invarian: tidak ada dispatch (pointer maupun pelepasan tuts
+    /// lease yang diakhiri) pada host yang sumbernya sedang menahan input
+    /// (`Suppress`).
+    struct GuardSink {
+        inner: HeldSink,
+        src: SourceHandle,
+        bad: Arc<AtomicUsize>,
+    }
+
+    impl InputSink for GuardSink {
+        fn caps(&self) -> SinkCaps {
+            self.inner.caps()
+        }
+        fn set_monitors(&mut self, monitors: &[MonitorInfo]) {
+            self.inner.set_monitors(monitors)
+        }
+        fn dispatch(&mut self, input: Input) -> io::Result<()> {
+            if self.src.last_mode() == Some(CaptureMode::Suppress) {
+                self.bad.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.dispatch(input)
+        }
+        fn unsupported_count(&self) -> u64 {
+            self.inner.unsupported_count()
+        }
+        fn cleanup_pending(&self) -> bool {
+            self.inner.cleanup_pending()
+        }
+        fn finish_cleanup(&mut self) -> io::Result<()> {
+            self.inner.finish_cleanup()
+        }
+        fn pointer(&self) -> Option<(i32, i32)> {
+            self.inner.pointer()
+        }
+    }
+
+    struct Station {
+        id: DeviceId,
+        ctl: Ctl,
+        rx: Receiver<CtlIn>,
+        tgt: Arc<Mutex<Tgt>>,
+        tgt_tx: Sender<TgtIn>,
+        ev: Receiver<Ev>,
+        events: Vec<CtlEvent>,
+        src: SourceHandle,
+        sink: SinkHandle,
+        bad: Arc<AtomicUsize>,
+        timings: Timings,
+        links: Vec<(DeviceId, MuxHandle, Receiver<Inbound>)>,
+        /// Tidak memproses apa pun dari jaringan (pesan tetap antre).
+        deaf: bool,
+    }
+
+    /// Perangkat berjejer kiri ke kanan: HOST | B | C, semua saling bersama.
+    struct Mesh {
+        clock: ManualClock,
+        st: Vec<Station>,
+        /// (penerima, pengirim, pesan) lease dan keyakinan yang lewat pompa.
+        wire: Vec<(DeviceId, DeviceId, Message)>,
+        /// (penerima, pengirim) tiap `Frame::Grant`.
+        grants: Vec<(DeviceId, DeviceId)>,
+    }
+
+    const FOLLOW: LeasePurpose = LeasePurpose::Follow;
+
+    impl Mesh {
+        fn new(n: usize) -> Mesh {
+            let ids = &[HOST, B, C][..n];
+            let clock = ManualClock::new();
+            let screen = vec![info("m0", 0, 0, 1920, 1080, true)];
+            let geometry = || {
+                let row = ids.iter().enumerate();
+                Geometry::new(
+                    row.map(|(i, id)| mon(*id, "m0", 1920 * i as i64, 0, 1920, 1080))
+                        .collect(),
+                )
+                .unwrap()
+            };
+            let mut st = Vec::new();
+            for &id in ids {
+                let (ev_tx, ev) = EvTx::channel();
+                let (ctl_tx, rx) = mpsc::channel();
+                let (tgt_tx, tgt_rx) = mpsc::channel();
+                let (source, src) = ScriptedSource::pair(
+                    SourceCaps {
+                        pointer_observe: true,
+                        barriers: false,
+                    },
+                    Vec::new(),
+                );
+                let (mut inner, sink) = RecordingSink::pair();
+                inner.set_monitors(&screen);
+                let bad = Arc::new(AtomicUsize::new(0));
+                let guard = GuardSink {
+                    inner: HeldSink::new(inner),
+                    src: src.clone(),
+                    bad: bad.clone(),
+                };
+                let timings: Timings = Arc::default();
+                let ctl = Ctl::new(
+                    id,
+                    ev_tx.clone(),
+                    ctl_tx.clone(),
+                    tgt_tx.clone(),
+                    Arc::default(),
+                    None,
+                    Box::new(source),
+                    Chord::default(),
+                    None,
+                );
+                let tgt = Arc::new(Mutex::new(Tgt::new(
+                    Box::new(guard),
+                    screen.clone(),
+                    ev_tx,
+                    None,
+                    timings.clone(),
+                    ctl_tx,
+                )));
+                let (t, c) = (tgt.clone(), clock.clone());
+                std::thread::spawn(move || {
+                    while let Ok(m) = tgt_rx.recv() {
+                        let now = c.now();
+                        if !lock(&t).on_in(m, now) {
+                            break;
+                        }
+                    }
+                });
+                st.push(Station {
+                    id,
+                    ctl,
+                    rx,
+                    tgt,
+                    tgt_tx,
+                    ev,
+                    events: Vec::new(),
+                    src,
+                    sink,
+                    bad,
+                    timings,
+                    links: Vec::new(),
+                    deaf: false,
+                });
+            }
+            let mut mesh = Mesh {
+                clock,
+                st,
+                wire: Vec::new(),
+                grants: Vec::new(),
+            };
+            for &id in ids {
+                mesh.cmd(id, CtlCmd::SetShared(true));
+                mesh.cmd(id, CtlCmd::SharedOnly(true));
+                mesh.cmd(id, CtlCmd::SetController(true));
+                mesh.cmd(
+                    id,
+                    CtlCmd::LayoutApplied {
+                        geometry: geometry(),
+                        local_monitors: screen.clone(),
+                        peer_monitors: ids
+                            .iter()
+                            .filter(|p| **p != id)
+                            .map(|p| (*p, screen.clone()))
+                            .collect(),
+                    },
+                );
+            }
+            mesh.pump();
+            for i in 0..n {
+                for j in i + 1..n {
+                    let p = nb_connection_pair(DuplexOpts::default()).unwrap();
+                    let cfg = MuxConfig::for_route(RouteClass::Fast);
+                    let (mi, ri) = Mux::spawn(p.client, cfg.clone()).unwrap();
+                    let (mj, rj) = Mux::spawn(p.server, cfg).unwrap();
+                    mesh.link(i, ids[j], mi, ri);
+                    mesh.link(j, ids[i], mj, rj);
+                }
+            }
+            mesh.pump();
+            mesh
+        }
+
+        /// HOST mengklaim lewat gerakan fisik (C1) dan semua yang lain mengikutinya.
+        fn settled(n: usize) -> Mesh {
+            let mut m = Mesh::new(n);
+            m.motion(HOST, 10, 0);
+            for i in 1..n {
+                assert_eq!(m.focus(m.st[i].id), FocusView::Peer(HOST));
+            }
+            assert_eq!(m.focus(HOST), FocusView::Local);
+            m
+        }
+
+        fn link(&mut self, i: usize, peer: DeviceId, mux: MuxHandle, rx: Receiver<Inbound>) {
+            let now = self.clock.now();
+            let s = &mut self.st[i];
+            lock(&s.timings).insert(peer, (1, LEASE_FAST_DEFAULT));
+            let up = TgtCmd::PeerUp {
+                peer,
+                gen: 1,
+                mux: mux.clone(),
+            };
+            s.tgt_tx.send(TgtIn::Cmd(up)).unwrap();
+            let up = PeerUp {
+                peer,
+                gen: 1,
+                mux: mux.clone(),
+                class: RouteClass::Fast,
+                timing: LEASE_FAST_DEFAULT,
+                pointer_absolute: true,
+                swap_ctrl_cmd: false,
+                broadcast_approved: false,
+                monitors: Vec::new(),
+                shared: true,
+            };
+            s.ctl.on_in(CtlIn::Cmd(CtlCmd::PeerUp(up)), now);
+            s.links.push((peer, mux, rx));
+        }
+
+        fn at(&mut self, id: DeviceId) -> &mut Station {
+            self.st.iter_mut().find(|s| s.id == id).unwrap()
+        }
+
+        fn cmd(&mut self, id: DeviceId, c: CtlCmd) {
+            let now = self.clock.now();
+            self.at(id).ctl.on_in(CtlIn::Cmd(c), now);
+        }
+
+        /// Perintah ke thread tujuan `id`, lalu pompa sampai senyap.
+        fn tgt_cmd(&mut self, id: DeviceId, c: TgtCmd) {
+            self.at(id).tgt_tx.send(TgtIn::Cmd(c)).unwrap();
+            self.pump();
+        }
+
+        fn emit(&mut self, id: DeviceId, c: Captured) {
+            self.at(id).src.emit(c);
+            self.pump();
+        }
+
+        fn input(&mut self, id: DeviceId, input: Input) {
+            self.emit(
+                id,
+                Captured::Input {
+                    input,
+                    at: Instant::now(),
+                },
+            );
+        }
+
+        /// Gerakan fisik di `id`.
+        fn motion(&mut self, id: DeviceId, dx: i32, dy: i32) {
+            self.input(id, Input::Motion { dx, dy });
+        }
+
+        /// Majukan jam selangkah-selangkah agar heartbeat lease tetap terlayani.
+        fn advance(&mut self, by: Duration) {
+            let mut left = by;
+            while !left.is_zero() {
+                let step = left.min(ms(100));
+                self.clock.advance(step);
+                self.pump();
+                left -= step;
+            }
+        }
+
+        fn pump(&mut self) {
+            let Mesh {
+                clock,
+                st,
+                wire,
+                grants,
+            } = self;
+            let mut idle = 0;
+            while idle < 3 {
+                let now = clock.now();
+                let mut progress = false;
+                for s in st.iter_mut() {
+                    s.ctl.tick(now);
+                    lock(&s.tgt).tick(now);
+                    while let Ok(m) = s.rx.recv_timeout(ms(2)) {
+                        s.ctl.on_in(m, now);
+                        progress = true;
+                    }
+                    for l in 0..s.links.len() {
+                        let peer = s.links[l].0;
+                        while !s.deaf {
+                            let Ok(inb) = s.links[l].2.recv_timeout(ms(2)) else {
+                                break;
+                            };
+                            progress = true;
+                            let lease = |item| CtlIn::Lease { peer, gen: 1, item };
+                            match inb {
+                                Inbound::Frame(f) => {
+                                    let to_ctl = match f {
+                                        Frame::Grant { .. } => {
+                                            grants.push((s.id, peer));
+                                            true
+                                        }
+                                        Frame::Challenge { .. } | Frame::End { .. } => true,
+                                        Frame::Response { .. } | Frame::Input { .. } => false,
+                                    };
+                                    if to_ctl {
+                                        s.ctl.on_in(lease(LeaseItem::Frame(f)), now);
+                                    }
+                                    if !matches!(f, Frame::Grant { .. } | Frame::Challenge { .. }) {
+                                        let item = LeaseItem::Frame(f);
+                                        let _ = s.tgt_tx.send(TgtIn::Lease { peer, gen: 1, item });
+                                    }
+                                }
+                                Inbound::Msg(m) => {
+                                    let known = matches!(
+                                        m,
+                                        Message::LeaseRequest { .. }
+                                            | Message::LeaseDenied { .. }
+                                            | Message::LeaseEnded { .. }
+                                            | Message::Holder { .. }
+                                    );
+                                    if !known {
+                                        continue;
+                                    }
+                                    wire.push((s.id, peer, m.clone()));
+                                    let m = match m {
+                                        Message::LeaseRequest { purpose } => {
+                                            CtlIn::Cmd(CtlCmd::SharedGrant {
+                                                peer,
+                                                gen: 1,
+                                                purpose,
+                                            })
+                                        }
+                                        m => lease(LeaseItem::Msg(m)),
+                                    };
+                                    s.ctl.on_in(m, now);
+                                }
+                                Inbound::Closed(_) => {}
+                            }
+                        }
+                    }
+                    while let Ok(e) = s.ev.try_recv() {
+                        if let Ev::Ctl(c) = e {
+                            s.events.push(c);
+                        }
+                    }
+                }
+                idle = if progress { 0 } else { idle + 1 };
+            }
+        }
+
+        fn focus(&mut self, id: DeviceId) -> FocusView {
+            self.at(id).ctl.router.focus()
+        }
+
+        fn mode(&mut self, id: DeviceId) -> Option<CaptureMode> {
+            self.at(id).src.last_mode()
+        }
+
+        /// Riwayat `CtlEvent::Holder` di `id`.
+        fn holders(&mut self, id: DeviceId) -> Vec<Option<DeviceId>> {
+            self.at(id)
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    CtlEvent::Holder(h) => Some(*h),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Event thread tujuan di `id`.
+        fn target_events(&mut self, id: DeviceId) -> Vec<TargetEvent> {
+            self.at(id)
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    CtlEvent::Target(t) => Some(*t),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// Pesan `want` yang diterima `to` dari `from`.
+        fn seen(&self, to: DeviceId, from: DeviceId, want: impl Fn(&Message) -> bool) -> usize {
+            self.wire
+                .iter()
+                .filter(|(t, f, m)| *t == to && *f == from && want(m))
+                .count()
+        }
+
+        /// Invarian setelah tiap skenario: tidak ada dispatch pointer pada host
+        /// yang sedang `Suppress`, tidak ada hasil lease yang layak Notice, dan
+        /// tiap `LeaseRequest` dijawab tepat satu kali (`Grant` atau `LeaseDenied`).
+        fn clean(&self) {
+            for s in &self.st {
+                assert_eq!(s.bad.load(Ordering::SeqCst), 0, "dispatch saat Suppress");
+                assert!(
+                    s.events.iter().all(|e| !matches!(
+                        e,
+                        CtlEvent::LeaseOutcome { quiet: false, outcome, .. }
+                            if *outcome != LeaseOutcome::Granted
+                    ) && !matches!(e, CtlEvent::Unavailable { .. })),
+                    "hasil pointer bersama memunculkan Notice: {:?}",
+                    s.events
+                );
+                for t in &self.st {
+                    let asked =
+                        self.seen(t.id, s.id, |m| matches!(m, Message::LeaseRequest { .. }));
+                    let denied =
+                        self.seen(s.id, t.id, |m| matches!(m, Message::LeaseDenied { .. }));
+                    let granted = self.grants.iter().filter(|g| **g == (s.id, t.id)).count();
+                    assert_eq!(
+                        asked,
+                        denied + granted,
+                        "permintaan tak terjawab tepat sekali"
+                    );
+                }
+            }
+        }
+    }
+
+    fn holder_msg(holder: DeviceId, epoch: u64) -> impl Fn(&Message) -> bool {
+        move |m| {
+            *m == Message::Holder {
+                holder: Some(holder),
+                epoch,
+            }
+        }
+    }
+
+    #[test]
+    fn follower_follows_after_a_holder_message() {
+        let mut m = Mesh::new(2);
+        // Belum ada pemegang: tidak ada yang mengikuti, kursor keduanya terlihat.
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert!(m.holders(HOST).is_empty());
+        // C1: gerakan fisik di HOST mengklaim; `Holder` membuat B mengikuti.
+        m.motion(HOST, 10, 0);
+        assert_eq!(m.focus(HOST), FocusView::Local);
+        assert_eq!(m.focus(B), FocusView::Peer(HOST));
+        assert_eq!(m.mode(B), Some(CaptureMode::Suppress));
+        assert_eq!(m.at(B).src.hide_cursor_calls(), [true]);
+        assert_eq!(m.seen(B, HOST, holder_msg(HOST, 1)), 1);
+        assert_eq!(m.holders(HOST), [Some(HOST)]);
+        assert_eq!(m.holders(B), [Some(HOST)]);
+        assert_eq!(m.at(HOST).ctl.belief.holder(), Some(HOST));
+        assert_eq!(m.at(B).ctl.belief.following(), Some(HOST));
+        assert_eq!(
+            m.target_events(HOST),
+            [TargetEvent::LeaseStarted {
+                peer: B,
+                gen: 1,
+                purpose: FOLLOW,
+                shared: true
+            }]
+        );
+        // Tanpa penempatan masuk dan tanpa parkir: kursor milik pemegang.
+        assert!(m.at(HOST).sink.inputs().is_empty());
+        assert!(m.at(B).src.parks().is_empty());
+        // Input fisik B diteruskan mentah ke pemegang.
+        m.motion(B, 7, -3);
+        m.input(B, KEY);
+        m.input(B, KEY_UP);
+        assert_eq!(
+            m.at(HOST).sink.inputs(),
+            [Input::Motion { dx: 7, dy: -3 }, KEY, KEY_UP]
+        );
+        // Gerakan pemegang sendiri tetap lokal dan tidak mengklaim ulang.
+        m.motion(HOST, 50, 0);
+        assert_eq!(m.holders(HOST), [Some(HOST)]);
+        m.clean();
+    }
+
+    #[test]
+    fn injected_motion_at_the_edge_hands_the_pointer_off_and_announces_w2() {
+        let mut m = Mesh::settled(2);
+        // Tombol ditahan pengikut (drag): umpan `Injected` dibuang, tidak menyeberang.
+        m.input(B, Input::Down(Btn::Button(1)));
+        m.motion(B, 3000, 0);
+        assert_eq!(m.at(HOST).sink.pointer(), Some((1919, 540)));
+        assert_eq!(m.focus(HOST), FocusView::Local);
+        m.input(B, Input::Up(Btn::Button(1)));
+        // Dilepas: dorongan berikutnya di tepi kanan HOST menyerahkan pointer ke B.
+        m.motion(B, 40, 0);
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert_eq!(m.focus(HOST), FocusView::Peer(B));
+        assert_eq!(m.mode(B), Some(CaptureMode::Observe));
+        assert_eq!(m.mode(HOST), Some(CaptureMode::Suppress));
+        assert_eq!(m.at(HOST).src.parks(), [(1919, 540)]);
+        // W2: pemegang lama mengumumkan pemegang baru dengan epoch + 1.
+        assert_eq!(m.seen(B, HOST, holder_msg(B, 2)), 1);
+        assert_eq!(m.holders(HOST), [Some(HOST), Some(B)]);
+        assert_eq!(m.holders(B), [Some(HOST), Some(B)]);
+        assert_eq!(m.at(HOST).ctl.belief.following(), Some(B));
+        // B mengalah dulu (lokal, capture dilepas), baru lease `Focus` dimulai,
+        // dan `MoveTo` masuk menaruh pointer di tepi kiri B.
+        let ev = &m.at(B).events;
+        let local = ev
+            .iter()
+            .rposition(|e| matches!(e, CtlEvent::Focus(FocusView::Local)))
+            .unwrap();
+        let started = ev
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    CtlEvent::Target(TargetEvent::LeaseStarted {
+                        peer: HOST,
+                        purpose: LeasePurpose::Focus,
+                        shared: true,
+                        ..
+                    })
+                )
+            })
+            .unwrap();
+        assert!(local < started, "grant mendahului pelepasan capture");
+        assert!(matches!(
+            m.at(B).sink.inputs()[..],
+            [Input::MoveTo {
+                monitor: 0,
+                x: 0,
+                ..
+            }]
+        ));
+        assert_eq!(m.at(B).sink.pointer().map(|p| p.0), Some(0));
+        // Sejak itu gerakan HOST mentah ke B; `MoveTo` masuk tidak memantul balik.
+        m.motion(HOST, 5, 5);
+        assert_eq!(
+            m.at(B).sink.inputs().last(),
+            Some(&Input::Motion { dx: 5, dy: 5 })
+        );
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        m.clean();
+    }
+
+    #[test]
+    fn yield_with_a_failed_release_denies_busy() {
+        let mut m = Mesh::settled(2);
+        m.at(B).src.reject_release(true);
+        m.motion(B, 3000, 0);
+        // B tidak dapat melepas capture: tolak `Busy` + keyakinan, tanpa grant.
+        assert_eq!(
+            m.seen(HOST, B, |m| *m
+                == Message::LeaseDenied {
+                    why: DenyReason::Busy
+                }),
+            1
+        );
+        assert_eq!(m.seen(HOST, B, holder_msg(HOST, 1)), 1);
+        assert_eq!(m.focus(HOST), FocusView::Local);
+        assert!(m.at(B).sink.inputs().is_empty());
+        assert!(m.target_events(B).is_empty());
+        assert_eq!(m.holders(HOST), [Some(HOST)]);
+        assert_eq!(m.at(B).bad.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn follow_request_is_denied_busy_with_belief_when_not_local() {
+        let mut m = Mesh::settled(3);
+        // B sedang mengikuti HOST, bukan pemegang: permintaan `Follow` dari C
+        // ditolak `Busy` dan B mengirim keyakinannya.
+        m.cmd(
+            B,
+            CtlCmd::SharedGrant {
+                peer: C,
+                gen: 1,
+                purpose: FOLLOW,
+            },
+        );
+        m.pump();
+        assert_eq!(
+            m.seen(C, B, |m| *m
+                == Message::LeaseDenied {
+                    why: DenyReason::Busy
+                }),
+            1
+        );
+        // Satu saat PeerUp (belum ada pemegang) tidak dihitung: yang ini (1, HOST).
+        assert_eq!(m.seen(C, B, holder_msg(HOST, 1)), 1);
+        assert!(m.target_events(B).is_empty());
+        assert_eq!(m.focus(B), FocusView::Peer(HOST));
+        // Sesi yang sudah mati tidak dijawab; peer non-bersama: `Follow` tak didukung.
+        m.cmd(
+            B,
+            CtlCmd::SharedGrant {
+                peer: C,
+                gen: 9,
+                purpose: FOLLOW,
+            },
+        );
+        m.cmd(B, CtlCmd::SetShared(false));
+        m.cmd(
+            B,
+            CtlCmd::SharedGrant {
+                peer: C,
+                gen: 1,
+                purpose: FOLLOW,
+            },
+        );
+        m.pump();
+        assert_eq!(
+            m.seen(C, B, |m| matches!(m, Message::LeaseDenied { .. })),
+            2
+        );
+        assert_eq!(
+            m.seen(C, B, |m| *m
+                == Message::LeaseDenied {
+                    why: DenyReason::Unsupported
+                }),
+            1
+        );
+    }
+
+    #[test]
+    fn chord_claims_and_end_shared_is_acked_before_suppress() {
+        let mut m = Mesh::settled(3);
+        assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 2);
+        // C menahan tuts lalu membisu: lease-nya di HOST masih hidup saat HOST
+        // berhenti jadi pemegang.
+        m.input(C, KEY);
+        m.at(C).deaf = true;
+        // C2: chord darurat di B selagi mengikuti = klaim.
+        m.emit(B, Captured::Chord(ChordAction::ReturnLocal));
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert_eq!(m.holders(B), [Some(HOST), Some(B)]);
+        assert_eq!(m.seen(HOST, B, holder_msg(B, 2)), 1);
+        // HOST mengadopsi dan mengikuti B: lease C diakhiri (`Released`) dan diakui
+        // thread tujuan SEBELUM capture HOST menahan input.
+        assert_eq!(m.focus(HOST), FocusView::Peer(B));
+        assert_eq!(m.mode(HOST), Some(CaptureMode::Suppress));
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        // Tuts C dilepas selagi HOST belum `Suppress` (`clean` memeriksa urutannya).
+        assert_eq!(m.at(HOST).sink.inputs(), [KEY, KEY_UP]);
+        let ev = &m.at(HOST).events;
+        let ended = ev
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    CtlEvent::Target(TargetEvent::LeaseEnded {
+                        peer: C,
+                        why: EndReason::Released,
+                        shared: true,
+                        ..
+                    })
+                )
+            })
+            .expect("lease C diakhiri");
+        let followed = ev
+            .iter()
+            .position(|e| matches!(e, CtlEvent::Focus(FocusView::Peer(B))))
+            .unwrap();
+        assert!(ended < followed);
+        // C sadar kembali: lease lama berakhir sementara, `Holder` mengarahkannya ke B.
+        m.at(C).deaf = false;
+        m.pump();
+        assert_eq!(m.focus(C), FocusView::Peer(B));
+        assert_eq!(lock(&m.at(B).tgt).shared.len(), 2);
+        m.clean();
+    }
+
+    #[test]
+    fn end_shared_timeout_is_a_capture_failure() {
+        // Rig lama: kanal thread tujuan milik `Ctl` tidak pernah dikuras.
+        let mut rig = Rig::new(&[B]);
+        rig.cmd(CtlCmd::SetShared(true));
+        rig.focus(B);
+        assert_eq!(rig.focus_now(), FocusView::Local);
+        assert!(!rig.src.modes().contains(&CaptureMode::Suppress));
+        assert!(!rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Focus(FocusView::Peer(_)))));
+        assert!(ended_with(rig.node(B), EndReason::Released));
+        assert!(rig.node(B).sink.inputs().is_empty());
+    }
+
+    #[test]
+    fn stale_injected_is_dropped_unless_idle_local() {
+        let mut m = Mesh::settled(2);
+        let now = m.clock.now();
+        let feed = |pos, held| CtlIn::Injected {
+            pos,
+            dx: 50,
+            dy: 0,
+            held,
+        };
+        let asks =
+            |m: &Mesh, to, from| m.seen(to, from, |m| matches!(m, Message::LeaseRequest { .. }));
+        // B bukan `Local` (mengikuti HOST): umpan basi dibuang.
+        m.at(B).ctl.on_in(feed(Some((1919, 540)), false), now);
+        m.pump();
+        assert_eq!(asks(&m, HOST, B), 1, "hanya permintaan Follow awal");
+        // HOST `Local`, tetapi ada kontrol tertahan atau posisi tak diketahui.
+        m.at(HOST).ctl.on_in(feed(Some((1919, 540)), true), now);
+        m.at(HOST).ctl.on_in(feed(None, false), now);
+        m.pump();
+        assert_eq!(asks(&m, B, HOST), 0);
+        // Umpan sah di tepi kanan: serah-terima.
+        m.at(HOST).ctl.on_in(feed(Some((1919, 540)), false), now);
+        m.pump();
+        assert_eq!(asks(&m, B, HOST), 1);
+        assert_eq!(m.focus(HOST), FocusView::Peer(B));
+        m.clean();
+    }
+
+    #[test]
+    fn lock_returns_local_without_claim_and_user_return_claims() {
+        let mut m = Mesh::settled(2);
+        // Kunci/tidur: kembali lokal BUKAN klaim, dan tidak follow ulang.
+        m.cmd(B, CtlCmd::SetLocked(true));
+        m.cmd(B, CtlCmd::ReturnLocal);
+        m.pump();
+        m.advance(ms(3000));
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert_eq!(m.mode(B), Some(CaptureMode::Observe));
+        assert_eq!(m.holders(B), [Some(HOST)]);
+        assert_eq!(
+            m.seen(HOST, B, |m| matches!(m, Message::LeaseRequest { .. })),
+            1
+        );
+        // Gerakan fisik selagi terkunci juga bukan klaim.
+        m.motion(B, 50, 0);
+        assert_eq!(m.holders(B), [Some(HOST)]);
+        // Terbuka: langsung mengikuti pemegang lagi.
+        m.cmd(B, CtlCmd::SetLocked(false));
+        m.pump();
+        assert_eq!(m.focus(B), FocusView::Peer(HOST));
+        // C3: pengguna menarik pointer ke B = klaim; HOST lalu mengikuti B.
+        m.cmd(B, CtlCmd::Focus(FocusTarget::Local));
+        m.pump();
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert_eq!(m.holders(B), [Some(HOST), Some(B)]);
+        assert_eq!(m.focus(HOST), FocusView::Peer(B));
+        m.clean();
+    }
+
+    #[test]
+    fn follow_retries_quietly_after_a_transient_suppress_failure() {
+        let mut m = Mesh::new(2);
+        // `set_mode(Suppress)` ditolak (Secure Input, tuts tertahan): sementara.
+        m.at(B).src.reject_suppress(true);
+        m.motion(HOST, 10, 0);
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert_eq!(m.at(B).ctl.belief.holder(), Some(HOST));
+        assert!(m.at(B).ctl.belief.usable(HOST), "bukan hilang keras");
+        // Penyebabnya hilang: coba-ulang berikutnya (1 s) berhasil, tanpa Notice.
+        m.at(B).src.reject_suppress(false);
+        m.advance(ms(1100));
+        assert_eq!(m.focus(B), FocusView::Peer(HOST));
+        m.clean();
+    }
+
+    #[test]
+    fn shared_slots_are_concurrent_and_end_with_the_right_reasons() {
+        let mut m = Mesh::settled(3);
+        let key5 = Btn::Key(5);
+        m.input(B, KEY);
+        m.input(C, Input::Down(key5));
+        assert_eq!(m.at(HOST).sink.inputs(), [KEY, Input::Down(key5)]);
+        // `Takeover` adalah aksi atas lease klasik: lease bersama bertahan.
+        m.tgt_cmd(
+            HOST,
+            TgtCmd::End {
+                why: EndReason::Takeover,
+            },
+        );
+        assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 2);
+        // Izin B dicabut: hanya slot B berakhir, tutsnya dilepas; C tetap jalan.
+        m.tgt_cmd(
+            HOST,
+            TgtCmd::EndPeer {
+                peer: B,
+                why: EndReason::Revoked,
+            },
+        );
+        assert_eq!(m.at(HOST).sink.inputs().last(), Some(&KEY_UP));
+        assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 1);
+        m.motion(C, 3, 4);
+        assert_eq!(
+            m.at(HOST).sink.inputs().last(),
+            Some(&Input::Motion { dx: 3, dy: 4 })
+        );
+        // `Revoked` = hilang keras: B kembali lokal dan tidak mencoba lagi.
+        m.advance(ms(2500));
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert!(!m.at(B).ctl.belief.usable(HOST));
+        assert_eq!(
+            m.seen(HOST, B, |m| matches!(m, Message::LeaseRequest { .. })),
+            1
+        );
+        // Kunci layar pemegang: sisa lease bersama berakhir `Locked`.
+        m.tgt_cmd(
+            HOST,
+            TgtCmd::End {
+                why: EndReason::Locked,
+            },
+        );
+        assert_eq!(m.at(HOST).sink.inputs().last(), Some(&Input::Up(key5)));
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        assert_eq!(m.focus(C), FocusView::Local);
+        let ends: Vec<(DeviceId, EndReason)> = m
+            .target_events(HOST)
+            .into_iter()
+            .filter_map(|e| match e {
+                TargetEvent::LeaseEnded {
+                    peer,
+                    why,
+                    shared: true,
+                    ..
+                } => Some((peer, why)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ends, [(B, EndReason::Revoked), (C, EndReason::Locked)]);
+        // Mouse B mengklaim (pemegang hilang keras); C, yang juga kehilangan
+        // pemegang, mengikuti B.
+        let at = m.clock.now() + ms(200);
+        m.emit(
+            B,
+            Captured::Input {
+                input: Input::Motion { dx: 20, dy: 0 },
+                at,
+            },
+        );
+        assert_eq!(m.holders(B), [Some(HOST), Some(B)]);
+        assert_eq!(m.focus(C), FocusView::Peer(B));
+        m.clean();
+    }
+
+    #[test]
+    fn holder_reannounces_when_a_follower_lease_expires_and_the_follower_returns() {
+        let mut m = Mesh::settled(2);
+        // Tautan senyap melewati masa lease: kedua sisi kedaluwarsa, B lokal dan
+        // (bagi B) pemegangnya hilang keras.
+        m.at(B).deaf = true;
+        m.advance(ms(2000));
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert!(!m.at(B).ctl.belief.usable(HOST));
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        // Pemegang mengumumkan lagi keyakinannya (epoch tetap) ...
+        assert_eq!(m.at(HOST).ctl.belief.belief().epoch, 1);
+        assert_eq!(m.holders(HOST), [Some(HOST)]);
+        // ... sehingga B mengikuti lagi begitu tautan pulih, tanpa klaim baru.
+        m.at(B).deaf = false;
+        m.pump();
+        assert_eq!(m.seen(B, HOST, holder_msg(HOST, 1)), 2);
+        assert_eq!(m.focus(B), FocusView::Peer(HOST));
+        assert_eq!(m.holders(B), [Some(HOST)]);
+        m.clean();
+    }
+
+    #[test]
+    fn peer_down_ends_the_shared_slot_and_releases_its_keys() {
+        let mut m = Mesh::settled(2);
+        m.input(B, KEY);
+        m.tgt_cmd(HOST, TgtCmd::PeerDown { peer: B, gen: 1 });
+        assert_eq!(m.at(HOST).sink.inputs(), [KEY, KEY_UP]);
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        assert_eq!(
+            m.target_events(HOST).last(),
+            Some(&TargetEvent::LeaseEnded {
+                peer: B,
+                gen: 1,
+                why: EndReason::Error,
+                shared: true
+            })
+        );
+        // Frame susulan dari sesi itu tidak lagi di-dispatch.
+        m.motion(B, 9, 9);
+        assert_eq!(m.at(HOST).sink.inputs().len(), 2);
+    }
+
+    #[test]
+    fn held_controls_are_not_swept_while_a_lease_is_active() {
+        // Lease klasik: tuts tertahan melewati `RELEASE_RETRY` (sink nyata
+        // melaporkan `cleanup_pending` selama ada kontrol tertahan).
+        let mut rig = Rig::new(&[B]);
+        rig.focus(B);
+        rig.emit(KEY);
+        for _ in 0..4 {
+            rig.advance(ms(100));
+        }
+        assert_eq!(got(&rig.node(B).sink), [KEY]);
+        rig.emit(KEY_UP);
+        assert_eq!(got(&rig.node(B).sink), [KEY, KEY_UP]);
+
+        // Lease bersama: tuts B bertahan, juga ketika pengikut lain (C) meminta
+        // slot lagi; tuts B yang hidup bukan "keadaan basi" yang menolak C.
+        let mut m = Mesh::settled(3);
+        m.input(B, KEY);
+        m.tgt_cmd(
+            HOST,
+            TgtCmd::EndSlot {
+                peer: C,
+                why: EndReason::Released,
+            },
+        );
+        assert_eq!(m.focus(C), FocusView::Local);
+        m.advance(ms(2100));
+        assert_eq!(m.focus(C), FocusView::Peer(HOST));
+        assert_eq!(m.at(HOST).sink.inputs(), [KEY]);
+        m.input(B, KEY_UP);
+        assert_eq!(m.at(HOST).sink.inputs(), [KEY, KEY_UP]);
+        m.clean();
+    }
+
+    #[test]
+    fn entry_move_to_does_not_bounce_off_a_receiver_that_was_already_local() {
+        let mut m = Mesh::new(2);
+        // B gagal follow (sementara): tetap `Local`, tepinya aktif, posisi
+        // terakhirnya (kursor fisik sendiri) di tengah layar.
+        m.at(B).src.reject_suppress(true);
+        m.motion(HOST, 10, 0);
+        m.at(B).src.reject_suppress(false);
+        let pointer = |x| Captured::Pointer {
+            x,
+            y: 540,
+            at: Instant::now(),
+        };
+        m.emit(B, pointer(700));
+        assert_eq!(m.focus(B), FocusView::Local);
+        // Mouse HOST sendiri mendorong pointer melewati tepi kanannya, ke B.
+        m.emit(HOST, pointer(1889));
+        m.motion(HOST, 30, 0);
+        m.emit(HOST, pointer(1919));
+        // `MoveTo` masuk hanya menaruh pointer di tepi kiri B: tidak memantul.
+        assert_eq!(m.at(B).sink.pointer().map(|p| p.0), Some(0));
+        assert_eq!(m.focus(HOST), FocusView::Peer(B));
+        assert_eq!(m.focus(B), FocusView::Local);
+        assert_eq!(
+            m.seen(HOST, B, |m| *m
+                == Message::LeaseRequest {
+                    purpose: LeasePurpose::Focus
+                }),
+            0
+        );
+        assert_eq!(m.holders(B), [Some(HOST), Some(B)]);
+        m.clean();
+    }
+
+    #[test]
+    fn grant_queued_before_a_lock_or_revoke_does_not_outlive_it() {
+        // Kunci: aktor mengirim `End { Locked }` ke thread tujuan; `SharedGrant`
+        // yang antre lebih dulu di thread pengendali baru diproses SETELAHNYA.
+        // `LeaseRequest` B sudah di jalan (HOST belum membacanya) ketika `end`
+        // lewat di thread tujuan HOST; baru sesudahnya permintaan itu dikabulkan.
+        let late_grant = |end: TgtCmd| {
+            let mut m = Mesh::new(2);
+            m.at(HOST).deaf = true;
+            m.motion(HOST, 10, 0);
+            m.tgt_cmd(HOST, end);
+            m.at(HOST).deaf = false;
+            m.pump();
+            assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 1, "slot susulan");
+            assert_eq!(m.focus(B), FocusView::Peer(HOST));
+            m
+        };
+        let why = EndReason::Locked;
+        let mut m = late_grant(TgtCmd::End { why });
+        m.cmd(HOST, CtlCmd::SetLocked(true));
+        m.pump();
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        assert_eq!(m.focus(B), FocusView::Local);
+        m.clean();
+
+        // Izin dicabut: `EndPeer { Revoked }` mendahului, `PeerParams` menyusul.
+        let why = EndReason::Revoked;
+        let mut m = late_grant(TgtCmd::EndPeer { peer: B, why });
+        m.cmd(
+            HOST,
+            CtlCmd::PeerParams {
+                peer: B,
+                gen: 1,
+                pointer_absolute: true,
+                swap_ctrl_cmd: false,
+                broadcast_approved: false,
+                monitors: Vec::new(),
+                shared: false,
+            },
+        );
+        m.pump();
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+        assert_eq!(m.focus(B), FocusView::Local);
+        m.clean();
+    }
+
+    #[test]
+    fn a_classically_controlled_host_refuses_to_stop_being_holder() {
+        let mut m = Mesh::settled(2);
+        // B membisu: `Grant` klasik tak diminta di bawah ini tidak ia jawab.
+        m.at(B).deaf = true;
+        let end_shared = |m: &mut Mesh| {
+            let (ack, done) = mpsc::channel();
+            m.tgt_cmd(HOST, TgtCmd::EndShared { ack });
+            done.recv_timeout(ms(1000))
+        };
+        // Lease klasik masuk yang aktif di HOST (pengendali non-bersama).
+        m.tgt_cmd(
+            HOST,
+            TgtCmd::Grant {
+                peer: B,
+                gen: 1,
+                purpose: LeasePurpose::Focus,
+                shared: false,
+            },
+        );
+        assert!(lock(&m.at(HOST).tgt).lease.active_conn().is_some());
+        // Menahan input HOST sekarang = suntikan klasik jatuh di layar yang
+        // kursornya tersembunyi: ditolak, dan para pengikut tidak diusik.
+        assert_eq!(end_shared(&mut m), Ok(false));
+        assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 1);
+        // Lease klasik berakhir: berhenti menjadi pemegang berjalan lagi.
+        let why = EndReason::Takeover;
+        m.tgt_cmd(HOST, TgtCmd::End { why });
+        assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 1);
+        assert_eq!(end_shared(&mut m), Ok(true));
+        assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+    }
+
+    #[test]
+    fn broadcast_outcomes_to_a_shared_peer_stay_classic() {
+        let (ev, rx) = EvTx::channel();
+        let now = Instant::now();
+        let mut belief = Shared::new(HOST);
+        belief.set_enabled(true, now);
+        belief.peer_up(B, now);
+        let holder = Belief {
+            epoch: 1,
+            holder: Some(B),
+        };
+        belief.on_holder_msg(B, holder, now);
+        let quiet = |belief: &mut Shared, purpose| {
+            let expired = LeaseOutcome::Expired;
+            Ctl::report(&ev, belief, true, B, 1, (7, purpose), expired, now);
+            match rx.try_recv() {
+                Ok(Ev::Ctl(CtlEvent::LeaseOutcome { quiet, .. })) => quiet,
+                _ => panic!("LeaseOutcome tidak dipancarkan"),
+            }
+        };
+        // Lease Broadcast ke peer bersama bukan lease pointer bersama: Notice
+        // dan pengeluaran anggota tetap jalan, keyakinan tidak disentuh.
+        let broadcast = LeasePurpose::Broadcast { monitor: 0 };
+        assert!(!quiet(&mut belief, broadcast));
+        assert!(belief.usable(B));
+        // Pembanding: lease `Follow` ke peer yang sama diam dan hilang keras.
+        assert!(quiet(&mut belief, FOLLOW));
+        assert!(!belief.usable(B));
     }
 }

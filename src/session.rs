@@ -33,7 +33,7 @@
 //! | `Frame::Grant`, `Frame::Challenge` | thread router pengendali ([`Action::Controller`]) |
 //! | `Frame::Response`, `Frame::Input` | thread tujuan ([`Action::Target`]) |
 //! | `Frame::End` | KEDUANYA (id disaring pemiliknya) |
-//! | `Msg(LeaseDenied)`, `Msg(LeaseEnded)` | thread router pengendali |
+//! | `Msg(LeaseDenied)`, `Msg(LeaseEnded)`, `Msg(Holder)` | thread router pengendali |
 //! | `Msg(LeaseRequest)` | aktor (`Upward::LeaseRequest`; kebijakan grant ada di aktor) |
 //! | `Msg(Bye)` | aktor (`Upward::Closed(PeerBye)`) lalu sesi berhenti |
 //! | `Msg(Ping)` | `Send(Pong)`; `Msg(Pong)` diabaikan |
@@ -300,7 +300,9 @@ impl SessionCore {
                 Message::LeaseRequest { purpose } => {
                     vec![Action::Up(Upward::LeaseRequest(purpose))]
                 }
-                Message::LeaseDenied { .. } | Message::LeaseEnded { .. } => {
+                Message::LeaseDenied { .. }
+                | Message::LeaseEnded { .. }
+                | Message::Holder { .. } => {
                     vec![Action::Controller(LeaseItem::Msg(msg))]
                 }
                 other => vec![Action::Up(Upward::Msg(other))],
@@ -781,6 +783,18 @@ mod tests {
             [Action::Controller(LeaseItem::Msg(
                 Message::LeaseEnded { .. }
             ))]
+        ));
+        // Pointer bersama: keyakinan pemegang milik thread pengendali.
+        let out = c.on_inbound(
+            msg(Message::Holder {
+                holder: None,
+                epoch: 1,
+            }),
+            now,
+        );
+        assert!(matches!(
+            out.as_slice(),
+            [Action::Controller(LeaseItem::Msg(Message::Holder { .. }))]
         ));
         // Pesan lain -> aktor.
         for m in [

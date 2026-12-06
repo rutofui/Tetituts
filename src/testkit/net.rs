@@ -1074,6 +1074,8 @@ pub struct PeerOpts {
     pub persisted: Persisted,
     pub tuning: NetTuning,
     pub takeover_pause: Option<Duration>,
+    /// OS yang diumumkan di `Hello`; `None` = OS build ini.
+    pub os: Option<crate::proto::Os>,
     pub hooks: Option<Box<dyn SharingHooks>>,
     pub power: Option<Box<dyn PowerHint>>,
     /// Pasang kait berbagi produksi (`engine::sharing::Sharing`) bila `hooks` kosong.
@@ -1105,6 +1107,7 @@ impl PeerOpts {
                 ..NetTuning::default()
             },
             takeover_pause: None,
+            os: None,
             hooks: None,
             power: None,
             sharing: false,
@@ -1318,6 +1321,7 @@ impl TestPeer {
             session.handle(),
             permissions.handle(),
         );
+        sink_h.guard(source_h.clone());
         let adapters = Adapters {
             sink: Box::new(sink),
             source: Box::new(source),
@@ -1332,6 +1336,7 @@ impl TestPeer {
         let clock = opts.manual_clock.then(|| Arc::new(ManualClock::new()));
         let mut env = EngineEnv {
             net: opts.tuning,
+            os: opts.os,
             ..EngineEnv::default()
         };
         if let Some(c) = &clock {

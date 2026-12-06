@@ -94,7 +94,14 @@ export function mount(root, ctx) {
 
   const control = group("Mouse and keyboard");
   line(control, "controller", "Control other devices", "checkbox", true);
+  line(control, "shared_pointer", "Share one pointer across devices", "checkbox");
   const os = ctx.os ?? localOs();
+  // Linux belum mengiklankan cap pointer bersama (engine mengabaikan setelannya di sana).
+  const sharedOff = os === "linux";
+  control.append(el("p", { class: "settings-hint", "data-role": "shared-pointer-note", id: "settings-shared_pointer-note" },
+    sharedOff ? "Not supported on Linux yet."
+      : "Only one cursor stays visible, and any connected mouse or keyboard controls it. Turn this on for every device, pair every device with every other, and allow control in both directions."));
+  controls.shared_pointer.setAttribute("aria-describedby", "settings-shared_pointer-note");
   const modLabels = modifierLabels(os);
   const chordBox = el("span", { class: "settings-chord", role: "group", "aria-label": "Shortcut to return to this computer" });
   for (const m of MODS) {
@@ -217,6 +224,12 @@ export function mount(root, ctx) {
     if (mine("port")) controls.port.value = String(s.port ?? "");
     if (mine("listening")) controls.listening.checked = !!s.listening;
     if (mine("controller")) controls.controller.checked = !!s.controller;
+    if (mine("shared_pointer")) controls.shared_pointer.checked = !!s.shared_pointer;
+    // Setelan yang sudah menyala (mis. berkas dari OS lain) tetap bisa dimatikan.
+    const lock = sharedOff && !controls.shared_pointer.checked;
+    controls.shared_pointer.disabled = lock;
+    if (lock) controls.shared_pointer.setAttribute("disabled", "");
+    else controls.shared_pointer.removeAttribute("disabled");
     if (mine("receive_dir")) { draftDir = s.receive_dir ?? ""; draftDirLabel = ""; showDir(); }
     for (const m of MODS) if (mine(`chord_${m}`)) controls[`chord_${m}`].checked = !!s.chord?.[m];
     if (mine("chord_key")) controls.chord_key.value = s.chord?.key ?? "";
@@ -237,7 +250,7 @@ export function mount(root, ctx) {
     const out = effective();
     if (touched.has("name")) out.name = controls.name.value.trim();
     if (touched.has("port")) out.port = controls.port.value;
-    for (const f of ["listening", "controller", "auto_accept_files", "autostart"]) if (touched.has(f)) out[f] = !!controls[f].checked;
+    for (const f of ["listening", "controller", "shared_pointer", "auto_accept_files", "autostart"]) if (touched.has(f)) out[f] = !!controls[f].checked;
     if (touched.has("receive_dir")) out.receive_dir = draftDir;
     for (const m of MODS) if (touched.has(`chord_${m}`)) out.chord[m] = !!controls[`chord_${m}`].checked;
     if (touched.has("chord_key")) out.chord.key = controls.chord_key.value.trim();

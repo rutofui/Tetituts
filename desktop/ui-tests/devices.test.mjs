@@ -1249,3 +1249,52 @@ test("koneksi masuk mati: Allow pairing nonaktif dengan alasannya dan Open Setti
   assert.ok(!win.querySelector('[data-field="listening-off"]'));
   m.panel.unmount();
 });
+
+test("pointer bersama: tidak tampil tanpa pointer_on; pemegang dan pengikut menyebut layar yang sama", async () => {
+  const s = base();
+  s.controlled_by = null;
+  s.focus = { mode: "local" };
+  const m = await open(s, { os: "macos" });
+  const note = () => q(m, '[data-role="pointer-note"]');
+  const focus = (id) => q(m, `[data-peer="${id}"] [data-field="focus"]`);
+  // Mode mati (bidang tidak ada): catatan tersembunyi dan kosong.
+  assert.ok(note().hidden);
+  assert.equal(note().textContent, "");
+  assert.ok(focus(P3) === null);
+
+  // Pemegang: pointer di komputer ini, tidak ada tombol kembali.
+  m.panel.update({ ...s, pointer_on: s.me.id });
+  assert.ok(!note().hidden);
+  assert.equal(note().textContent, "Pointer is on this computer");
+  assert.equal(note().getAttribute("aria-live"), "polite");
+  assert.ok(focus(P3) === null);
+  assert.ok(q(m, '[data-action="focus-local"]') === null);
+
+  // Pengikut (fokus = pemegang): bukan "You are controlling", tombol kembali = bawa ke sini.
+  m.panel.update({ ...s, pointer_on: P3, focus: { mode: "remote", peer: P3 } });
+  assert.equal(note().textContent, "Pointer is on Office PC");
+  assert.equal(focus(P3).textContent, "Pointer is on this device");
+  assert.ok(focus(P2) === null);
+  const back = q(m, '[data-action="focus-local"]');
+  assert.equal(back.textContent, "Bring pointer here");
+  back.click(); await tick();
+  assert.deepEqual(cmds(m, "focus_set").at(-1).args, { target: { type: "local" } });
+
+  // Kendali klasik tanpa pointer bersama tetap seperti semula.
+  m.panel.update({ ...s, focus: { mode: "remote", peer: P3 } });
+  assert.ok(note().hidden);
+  assert.equal(focus(P3).textContent, "You are controlling this device");
+  assert.equal(q(m, '[data-action="focus-local"]').textContent, "Return to this computer");
+  m.panel.unmount();
+});
+
+test("pointer bersama tanpa peran pengendali: petunjuk tidak menyebut mouse belum bisa lintas perangkat", async () => {
+  const s = base();
+  s.me.controller = false;
+  s.settings.shared_pointer = true;
+  const m = await open(s, { os: "macos" });
+  assert.match(q(m, '[data-hint="controller"]').textContent, /^The shared pointer already works across devices\./);
+  const linux = await open(s, { os: "linux" });
+  assert.match(linux.root.querySelector('[data-hint="controller"]').textContent, /to use your mouse and keyboard on another device/);
+  m.panel.unmount(); linux.panel.unmount();
+});

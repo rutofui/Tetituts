@@ -11,6 +11,7 @@
 //!
 //! KONSTRUKTOR BEKU: `inject::Sink::arm() -> io::Result<Sink>`
 //! (impl `InputSink`; `PermissionDenied` bila desktop input tidak tersedia).
+//! Tambahan aditif: `InputSink::pointer` (posisi kursor OS di ruang logis `Captured::Pointer`).
 
 use crate::keymap;
 use crate::monitor_layout::PhysicalMonitor;
@@ -248,6 +249,18 @@ impl InputSink for Sink {
 
     fn unsupported_count(&self) -> u64 {
         self.unsupported
+    }
+
+    /// Ruang yang sama dengan `Captured::Pointer` (`Core::mouse`): piksel fisik -> logis lewat
+    /// `monitor_layout::arrange`. `SendInput` sudah menggerakkan kursor sebelum kembali.
+    fn pointer(&self) -> Option<(i32, i32)> {
+        // Cache fisik (`set_monitors`/`MoveTo`) menghindari enumerasi monitor tiap gerak.
+        if self.physical.is_empty() {
+            let (x, y) = crate::cursor::position().ok()?;
+            return Some((x.round() as i32, y.round() as i32));
+        }
+        let (px, py) = crate::cursor::position_physical().ok()?;
+        crate::monitor_layout::to_logical(&self.physical, px, py)
     }
 
     fn cleanup_pending(&self) -> bool {

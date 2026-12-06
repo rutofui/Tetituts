@@ -321,12 +321,11 @@ fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
             .manual_clock()
             .tuning(|t| t.pair_confirm_timeout = Duration::from_secs(30)),
     );
-    let relay = TcpRelay::in_front_of(&host);
     pair_with(
         &host,
         &guest,
         PairOpts {
-            via: Some(relay.endpoint()),
+            via: None,
             host_perms: Perms::default(),
             guest_perms: Perms::default(),
             make_controller: false,
@@ -336,6 +335,9 @@ fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
     assert!(first.iter().any(|p| p.id == host.id && !p.pending));
     let added_at = first.iter().find(|p| p.id == host.id).unwrap().added_at;
     guest.advance(Duration::from_secs(3600));
+    // Isolate re-pairing from the existing session: its keepalive/Hello bytes must
+    // not satisfy wait_bytes_above before the pairing Confirm has been forwarded.
+    let relay = TcpRelay::in_front_of(&host);
     // Pairing ulang; `ConfirmAck` host ditahan seperti `pending_guest`.
     let at = start_pairing(&host, &guest, Some(relay.endpoint()));
     let before = relay.bytes(Dir::ToClient);
@@ -1047,4 +1049,55 @@ fn target_roster_hub_entry_follows_hub_name_and_receive_dir() {
         "setelah ganti folder terima: {:?}",
         t.state().roster
     );
+}
+
+/// Bawaan `swap_ctrl_cmd` entri BARU = tepat satu sisi macOS (dihitung pada `Hello`
+/// pertama); entri lama dan pilihan pengguna tidak disentuh pairing ulang.
+#[test]
+fn new_peer_swap_ctrl_cmd_default_follows_the_os_pair_and_user_choice_sticks() {
+    use tetituts::proto::Os;
+    let start = |name: &str, os| {
+        let mut o = PeerOpts::new(name);
+        o.os = Some(os);
+        TestPeer::start(o)
+    };
+    let swap = |me: &TestPeer, other: &TestPeer| {
+        let rec = me.store.peers().into_iter().find(|p| p.id == other.id);
+        rec.expect("tepercaya").swap_ctrl_cmd
+    };
+    let (mac, win, lin) = (
+        start("mac", Os::Macos),
+        start("win", Os::Windows),
+        start("lin", Os::Linux),
+    );
+    pair(&mac, &win, control(), true);
+    wait_session(&mac, &win);
+    for (me, other) in [(&mac, &win), (&win, &mac)] {
+        me.expect_state("bawaan tukar di state", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == other.id && p.options.swap_ctrl_cmd)
+        });
+        assert!(swap(me, other), "{}: tersimpan", me.name);
+    }
+    // Tidak ada sisi macOS: tetap mati.
+    pair(&win, &lin, control(), true);
+    wait_session(&win, &lin);
+    assert!(!swap(&win, &lin) && !swap(&lin, &win));
+
+    // Pilihan pengguna bertahan lewat pairing ulang (entri sudah ada).
+    assert_eq!(
+        mac.call(Cmd::SetPeerOptions {
+            peer: win.id,
+            auto_connect: true,
+            swap_ctrl_cmd: false
+        }),
+        Ok(Reply::Done)
+    );
+    pair(&mac, &win, control(), true);
+    wait_session(&mac, &win);
+    mac.expect_state("their_perms setelah pairing ulang", |s| {
+        s.peers.iter().any(|p| p.id == win.id && p.online)
+    });
+    assert!(!swap(&mac, &win), "pairing ulang tidak mengubah pilihan");
 }

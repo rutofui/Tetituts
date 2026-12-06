@@ -40,6 +40,14 @@ pub trait InputSink: Send {
     fn unsupported_count(&self) -> u64;
     fn cleanup_pending(&self) -> bool;
     fn finish_cleanup(&mut self) -> io::Result<()>;
+    /// Posisi pointer OS saat ini, di ruang koordinat yang SAMA dengan
+    /// `Captured::Pointer` pada OS itu, segar tepat setelah `dispatch`.
+    /// Dipakai mode pointer bersama: pemegang pointer mendeteksi tepi untuk
+    /// gerakan yang disuntikkan (capture mengabaikan event suntikan sendiri).
+    /// `None` = tidak didukung/belum diketahui (bawaan).
+    fn pointer(&self) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 // ---------------------------------------------------------------- capture
@@ -340,6 +348,14 @@ pub trait CaptureControl: Send {
     fn park_cursor(&self, _x: i32, _y: i32) -> io::Result<()> {
         Ok(())
     }
+    /// Mode pointer bersama: sembunyikan kursor lokal selama `Suppress`, bukan
+    /// hanya menahannya. Berlaku sejak `Suppress` berikutnya; setiap jalur
+    /// kembali ke `Observe` (termasuk gagal-terbuka) WAJIB menampilkannya lagi.
+    /// Bawaan tanpa efek (X11: `Suppress` sudah menyembunyikan kursor). Backend
+    /// juga memakainya sebagai sakelar perilaku khusus mode bersama (macOS:
+    /// sembunyikan + modifier lokal; Windows: gerakan suntikan saat `Suppress`).
+    /// Mati sejak tiap `start`.
+    fn set_hide_cursor(&self, _on: bool) {}
     /// Tuts/tombol fisik masih tertahan, dibaca dari OS (bukan dari event yang
     /// terlihat). Pengecualian Wayland: OS tak punya keadaan fisik global, jadi
     /// dipakai keadaan terlacak dari event sejak aktivasi; saat tak aktif `Ok(false)`.
