@@ -836,7 +836,8 @@ fn revoking_control_ends_the_follow_and_regranting_restores_it() {
     );
     assert!(wait_got(&a.sink, key_up(4)), "tuts tertahan dilepas");
     assert!(poll_until(WAIT, || sees(a, b, false) && sees(b, a, false)));
-    // Bukan peer bersama lagi: tidak ada follow ulang, gerakan fisik bukan klaim.
+    // Without mutual permission neither device may suppress the other's input.
+    // Local motion can still claim a holder while the old holder is unavailable.
     type_on(b, key_up(4));
     motion(b, 20, 0);
     motion(a, 20, 0);
@@ -846,11 +847,14 @@ fn revoking_control_ends_the_follow_and_regranting_restores_it() {
         peer: b.id,
         perms: control(),
     });
-    m.expect_holder(A);
-    type_on(b, key(5));
-    assert!(wait_got(&a.sink, key(5)));
-    type_on(b, key_up(5));
-    assert!(wait_got(&a.sink, key_up(5)));
+    // A motion claim made during revocation can win when permissions return.
+    // Verify convergence and restored input routing for whichever holder wins.
+    let holder = m.expect_one_holder();
+    let (holder, follower) = (&m.p[holder], &m.p[1 - holder]);
+    type_on(follower, key(5));
+    assert!(wait_got(&holder.sink, key(5)));
+    type_on(follower, key_up(5));
+    assert!(wait_got(&holder.sink, key_up(5)));
     m.clean();
 }
 

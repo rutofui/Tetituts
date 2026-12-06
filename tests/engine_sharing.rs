@@ -1095,6 +1095,7 @@ mod preparation {
         snapshots: AtomicUsize,
         legacy: bool,
         cut_data: AtomicBool,
+        cut_connections: AtomicUsize,
         held_result: AtomicBool,
     }
     // Satu kegagalan baca per injeksi. Salinan pengganti terjadi sebelum retry.
@@ -1267,7 +1268,11 @@ mod preparation {
             o: OfferId,
             n: Connection,
         ) {
-            if !self.gate.cut_data.swap(false, SeqCst) {
+            if self.gate.cut_data.load(SeqCst) {
+                // Keep the fault active through retries; a fast reconnect must
+                // not turn the failure scenario into a successful transfer.
+                self.gate.cut_connections.fetch_add(1, SeqCst);
+            } else {
                 self.call(cx, |s, c| s.on_data_connection(c, p, o, n));
             }
         }
@@ -1400,14 +1405,27 @@ mod preparation {
             }
             gate.seconds.store(80, SeqCst);
             if scenario == BrokenChannel {
-                assert!(poll_until(WAIT, || !gate.cut_data.load(SeqCst)));
-                gate.seconds.store(260, SeqCst);
-            }
-            if matches!(scenario, HashMismatch | BrokenChannel) {
+                assert!(poll_until(WAIT, || gate.cut_connections.load(SeqCst) > 0));
+                // StartSend/StartReceive and worker results arrive asynchronously.
+                // Keep advancing time until failure instead of jumping once before
+                // a delayed StartReceive has installed its data-wait deadline.
+                assert!(
+                    poll_until(WAIT, || {
+                        if target.sharing_view().clipboard.status == ClipboardStatus::Failed {
+                            return true;
+                        }
+                        gate.seconds.fetch_add(1, SeqCst);
+                        false
+                    }),
+                    "broken data channel did not fail: {:?}",
+                    target.sharing_view()
+                );
+            } else if scenario == HashMismatch {
                 target.expect_sharing("kegagalan data sampai ke clipboard", |v| {
                     v.clipboard.status == ClipboardStatus::Failed
                 });
             }
+            gate.cut_data.store(false, SeqCst);
             if scenario != Progress {
                 let next = write_file(scratch.path(), "baru", 7000, 54);
                 if replace_during_retry {
