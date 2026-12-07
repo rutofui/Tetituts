@@ -380,18 +380,29 @@ pub fn locate_cli() -> Option<PathBuf> {
 /// Pencarian murni: tiap entri `path_var` + nama CLI, lalu `candidates` apa adanya; hanya yang
 /// ada dan berupa berkas yang cocok.
 pub fn locate_in(path_var: Option<&OsStr>, candidates: &[PathBuf]) -> Option<PathBuf> {
+    locate_all_in(path_var, candidates).into_iter().next()
+}
+
+/// Semua kandidat CLI Tailscale yang ada, dalam urutan prioritas [`locate_in`] tanpa duplikat.
+fn locate_all_in(path_var: Option<&OsStr>, candidates: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut push = |c: PathBuf| {
+        if c.is_file() && !found.contains(&c) {
+            found.push(c);
+        }
+    };
     if let Some(p) = path_var {
         for dir in std::env::split_paths(p) {
             if dir.as_os_str().is_empty() {
                 continue;
             }
-            let c = dir.join(CLI_NAME);
-            if c.is_file() {
-                return Some(c);
-            }
+            push(dir.join(CLI_NAME));
         }
     }
-    candidates.iter().find(|c| c.is_file()).cloned()
+    for c in candidates {
+        push(c.clone());
+    }
+    found
 }
 
 fn common_locations() -> Vec<PathBuf> {
@@ -436,10 +447,39 @@ fn common_locations() -> Vec<PathBuf> {
 /// Mendeteksi Tailscale: cari CLI lalu [`status_with`] dengan [`STATUS_TIMEOUT`].
 /// Blokir paling lama sekitar `STATUS_TIMEOUT`; engine memanggilnya dari utas kerja.
 pub fn status() -> TailscaleStatus {
-    match locate_cli() {
-        Some(cli) => status_with(&cli, STATUS_TIMEOUT),
-        None => TailscaleStatus::bare(TailscaleState::Absent, "Tailscale CLI not found"),
+    let candidates = locate_all_in(std::env::var_os("PATH").as_deref(), &common_locations());
+    status_from(&candidates, STATUS_TIMEOUT)
+}
+
+/// Coba kandidat CLI berurutan dalam satu anggaran `timeout`. Berhenti begitu ada
+/// kandidat yang berhasil berbicara dengan daemon (`Running`/`Stopped`); bila kandidat
+/// pertama gagal dijalankan atau mengeluarkan keluaran tak terurai (`Unknown`), coba
+/// kandidat berikutnya selama sisa anggaran waktu masih ada.
+fn status_from(candidates: &[PathBuf], timeout: Duration) -> TailscaleStatus {
+    if candidates.is_empty() {
+        return TailscaleStatus::bare(TailscaleState::Absent, "Tailscale CLI not found");
     }
+    let deadline = Instant::now() + timeout;
+    let mut first_err: Option<TailscaleStatus> = None;
+    for cli in candidates {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let s = status_with(cli, remaining);
+        if matches!(s.state, TailscaleState::Running | TailscaleState::Stopped) {
+            return s;
+        }
+        if first_err.is_none()
+            || first_err
+                .as_ref()
+                .is_some_and(|e| e.state == TailscaleState::Absent)
+        {
+            first_err = Some(s);
+        }
+    }
+    first_err
+        .unwrap_or_else(|| TailscaleStatus::bare(TailscaleState::Absent, "Tailscale CLI not found"))
 }
 
 fn read_limited<R: Read + Send + 'static>(
@@ -470,6 +510,14 @@ fn read_limited<R: Read + Send + 'static>(
 /// (hasil `Unknown`). Kelompok proses tidak dibuat/dibunuh karena tidak ada dependensi `libc`.
 pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
     let mut cmd = Command::new(cli);
+    #[cfg(target_os = "macos")]
+    {
+        // `/Applications/Tailscale.app/Contents/MacOS/Tailscale` memeriksa `TAILSCALE_BE_CLI`
+        // atau `TERM` untuk membedakan mode CLI dan peluncuran GUI. Aplikasi GUI macOS yang
+        // dibuka lewat LaunchServices tidak punya `TERM`, sehingga Tailscale.app mencoba
+        // membuka instans GUI kedua lalu keluar 0 dengan teks galat alih-alih JSON.
+        cmd.env("TAILSCALE_BE_CLI", "1");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -897,6 +945,47 @@ mod tests {
         let s = status_with(&dir.join("hilang"), Duration::from_secs(1));
         assert_eq!(s.state, TailscaleState::Absent);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_from_falls_back_when_first_cli_returns_unknown() {
+        let dir = temp_dir("fallback");
+        let first_dir = dir.join("a");
+        let second_dir = dir.join("b");
+        std::fs::create_dir_all(&first_dir).unwrap();
+        std::fs::create_dir_all(&second_dir).unwrap();
+        std::fs::write(dir.join("fix.json"), TS_RUNNING_NO_PEERS).unwrap();
+        // Simulasikan Tailscale.app yang gagal masuk mode CLI dan keluar 0 dengan pesan teks.
+        let broken = fake_cli(
+            &first_dir,
+            "echo 'The Tailscale GUI failed to start: Another instance is already running.'",
+        );
+        let working = fake_cli(
+            &second_dir,
+            &format!("cat '{}'", dir.join("fix.json").display()),
+        );
+        let s = status_from(&[broken, working], Duration::from_secs(5));
+        assert_eq!(s.state, TailscaleState::Running);
+        assert_eq!(s.detail, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_status_with_sets_tailscale_be_cli() {
+        let dir = temp_dir("macos-env");
+        std::fs::write(dir.join("fix.json"), TS_RUNNING_NO_PEERS).unwrap();
+        let cli = fake_cli(
+            &dir,
+            &format!(
+                "[ \"$TAILSCALE_BE_CLI\" = \"1\" ] || {{ echo 'The Tailscale GUI failed to start'; exit 0; }}\ncat '{}'",
+                dir.join("fix.json").display()
+            ),
+        );
+        let s = status_with(&cli, Duration::from_secs(5));
+        assert_eq!(s.state, TailscaleState::Running);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

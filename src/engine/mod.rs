@@ -55,11 +55,11 @@ use crate::ports::{
     PowerHint, SessionEvent, SessionWatch, SinkCaps, SourceCaps, StopReason,
 };
 use crate::proto::{
-    ByeReason, Caps, DenyReason, DeviceId, EndReason, FocusView, LeasePurpose, Message,
-    MonitorInfo, OfferId, Os, RosterEntry, RouteClass, MAX_LABEL_BYTES, MAX_MONITORS,
-    MAX_MONITOR_ID_BYTES, MAX_NAME_BYTES, MAX_ROSTER,
+    ByeReason, Caps, DenyReason, DeviceId, EndReason, FocusView, LeasePurpose, LeaseTiming,
+    Message, MonitorInfo, OfferId, Os, RosterEntry, RouteClass, RouteKind, MAX_LABEL_BYTES,
+    MAX_MONITORS, MAX_MONITOR_ID_BYTES, MAX_NAME_BYTES, MAX_ROSTER,
 };
-use crate::routes::{RouteTarget, MAX_MANUAL_TARGETS, REMEMBERED_PREFIX};
+use crate::routes::{is_tailscale_addr, RouteTarget, MAX_MANUAL_TARGETS, REMEMBERED_PREFIX};
 use crate::session::{
     duplicate_verdict, spawn_pump, CloseWhy, ConnInfo, DuplicateVerdict, HelloInfo, LeaseItem,
     PumpParams, SessionHost, SessionUp, Upward,
@@ -1197,6 +1197,41 @@ pub(crate) fn validate_settings(s: &Settings) -> Result<(), EngineError> {
 /// (Cmd di Mac = Ctrl di Windows/Linux).
 pub(crate) fn swap_default(me: Os, peer: Os) -> bool {
     (me == Os::Macos) != (peer == Os::Macos)
+}
+
+/// Waktu lease sesi kendali yang tahan terhadap perbedaan kelas rute antar-perangkat
+/// (mis. satu sisi Tailscale `Slow` dan sisi lain `Fast`, atau Tailscale beralih antara
+/// jalur langsung dan DERP di tengah sesi).
+///
+/// - Pada rute Tailscale (`RouteKind::Tailscale` atau IP peer Tailscale), gunakan masa
+///   lease `Slow` (bawaan 1500 ms, tetap memenuhi batas lepas <= 2 detik D-05) agar tujuan
+///   tetap menerima heartbeat pengendali `Slow`/lama dan tahan lonjakan DERP.
+/// - Selang heartbeat dibatasi tidak lebih lambat dari `cfg.lease_fast.1` (bila keduanya
+///   valid), sehingga pengendali yang mengira rutenya `Slow` tetap mampu memperbarui
+///   tujuan `Fast` (2 * 200 ms < 750 ms, tidak seperti 2 * 400 ms > 750 ms). Bila RTT >
+///   heartbeat, `ControllerLease` tetap mengirim paling banyak satu `Response` per
+///   `Challenge`.
+pub(crate) fn session_lease_timing(
+    cfg: &EngineConfig,
+    route_kind: Option<RouteKind>,
+    class: RouteClass,
+    remote: Option<SocketAddr>,
+) -> LeaseTiming {
+    let tailscale = route_kind == Some(RouteKind::Tailscale)
+        || remote.is_some_and(|addr| is_tailscale_addr(addr.ip()));
+    let effective_class = if tailscale { RouteClass::Slow } else { class };
+    let base = cfg.lease_timing(effective_class);
+    let fast = cfg.lease_timing(RouteClass::Fast);
+    if !base.0.is_zero()
+        && !base.1.is_zero()
+        && base.1 < base.0
+        && !fast.1.is_zero()
+        && fast.1 < base.0
+    {
+        (base.0, base.1.min(fast.1), base.2)
+    } else {
+        base
+    }
 }
 
 fn local_os() -> Os {
@@ -3006,7 +3041,7 @@ impl Engine {
         }
         clamp_monitor_ids(&mut info.monitors);
         let peer_os = info.os;
-        let (mux, class) = {
+        let (mux, class, remote) = {
             let Some(e) = self.core.peers.get_mut(&peer) else {
                 return;
             };
@@ -3028,7 +3063,7 @@ impl Engine {
             e.last_hello = Some(info);
             e.last_error = None;
             e.dial.backoff.reset();
-            (live.mux.clone(), live.class)
+            (live.mux.clone(), live.class, live.remote)
         };
         // Koneksi kendali berhasil = pairing terkonfirmasi.
         let mut changed = false;
@@ -3055,6 +3090,8 @@ impl Engine {
         if changed && self.persist_peers().is_err() {
             self.notice(notice::STORE_FAILED, "Could not save the device list.");
         }
+        let route_kind = self.core.net.active_route(peer).map(|r| r.kind);
+        let timing = session_lease_timing(&self.core.cfg, route_kind, class, remote);
         let up = self.core.peers.get(&peer).and_then(|e| {
             let h = e.last_hello.as_ref()?;
             let tp = self.core.trust.get(&peer)?;
@@ -3063,7 +3100,7 @@ impl Engine {
                 gen,
                 mux: mux.clone(),
                 class,
-                timing: self.core.cfg.lease_timing(class),
+                timing,
                 pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
                 swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
                 broadcast_approved: h.perms.broadcast && h.perms.control,
@@ -4741,6 +4778,79 @@ mod tests {
         assert_eq!(
             h.call(Cmd::BrowseLan(true)).unwrap_err().code,
             api::codes::ENGINE_STOPPED
+        );
+    }
+
+    #[test]
+    fn session_lease_timing_survives_route_class_asymmetry() {
+        use crate::proto::{LEASE_FAST_DEFAULT, LEASE_SLOW_DEFAULT};
+
+        let cfg = EngineConfig::new(
+            "Uji",
+            0,
+            "default",
+            std::path::PathBuf::from("/tmp/terima"),
+            std::path::PathBuf::new(),
+        );
+        let lan_ip: SocketAddr = "192.168.1.94:24832".parse().unwrap();
+        let ts_ip: SocketAddr = "100.126.20.119:24832".parse().unwrap();
+
+        // LAN tetap memakai parameter cepat bawaan.
+        assert_eq!(
+            session_lease_timing(&cfg, Some(RouteKind::Lan), RouteClass::Fast, Some(lan_ip)),
+            LEASE_FAST_DEFAULT
+        );
+
+        // Tailscale (baik Fast maupun Slow, maupun nama pendek yang beresolusi ke IP Tailscale)
+        // memakai masa lease 1500 ms dengan heartbeat 200 ms agar kompatibel dua arah dengan
+        // peer Fast (750 ms) maupun Slow (400 ms).
+        let expected_ts = (
+            LEASE_SLOW_DEFAULT.0,
+            LEASE_FAST_DEFAULT.1,
+            LEASE_SLOW_DEFAULT.2,
+        );
+        assert_eq!(
+            session_lease_timing(
+                &cfg,
+                Some(RouteKind::Tailscale),
+                RouteClass::Slow,
+                Some(ts_ip)
+            ),
+            expected_ts
+        );
+        assert_eq!(
+            session_lease_timing(
+                &cfg,
+                Some(RouteKind::Tailscale),
+                RouteClass::Fast,
+                Some(ts_ip)
+            ),
+            expected_ts
+        );
+        assert_eq!(
+            session_lease_timing(&cfg, Some(RouteKind::Lan), RouteClass::Fast, Some(ts_ip)),
+            expected_ts
+        );
+        assert_eq!(
+            session_lease_timing(&cfg, Some(RouteKind::Ble), RouteClass::Slow, None),
+            expected_ts
+        );
+
+        // Konfigurasi lease tak sah tetap diteruskan apa adanya agar tetap ditolak mesin lease.
+        let mut bad = cfg.clone();
+        bad.lease_slow = (
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+            Duration::from_millis(500),
+        );
+        assert_eq!(
+            session_lease_timing(
+                &bad,
+                Some(RouteKind::Tailscale),
+                RouteClass::Slow,
+                Some(ts_ip)
+            ),
+            bad.lease_slow
         );
     }
 }

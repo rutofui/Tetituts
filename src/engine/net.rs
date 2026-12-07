@@ -430,6 +430,28 @@ pub(crate) fn classify_inbound(remote: SocketAddr) -> PeerRoute {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TailscaleBind {
+    Ip(IpAddr),
+    Dns(String),
+}
+
+impl TailscaleBind {
+    fn matches_node(&self, node: &tailscale::TsNode) -> bool {
+        match self {
+            TailscaleBind::Ip(ip) => node.ips.contains(ip),
+            TailscaleBind::Dns(dns) => !node.dns_name.is_empty() && node.dns_name == *dns,
+        }
+    }
+
+    fn as_candidate_addr(&self) -> String {
+        match self {
+            TailscaleBind::Ip(ip) => ip.to_string(),
+            TailscaleBind::Dns(dns) => dns.clone(),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ pembantu jaringan
 
 type BoxErr = Box<dyn std::error::Error + Send + Sync>;
@@ -2197,13 +2219,21 @@ impl Net {
         }
     }
 
-    /// IP tailnet yang sudah diautentikasi untuk `peer` (lihat [`Net::apply_tailscale`]).
-    fn tailscale_bound_ip(&self, peer: DeviceId) -> Option<IpAddr> {
+    /// Alamat tailnet (IP atau nama MagicDNS) yang sudah diautentikasi untuk `peer`
+    /// (lihat [`Net::apply_tailscale`]).
+    fn tailscale_bound(&self, peer: DeviceId) -> Option<TailscaleBind> {
         [self.routes.last_ok(peer), self.routes.active_target(peer)]
             .into_iter()
             .flatten()
             .find_map(|t| match t {
-                RouteTarget::Ip(a) if routes::is_tailscale_addr(a.ip()) => Some(a.ip()),
+                RouteTarget::Ip(a) if routes::is_tailscale_addr(a.ip()) => {
+                    Some(TailscaleBind::Ip(a.ip()))
+                }
+                RouteTarget::Host { host, .. } => {
+                    let norm = host.trim_end_matches('.').to_ascii_lowercase();
+                    norm.ends_with(".ts.net")
+                        .then_some(TailscaleBind::Dns(norm))
+                }
                 _ => None,
             })
     }
@@ -2243,19 +2273,25 @@ impl Net {
             .iter()
             .map(|(id, tp)| (*id, tp.name.to_lowercase()))
             .collect();
-        let bound: BTreeMap<DeviceId, IpAddr> = trusted
+        let bound: BTreeMap<DeviceId, TailscaleBind> = trusted
             .iter()
-            .filter_map(|(id, _)| self.tailscale_bound_ip(*id).map(|ip| (*id, ip)))
+            .filter_map(|(id, _)| self.tailscale_bound(*id).map(|b| (*id, b)))
             .collect();
-        let taken = |n: &tailscale::TsNode| bound.values().any(|ip| n.ips.contains(ip));
+        let taken = |n: &tailscale::TsNode| bound.values().any(|b| b.matches_node(n));
         let round = self.ts_round;
         self.ts_round = self.ts_round.wrapping_add(1);
         let mut plan: Vec<(DeviceId, Vec<RouteTarget>, Option<bool>)> = Vec::new();
         for (id, name) in &trusted {
             let port = self.port_hint(*id);
-            let own = bound
-                .get(id)
-                .and_then(|ip| nodes.iter().find(|n| n.ips.contains(ip)).map(|n| (*ip, n)));
+            let own = bound.get(id).and_then(|b| {
+                nodes.iter().find(|n| b.matches_node(n)).map(|n| {
+                    let ip = match b {
+                        TailscaleBind::Ip(ip) => *ip,
+                        TailscaleBind::Dns(_) => pick(n),
+                    };
+                    (ip, n)
+                })
+            });
             let (targets, direct) = match own {
                 Some((ip, n)) => (vec![RouteTarget::Ip(SocketAddr::new(ip, port))], n.direct),
                 None => {
@@ -2320,13 +2356,13 @@ impl Net {
                 .is_some_and(|id8| trusted_id8.contains_key(id8)),
             ble_id: None,
         });
-        // `paired_hint` Tailscale: node yang IP-nya sudah diautentikasi untuk peer tepercaya.
+        // `paired_hint` Tailscale: node yang IP/MagicDNS-nya sudah diautentikasi untuk peer tepercaya.
         let bound: Vec<String> = self
             .trust
             .snapshot()
             .keys()
-            .filter_map(|id| self.tailscale_bound_ip(*id))
-            .map(|ip| ip.to_string())
+            .filter_map(|id| self.tailscale_bound(*id))
+            .map(|b| b.as_candidate_addr())
             .collect();
         let ts = self
             .tailscale
@@ -3732,6 +3768,39 @@ mod tests {
                 RouteTarget::Ip("100.70.0.9:24832".parse().unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn magicdns_bound_peer_updates_tailscale_direct_and_paired_hint() {
+        let mut b = Side::new(loopback());
+        let a = Side::new(loopback());
+        b.trusts(&a);
+        let magic = RouteTarget::Host {
+            host: "hype-r.tailnet.ts.net".into(),
+            port: DEFAULT_PORT,
+        };
+        b.net.add_manual(a.device(), magic.clone());
+        b.net.note_connected(a.device(), Some(&magic), None);
+        assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Slow));
+
+        let status = tailscale::TailscaleStatus {
+            state: TailscaleState::Running,
+            self_node: None,
+            peers: vec![tailscale::TsNode {
+                host_name: "hype-r".into(),
+                dns_name: "hype-r.tailnet.ts.net".into(),
+                ips: vec!["100.70.0.42".parse().unwrap()],
+                online: true,
+                os: "windows".into(),
+                direct: Some(true),
+            }],
+            detail: None,
+        };
+        b.net.apply_tailscale(status);
+        assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Fast));
+        let cands = b.net.candidates(&BTreeMap::new());
+        assert_eq!(cands.len(), 1);
+        assert!(cands[0].paired_hint);
     }
 
     #[test]
