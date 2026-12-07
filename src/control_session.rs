@@ -1685,4 +1685,108 @@ mod lease_engine_tests {
         );
         assert!(!c.is_active());
     }
+
+    #[test]
+    fn tailscale_timing_interoperates_with_both_fast_and_slow_peers() {
+        let safe_slow = (
+            LEASE_SLOW_DEFAULT.0,
+            LEASE_FAST_DEFAULT.1,
+            LEASE_SLOW_DEFAULT.2,
+        );
+
+        // Jalankan pengendali dan tujuan berpasangan pada simulasi jam monoton selama 3 detik.
+        let run_pair = |ctl_timing, tgt_timing, rtt_ms: u64| -> Vec<LeaseEvent> {
+            let mut now = Instant::now();
+            let mut c = ControllerLease::new(ctl_timing).unwrap();
+            let mut t = TargetLease::with_rng(tgt_timing, counter_rng()).unwrap();
+            let mut events = Vec::new();
+            let mut wire_to_ctl: Vec<(Instant, Outbound)> = Vec::new();
+            let mut wire_to_tgt: Vec<(Instant, Outbound)> = Vec::new();
+            let one_way = ms(rtt_ms / 2);
+
+            let out = c.request(now, FOCUS);
+            assert!(out
+                .msgs()
+                .any(|m| matches!(m, Message::LeaseRequest { .. })));
+            let grant_out = t.request(1, now + one_way);
+            for o in grant_out.send {
+                wire_to_ctl.push((now + ms(rtt_ms), o));
+            }
+            let end = now + ms(3000);
+            while now < end {
+                now += ms(10);
+                let mut due_ctl = Vec::new();
+                wire_to_ctl.retain(|(at, o)| {
+                    if *at <= now {
+                        due_ctl.push(o.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for o in due_ctl {
+                    let out = match o {
+                        Outbound::Frame(f) => c.on_frame(f, now),
+                        Outbound::Msg(m) => c.on_message(&m, now),
+                    };
+                    events.extend(out.events);
+                    for s in out.send {
+                        wire_to_tgt.push((now + one_way, s));
+                    }
+                }
+                let out = c.tick(now);
+                events.extend(out.events);
+                for s in out.send {
+                    wire_to_tgt.push((now + one_way, s));
+                }
+
+                let mut due_tgt = Vec::new();
+                wire_to_tgt.retain(|(at, o)| {
+                    if *at <= now {
+                        due_tgt.push(o.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for o in due_tgt {
+                    if let Outbound::Frame(f) = o {
+                        let out = t.on_frame(f, now, ok);
+                        events.extend(out.events);
+                        for s in out.send {
+                            wire_to_ctl.push((now + one_way, s));
+                        }
+                    }
+                }
+                let out = t.tick(now, ok);
+                events.extend(out.events);
+                for s in out.send {
+                    wire_to_ctl.push((now + one_way, s));
+                }
+            }
+            events
+        };
+
+        // 1. Pengendali lama Slow (heartbeat 400 ms) vs tujuan lama Fast (750 ms) memang kedaluwarsa.
+        let legacy_mismatch = run_pair(LEASE_SLOW_DEFAULT, LEASE_FAST_DEFAULT, 20);
+        assert!(legacy_mismatch.iter().any(|e| matches!(
+            e,
+            LeaseEvent::Ended {
+                why: EndReason::Expired,
+                ..
+            }
+        )));
+
+        // 2. Pengendali baru (1500 ms / 200 ms) vs tujuan lama Fast (750 ms): tetap hidup tanpa kedaluwarsa.
+        let new_ctl_old_fast_tgt = run_pair(safe_slow, LEASE_FAST_DEFAULT, 20);
+        assert!(!new_ctl_old_fast_tgt
+            .iter()
+            .any(|e| matches!(e, LeaseEvent::Ended { .. } | LeaseEvent::Expired(_))));
+
+        // 3. Pengendali lama Slow (400 ms) vs tujuan baru Tailscale (1500 ms / 200 ms): tetap hidup.
+        let old_slow_ctl_new_tgt = run_pair(LEASE_SLOW_DEFAULT, safe_slow, 20);
+        assert!(!old_slow_ctl_new_tgt
+            .iter()
+            .any(|e| matches!(e, LeaseEvent::Ended { .. } | LeaseEvent::Expired(_))));
+    }
 }
