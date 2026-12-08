@@ -356,6 +356,10 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
             });
             (default.to_path_buf(), notice)
         }
+        None if default.as_os_str().is_empty() => (
+            PathBuf::new(),
+            Some("Choose a destination folder in Settings to receive files.".into()),
+        ),
         None => match crate::store::prepare_receive(default) {
             Ok(dir) => (dir, None),
             Err(e) => (
@@ -479,7 +483,7 @@ pub fn start<R: tauri::Runtime>(
     let path = app.path();
     let dirs = profile.dirs(
         &path.app_config_dir().map_err(|e| e.to_string())?,
-        &path.download_dir().map_err(|e| e.to_string())?,
+        path.download_dir().ok().as_deref(),
         &path.app_cache_dir().map_err(|e| e.to_string())?,
     );
     std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
@@ -780,6 +784,29 @@ mod tests {
         );
         let notice = notice.expect("folder tersimpan rusak = Notice");
         assert!(notice.contains(&saved.display().to_string()), "{notice}");
+    }
+
+    #[test]
+    fn missing_system_downloads_uses_saved_receive_folder_or_requests_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path().join("config")).unwrap();
+        let missing = Path::new("");
+        let (default, notice) = receive_from_store(&store, missing);
+        assert!(default.as_os_str().is_empty());
+        assert!(notice
+            .unwrap()
+            .contains("Choose a destination folder in Settings"));
+
+        let selected = dir.path().join("selected");
+        store
+            .save_settings(&Settings::secure_defaults("A", 24832, selected.clone()))
+            .unwrap();
+        assert_eq!(receive_from_store(&store, missing), (PathBuf::new(), None));
+        assert!(selected.is_dir());
+        assert_eq!(
+            saved_receive_dir(store.load().unwrap().settings),
+            Some(selected)
+        );
     }
 
     #[cfg(unix)]

@@ -302,10 +302,11 @@ impl Profile {
 
     /// Folder penerimaan profil non-bawaan: `<Downloads>/Tetituts-<profil>` (bukan
     /// `<Downloads>/profiles/<profil>` yang janggal di folder Unduhan).
-    pub fn dirs(&self, config: &Path, download: &Path, cache: &Path) -> ProfileDirs {
-        let receive = match &self.name {
-            None => download.to_path_buf(),
-            Some(name) => download.join(format!("Tetituts-{name}")),
+    pub fn dirs(&self, config: &Path, download: Option<&Path>, cache: &Path) -> ProfileDirs {
+        let receive = match (download, &self.name) {
+            (Some(dir), Some(name)) => dir.join(format!("Tetituts-{name}")),
+            (Some(dir), None) => dir.to_path_buf(),
+            (None, _) => PathBuf::new(),
         };
         ProfileDirs {
             config: self.subdir(config),
@@ -530,7 +531,7 @@ mod tests {
     #[test]
     fn default_profile_keeps_base_directories_and_keyring_account() {
         let p = Profile::default();
-        let d = p.dirs(Path::new("/c"), Path::new("/d"), Path::new("/k"));
+        let d = p.dirs(Path::new("/c"), Some(Path::new("/d")), Path::new("/k"));
         assert_eq!(d.config, PathBuf::from("/c"));
         assert_eq!(d.receive, PathBuf::from("/d"));
         assert_eq!(d.cache, PathBuf::from("/k"));
@@ -540,10 +541,12 @@ mod tests {
     #[test]
     fn named_profile_uses_subdirectories_and_account() {
         let p = args(&["--profile", "b"]).unwrap();
-        let d = p.dirs(Path::new("/c"), Path::new("/d"), Path::new("/k"));
+        let d = p.dirs(Path::new("/c"), Some(Path::new("/d")), Path::new("/k"));
         assert_eq!(d.config, PathBuf::from("/c/profiles/b"));
         assert_eq!(d.receive, PathBuf::from("/d/Tetituts-b"));
         assert_eq!(d.cache, PathBuf::from("/k/profiles/b"));
         assert_eq!(p.keyring_account(), "device-identity-v1/b");
+        let without_downloads = p.dirs(Path::new("/c"), None, Path::new("/k"));
+        assert!(without_downloads.receive.as_os_str().is_empty());
     }
 }

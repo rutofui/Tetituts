@@ -71,4 +71,6 @@ installed=false
 # Run the AppImage payload without a FUSE mount or access to the Debian executable.
 "$image" --appimage-extract > /dev/null
 export APPIMAGE="$image" APPDIR="$work/squashfs-root"
+# An X11 user can disable the system Downloads directory and choose a folder in Tetituts.
+rm -- "$XDG_CONFIG_HOME/user-dirs.dirs"
 launch "$APPDIR/AppRun" "$APPDIR/usr/bin/tetituts-desktop" smoke-image 45165
