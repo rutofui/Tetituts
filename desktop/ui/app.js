@@ -21,6 +21,8 @@ export async function start(doc = globalThis.document) {
   let noticeSeq = 0; // identitas pemberitahuan yang sedang tampil
   let noticeOffer = null;
   let noticePanel = null;
+  let listenNotice = 0;
+  const listenerMismatch = s => s?.settings?.listening && s.me && (!s.me.listening || s.me.port !== s.settings.port);
   const clearNotice = () => {
     clearTimeout(noticeTimer);
     noticeTimer = null;
@@ -29,8 +31,34 @@ export async function start(doc = globalThis.document) {
     if (noticeEl) noticeEl.textContent = "";
   };
 
+  let currentKnown = false;
+  let retrying = false;
+  const recovery = doc.querySelector("[data-state-recovery]");
+  const retryState = doc.querySelector("[data-retry-state]");
+  async function connectState() {
+    if (retrying) return;
+    retrying = true;
+    if (retryState) retryState.disabled = true;
+    try {
+      await state.start(() => {
+        currentKnown = false;
+        if (recovery) recovery.hidden = false;
+      });
+    } finally {
+      retrying = false;
+      if (retryState) retryState.disabled = false;
+    }
+  }
+  retryState?.addEventListener("click", connectState);
   const ctx = {
-    ipc,
+    ipc: { ...ipc, invoke(cmd, args) {
+      if (!currentKnown && (["files_send", "clipboard_send", "broadcast_start", "transfer_resolve"].includes(cmd)
+        || (cmd === "focus_set" && args?.target?.type !== "local")
+        || (cmd === "transfer_answer" && args?.accept))) {
+        return Promise.reject(new Error("Current device state is unavailable. Retry the connection before sharing."));
+      }
+      return ipc.invoke(cmd, args);
+    } },
     state,
     show(name) { show(name, true); },
     on_file_drop(fn) {
@@ -122,7 +150,13 @@ export async function start(doc = globalThis.document) {
           row => opts.offer && row.getAttribute("data-transfer") === opts.offer,
         );
         const review = opts.review && dest.querySelector("[data-send-review]");
-        dest = item || (review && !review.hidden && review) || dest.querySelector("[data-awaiting]") || dest;
+        const accept = Array.from(item?.querySelectorAll("button") ?? []).find(b => b.getAttribute("data-fk") === `t:${opts.offer}|accept`);
+        if (opts.offer) {
+          dest = accept || item || dest;
+          if (currentKnown && (!item || item.getAttribute("data-state") !== "offered")) ctx.notify("This offer is no longer pending.");
+        } else {
+          dest = (review && !review.hidden && review) || dest.querySelector("[data-awaiting]") || dest;
+        }
       } else if (name === "settings" && opts.update) {
         const updates = dest.querySelector("[data-app-updates]");
         if (updates && !updates.hidden) dest = updates;
@@ -137,6 +171,12 @@ export async function start(doc = globalThis.document) {
   show("devices");
 
   const push = (s) => {
+    currentKnown = !!s;
+    if (recovery) recovery.hidden = currentKnown;
+    if (listenNotice && s?.me && s.settings && !listenerMismatch(s)) {
+      ctx.dismiss_notice(listenNotice);
+      listenNotice = 0;
+    }
     if (local && localName) {
       const name = s?.me?.name ?? "";
       if (localName.textContent !== name) localName.textContent = name;
@@ -203,12 +243,19 @@ export async function start(doc = globalThis.document) {
     if (typeof ev === "object" && ev?.code === "identify") return;
     const msg = typeof ev === "string" ? ev : ev?.message;
     if (!msg) return;
+    if (ev?.code === "listen_gagal" && mounted.settings) {
+      mounted.settings.listenFailed(msg);
+      if (sections.settings.hidden && listenerMismatch(state.get())) {
+        listenNotice = ctx.notify(msg, { panel: "settings", label: "Open Settings" });
+      }
+      return;
+    }
     if (typeof ev === "object" && ev?.code === "capture_berhenti") ctx.notify(msg, { panel: "onboarding" });
     else ctx.notify(msg);
   });
   // Daftarkan pendengar sebelum app_state memancarkan pemberitahuan awal.
   await stopNotice.ready;
-  await state.start();
+  await connectState();
 
   return {
     ctx,
@@ -217,7 +264,9 @@ export async function start(doc = globalThis.document) {
     stop() {
       clearTimeout(noticeTimer);
       noticeTimer = null;
+      retryState?.removeEventListener("click", connectState);
       stopState();
+      state.reset();
       stopDrop();
       stopPairing();
       stopNotice();

@@ -682,7 +682,9 @@ test("Pairing uses English terminology in visible and accessible labels", async 
   assert.equal(q(m, '[data-field="pending"]').textContent, "Waiting for pairing confirmation");
   const dialog = q(m, '[role="dialog"]');
   assert.equal(dialog.querySelector('[id="dev-dlg-title"]').textContent, "Compare pairing codes");
-  assert.equal(dialog.querySelector('[data-field="code"]').getAttribute("aria-label"), "Pairing code");
+  const digits = dialog.querySelector('[data-field="code"]');
+  assert.equal(digits.getAttribute("aria-hidden"), "true");
+  assert.equal(digits.parent.querySelector('[class="sr-only"]').textContent, "Pairing code 4 8 2 9 1 3");
   const w = await open();
   assert.equal(q(w, '[id="dev-h-win"]').textContent, "Incoming pairing");
 });
@@ -1293,8 +1295,66 @@ test("pointer bersama tanpa peran pengendali: petunjuk tidak menyebut mouse belu
   s.me.controller = false;
   s.settings.shared_pointer = true;
   const m = await open(s, { os: "macos" });
-  assert.match(q(m, '[data-hint="controller"]').textContent, /^The shared pointer already works across devices\./);
+  const note = q(m, '[data-role="pointer-note"]');
+  assert.match(note.textContent, /Connect a compatible device/);
+  s.peers[0].caps.push("shared_pointer");
+  s.peers[0].their_perms.control = true;
+  m.panel.update(s);
+  assert.match(note.textContent, /Waiting for a pointer holder/);
+  m.panel.update({ ...s, pointer_on: s.peers[0].id });
+  assert.match(note.textContent, /Pointer is on Office PC/);
   const linux = await open(s, { os: "linux" });
   assert.match(linux.root.querySelector('[data-hint="controller"]').textContent, /to use your mouse and keyboard on another device/);
   m.panel.unmount(); linux.panel.unmount();
+});
+
+test("pairing replacement retains focus and restores its original trigger on timeout", async () => {
+  await withDom(async (focused) => {
+    const m = await open();
+    const trigger = q(m, '[data-action="disconnect"]');
+    m.doc.activeElement = trigger;
+    m.ipc.emit(PAIRING, prompt());
+    m.ipc.emit(PAIRING, prompt({attempt: 4}));
+    const replacement = q(m, '[role="dialog"]');
+    m.ipc.emit(PAIRING, {type: "pairing_result", attempt: 3, ok: false, why: "expired"});
+    assert.ok(focused.at(-1) === replacement);
+    m.ipc.emit(PAIRING, {type: "pairing_result", attempt: 4, ok: false, why: "expired"});
+    assert.ok(focused.at(-1) === trigger);
+    m.panel.unmount();
+  });
+});
+
+test("Devices labels remote control for the exact target and route while retaining runtime hints", async () => {
+  const s = base();
+  const p = s.peers[0];
+  p.pending_pair = true;
+  s.support = [{os: p.os, role: "target", feature: "inject", route: p.route.kind, status: "pending-validation"}];
+  const m = await open(s);
+  const label = () => q(m, `[data-peer="${p.id}"] [data-field="control-support"]`);
+  assert.match(label().textContent, /Unverified on physical devices/);
+  assert.ok(q(m, `[data-peer="${p.id}"] [data-field="pending"]`));
+  s.support[0].status = "passed";
+  m.panel.update(s);
+  assert.ok(label() === null);
+  p.route.kind = "tailscale";
+  m.panel.update(s);
+  assert.match(label().textContent, /Unverified/);
+  m.panel.unmount();
+});
+
+test("success, decline and Escape return keyboard focus after pairing", async () => {
+  await withDom(async (focused) => {
+    for (const reason of ["success", "decline", "Escape"]) {
+      const m = await open();
+      const trigger = q(m, '[data-action="disconnect"]');
+      m.doc.activeElement = trigger;
+      m.ipc.emit(PAIRING, prompt());
+      m.doc.activeElement = q(m, '[role="dialog"]');
+      if (reason === "success") m.ipc.emit(PAIRING, {type: "pairing_result", attempt: 3, ok: true});
+      if (reason === "decline") q(m, '[data-action="pair-reject"]').click();
+      if (reason === "Escape") m.doc.dispatch("keydown", {key: "Escape"});
+      assert.ok(focused.at(-1) === trigger, reason);
+      m.panel.unmount();
+    }
+  });
 });

@@ -52,6 +52,9 @@ export function mount(root, ctx) {
   let latest = null; // Settings terbaru dari backend (settings_get / state.settings); dasar collect()
   const touched = new Set(); // nama kontrol yang disunting pengguna; tidak ditimpa refill
   let saving = false;
+  let actual = ctx.state?.get?.()?.me;
+  let bindError = "";
+  let retrying = false;
   let picking = false;
   let installing = false;
   let support = ctx.state?.get?.()?.support;
@@ -90,6 +93,10 @@ export function mount(root, ctx) {
   controls.port.setAttribute("min", "1");
   controls.port.setAttribute("max", "65535");
   line(device, "listening", "Accept incoming connections", "checkbox");
+  const listener = el("p", { "data-role": "listener", role: "status" });
+  const retry = el("button", { type: "button", "data-action": "retry-listener" }, "Retry listening");
+  retry.hidden = true;
+  device.append(listener, retry);
   line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
 
   const control = group("Mouse and keyboard");
@@ -136,6 +143,7 @@ export function mount(root, ctx) {
   const autoUpdate = el("input", { type: "checkbox", id: "settings-auto-update", disabled: "" });
   const autoUpdateRow = el("div", { class: "settings-row" });
   autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Install updates automatically on launch"), autoUpdate);
+  autoUpdateRow.hidden = os === "macos";
   const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Check for updates");
   const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
   const progress = el("progress", { max: "100", "aria-label": "Update download progress" });
@@ -150,7 +158,8 @@ export function mount(root, ctx) {
   dirtyNote.hidden = true;
   const save = el("button", { type: "button", "data-action": "save" }, "Save");
   const footer = el("div", { class: "settings-footer" });
-  footer.append(formErr, dirtyNote, save);
+  const saved = el("span", { role: "status", "data-role": "saved" });
+  footer.append(formErr, saved, dirtyNote, save);
   form.append(footer);
   root.replaceChildren(el("h2", {}, "Settings"), form);
 
@@ -210,11 +219,29 @@ export function mount(root, ctx) {
       save.removeAttribute("aria-describedby");
     }
     dirtyNote.hidden = !dirty;
+    showListener();
     const portChanged = touched.has("port") && !!latest && !same("port");
     portNote.hidden = !portChanged;
     if (portChanged) controls.port.setAttribute("aria-describedby", "settings-port-note");
     else controls.port.removeAttribute("aria-describedby");
   };
+  function showListener() {
+    if (!actual || !latest) return;
+    const s = effective();
+    const mismatch = s.listening && (!actual.listening || actual.port !== s.port);
+    const endpoint = actual.listening ? `Listening on port ${actual.port}.` : "Not listening.";
+    listener.textContent = mismatch ? `${endpoint} Saved port ${s.port} is unavailable. ${bindError}`.trim() : endpoint;
+    retry.hidden = !mismatch;
+    retry.disabled = retrying || saving || hasChanges();
+  }
+  on(retry, "click", async () => {
+    if (retry.hidden || retry.disabled || installing) return;
+    retrying = true;
+    showListener();
+    try { await ctx.ipc.invoke("set_listening", { on: true }); }
+    catch (e) { bindError = errText(e); }
+    finally { retrying = false; if (alive) showListener(); }
+  });
   const mine = (f) => !touched.has(f);
   /** Isi ulang kontrol yang belum disunting dari `latest`. */
   function fill() {
@@ -313,6 +340,7 @@ export function mount(root, ctx) {
     }
     s.port = Number(String(s.port).trim());
     saving = true;
+    showListener();
     save.setAttribute("disabled", "");
     try {
       const res = await ctx.ipc.invoke("settings_set", { settings: s });
@@ -335,11 +363,12 @@ export function mount(root, ctx) {
       }
       syncDirty();
       fill();
-      ctx.notify(hasChanges() ? "Settings saved. You still have unsaved changes." : "Settings saved");
+      saved.textContent = `Settings saved${appliedRev === null ? "" : ` (revision ${appliedRev})`}.${hasChanges() ? " You still have unsaved changes." : ""}`;
     } catch (e) {
       if (alive) formErr.textContent = `Could not save settings. ${errText(e)}`;
     } finally {
       saving = false;
+      showListener();
       save.removeAttribute("disabled");
     }
   }
@@ -409,7 +438,7 @@ export function mount(root, ctx) {
           ? `Version ${availableVersion} is available. Tetituts will restart after installation.`
           : "Tetituts is up to date.";
         ctx.update_available?.(availableVersion);
-        if (!availableVersion || !onLaunch || !autoUpdate.checked) {
+        if (!availableVersion || !onLaunch || os === "macos" || !autoUpdate.checked) {
           if (availableVersion && onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
           return;
         }
@@ -503,6 +532,7 @@ export function mount(root, ctx) {
       updateStatus.textContent = info.reason || "Updates are unavailable for this build.";
       return;
     }
+    if (os === "macos") { void doUpdate(true); return; }
     try {
       autoUpdate.checked = doc.defaultView.localStorage.getItem(AUTO_UPDATE_KEY) === "true";
       autoUpdate.removeAttribute("disabled");
@@ -524,6 +554,7 @@ export function mount(root, ctx) {
   })();
 
   return {
+    listenFailed(message) { bindError = message; showListener(); },
     update(state) {
       support = state?.support;
       showSupport();
@@ -531,6 +562,8 @@ export function mount(root, ctx) {
       if (state?.settings) {
         const rev = Number.isFinite(state.settings_rev) ? state.settings_rev : null;
         if (latestRev !== null && (rev === null || rev < latestRev)) return;
+        actual = state.me ?? actual;
+        if (!state.settings.listening || (actual?.listening && actual.port === state.settings.port)) bindError = "";
         latest = state.settings;
         latestRev = rev;
         // Nilai hasil Simpan digantikan snapshot yang lebih baru dari Simpan itu.

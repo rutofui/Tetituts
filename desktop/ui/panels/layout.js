@@ -35,7 +35,9 @@ export function mount(root, ctx) {
   let cardNodes = new Map();
   let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
   let loaded = false;
-  let staleDisplays = false; // layar berubah saat Terapkan berjalan
+  let incoming = null;
+  let baseDetected = null;
+  let confirmBase = null;
   const lastSig = new Map(); // deviceKey -> monSig terakhir yang tidak kosong
 
   const status = h("p", { role: "status", "aria-live": "polite", "data-status": true, text: "Loading layout…" });
@@ -43,6 +45,7 @@ export function mount(root, ctx) {
   const btn = (action, text) => h("button", { type: "button", "data-action": action, text });
   const bApply = btn("apply", "Apply");
   const bCancel = btn("cancel", "Cancel");
+  const bOverride = btn("override", "Replace latest with my draft");
   const bAuto = btn("auto-arrange", "Auto-arrange");
   const bIdentify = btn("identify", "Show monitor numbers");
   const monitors = h("div", { class: "layout-monitors" });
@@ -59,7 +62,7 @@ export function mount(root, ctx) {
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Layout details" }), devList, routesHeading, routeList);
   const hint = h("p", { class: "layout-hint", text: "Drag screens until their edges meet. Move by 10 pixels with the arrow keys, 1 pixel with Alt and an arrow key, or 100 pixels with Shift and an arrow key." });
   const header = h("div", { class: "layout-head" }, h("h2", { text: "Monitor layout" }), syncBadge);
-  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bCancel, bApply);
+  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bCancel, bApply, bOverride);
   const footer = h("div", { class: "layout-footer" }, noRoute, conflictList, unplaced, details);
   root.replaceChildren(header, hint, map, toolbar, footer);
 
@@ -248,7 +251,11 @@ export function mount(root, ctx) {
     // aria-disabled, bukan disabled: tombol terfokus yang di-disable menjatuhkan fokus ke body. Klik saat
     // busy ditolak oleh guard di handler.
     // Tanpa perubahan, Terapkan dan Batal tidak melakukan apa pun: tampilkan nonaktif.
-    const idle = busy || !dirty();
+    bOverride.hidden = !incoming;
+    bOverride.textContent = confirmBase ? "Confirm replacement" : "Replace latest with my draft";
+    bCancel.textContent = incoming ? "Reload latest layout" : "Cancel";
+    bOverride.disabled = busy;
+    const idle = busy || (!dirty() && !incoming);
     for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", idle ? "true" : "false");
   }
 
@@ -337,9 +344,11 @@ export function mount(root, ctx) {
   }
   function load(l) {
     if (dead) return;
+    incoming = confirmBase = null;
     loaded = true;
     if (status.textContent === "Loading layout…") say("");
     setActive(l);
+    baseDetected = Array.isArray(l.detected) ? clone(l.detected) : null;
     draft = clone(active.doc);
     shown = { routes: active.routes, conflicts: active.conflicts };
     invalidatePreviews();
@@ -354,10 +363,20 @@ export function mount(root, ctx) {
     const old = lastSig.get(deviceKey(d.device));
     return !!old && !!d.monitors?.length && old !== monSig(d);
   });
-  function loadDisplays(l) {
-    if (drag) finishDrag(true);
-    load(l);
-    say("Displays changed. The layout was updated; unapplied changes were discarded.");
+  function receive(l) {
+    if (!drag && !busy && !dirty() && !incoming) return load(l);
+    const changed = displaysChanged(l) || JSON.stringify(l.doc) !== JSON.stringify(active.doc);
+    const topologyChanged = baseDetected && l.detected && JSON.stringify(l.detected) !== JSON.stringify(baseDetected);
+    if (changed || topologyChanged) {
+      incoming = l;
+      confirmBase = null;
+      say("Layout changed on this or another device. Your draft is preserved. Reload the latest layout or replace it with your draft.");
+    } else {
+      if (incoming) sayDraft();
+      incoming = confirmBase = null;
+      setActive(l);
+    }
+    render();
   }
 
   // --- drag kelompok (hanya pointer pertama yang memiliki drag) ---
@@ -541,32 +560,65 @@ export function mount(root, ctx) {
 
   // --- tombol ---
   bAuto.addEventListener("click", autoArrange);
-  bApply.addEventListener("click", async () => {
+  async function apply(base, detected, replacing = false) {
     if (dead || busy) return;
     if (drag || collisions(rectsNow())) return say("Finish moving the monitor without overlaps before applying changes.", true);
-    if (!dirty()) return say("No changes to apply.");
+    if (!incoming && !dirty()) return say("No changes to apply.");
     busy = true;
-    staleDisplays = false;
+    const atSubmit = lastStateLayout;
     invalidatePreviews();
     render();
     try {
-      const res = await ctx.ipc.invoke("layout_apply", { doc: clone(draft) });
+      if (replacing) {
+        const latest = await ctx.ipc.invoke("layout_get");
+        if (dead) return;
+        if (lastStateLayout !== atSubmit || JSON.stringify(latest.doc) !== JSON.stringify(base) || JSON.stringify(latest.detected) !== JSON.stringify(detected)) {
+          if (lastStateLayout === atSubmit) receive(latest);
+          say("The layout changed again. Review it before confirming replacement.");
+          return;
+        }
+        if (displaysChanged(latest)) {
+          incoming = latest;
+          say("The monitors changed. Reload the latest layout before editing these displays.");
+          return;
+        }
+      }
+      const res = await ctx.ipc.invoke("layout_apply", { base: clone(base), base_detected: detected ? clone(detected) : null, doc: clone(draft) });
       if (dead) return;
-      load(res); // backend memvalidasi ulang
+      const newer = lastStateLayout !== atSubmit && incoming && JSON.stringify(incoming.doc) !== JSON.stringify(base);
+      load(newer ? incoming : { ...res, detected: res.detected ?? detected });
       say("Layout applied.");
     } catch (e) {
       fail(e);
-      // Terapkan gagal: draf masih memuat bentuk layar lama, ganti dengan susunan backend.
-      if (staleDisplays) loadDisplays(active);
+      if (e?.code === "layout_conflict") {
+        const atConflict = lastStateLayout;
+        try {
+          const latest = await ctx.ipc.invoke("layout_get");
+          if (!dead && atConflict === lastStateLayout) receive(latest);
+        } catch (readError) { fail(readError); }
+      }
     } finally {
       if (!dead) {
         busy = false;
         render();
       }
     }
+  }
+  bApply.addEventListener("click", () => { void apply(active.doc, baseDetected); });
+  bOverride.addEventListener("click", () => {
+    if (dead || busy || !incoming) return;
+    if (confirmBase !== incoming) {
+      confirmBase = incoming;
+      say("Replace the latest layout on connected devices with this draft? Select Confirm replacement to apply.");
+      render();
+      return;
+    }
+    confirmBase = null;
+    void apply(incoming.doc, incoming.detected, true);
   });
   bCancel.addEventListener("click", () => {
     if (dead || busy) return;
+    if (incoming) { if (drag) finishDrag(true); load(incoming); say("Latest layout loaded."); bAuto.focus?.(); return; }
     if (!drag && !dirty()) return;
     if (drag) finishDrag(true);
     draft = clone(active.doc);
@@ -593,9 +645,12 @@ export function mount(root, ctx) {
   resize?.observe(map);
   ctx.ipc.invoke("layout_get").then((l) => {
     if (dead) return;
-    if (!drag && !dirty()) return load(l);
-    setActive(l);
-    render();
+    if (!lastStateLayout) return receive(l);
+    if (!active.detected.length && l.detected && JSON.stringify(l.doc) === JSON.stringify(active.doc)) {
+      active.detected = l.detected;
+      baseDetected ??= clone(l.detected);
+      render();
+    }
   }, fail);
 
   return {
@@ -605,12 +660,7 @@ export function mount(root, ctx) {
       const key = state?.layout ? JSON.stringify(state.layout) : null;
       if (key && key !== lastStateLayout) {
         lastStateLayout = key;
-        const changed = displaysChanged(state.layout);
-        if (!drag && !busy && !timer && !dirty()) return load(state.layout);
-        // Terapkan sedang berjalan: hasilnya (atau kegagalannya) yang menggantikan draf.
-        if (changed && busy) staleDisplays = true;
-        else if (changed) return loadDisplays(state.layout);
-        setActive(state.layout);
+        return receive(state.layout);
       }
       render();
     },

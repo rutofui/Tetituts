@@ -69,60 +69,22 @@ test("pemeriksaan saat aplikasi dibuka membutuhkan klik untuk memasang dan kemba
   assert.deepEqual(attempts, ["0.1.5"]);
 });
 
-test("pembaruan otomatis tersimpan dan memasang versi baru saat aplikasi dibuka kembali", async () => {
-  const storage = new Map();
-  const attempts = [];
-  let checks = 0;
-  let releaseCheck;
-  const checkedVersion = new Promise((resolve) => { releaseCheck = resolve; });
-  function startSettings(enabled = true) {
-    const doc = createDocument(["settings"]);
-    doc.defaultView = { localStorage: {
-      getItem: (key) => storage.get(key),
-      setItem: (key, value) => storage.set(key, value),
-    } };
-    const root = doc.querySelector('[data-panel="settings"]');
-    const panel = mod.mount(root, { os: "macos", ipc: { async invoke(cmd, args) {
-      if (cmd === "settings_get") return rawSettings();
-      if (cmd === "app_update_info") return { version: "0.1.4", enabled };
-      if (cmd === "app_update_check") {
-        checks += 1;
-        return checkedVersion;
-      }
-      if (cmd === "app_update_install") attempts.push(args.version);
-    } } });
-    return { root, panel, toggle: root.querySelector('[id="settings-auto-update"]') };
-  }
-
-  const first = startSettings();
+test("macOS checks on launch even with a legacy auto-install preference", async () => {
+  const doc = createDocument(["settings"]);
+  doc.defaultView = { localStorage: { getItem: () => "true" } };
+  const root = doc.querySelector('[data-panel="settings"]');
+  const calls = [];
+  const panel = mod.mount(root, { os: "macos", ipc: { async invoke(cmd) {
+    calls.push(cmd);
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "1", enabled: true };
+    if (cmd === "app_update_check") return "2";
+  } } });
   await tick();
-  assert.equal(first.toggle.checked, false);
-  assert.equal(checks, 1, "cek versi dijalankan walau pemasangan otomatis mati");
-  first.toggle.checked = true;
-  first.toggle.dispatch("change");
-  first.panel.unmount();
-
-  const disabled = startSettings(false);
-  await tick();
-  assert.ok(disabled.toggle.hasAttribute("disabled"));
-  assert.equal(checks, 1);
-  disabled.panel.unmount();
-
-  const next = startSettings();
-  await tick();
-  assert.equal(next.toggle.checked, true);
-  assert.equal(checks, 2);
-  edit(next, "name", "Belum disimpan");
-  releaseCheck("0.1.5");
-  await tick();
-  assert.deepEqual(attempts, []);
-  assert.match(q(next, '[data-role="app-update-status"]').textContent, /Save your settings changes/);
-  next.panel.unmount();
-
-  const clean = startSettings();
-  await tick();
-  assert.deepEqual(attempts, ["0.1.5"]);
-  assert.match(q(clean, '[data-role="app-update-status"]').textContent, /Restarting/);
+  assert.ok(calls.includes("app_update_check"));
+  assert.ok(!calls.includes("app_update_install"));
+  assert.ok(root.querySelector('[id="settings-auto-update"]').parent.hidden);
+  panel.unmount();
 });
 
 test("progres unduhan ditampilkan dan pengaturan kembali dapat disunting jika pemasangan gagal", async () => {
@@ -202,7 +164,7 @@ test("simpan mengirim objek lengkap dengan perubahan", async () => {
       experimental: { drag_native: false, ble: true, wayland: true },
     },
   });
-  assert.deepEqual(m.notes, ["Settings saved"]);
+  assert.match(q(m, '[data-role="saved"]').textContent, /Settings saved/);
 });
 
 test("validasi: nama kosong, port tak sah, chord tak sah, tanpa invoke", async () => {
@@ -464,7 +426,7 @@ test("R-2: suntingan selama settings_set berjalan tidak hilang", async () => {
   await tick();
   assert.equal(field(m, "name").value, "Y");
   assert.equal(field(m, "autostart").checked, true);
-  assert.match(m.notes.at(-1), /still have unsaved changes/);
+  assert.match(q(m, '[data-role="saved"]').textContent, /still have unsaved changes/);
   q(m, '[data-action="save"]').click();
   await tick();
   assert.equal(m.sent[1].autostart, true);
@@ -665,7 +627,7 @@ test("snapshot lama selama Simpan tidak membuat pilihan baru dianggap tersimpan 
   await tick();
   // Sebelum snapshot B tiba: A tetap perubahan yang belum disimpan.
   assert.ok(!q(m, '[data-role="dirty-note"]').hidden);
-  assert.ok(m.notes.some((t) => /still have unsaved changes/.test(t)), m.notes.join(" | "));
+  assert.match(q(m, '[data-role="saved"]').textContent, /still have unsaved changes/);
 });
 
 // IPC palsu untuk skenario Simpan + pemasangan pembaruan; `hold.settings` menunda settings_set.
@@ -848,4 +810,40 @@ test("validasi gagal: kolom salah ber-aria-invalid, fokus ke kolom salah pertama
   assert.deepEqual(invalid(), []);
   assert.deepEqual(focused, ["name", "port", "chord_key"], "simpan yang lolos tidak memindahkan fokus");
   assert.equal(setCalls(m).length, 1);
+});
+
+test("saved revision, bind failure and retry preserve unsaved edits in both notice/reply orders", async () => {
+  for (const noticeFirst of [true, false]) {
+    let reply;
+    let retried = 0;
+    const m = await open({ctx: {os: "macos", ipc: { async invoke(cmd, args) {
+      if (cmd === "settings_get") return rawSettings();
+      if (cmd === "settings_set") return new Promise(resolve => { reply = resolve; });
+      if (cmd === "set_listening") { assert.deepEqual(args, {on: true}); retried++; }
+    }}}});
+    const old = rawSettings();
+    m.panel.update({...m.raw.state, settings: old, settings_rev: 2});
+    edit(m, "port", "25101");
+    q(m, '[data-action="save"]').click();
+    if (noticeFirst) m.panel.listenFailed("Port is busy");
+    reply({settings_rev: 3});
+    await tick();
+    if (!noticeFirst) m.panel.listenFailed("Port is busy");
+    m.panel.update({...m.raw.state, settings: {...old, port: 25101}, settings_rev: 3});
+    assert.match(q(m, '[data-role="saved"]').textContent, /revision 3/);
+    const status = q(m, '[data-role="listener"]');
+    const retry = q(m, '[data-action="retry-listener"]');
+    assert.match(status.textContent, /24832.*25101.*Port is busy/);
+    edit(m, "name", "Local draft");
+    retry.click();
+    assert.equal(retried, 0);
+    edit(m, "name", old.name);
+    retry.click();
+    await tick();
+    assert.equal(retried, 1);
+    m.panel.update({...m.raw.state, me: {...m.raw.state.me, port: 25101}, settings: {...old, port: 25101}, settings_rev: 3});
+    assert.equal(retry.hidden, true);
+    assert.equal(status.textContent, "Listening on port 25101.");
+    m.panel.unmount();
+  }
 });
