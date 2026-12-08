@@ -133,8 +133,13 @@ jobs:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
+      - name: Build two QA packages and run the installed updater
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: 1
+        run: ./desktop/packaging/tests/windows-runtime-update.ps1 -Scenario ${{ matrix.scenario }}
       - name: Test Windows process identity and suspended installer lifetime
-        if: matrix.scenario == 'success'
+        if: ${{ !cancelled() && matrix.scenario == 'success' }}
         shell: pwsh
         run: |
           $output = cargo test --release --locked -j1 --manifest-path desktop/Cargo.toml --features 'tauri/custom-protocol,windows-update-qa' windows_update::process::tests '--' '--test-threads=1'
@@ -142,8 +147,3 @@ jobs:
           if ($LASTEXITCODE -ne 0 -or -not ($output -match 'test result: ok\. 2 passed; 0 failed;')) {
             throw 'Expected both native process tests to pass.'
           }
-      - name: Build two QA packages and run the installed updater
-        shell: pwsh
-        env:
-          CARGO_BUILD_JOBS: 1
-        run: ./desktop/packaging/tests/windows-runtime-update.ps1 -Scenario ${{ matrix.scenario }}

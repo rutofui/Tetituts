@@ -26,7 +26,7 @@ use windows_sys::Win32::System::Threading::{
     CreateProcessW, DeleteProcThreadAttributeList, GetCurrentProcess, GetExitCodeProcess,
     GetProcessId, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
     QueryFullProcessImageNameW, ResumeThread, UpdateProcThreadAttribute, WaitForSingleObject,
-    CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, EXTENDED_STARTUPINFO_PRESENT, PROCESS_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_JOB_LIST,
     STARTUPINFOEXW,
 };
@@ -310,7 +310,7 @@ impl Installer {
                 null(),
                 null(),
                 0,
-                CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
                 null(),
                 null(),
                 &startup.StartupInfo,
@@ -366,8 +366,15 @@ mod tests {
 
     #[test]
     fn suspended_job_child_returns_its_exit_code_and_dies_if_abandoned() {
-        let cmd = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe");
-        let launch = || Installer::suspended(&cmd, OsStr::new("/D /C exit 37")).unwrap();
+        let shell = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+            .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        let launch = || {
+            Installer::suspended(
+                &shell,
+                OsStr::new(r#"-NoLogo -NoProfile -NonInteractive -Command "exit 37""#),
+            )
+            .unwrap()
+        };
         let child = launch();
         let id = child.identity().unwrap();
         assert!(!id.wait(Duration::from_millis(20)).unwrap());

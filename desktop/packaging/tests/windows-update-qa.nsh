@@ -65,4 +65,4 @@ Function TetitutsQaPause
     Pop $4
 FunctionEnd
 
-!include "${__FILEDIR__}/../windows-update.nsh"
+!include "${TAURIDIR}\packaging\windows-update.nsh"
