@@ -39,6 +39,7 @@ pub struct DevHooksEnv {
     pub source: Option<SourceKind>,
     pub script_path: Option<PathBuf>,
     pub latency_log: Option<PathBuf>,
+    pub playback_report: Option<PathBuf>,
 }
 
 fn parse_bool(name: &str, value: &str) -> Result<bool, String> {
@@ -122,6 +123,7 @@ impl DevHooksEnv {
                 }
                 "TETITUTS_SCRIPT_PATH" => hooks.script_path = Some(value.into()),
                 "TETITUTS_LATENCY_LOG" => hooks.latency_log = Some(value.into()),
+                "TETITUTS_PLAYBACK_REPORT" => hooks.playback_report = Some(value.into()),
                 _ => {}
             }
         }
@@ -130,6 +132,14 @@ impl DevHooksEnv {
         }
         if hooks.source == Some(SourceKind::Script) && hooks.script_path.is_none() {
             return Err("TETITUTS_SOURCE=script requires TETITUTS_SCRIPT_PATH".into());
+        }
+        if hooks.playback_report.is_some() && hooks.source != Some(SourceKind::Script) {
+            return Err("TETITUTS_PLAYBACK_REPORT requires TETITUTS_SOURCE=script".into());
+        }
+        if hooks.playback_report.is_some() && hooks.playback_report == hooks.latency_log {
+            return Err(
+                "Use separate paths for TETITUTS_PLAYBACK_REPORT and TETITUTS_LATENCY_LOG".into(),
+            );
         }
         Ok(hooks)
     }
@@ -198,6 +208,9 @@ impl DevHooksEnv {
         }
         if let Some(p) = &self.latency_log {
             put("TETITUTS_LATENCY_LOG", json!(p.to_string_lossy()));
+        }
+        if let Some(p) = &self.playback_report {
+            put("TETITUTS_PLAYBACK_REPORT", json!(p.to_string_lossy()));
         }
         map
     }
@@ -488,15 +501,18 @@ pub fn install(
     );
     adapters.source = Box::new(source);
     cfg.controller = true;
-    let mut report = hooks
-        .latency_log
-        .as_ref()
-        .map(|path| {
+    let report = match (&hooks.playback_report, &hooks.latency_log) {
+        (Some(path), _) => Some(File::create_new(path)),
+        (None, Some(path)) => {
             let mut name = path.as_os_str().to_owned();
             name.push(".playback.json");
-            File::create(name).map_err(|e| format!("Playback report: {:?}", e.kind()))
-        })
-        .transpose()?;
+            Some(File::create(name))
+        }
+        (None, None) => None,
+    };
+    let mut report = report
+        .transpose()
+        .map_err(|e| format!("Playback report: {:?}", e.kind()))?;
     let mut pending = Some(script);
     Ok(Some(Box::new(move |state: &AppState| {
         if state.focus.mode == FocusMode::Remote {
@@ -778,23 +794,42 @@ mod tests {
 
     #[test]
     fn script_source_makes_controller_and_plays_once_on_remote_focus() {
+        check_script_playback_report(true);
+    }
+
+    #[test]
+    fn script_source_reports_pacing_without_trace_logging() {
+        check_script_playback_report(false);
+    }
+
+    fn check_script_playback_report(trace: bool) {
         use std::sync::mpsc::sync_channel;
         use tetituts::ports::{CaptureMode, Captured};
 
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("s.txt");
-        let latency = dir.path().join("a.lat");
+        let (path_var, output, report_path) = if trace {
+            (
+                "TETITUTS_LATENCY_LOG",
+                dir.path().join("a.lat"),
+                dir.path().join("a.lat.playback.json"),
+            )
+        } else {
+            let report = dir.path().join("playback.json");
+            ("TETITUTS_PLAYBACK_REPORT", report.clone(), report)
+        };
         std::fs::write(&script, "motion 1 1\nwait-us 5000\nmotion -1 -1\n").unwrap();
         let hooks = parse(&[
             ("TETITUTS_SOURCE", "script"),
             ("TETITUTS_SCRIPT_PATH", script.to_str().unwrap()),
-            ("TETITUTS_LATENCY_LOG", latency.to_str().unwrap()),
+            (path_var, output.to_str().unwrap()),
         ])
         .unwrap();
         let mut adapters = testkit_adapters();
         let mut cfg = cfg();
         let mut hook = install(&hooks, &mut adapters, &mut cfg).unwrap().unwrap();
         assert!(cfg.controller);
+        assert_eq!(cfg.hooks.latency_log.is_some(), trace);
         let (tx, rx) = sync_channel(4);
         let ctl = adapters.source.start(tx).unwrap();
         let mut state: AppState = serde_json::from_str(FIXTURES[0].1).unwrap();
@@ -809,7 +844,6 @@ mod tests {
             assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
                 Captured::Input { input: Input::Motion { dx: x, .. }, .. } if x == dx));
         }
-        let report_path = dir.path().join("a.lat.playback.json");
         let deadline = Instant::now() + Duration::from_secs(2);
         let report: Value = loop {
             if let Ok(report) = serde_json::from_slice(&std::fs::read(&report_path).unwrap()) {
@@ -820,7 +854,9 @@ mod tests {
         };
         assert_eq!(report["scheduled"], 2);
         assert_eq!(report["admitted"], 2);
+        assert_eq!(report["status"], "complete");
         assert_eq!(report["paced_intervals"], 1);
+        assert!(report["jitter_max_ns"].is_u64());
         assert_eq!(report["backlog"], 0);
         assert!(rx.try_recv().is_err());
         let bad = parse(&[
