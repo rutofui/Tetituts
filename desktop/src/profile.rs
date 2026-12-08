@@ -1,6 +1,6 @@
 //! Profil aplikasi: `--profile <nama>` dan `--port <n>`.
 //!
-//! Semua fungsi di sini murni (tanpa I/O, tanpa env). Profil bawaan (tanpa
+//! Profil bawaan (tanpa
 //! `--profile`) tidak mengubah apa pun: nama perangkat, direktori, dan akun
 //! keyring sama dengan perilaku lama (`peer.rs`). Pemakaian nyata oleh WS-40.
 //!
@@ -11,7 +11,46 @@
 //! bukan `default` (tanpa memandang huruf besar/kecil; dicadangkan untuk profil bawaan).
 //! Catatan: APFS bawaan tidak peka huruf, jadi `Uji` dan `uji` berbagi direktori.
 
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// The file stays in place. The OS releases ownership when this handle closes.
+pub struct ProfileLock {
+    _file: File,
+}
+
+impl ProfileLock {
+    pub fn acquire(directory: &Path, wait: Duration) -> io::Result<Self> {
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        dirs.create(directory)?;
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(directory.join("profile.lock"))?;
+        let deadline = Instant::now() + wait;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self { _file: file }),
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(io::ErrorKind::WouldBlock,
+                            "This Tetituts profile is already open. Quit the other Tetituts instance and try again."));
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+                }
+            }
+        }
+    }
+}
 
 pub const DEFAULT_PORT: u16 = 24832;
 pub const MAX_NAME_LEN: usize = 32;
@@ -172,6 +211,44 @@ mod tests {
 
     fn args(list: &[&str]) -> Result<Profile, String> {
         parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn profile_lock_excludes_other_processes_and_releases_after_crash() {
+        const CHILD_DIR: &str = "TETITUTS_TEST_PROFILE_LOCK_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = Path::new(&dir);
+            let _held = ProfileLock::acquire(dir, Duration::ZERO).unwrap();
+            fs::write(dir.join("ready"), []).unwrap();
+            // The parent kills this process without running destructors.
+            std::thread::sleep(Duration::from_secs(15));
+            panic!("lock test parent did not finish");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let profile_dir = args(&["--profile=Uji"]).unwrap().subdir(temp.path());
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "profile::tests::profile_lock_excludes_other_processes_and_releases_after_crash",
+                "--test-threads=1",
+            ])
+            .env(CHILD_DIR, &profile_dir)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !profile_dir.join("ready").exists() {
+            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alias = args(&["--profile=uji"]).unwrap().subdir(temp.path());
+        assert!(
+            matches!(ProfileLock::acquire(&alias, Duration::from_millis(50)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let _other = ProfileLock::acquire(&temp.path().join("other"), Duration::ZERO).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _next = ProfileLock::acquire(&alias, Duration::ZERO).unwrap();
     }
 
     #[test]

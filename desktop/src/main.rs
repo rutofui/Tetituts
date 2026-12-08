@@ -244,10 +244,16 @@ fn main() {
     };
     let builder = register(tauri::Builder::default())
         .setup(move |app| {
+            let directory = profile.subdir(&app.path().app_config_dir()?);
+            match profile::ProfileLock::acquire(&directory, std::time::Duration::from_secs(2)) {
+                Ok(lock) => app.manage(lock),
+                Err(e) => {
+                    fail_start(app.handle(), &e.to_string());
+                    return Ok(());
+                }
+            };
             #[cfg(feature = "dev-hooks")]
             {
-                let base = app.path().app_config_dir()?;
-                let directory = profile.subdir(&base);
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
                 eprintln!("Tetituts: test hooks enabled, marker {}", marker.display());
             }
