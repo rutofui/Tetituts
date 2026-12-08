@@ -14,11 +14,26 @@ class PushPolicy < Minitest::Test
     jobs = workflow.fetch("jobs")
     assert_equal %w[prepare build], jobs.keys
     build = jobs.fetch("build")
-    assert_equal %w[universal-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu], build.dig("strategy","matrix","include").map { |r| r["target"] }
+    prepare = jobs.fetch("prepare")
+    assert_includes prepare.fetch("if"), "(github.event_name == 'workflow_dispatch' && inputs.linux_smoke_only)"
+    version = prepare.fetch("steps").find { |step| step["id"] == "version" }
+    assert_equal "${{ fromJSON(needs.prepare.outputs.targets) }}", build.dig("strategy","matrix","include")
+    {"false" => %w[universal-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu],
+     "true" => %w[x86_64-unknown-linux-gnu]}.each do |linux_only, targets|
+      Dir.mktmpdir do |dir|
+        output = File.join(dir, "output")
+        env = version.fetch("env").merge("GITHUB_OUTPUT"=>output, "GITHUB_RUN_NUMBER"=>"1", "LINUX_ONLY"=>linux_only)
+        out, status = Open3.capture2e(env, "bash", "-ec", version.fetch("run"), chdir: File.expand_path("../../..", __dir__))
+        assert status.success?, out
+        matrix = File.readlines(output).find { |line| line.start_with?("targets=") }.delete_prefix("targets=")
+        assert_equal targets, JSON.parse(matrix).map { |r| r.fetch("target") }
+      end
+    end
     steps = build.fetch("steps")
-    %w[Configure\ packages Build\ test\ packages Upload\ test\ packages\ to\ Actions].each do |name|
+    %w[Configure\ packages Build\ test\ packages].each do |name|
       refute steps.find { |step| step.fetch("name", "") == name }.fetch("if", false)
     end
+    assert_equal "${{ !inputs.linux_smoke_only }}", steps.find { |step| step["name"] == "Upload test packages to Actions" }.fetch("if")
     config = steps.find { |s| s["name"] == "Configure packages" }.fetch("run")
     apple = %w[APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID].to_h { |k| [k, "fake"] }
     updater = %w[TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD TAURI_UPDATER_PUBLIC_KEY PUBLIC_KEY].to_h { |k| [k, "fake"] }

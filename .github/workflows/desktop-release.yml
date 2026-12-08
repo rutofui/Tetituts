@@ -12,6 +12,11 @@ on:
       - '!desktop/**/*.md'
       - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
+    inputs:
+      linux_smoke_only:
+        description: Test the Linux packages on this ref without uploading them
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,22 +31,35 @@ defaults:
 
 jobs:
   prepare:
-    if: github.repository == 'rutofui/Tetituts' && github.ref == 'refs/heads/main' && !github.event.repository.private
+    if: github.repository == 'rutofui/Tetituts' && !github.event.repository.private && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.linux_smoke_only))
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.version }}
+      targets: ${{ steps.version.outputs.targets }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - id: version
+        env:
+          LINUX_ONLY: ${{ inputs.linux_smoke_only }}
+          TARGETS: |
+            [
+              {"os":"macos-latest", "target":"universal-apple-darwin", "rust_targets":"aarch64-apple-darwin,x86_64-apple-darwin", "bundles":"app,dmg"},
+              {"os":"windows-latest", "target":"x86_64-pc-windows-msvc", "rust_targets":"x86_64-pc-windows-msvc", "bundles":"nsis"},
+              {"os":"ubuntu-22.04", "target":"x86_64-unknown-linux-gnu", "rust_targets":"x86_64-unknown-linux-gnu", "bundles":"appimage,deb"}
+            ]
         run: |
           python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
-          import os, tomllib
+          import json, os, tomllib
           with open("desktop/Cargo.toml", "rb") as manifest:
               major, minor, patch = map(int, tomllib.load(manifest)["package"]["version"].split("."))
           patch += int(os.environ["GITHUB_RUN_NUMBER"])
           if not all(0 <= n <= 65535 for n in (major, minor, patch)):
               raise SystemExit("Version exceeds Windows range")
           print(f"version={major}.{minor}.{patch}")
+          targets = json.loads(os.environ["TARGETS"])
+          if os.environ["LINUX_ONLY"] == "true":
+              targets = [t for t in targets if t["target"] == "x86_64-unknown-linux-gnu"]
+          print("targets=" + json.dumps(targets))
           PYTHON
 
   build:
@@ -51,19 +69,7 @@ jobs:
     timeout-minutes: 90
     strategy:
       matrix:
-        include:
-          - os: macos-latest
-            target: universal-apple-darwin
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: app,dmg
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            rust_targets: x86_64-pc-windows-msvc
-            bundles: nsis
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            rust_targets: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -82,7 +88,7 @@ jobs:
             build-essential pkg-config libssl-dev libdbus-1-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
             libgtk-3-dev libx11-dev libxtst-dev libxi-dev libfuse2 patchelf xdg-utils \
-            desktop-file-utils file
+            desktop-file-utils file xvfb xauth xdotool gnome-keyring
 
       - name: Configure packages
         env:
@@ -120,6 +126,12 @@ jobs:
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
 
+      - name: Launch the Linux Debian package and extracted AppImage
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: dbus-run-session -- xvfb-run -a bash desktop/packaging/tests/test-linux-packages.sh "desktop/target/x86_64-unknown-linux-gnu/release/bundle" "$VERSION"
+
       - name: Record test package SHA-256 hashes
         env:
           TARGET: ${{ matrix.target }}
@@ -146,6 +158,7 @@ jobs:
           PYTHON
 
       - name: Upload test packages to Actions
+        if: ${{ !inputs.linux_smoke_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Tetituts-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
