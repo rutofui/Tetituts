@@ -446,8 +446,8 @@ mod unix {
     use rustix::{
         fd::OwnedFd,
         fs::{
-            fstat, mkdirat, openat, renameat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode,
-            OFlags, RenameFlags, Stat, CWD,
+            fstat, mkdirat, openat, renameat_with, statat, unlinkat, AtFlags, Dir, Mode, OFlags,
+            RenameFlags, Stat, CWD,
         },
         io::Errno,
         process::geteuid,
@@ -529,6 +529,29 @@ mod unix {
         cleaned: bool,
     }
 
+    fn rename_exclusively(
+        from: &OwnedFd,
+        name: &str,
+        to: &OwnedFd,
+        target: &str,
+    ) -> rustix::io::Result<()> {
+        renameat_with(from, name, to, target, RenameFlags::NOREPLACE)
+    }
+
+    fn rename_error(error: Errno) -> io::Error {
+        if matches!(error, Errno::INVAL | Errno::NOSYS)
+            || error == Errno::NOTSUP
+            || error == Errno::OPNOTSUPP
+        {
+            io::Error::new(
+                ErrorKind::Unsupported,
+                "This volume does not support saving a transfer without replacing existing files.",
+            )
+        } else {
+            error.into()
+        }
+    }
+
     impl Stage {
         fn identity(&self) -> io::Result<super::StageIdentity> {
             Ok(super::StageIdentity {
@@ -593,13 +616,13 @@ mod unix {
                 Ok(_) | Err(Errno::NOENT) => {}
                 Err(error) => return Err(error.into()),
             }
-            renameat_with(
+            rename_exclusively(
                 &self.destination,
                 self.name.as_str(),
                 &self.destination,
                 name,
-                RenameFlags::NOREPLACE,
-            )?;
+            )
+            .map_err(rename_error)?;
             self.published = true;
             Ok(())
         }
@@ -952,13 +975,23 @@ mod unix {
         /// `authorize` dipanggil sebelum tiap rename/hapus; `Err` menghentikan
         /// panggilan (yang sudah terbit tetap terbit dan tercatat di `outcomes`).
         /// `Conflict` (nama terpakai atau nama cadangan `.tetituts-`) bukan status
-        /// akhir: entri tetap di staging. Galat I/O lain = `Failed` (pohon staging
+        /// akhir: entri tetap di staging. Volume tanpa rename eksklusif mengembalikan
+        /// `Unsupported`, dan entri tetap pending. Galat I/O lain = `Failed` (pohon staging
         /// entri dihapus). Setelah semua entri berstatus akhir staging dihapus.
         /// Kembalian: hasil entri yang disentuh panggilan ini, urut manifest.
         pub fn publish_entries(
             &mut self,
             actions: &[(u32, PublishAction)],
+            authorize: impl FnMut() -> io::Result<()>,
+        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
+            self.publish_entries_with(actions, authorize, rename_exclusively)
+        }
+
+        pub(super) fn publish_entries_with(
+            &mut self,
+            actions: &[(u32, PublishAction)],
             mut authorize: impl FnMut() -> io::Result<()>,
+            rename: impl Fn(&OwnedFd, &str, &OwnedFd, &str) -> rustix::io::Result<()>,
         ) -> io::Result<Vec<(u32, PublishOutcome)>> {
             if self.failed || self.stage.published || self.active.is_some() {
                 return Err(input("transfer is not ready to publish"));
@@ -1010,41 +1043,24 @@ mod unix {
                             PublishOutcome::Conflict
                         } else {
                             authorize()?;
-                            match renameat_with(
+                            match rename(
                                 &self.stage.directory,
-                                name.as_str(),
+                                name,
                                 &self.stage.destination,
                                 target,
-                                RenameFlags::NOREPLACE,
-                            ) {
+                            )
+                            .map_err(rename_error)
+                            {
                                 Ok(()) => PublishOutcome::Published { renamed },
-                                Err(Errno::EXIST | Errno::NOTEMPTY) => PublishOutcome::Conflict,
-                                // Volume tanpa rename eksklusif (NFS, sshfs, share jaringan):
-                                // jangan buang data yang sudah terverifikasi; periksa nama lalu
-                                // pindahkan biasa.
                                 Err(e)
-                                    if e == Errno::INVAL
-                                        || e == Errno::NOTSUP
-                                        || e == Errno::OPNOTSUPP =>
+                                    if e.kind() == ErrorKind::AlreadyExists
+                                        || e.kind() == ErrorKind::DirectoryNotEmpty =>
                                 {
-                                    match statat(
-                                        &self.stage.destination,
-                                        target,
-                                        AtFlags::SYMLINK_NOFOLLOW,
-                                    ) {
-                                        Ok(_) => PublishOutcome::Conflict,
-                                        Err(Errno::NOENT) => match renameat(
-                                            &self.stage.directory,
-                                            name.as_str(),
-                                            &self.stage.destination,
-                                            target,
-                                        ) {
-                                            Ok(()) => PublishOutcome::Published { renamed },
-                                            Err(_) => PublishOutcome::Conflict,
-                                        },
-                                        Err(_) => PublishOutcome::Conflict,
-                                    }
+                                    PublishOutcome::Conflict
                                 }
+                                // No atomic no-replace move is available on this volume.
+                                // Keep this verified entry pending for its owner's cleanup or retry.
+                                Err(e) if e.kind() == ErrorKind::Unsupported => return Err(e),
                                 Err(_) => {
                                     let _ = remove_entry(&self.stage.directory, name);
                                     PublishOutcome::Failed
@@ -2314,6 +2330,35 @@ mod tests {
         }
         assert_eq!(receiver.position(), None);
         assert!(receiver.is_complete());
+    }
+
+    #[test]
+    fn unsupported_exclusive_rename_preserves_staged_payload_and_destination() {
+        use rustix::io::Errno;
+        let (_tmp, dir) = destination();
+        let offer = manifest(&[("payload", EntryKind::File, 3)]);
+        let mut receiver = Receiver::begin(&dir, offer, vec![hash(b"new")], 3).unwrap();
+        feed(&mut receiver, &[b"new"]);
+        let stage = dir.join(&names(&dir)[0]);
+        fs::write(dir.join("sentinel"), b"original").unwrap();
+
+        // Exercise both an absent target and a rename to an existing user file.
+        for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
+            for actions in [vec![], vec![(0, PublishAction::Rename("sentinel".into()))]] {
+                let err = receiver
+                    .publish_entries_with(&actions, ok, |_, _, _, _| Err(errno))
+                    .unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::Unsupported);
+                assert_eq!(fs::read(stage.join("payload")).unwrap(), b"new");
+                assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"original");
+                assert!(!dir.join("payload").exists());
+                assert_eq!(receiver.pending(), [0]);
+                assert!(receiver.outcomes().is_empty());
+            }
+        }
+        receiver.publish_entries(&[], ok).unwrap();
+        assert_eq!(fs::read(dir.join("payload")).unwrap(), b"new");
+        assert_no_staging(&dir);
     }
 
     #[test]

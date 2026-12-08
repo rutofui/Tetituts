@@ -23,6 +23,7 @@ const WHY = {
   no_space: "insufficient disk space",
   invalid_manifest: "the file list is invalid",
   unsupported: "the target device does not support this transfer",
+  unsafe_volume: "the destination volume cannot safely save the files",
   bad_resume: "the transfer could not resume",
   io: "an error occurred while reading or writing files",
 };

@@ -391,7 +391,7 @@ fn sweep_batch(dir: &Path, batch: &Path) -> io::Result<usize> {
 
 /// Kode `why` yang dipetakan tabel WHY `desktop/ui/panels/transfer.js`. Kode baru
 /// WAJIB lewat TIKET (tambahkan di tabel UI lalu di sini).
-pub(crate) const WHY_CODES: [&str; 23] = [
+pub(crate) const WHY_CODES: [&str; 24] = [
     "relay_broken",
     "peer_gone",
     "peer_cancelled",
@@ -413,6 +413,7 @@ pub(crate) const WHY_CODES: [&str; 23] = [
     "no_space",
     "invalid_manifest",
     "unsupported",
+    "unsafe_volume",
     "bad_resume",
     "io",
 ];
@@ -2708,12 +2709,27 @@ impl XferPart {
                         };
                         self.run(cx, eff);
                     }
-                    Err(_) => {
+                    Err(e) => {
                         self.ev("publish_err");
-                        if self.meta[&offer].purpose == Purpose::Clipboard {
+                        let clipboard = self.meta[&offer].purpose == Purpose::Clipboard;
+                        if clipboard {
                             self.bridges.push(Bridge::Failed { from: peer, offer });
                         }
-                        let eff = self.mgr.publish_failed(now, offer, "io".into());
+                        let why = if e.kind() == io::ErrorKind::Unsupported {
+                            let message = if clipboard {
+                                "The clipboard cache cannot safely save these files. Try sending them from Files instead."
+                            } else {
+                                "This volume cannot safely save the transfer. Choose a different receive folder and send the files again."
+                            };
+                            cx.emit(EngineEvent::Notice {
+                                code: "files_publish_unsupported",
+                                message: message.into(),
+                            });
+                            "unsafe_volume"
+                        } else {
+                            "io"
+                        };
+                        let eff = self.mgr.publish_failed(now, offer, why.into());
                         self.run(cx, eff);
                     }
                 }
