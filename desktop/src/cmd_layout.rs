@@ -5,6 +5,8 @@
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `doc`: `LayoutDoc`; `req`: `u64` (penghitung, angka JSON).
+//! - `base`: dokumen lengkap saat edit dimulai. Editor menyertakannya agar mendapat
+//!   `layout_conflict` bila basis berubah. Pemanggil lama tanpa basis tetap didukung.
 //! - Hasil: `Reply::Layout` -> `{ doc, detected, routes, conflicts }` (`layout_get`) /
 //!   `{ doc, routes, conflicts }` (`layout_apply`); `layout_preview` -> `()`, hasilnya lewat event.
 
@@ -42,8 +44,16 @@ pub fn layout_preview(
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn layout_apply(rt: tauri::State<'_, Rt>, doc: LayoutDoc) -> Result<Value, EngineError> {
-    match rt.call(EngineCommand::ApplyLayout(doc))? {
+pub fn layout_apply(
+    rt: tauri::State<'_, Rt>,
+    doc: LayoutDoc,
+    base: Option<LayoutDoc>,
+) -> Result<Value, EngineError> {
+    let command = match base {
+        Some(base) => EngineCommand::ApplyLayoutIfCurrent { base, doc },
+        None => EngineCommand::ApplyLayout(doc),
+    };
+    match rt.call(command)? {
         Reply::Layout {
             doc,
             routes,
@@ -90,11 +100,24 @@ mod tests {
     fn layout_apply_has_three_keys_and_forwards_doc() {
         let h = Harness::with_reply(|_| Ok(layout_reply()));
         let doc = LayoutDoc::default();
-        let v = layout_apply(h.rt(), doc.clone()).unwrap();
+        let v = layout_apply(h.rt(), doc.clone(), None).unwrap();
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["conflicts", "doc", "routes"]);
         assert_eq!(h.sent(), vec![EngineCommand::ApplyLayout(doc)]);
+    }
+
+    #[test]
+    fn layout_apply_forwards_editor_base_and_conflict_reason() {
+        let h = Harness::with_reply(|_| Err(EngineError::new("layout_conflict", "Changed")));
+        let doc = LayoutDoc::default();
+        let base = LayoutDoc::empty();
+        let result = layout_apply(h.rt(), doc.clone(), Some(base.clone()));
+        assert_eq!(result.unwrap_err().code, "layout_conflict");
+        assert_eq!(
+            h.sent(),
+            vec![EngineCommand::ApplyLayoutIfCurrent { base, doc }]
+        );
     }
 
     #[test]
@@ -111,7 +134,9 @@ mod tests {
         // Done bukan Layout
         assert_eq!(layout_get(h.rt()).unwrap_err().code, "belum_tersedia");
         assert_eq!(
-            layout_apply(h.rt(), LayoutDoc::default()).unwrap_err().code,
+            layout_apply(h.rt(), LayoutDoc::default(), None)
+                .unwrap_err()
+                .code,
             "belum_tersedia"
         );
     }

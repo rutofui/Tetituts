@@ -1450,6 +1450,15 @@ impl Engine {
             Cmd::GetLayout => self.cmd_get_layout(),
             Cmd::PreviewLayout { req, doc } => self.cmd_preview_layout(req, doc),
             Cmd::ApplyLayout(doc) => self.cmd_apply_layout(doc),
+            Cmd::ApplyLayoutIfCurrent { base, doc } => {
+                if base != self.core.layout {
+                    return Err(engine_err(
+                        "layout_conflict",
+                        "The layout changed while you were editing. Review the latest layout before applying your draft.",
+                    ));
+                }
+                self.cmd_apply_layout(doc)
+            }
             Cmd::Identify => self.cmd_identify(),
             Cmd::Focus(target) => self.cmd_focus(target),
             Cmd::TakeOver => self.cmd_take_over(),

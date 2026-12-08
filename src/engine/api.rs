@@ -505,6 +505,8 @@ pub enum EngineCommand {
         doc: LayoutDoc,
     },
     ApplyLayout(LayoutDoc),
+    /// Commit an editor draft only if the complete document it started from is still current.
+    ApplyLayoutIfCurrent { base: LayoutDoc, doc: LayoutDoc },
     Identify,
     Focus(FocusTarget),
     TakeOver,

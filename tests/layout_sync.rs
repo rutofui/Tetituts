@@ -148,6 +148,9 @@ fn manual_apply_layout_syncs_bidirectionally() {
         ],
         ..LayoutDoc::empty()
     };
+    let Reply::Layout { doc: edit_base, .. } = b.call_ok(Cmd::GetLayout) else {
+        panic!("expected layout");
+    };
     a.call_ok(Cmd::ApplyLayout(doc_left));
 
     assert!(
@@ -196,7 +199,29 @@ fn manual_apply_layout_syncs_bidirectionally() {
         ],
         ..LayoutDoc::empty()
     };
-    b.call_ok(Cmd::ApplyLayout(doc_above));
+    let Reply::Layout { doc: latest, .. } = b.call_ok(Cmd::GetLayout) else {
+        panic!("expected layout");
+    };
+    let mut same_revision = latest.clone();
+    same_revision.devices[0].x += 1;
+    let mut legacy = latest.clone();
+    legacy.sync = None;
+    let source_before = a.store.persisted().layout;
+    for base in [edit_base, same_revision, legacy] {
+        let error = b
+            .call(Cmd::ApplyLayoutIfCurrent {
+                base,
+                doc: doc_above.clone(),
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "layout_conflict");
+        assert_eq!(b.store.persisted().layout.as_ref(), Some(&latest));
+    }
+    assert!(never(QUIET, || a.store.persisted().layout != source_before));
+    b.call_ok(Cmd::ApplyLayoutIfCurrent {
+        base: latest,
+        doc: doc_above,
+    });
 
     assert!(
         poll_until(WAIT, || {
@@ -215,6 +240,53 @@ fn manual_apply_layout_syncs_bidirectionally() {
         }),
         "ApplyLayout dari B harus tersinkron balik ke A"
     );
+}
+
+#[test]
+fn offline_editor_commits_converge_after_reconnect() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+    assert!(poll_until(WAIT, || {
+        let ca = canonical(&a);
+        ca.devs.len() == 2 && ca.devs == canonical(&b).devs
+    }));
+    for (p, other) in [(&a, &b), (&b, &a)] {
+        p.call_ok(Cmd::SetPeerOptions {
+            peer: other.id,
+            auto_connect: false,
+            swap_ctrl_cmd: false,
+        });
+    }
+    a.call_ok(Cmd::Disconnect { peer: b.id });
+    for (p, position) in [(&a, -1920), (&b, 3840)] {
+        p.expect_state("offline", |s| s.peers.iter().all(|peer| !peer.online));
+        let Reply::Layout { doc: base, .. } = p.call_ok(Cmd::GetLayout) else {
+            panic!("expected layout");
+        };
+        let mut doc = base.clone();
+        doc.devices
+            .iter_mut()
+            .find(|d| d.device != DeviceRef::SelfDevice)
+            .unwrap()
+            .x = position;
+        p.call_ok(Cmd::ApplyLayoutIfCurrent { base, doc });
+    }
+    let choices = [canonical(&a), canonical(&b)];
+    assert_ne!(choices[0].devs, choices[1].devs);
+    a.call_ok(Cmd::Connect { peer: b.id });
+    b.call_ok(Cmd::Connect { peer: a.id });
+    wait_session(&a, &b);
+    assert!(poll_until(WAIT, || {
+        let ca = canonical(&a);
+        let cb = canonical(&b);
+        ca.devs == cb.devs
+            && ca.sync == cb.sync
+            && choices
+                .iter()
+                .any(|c| c.devs == ca.devs && c.sync == ca.sync)
+    }));
 }
 
 #[test]
