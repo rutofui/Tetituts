@@ -7,6 +7,7 @@ The GF gates require tests across physical devices. Each gate has a runbook. All
 | Gate | Runbook | Scope | Minimum equipment |
 |---|---|---|---|
 | GF-MAC2 | [GF-MAC2.md](GF-MAC2.md) | Mac ↔ Mac control, screen edges, pointer movement across the full chain, clipboard, files, Broadcast to a subset, sleep, lock, multiple monitors, and mixed Retina configurations | 2 Macs, a third device running any OS for Broadcast to a subset, and a second display for the multi-monitor test |
+| GF-POINTER | [GF-POINTER.md](GF-POINTER.md) | Shared pointer, both directions, mixed DPI, full and partial mesh, return and release | Mac and Windows x64, plus a third eligible Mac or Windows device for mesh tests |
 | GF-WIN | [GF-WIN.md](GF-WIN.md) | Windows as controller and target, capture, SendInput, mixed DPI, UIPI, clipboard text and files, and file reception | 1 Windows PC, a companion device, and a third device for Broadcast to a subset |
 | GF-X11 | [GF-X11.md](GF-X11.md) | Linux X11 in both roles, including clipboard text and files | 1 Linux PC running X11, a companion device, and a third device for Broadcast to a subset |
 | GF-WL | [GF-WL.md](GF-WL.md) | Test Linux Wayland on GNOME and KDE separately in both roles, with clipboard support according to each compositor's capabilities | 1 Linux PC with both sessions, a companion device, and a third device for Broadcast to a subset |
@@ -99,3 +100,11 @@ The building plan's compatibility criterion requires a pass in all nine rows for
 3. For each cell or row that has passed every applicable gate, set **Gate status** to `validation-passed <ID> <YYYY-MM-DD>` and add the results sheet path in **Evidence**. Update `docs/matriks-kemampuan.md` and `desktop/support-matrix.json` in the same commit. Write the new value to `gate_status` in JSON and preserve `code_status`. The UI uses the JSON to label unverified features.
 4. For failed steps, record the details on the results sheet. Keep the cell at `pending-validation` and record “GF-xx failed <date>” plus the results sheet in **Evidence**.
 5. Update the directional pairs table using the OS runbook results.
+
+For each physical run, identify the build version, full source SHA and SHA-256 of each installed artifact. Record OS/version, architecture, native adapter, direction, actual route (including direct or relay), operating mode, topology, step ID, expected and observed result, unit, official item status and sanitized attachment. Use synthetic input and omit account names, addresses and real keystrokes.
+
+Before promotion, compare each sheet with the cell and the packaging receipt. Match the full source SHA and each installed artifact hash, OS/version and native adapter, source and target roles, actual route and mode. Verify all required step IDs, measurements, sanitized attachments and latest passing date. Missing or mismatched evidence leaves the cell pending.
+
+For exploratory build A, save one sheet per gate at `docs/gerbang/hasil/<40-lowercase-hex-source-SHA>/GF-<gate>.md`. One sheet can contain multiple directions, routes and attempts. Each passing Table A row stores the two paths relative to `docs/` in its JSON `evidence` array and links to both sheets in Markdown. Use `validation-passed <functional>+<route> <YYYY-MM-DD>` with the latest passing date. Keep a failed row pending and link its recorded failure. W3 reconciles the matrix and documentation after W8 supplies results.
+
+After freezing candidate B, record its reruns and receipts as separate QA artifacts keyed to B and its exact package hashes. Record the diagnostic binary hash separately for any measurement requiring hooks. A failed rerun holds promotion.
