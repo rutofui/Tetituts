@@ -1867,12 +1867,27 @@ fn settings_rev_naik_hanya_saat_pengaturan_berubah() {
 fn busy_listener_commits_sharing_policy_and_retries_the_saved_port() {
     let r = Rig::new();
     update_settings(&r.b, |s| s.auto_accept_files = true);
-    let previous = r.b.expect_state("auto accept on", |s| s.settings.auto_accept_files);
+    let previous =
+        r.b.expect_state("auto accept on", |s| s.settings.auto_accept_files);
     let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let mut want = previous.settings;
+    let mut want = previous.settings.clone();
     want.port = busy.local_addr().unwrap().port();
+    want.name = "Renamed receiver".into();
+    want.receive_dir = r.scratch.path().join("received");
+    fs::create_dir(&want.receive_dir).unwrap();
     want.auto_accept_files = false;
     want.clipboard_paused = true;
+    let disk_before = r.b.store.persisted().settings;
+    let mut invalid = want.clone();
+    invalid.name.clear();
+    r.b.store.fail_next_settings_save();
+    assert!(r.b.call(Cmd::UpdateSettings(invalid)).is_err());
+    assert!(r.b.call(Cmd::UpdateSettings(want.clone())).is_err());
+    assert_eq!(r.b.store.persisted().settings, disk_before);
+    r.a.clipboard.external_set_text("before commit");
+    r.a.call_ok(Cmd::ClipboardSend { peer: r.b.id });
+    wait_clip(&r.b, text("before commit"));
+    assert_eq!(r.b.state().settings, previous.settings);
     let Reply::Settings { settings_rev } = r.b.call_ok(Cmd::UpdateSettings(want.clone())) else {
         panic!("expected committed settings revision")
     };
@@ -1882,16 +1897,35 @@ fn busy_listener_commits_sharing_policy_and_retries_the_saved_port() {
         s.settings_rev == settings_rev && s.clipboard.paused
     });
     assert_eq!(state.me.port, previous.me.port);
-    assert!(r.b.wait_event(|e| match e {
-        EngineEvent::Notice { code: "listen_gagal", message } => Some(message.clone()),
-        _ => None,
-    }, QUIET).unwrap().contains("retry"));
+    assert_eq!(state.settings, want);
+    assert!(r
+        .b
+        .wait_event(
+            |e| match e {
+                EngineEvent::Notice {
+                    code: "listen_gagal",
+                    message,
+                } => Some(message.clone()),
+                _ => None,
+            },
+            QUIET
+        )
+        .unwrap()
+        .contains("retry"));
     let file = write_file(r.scratch.path(), "approval.txt", 100, 4);
     let offer = send(&r.a, r.b.id, &[file]);
     wait_transfer(&r.b, offer, "approval required", offered);
-    answer(&r.b, offer, false);
+    answer(&r.b, offer, true);
+    wait_done(&r.b, offer);
+    assert!(want.receive_dir.join("approval.txt").is_file());
+    r.a.clipboard.external_set_text("private copy");
+    r.focus(&r.b);
+    assert!(never(QUIET, || r.b.clipboard.content() == text("private copy")));
     drop(busy);
     r.b.call_ok(Cmd::SetListening(true));
-    let state = r.b.expect_state("retry bound saved port", |s| s.me.port == want.port);
+    let state =
+        r.b.expect_state("retry bound saved port", |s| s.me.port == want.port);
     assert_eq!(state.settings_rev, settings_rev);
+    r.b.call_ok(Cmd::SetListening(true));
+    assert_eq!(r.b.state().settings_rev, settings_rev);
 }
