@@ -522,6 +522,7 @@ pub enum EngineCommand {
     /// Commit an editor draft only if the complete document it started from is still current.
     ApplyLayoutIfCurrent {
         base: LayoutDoc,
+        base_detected: Option<Vec<DetectedMonitors>>,
         doc: LayoutDoc,
     },
     Identify,

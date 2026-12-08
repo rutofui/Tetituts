@@ -211,6 +211,7 @@ fn manual_apply_layout_syncs_bidirectionally() {
         let error = b
             .call(Cmd::ApplyLayoutIfCurrent {
                 base,
+                base_detected: None,
                 doc: doc_above.clone(),
             })
             .unwrap_err();
@@ -220,6 +221,7 @@ fn manual_apply_layout_syncs_bidirectionally() {
     assert!(never(QUIET, || a.store.persisted().layout != source_before));
     b.call_ok(Cmd::ApplyLayoutIfCurrent {
         base: latest,
+        base_detected: None,
         doc: doc_above,
     });
 
@@ -243,6 +245,42 @@ fn manual_apply_layout_syncs_bidirectionally() {
 }
 
 #[test]
+fn changing_only_detected_monitors_conflicts_with_an_open_editor() {
+    // No peers or placed devices: a monitor hotplug updates detection without
+    // changing the legacy layout document or its sync metadata.
+    let p = TestPeer::new("solo");
+    let Reply::Layout {
+        doc: base,
+        detected,
+        ..
+    } = p.call_ok(Cmd::GetLayout)
+    else {
+        panic!("expected layout");
+    };
+    let writes = p.store.save_layout_calls();
+    p.monitors
+        .set(vec![monitor("replacement", 0, 0, 2560, 1440, true)]);
+    let state = p.expect_state("detected monitor changed", |s| {
+        s.layout.detected != detected
+    });
+    assert_eq!(state.layout.doc, base);
+    let err = p
+        .call(Cmd::ApplyLayoutIfCurrent {
+            base: base.clone(),
+            base_detected: Some(detected),
+            doc: base.clone(),
+        })
+        .unwrap_err();
+    assert_eq!(err.code, "layout_conflict");
+    assert_eq!(p.store.save_layout_calls(), writes);
+    p.call_ok(Cmd::ApplyLayoutIfCurrent {
+        base: base.clone(),
+        base_detected: Some(state.layout.detected),
+        doc: base,
+    });
+}
+
+#[test]
 fn offline_editor_commits_converge_after_reconnect() {
     let a = TestPeer::new("A");
     let b = TestPeer::new("B");
@@ -262,7 +300,12 @@ fn offline_editor_commits_converge_after_reconnect() {
     a.call_ok(Cmd::Disconnect { peer: b.id });
     for (p, position) in [(&a, -1920), (&b, 3840)] {
         p.expect_state("offline", |s| s.peers.iter().all(|peer| !peer.online));
-        let Reply::Layout { doc: base, .. } = p.call_ok(Cmd::GetLayout) else {
+        let Reply::Layout {
+            doc: base,
+            detected,
+            ..
+        } = p.call_ok(Cmd::GetLayout)
+        else {
             panic!("expected layout");
         };
         let mut doc = base.clone();
@@ -271,7 +314,11 @@ fn offline_editor_commits_converge_after_reconnect() {
             .find(|d| d.device != DeviceRef::SelfDevice)
             .unwrap()
             .x = position;
-        p.call_ok(Cmd::ApplyLayoutIfCurrent { base, doc });
+        p.call_ok(Cmd::ApplyLayoutIfCurrent {
+            base,
+            base_detected: Some(detected),
+            doc,
+        });
     }
     let choices = [canonical(&a), canonical(&b)];
     assert_ne!(choices[0].devs, choices[1].devs);

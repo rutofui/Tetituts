@@ -6,14 +6,15 @@
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `doc`: `LayoutDoc`; `req`: `u64` (penghitung, angka JSON).
 //! - `base`: dokumen lengkap saat edit dimulai. Editor menyertakannya agar mendapat
-//!   `layout_conflict` bila basis berubah. Pemanggil lama tanpa basis tetap didukung.
+//!   `base_detected` opsional membandingkan monitor yang terdeteksi saat itu.
+//!   Perubahan basis menghasilkan `layout_conflict`. Pemanggil lama tanpa basis tetap didukung.
 //! - Hasil: `Reply::Layout` -> `{ doc, detected, routes, conflicts }` (`layout_get`) /
 //!   `{ doc, routes, conflicts }` (`layout_apply`); `layout_preview` -> `()`, hasilnya lewat event.
 
 use crate::app_rt::Rt;
-use crate::cmd_state::{done, to_json, unexpected};
+use crate::cmd_state::{done, invalid, to_json, unexpected};
 use serde_json::{json, Value};
-use tetituts::engine::api::{EngineCommand, EngineError, Reply};
+use tetituts::engine::api::{DetectedMonitors, EngineCommand, EngineError, Reply};
 use tetituts::layout_doc::LayoutDoc;
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -48,9 +49,19 @@ pub fn layout_apply(
     rt: tauri::State<'_, Rt>,
     doc: LayoutDoc,
     base: Option<LayoutDoc>,
+    base_detected: Option<Vec<DetectedMonitors>>,
 ) -> Result<Value, EngineError> {
     let command = match base {
-        Some(base) => EngineCommand::ApplyLayoutIfCurrent { base, doc },
+        Some(base) => EngineCommand::ApplyLayoutIfCurrent {
+            base,
+            base_detected,
+            doc,
+        },
+        None if base_detected.is_some() => {
+            return Err(invalid(
+                "Monitor detection requires the editor base document.",
+            ))
+        }
         None => EngineCommand::ApplyLayout(doc),
     };
     match rt.call(command)? {
@@ -100,7 +111,7 @@ mod tests {
     fn layout_apply_has_three_keys_and_forwards_doc() {
         let h = Harness::with_reply(|_| Ok(layout_reply()));
         let doc = LayoutDoc::default();
-        let v = layout_apply(h.rt(), doc.clone(), None).unwrap();
+        let v = layout_apply(h.rt(), doc.clone(), None, None).unwrap();
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["conflicts", "doc", "routes"]);
@@ -112,11 +123,15 @@ mod tests {
         let h = Harness::with_reply(|_| Err(EngineError::new("layout_conflict", "Changed")));
         let doc = LayoutDoc::default();
         let base = LayoutDoc::empty();
-        let result = layout_apply(h.rt(), doc.clone(), Some(base.clone()));
+        let result = layout_apply(h.rt(), doc.clone(), Some(base.clone()), Some(vec![]));
         assert_eq!(result.unwrap_err().code, "layout_conflict");
         assert_eq!(
             h.sent(),
-            vec![EngineCommand::ApplyLayoutIfCurrent { base, doc }]
+            vec![EngineCommand::ApplyLayoutIfCurrent {
+                base,
+                base_detected: Some(vec![]),
+                doc
+            }]
         );
     }
 
@@ -134,7 +149,7 @@ mod tests {
         // Done bukan Layout
         assert_eq!(layout_get(h.rt()).unwrap_err().code, "belum_tersedia");
         assert_eq!(
-            layout_apply(h.rt(), LayoutDoc::default(), None)
+            layout_apply(h.rt(), LayoutDoc::default(), None, None)
                 .unwrap_err()
                 .code,
             "belum_tersedia"

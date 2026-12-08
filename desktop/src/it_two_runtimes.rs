@@ -306,6 +306,72 @@ fn saved_receive_dir_matches_the_engine_rule() {
     }
 }
 
+#[test]
+fn settings_and_layout_commits_via_ipc_reach_profile_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = Node::start("editor", tmp.path(), Identity::generate().unwrap());
+    let initial = node.state();
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut settings = initial.settings;
+    settings.port = busy.local_addr().unwrap().port();
+    settings.name = "New device name".into();
+    settings.auto_accept_files = false;
+    settings.clipboard_paused = true;
+    let saved = node
+        .invoke("settings_set", json!({ "settings": settings }))
+        .unwrap();
+    assert_eq!(saved["settings_rev"], initial.settings_rev + 1);
+    let store = FileStore::new(tmp.path().join("config")).unwrap();
+    assert_eq!(store.load().unwrap().settings, Some(settings.clone()));
+    let notice = wait_for("busy port notice", || {
+        node.events
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(ev, payload)| {
+                ev == crate::app_rt::EV_NOTICE && payload["code"] == "listen_gagal"
+            })
+            .map(|(_, payload)| payload.clone())
+    });
+    assert!(notice["message"].as_str().unwrap().contains("retry"));
+    assert_eq!(node.port(), initial.me.port);
+    drop(busy);
+    node.invoke("set_listening", json!({ "on": true })).unwrap();
+    wait_for("saved port bound", || {
+        node.rt().state().filter(|s| s.me.port == settings.port)
+    });
+    assert_eq!(
+        node.state().settings_rev,
+        saved["settings_rev"].as_u64().unwrap()
+    );
+
+    let layout = node.invoke("layout_get", json!({})).unwrap();
+    let base = &layout["doc"];
+    let stale_detection = node
+        .invoke(
+            "layout_apply",
+            json!({ "base": base, "base_detected": [], "doc": base }),
+        )
+        .unwrap_err();
+    assert_eq!(stale_detection["code"], "layout_conflict");
+    let first = node
+        .invoke(
+            "layout_apply",
+            json!({ "base": base, "base_detected": layout["detected"], "doc": base }),
+        )
+        .unwrap();
+    let conflict = node
+        .invoke("layout_apply", json!({ "base": base, "doc": base }))
+        .unwrap_err();
+    assert_eq!(conflict["code"], "layout_conflict");
+    assert_eq!(json!(store.load().unwrap().layout), first["doc"]);
+    assert_eq!(
+        node.invoke("layout_get", json!({})).unwrap()["doc"],
+        first["doc"]
+    );
+    node.stop();
+}
+
 /// Bagian runtime/store tanpa bergantung pada badan `cmd_*`: `Rt::call` langsung.
 #[test]
 fn rt_call_reaches_the_engine_and_state_is_published() {
