@@ -75,6 +75,9 @@ const _: () = {
     use windows_sys::Win32::UI::WindowsAndMessaging as w;
     assert!(chord_state::LLKHF_EXTENDED == w::LLKHF_EXTENDED);
     assert!(chord_state::LLKHF_UP == w::LLKHF_UP);
+    assert!(
+        chord_state::VK_PACKET == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PACKET as u32
+    );
     assert!(chord_state::WM_MOUSEMOVE == w::WM_MOUSEMOVE);
     assert!(chord_state::WM_LBUTTONDOWN == w::WM_LBUTTONDOWN);
     assert!(chord_state::WM_LBUTTONUP == w::WM_LBUTTONUP);
@@ -151,7 +154,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         // SAFETY: untuk `HC_ACTION` lparam menunjuk `KBDLLHOOKSTRUCT` valid selama callback.
         let h = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let ev = translate_key(h.vkCode, h.scanCode, h.flags, h.dwExtraInfo, inject::TAG);
-        if !ev.tagged && h.scanCode == 0x21d && (h.flags & chord_state::LLKHF_UP) != 0 {
+        if !ev.tagged && !ev.down && chord_state::hardware_scan(h.vkCode, h.scanCode) == Some(0x21d)
+        {
             with_ctx(|c| c.core.clear_local_lctrl());
         }
         // Mode bersama: tuts media/volume/browser/launch tak terpetakan bekerja lokal (lihat
