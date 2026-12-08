@@ -1496,7 +1496,12 @@ mod input_tests {
         let (mut s, log) = fake_sink();
         s.dispatch(Input::Down(Control::Key(0xe1))).unwrap(); // shift
         s.dispatch(Input::Down(Control::Key(0x04))).unwrap(); // a
-        std::thread::sleep(Duration::from_millis(250));
+
+        // Wait for both key-downs and three repeats before releasing the key.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while log.lock().unwrap().len() < 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
         s.dispatch(Input::Up(Control::Key(0x04))).unwrap();
         let after_up = specs(&log).len();
         let repeats: Vec<_> = log
