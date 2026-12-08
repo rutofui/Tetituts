@@ -513,9 +513,13 @@ test("pemberitahuan menempatkan fokus pada kiriman yang dimaksud", async () => {
     const second = {...t, offer: "f".repeat(32), label: "Bukti.pdf"};
     env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: [t, second]});
     doc.querySelector('[data-action="notice-open"]').click();
-    assert.equal(focused.at(-1).getAttribute("data-transfer"), second.offer);
+    assert.equal(focused.at(-1).getAttribute("data-fk"), `t:${second.offer}|accept`);
     env.ipc.emit("tetituts://open-transfers", t.offer);
-    assert.equal(focused.at(-1).getAttribute("data-transfer"), t.offer);
+    assert.equal(focused.at(-1).getAttribute("data-fk"), `t:${t.offer}|accept`);
+    env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: [second]});
+    env.ipc.emit("tetituts://open-transfers", t.offer);
+    assert.equal(focused.at(-1).getAttribute("data-panel"), "transfer");
+    assert.match(doc.querySelector("[data-notice]").textContent, /no longer pending/);
   } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
 });
 
@@ -561,4 +565,74 @@ test("dismiss_notice hanya menutup pemberitahuan yang dimaksud", async () => {
     shell.ctx.dismiss_notice(b); // sudah digantikan C: C tetap tampil
     assert.match(el.children.length ? [el.textContent, ...el.children.map((c) => c.textContent)].join(" ") : el.textContent, /Pesan C/);
   } finally { shell.stop(); env.state.reset(); }
+});
+
+test("state recovery after subscription and snapshot failures keeps one listener and permits emergency return", async () => {
+  const { ipc, state, raw } = await setupFake();
+  ipc.useReal();
+  const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
+  const doc = createDocument([]);
+  const recovery = doc.createElement("div");
+  recovery.setAttribute("data-state-recovery", "");
+  const retry = doc.createElement("button");
+  retry.setAttribute("data-retry-state", "");
+  doc.appendChild(recovery).appendChild(retry);
+  const events = new Map();
+  const sent = [];
+  let attempts = 0;
+  let snapshots = 0;
+  globalThis.__TAURI__ = {
+    event: { async listen(name, fn) {
+      if (name === ipc.EVENTS.state && ++attempts === 1) throw new Error("subscription failed");
+      assert.ok(!events.has(name));
+      events.set(name, fn);
+      return () => events.delete(name);
+    } },
+    core: { async invoke(cmd) {
+      if (cmd === "app_state" && ++snapshots === 1) throw new Error("snapshot failed");
+      sent.push(cmd);
+      return raw.state;
+    } },
+  };
+  let shell;
+  try {
+    shell = await app.start(doc);
+    assert.equal(recovery.hidden, false);
+    await assert.rejects(shell.ctx.ipc.invoke("files_send"), /Retry/);
+    await shell.ctx.ipc.invoke("focus_set", {target: {type: "local"}});
+    assert.deepEqual(sent, ["focus_set"]);
+    retry.click(); retry.click();
+    await new Promise(setImmediate);
+    assert.equal(snapshots, 1);
+    assert.equal(recovery.hidden, false);
+    retry.click();
+    await new Promise(setImmediate);
+    assert.equal(recovery.hidden, true);
+    await shell.ctx.ipc.invoke("files_send");
+    assert.equal(attempts, 3);
+    shell.stop();
+    shell = null;
+    assert.equal(events.size, 0);
+  } finally { shell?.stop(); delete globalThis.__TAURI__; ipc.useReal(); state.reset(); }
+});
+
+test("late bind notice stays quiet after the actual listener matches saved settings", async () => {
+  const { env, shell, doc } = await boot(["devices", "settings"]);
+  const notice = doc.querySelector("[data-notice]");
+  const {state: raw} = env.raw;
+  const busy = {...raw, settings: {...raw.settings, listening: true, port: 25999}};
+  const failed = {code: "listen_gagal", message: "Requested port is busy."};
+  try {
+    env.ipc.emit(env.ipc.EVENTS.notice, failed);
+    assert.ok(!notice.textContent);
+    env.ipc.emit(env.ipc.EVENTS.state, busy);
+    assert.match(doc.querySelector('[data-role="listener"]').textContent, /Requested port is busy/);
+    env.ipc.emit(env.ipc.EVENTS.notice, failed);
+    assert.equal(notice.textContent, failed.message);
+    env.ipc.emit(env.ipc.EVENTS.state, {...busy, me: {...raw.me, listening: true, port: 25999}});
+    assert.equal(notice.textContent, "");
+    env.ipc.emit(env.ipc.EVENTS.notice, failed);
+    assert.equal(notice.textContent, "");
+    assert.equal(doc.querySelector('[data-role="listener"]').textContent, "Listening on port 25999.");
+  } finally { shell.stop(); }
 });

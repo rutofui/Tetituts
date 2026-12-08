@@ -25,22 +25,25 @@ export function subscribe(fn) {
 // event tetituts://state tiba, dibuang agar tidak menimpa state yang lebih baru.
 let generation = 0;
 
-export async function start() {
+export async function start(onFailure = () => {}) {
   if (stopListen) stopListen();
   const gen = ++generation;
   let eventSeen = false;
-  stopListen = listen(EVENTS.state, (s) => {
-    if (gen !== generation) return;
-    eventSeen = true;
-    set(s);
-  });
-  await stopListen.ready;
-  if (gen !== generation) return current;
   try {
+    stopListen = listen(EVENTS.state, (s) => {
+      if (gen !== generation || !s) return;
+      eventSeen = true;
+      set(s);
+    }, true);
+    await stopListen.ready;
+    if (gen !== generation) return current;
     const snapshot = await invoke("app_state");
-    if (gen === generation && !eventSeen) set(snapshot);
-  } catch {
-    /* backend belum siap: tunggu event */
+    if (gen === generation && !eventSeen) {
+      if (!snapshot) throw new Error("No snapshot available");
+      set(snapshot);
+    }
+  } catch (error) {
+    if (gen === generation && !eventSeen) onFailure(error);
   }
   return current;
 }

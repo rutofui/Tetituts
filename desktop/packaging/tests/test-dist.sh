@@ -12,6 +12,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 build="$here/../build-macos-app.sh"
 bin=${1:-$here/../../target/debug/tetituts-desktop}
 
+[[ "$bin" = /* ]] || bin="$PWD/$bin"
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0
@@ -52,7 +54,8 @@ check_binary() { # check_binary <binary> <label> <modes...>
     if [[ $hooked -eq 1 ]]; then fail "$l: --self-test $mode NOT executed (binary has hook names, would run for real)"; continue; fi
     home="$work/home-$mode"; rm -rf "$home"; mkdir -p "$home/cwd"
     k9=("TETITUTS_SINK=record" "TETITUTS_RECORD_PATH=$home/rec.jsonl" "TETITUTS_SOURCE=script"
-        "TETITUTS_SCRIPT_PATH=$home/script.jsonl" "TETITUTS_LATENCY_LOG=$home/latency.log")
+        "TETITUTS_SCRIPT_PATH=$home/script.jsonl" "TETITUTS_LATENCY_LOG=$home/latency.log"
+        "TETITUTS_PLAYBACK_REPORT=$home/playback.json")
     : >"$home/script.jsonl"
     # Own profile and TMPDIR: if a regression ignored --self-test, the GUI would not touch the real
     # profile/keyring account or the real $TMPDIR.
@@ -64,7 +67,9 @@ check_binary() { # check_binary <binary> <label> <modes...>
     else fail "$l: --self-test $mode not rejected (rc=$rc, stderr: $(head -c 200 "$work/e"))"; fi
     # (b) K-9 variables set: no record/log/report file, no marker anywhere under HOME/cwd.
     local leaked=""
-    for m in rec.jsonl latency.log report.json; do [[ ! -e "$home/$m" ]] || leaked+=" $m"; done
+    for m in rec.jsonl latency.log latency.log.playback.json playback.json report.json; do
+      [[ ! -e "$home/$m" ]] || leaked+=" $m"
+    done
     [[ -z "$(find "$home" -name dev-hooks-active.json 2>/dev/null)" ]] || leaked+=" dev-hooks-active.json"
     [[ -z "$(ls -A "$home/cwd")" ]] || leaked+=" cwd-files"
     [[ -z "$leaked" ]] && pass "$l: K-9 set + --self-test $mode creates no record/log/report/marker" || fail "$l: files created:$leaked"

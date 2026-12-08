@@ -2,12 +2,22 @@ name: Windows installer
 
 on:
   workflow_dispatch:
+    inputs:
+      qa_handoff:
+        description: 'Run the disposable native handoff probe with a test-signed NSIS installer'
+        type: boolean
+        default: false
+      qa_runtime:
+        description: 'Exercise the installed Windows updater and recovery with two test-signed packages'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   installer:
+    if: ${{ ! inputs.qa_runtime }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -21,11 +31,10 @@ jobs:
 
       - name: Build the x64 NSIS installer
         working-directory: desktop
-        run: >-
-          npm.cmd exec --yes
-          --package=@tauri-apps/cli@2.13.0
-          --package=@tauri-apps/cli-win32-x64-msvc@2.13.0
-          -- tauri build --bundles nsis -- --locked
+        run: |
+          npm.cmd ci --prefix packaging/cli --ignore-scripts --no-audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis -- --locked
 
       - name: Verify pages and assets in the release build
         working-directory: desktop
@@ -34,6 +43,8 @@ jobs:
       - name: Test installation and uninstallation
         timeout-minutes: 5
         shell: pwsh
+        env:
+          TETITUTS_RECORD_QA_HASH: ${{ inputs.qa_handoff }}
         run: |
           $installer = Get-Item desktop/target/release/bundle/nsis/*-setup.exe
           $installed = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
@@ -43,15 +54,96 @@ jobs:
           $app = Join-Path $appDir 'tetituts-desktop.exe'
           $release = Start-Process -FilePath $app -ArgumentList '--self-test', 'ui' -Wait -PassThru -WindowStyle Hidden
           if ($release.ExitCode -ne 2) { throw "The distribution build should reject --self-test with exit code 2. Got $($release.ExitCode)" }
+          if ($env:TETITUTS_RECORD_QA_HASH -eq 'true') {
+            $reference = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+            Write-Output "Reference NSIS installed executable SHA-256 $reference ($app)"
+            "TETITUTS_QA_NSIS_INSTALLED_SHA=$reference" >> $env:GITHUB_ENV
+          }
 
           $uninstaller = Join-Path $appDir 'uninstall.exe'
           $removed = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
           if ($removed.ExitCode -ne 0) { throw "Uninstaller exited with code $($removed.ExitCode)" }
           if (Test-Path -LiteralPath $app) { throw "The application binary is still installed at $app" }
 
+      - name: Test the verified updater bytes in the native NSIS handoff
+        if: inputs.qa_handoff
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable runner required' }
+          cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml profile::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Profile and package lock regressions failed' }
+          $fixture = Join-Path $env:RUNNER_TEMP ("tetituts-nsis-qa-" + [guid]::NewGuid())
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          try {
+            $original = @(Get-Item desktop/target/release/bundle/nsis/*-setup.exe)
+            if ($original.Count -ne 1) { throw 'Expected exactly one NSIS installer' }
+            $env:TETITUTS_QA_INSTALLER = Join-Path $fixture 'update.exe'
+            Copy-Item -LiteralPath $original[0].FullName -Destination $env:TETITUTS_QA_INSTALLER
+            $key = Join-Path $fixture 'updater.key'
+            $env:TETITUTS_QA_PUBLIC_KEY = "$key.pub"
+            $env:TETITUTS_QA_SIGNATURE = "$($env:TETITUTS_QA_INSTALLER).sig"
+            $env:TETITUTS_QA_VERIFIED_HASH = Join-Path $fixture 'verified.sha256'
+            $env:TETITUTS_QA_OWNER_RECEIPT = Join-Path $fixture 'owner.path'
+            $cargoManifest = Get-Content desktop/Cargo.toml -Raw
+            $env:TETITUTS_QA_VERSION = [regex]::Match($cargoManifest, '(?m)^version = "([^"]+)"').Groups[1].Value
+            if (-not $env:TETITUTS_QA_VERSION) { throw 'Missing fixture package version' }
+            $password = [guid]::NewGuid().ToString('N')
+            $tauri = (Resolve-Path desktop/packaging/cli/node_modules/@tauri-apps/cli/tauri.js).Path
+            node $tauri signer generate --ci --password $password --write-keys $key | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed' }
+            node $tauri signer sign --private-key-path $key --password $password --app-version $env:TETITUTS_QA_VERSION $env:TETITUTS_QA_INSTALLER | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Test signing failed' }
+            cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml cmd_update::tests -- --include-ignored --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw 'Tauri installer verification failed' }
+            $verified = (Get-Content -Raw -LiteralPath $env:TETITUTS_QA_VERIFIED_HASH).Trim()
+            $owner = (Get-Content -Raw -LiteralPath $env:TETITUTS_QA_OWNER_RECEIPT).Trim()
+            $buildApp = (Resolve-Path desktop/target/release/tetituts-desktop.exe).Path
+            $buildSha = (Get-FileHash -LiteralPath $buildApp -Algorithm SHA256).Hash
+            Write-Output "Cargo build executable SHA-256 $buildSha ($buildApp)"
+            pwsh -NoProfile -NonInteractive -File ./desktop/packaging/tests/windows-handoff-probe.ps1 -InstallerPath $env:TETITUTS_QA_INSTALLER -VerifiedInstallerSha $verified -ExpectedAppSha $env:TETITUTS_QA_NSIS_INSTALLED_SHA -OwnerPath $owner
+            if ($LASTEXITCODE -ne 0) { throw 'Native installer handoff failed' }
+          } finally {
+            Remove-Item -LiteralPath $fixture -Recurse -Force
+          }
+
       - name: Upload the installer
+        if: ${{ ! inputs.qa_handoff }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Tetituts-Windows-x64
           path: desktop/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
+
+  runtime-update:
+    if: inputs.qa_runtime
+    runs-on: windows-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [success, interrupted, manual]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Build two QA packages and run the installed updater
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: 1
+        run: ./desktop/packaging/tests/windows-runtime-update.ps1 -Scenario ${{ matrix.scenario }}
+      - name: Test Windows process identity and suspended installer lifetime
+        if: ${{ !cancelled() && matrix.scenario == 'success' }}
+        shell: pwsh
+        run: |
+          $output = cargo test --release --locked -j1 --manifest-path desktop/Cargo.toml --features 'tauri/custom-protocol,windows-update-qa' windows_update::process::tests '--' '--test-threads=1'
+          $output | Write-Output
+          if ($LASTEXITCODE -ne 0 -or -not ($output -match 'test result: ok\. 2 passed; 0 failed;')) {
+            throw 'Expected both native process tests to pass.'
+          }

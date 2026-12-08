@@ -276,6 +276,14 @@ pub trait Store: Send {
     fn save_peers(&self, peers: &[PeerRecord]) -> io::Result<()>;
     fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()>;
     fn save_settings(&self, settings: &Settings) -> io::Result<()>;
+    /// Commit a pairing that also enables the controller role. Stores must make
+    /// both changes atomically recoverable before returning success.
+    fn save_pairing(&self, _peers: &[PeerRecord], _settings: &Settings) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This store cannot atomically save a pairing and controller role.",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------- galat dan balasan
@@ -335,6 +343,9 @@ pub struct DetectedMonitors {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    LifecyclePermit {
+        epoch: u64,
+    },
     Done,
     /// `UpdateSettings -> { settings_rev }`: revisi pengaturan efektif sesudah perubahan
     /// diterapkan (sama dengan `AppState.settings_rev` snapshot yang memuatnya). Aditif.
@@ -465,6 +476,9 @@ impl From<BroadcastModeView> for Mode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    AcquireLifecycle,
+    ReleaseLifecycle(u64),
+    ShutdownLifecycle(u64),
     SetListening(bool),
     /// Jendela 60 detik, aksi eksplisit.
     OpenPairing,
@@ -505,6 +519,12 @@ pub enum EngineCommand {
         doc: LayoutDoc,
     },
     ApplyLayout(LayoutDoc),
+    /// Commit an editor draft only if the complete document it started from is still current.
+    ApplyLayoutIfCurrent {
+        base: LayoutDoc,
+        base_detected: Option<Vec<DetectedMonitors>>,
+        doc: LayoutDoc,
+    },
     Identify,
     Focus(FocusTarget),
     TakeOver,
@@ -1275,6 +1295,9 @@ impl<'a> HookCtx<'a> {
 /// tidak boleh memblokir pada I/O jaringan atau disk. Broadcast bukan subsistem
 /// kait.
 pub trait SharingHooks: Send {
+    fn lifecycle_busy(&self) -> bool {
+        false
+    }
     fn on_message(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId, msg: &Message);
     fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand);
     /// Fokus keluar di pengendali.

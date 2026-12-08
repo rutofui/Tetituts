@@ -1,19 +1,21 @@
 #!/usr/bin/env python3
 """Pembantu analisis log latensi / rekaman (dipanggil freeze.sh dan latency.sh). Keluaran: key=value."""
-import json, os, sys, time
+import json, math, os, re, sys, time
+from collections import Counter, namedtuple
 
 
 def lat(path):
     """Baris log latensi -> [(ns, lease, kind, n)] (berkas bisa belum ada)."""
     out = []
     try:
-        for line in open(path):
-            p = line.split()
-            if len(p) == 4:
-                try:
-                    out.append((int(p[0]), p[1], p[2], int(p[3])))
-                except ValueError:
-                    pass
+        with open(path) as log:
+            for line in log:
+                p = line.split()
+                if len(p) == 4:
+                    try:
+                        out.append((int(p[0]), p[1], p[2], int(p[3])))
+                    except ValueError:
+                        pass
     except FileNotFoundError:
         pass
     return out
@@ -22,11 +24,12 @@ def lat(path):
 def rec(path):
     out = []
     try:
-        for line in open(path):
-            try:
-                out.append(json.loads(line))
-            except ValueError:
-                pass
+        with open(path) as log:
+            for line in log:
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    pass
     except FileNotFoundError:
         pass
     return out
@@ -222,6 +225,7 @@ def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None):
     kv("latency_negative", neg)
     for name, q in (("p50", 50), ("p95", 95), ("p99", 99)):
         kv("latency_%s_ms" % name, ms(pct(lats, q)))
+        kv("latency_%s_ns" % name, pct(lats, q))
     kv("latency_max_ms", ms(max(lats)))
     kv("latency_min_ms", ms(min(lats)))
     if x0 is not None:
@@ -235,6 +239,7 @@ def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None):
         if win:
             kv("latency_during_transfer_p50_ms", ms(pct(win, 50)))
             kv("latency_during_transfer_p95_ms", ms(pct(win, 95)))
+            kv("latency_during_transfer_p95_ns", pct(win, 95))
             kv("latency_during_transfer_p99_ms", ms(pct(win, 99)))
             kv("latency_during_transfer_max_ms", ms(max(win)))
     # burst: dispersi tiba di sumber (input_in) vs lama seluruh pemutaran
@@ -248,6 +253,150 @@ def cmd_latency(alat, blat, recp, n_expected, x0=None, x1=None):
     return 0
 
 
+# Native/physical measurements use versioned rows from both hosts. The old
+# four-column reports remain available via "latency" for single-host loopback.
+Row = namedtuple("Row", "mono utc lease event n first last count")
+SOURCE_EVENTS = {"capture", "mux", "mux_entry"}
+TARGET_EVENTS = {"dispatch", "dispatch_entry"}
+
+
+def read_v2(path, events, epsilon):
+    rows = []
+    offsets = []
+    with open(path) as log:
+        for line in log:
+            fields = line.split()
+            if len(fields) == 4 and fields[0].isdigit():
+                continue  # legacy lifecycle and loopback rows coexist with v2
+            if len(fields) != 9 or fields[0] != "v2":
+                raise ValueError("malformed log")
+            _, mono, utc, lease, event, *span = fields
+            if event not in events or not re.fullmatch(r"(?:-|[0-9a-f]{32})", lease):
+                raise ValueError("unexpected event or lease")
+            if not all(value.isascii() and value.isdigit() for value in (mono, utc, *span)):
+                raise ValueError("invalid counter or clock")
+            row = Row(int(mono), int(utc), lease, event, *map(int, span))
+            if not row.utc or (event != "capture" and lease == "-"):
+                raise ValueError("missing UTC or wire lease")
+            if event == "capture" and (row.first, row.last, row.count) != (row.n, row.n, 1):
+                raise ValueError("invalid capture")
+            if event not in {"capture", "mux"} and any((row.first, row.last, row.count)):
+                raise ValueError("unexpected span on dispatch or entry")
+            rows.append(row)
+            offsets.append(row.utc - row.mono)
+    if not rows:
+        raise ValueError("v2 records required on both hosts")
+    if max(offsets) - min(offsets) > epsilon:
+        raise ValueError("wall clock discontinuity exceeds calibration bound")
+    return rows
+
+
+def cmd_cross_host(alog, blog, playback, expected, epsilon_ns, *transfer_window):
+    try:
+        expected, epsilon = int(expected), int(epsilon_ns)
+        if expected < 2 or epsilon < 0:
+            raise ValueError("invalid count or calibration bound")
+        source = read_v2(alog, SOURCE_EVENTS, epsilon)
+        target = read_v2(blog, TARGET_EVENTS, epsilon)
+        with open(playback) as report:
+            stats = json.load(report)
+        for field in ("scheduled", "admitted", "backlog", "paced_intervals", "jitter_max_ns",
+                      "start_mono_ns", "end_mono_ns"):
+            if type(stats.get(field)) != int or stats[field] < 0:
+                raise ValueError("invalid playback report")
+            kv("source_" + field, stats[field])
+        if (stats.get("status"), stats["scheduled"], stats["admitted"], stats["backlog"],
+                stats["paced_intervals"]) != ("complete", expected, expected, 0, expected - 1):
+            raise ValueError("incomplete or unpaced playback")
+        captures = [r for r in source if r.event == "capture"]
+        mux = [r for r in source if r.event != "capture"]
+        kv("drained", len(captures))
+        if any(not stats["start_mono_ns"] <= r.mono <= stats["end_mono_ns"] for r in captures):
+            raise ValueError("captures outside playback interval")
+        if len(captures) != expected or any(
+            b.n != a.n + 1 or b.mono < a.mono for a, b in zip(captures, captures[1:])
+        ):
+            raise ValueError("capture count, sequence or chronology")
+        by_id = {r.n: r for r in captures}
+        sent = [(r.lease, r.n) for r in mux]
+        received = [(r.lease, r.n) for r in target]
+        counts_a, counts_b = Counter(sent), Counter(received)
+        kv("wire_missing", sum((counts_a - counts_b).values()))
+        kv("wire_extra", sum((counts_b - counts_a).values()))
+        kv("mux_duplicates", len(sent) - len(counts_a))
+        kv("dispatch_duplicates", len(received) - len(counts_b))
+        covered = set()
+        merged = 0
+        for row in mux:
+            if row.event == "mux_entry":
+                continue
+            if not (row.first in by_id and row.last in by_id and
+                    row.last - row.first + 1 == row.count and row.count > 0):
+                raise ValueError("ambiguous capture span")
+            ids = range(row.first, row.last + 1)
+            if any(n in covered for n in ids):
+                raise ValueError("overlapping capture spans")
+            covered.update(ids)
+            merged += row.count - 1
+        delivered = sum(row.count for row in mux if (row.lease, row.n) in counts_b)
+        kv("capture_missing", expected - delivered)
+        kv("coalesced", merged)
+        if len(sent) != len(counts_a) or sent != received:
+            raise ValueError("wire sequence missing, duplicated, extra or reordered")
+        if any(b.mono < a.mono for a, b in zip(target, target[1:])):
+            raise ValueError("dispatch chronology")
+        last_seq = {}
+        next_capture = captures[0].n
+        samples = []
+        entries = 0
+        for frame, dispatch in zip(mux, target):
+            prev = last_seq.get(frame.lease)
+            if prev is not None and frame.n != prev + 1:
+                raise ValueError("noncontiguous lease sequence")
+            last_seq[frame.lease] = frame.n
+            if frame.event == "mux_entry":
+                if dispatch.event != "dispatch_entry":
+                    raise ValueError("unmatched MoveTo")
+                entries += 1
+                continue
+            if dispatch.event != "dispatch" or frame.first != next_capture:
+                raise ValueError("unmapped, overlapping or ambiguous capture span")
+            span = [by_id[n] for n in range(frame.first, frame.last + 1)]
+            if any(r.lease not in ("-", frame.lease) or r.mono > frame.mono for r in span):
+                raise ValueError("capture/lease mismatch or mux before capture")
+            # Every member of a merge is charged the delay of its oldest capture.
+            delay = dispatch.utc - span[0].utc
+            if any(dispatch.utc < r.utc for r in span):
+                raise ValueError("negative cross-host latency")
+            samples.extend((r.utc, dispatch.utc, delay) for r in span)
+            next_capture = frame.last + 1
+        kv("leases", len(last_seq))
+        kv("entry_frames", entries)
+        if len(samples) != expected:
+            raise ValueError("undelivered captures")
+        if transfer_window:
+            start, end = map(int, transfer_window)
+            if start >= end:
+                raise ValueError("invalid transfer UTC window")
+            samples = [s for s in samples if start + epsilon <= s[0] and s[1] <= end - epsilon]
+        kv("latency_samples", len(samples))
+        if not samples:
+            raise ValueError("no complete events in measurement window")
+        delays = sorted(s[2] for s in samples)
+        for q in (50, 95, 99):
+            value = delays[math.ceil(len(delays) * q / 100) - 1]
+            kv("p%d_ns" % q, value)
+            if q == 95:
+                kv("p95_plus_epsilon_ns", value + epsilon)
+        kv("latency_max_ns", delays[-1])
+        kv("correlation", "complete")
+        return 0
+    except (OSError, ValueError, TypeError, AttributeError) as error:
+        kv("reason", str(error))
+        kv("correlation", "inconclusive")
+        return 1
+
+
 if __name__ == "__main__":
     c, *a = sys.argv[1:]
     sys.exit(
@@ -258,6 +407,7 @@ if __name__ == "__main__":
             "freeze-a": cmd_freeze_a,
             "freeze-b": cmd_freeze_b,
             "latency": cmd_latency,
+            "cross-host": cmd_cross_host,
             "wait-stable": cmd_wait_stable,
             "xfer-watch": cmd_xfer_watch,
             "xfer-window": cmd_xfer_window,

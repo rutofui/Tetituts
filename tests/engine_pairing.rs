@@ -386,6 +386,37 @@ fn controller_role_save_failure_rolls_back_the_trust_entry() {
     });
 }
 
+#[test]
+fn failed_repair_keeps_prior_permissions_role_and_manual_route() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            make_controller: false,
+            ..PairOpts::default()
+        },
+    );
+    let before = guest.store.peers();
+    assert_eq!(before.len(), 1);
+    let mut changed = before[0].perms;
+    changed.files_send = !changed.files_send;
+    let relay = TcpRelay::in_front_of(&host);
+    let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    guest.store.fail_all_from_next_settings_save();
+    confirm(&guest, at.guest_attempt, true, changed, true);
+    assert!(!pairing_result(&guest, at.guest_attempt).0);
+    assert_eq!(guest.store.peers(), before);
+    guest.expect_state("prior permissions after a rejected re-pair", |s| {
+        !s.settings.controller
+            && s.peers
+                .iter()
+                .any(|p| p.id == host.id && p.my_perms == before[0].perms && !p.pending_pair)
+    });
+}
+
 /// probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
 /// tanpa perintah `ProbeTailscale`; selang digandakan selama Tailscale tidak berjalan.
 #[cfg(unix)]
@@ -396,15 +427,15 @@ fn tailscale_is_probed_at_start_and_periodically() {
     let dir = TempDir::new("ts-palsu");
     let count = dir.path().join("hitung");
     let mode = dir.path().join("mode");
-    std::fs::write(&mode, "jalan").unwrap();
     let json = r#"{"BackendState":"Running","Self":{"HostName":"saya","TailscaleIPs":["100.64.0.1"],"Online":true},"Peer":{}}"#;
+    std::fs::write(&mode, json).unwrap();
     let cli = dir.path().join("tailscale");
     std::fs::write(
         &cli,
         format!(
             // Mode dibaca SEBELUM hitungan dicatat: begitu `wait_runs(n)` melihat probe ke-n,
             // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut.
-            "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\nif [ \"$m\" = jalan ]; then echo '{json}'; else exit 1; fi\n",
+            "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\n[ -n \"$m\" ] && printf '%s\\n' \"$m\"\n",
             mode.display(),
             count.display()
         ),
@@ -434,10 +465,16 @@ fn tailscale_is_probed_at_start_and_periodically() {
     p.advance(Duration::from_secs(59));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(runs(), 1, "belum waktunya");
+    let next_address = "100.64.0.2";
+    std::fs::write(&mode, json.replace("100.64.0.1", next_address)).unwrap();
     p.advance(Duration::from_secs(2));
+    // Jadwal berikutnya dihitung saat aktor menerapkan hasil probe, sesudah CLI keluar.
+    p.expect_state("hasil probe kedua sudah diterapkan", |s| {
+        s.me.tailscale.addresses.iter().any(|a| a == next_address)
+    });
     assert_eq!(wait_runs(2), 2, "probe berkala 60 s");
     // Tailscale berhenti: probe berikutnya Stopped, lalu selang menjadi 120 s.
-    std::fs::write(&mode, "henti").unwrap();
+    std::fs::write(&mode, "").unwrap();
     p.advance(Duration::from_secs(61));
     assert_eq!(wait_runs(3), 3);
     p.expect_state("Stopped", |s| {

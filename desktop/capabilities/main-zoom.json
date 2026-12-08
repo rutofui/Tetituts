@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "main-zoom",
+  "description": "Allow the built-in page zoom shortcuts in the main WebKit view.",
+  "platforms": ["macOS", "linux"],
+  "windows": ["main"],
+  "permissions": ["core:webview:allow-set-webview-zoom"]
+}

@@ -1053,6 +1053,11 @@ test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu dia
   assert.equal(cmds(m, "diagnose").length, 0);
 
   await pairNow();
+  result({ why: "expired" });
+  assert.match(txt(role(m, "error")), /pairing code expired.*Allow pairing.*new code/);
+  assert.equal(cmds(m, "diagnose").length, 0);
+
+  await pairNow();
   result({});
   assert.equal(txt(role(m, "error")), "Could not pair with 10.0.0.2:24832.");
   assert.equal(role(m, "status").hidden, true);

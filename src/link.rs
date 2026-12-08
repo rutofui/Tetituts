@@ -334,6 +334,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(feature = "dev-hooks")]
+pub(crate) struct InputTrace {
+    pub log: Arc<crate::engine::control::LatencyLog>,
+    pub first: u64,
+    pub last: u64,
+    pub count: u64,
+}
+
 enum High {
     /// Frame sudah berkawat (`[len][tag][isi]`).
     Wire(Vec<u8>),
@@ -342,6 +350,8 @@ enum High {
         lease: SessionId,
         input: Input,
         coalesce: bool,
+        #[cfg(feature = "dev-hooks")]
+        trace: Option<InputTrace>,
     },
 }
 
@@ -396,7 +406,13 @@ impl Shared {
         Ok(())
     }
 
-    fn push_input(&self, lease: SessionId, input: Input, coalesce: bool) -> Result<(), SendError> {
+    fn push_input(
+        &self,
+        lease: SessionId,
+        input: Input,
+        coalesce: bool,
+        #[cfg(feature = "dev-hooks")] trace: Option<InputTrace>,
+    ) -> Result<(), SendError> {
         let mut q = lock(&self.q);
         if q.closing || q.closed {
             return Err(SendError::Closed);
@@ -405,20 +421,34 @@ impl Shared {
             lease: tail_lease,
             input: tail,
             coalesce: true,
+            #[cfg(feature = "dev-hooks")]
+                trace: tail_trace,
         }) = q.high.back_mut()
         {
             if coalesce && *tail_lease == lease {
-                match (&mut *tail, input) {
+                let merged = match (&mut *tail, input) {
                     (Input::MoveTo { .. }, Input::MoveTo { .. }) => {
                         *tail = input;
-                        return Ok(());
+                        true
                     }
                     (Input::Motion { dx, dy }, Input::Motion { dx: ax, dy: ay }) => {
                         *dx = dx.saturating_add(ax);
                         *dy = dy.saturating_add(ay);
-                        return Ok(());
+                        true
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if merged {
+                    #[cfg(feature = "dev-hooks")]
+                    if let Some(tail) = tail_trace {
+                        if let Some(next) = trace {
+                            tail.last = next.last;
+                            tail.count += next.count;
+                        } else {
+                            tail.last = 0; // incomplete attribution
+                        }
+                    }
+                    return Ok(());
                 }
             }
         }
@@ -429,6 +459,8 @@ impl Shared {
             lease,
             input,
             coalesce,
+            #[cfg(feature = "dev-hooks")]
+            trace,
         });
         drop(q);
         self.wake();
@@ -605,12 +637,35 @@ impl MuxHandle {
 
     /// Mux memberi `seq` (monoton naik, setelah penggabungan) lalu mengirim `Frame::Input`.
     pub fn send_input(&self, lease: SessionId, input: Input) -> Result<(), SendError> {
-        self.shared().push_input(lease, input, true)
+        self.shared().push_input(
+            lease,
+            input,
+            true,
+            #[cfg(feature = "dev-hooks")]
+            None,
+        )
     }
 
     /// Pertahankan posisi masuk ke layar tujuan saat gerakan berikutnya masih mengantre.
     pub(crate) fn send_entry_input(&self, lease: SessionId, input: Input) -> Result<(), SendError> {
-        self.shared().push_input(lease, input, false)
+        self.shared().push_input(
+            lease,
+            input,
+            false,
+            #[cfg(feature = "dev-hooks")]
+            None,
+        )
+    }
+
+    #[cfg(feature = "dev-hooks")]
+    pub(crate) fn send_traced_input(
+        &self,
+        lease: SessionId,
+        input: Input,
+        entry: bool,
+        trace: InputTrace,
+    ) -> Result<(), SendError> {
+        self.shared().push_input(lease, input, !entry, Some(trace))
     }
 
     /// Kelas dari `Message::priority()`.
@@ -771,9 +826,10 @@ fn run(mut e: Engine, mut poll: Poll) {
 impl Engine {
     /// Satu putaran: waktu, layanan I/O, penutupan, minat soket. `Err` = berakhir.
     fn step(&mut self, poll: &Poll) -> io::Result<()> {
-        self.tick(Instant::now())?;
+        let now = Instant::now();
+        self.tick(now)?;
         self.service()?;
-        self.check_end()?;
+        self.check_end(now)?;
         self.sync_interest(poll)
     }
 
@@ -797,11 +853,6 @@ impl Engine {
                 n: KEEPALIVE_N_BASE + self.ping_count,
             });
             self.next_ping = now + self.shared.cfg.keepalive_interval;
-        }
-        if self.stalled.is_none()
-            && now.saturating_duration_since(self.last_rx) >= self.shared.cfg.dead_after
-        {
-            return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
     }
@@ -1056,8 +1107,26 @@ impl Engine {
         while buf.len() < BATCH_BYTES {
             match q.high.pop_front() {
                 Some(High::Wire(w)) => buf.extend_from_slice(&w),
-                Some(High::Input { lease, input, .. }) => {
+                Some(High::Input {
+                    lease,
+                    input,
+                    #[cfg(feature = "dev-hooks")]
+                    trace,
+                    #[cfg(feature = "dev-hooks")]
+                    coalesce,
+                    ..
+                }) => {
                     self.next_seq += 1;
+                    #[cfg(feature = "dev-hooks")]
+                    if let Some(trace) = trace {
+                        trace.log.record_v2(
+                            Some(lease),
+                            if coalesce { "mux" } else { "mux_entry" },
+                            self.next_seq,
+                            (trace.first, trace.last, trace.count),
+                            Duration::ZERO,
+                        );
+                    }
                     let f = Frame::Input {
                         id: lease,
                         seq: self.next_seq,
@@ -1116,7 +1185,7 @@ impl Engine {
     }
 
     /// Penutupan lokal selesai: `close_notify` terkirim dan lawan sudah menutup.
-    fn check_end(&mut self) -> io::Result<()> {
+    fn check_end(&self, poll_woke_at: Instant) -> io::Result<()> {
         if self.stalled.is_some() {
             return Ok(());
         }
@@ -1128,6 +1197,12 @@ impl Engine {
         }
         if self.peer_eof {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Sesudah poll, baca dulu byte yang sudah tersedia sebelum menilai peer mati.
+        if self.closing.is_none()
+            && poll_woke_at.saturating_duration_since(self.last_rx) >= self.shared.cfg.dead_after
+        {
+            return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
     }
@@ -1312,6 +1387,35 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[cfg(feature = "dev-hooks")]
+    #[test]
+    fn lifecycle_diagnostic_mux_links_merged_captures_to_wire_seq() {
+        let tmp = crate::testkit::TempDir::new("mux-trace");
+        let path = tmp.path().join("latency");
+        let log = Arc::new(crate::engine::control::LatencyLog::open(&path).unwrap());
+        let (h, _rx, mut raw, _) = stalled_setup(MuxConfig::default());
+        for n in 4..=6 {
+            h.send_traced_input(
+                lease_id(),
+                Input::Motion { dx: 1, dy: 0 },
+                false,
+                InputTrace {
+                    log: log.clone(),
+                    first: n,
+                    last: n,
+                    count: 1,
+                },
+            )
+            .unwrap();
+        }
+        raw.pump_until_quiet(Duration::from_millis(150), T);
+        assert_eq!(inputs(&raw), vec![(1, Input::Motion { dx: 3, dy: 0 })]);
+        let rows = std::fs::read_to_string(path).unwrap();
+        let fields: Vec<_> = rows.split_whitespace().collect();
+        assert_eq!(fields[0], "v2");
+        assert_eq!(&fields[4..], &["mux", "1", "4", "6", "3"]);
     }
 
     // ------------------------------------------------------------ (a) memori
@@ -1745,20 +1849,38 @@ mod tests {
     }
 
     #[test]
+    fn keepalive_reads_queued_data_before_reporting_idle_timeout() {
+        let p = nb_connection_pair(DuplexOpts::default()).unwrap();
+        let mut raw = RawPeer::new(p.server);
+        raw.send_msg(&Message::Pong {
+            n: KEEPALIVE_N_BASE,
+        });
+        raw.send_msg(&result_msg(7));
+        // Byte sudah tiba sebelum thread mux mulai. Tenggat yang amat pendek
+        // memastikan pengiriman ke konsumen tetap didahulukan saat mux terlambat.
+        let cfg = MuxConfig {
+            keepalive_interval: Duration::from_nanos(1),
+            dead_after: Duration::from_nanos(2),
+            ..MuxConfig::default()
+        };
+        let s = side(p.client, cfg);
+        assert_eq!(next_msg(&s), result_msg(7));
+        assert_eq!(wait_closed(&s), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn keepalive_menjaga_koneksi_idle_hidup_tanpa_bocor_ke_inbound() {
         let cfg = MuxConfig {
             keepalive_interval: Duration::from_millis(40),
-            dead_after: Duration::from_millis(300),
+            dead_after: Duration::from_secs(1),
             ..MuxConfig::default()
         };
         let (a, b) = pair(DuplexOpts::default(), cfg.clone(), cfg);
         for s in [&a, &b] {
+            let received = s.rx.recv_timeout(Duration::from_millis(1200));
             assert!(
-                matches!(
-                    s.rx.recv_timeout(Duration::from_millis(1200)),
-                    Err(RecvTimeoutError::Timeout)
-                ),
-                "keepalive tidak boleh muncul di Inbound dan tidak boleh mati"
+                matches!(received, Err(RecvTimeoutError::Timeout)),
+                "keepalive tidak boleh muncul di Inbound dan tidak boleh mati: {received:?}"
             );
         }
         assert!(a.h.binding().is_alive() && b.h.binding().is_alive());

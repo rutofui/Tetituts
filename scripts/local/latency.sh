@@ -4,6 +4,8 @@ usage() {
   cat <<'U'
 Pemakaian: latency.sh [--report [BERKAS]] [--events N] [--interval-us US | --burst] [--release] [--logs DIR]
                       [--under-load] [--soak]
+  --cross-host A B PLAYBACK N EPSILON_NS [START_UTC_NS END_UTC_NS]
+                    analisis log v2 tersalin (tanpa menjalankan peer); hasil korelasi saja.
   --events N        jumlah event tekan/lepas (genap, bawaan 10000, atau 60000 dengan --under-load agar
                     jendela event tumpang tindih dengan transfer 1 GiB; tanpa motion)
   --interval-us US  jeda antar event di sumber berskrip (arahan `wait-us`), bawaan 1000 (1 ms = 1000 event/s,
@@ -27,6 +29,11 @@ U
 }
 set -eu
 . "$(dirname "$0")/lib.sh"
+if [ "${1:-}" = --cross-host ]; then
+  shift
+  [ "$#" = 5 ] || [ "$#" = 7 ] || die 2 "cross-host membutuhkan A B PLAYBACK N EPSILON_NS [START_UTC_NS END_UTC_NS]"
+  exec python3 -I "$(dirname "$0")/_lat.py" cross-host "$@"
+fi
 REPORT=""; REL=""; N=""; LOAD=0; SOAK=0; LOGS=""; IVL=1000; BURST=0
 while [ $# -gt 0 ]; do
   case $1 in
@@ -126,13 +133,15 @@ else kv source_playback "paced wait-us $IVL (satu event per jeda; latensi per ev
 kv under_load "$LOAD"
 [ $LOAD = 0 ] || sed 's/^/ /;s/^ //' "$WORK/xfer.res" | while IFS= read -r l; do kv "${l%%=*}" "${l#*=}"; done
 sed 's/^/ /;s/^ //' "$WORK/res.txt" | while IFS= read -r l; do kv "${l%%=*}" "${l#*=}"; done
-kv clock_now_minus_last_dispatched_ms "$(python3 -c "print(round(($NOW-$(field last_dispatched_ns "$WORK/res.txt"))/1e6,1))")"  # jam skrip vs jam host: harus positif dan kecil
+if [ -n "$(field last_dispatched_ns "$WORK/res.txt")" ]; then
+  kv clock_now_minus_last_dispatched_ms "$(python3 -c "print(round(($NOW-$(field last_dispatched_ns "$WORK/res.txt"))/1e6,1))")"  # jam skrip vs jam host: harus positif dan kecil
+fi
 LIMIT=5; [ $LOAD = 0 ] || LIMIT=10
 kv threshold_p95_ms "$LIMIT"
-P95=$(field latency_p95_ms "$WORK/res.txt")
+P95=$(field latency_p95_ns "$WORK/res.txt")
 if [ $LOAD = 1 ]; then
   # "saat transfer": p95 dari event di dalam jendela transfer; tanpa tumpang tindih = bukan bukti.
-  P95=$(field latency_during_transfer_p95_ms "$WORK/res.txt")
+  P95=$(field latency_during_transfer_p95_ns "$WORK/res.txt")
   [ "$(field xfer_complete "$WORK/xfer.res")" = 1 ] || { kv note "transfer 1 GiB tidak selesai"; P95=""; }
   EVT=$(field events_during_transfer "$WORK/res.txt")
   [ "${EVT:-0}" -ge 100 ] || { kv note "event di dalam jendela transfer < 100: bukan bukti saat transfer"; P95=""; }
@@ -141,6 +150,9 @@ OK=1
 [ "$RC" = 0 ] && [ -n "$P95" ] || OK=0
 [ "$(field seq_gaps "$WORK/res.txt")" = 0 ] && [ "$(field seq_duplicates "$WORK/res.txt")" = 0 ] \
   && [ "$(field count_missing "$WORK/res.txt")" = 0 ] && [ "$(field count_extra "$WORK/res.txt")" = 0 ] || OK=0
-[ "$OK" = 1 ] && python3 -c "import sys;sys.exit(0 if float('$P95')<=$LIMIT else 1)" || OK=0
+[ "$(field input_in "$WORK/res.txt")" = "$N" ] && [ "$(field dispatched "$WORK/res.txt")" = "$N" ] \
+  && [ "$(field seq_nonmonotonic "$WORK/res.txt")" = 0 ] && [ "$(field latency_negative "$WORK/res.txt")" = 0 ] \
+  && [ "$(field dispatched_other_leases "$WORK/res.txt")" = 0 ] || OK=0
+[ "$OK" = 1 ] && python3 -c "import sys;sys.exit(0 if int('$P95')<=$LIMIT*1000000 else 1)" || OK=0
 kv result "$([ $OK = 1 ] && echo lulus || echo gagal)"
 [ $OK = 1 ]

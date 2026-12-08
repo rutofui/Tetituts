@@ -51,7 +51,7 @@ use crate::transfer_mgr::{
     TransferMgr,
 };
 use crate::transfer_storage::{
-    prepare_receive_dir, Cache, PublishAction, PublishOutcome, Receiver,
+    prepare_receive_dir, Cache, PublishAction, PublishOutcome, Receiver, StageIdentity,
 };
 use crate::transport::{Connection, ShutdownHandle};
 
@@ -80,191 +80,318 @@ const CONFLICT_TIMEOUT: Duration = Duration::from_secs(300);
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
 const VERIFIED_TIMEOUT: Duration = Duration::from_secs(360);
 
-/// Kunci proses untuk buku catatan staging (baca-ubah-tulis).
-static LEDGER_LOCK: Mutex<()> = Mutex::new(());
-
-/// buku catatan staging di direktori MILIK APLIKASI (`books` =
-/// `cfg.cache_dir/staging-ledger`), tidak pernah di folder terima: folder terima bisa
-/// ditulis pihak lain (symlink tertanam) dan nama buku bisa ditebak dari device id.
-/// Satu buku per (jalur kanonik folder terima, `me`). Nama dir staging
-/// (`.tetituts-<32 hex>`) dibuat acak di dalam `transfer_storage` dan tidak
-/// dilaporkan ke kait; pekerja penerima mencatat selisih isi folder sebelum/sesudah
-/// `Receiver::begin`. Entri relatif terhadap folder terima, disaring `valid_rel`.
-/// `books` kosong (tanpa `cache_dir`) atau folder tak bisa dikanonikkan -> tanpa buku.
-fn ledger_path(books: &Path, dir: &Path, me: DeviceId) -> Option<PathBuf> {
-    if books.as_os_str().is_empty() {
-        return None;
-    }
-    let canon = dir.canonicalize().ok()?;
-    let h = Sha256::digest(canon.as_os_str().as_encoded_bytes());
-    Some(books.join(format!("{}-{}", hex(&h[..16]), hex(&me))))
+/// Active books belong to this profile. Only immutable, previously sealed paths
+/// are handed to recovery workers. Revisiting a destination keeps its active book.
+#[derive(Default)]
+struct Ledger {
+    books: PathBuf,
+    opened: Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// `.tetituts-<32 hex>` murni.
-fn is_staging_name(name: &str) -> bool {
-    name.strip_prefix(".tetituts-")
+fn nonce() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|_| io::Error::other("could not generate a ledger name"))?;
+    Ok(hex(&bytes))
+}
+
+fn valid_rel(rel: &str) -> bool {
+    rel.strip_prefix("Tetituts/")
+        .unwrap_or(rel)
+        .strip_prefix(".tetituts-s2-")
         .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Entri buku: `<nama>` atau `Tetituts/<nama>` (subfolder `prepare_receive_dir`).
-fn valid_rel(rel: &str) -> bool {
-    is_staging_name(rel.strip_prefix("Tetituts/").unwrap_or(rel))
+fn sync_parent(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    std::fs::File::open(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
-/// Hanya berkas biasa (symlink/dir/perangkat ditolak -> buku kosong).
-fn ledger_read(path: &Path) -> Vec<String> {
-    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
-        return Vec::new();
+/// Windows commits the directory operation with MOVEFILE_WRITE_THROUGH.
+fn move_book(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+    #[cfg(windows)]
+    return crate::transfer_storage::move_durable(from, to, replace);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        if replace {
+            std::fs::rename(from, to)?;
+        } else {
+            renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)?;
+        }
+        sync_parent(to)
     }
-    std::fs::read_to_string(path)
-        .map(|t| {
-            t.lines()
-                .filter(|l| valid_rel(l))
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default()
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (from, to, replace);
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
-/// Tulis atomik tanpa mengikuti symlink: berkas sementara `create_new` (O_EXCL) di
-/// direktori yang sama, lalu `rename` (mengganti entri, bukan target symlink).
-fn ledger_write(path: &Path, text: &str) -> io::Result<()> {
+const MAX_BOOK_BYTES: u64 = 1024 * 1024;
+const BOOK_HEADER: &str = "tetituts-staging-v2";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct BookEntry {
+    rel: String,
+    identity: StageIdentity,
+}
+
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.is_symlink()
+    }
+}
+
+fn read_book(path: &Path) -> io::Result<Vec<BookEntry>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let m = file.metadata()?;
+    if is_link(&m) || !m.is_file() || m.len() > MAX_BOOK_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let mut text = String::new();
+    file.take(MAX_BOOK_BYTES + 1).read_to_string(&mut text)?;
+    let (version, body) = text.split_once('\n').ok_or(io::ErrorKind::InvalidData)?;
+    let key = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    if version != format!("{BOOK_HEADER} {key}") || text.len() as u64 > MAX_BOOK_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let entries: Vec<BookEntry> = serde_json::from_str(body)?;
+    if !entries.iter().all(|e| valid_rel(&e.rel)) {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(entries)
+}
+
+fn write_book(path: &Path, entries: &[BookEntry]) -> io::Result<()> {
     use std::io::Write;
-    if let Some(books) = path.parent() {
-        let mut b = std::fs::DirBuilder::new();
-        b.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
-        b.create(books)?;
+    let key = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let text = format!("{BOOK_HEADER} {key}\n{}", serde_json::to_string(entries)?);
+    if text.len() as u64 > MAX_BOOK_BYTES {
+        return Err(io::ErrorKind::StorageFull.into());
     }
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp); // sisa crash; remove_file tidak mengikuti symlink
+    let tmp = path.with_extension(format!("tmp-{}", nonce()?));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&tmp)?;
-    f.write_all(text.as_bytes())?;
-    drop(f);
-    std::fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })
-}
-
-/// Catat `rel` milik `me` untuk folder terima `dir`; entri yang dirinya sudah tidak
-/// ada dibuang (buku tetap kecil: hanya staging yang masih hidup).
-pub(crate) fn ledger_note(books: &Path, dir: &Path, me: DeviceId, rel: &str) {
-    if !valid_rel(rel) {
-        return;
+    let result = (|| {
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        move_book(&tmp, path, true)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(tmp);
     }
-    let Some(path) = ledger_path(books, dir, me) else {
-        return;
-    };
-    let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut keep: Vec<String> = ledger_read(&path)
-        .into_iter()
-        .filter(|r| dir.join(r).exists())
-        .collect();
-    if !keep.iter().any(|r| r == rel) {
-        keep.push(rel.to_owned());
-    }
-    let mut text = keep.join("\n");
-    text.push('\n');
-    let _ = ledger_write(&path, &text);
+    result
 }
 
-/// Nama dir staging di `base` (hanya direktori sungguhan).
-fn staging_names(base: &Path) -> Vec<String> {
-    let Ok(rd) = std::fs::read_dir(base) else {
-        return Vec::new();
-    };
-    rd.flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_owned();
-            (is_staging_name(&name) && e.file_type().ok()?.is_dir()).then_some(name)
-        })
-        .collect()
-}
-
-/// Catat staging baru di `dest` (hasil `prepare_receive_dir(dir)`) milik `me`:
-/// semua dir staging di `dest` yang tidak ada di `before`.
-/// ponytail: dua profil yang memulai `Receiver::begin` di folder yang sama pada
-/// milidetik yang sama bisa saling mencatat staging; akibatnya hanya terbatas pada
-/// sapuan setelah crash. Perbaikan tuntas butuh nama staging dari `transfer_storage`.
-fn note_new_staging(books: &Path, dir: &Path, me: DeviceId, dest: &Path, before: &[String]) {
-    let sub = dir.canonicalize().is_ok_and(|c| c.as_path() != dest);
-    for n in staging_names(dest) {
-        if !before.contains(&n) {
-            let rel = if sub { format!("Tetituts/{n}") } else { n };
-            ledger_note(books, dir, me, &rel);
+impl Ledger {
+    fn quarantine_legacy(&self) -> io::Result<()> {
+        if self.books.as_os_str().is_empty() {
+            return Ok(());
         }
-    }
-}
-
-/// hapus sisa staging yatim yang TERCATAT di buku `me` untuk `dir`
-/// (instans/profil lain di folder yang sama tidak tersentuh, juga berkas pengguna).
-/// Hanya direktori sungguhan (tidak mengikuti symlink, juga subfolder `Tetituts`)
-/// berpola `.tetituts-<32 hex>`. Dipanggil saat start (tak ada transfer hidup) dan
-/// saat folder terima berganti. Mengembalikan jumlah yang dihapus; bukunya dihapus.
-pub(crate) fn sweep_orphans(books: &Path, dir: &Path, me: DeviceId) -> usize {
-    let Some(path) = ledger_path(books, dir, me) else {
-        return 0;
-    };
-    let sweep_path = path.with_extension("sweeping");
-    let _g = LEDGER_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut entries = if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-        if std::fs::rename(&path, &sweep_path).is_ok() {
-            ledger_read(&sweep_path)
-        } else {
-            ledger_read(&path)
+        let legacy = self.books.with_file_name("staging-ledger");
+        match std::fs::symlink_metadata(&legacy) {
+            Ok(_) => move_book(
+                &legacy,
+                &legacy.with_extension(format!("quarantine-{}", nonce()?)),
+                false,
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
         }
-    } else if std::fs::symlink_metadata(&sweep_path).is_ok_and(|m| m.is_file()) {
-        ledger_read(&sweep_path)
-    } else {
-        Vec::new()
-    };
-    // Juga gabungkan sisa berkas `.sweeping` sebelumnya jika ada.
-    let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
-    let sub_ok = real_dir(&dir.join("Tetituts"));
-    let mut n = 0;
-    let mut keep = Vec::new();
-    for rel in entries.drain(..) {
-        let p = if let Some(name) = rel.strip_prefix("Tetituts/") {
-            if !sub_ok {
-                continue;
+        Ok(())
+    }
+
+    fn path(&self, dir: &Path, me: DeviceId) -> PathBuf {
+        let h = Sha256::digest(dir.as_os_str().as_encoded_bytes());
+        self.books.join(format!("{}-{}", hex(&h[..16]), hex(&me)))
+    }
+
+    /// dir is canonical. Seal before admission, including pending generations
+    /// left by a crash during an earlier sweep. No directory payload is examined.
+    fn open(&self, dir: &Path, me: DeviceId) -> io::Result<Vec<PathBuf>> {
+        if self.books.as_os_str().is_empty() {
+            return Ok(Vec::new());
+        }
+        let path = self.path(dir, me);
+        let mut opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if opened.contains(&path) {
+            return Ok(Vec::new());
+        }
+        self.quarantine_legacy()?;
+        match std::fs::symlink_metadata(&self.books) {
+            Ok(m) if m.is_dir() && !is_link(&m) => (),
+            Ok(_) => return Err(io::ErrorKind::InvalidData.into()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                opened.insert(path);
+                return Ok(Vec::new());
             }
-            dir.join("Tetituts").join(name)
-        } else {
-            dir.join(&rel)
-        };
-        if !real_dir(&p) {
-            continue;
+            Err(e) => return Err(e),
         }
-        if std::fs::remove_dir_all(&p).is_ok() {
-            n += 1;
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => move_book(
+                &path,
+                &path.with_extension(format!("batch-{}", nonce()?)),
+                false,
+            )?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        let mut batches = Vec::new();
+        for entry in std::fs::read_dir(&self.books)? {
+            let candidate = entry?.path();
+            if candidate.file_stem() == path.file_name()
+                && candidate
+                    .extension()
+                    .and_then(|x| x.to_str())
+                    .and_then(|x| x.strip_prefix("batch-"))
+                    .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                batches.push(candidate);
+            }
+        }
+        opened.insert(path);
+        Ok(batches)
+    }
+
+    fn note(
+        &self,
+        dir: &Path,
+        me: DeviceId,
+        dest: &Path,
+        name: &str,
+        identity: StageIdentity,
+    ) -> io::Result<()> {
+        if self.books.as_os_str().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "file reception requires a profile cache directory",
+            ));
+        }
+        let rel = if dest == dir {
+            name.to_owned()
+        } else if dest == dir.join("Tetituts") {
+            format!("Tetituts/{name}")
         } else {
-            keep.push(rel);
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        if !valid_rel(&rel) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let path = self.path(dir, me);
+        let opened = self.opened.lock().unwrap_or_else(|e| e.into_inner());
+        if !opened.contains(&path) {
+            return Err(io::Error::other("receive folder is not initialized"));
+        }
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(&self.books)?;
+        let meta = std::fs::symlink_metadata(&self.books)?;
+        if is_link(&meta) || !meta.is_dir() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        sync_parent(&self.books)?;
+        let mut entries = match read_book(&path) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        entries.retain(|r| r.rel != rel && !matches!(std::fs::symlink_metadata(dir.join(&r.rel)), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        entries.push(BookEntry { rel, identity });
+        write_book(&path, &entries)
+    }
+
+    fn activate(&self, requested: &Path, me: DeviceId) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+        let dir = requested.canonicalize().inspect_err(|_| {
+            // Rollback must also be safe when the configured volume is offline.
+            let _ = self.quarantine_legacy();
+        })?;
+        let batches = self.open(&dir, me)?;
+        Ok((dir, batches))
+    }
+}
+
+fn schedule_sweep(cx: &mut HookCtx<'_>, dir: PathBuf, batches: Vec<PathBuf>) {
+    if !batches.is_empty() {
+        cx.spawn(
+            "xfer-sweep-staging",
+            Box::new(move |_| {
+                for batch in batches {
+                    let _ = sweep_batch(&dir, &batch);
+                }
+            }),
+        );
+    }
+}
+
+fn sweep_batch(dir: &Path, batch: &Path) -> io::Result<usize> {
+    let entries = read_book(batch)?;
+    let mut keep = Vec::new();
+    let mut removed = 0;
+    for entry in entries {
+        let sub = dir.join("Tetituts");
+        let (parent, name) = match entry.rel.strip_prefix("Tetituts/") {
+            Some(name) => (sub.as_path(), name),
+            None => (dir, entry.rel.as_str()),
+        };
+        match crate::transfer_storage::remove_recorded_stage(parent, name, entry.identity) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(_) => keep.push(entry),
         }
     }
     if keep.is_empty() {
-        let _ = std::fs::remove_file(&sweep_path);
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
-            let _ = std::fs::remove_file(&path);
-        }
+        std::fs::remove_file(batch)?;
+        sync_parent(batch)?;
     } else {
-        let mut text = keep.join("\n");
-        text.push('\n');
-        let _ = ledger_write(&sweep_path, &text);
+        write_book(batch, &keep)?;
     }
-    n
+    Ok(removed)
 }
 
 /// Kode `why` yang dipetakan tabel WHY `desktop/ui/panels/transfer.js`. Kode baru
 /// WAJIB lewat TIKET (tambahkan di tabel UI lalu di sini).
-pub(crate) const WHY_CODES: [&str; 23] = [
+pub(crate) const WHY_CODES: [&str; 24] = [
     "relay_broken",
     "peer_gone",
     "peer_cancelled",
@@ -286,6 +413,7 @@ pub(crate) const WHY_CODES: [&str; 23] = [
     "no_space",
     "invalid_manifest",
     "unsupported",
+    "unsafe_volume",
     "bad_resume",
     "io",
 ];
@@ -806,8 +934,9 @@ pub(crate) struct XferPart {
     auto_accept: bool,
     receive_dir: PathBuf,
     cache_dir: PathBuf,
-    /// direktori buku staging (milik aplikasi); kosong = tanpa buku.
-    books: PathBuf,
+    /// Private per-profile receipt directory and locations opened in this lifetime.
+    ledger: Arc<Ledger>,
+    startup_sweep: Option<(PathBuf, Vec<PathBuf>)>,
     cache_quota: u64,
     cache: Arc<Mutex<Option<Cache>>>,
     last_sweep: Option<Instant>,
@@ -846,21 +975,18 @@ impl XferPart {
             cfg.limits.clone(),
         );
         mgr.set_auto_accept(settings.auto_accept_files);
-        let books = if cfg.cache_dir.as_os_str().is_empty() {
-            PathBuf::new()
-        } else {
-            cfg.cache_dir.join("staging-ledger")
-        };
-        if !receive_dir.as_os_str().is_empty() {
-            // sapuan staging yatim di luar thread engine (disk).
-            let dir = receive_dir.clone();
-            let books = books.clone();
-            let _ = std::thread::Builder::new()
-                .name("tetituts-xfer-sweep".into())
-                .spawn(move || {
-                    sweep_orphans(&books, &dir, me);
-                });
-        }
+        let ledger = Arc::new(Ledger {
+            books: if cfg.cache_dir.as_os_str().is_empty() {
+                PathBuf::new()
+            } else {
+                cfg.cache_dir.join("staging-ledger-v2")
+            },
+            ..Ledger::default()
+        });
+        let startup_sweep = ledger
+            .activate(&receive_dir, me)
+            .ok()
+            .filter(|(_, batches)| !batches.is_empty());
         XferPart {
             me: Origin {
                 id: me,
@@ -872,7 +998,8 @@ impl XferPart {
             receive_dir,
             // `Cache::open` mengosongkan direktorinya: pakai subfolder khusus.
             cache_dir: cfg.cache_dir.join("clip-files"),
-            books,
+            ledger,
+            startup_sweep,
             cache_quota: cfg.limits.cache_quota_bytes,
             cache: Arc::new(Mutex::new(None)),
             last_sweep: None,
@@ -1226,22 +1353,9 @@ impl XferPart {
                 self.mgr.set_name(s.name.clone());
                 if !s.receive_dir.as_os_str().is_empty() && s.receive_dir != self.receive_dir {
                     self.receive_dir = s.receive_dir.clone();
-                    // Sapu folder baru hanya bila tak ada penerimaan hidup (staging
-                    // milik transfer berjalan tidak boleh ikut terhapus).
-                    let busy = self
-                        .meta
-                        .iter()
-                        .any(|(o, m)| m.kind == Kind::In && self.run.contains_key(o));
-                    if !busy {
-                        let dir = self.receive_dir.clone();
-                        let books = self.books.clone();
-                        let me = self.me.id;
-                        cx.spawn(
-                            "xfer-sweep-staging",
-                            Box::new(move |_tx: JobTx| {
-                                sweep_orphans(&books, &dir, me);
-                            }),
-                        );
+                    if let Ok((dir, batches)) = self.ledger.activate(&self.receive_dir, self.me.id)
+                    {
+                        schedule_sweep(cx, dir, batches);
                     }
                 }
                 return;
@@ -1643,7 +1757,7 @@ impl XferPart {
         let (cache, cache_dir, quota) =
             (self.cache.clone(), self.cache_dir.clone(), self.cache_quota);
         let dir = self.receive_dir.clone();
-        let books = self.books.clone();
+        let ledger = self.ledger.clone();
         let me = self.me.id;
         cx.spawn(
             "xfer-receiver",
@@ -1668,11 +1782,19 @@ impl XferPart {
                             }
                         }
                     } else {
+                        let (dir, batches) = ledger.activate(&dir, me)?;
+                        for batch in batches {
+                            let _ = sweep_batch(&dir, &batch);
+                        }
                         let dest = prepare_receive_dir(&dir)?;
                         check_free_space(&dest, manifest.total_file_bytes())?;
-                        let before = staging_names(&dest);
-                        let r = Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES)?;
-                        note_new_staging(&books, &dir, me, &dest, &before);
+                        let r = Receiver::begin_recorded(
+                            &dest,
+                            manifest,
+                            hashes,
+                            MAX_TOTAL_BYTES,
+                            |name, id| ledger.note(&dir, me, &dest, name, id()?),
+                        )?;
                         Ok((r, None, Some(dest)))
                     }
                 })();
@@ -2587,12 +2709,27 @@ impl XferPart {
                         };
                         self.run(cx, eff);
                     }
-                    Err(_) => {
+                    Err(e) => {
                         self.ev("publish_err");
-                        if self.meta[&offer].purpose == Purpose::Clipboard {
+                        let clipboard = self.meta[&offer].purpose == Purpose::Clipboard;
+                        if clipboard {
                             self.bridges.push(Bridge::Failed { from: peer, offer });
                         }
-                        let eff = self.mgr.publish_failed(now, offer, "io".into());
+                        let why = if e.kind() == io::ErrorKind::Unsupported {
+                            let message = if clipboard {
+                                "The clipboard cache cannot safely save these files. Try sending them from Files instead."
+                            } else {
+                                "This volume cannot safely save the transfer. Choose a different receive folder and send the files again."
+                            };
+                            cx.emit(EngineEvent::Notice {
+                                code: "files_publish_unsupported",
+                                message: message.into(),
+                            });
+                            "unsafe_volume"
+                        } else {
+                            "io"
+                        };
+                        let eff = self.mgr.publish_failed(now, offer, why.into());
                         self.run(cx, eff);
                     }
                 }
@@ -2654,7 +2791,14 @@ impl XferPart {
 
     // ------------------------------------------------------------ jam
 
+    pub(super) fn has_pending_sweep(&self) -> bool {
+        self.startup_sweep.is_some()
+    }
+
     pub fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
+        if let Some((dir, batches)) = self.startup_sweep.take() {
+            schedule_sweep(cx, dir, batches);
+        }
         let eff = self.mgr.tick(now);
         self.run(cx, eff);
         // Parkir kedaluwarsa (TTL).
@@ -3677,172 +3821,367 @@ mod tests {
         assert_eq!(x.parked[0].offer, [0x32; 16]);
     }
 
-    /// hanya staging yang tercatat di buku MILIK instans ini yang disapu.
+    fn fresh_ledger(cache: &Path) -> Ledger {
+        Ledger {
+            books: cache.join("staging-ledger-v2"),
+            ..Ledger::default()
+        }
+    }
+
+    fn stage_with_file(dir: &Path, ledger: &Ledger, owner: DeviceId) -> Receiver {
+        let manifest = transfer_manifest::validate(vec![ManifestEntry {
+            path: "payload".into(),
+            kind: EntryKind::File,
+            size: 4,
+        }])
+        .unwrap();
+        let dest = prepare_receive_dir(dir).unwrap();
+        Receiver::begin_recorded(
+            &dest,
+            manifest,
+            vec![Sha256::digest(b"data").into()],
+            4,
+            |name, id| ledger.note(dir, owner, &dest, name, id()?),
+        )
+        .unwrap()
+    }
+
+    // Re-enter this exact test in a subprocess so exit bypasses Rust destructors
+    // and the OS releases all open handles, including Windows directory pins.
     #[test]
-    fn sapuan_staging_yatim_hanya_yang_tercatat_milik_instans_ini() {
-        let tmp = TempDir::new("xfer-k22");
-        let root = &tmp.path().join("terima");
-        std::fs::create_dir(root).unwrap();
-        let books = tmp.path().join("cache/staging-ledger");
-        let mine = ".tetituts-0123456789abcdef0123456789abcdef";
-        let mine_sub = ".tetituts-ffffffffffffffffffffffffffffffff";
-        let theirs = ".tetituts-1111111111111111111111111111111a";
-        let theirs2 = ".tetituts-2222222222222222222222222222222b";
-        let sub = root.join("Tetituts");
-        std::fs::create_dir_all(root.join(mine).join("sub")).unwrap();
-        std::fs::write(root.join(mine).join("sub/x"), b"x").unwrap();
-        std::fs::create_dir_all(sub.join(mine_sub)).unwrap();
-        // Staging profil lain (tercatat di bukunya, atau tak tercatat sama sekali).
-        std::fs::create_dir(root.join(theirs)).unwrap();
-        std::fs::create_dir(root.join(theirs2)).unwrap();
-        ledger_note(&books, root, ME, mine);
-        ledger_note(&books, root, ME, &format!("Tetituts/{mine_sub}"));
-        ledger_note(&books, root, Q, theirs);
-        // Nama mirip, berkas biasa, berkas/folder pengguna, entri buku palsu.
-        let user_dir = root.join(".tetituts-bukan-staging");
-        std::fs::create_dir(&user_dir).unwrap();
-        let hex_file = root.join(".tetituts-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
-        std::fs::write(&hex_file, b"milik pengguna").unwrap();
-        let doc = root.join("dokumen.txt");
-        std::fs::write(&doc, b"d").unwrap();
-        ledger_note(&books, root, ME, "../dokumen.txt");
-        ledger_note(
-            &books,
-            root,
-            ME,
-            ".tetituts-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-        );
-        assert_eq!(sweep_orphans(&books, root, ME), 2);
-        assert!(!root.join(mine).exists());
-        assert!(!sub.join(mine_sub).exists());
-        assert!(
-            root.join(theirs).exists() && root.join(theirs2).exists(),
-            "staging profil lain tidak boleh tersapu"
-        );
-        assert!(user_dir.exists() && doc.exists() && sub.exists());
-        // Berkas pengguna berpola hex ikut tersapu hanya bila SENGAJA dicatat: dicatat
-        // palsu di atas (bukan direktori) -> tetap ada.
-        assert!(hex_file.exists());
-        // Buku milik lain tetap ada; sapuan kedua tidak menyentuh apa pun.
-        assert_eq!(sweep_orphans(&books, root, ME), 0);
-        assert_eq!(sweep_orphans(&books, root, Q), 1);
-        assert!(!root.join(theirs).exists() && root.join(theirs2).exists());
+    fn stage_crash_child() {
+        let Some(root) = std::env::var_os("TETITUTS_W2_CRASH_DIR") else {
+            return;
+        };
+        let dir = Path::new(&root);
+        let dest = prepare_receive_dir(dir).unwrap();
+        let ledger = fresh_ledger(&PathBuf::from(
+            std::env::var_os("TETITUTS_W2_CACHE").unwrap(),
+        ));
+        let phase = std::env::var("TETITUTS_W2_PHASE").unwrap();
+        ledger.opened.lock().unwrap().insert(ledger.path(dir, ME));
+        let manifest = transfer_manifest::validate(vec![ManifestEntry {
+            path: "tree/payload".into(),
+            kind: EntryKind::File,
+            size: 4,
+        }])
+        .unwrap();
+        let mut r = Receiver::begin_recorded(
+            &dest,
+            manifest,
+            vec![Sha256::digest(b"data").into()],
+            4,
+            |name, id| {
+                assert_eq!(std::fs::read_dir(dest.join(name))?.count(), 0);
+                if phase == "before" {
+                    std::process::exit(31);
+                }
+                ledger.note(dir, ME, &dest, name, id()?)?;
+                if phase == "commit" {
+                    std::process::exit(31);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        r.write_chunk(r.position().unwrap(), b"da").unwrap();
+        std::process::exit(31);
+    }
+
+    fn crash_stage(dir: &Path, cache: &Path, phase: &str) -> PathBuf {
+        let before = staging_of(dir);
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine::sharing::xfer::tests::stage_crash_child",
+                "--test-threads=1",
+            ])
+            .env("TETITUTS_W2_CRASH_DIR", dir)
+            .env("TETITUTS_W2_CACHE", cache)
+            .env("TETITUTS_W2_PHASE", phase)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(31));
+        let names: Vec<_> = staging_of(dir)
+            .into_iter()
+            .filter(|n| !before.contains(n))
+            .collect();
+        assert_eq!(names.len(), 1);
+        prepare_receive_dir(dir).unwrap().join(&names[0])
     }
 
     #[test]
-    fn staging_baru_di_folder_terima_dicatat_di_buku_instans() {
-        let tmp = TempDir::new("xfer-k2note");
-        let root = tmp.path().canonicalize().unwrap().join("terima");
-        std::fs::create_dir(&root).unwrap();
-        let books = tmp.path().join("cache/staging-ledger");
-        let old = ".tetituts-3333333333333333333333333333333c";
-        std::fs::create_dir(root.join(old)).unwrap();
-        let before = staging_names(&root);
-        let new = ".tetituts-4444444444444444444444444444444d";
-        std::fs::create_dir(root.join(new)).unwrap();
-        note_new_staging(&books, &root, ME, &root, &before);
-        // tidak ada buku di folder terima; buku ada di direktori aplikasi.
-        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
-        assert_eq!(std::fs::read_dir(&books).unwrap().count(), 1);
-        assert_eq!(sweep_orphans(&books, &root, ME), 1);
-        assert!(!root.join(new).exists());
-        assert!(
-            root.join(old).exists(),
-            "sudah ada sebelum begin: bukan milik kita"
+    fn crash_before_commit_leaves_only_an_empty_unowned_directory() {
+        let tmp = TempDir::new("book-crash-empty");
+        let dir = tmp.path().canonicalize().unwrap();
+        let cache = dir.join("profile");
+        let empty = crash_stage(&dir, &cache, "before");
+        let recorded = crash_stage(&dir, &cache, "commit");
+        assert_eq!(std::fs::read_dir(&empty).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&recorded).unwrap().count(), 0);
+        let batch = fresh_ledger(&cache).open(&dir, ME).unwrap().pop().unwrap();
+        assert_eq!(sweep_batch(&dir, &batch).unwrap(), 1);
+        assert!(empty.exists() && !recorded.exists());
+    }
+
+    fn publish_checked(dir: &Path, mut receiver: Receiver, name: &str) {
+        receiver
+            .write_chunk(receiver.position().unwrap(), b"data")
+            .unwrap();
+        receiver.publish(name).unwrap();
+        assert_eq!(
+            Sha256::digest(std::fs::read(dir.join(name).join("payload")).unwrap()),
+            Sha256::digest(b"data")
         );
     }
 
-    /// R-1 (regresi): folder terima 0777 milik bersama; penyerang lokal menanam
-    /// symlink bernama buku lama (`.tetituts-staging-<hex me>`) ke berkas korban, dan
-    /// (andai bisa) symlink di jalur buku baru. Mencatat dan menyapu staging tidak
-    /// pernah menulis/menghapus lewat symlink, dan tidak ada yang ditulis ke folder
-    /// terima selain staging itu sendiri.
+    #[test]
+    fn interleaved_profile_begins_record_only_their_pinned_stage() {
+        let tmp = TempDir::new("book-interleave");
+        let dir = tmp.path().canonicalize().unwrap();
+        let dest = prepare_receive_dir(&dir).unwrap();
+        let a = fresh_ledger(&dir.join("a"));
+        let b = fresh_ledger(&dir.join("b"));
+        a.open(&dir, ME).unwrap();
+        b.open(&dir, Q).unwrap();
+        let mut receiver_b = None;
+        let manifest = transfer_manifest::validate(vec![ManifestEntry {
+            path: "payload".into(),
+            kind: EntryKind::File,
+            size: 4,
+        }])
+        .unwrap();
+        let receiver_a = Receiver::begin_recorded(
+            &dest,
+            manifest,
+            vec![Sha256::digest(b"data").into()],
+            4,
+            |name, identity| {
+                // B completes registration between A's mkdir/pin and A's commit.
+                receiver_b = Some(stage_with_file(&dir, &b, Q));
+                a.note(&dir, ME, &dest, name, identity()?)
+            },
+        )
+        .unwrap();
+        let a_entries = read_book(&a.path(&dir, ME)).unwrap();
+        let b_entries = read_book(&b.path(&dir, Q)).unwrap();
+        assert_eq!((a_entries.len(), b_entries.len()), (1, 1));
+        assert_ne!(a_entries[0].rel, b_entries[0].rel);
+        receiver_a.cancel().unwrap();
+        publish_checked(&dest, receiver_b.unwrap(), "b-verified");
+    }
+
+    #[test]
+    fn sealed_batches_survive_two_restarts_and_a_delayed_sweep() {
+        let tmp = TempDir::new("book-generations");
+        let dir = tmp.path().canonicalize().unwrap();
+        let dest = prepare_receive_dir(&dir).unwrap();
+        let cache = dir.join("profile-a");
+        let ledger = fresh_ledger(&cache);
+        assert!(ledger.open(&dir, ME).unwrap().is_empty());
+        let foreign = fresh_ledger(&dir.join("profile-b"));
+        foreign.open(&dir, Q).unwrap();
+        let other = stage_with_file(&dir, &foreign, Q);
+        let a = crash_stage(&dir, &cache, "partial");
+        let second = fresh_ledger(&cache);
+        let first_batches = second.open(&dir, ME).unwrap();
+        assert_eq!(first_batches.len(), 1);
+        let b = crash_stage(&dir, &cache, "partial");
+        let third = fresh_ledger(&cache);
+        let batches = third.open(&dir, ME).unwrap();
+        assert_eq!(batches.len(), 2);
+        assert!(batches.contains(&first_batches[0]));
+        let current = stage_with_file(&dir, &third, ME);
+        // Switching away and back during an active transfer cannot seal it.
+        let alternate = dir.join("alternate");
+        std::fs::create_dir(&alternate).unwrap();
+        third.activate(&alternate, ME).unwrap();
+        assert!(third.open(&dir, ME).unwrap().is_empty());
+        for batch in batches {
+            assert_eq!(sweep_batch(&dir, &batch).unwrap(), 1);
+        }
+        assert!(!a.exists() && !b.exists());
+        publish_checked(&dest, current, "current");
+        publish_checked(&dest, other, "foreign");
+    }
+
+    #[test]
+    fn delayed_startup_and_folder_change_workers_only_touch_their_sealed_batch() {
+        for startup in [true, false] {
+            let tmp = TempDir::new("sweep-trigger");
+            let root = tmp.path().canonicalize().unwrap();
+            let next = root.join("receive");
+            std::fs::create_dir(&next).unwrap();
+            let orphan = crash_stage(&next, &root.join("cache"), "partial");
+            let initial = if startup { &next } else { &root };
+            let cfg = EngineConfig::new("me", 1, "profile", initial.clone(), root.join("cache"));
+            let mut settings = Settings::secure_defaults("me", 1, initial.clone());
+            let mut part = XferPart::new(ME, &cfg, &settings);
+            let mut host = MockHost::new();
+            host.inline = false;
+            if startup {
+                let now = host.now;
+                part.tick(&mut HookCtx::new(&mut host), now);
+            } else {
+                settings.receive_dir = next.clone();
+                part.on_command(
+                    &mut HookCtx::new(&mut host),
+                    &EngineCommand::UpdateSettings(settings),
+                );
+            }
+            let current = stage_with_file(&next, &part.ledger, ME);
+            assert!(orphan.exists());
+            let idx = host
+                .held
+                .iter()
+                .position(|(name, _)| name == "xfer-sweep-staging")
+                .unwrap();
+            let (_, job) = host.held.remove(idx);
+            job(JobTx::new(host.jobs_tx.clone(), Arc::new(|| {})));
+            assert!(!orphan.exists());
+            publish_checked(&prepare_receive_dir(&next).unwrap(), current, "complete");
+        }
+    }
+
+    #[test]
+    fn a_failed_book_commit_aborts_before_materializing_the_manifest() {
+        let tmp = TempDir::new("book-write-failure");
+        let dir = tmp.path().canonicalize().unwrap();
+        let dest = prepare_receive_dir(&dir).unwrap();
+        let ledger = fresh_ledger(&dir.join("profile"));
+        ledger.open(&dir, ME).unwrap();
+        std::fs::create_dir_all(&ledger.books).unwrap();
+        std::fs::write(ledger.path(&dir, ME), b"unsupported or torn book").unwrap();
+        let m = transfer_manifest::validate(vec![ManifestEntry {
+            path: "top/payload".into(),
+            kind: EntryKind::File,
+            size: 1,
+        }])
+        .unwrap();
+        let e = Receiver::begin_recorded(&dest, m, vec![[0; 32]], 1, |name, identity| {
+            assert_eq!(std::fs::read_dir(dest.join(name))?.count(), 0);
+            ledger.note(&dir, ME, &dest, name, identity()?)
+        })
+        .err()
+        .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData);
+        assert!(staging_of(&dir).is_empty());
+        assert_eq!(
+            std::fs::read(ledger.path(&dir, ME)).unwrap(),
+            b"unsupported or torn book"
+        );
+    }
+
+    #[test]
+    fn failed_cleanup_retries_and_legacy_books_are_quarantined() {
+        let tmp = TempDir::new("book-retry");
+        let dir = tmp.path().canonicalize().unwrap();
+        let cache = dir.join("profile");
+        let old = cache.join("staging-ledger");
+        std::fs::create_dir_all(&old).unwrap();
+        let legacy_stage = ".tetituts-0123456789abcdef0123456789abcdef";
+        std::fs::create_dir(dir.join(legacy_stage)).unwrap();
+        for book in ["active", "old.sweeping"] {
+            std::fs::write(old.join(book), legacy_stage).unwrap();
+        }
+        let one = fresh_ledger(&cache);
+        one.open(&dir, ME).unwrap();
+        assert!(!old.exists());
+        let quarantine = std::fs::read_dir(&cache)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("staging-ledger.quarantine-")
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(quarantine.join("old.sweeping")).unwrap(),
+            legacy_stage
+        );
+        let st = crash_stage(&dir, &cache, "partial");
+        let name = st.file_name().unwrap().to_str().unwrap();
+        assert!(!name
+            .strip_prefix(".tetituts-")
+            .is_some_and(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit())));
+        let moved = dir.join("original");
+        std::fs::rename(&st, &moved).unwrap();
+        std::fs::create_dir(&st).unwrap();
+        std::fs::write(st.join("sentinel"), b"sentinel").unwrap();
+        let two = fresh_ledger(&cache);
+        let batch = two.open(&dir, ME).unwrap().pop().unwrap();
+        assert_eq!(sweep_batch(&dir, &batch).unwrap(), 0);
+        assert_eq!(read_book(&batch).unwrap().len(), 1);
+        assert_eq!(std::fs::read(st.join("sentinel")).unwrap(), b"sentinel");
+        std::fs::rename(&st, dir.join("replacement")).unwrap();
+        std::fs::rename(&moved, &st).unwrap();
+        let three = fresh_ledger(&cache);
+        assert_eq!(three.open(&dir, ME).unwrap(), [batch.clone()]);
+        assert_eq!(sweep_batch(&dir, &batch).unwrap(), 1);
+        assert!(dir.join(legacy_stage).exists());
+    }
+
+    #[test]
+    fn copied_book_cannot_claim_another_profile_or_location() {
+        let tmp = TempDir::new("book-key");
+        let dir = tmp.path().canonicalize().unwrap();
+        let cache = dir.join("profile");
+        let original = crash_stage(&dir, &cache, "partial");
+        let ledger = fresh_ledger(&cache);
+        let book = ledger.path(&dir, ME);
+        let elsewhere = dir.join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        for forged in [ledger.path(&dir, Q), ledger.path(&elsewhere, ME)] {
+            std::fs::copy(&book, &forged).unwrap();
+            assert_eq!(
+                sweep_batch(&dir, &forged).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+            assert!(original.join("tree/payload").is_file());
+        }
+    }
+
     #[cfg(unix)]
     #[test]
-    fn rv_buku_staging_menulis_lewat_symlink() {
-        use std::os::unix::fs::{symlink, PermissionsExt};
-        let tmp = TempDir::new("xfer-rv-k2");
-        let base = tmp.path().canonicalize().unwrap();
-        let bersama = base.join("bersama");
-        std::fs::create_dir(&bersama).unwrap();
-        std::fs::set_permissions(&bersama, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let korban = base.join("korban.txt");
-        std::fs::write(&korban, b"asli").unwrap();
-        let korban2 = base.join("korban2.txt");
-        std::fs::write(&korban2, b"asli2").unwrap();
-        let lama = bersama.join(format!(".tetituts-staging-{}", hex(&ME)));
-        symlink(&korban, &lama).unwrap();
-        let books = base.join("cache/staging-ledger");
-        let path = ledger_path(&books, &bersama, ME).unwrap();
-        std::fs::create_dir_all(&books).unwrap();
-        symlink(&korban2, &path).unwrap();
-
-        let dest = prepare_receive_dir(&bersama).unwrap();
-        assert_eq!(
-            dest,
-            bersama.join("Tetituts"),
-            "folder bersama -> subfolder privat"
-        );
-        let before = staging_names(&dest);
-        let st = ".tetituts-5555555555555555555555555555555e";
-        std::fs::create_dir(dest.join(st)).unwrap();
-        note_new_staging(&books, &bersama, ME, &dest, &before);
-
-        assert_eq!(
-            std::fs::read(&korban).unwrap(),
-            b"asli",
-            "korban ditimpa lewat symlink buku lama"
-        );
-        assert_eq!(
-            std::fs::read(&korban2).unwrap(),
-            b"asli2",
-            "korban ditimpa lewat symlink buku baru"
-        );
-        assert!(
-            std::fs::symlink_metadata(&path).unwrap().is_file(),
-            "buku = berkas biasa"
-        );
-        let mut isi: Vec<String> = std::fs::read_dir(&bersama)
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
-        isi.sort();
-        assert_eq!(
-            isi,
-            [lama.file_name().unwrap().to_str().unwrap(), "Tetituts"]
-        );
-        assert_eq!(sweep_orphans(&books, &bersama, ME), 1);
-        assert!(!dest.join(st).exists());
-        assert_eq!(std::fs::read(&korban).unwrap(), b"asli");
-
-        // Buku berupa symlink ke daftar palsu: tidak dibaca, tidak ada yang disapu,
-        // hanya symlink-nya yang dihapus (target tetap).
-        let other = ".tetituts-6666666666666666666666666666666f";
-        std::fs::create_dir(dest.join(other)).unwrap();
-        let palsu = base.join("palsu.txt");
-        std::fs::write(&palsu, format!("Tetituts/{other}\n")).unwrap();
-        symlink(&palsu, &path).unwrap();
-        assert_eq!(sweep_orphans(&books, &bersama, ME), 0);
-        assert!(dest.join(other).exists());
-        assert!(palsu.exists() && std::fs::symlink_metadata(&path).is_err());
-
-        // `Tetituts` diganti symlink ke direktori lain yang
-        // berisi staging bernama sama dengan yang tercatat; sapuan tidak mengikutinya.
-        let before = staging_names(&dest);
-        let st2 = ".tetituts-7777777777777777777777777777777a";
-        std::fs::create_dir(dest.join(st2)).unwrap();
-        note_new_staging(&books, &bersama, ME, &dest, &before);
-        std::fs::rename(&dest, bersama.join("asli")).unwrap();
-        let lain = base.join("lain");
-        std::fs::create_dir_all(lain.join(st2)).unwrap();
-        symlink(&lain, &dest).unwrap();
-        assert_eq!(
-            sweep_orphans(&books, &bersama, ME),
-            0,
-            "sapuan mengikuti symlink `Tetituts`"
-        );
-        assert!(lain.join(st2).exists());
-        assert!(bersama.join("asli").join(st2).exists());
+    fn ledger_and_subfolder_symlinks_preserve_targets() {
+        use std::os::unix::fs::symlink;
+        let tmp = TempDir::new("book-symlink");
+        let dir = tmp.path().canonicalize().unwrap();
+        let ledger = fresh_ledger(&dir.join("profile"));
+        ledger.open(&dir, ME).unwrap();
+        let sub = dir.join("Tetituts");
+        std::fs::create_dir(&sub).unwrap();
+        let mut id = None;
+        let manifest = transfer_manifest::validate(vec![ManifestEntry {
+            path: "file".into(),
+            kind: EntryKind::File,
+            size: 1,
+        }])
+        .unwrap();
+        let receiver =
+            Receiver::begin_recorded(&sub, manifest, vec![[0; 32]], 1, |name, identity| {
+                let identity = identity()?;
+                ledger.note(&dir, ME, &sub, name, identity)?;
+                id = Some((name.to_owned(), identity));
+                Ok(())
+            })
+            .unwrap();
+        let (name, identity) = id.unwrap();
+        let victim = dir.join("victim");
+        std::fs::rename(&sub, &victim).unwrap();
+        symlink(&victim, &sub).unwrap();
+        let next = fresh_ledger(&dir.join("profile"));
+        let batch = next.open(&dir, ME).unwrap().pop().unwrap();
+        assert_eq!(sweep_batch(&dir, &batch).unwrap(), 0);
+        assert!(victim.join(&name).exists() && batch.exists());
+        drop(receiver);
+        let forged = dir.join("forged");
+        std::fs::write(&forged, b"sentinel").unwrap();
+        symlink(&forged, next.path(&dir, ME)).unwrap();
+        assert!(next.note(&dir, ME, &dir, &name, identity).is_err());
+        assert_eq!(std::fs::read(forged).unwrap(), b"sentinel");
     }
 
     #[test]
@@ -3911,9 +4250,14 @@ mod tests {
     // ---------------------------------------------------------------- PERBAIKAN 1
 
     fn staging_of(dir: &std::path::Path) -> Vec<String> {
-        let mut v = staging_names(dir);
-        v.extend(staging_names(&dir.join("Tetituts")));
-        v
+        [dir.to_owned(), dir.join("Tetituts")]
+            .into_iter()
+            .filter_map(|d| std::fs::read_dir(d).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| valid_rel(n))
+            .collect()
     }
 
     fn state_of(x: &XferPart, offer: OfferId) -> TransferState {

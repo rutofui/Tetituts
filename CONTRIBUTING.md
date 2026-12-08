@@ -6,7 +6,7 @@ Tetituts currently prioritizes desktop stability on macOS and Windows x64. Linux
 
 Search existing issues first. Describe the result you expected, what happened, and the shortest steps to reproduce it. For problems between devices, include the Tetituts and OS versions on both devices, which one controls the other, and the connection type. Screen arrangement, display scaling, and keyboard layout can matter for input issues. [Open the issue chooser](https://github.com/rutofui/Tetituts/issues/new/choose).
 
-Remove credentials, device names, private network addresses, and personal content from logs and screenshots. Use the private reporting process for vulnerabilities. [Security policy](SECURITY.md).
+Include the time and time zone, the action that failed, and how often it failed. For example, “14:20 UTC, Mac to Windows over wired LAN, input returned locally in 1 of 3 attempts after disconnecting.” For test packages include the Actions run or commit for each computer. Attachments are optional. Remove credentials, pairing codes, device names, addresses, file paths, clipboard contents and typed text. Use the private reporting process for suspected vulnerabilities. [Troubleshooting](docs/troubleshooting.md) · [Security policy](SECURITY.md)
 
 ## Build and test
 

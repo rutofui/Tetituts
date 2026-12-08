@@ -28,6 +28,8 @@ mod runtime;
 mod selftest_ui;
 mod store;
 mod tray;
+#[cfg(target_os = "windows")]
+mod windows_update;
 
 /// Seluruh perintah ditambah `$extra` (`identify_monitors` yang terikat ke runtime
 /// Wry, dan `dev_fixtures` pada build `dev-hooks`). Satu daftar K-5 untuk
@@ -223,9 +225,36 @@ fn fail_start(app: &tauri::AppHandle, detail: &str) {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "windows")]
+    if let Some((transaction, repair)) = windows_update::helper_args(&args) {
+        match windows_update::run_helper(transaction, repair) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("Tetituts Windows update helper: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if let Some(code) = self_test(&args) {
         std::process::exit(code);
     }
+    #[cfg(target_os = "windows")]
+    let qa_version = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--qa-update-version="))
+        .map(str::to_owned);
+    #[cfg(target_os = "windows")]
+    if qa_version.is_some() && !windows_update::qa_host() {
+        eprintln!("Tetituts: Windows updater QA commands require a disposable QA build.");
+        std::process::exit(2);
+    }
+    #[cfg(target_os = "windows")]
+    let update_successor = args.iter().any(|arg| arg == windows_update::SUCCESSOR_ARG);
+    #[cfg(target_os = "windows")]
+    let manual_repair = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--reconcile-windows-manual-install="))
+        .map(str::to_owned);
     // Argumen yang ditambahkan macOS/Tauri (mis. `-psn_...`) diabaikan oleh parse_args.
     let profile = match profile::parse_args(args) {
         Ok(profile) => profile,
@@ -244,10 +273,91 @@ fn main() {
     };
     let builder = register(tauri::Builder::default())
         .setup(move |app| {
+            let config_root = app.path().app_config_dir()?;
+            let package = std::env::current_exe()?;
+            #[cfg(target_os = "linux")]
+            let package = app
+                .env()
+                .appimage
+                .map(std::path::PathBuf::from)
+                .unwrap_or(package);
+            #[cfg(target_os = "windows")]
+            {
+                let version = app.package_info().version.to_string();
+                if let Some(repair_version) = &manual_repair {
+                    let status = match windows_update::reconcile_manual(
+                        app.handle(),
+                        &config_root,
+                        &package,
+                        repair_version,
+                    ) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!(
+                                "Tetituts could not reconcile the manual installation: {error}"
+                            );
+                            2
+                        }
+                    };
+                    app.handle().exit(status);
+                    return Ok(());
+                }
+                match windows_update::startup(
+                    app.handle(),
+                    &config_root,
+                    &package,
+                    update_successor,
+                ) {
+                    Ok(windows_update::Startup::Continue) => {}
+                    Ok(windows_update::Startup::Repairing) => {
+                        app.handle().exit(0);
+                        return Ok(());
+                    }
+                    Ok(windows_update::Startup::Busy) => {
+                        windows_update::qa_report("busy", &version);
+                        eprintln!("Tetituts is updating. Wait and try again.");
+                        app.handle().exit(2);
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        if windows_update::qa_host() {
+                            windows_update::qa_report("error", &error.to_string());
+                            app.handle().exit(2);
+                        } else {
+                            fail_start(app.handle(), &error.to_string());
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            match profile::PackageUse::acquire(
+                &config_root,
+                &package,
+                std::time::Duration::from_secs(2),
+            ) {
+                Ok(usage) => app.manage(usage),
+                Err(e) => {
+                    #[cfg(target_os = "windows")]
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        windows_update::qa_report("busy", &app.package_info().version.to_string());
+                        eprintln!("Tetituts is updating. Wait and try again.");
+                        app.handle().exit(2);
+                        return Ok(());
+                    }
+                    fail_start(app.handle(), &e.to_string());
+                    return Ok(());
+                }
+            };
+            let directory = profile.subdir(&config_root);
+            match profile::ProfileLock::acquire(&directory, std::time::Duration::from_secs(2)) {
+                Ok(lock) => app.manage(lock),
+                Err(e) => {
+                    fail_start(app.handle(), &e.to_string());
+                    return Ok(());
+                }
+            };
             #[cfg(feature = "dev-hooks")]
             {
-                let base = app.path().app_config_dir()?;
-                let directory = profile.subdir(&base);
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
                 eprintln!("Tetituts: test hooks enabled, marker {}", marker.display());
             }
@@ -258,6 +368,11 @@ fn main() {
             if let Err(detail) = started {
                 fail_start(app.handle(), &detail);
                 return Ok(());
+            }
+            #[cfg(target_os = "windows")]
+            {
+                app.manage(profile.clone());
+                windows_update::qa_after_start(app.handle().clone(), qa_version.clone());
             }
             // Tray gagal tidak fatal. Dock atau taskbar dapat memulihkan jendela.
             if let Err(e) = tray::install(app.handle()) {

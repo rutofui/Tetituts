@@ -90,6 +90,7 @@ impl ChordState {
 
 pub(crate) const LLKHF_EXTENDED: u32 = 0x01;
 pub(crate) const LLKHF_UP: u32 = 0x80;
+pub(crate) const VK_PACKET: u32 = 0xe7;
 pub(crate) const WM_MOUSEMOVE: u32 = 0x0200;
 pub(crate) const WM_LBUTTONDOWN: u32 = 0x0201;
 pub(crate) const WM_LBUTTONUP: u32 = 0x0202;
@@ -137,11 +138,16 @@ pub(crate) fn usage_for_scan(scan: u16) -> Option<u16> {
     (0x04_u16..=0xe7).find(|&u| crate::keymap::scan_code(u) == Some(scan))
 }
 
+/// VK_PACKET carries a UTF-16 code unit in the hook's scan field.
+pub(crate) fn hardware_scan(vk: u32, scan: u32) -> Option<u32> {
+    (vk != VK_PACKET).then_some(scan)
+}
+
 /// `scan`/`flags` dari `KBDLLHOOKSTRUCT`. Scan > 0xff (mis. Ctrl palsu AltGr 0x21d) tidak dipetakan.
 pub(crate) fn translate_key(vk: u32, scan: u32, flags: u32, extra: usize, tag: usize) -> KeyEv {
     let extended = flags & LLKHF_EXTENDED != 0;
     let usage = crate::keymap::usage_for_virtual_key(vk).or_else(|| {
-        let scan = u16::from(u8::try_from(scan).ok()?);
+        let scan = u16::from(u8::try_from(hardware_scan(vk, scan)?).ok()?);
         let full = if extended { 0xe000 | scan } else { scan };
         // NumLock tiba sebagai 0xe045 atau 0x45; Right Shift kadang 0xe036.
         let normal = match full {
@@ -1057,6 +1063,30 @@ mod tests {
         for scan in [0x37, 0x54] {
             assert_eq!(translate_key(0x2c, scan, 0, 0, TAG).usage, Some(0x46));
         }
+    }
+
+    #[test]
+    fn unicode_packets_do_not_alias_physical_keys() {
+        let (mut core, rx, _, now) = core(8);
+        core.enter_suppress(now, (0, 0));
+        for flags in [0, LLKHF_UP] {
+            // U+0031 and the physical N key both carry 0x31 in the hook's scan field.
+            let packet = translate_key(VK_PACKET, 0x31, flags, 0, TAG);
+            assert_eq!(packet.usage, None);
+            assert!(core.key(packet, now));
+            let physical_n = translate_key(0x4e, 0x31, flags, 0, TAG);
+            assert!(core.key(physical_n, now));
+        }
+        assert_eq!(
+            inputs(&drain(&rx)),
+            [
+                Input::Down(Control::Key(0x11)),
+                Input::Up(Control::Key(0x11))
+            ]
+        );
+        // U+021D also collides with the hook's synthetic AltGr Ctrl scan code.
+        assert_eq!(hardware_scan(VK_PACKET, 0x21d), None);
+        assert_eq!(hardware_scan(0xa2, 0x21d), Some(0x21d));
     }
 
     #[test]

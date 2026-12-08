@@ -1,4 +1,4 @@
-name: Desktop release
+name: Desktop test packages
 
 on:
   push:
@@ -12,6 +12,11 @@ on:
       - '!desktop/**/*.md'
       - '.github/workflows/desktop-release.yml'
   workflow_dispatch:
+    inputs:
+      linux_smoke_only:
+        description: Test the Linux packages on this ref without uploading them
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,119 +31,45 @@ defaults:
 
 jobs:
   prepare:
-    name: Prepare the release version
-    if: ${{ github.ref == 'refs/heads/main' && !github.event.repository.private }}
+    if: github.repository == 'rutofui/Tetituts' && !github.event.repository.private && (github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.linux_smoke_only))
     runs-on: ubuntu-24.04
-    # GitHub only exposes draft releases to tokens with write access.
-    permissions:
-      contents: write
     outputs:
       version: ${{ steps.version.outputs.version }}
-      build: ${{ steps.version.outputs.build }}
-      publish: ${{ steps.signing.outputs.publish }}
+      targets: ${{ steps.version.outputs.targets }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - name: Determine the version and check previous attempts
-        id: version
+      - id: version
         env:
-          GH_TOKEN: ${{ github.token }}
+          LINUX_ONLY: ${{ inputs.linux_smoke_only }}
+          TARGETS: |
+            [
+              {"os":"macos-latest", "target":"universal-apple-darwin", "rust_targets":"aarch64-apple-darwin,x86_64-apple-darwin", "bundles":"app,dmg"},
+              {"os":"windows-latest", "target":"x86_64-pc-windows-msvc", "rust_targets":"x86_64-pc-windows-msvc", "bundles":"nsis"},
+              {"os":"ubuntu-22.04", "target":"x86_64-unknown-linux-gnu", "rust_targets":"x86_64-unknown-linux-gnu", "bundles":"appimage,deb"}
+            ]
         run: |
-          version=$(python3 - <<'PY'
-          import os, tomllib
-
+          python3 - <<'PYTHON' >> "$GITHUB_OUTPUT"
+          import json, os, tomllib
           with open("desktop/Cargo.toml", "rb") as manifest:
               major, minor, patch = map(int, tomllib.load(manifest)["package"]["version"].split("."))
           patch += int(os.environ["GITHUB_RUN_NUMBER"])
-          if any(part < 0 or part > 65535 for part in (major, minor, patch)):
-              raise SystemExit("The release version exceeds the Windows version range.")
-          print(f"{major}.{minor}.{patch}")
-          PY
-          )
-          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --slurp)
-          existing=$(jq -c --arg tag "v$version" 'flatten | map(select(.tag_name == $tag)) | first // {}' <<< "$releases")
-          if [[ "$existing" != '{}' ]]; then
-            jq -e --arg sha "$GITHUB_SHA" '.target_commitish == $sha' <<< "$existing" > /dev/null ||
-              { echo "::error::Tag v$version is already used by another commit."; exit 1; }
-            if jq -e '.draft == false' <<< "$existing" > /dev/null; then
-              echo "Release v$version has already been published."
-              exit 0
-            fi
-          fi
-          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version")
-          jq -e --arg tag "refs/tags/v$version" --arg sha "$GITHUB_SHA" \
-            'all(.[] | select(.ref == $tag); .object.sha == $sha)' <<< "$refs" > /dev/null ||
-            { echo "::error::Tag v$version already points to another commit."; exit 1; }
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "build=true" >> "$GITHUB_OUTPUT"
-
-      - name: Check signing configuration
-        id: signing
-        if: steps.version.outputs.build == 'true'
-        env:
-          TAURI_UPDATER_PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: |
-          missing=0
-          for name in TAURI_UPDATER_PUBLIC_KEY TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
-            if [[ -z "${!name}" ]]; then
-              echo "::error::Set $name in the repository GitHub Actions settings."
-              missing=1
-            fi
-          done
-          if [[ "$missing" != 0 ]]; then exit 1; fi
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-                      APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID; do
-            if [[ -z "${!name}" ]]; then
-              echo "::warning::Apple signing and notarization credentials are incomplete. Packages will be available in Actions."
-              echo 'publish=false' >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo 'publish=true' >> "$GITHUB_OUTPUT"
-
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
-        if: steps.version.outputs.build == 'true'
-        with:
-          node-version: 22
-      - name: Test the UI
-        if: steps.version.outputs.build == 'true'
-        run: node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
+          if not all(0 <= n <= 65535 for n in (major, minor, patch)):
+              raise SystemExit("Version exceeds Windows range")
+          print(f"version={major}.{minor}.{patch}")
+          targets = json.loads(os.environ["TARGETS"])
+          if os.environ["LINUX_ONLY"] == "true":
+              targets = [t for t in targets if t["target"] == "x86_64-unknown-linux-gnu"]
+          print("targets=" + json.dumps(targets))
+          PYTHON
 
   build:
     name: Release ${{ matrix.target }}
     needs: prepare
-    if: needs.prepare.outputs.build == 'true'
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     timeout-minutes: 90
     strategy:
-      # Tauri Action merges platforms into the same latest.json for production releases only.
-      max-parallel: ${{ needs.prepare.outputs.publish == 'true' && 1 || 3 }}
       matrix:
-        include:
-          - os: macos-latest
-            target: universal-apple-darwin
-            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
-            bundles: app,dmg
-            cli_native: cli-darwin-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            rust_targets: x86_64-pc-windows-msvc
-            bundles: nsis
-            cli_native: cli-win32-x64-msvc
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            rust_targets: x86_64-unknown-linux-gnu
-            bundles: appimage,deb
-            cli_native: cli-linux-x64-gnu
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -157,18 +88,15 @@ jobs:
             build-essential pkg-config libssl-dev libdbus-1-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
             libgtk-3-dev libx11-dev libxtst-dev libxi-dev libfuse2 patchelf xdg-utils \
-            desktop-file-utils file
+            desktop-file-utils file xvfb xauth xdotool gnome-keyring
 
       - name: Configure packages
         env:
-          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          PUBLISH: ${{ needs.prepare.outputs.publish }}
         run: |
           node --input-type=module <<'JS'
           import { writeFileSync } from 'node:fs';
-          const publish = process.env.PUBLISH === 'true';
-          const bundle = { createUpdaterArtifacts: publish };
+          const bundle = { createUpdaterArtifacts: false };
           if (process.platform === 'linux') {
             // tray-icon loads this library at runtime, so linuxdeploy cannot find it through ldd.
             bundle.linux = { appimage: { files: {
@@ -176,67 +104,69 @@ jobs:
               '/usr/share/doc/libayatana-appindicator3-1/copyright': '/usr/share/doc/libayatana-appindicator3-1/copyright',
             } } };
           }
-          if (process.platform === 'darwin' && !publish) {
+          if (process.platform === 'darwin') {
             bundle.macOS = { signingIdentity: '-' };
           }
           const config = {
             version: process.env.VERSION,
             bundle,
           };
-          if (publish) {
-            config.plugins = { updater: {
-              pubkey: process.env.PUBLIC_KEY.trim(),
-              endpoints: [`https://github.com/${process.env.GITHUB_REPOSITORY}/releases/latest/download/latest.json`],
-            } };
-          }
           writeFileSync('desktop/tauri.release.json', JSON.stringify(config));
           JS
 
       - name: Install the Tauri CLI
-        run: npm install --global @tauri-apps/cli@2.13.0 @tauri-apps/${{ matrix.cli_native }}@2.13.0
-
-      - name: Build and upload to the draft release
-        if: needs.prepare.outputs.publish == 'true'
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPIMAGE_EXTRACT_AND_RUN: '1'
-          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
-          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
-          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
-          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
-        with:
-          releaseCommitish: ${{ github.sha }}
-          tagName: v${{ needs.prepare.outputs.version }}
-          releaseName: Tetituts v${{ needs.prepare.outputs.version }}
-          releaseDraft: true
-          releaseBody: Download the package for your platform below. Use the universal .dmg on macOS, the .exe installer on Windows x64, or the AppImage or .deb package on Linux x64.
-          generateReleaseNotes: true
-          projectPath: desktop
-          tauriScript: tauri
-          args: --config tauri.release.json --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} -- --locked
-          updaterJsonPreferNsis: true
+        run: npm ci --prefix desktop/packaging/cli --ignore-scripts --no-audit
 
       - name: Build test packages
-        if: needs.prepare.outputs.publish == 'false'
         working-directory: desktop
         env:
           TARGET: ${{ matrix.target }}
           BUNDLES: ${{ matrix.bundles }}
           APPIMAGE_EXTRACT_AND_RUN: '1'
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
-        run: tauri build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
+        run: node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
+
+      - name: Launch the Linux Debian package and extracted AppImage
+        if: runner.os == 'Linux'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: dbus-run-session -- xvfb-run -a bash desktop/packaging/tests/test-linux-packages.sh "desktop/target/x86_64-unknown-linux-gnu/release/bundle" "$VERSION"
+
+      - name: Record test package SHA-256 hashes
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          LINUX_ONLY: ${{ inputs.linux_smoke_only }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          e = os.environ
+          root = Path("desktop/target") / e["TARGET"] / "release/bundle"
+          patterns = {"universal-apple-darwin": ["dmg/*.dmg"], "x86_64-pc-windows-msvc": ["nsis/*-setup.exe"],
+                      "x86_64-unknown-linux-gnu": ["appimage/*.AppImage", "deb/*.deb"]}
+          files = {}
+          for pattern in patterns[e["TARGET"]]:
+              (path,) = root.glob(pattern)
+              with path.open("rb") as payload:
+                  digest = hashlib.sha256()
+                  for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                      digest.update(chunk)
+                  files[path.name] = digest.hexdigest()
+                  if e.get("LINUX_ONLY") == "true":
+                      print(f"{files[path.name]}  {path.name}")
+          (root / "test-package.json").write_text(json.dumps({
+              "sha":e["GITHUB_SHA"], "target":e["TARGET"], "version":e["VERSION"], "mode":"test",
+              "updater_enabled":False, "files":files}, indent=2))
+          PYTHON
 
       - name: Upload test packages to Actions
-        if: needs.prepare.outputs.publish == 'false'
+        if: ${{ !inputs.linux_smoke_only }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Tetituts-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
           path: |
+            desktop/target/${{ matrix.target }}/release/bundle/test-package.json
             desktop/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             desktop/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
             desktop/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
@@ -244,62 +174,3 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-
-  publish:
-    name: Verify packages and publish the release
-    needs: [prepare, build]
-    if: needs.prepare.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    timeout-minutes: 15
-    steps:
-      - name: Verify packages for all three platforms and the update manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y minisign
-          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --slurp)
-          release=$(jq -ec --arg tag "v$VERSION" --arg sha "$GITHUB_SHA" \
-            'flatten | first(.[] | select(.tag_name == $tag and .target_commitish == $sha and .draft))' <<< "$releases")
-          gh release download "v$VERSION" --dir release \
-            --pattern '*.dmg' --pattern '*_universal.app.tar.gz' --pattern '*_x64-setup.exe' \
-            --pattern '*.AppImage' --pattern '*.deb' --pattern latest.json
-          cd release
-          ls -- *.dmg
-          test "$(dpkg-deb -f ./*.deb Version)" = "$VERSION"
-          printf '%s' "$PUBLIC_KEY" | tr -d '[:space:]' | base64 --decode > updater.pub
-          jq -e --arg version "$VERSION" '.version == $version' latest.json
-
-          verify_package() {
-            local package=$1 url platform
-            shift
-            url=$(jq -er --arg file "$package" '.assets[] | select(.name == $file and .state == "uploaded") | .url' <<< "$release")
-            for platform in "$@"; do
-              jq -e --arg platform "$platform" --arg url "$url" '.platforms[$platform].url == $url' latest.json
-              jq -er --arg platform "$platform" '.platforms[$platform].signature' latest.json | base64 --decode > updater.sig
-              minisign -Vm "$package" -p updater.pub -x updater.sig
-              awk -F '\t' -v version="version:$VERSION" '/^trusted comment: / && $NF == version { found=1 } END { exit !found }' updater.sig
-            done
-          }
-          verify_package *_universal.app.tar.gz darwin-aarch64 darwin-x86_64 darwin-aarch64-app darwin-x86_64-app
-          verify_package *_x64-setup.exe windows-x86_64 windows-x86_64-nsis
-          verify_package *.AppImage linux-x86_64 linux-x86_64-appimage
-          verify_package *.deb linux-x86_64-deb
-          appimage=( ./*.AppImage )
-          chmod +x "${appimage[0]}"
-          "${appimage[0]}" --appimage-extract usr/lib/libayatana-appindicator3.so.1
-          test -s squashfs-root/usr/lib/libayatana-appindicator3.so.1
-
-          # An older run that finishes after a new release can still publish its version without marking it as latest.
-          highest=$(jq -r 'flatten | .[] | select(.draft == false and .prerelease == false)
-            | .tag_name | select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .[1:]' <<< "$releases" | sort -V | tail -1)
-          latest=false
-          if [[ "$(printf '%s\n' "$highest" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]; then
-            latest=true
-          fi
-          gh release edit "v$VERSION" --draft=false --latest="$latest"

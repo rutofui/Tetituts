@@ -70,7 +70,7 @@ export function invoke(cmd, args) {
   return Promise.resolve(t.core.invoke(cmd, args));
 }
 
-export function listen(event, handler) {
+export function listen(event, handler, required = false) {
   if (fake) {
     const set = fake.listeners.get(event) ?? new Set();
     fake.listeners.set(event, set);
@@ -82,17 +82,17 @@ export function listen(event, handler) {
   const t = tauri();
   if (!t?.event?.listen) {
     const noop = () => {};
-    noop.ready = Promise.resolve();
+    noop.ready = required ? Promise.reject(belumTersedia(event)) : Promise.resolve();
     return noop;
   }
   let stopped = false;
   let unlisten = null;
-  const ready = Promise.resolve(t.event.listen(event, (e) => handler(e.payload))).then(
+  const ready = Promise.resolve(t.event.listen(event, (e) => { if (!stopped) handler(e.payload); })).then(
     (u) => {
       if (stopped) u();
       else unlisten = u;
     },
-    () => {},
+    (error) => { if (required) throw error; },
   );
   const stop = () => {
     stopped = true;

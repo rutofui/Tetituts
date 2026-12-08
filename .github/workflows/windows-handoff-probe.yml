@@ -1,0 +1,27 @@
+name: Windows installer handoff probe
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-handoff-probe.yml'
+      - 'desktop/packaging/tests/windows-handoff-probe.ps1'
+      - 'desktop/src/cmd_update.rs'
+      - 'desktop/src/profile.rs'
+      - 'desktop/tauri.windows.conf.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Native Windows process handoff
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Check refusal, cancellation, crash and package reservations
+        shell: pwsh
+        run: ./desktop/packaging/tests/windows-handoff-probe.ps1

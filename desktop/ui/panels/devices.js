@@ -1,7 +1,7 @@
-import { DEFAULT_PORT, lanDiscovery, localAddressList, parseManual, sortAddresses } from "./connect.js";
+import { DEFAULT_PORT, lanDiscovery, localAddressList, PAIR_EXPIRED, parseManual, sortAddresses } from "./connect.js";
 import { element } from "../lib/dom.js";
 import { formatChord } from "../lib/keyboard.js";
-import { localOs } from "../lib/support.js";
+import { localOs, supportFor } from "../lib/support.js";
 
 // Izin yang SAYA berikan (proto::Perms). Setiap label menyebut siapa melakukan apa ke siapa,
 // supaya arah izin tidak tertukar. `n` = nama perangkat lain.
@@ -34,7 +34,7 @@ const CLOSED = {
   closed: "Closed",
   paired: "Paired successfully",
 };
-const WHY = { rejected: "rejected", failed: "failed", expired: "time expired", attempts_exhausted: "no attempts left", closed: "the pairing window was closed",
+const WHY = { rejected: "rejected", failed: "the session ended before pairing completed", attempts_exhausted: "no attempts left", closed: "the pairing window was closed",
   target_window_closed: "select “Allow pairing” on the target device, then try again" };
 const HINT_CONTROLLER =
   "Turn on “Control other devices” in Settings to use your mouse and keyboard on another device.";
@@ -95,7 +95,8 @@ export function mount(root, ctx) {
   hint.append(hintText, btn("settings", "Open Settings", () => ctx.show("settings")));
   const back = el("div", { "data-slot": "back" });
   const head = el("div", { class: "dev-head" });
-  head.append(el("h2", {}, "Devices"), back);
+  const heading = el("h2", { tabindex: "-1" }, "Devices");
+  head.append(heading, back);
   const peersEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
   const candEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
   const grid = el("div", { class: "dev-grid" });
@@ -179,6 +180,10 @@ export function mount(root, ctx) {
     const r = p.route;
     if (r) meta.append(el("span", { "data-field": "route" },
       `${SOURCES[r.kind] ?? r.kind} (${r.class === "fast" || r.class === "cepat" ? "fast" : "slow"})`));
+    if (r && p.os) {
+      const label = supportFor(state?.support, { os: p.os, role: "target", feature: "inject", route: r.kind });
+      if (label) meta.append(el("span", { "data-field": "control-support" }, `Remote control: ${label}`));
+    }
     if (p.pending_pair) meta.append(el("span", { "data-field": "pending" }, "Waiting for pairing confirmation"));
     if (!p.online && p.connecting) meta.append(el("span", { "data-field": "connecting" }, "Trying to connect…"));
     const fn = focusNote(p);
@@ -377,8 +382,14 @@ export function mount(root, ctx) {
 
   function closeDialog() {
     if (dlg?.holdTimer) { clearTimeout(dlg.holdTimer); dlg.holdTimer = null; }
+    const restore = dlg;
     dlg = null;
     dlgSlot.replaceChildren();
+    if (restore && !dead && !root.hidden) {
+      const trigger = usable(restore.trigger);
+      if (trigger && (attached(trigger) || trigger.isConnected)) trigger.focus?.();
+      else if (!restoreFocus(restore.focus)) heading.focus?.();
+    }
   }
   function renderActs(d) {
     const kids = [];
@@ -396,7 +407,10 @@ export function mount(root, ctx) {
     const d = dlg;
     const box = el("div", { class: "dev-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dev-dlg-title", tabindex: "-1", "data-attempt": String(d.attempt) });
     box.append(el("h3", { id: "dev-dlg-title" }, "Compare pairing codes"));
-    box.append(el("p", { class: "dev-code", "data-field": "code", "aria-label": "Pairing code" }, d.code));
+    const sas = el("p", { class: "dev-code" });
+    sas.append(el("span", { class: "sr-only" }, `Pairing code ${Array.from(d.code).join(" ")}`),
+      el("span", { "aria-hidden": "true", "data-field": "code" }, d.code));
+    box.append(sas);
     box.append(el("p", { "data-field": "peer_name" }, `Device name: ${d.name}`));
     box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
       "This device name is unverified. Choose “Codes match” only if both screens show the same code."));
@@ -488,7 +502,11 @@ export function mount(root, ctx) {
       if (old && !old.sent && old.attempt !== ev.attempt) {
         try { Promise.resolve(ctx.ipc.invoke("pairing_confirm", rejectArgs(old.attempt))).catch(() => {}); } catch { /* best-effort */ }
       }
+      const active = doc.activeElement;
+      const trigger = root.contains(active) || active?.matches?.("button,input,select,a[href],summary") ? active : null;
       dlg = {
+        trigger: old ? old.trigger : trigger,
+        focus: old ? old.focus : focusKey(),
         attempt: ev.attempt, name: String(ev.name ?? ""), code: String(ev.code ?? ""),
         fingerprint: String(ev.fingerprint ?? ""), initiator: !!ev.initiator,
         perms: ev.initiator ? allPerms({}) : allPerms({ control: true }),
@@ -508,9 +526,8 @@ export function mount(root, ctx) {
       renderDialog();
     } else if (ev.type === "pairing_result") {
       if (dlg?.attempt === ev.attempt) closeDialog();
-      const t = ev.ok ? "Pairing succeeded" : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`;
-      if (ev.ok) say(t);
-      else sayError(t, { panel: "devices" });
+      if (ev.ok) say("Pairing succeeded");
+      else sayError(ev.why === "expired" ? PAIR_EXPIRED : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`, { panel: "devices" });
     }
   }
 
@@ -534,9 +551,17 @@ export function mount(root, ctx) {
     }
     return null;
   }
+  function usable(node) {
+    if (!node || node.disabled || node.hasAttribute("disabled")) return null;
+    for (let n = node; n; n = n.parentElement ?? n.parent) {
+      const up = n.parentElement ?? n.parent;
+      if (n.hidden || (up?.tagName === "DETAILS" && !up.hasAttribute("open") && n.tagName !== "SUMMARY")) return null;
+    }
+    return node;
+  }
   function restoreFocus(k) {
     if (!k) return;
-    if (k.heading) return root.querySelector(`[id="${k.heading}"]`)?.focus?.();
+    if (k.heading) { const target = root.querySelector(`[id="${k.heading}"]`); target?.focus?.(); return !!target; }
     let c = Array.from(root.querySelectorAll(`[${k.s}]`)).find((r) => r.getAttribute(k.s) === k.sv);
     // Discovery menambah/mengurangi alamat kandidat yang sama: cari kandidat dengan nama sama
     // yang masih berbagi alamat. Bila tidak tepat satu, identitasnya ambigu (lihat di bawah).
@@ -550,20 +575,12 @@ export function mount(root, ctx) {
     // pindah ke kontrol aktif pertama pada baris yang sama.
     // Target harus aktif DAN terlihat: kontrol di dalam <details> tertutup (selain summary-nya)
     // atau di bawah elemen tersembunyi tidak bisa menerima fokus.
-    const visible = (e) => {
-      for (let n = e; n && n !== root; n = n.parentElement ?? n.parent) {
-        const up = n.parentElement ?? n.parent;
-        if (n.hidden) return false;
-        if (up?.tagName === "DETAILS" && !up.hasAttribute("open") && n.tagName !== "SUMMARY") return false;
-      }
-      return true;
-    };
-    const usable = (e) => (e && !e.hasAttribute("disabled") && visible(e) ? e : null);
     const firstUsable = c ? Array.from(c.querySelectorAll("button")).find((b) => usable(b)) : null;
     const next = usable(c?.querySelector(`[${k.at}="${k.v}"]`)) ?? usable(c?.querySelector('[data-action="forget-cancel"]'))
       ?? firstUsable ?? usable(c?.querySelector("summary"))
       ?? (k.s === "data-cand-id" ? root.querySelector('[id="dev-h-cand"]') : null);
     next?.focus?.();
+    return !!next;
   }
   let candSig = null;
   // Masih terpasang di panel (bukan simpul lama yang sudah diganti render).
@@ -586,21 +603,24 @@ export function mount(root, ctx) {
     permBanner.hidden = !needMacPerm;
     if (needMacPerm) {
       permBanner.replaceChildren(
-        el("span", {}, "Enable the required macOS permissions to use mouse and keyboard control and sync."),
+        el("span", {}, "Open the permissions guide to enable mouse and keyboard control. You can still pair devices and review incoming files."),
         btn("open-onboarding", "Open permissions guide", () => ctx.show("onboarding")),
       );
     } else {
       permBanner.replaceChildren();
     }
     hint.hidden = state?.me?.controller !== false;
-    hintText.textContent = hint.hidden ? "" : state?.settings?.shared_pointer && (ctx.os ?? localOs()) !== "linux" ? HINT_CONTROLLER_SHARED : HINT_CONTROLLER;
+    hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
     const f = state?.focus;
     const peers = state?.peers ?? [];
     // Tanpa `pointer_on` (mode pointer bersama mati atau belum ada pemegang): tidak tampil.
     const on = state?.pointer_on;
     const here = on && on === state?.me?.id;
-    pointerNote.hidden = !on;
-    const onText = !on ? "" : here ? "Pointer is on this computer"
+    const enabled = state?.settings?.shared_pointer && (ctx.os ?? localOs()) !== "linux";
+    const eligible = enabled && peers.some(p => p.online && !p.pending_pair && p.caps?.includes("shared_pointer") && p.my_perms?.control && p.their_perms?.control);
+    pointerNote.hidden = !on && !enabled;
+    if (!hint.hidden && on && eligible) hintText.textContent = HINT_CONTROLLER_SHARED;
+    const onText = !on ? (!enabled ? "" : eligible ? "Shared pointer enabled. Waiting for a pointer holder." : "Shared pointer enabled. Connect a compatible device and allow control in both directions.") : here ? "Pointer is on this computer"
       : `Pointer is on ${peers.find((p) => p.id === on)?.name || "another device"}`;
     // Hanya saat berubah: render ulang lain tidak boleh mengumumkannya lagi.
     if (pointerNote.textContent !== onText) pointerNote.textContent = onText;

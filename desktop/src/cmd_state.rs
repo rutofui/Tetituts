@@ -74,9 +74,10 @@ pub const CODE_STATUSES: [&str; 5] = [
 ];
 
 /// One evidence row in `support-matrix.json`. `code_status` records the implementation level.
-/// `gate_status` records physical validation as `pending-validation` or `validation-passed <ID> <date>`.
+/// `gate_status` records physical validation as `pending-validation` or `validation-passed <functional>+<route> <YYYY-MM-DD>`.
 #[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MatrixEntry {
     pub os: String,
     pub role: String,
@@ -84,9 +85,69 @@ pub struct MatrixEntry {
     pub route: String,
     pub code_status: String,
     pub gate_status: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
 }
 
 impl MatrixEntry {
+    fn key(&self) -> String {
+        format!("{}/{}/{}/{}", self.os, self.role, self.feature, self.route)
+    }
+
+    fn required_gates(&self) -> Option<(&str, &str)> {
+        let functional = match (self.os.as_str(), self.feature.as_str()) {
+            ("linux_wayland", "drag_native") => return None,
+            (_, "drag_native") => "GF-DRAG",
+            ("macos", _) => "GF-MAC2",
+            ("windows", _) => "GF-WIN",
+            ("linux", _) => "GF-X11",
+            ("linux_wayland", _) => "GF-WL",
+            _ => return None,
+        };
+        let route = match self.route.as_str() {
+            "lan" => "GF-LAN",
+            "tailscale" => "GF-TS",
+            "ble" => "GF-BLE",
+            _ => return None,
+        };
+        Some((functional, route))
+    }
+
+    fn valid_gate(&self) -> bool {
+        let pending = self.gate_status == "pending-validation";
+        if self.evidence.is_empty() {
+            return pending;
+        }
+        let Some((functional, route)) = self.required_gates() else {
+            return false;
+        };
+        let Some(sha) = self.evidence[0].split('/').nth(2) else {
+            return false;
+        };
+        if sha.len() != 40
+            || !sha
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+        {
+            return false;
+        }
+        let sheets = [functional, route].map(|gate| format!("gerbang/hasil/{sha}/{gate}.md"));
+        if self.evidence.len() > 2
+            || (self.evidence.len() == 2 && self.evidence[0] == self.evidence[1])
+            || !self.evidence.iter().all(|path| sheets.contains(path))
+        {
+            return false;
+        }
+        pending
+            || (self.code_status != "not-implemented"
+                && self
+                    .gate_status
+                    .strip_prefix(&format!("validation-passed {functional}+{route} "))
+                    .is_some_and(valid_gate_date)
+                && self.evidence.len() == 2
+                && sheets.iter().all(|sheet| self.evidence.contains(sheet)))
+    }
+
     /// Expose one support status per row. Unimplemented features take precedence over
     /// validation metadata. A recorded validation result takes precedence over build status.
     pub fn ipc_status(&self) -> &str {
@@ -99,19 +160,76 @@ impl MatrixEntry {
     }
 }
 
+fn valid_gate_date(date: &str) -> bool {
+    let bytes = date.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 4 | 7) || b.is_ascii_digit())
+    {
+        return false;
+    }
+    let year: u32 = date[..4].parse().unwrap();
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+    let days = match &date[5..7] {
+        "04" | "06" | "09" | "11" => 30,
+        "02" => {
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
+        _ => return false,
+    };
+    year > 0 && (1..=days).contains(&date[8..].parse::<u32>().unwrap())
+}
+
 /// `SupportCell.status` for a feature excluded from this build.
 pub const STATUS_NOT_IN_BUILD: &str = "not-in-build";
 
 /// Mengurai [`SUPPORT_MATRIX_JSON`] ke entri dua bidang.
 #[allow(dead_code)]
 pub fn support_entries() -> Result<Vec<MatrixEntry>, serde_json::Error> {
-    serde_json::from_str(SUPPORT_MATRIX_JSON)
+    parse_entries(SUPPORT_MATRIX_JSON)
+}
+
+fn parse_entries(json: &str) -> Result<Vec<MatrixEntry>, serde_json::Error> {
+    use serde::de::Error;
+    let entries: Vec<MatrixEntry> = serde_json::from_str(json)?;
+    let mut keys = std::collections::HashSet::new();
+    for entry in &entries {
+        if !MATRIX_OS.contains(&entry.os.as_str())
+            || !MATRIX_FEATURES.contains(&(entry.role.as_str(), entry.feature.as_str()))
+            || !MATRIX_ROUTES.contains(&entry.route.as_str())
+            || !CODE_STATUSES.contains(&entry.code_status.as_str())
+            || !entry.valid_gate()
+            || !keys.insert(entry.key())
+        {
+            return Err(serde_json::Error::custom(format!(
+                "invalid or duplicate support row: {}",
+                entry.key()
+            )));
+        }
+    }
+    if keys.len() != MATRIX_OS.len() * MATRIX_FEATURES.len() * MATRIX_ROUTES.len() {
+        return Err(serde_json::Error::custom("incomplete support matrix"));
+    }
+    Ok(entries)
 }
 
 /// Mengurai [`SUPPORT_MATRIX_JSON`] ke tipe K-4 (bentuk IPC lama: satu `status` turunan).
 #[allow(dead_code)]
 pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
-    Ok(support_entries()?
+    Ok(support_cells(support_entries()?))
+}
+
+fn support_cells(entries: Vec<MatrixEntry>) -> Vec<SupportCell> {
+    entries
         .into_iter()
         .map(|e| {
             // rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
@@ -129,7 +247,7 @@ pub fn support_matrix() -> Result<Vec<SupportCell>, serde_json::Error> {
                 status,
             }
         })
-        .collect())
+        .collect()
 }
 
 // ---------------------------------------------------------------- pembantu bersama
@@ -324,7 +442,13 @@ pub fn app_relaunch<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     rt: tauri::State<'_, Rt>,
 ) -> Result<(), EngineError> {
-    crate::runtime::shutdown(&rt);
+    if rt.state().is_none() {
+        return Err(EngineError::new(
+            "belum_tersedia",
+            "Device state is unavailable. Wait for the engine before restarting.",
+        ));
+    }
+    crate::cmd_update::LifecyclePermit::acquire(&rt.engine)?.shutdown()?;
     app.restart();
     #[allow(unreachable_code)]
     Ok(())
@@ -475,74 +599,105 @@ mod tests {
         assert!(payload["transfers"][0].get("answer_in_ms").is_none());
     }
 
-    #[test]
-    fn support_matrix_deserializes_and_all_cells_wait_for_gate() {
-        let entries = support_entries().expect("support-matrix.json harus sah");
-        let cells = support_matrix().expect("support-matrix.json harus sah");
-        assert_eq!(entries.len(), cells.len());
-        assert!(!cells.is_empty());
-        for (e, cell) in entries.iter().zip(&cells) {
-            assert!(
-                MATRIX_OS.contains(&cell.os.as_str()),
-                "os tak dikenal: {cell:?}"
-            );
-            assert!(
-                MATRIX_FEATURES.contains(&(cell.role.as_str(), cell.feature.as_str())),
-                "peran/fitur tak dikenal: {cell:?}"
-            );
-            assert!(
-                MATRIX_ROUTES.contains(&cell.route.as_str()),
-                "rute tak dikenal: {cell:?}"
-            );
-            assert!(
-                CODE_STATUSES.contains(&e.code_status.as_str()),
-                "code_status tak sah: {e:?}"
-            );
-            // Tidak ada gerbang yang lulus (semua bukti lokal): L-17 mewajibkan label
-            // "belum terverifikasi" untuk semua sel.
-            assert_eq!(e.gate_status, "pending-validation", "{e:?}");
-            // drag_native: WS-75 BERHENTI (Q-9 b), tak ada kode di OS mana pun. Adaptor yang
-            // aplikasinya belum pernah dibangun diteruskan apa adanya; selain itu
-            // `pending-validation`.
-            let drag = e.feature == "drag_native";
-            assert_eq!(e.code_status == "not-implemented", drag, "{e:?}");
-            let expect = match e.code_status.as_str() {
-                _ if e.route == "ble" && !cfg!(feature = "ble") => STATUS_NOT_IN_BUILD,
-                "not-implemented" => "not-implemented",
-                s @ ("adapter-compiled" | "not-compiled") => s,
-                _ => "pending-validation",
-            };
-            assert_eq!(cell.status, expect, "{cell:?}");
-            if !drag && e.os != "macos" {
-                let status = if e.os == "windows" && e.route != "ble" {
-                    "app-compiled"
-                } else {
-                    "adapter-compiled"
-                };
-                assert_eq!(e.code_status, status, "{e:?}");
-            }
-        }
-        let mut keys: Vec<_> = cells
-            .iter()
-            .map(|c| (&c.os, &c.role, &c.feature, &c.route))
+    fn sheet_links_match(markdown: &str, expected: &[String]) -> bool {
+        let mut links: Vec<_> = markdown
+            .split("](")
+            .skip(1)
+            .filter_map(|link| link.split_once(')').map(|(target, _)| target))
+            .filter(|target| target.contains("hasil/"))
             .collect();
-        let total = keys.len();
-        keys.sort();
-        keys.dedup();
-        assert_eq!(keys.len(), total, "sel ganda di support-matrix.json");
-        // Kisi lengkap: tiap OS × (peran, fitur) × rute tepat satu sel.
-        assert_eq!(
-            total,
-            MATRIX_OS.len() * MATRIX_FEATURES.len() * MATRIX_ROUTES.len()
-        );
-        for feature in ["drag_native", "drop_zone"] {
-            for os in MATRIX_OS {
+        let mut expected: Vec<_> = expected.iter().map(String::as_str).collect();
+        links.sort_unstable();
+        expected.sort_unstable();
+        links == expected
+    }
+
+    #[test]
+    fn sheet_link_parity_rejects_missing_extra_and_duplicate() {
+        let path = "gerbang/hasil/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/GF-MAC2.md";
+        let link = format!("[sheet]({path})");
+        let expected = vec![path.to_owned()];
+        assert!(sheet_links_match(&link, &expected));
+        assert!(!sheet_links_match("", &expected));
+        assert!(!sheet_links_match(&link, &[]));
+        assert!(!sheet_links_match(&format!("{link} {link}"), &expected));
+    }
+
+    #[test]
+    fn table_a_matches_embedded_matrix() {
+        let entries = support_entries().unwrap();
+        let doc = include_str!("../../docs/matriks-kemampuan.md");
+        let table = doc
+            .split_once("## Table A.")
+            .unwrap()
+            .1
+            .split_once("## Table B.")
+            .unwrap()
+            .0;
+        let mut expected: std::collections::HashMap<_, _> =
+            entries.iter().map(|e| (e.key(), e)).collect();
+        for row in table.lines().filter(|line| line.starts_with("| `")) {
+            let cols: Vec<_> = row
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().trim_matches('`'))
+                .collect();
+            assert_eq!(cols.len(), 5, "{row}");
+            let entry = expected
+                .remove(cols[0])
+                .expect("unknown or duplicate Table A key");
+            assert_eq!(cols[1], entry.code_status, "{row}");
+            assert_eq!(cols[2], entry.gate_status, "{row}");
+            if let Some((functional, route)) = entry.required_gates() {
+                assert_eq!(cols[4], format!("{functional} + {route}"), "{row}");
+            }
+            assert!(sheet_links_match(cols[3], &entry.evidence), "{row}");
+            for path in &entry.evidence {
                 assert!(
-                    cells.iter().any(|c| c.feature == feature && c.os == os),
-                    "{feature}/{os} hilang"
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../docs")
+                        .join(path)
+                        .is_file(),
+                    "{path}"
                 );
             }
         }
+        assert!(
+            expected.is_empty(),
+            "missing Table A rows: {:?}",
+            expected.keys()
+        );
+    }
+
+    #[test]
+    fn first_physical_pass_changes_only_its_ipc_cell() {
+        let mut rows: serde_json::Value = serde_json::from_str(SUPPORT_MATRIX_JSON).unwrap();
+        let before = support_cells(parse_entries(&rows.to_string()).unwrap());
+        let status = "validation-passed GF-MAC2+GF-LAN 2028-02-29";
+        rows[0]["gate_status"] = status.into();
+        rows[0]["evidence"] = serde_json::json!([
+            "gerbang/hasil/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/GF-MAC2.md",
+            "gerbang/hasil/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/GF-LAN.md"
+        ]);
+        let after = support_cells(parse_entries(&rows.to_string()).unwrap());
+        assert_eq!(after[0].status, "passed");
+        assert_eq!(before[1..], after[1..]);
+        for (field, value) in [
+            ("gate_status", "validation-passed GF-LAN 2028-02-29"),
+            ("gate_status", "validation-passed GF-WIN+GF-LAN 2028-02-29"),
+            ("gate_status", "validation-passed GF-MAC2+GF-LAN 2027-02-29"),
+            ("gate_status", "passed"),
+            ("code_status", "not-implemented"),
+            ("code_status", "unknown"),
+        ] {
+            let mut invalid = rows.clone();
+            invalid[0][field] = value.into();
+            assert!(parse_entries(&invalid.to_string()).is_err(), "{value}");
+        }
+        rows[0]["evidence"][1] = "gerbang/GF-LAN.md".into();
+        assert!(parse_entries(&rows.to_string()).is_err());
+        rows[0] = rows[1].clone();
+        assert!(parse_entries(&rows.to_string()).is_err());
     }
 
     #[test]
@@ -572,6 +727,7 @@ mod tests {
             route: "lan".into(),
             code_status: code.into(),
             gate_status: gate.into(),
+            evidence: Vec::new(),
         };
         let wait = "pending-validation";
         assert_eq!(e("adapter-compiled", wait).ipc_status(), "adapter-compiled");
@@ -579,7 +735,7 @@ mod tests {
         assert_eq!(e("app-compiled", wait).ipc_status(), wait);
         assert_eq!(e("verified-locally", wait).ipc_status(), wait);
         assert_eq!(e("not-implemented", wait).ipc_status(), "not-implemented");
-        let passed = "validation-passed GF-WIN 2026-12-01";
+        let passed = "validation-passed GF-WIN+GF-LAN 2026-12-01";
         assert_eq!(e("adapter-compiled", passed).ipc_status(), "passed");
     }
 

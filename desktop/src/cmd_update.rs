@@ -12,6 +12,49 @@ use tauri_plugin_updater::{Updater, UpdaterExt};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use tetituts::engine::api::{AppState, FocusMode, TransferState};
 
+/// The actor owns admission. An installer error releases exactly this epoch.
+pub(crate) struct LifecyclePermit<'a> {
+    engine: &'a tetituts::engine::EngineHandle,
+    epoch: u64,
+}
+
+impl<'a> LifecyclePermit<'a> {
+    pub fn acquire(engine: &'a tetituts::engine::EngineHandle) -> Result<Self, EngineError> {
+        use tetituts::engine::api::{EngineCommand, Reply};
+        match engine.call_timeout(
+            EngineCommand::AcquireLifecycle,
+            std::time::Duration::from_secs(4),
+        )? {
+            Reply::LifecyclePermit { epoch } => Ok(Self { engine, epoch }),
+            _ => Err(unavailable(
+                "The engine did not confirm permission to restart.",
+            )),
+        }
+    }
+
+    pub fn shutdown(self) -> Result<(), EngineError> {
+        use tetituts::engine::api::{EngineCommand, Reply};
+        match self.engine.call_timeout(
+            EngineCommand::ShutdownLifecycle(self.epoch),
+            std::time::Duration::from_secs(8),
+        )? {
+            Reply::Done => Ok(()),
+            _ => Err(unavailable(
+                "The engine did not confirm a complete shutdown.",
+            )),
+        }
+    }
+}
+
+impl Drop for LifecyclePermit<'_> {
+    fn drop(&mut self) {
+        let _ = self.engine.call_timeout(
+            tetituts::engine::EngineCommand::ReleaseLifecycle(self.epoch),
+            std::time::Duration::from_secs(2),
+        );
+    }
+}
+
 #[derive(Serialize)]
 pub struct UpdateInfo {
     version: String,
@@ -47,6 +90,10 @@ fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'
     {
         return Some(UNAVAILABLE);
     }
+    #[cfg(target_os = "windows")]
+    if !crate::windows_update::available() {
+        return Some("Close Tetituts in every profile and use the Windows installer to update.");
+    }
     #[cfg(target_os = "linux")]
     {
         use tauri::utils::{config::BundleType, platform::bundle_type};
@@ -76,23 +123,31 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
     if let Some(reason) = unavailable_reason(app) {
         return Err(unavailable(reason));
     }
-    let builder = app
+    #[cfg(target_os = "windows")]
+    let local_qa = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|value| value["endpoints"].as_array())
+        .is_some_and(|endpoints| {
+            !endpoints.is_empty()
+                && endpoints.iter().all(|value| {
+                    value
+                        .as_str()
+                        .and_then(|url| tauri::Url::parse(url).ok())
+                        .is_some_and(|url| crate::windows_update::qa_loopback(&url))
+                })
+        });
+    #[cfg(not(target_os = "windows"))]
+    let local_qa = false;
+    let mut builder = app
         .updater_builder()
         .timeout(Duration::from_secs(20))
-        .configure_client(|client| client.https_only(true));
-    #[cfg(target_os = "windows")]
-    let builder = {
-        let app = app.clone();
-        builder.on_before_exit(move || {
-            // NSIS menutup proses langsung, tanpa mengirim RunEvent::Exit.
-            // Lepaskan kendali sumber dan target, tanpa menghentikan engine bila NSIS gagal dibuka.
-            use tetituts::engine::api::{EngineCommand, FocusTarget};
-            if let Some(rt) = app.try_state::<crate::app_rt::Rt>() {
-                let _ = rt.call(EngineCommand::TakeOver);
-                let _ = rt.call(EngineCommand::Focus(FocusTarget::Local));
-            }
-        })
-    };
+        .configure_client(move |client| client.https_only(!local_qa));
+    if local_qa {
+        builder = builder.no_proxy();
+    }
     builder.build().map_err(update_error)
 }
 
@@ -105,17 +160,17 @@ fn busy_reason(state: &AppState) -> Option<&'static str> {
     if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
         return Some("End the device control or broadcast session before installing updates.");
     }
+    if state.pairing.open_until.is_some() || state.peers.iter().any(|peer| peer.pending_pair) {
+        return Some("Finish pairing or close the pairing window before installing updates.");
+    }
     let transfer_pending = state.transfers.iter().any(|transfer| {
-        matches!(
+        !matches!(
             transfer.state,
-            TransferState::Offered
-                | TransferState::Accepted
-                | TransferState::Running
-                | TransferState::Verified
-                | TransferState::Conflict { .. }
+            TransferState::Done { .. } | TransferState::Failed { .. } | TransferState::Cancelled
         )
     });
-    transfer_pending.then_some("Complete file transfers before installing updates.")
+    transfer_pending
+        .then_some("Finish or cancel pending transfers in Files before installing updates.")
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -123,7 +178,10 @@ fn ensure_idle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), Engin
     let state = app
         .try_state::<crate::app_rt::Rt>()
         .and_then(|rt| rt.state());
-    if let Some(reason) = state.as_ref().and_then(busy_reason) {
+    let state = state.ok_or_else(|| {
+        unavailable("Device state is unavailable. Try again when the engine is ready.")
+    })?;
+    if let Some(reason) = busy_reason(&state) {
         return Err(EngineError::new("sesi_aktif", reason));
     }
     Ok(())
@@ -148,6 +206,67 @@ pub async fn app_update_check<R: tauri::Runtime>(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(not(target_os = "windows"), test))]
+fn install_when_idle<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    install: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let rt = app
+        .try_state::<crate::app_rt::Rt>()
+        .ok_or_else(|| unavailable("Device state is unavailable."))?;
+    let permit = LifecyclePermit::acquire(&rt.engine)?;
+    let usage = app
+        .try_state::<crate::profile::PackageUse>()
+        .ok_or_else(|| unavailable("The application package reservation is unavailable."))?;
+    let reservation = usage.reserve_install().map_err(|e|
+        EngineError::new("paket_sibuk", format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {e}")))?;
+    install()?;
+    // The package has changed. Hold its reservation until process exit even if teardown times out.
+    app.manage(reservation);
+    permit.shutdown()
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    update: &tauri_plugin_updater::Update,
+    package: &[u8],
+) -> Result<(), EngineError> {
+    let rt = app
+        .try_state::<crate::app_rt::Rt>()
+        .ok_or_else(|| unavailable("Device state is unavailable."))?;
+    let permit = LifecyclePermit::acquire(&rt.engine)?;
+    let usage = app
+        .try_state::<crate::profile::PackageUse>()
+        .ok_or_else(|| unavailable("The application package reservation is unavailable."))?;
+    let profile = app
+        .try_state::<crate::profile::Profile>()
+        .ok_or_else(|| unavailable("The active update profile is unavailable."))?;
+    let reservation = usage.reserve_install().map_err(|e| {
+        EngineError::new("paket_sibuk", format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {e}"))
+    })?;
+    let launch_error = |error: Box<dyn std::error::Error + Send + Sync>| {
+        EngineError::new("pembaruan_gagal", error.to_string())
+    };
+    let prepared = crate::windows_update::Prepared::new(
+        usage.directory(),
+        update,
+        package,
+        profile.inner().clone(),
+    )
+    .map_err(launch_error)?;
+    // The helper has created the verified installer suspended. It will not resume until this
+    // process has exited. A failed actor shutdown drops Prepared and cancels the helper's job.
+    prepared.approve().map_err(launch_error)?;
+    permit.shutdown()?;
+    app.manage(reservation);
+    prepared.commit();
+    crate::windows_update::qa_report("started", &update.version);
+    app.exit(0);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn app_update_install<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -163,8 +282,8 @@ pub async fn app_update_install<R: tauri::Runtime>(
                 "An update is already being installed.",
             )
         })?;
-        let updater = updater(&app)?;
         ensure_idle(&app)?;
+        let updater = updater(&app)?;
         let mut update = updater
             .check()
             .await
@@ -176,6 +295,14 @@ pub async fn app_update_install<R: tauri::Runtime>(
                     "The release version has changed. Check for updates again.",
                 )
             })?;
+        #[cfg(target_os = "windows")]
+        if update.download_url.scheme() != "https"
+            && !crate::windows_update::qa_loopback(&update.download_url)
+        {
+            return Err(unavailable(
+                "The Windows updater requires an HTTPS installer URL.",
+            ));
+        }
         update.timeout = Some(Duration::from_secs(300));
         let mut downloaded = 0;
         let mut total = None;
@@ -202,13 +329,17 @@ pub async fn app_update_install<R: tauri::Runtime>(
             )
             .await
             .map_err(update_error)?;
-        // Sesi baru bisa dimulai ketika unduhan masih berlangsung.
-        ensure_idle(&app)?;
         emit_progress("installing", downloaded, total);
-        update.install(package).map_err(update_error)?;
-        // macOS dan Linux mengganti paket lalu meluncurkan ulang. Windows ditangani oleh NSIS.
-        app.request_restart();
-        Ok(())
+        #[cfg(target_os = "windows")]
+        {
+            install_windows(&app, &update, &package)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            install_when_idle(&app, || update.install(package).map_err(update_error))?;
+            app.request_restart();
+            Ok(())
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -244,6 +375,291 @@ mod tests {
     }
 
     #[test]
+    fn fake_installer_requires_both_permissions_and_rolls_back_errors() {
+        use crate::cmd_state::testkit::Harness;
+        use crate::profile::PackageUse;
+        use tetituts::engine::api::{EngineCommand as Cmd, Reply};
+
+        let h = Harness::with_reply(|cmd| match cmd {
+            Cmd::AcquireLifecycle => Ok(Reply::LifecyclePermit { epoch: 4 }),
+            _ => Ok(Reply::Done),
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let launch = || PackageUse::acquire(temp.path(), temp.path(), Duration::ZERO);
+        h.app.manage(launch().unwrap());
+        let second = launch().unwrap();
+        let app = h.app.handle();
+        assert_eq!(
+            install_when_idle(app, || panic!("other profile is running"))
+                .unwrap_err()
+                .code,
+            "paket_sibuk"
+        );
+        drop(second);
+        let result = install_when_idle(app, || {
+            assert!(launch().is_err(), "new process must wait");
+            Err(unavailable("synthetic installer failure"))
+        });
+        assert!(result.unwrap_err().message.contains("synthetic"));
+        assert_eq!(
+            h.sent(),
+            vec![
+                Cmd::AcquireLifecycle,
+                Cmd::ReleaseLifecycle(4),
+                Cmd::AcquireLifecycle,
+                Cmd::ReleaseLifecycle(4)
+            ]
+        );
+        assert!(launch().is_ok(), "failure restores shared package use");
+        install_when_idle(app, || Ok(())).unwrap();
+        assert!(launch().is_err(), "success keeps reservation through exit");
+        assert!(h.sent().contains(&Cmd::ShutdownLifecycle(4)));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable QA installer and its ephemeral Tauri signing key"]
+    fn qa_handoff_verifies_signed_installer_bytes() {
+        use sha2::{Digest, Sha256};
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{Ipv4Addr, TcpListener};
+        use tauri::test::{mock_builder, mock_context, noop_assets};
+
+        let installer = std::fs::read(std::env::var_os("TETITUTS_QA_INSTALLER").unwrap()).unwrap();
+        let public_key =
+            std::fs::read_to_string(std::env::var_os("TETITUTS_QA_PUBLIC_KEY").unwrap()).unwrap();
+        let signature =
+            std::fs::read_to_string(std::env::var_os("TETITUTS_QA_SIGNATURE").unwrap()).unwrap();
+        let version = std::env::var("TETITUTS_QA_VERSION").unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let manifest = serde_json::json!({
+            "version": version,
+            "url": format!("http://{address}/installer.exe"),
+            "signature": signature.trim(),
+        })
+        .to_string();
+
+        let mut context = mock_context(noop_assets());
+        context.package_info_mut().version = "0.0.0".parse().unwrap();
+        context.config_mut().plugins.0.insert(
+            "updater".into(),
+            serde_json::json!({
+                "dangerousInsecureTransportProtocol": true,
+                "requireSignedVersion": true,
+                "pubkey": public_key.trim(),
+                "endpoints": [format!("http://{address}/latest.json")],
+            }),
+        );
+        let app = mock_builder()
+            .plugin(tauri_plugin_updater::Builder::new().build())
+            .build(context)
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(8);
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "no loopback manifest request");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => panic!("loopback manifest server: {e}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            assert!(line.starts_with("GET /latest.json "));
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
+                manifest.len()
+            )
+            .unwrap();
+        });
+        let updater = app
+            .updater_builder()
+            .timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .unwrap();
+        let mut update = tauri::async_runtime::block_on(updater.check())
+            .unwrap()
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(update.version, version);
+        update.verify(&installer).unwrap();
+        let digest = format!("{:x}", Sha256::digest(&installer));
+        update.version = "0.0.0".into();
+        assert!(update.verify(&installer).is_err());
+        update.version = version;
+        let mut damaged = installer;
+        damaged[0] ^= 1;
+        assert!(update.verify(damaged.as_slice()).is_err());
+        if let Some(case) = std::env::var_os("TETITUTS_QA_OWNER_CASE") {
+            assert_eq!(digest, std::env::var("TETITUTS_NSIS_PROBE_SHA").unwrap());
+            qa_handoff_owner(app.handle(), std::path::Path::new(&case));
+            return;
+        }
+        let mut receipt =
+            std::fs::File::create_new(std::env::var_os("TETITUTS_QA_VERIFIED_HASH").unwrap())
+                .unwrap();
+        writeln!(receipt, "{digest}").unwrap();
+        if let Some(receipt) = std::env::var_os("TETITUTS_QA_OWNER_RECEIPT") {
+            let exe = std::env::current_exe().unwrap();
+            writeln!(
+                std::fs::File::create_new(receipt).unwrap(),
+                "{}",
+                exe.display()
+            )
+            .unwrap();
+        }
+    }
+
+    fn qa_handoff_owner(app: &tauri::AppHandle<tauri::test::MockRuntime>, case: &std::path::Path) {
+        use crate::app_rt::{Rt, SharedPerms};
+        use crate::profile::{PackageUse, ProfileLock};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        use tetituts::engine::api::{codes, EngineCommand as Cmd};
+        use tetituts::testkit::{
+            net::{PeerOpts, TestPeer},
+            GrantedPermissions,
+        };
+
+        struct Keeper(Option<std::process::Child>);
+
+        impl Drop for Keeper {
+            fn drop(&mut self) {
+                if let Some(child) = &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        assert!(case.join(".synthetic-fixture").is_file());
+        let package = case.join("installed/tetituts-desktop.exe");
+        std::fs::write(&package, b"old QA package contents").unwrap();
+        let config = case.join("config");
+        let profile_a = config.join("a");
+        let _profile = ProfileLock::acquire(&profile_a, Duration::ZERO).unwrap();
+        let launch = || PackageUse::acquire(&config, &package, Duration::ZERO);
+        app.manage(launch().unwrap());
+        let peer = TestPeer::start(PeerOpts::new("windows-handoff-owner").sharing());
+        peer.call_ok(Cmd::SetListening(true));
+        let state = peer.expect_state("QA owner listening on loopback", |state| {
+            state.me.listening && state.me.port != 0
+        });
+        let port = state.me.port;
+        app.manage(Rt {
+            engine: peer.handle.clone(),
+            last_state: Arc::new(Mutex::new(Some(state))),
+            perms: SharedPerms::new(Box::new(GrantedPermissions::new())),
+            emit: Arc::new(|_, _| {}),
+            profile_dir: profile_a.clone(),
+            sharing: true,
+            startup_notices: Default::default(),
+        });
+
+        peer.call_ok(Cmd::OpenPairing);
+        let error = install_when_idle(app, || panic!("actor admitted update during pairing"));
+        assert_eq!(error.unwrap_err().code, "sesi_aktif");
+        peer.call_ok(Cmd::ClosePairing);
+        let profile_b = ProfileLock::acquire(&config.join("b"), Duration::ZERO).unwrap();
+        let second = launch().unwrap();
+        let error = install_when_idle(app, || panic!("package still used by other profile"));
+        assert_eq!(error.unwrap_err().code, "paket_sibuk");
+        drop((second, profile_b));
+
+        let abort = std::env::var_os("TETITUTS_QA_ABORT_OWNER").is_some();
+        let mut keeper = Keeper(None);
+        let result = install_when_idle(app, || {
+            assert!(ProfileLock::acquire(&profile_a, Duration::ZERO).is_err());
+            assert!(launch().is_err(), "owner must hold the package reservation");
+            assert_eq!(peer.call(Cmd::OpenPairing).unwrap_err().code, "sesi_aktif");
+            let child = Command::new(std::env::var_os("TETITUTS_QA_PWSH").unwrap())
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(std::env::var_os("TETITUTS_QA_PROBE_SCRIPT").unwrap())
+                .args(["-Role", "keeper", "-Scenario", "nsis", "-CasePath"])
+                .arg(case)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| unavailable(&format!("Could not start QA keeper: {e}")))?;
+            let child = keeper.0.insert(child);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !case.join("keeper-ready").is_file() {
+                if child.try_wait().unwrap().is_some() {
+                    return Err(unavailable(
+                        "QA keeper exited before reserving installation",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(unavailable(
+                        "QA keeper did not confirm reserving installation",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if abort {
+                Err(unavailable("QA owner aborted after keeper was ready"))
+            } else {
+                Ok(())
+            }
+        });
+        if abort {
+            assert_eq!(
+                result.unwrap_err().message,
+                "QA owner aborted after keeper was ready"
+            );
+            drop(keeper);
+            assert!(launch().is_ok(), "failure restored shared package use");
+            assert!(ProfileLock::acquire(&profile_a, Duration::ZERO).is_err());
+            peer.call_ok(Cmd::OpenPairing);
+            peer.call_ok(Cmd::ClosePairing);
+            return;
+        }
+        result.unwrap();
+        let error = peer.call(Cmd::GetLayout).unwrap_err();
+        assert!(matches!(
+            error.code.as_str(),
+            codes::ENGINE_STOPPED | codes::NOT_AVAILABLE
+        ));
+        assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok());
+        assert!(
+            launch().is_err(),
+            "package remains reserved until owner exit"
+        );
+        // From here the external coordinator owns the live keeper.
+        drop(keeper.0.take());
+    }
+
+    #[test]
+    fn missing_runtime_blocks_install_before_updater_configuration() {
+        use tauri::test::{mock_app, MockRuntime};
+
+        let app = mock_app();
+        let result = tauri::async_runtime::block_on(app_update_install::<MockRuntime>(
+            app.handle().clone(),
+            "test".into(),
+        ));
+        assert!(result.unwrap_err().message.contains("Device state"));
+    }
+
+    #[test]
     fn installation_waits_for_device_control_and_unfinished_transfers() {
         use tetituts::engine::api::{ControlledBy, FocusState};
 
@@ -251,13 +667,18 @@ mod tests {
             serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
         state.focus = FocusState::local();
         state.controlled_by = None;
+        state.pairing.open_until = None;
         state.transfers.truncate(1);
         state.transfers[0].state = TransferState::Offered;
         assert!(busy_reason(&state).is_some());
         state.transfers[0].state = TransferState::Running;
         assert!(busy_reason(&state).is_some());
         state.transfers[0].state = TransferState::Suspended;
-        assert_eq!(busy_reason(&state), None);
+        assert!(busy_reason(&state).unwrap().contains("Files"));
+        state.transfers[0].state = TransferState::Cancelled;
+        state.pairing.open_until = Some(1);
+        assert!(busy_reason(&state).unwrap().contains("pairing"));
+        state.pairing.open_until = None;
         state.focus.mode = FocusMode::Broadcast;
         assert!(busy_reason(&state).is_some());
         state.focus = FocusState::local();

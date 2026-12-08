@@ -452,7 +452,7 @@ test("layout state berubah saat draf kotor: draf dipertahankan, Batal kembali ke
 });
 
 // --- Layar berubah saat draf kotor ---
-const DISPLAYS_CHANGED = "Displays changed. The layout was updated; unapplied changes were discarded.";
+const DISPLAYS_CHANGED = "Layout changed on this or another device. Your draft is preserved. Reload the latest layout or replace it with your draft.";
 const mon = (id, x = 0, w = 100) => ({ id, x, y: 0, w, h: 100 });
 /** twoDevs dengan detected terisi. */
 const seen = () => ({ ...twoDevs(), detected: [{ device: "self", monitors: [mon("a")] }, { device: B, monitors: [mon("b")] }] });
@@ -463,7 +463,7 @@ const pushLayout = (m, layout, peers) => {
   m.panel.update(st);
 };
 
-test("draf kotor + monitor lokal berubah ukuran: draf diganti susunan backend", async () => {
+test("draf kotor dipertahankan sampai Reload setelah monitor berubah ukuran", async () => {
   const m = await boot({ reply: seen() });
   up(m);
   const next = seen();
@@ -472,6 +472,8 @@ test("draf kotor + monitor lokal berubah ukuran: draf diganti susunan backend", 
   next.detected[0].monitors[0].w = 200;
   pushLayout(m, next);
   assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10", "draf dipertahankan");
+  button(m.root, "cancel").click();
   assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "200", "ukuran baru");
   assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "0", "draf dibuang");
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
@@ -480,15 +482,17 @@ test("draf kotor + monitor lokal berubah ukuran: draf diganti susunan backend", 
   m.panel.unmount();
 });
 
-test("draf kotor + monitor baru pada perangkat yang sudah ditempatkan: kartunya muncul", async () => {
+test("monitor baru pada perangkat yang sudah ditempatkan muncul sesudah Reload", async () => {
   const m = await boot({ reply: seen() });
   up(m);
   const next = seen();
   next.doc.devices[1].monitors.push(mon("b2", 100));
   next.detected[1].monitors.push(mon("b2", 100));
   pushLayout(m, next);
-  assert.ok(card(m.root, B, "b2"), "kartu monitor baru");
   assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  assert.ok(!card(m.root, B, "b2"));
+  button(m.root, "cancel").click();
+  assert.ok(card(m.root, B, "b2"));
   m.panel.unmount();
 });
 
@@ -506,7 +510,7 @@ test("draf kotor + peer luring lalu daring lagi: draf dipertahankan", async () =
   m.panel.unmount();
 });
 
-test("layar berubah saat Terapkan berjalan lalu gagal: draf diganti setelah Terapkan selesai", async () => {
+test("layar berubah saat Terapkan berjalan lalu gagal: draf bertahan sampai Reload", async () => {
   const done = deferred();
   const m = await boot({ reply: seen(), handlers: { layout_apply: () => done.p.then(() => { throw new Error("gagal"); }) } });
   up(m);
@@ -519,14 +523,15 @@ test("layar berubah saat Terapkan berjalan lalu gagal: draf diganti setelah Tera
   assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "100", "draf tidak disentuh selama sibuk");
   done.resolve();
   await tick();
+  assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "100");
+  button(m.root, "cancel").click();
   assert.equal(card(m.root, "self", "a").getAttribute("data-w"), "200");
-  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
   assert.deepEqual(m.notes, ["gagal"]);
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
   m.panel.unmount();
 });
 
-test("draf kotor + peer luring lalu daring lagi dengan monitor berbeda: draf diganti", async () => {
+test("peer kembali daring dengan monitor berbeda: Reload memuat bentuk baru", async () => {
   const m = await boot({ reply: seen() });
   up(m);
   const off = seen();
@@ -537,8 +542,9 @@ test("draf kotor + peer luring lalu daring lagi dengan monitor berbeda: draf dig
   back.doc.devices[1].monitors[0].w = 300;
   back.detected[1].monitors[0].w = 300;
   pushLayout(m, back, [{ id: B, online: true }]);
-  assert.equal(card(m.root, B, "b").getAttribute("data-w"), "300");
   assert.equal(statusText(m.root), DISPLAYS_CHANGED);
+  button(m.root, "cancel").click();
+  assert.equal(card(m.root, B, "b").getAttribute("data-w"), "300");
   m.panel.unmount();
 });
 
@@ -557,8 +563,8 @@ test("Terapkan gagal setelah dua state: yang dimuat susunan backend TERBARU", as
   pushLayout(m, b);
   done.resolve();
   await tick();
+  button(m.root, "cancel").click();
   assert.equal(card(m.root, B, "b").getAttribute("data-x"), "500");
-  assert.equal(statusText(m.root), DISPLAYS_CHANGED);
   m.panel.unmount();
 });
 
@@ -887,5 +893,62 @@ test("gerakan yang kembali ke posisi tersimpan tidak diumumkan sebagai perubahan
   key(card(m.root, "self", "a"), "ArrowDown");
   assert.equal(statusText(m.root), "Restored the saved layout.");
   assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  m.panel.unmount();
+});
+
+test("CAS retains the first base through conflict and confirms replacement on the latest", async () => {
+  const original = seen();
+  const incoming = seen();
+  incoming.doc.sync = { rev: 1 };
+  let latest = original;
+  const writes = [];
+  const m = await boot({reply: original, handlers: {
+    layout_get: () => latest,
+    layout_apply: ({base, base_detected, doc}) => {
+      if (JSON.stringify(base_detected) !== JSON.stringify(latest.detected) || JSON.stringify(base) !== JSON.stringify(latest.doc)) throw { code: "layout_conflict", message: "Layout conflict" };
+      writes.push({base, base_detected, doc});
+      return {...latest, doc};
+    },
+  }});
+  up(m);
+  latest = incoming;
+  pushLayout(m, incoming);
+  button(m.root, "apply").click();
+  await tick();
+  assert.deepEqual(writes, []);
+  assert.deepEqual(m.ipc.calls().find(c => c.cmd === "layout_apply").args.base, original.doc);
+  button(m.root, "override").click();
+  assert.deepEqual(writes, []);
+  button(m.root, "override").click();
+  await tick();
+  assert.deepEqual(writes[0].base, incoming.doc);
+  assert.deepEqual(writes[0].base_detected, incoming.detected);
+  assert.equal(writes[0].doc.devices[0].y, -10);
+  m.panel.unmount();
+});
+
+test("monitor-only update retains the original topology and rechecks before overriding", async () => {
+  const first = seen();
+  const latest = clone(first);
+  latest.detected[0].monitors[0].w = 150;
+  let server = first;
+  const m = await boot({reply: first, handlers: {
+    layout_get: () => server,
+    layout_apply: ({base_detected}) => {
+      assert.deepEqual(base_detected, first.detected);
+      throw {code: "layout_conflict", message: "Displays changed"};
+    },
+  }});
+  up(m);
+  server = latest;
+  pushLayout(m, latest);
+  button(m.root, "apply").click();
+  await tick();
+  button(m.root, "override").click();
+  button(m.root, "override").click();
+  await tick();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "layout_apply").length, 1);
+  assert.match(statusText(m.root), /Reload the latest layout/);
+  assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10");
   m.panel.unmount();
 });

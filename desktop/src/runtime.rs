@@ -123,7 +123,8 @@ fn notify_new_offers(
     state: &AppState,
     previous: &mut HashSet<OfferId>,
     window_state: impl Fn() -> Option<(bool, bool, bool)>,
-    mut notify: impl FnMut(String, &str, &str),
+    mut notify: impl FnMut(String, &str, &str) -> bool,
+    mut request_attention: impl FnMut(),
 ) {
     use tetituts::engine::api::{TransferDirection, TransferState};
     let mut pending = HashSet::new();
@@ -141,23 +142,13 @@ fn notify_new_offers(
         if visible && focused && !minimized {
             continue;
         }
-        let sender = t
-            .origin
-            .as_ref()
-            .map(|p| p.name.as_str())
-            .or_else(|| {
-                state
-                    .peers
-                    .iter()
-                    .find(|p| p.id == t.peer)
-                    .map(|p| p.name.as_str())
-            })
-            .unwrap_or("another device");
-        notify(
+        if !notify(
             tetituts::engine::api::hexid::encode(&t.offer),
-            sender,
-            &t.label,
-        );
+            "Incoming file transfer",
+            "Open Tetituts to review the offer.",
+        ) {
+            request_attention();
+        }
     }
     *previous = pending;
 }
@@ -196,20 +187,23 @@ fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> 
                     w.is_minimized().unwrap_or(false),
                 ))
             },
-            |offer, sender, label| {
-                if let Err(e) = app
-                    .notification()
+            |offer, title, body| {
+                app.notification()
                     .builder()
-                    .title(format!("Incoming transfer from {sender}"))
+                    .title(title)
                     .extra("offer", offer)
-                    .body(format!("{label} · Open Tetituts to review."))
+                    .body(body)
                     .show()
-                {
-                    eprintln!("Tetituts: could not show the incoming transfer notification: {e}");
-                    if let Some(w) = window() {
-                        let _ =
-                            w.request_user_attention(Some(tauri::UserAttentionType::Informational));
-                    }
+                    .inspect_err(|e| {
+                        eprintln!(
+                            "Tetituts: could not show the incoming transfer notification: {e}"
+                        )
+                    })
+                    .is_ok()
+            },
+            || {
+                if let Some(w) = window() {
+                    let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
                 }
             },
         );
@@ -362,6 +356,10 @@ pub fn receive_or_notice(saved: Option<PathBuf>, default: &Path) -> (PathBuf, Op
             });
             (default.to_path_buf(), notice)
         }
+        None if default.as_os_str().is_empty() => (
+            PathBuf::new(),
+            Some("Choose a destination folder in Settings to receive files.".into()),
+        ),
         None => match crate::store::prepare_receive(default) {
             Ok(dir) => (dir, None),
             Err(e) => (
@@ -485,7 +483,7 @@ pub fn start<R: tauri::Runtime>(
     let path = app.path();
     let dirs = profile.dirs(
         &path.app_config_dir().map_err(|e| e.to_string())?,
-        &path.download_dir().map_err(|e| e.to_string())?,
+        path.download_dir().ok().as_deref(),
         &path.app_cache_dir().map_err(|e| e.to_string())?,
     );
     std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
@@ -622,7 +620,7 @@ mod tests {
 
     #[test]
     fn native_offer_alerts_follow_window_and_transfer_state() {
-        use tetituts::engine::api::{PeerName, TransferDirection, TransferState};
+        use tetituts::engine::api::{TransferDirection, TransferState};
         let mut state: AppState =
             serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
         let mut transfer = state.transfers[0].clone();
@@ -639,8 +637,15 @@ mod tests {
                 s,
                 &mut prev,
                 || window,
-                |id, sender, label| alerts.push((id, sender.to_owned(), label.to_owned())),
+                |id, title, body| {
+                    assert_eq!(title, "Incoming file transfer");
+                    assert_eq!(body, "Open Tetituts to review the offer.");
+                    alerts.push(id);
+                    true
+                },
+                || panic!("unexpected fallback"),
             );
+
             std::mem::take(&mut alerts)
         };
         for window in [
@@ -651,10 +656,7 @@ mod tests {
             state.transfers.clear();
             update(&state, Some(window));
             state.transfers.push(transfer.clone());
-            assert_eq!(
-                update(&state, Some(window)),
-                vec![(offer.clone(), peer.name.clone(), transfer.label.clone())]
-            );
+            assert_eq!(update(&state, Some(window)), vec![offer.clone()]);
             assert!(update(&state, Some(window)).is_empty());
         }
         for (dir, status) in [
@@ -669,20 +671,26 @@ mod tests {
         assert!(update(&state, Some((true, true, false))).is_empty());
         assert!(update(&state, Some((false, false, false))).is_empty());
         state.transfers[0].offer = [8; 16];
-        state.transfers[0].origin = Some(PeerName {
-            device: peer.id,
-            name: "Asal".into(),
-        });
-        assert_eq!(update(&state, Some((false, false, false)))[0].1, "Asal");
-        state.peers.clear();
-        state.transfers[0].origin = None;
-        state.transfers[0].offer = [9; 16];
+        state.transfers.push(transfer.clone());
+        state.transfers[1].offer = [9; 16];
         assert_eq!(
-            update(&state, Some((false, false, false)))[0].1,
-            "another device"
+            update(&state, Some((false, false, false))),
+            vec!["08".repeat(16), "09".repeat(16)]
         );
         state.transfers[0].offer = [10; 16];
         assert!(update(&state, None).is_empty());
+        let mut fallback = 0;
+        let mut previous = HashSet::new();
+        for _ in 0..2 {
+            notify_new_offers(
+                &state,
+                &mut previous,
+                || Some((false, false, false)),
+                |_, _, _| false,
+                || fallback += 1,
+            );
+        }
+        assert_eq!(fallback, 2, "one fallback per new offer");
     }
 
     #[test]
@@ -776,6 +784,29 @@ mod tests {
         );
         let notice = notice.expect("folder tersimpan rusak = Notice");
         assert!(notice.contains(&saved.display().to_string()), "{notice}");
+    }
+
+    #[test]
+    fn missing_system_downloads_uses_saved_receive_folder_or_requests_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileStore::new(dir.path().join("config")).unwrap();
+        let missing = Path::new("");
+        let (default, notice) = receive_from_store(&store, missing);
+        assert!(default.as_os_str().is_empty());
+        assert!(notice
+            .unwrap()
+            .contains("Choose a destination folder in Settings"));
+
+        let selected = dir.path().join("selected");
+        store
+            .save_settings(&Settings::secure_defaults("A", 24832, selected.clone()))
+            .unwrap();
+        assert_eq!(receive_from_store(&store, missing), (PathBuf::new(), None));
+        assert!(selected.is_dir());
+        assert_eq!(
+            saved_receive_dir(store.load().unwrap().settings),
+            Some(selected)
+        );
     }
 
     #[cfg(unix)]

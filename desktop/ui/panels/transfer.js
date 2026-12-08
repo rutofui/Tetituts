@@ -23,6 +23,7 @@ const WHY = {
   no_space: "insufficient disk space",
   invalid_manifest: "the file list is invalid",
   unsupported: "the target device does not support this transfer",
+  unsafe_volume: "the destination volume cannot safely save the files",
   bad_resume: "the transfer could not resume",
   io: "an error occurred while reading or writing files",
 };
@@ -244,18 +245,25 @@ export function mount(root, ctx) {
   // ---------------------------------------------------------------- zona drop
   function zones() {
     if (!state) return [];
-    if (state.me?.controller) {
-      return (state.peers ?? []).map((p) => ({
-        id: p.id, name: p.name, label: p.receive_label,
-        why: !p.online ? "device disconnected" : !p.my_perms?.files_send ? `In Devices, allow this computer to send files to ${p.name}.` : null,
-        fix: p.online && !p.my_perms?.files_send,
-      }));
-    }
-    // Tujuan: roster dari hub. Hub sendiri hanya tampil bila roster memuatnya.
-    return (state.roster ?? []).map((r) => ({
+    const direct = (state.peers ?? []).filter((p) => state.me?.controller || p.online).map((p) => {
+      const fix = p.online && !p.my_perms?.files_send;
+      let why = null;
+      if (!p.online) why = "device disconnected";
+      else if (fix) why = `In Devices, allow this computer to send files to ${p.name}.`;
+      else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
+        why = "this device is not accepting files";
+      }
+      return { id: p.id, name: p.name, label: p.receive_label, why, fix };
+    });
+    if (state.me?.controller) return direct;
+
+    // The engine sends to connected peers directly, even if neither controls input.
+    const directIds = new Set(direct.map((p) => p.id));
+    const relayed = (state.roster ?? []).filter((r) => !directIds.has(r.id)).map((r) => ({
       id: r.id, name: r.name, label: r.receive_label,
       why: !r.files_receive ? "this device is not accepting files" : null,
     }));
+    return direct.concat(relayed);
   }
 
   function say(msg) {

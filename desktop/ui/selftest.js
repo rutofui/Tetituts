@@ -4,6 +4,7 @@
 import * as ipc from "./lib/ipc.js";
 import * as fixtures from "./lib/fixtures.js";
 import * as stateMod from "./lib/state.js";
+import { localOs } from "./lib/support.js";
 
 const EVENT_MAP = [
   ["event_state", "state"],
@@ -90,6 +91,31 @@ export async function runUiSelfTest(env) {
       await tick();
       const shown = [...doc.querySelectorAll("[data-panel]")].filter((s) => !s.hasAttribute("hidden")).map((s) => s.getAttribute("data-panel"));
       return { ok: shown.length === 1 && shown[0] === name, detail: `visible: ${shown.join(",")}` };
+    });
+  }
+  // WebKit receives Tauri's zoom shortcuts as DOM events. WebView2 handles them in the OS.
+  const win = doc.defaultView;
+  const os = localOs(win?.navigator);
+  if (win && (os === "macos" || os === "linux")) {
+    await step("webkit-zoom-shortcuts", async () => {
+      const button = doc.querySelector('[data-nav="settings"]');
+      button.focus();
+      const initial = win.innerWidth;
+      async function zoom(key, expectedScale) {
+        button.dispatchEvent(new win.KeyboardEvent("keydown", {
+          key, bubbles: true, metaKey: os === "macos", ctrlKey: os === "linux",
+        }));
+        const expectedWidth = initial / expectedScale;
+        const end = Date.now() + 2000;
+        while (Math.abs(win.innerWidth - expectedWidth) > 2) {
+          if (Date.now() >= end) throw new Error(`Zoom ${key} expected width ${expectedWidth}, got ${win.innerWidth}.`);
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+      }
+      for (const [key, scale] of [["=", 1.2], ["+", 1.4], ["+", 1.6], ["+", 1.8], ["+", 2], ["-", 1.8], ["0", 1]]) {
+        await zoom(key, scale);
+      }
+      return { ok: isFocused(button), detail: `200% and reset verified at initial width ${initial}px` };
     });
   }
   for (const [file, channel] of EVENT_MAP) {

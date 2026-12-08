@@ -51,7 +51,9 @@ use crate::link::ControlBinding;
 #[cfg(test)]
 use crate::link::MuxConfig;
 use crate::netdiag::{self, DiagOptions};
-use crate::pair_sas::{decode_pair, encode_pair, Abort, OsNonces, PairMsg, EXPORTER_PAIR};
+use crate::pair_sas::{
+    decode_pair, encode_pair, Abort, OsNonces, PairAbortReason, PairMsg, EXPORTER_PAIR,
+};
 use crate::pairing::{
     self, CloseReason, InboundId, OutboundPairing, Paired, PairingWindow, WindowState,
 };
@@ -2419,7 +2421,7 @@ impl Net {
 /// Pemetaan `pairing::CloseReason` -> K-5 `PairingClosedReason` (kewajiban WS-11 m-3):
 /// `Expired->Expired`, `AttemptsExhausted->AttemptsExhausted`, `Paired->Paired`,
 /// `Cancelled|Rejected|Failed->Closed`. Sebab "ditolak"/"gagal" disampaikan lewat
-/// `PairingResult.why` ("rejected"/"failed"/"target_window_closed"), bukan lewat `PairingView`.
+/// `PairingResult.why` ("rejected"/"expired"/"failed"/"target_window_closed"), bukan lewat `PairingView`.
 pub(crate) fn closed_reason(reason: CloseReason) -> PairingClosedReason {
     match reason {
         CloseReason::Expired => PairingClosedReason::Expired,
@@ -2495,18 +2497,59 @@ struct OutLink {
     awaiting_decision: bool,
     decision: Option<(Perms, bool)>,
     reported: bool,
-    /// Lawan menolak dengan `unknown_ca` (jendela pemasangannya belum dibuka).
-    target_closed: bool,
 }
 
 /// Cara menutup satu sesi.
 enum End {
-    /// Putus sekarang (galat I/O, tenggat, dibatalkan).
+    /// Putus sekarang (galat I/O, dibatalkan).
     Hard,
+    /// Putus sekarang karena tenggat. Lawan hanya mengetahui EOF jika tidak ada Abort.
+    TimedOut,
+    /// TLS lawan menolak dengan `unknown_ca` saat jendela pemasangan tertutup.
+    TargetClosed,
     /// Tuntaskan kiriman yang antre lalu tutup (selesai wajar).
     Graceful,
     /// Penghentian protokol: kirim `Abort` (bila lokal) lalu tutup.
     Abort(Abort),
+}
+
+impl End {
+    fn io_failure(kind: io::ErrorKind) -> Self {
+        match kind {
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => Self::TimedOut,
+            _ => Self::Hard,
+        }
+    }
+
+    fn close_link(&self, link: &PairLink) {
+        match self {
+            Self::Hard | Self::TimedOut | Self::TargetClosed => link.close(),
+            Self::Graceful => link.finish(),
+            Self::Abort(abort) => match abort.to_send() {
+                Some(msg) => {
+                    link.send(vec![msg]);
+                    link.finish();
+                }
+                None => link.close(),
+            },
+        }
+    }
+
+    fn reason(&self, prompted: bool) -> &'static str {
+        match self {
+            Self::TimedOut
+            | Self::Abort(Abort {
+                why: PairAbortReason::Timeout,
+                ..
+            }) if prompted => "expired",
+            Self::Abort(Abort {
+                why: PairAbortReason::UserRejected,
+                ..
+            }) => "rejected",
+            Self::TargetClosed => "target_window_closed",
+            _ => "failed",
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -2662,7 +2705,6 @@ impl PairingFlow {
             awaiting_decision: false,
             decision: None,
             reported: false,
-            target_closed: false,
         });
         Ok(())
     }
@@ -2685,9 +2727,12 @@ impl PairingFlow {
                 target,
             } => self.on_outbound(attempt, link, peer_cert, exporter, target, now),
             PairNetEvent::OutboundFailed { attempt, error } => {
-                if let Some(o) = self.outbound.as_mut().filter(|o| o.attempt == attempt) {
-                    o.target_closed = error.unknown_ca;
-                    self.end_outbound(End::Hard);
+                if self.outbound.as_ref().is_some_and(|o| o.attempt == attempt) {
+                    self.end_outbound(if error.unknown_ca {
+                        End::TargetClosed
+                    } else {
+                        End::Hard
+                    });
                 }
             }
             PairNetEvent::Io { link, io } => self.on_io(link, io, now),
@@ -2765,14 +2810,14 @@ impl PairingFlow {
             .map(|(id, _)| *id)
             .collect();
         for id in due {
-            self.end_inbound(id, now, End::Hard);
+            self.end_inbound(id, now, End::TimedOut);
         }
         if self
             .outbound
             .as_ref()
             .is_some_and(|o| o.deadline.is_some_and(|d| d <= now))
         {
-            self.end_outbound(End::Hard);
+            self.end_outbound(End::TimedOut);
         }
         self.sync(now);
         std::mem::take(&mut self.outbox)
@@ -2812,6 +2857,10 @@ impl PairingFlow {
                 closed_reason: reason.map(closed_reason),
             },
         }
+    }
+
+    pub fn lifecycle_busy(&self) -> bool {
+        self.gate_open || self.outbound.is_some() || !self.inbound.is_empty()
     }
 
     /// Tutup semua link dan jendela (`Shutdown`).
@@ -2911,7 +2960,8 @@ impl PairingFlow {
                     Ok(progress) => self.on_inbound_progress(id, progress, now),
                     Err(abort) => self.end_inbound(id, now, End::Abort(abort)),
                 },
-                PairIo::Failed(_) | PairIo::TargetClosed => self.end_inbound(id, now, End::Hard),
+                PairIo::Failed(kind) => self.end_inbound(id, now, End::io_failure(kind)),
+                PairIo::TargetClosed => self.end_inbound(id, now, End::Hard),
             }
             return;
         }
@@ -2936,13 +2986,8 @@ impl PairingFlow {
                     None => self.end_outbound(End::Hard),
                 }
             }
-            PairIo::Failed(_) => self.end_outbound(End::Hard),
-            PairIo::TargetClosed => {
-                if let Some(o) = self.outbound.as_mut() {
-                    o.target_closed = true;
-                }
-                self.end_outbound(End::Hard)
-            }
+            PairIo::Failed(kind) => self.end_outbound(End::io_failure(kind)),
+            PairIo::TargetClosed => self.end_outbound(End::TargetClosed),
         }
     }
 
@@ -3073,17 +3118,7 @@ impl PairingFlow {
         self.outbox.push(PairingOut::Dirty);
     }
 
-    /// `why`: "rejected" (Abort `UserRejected`), "target_window_closed" (lawan menolak
-    /// sertifikat kita: jendela pemasangannya belum dibuka, C-5), selain itu "failed".
-    fn emit_failed(&mut self, attempt: u64, abort: Option<&Abort>, target_closed: bool) {
-        let why = if abort.is_some_and(|a| a.why == crate::pair_sas::PairAbortReason::UserRejected)
-        {
-            "rejected"
-        } else if target_closed {
-            "target_window_closed"
-        } else {
-            "failed"
-        };
+    fn emit_failed(&mut self, attempt: u64, why: &str) {
         self.outbox.push(PairingOut::Result {
             attempt,
             ok: false,
@@ -3100,26 +3135,7 @@ impl PairingFlow {
             return;
         };
         self.by_link.remove(&il.link.id);
-        let abort = match how {
-            End::Hard => {
-                il.link.close();
-                None
-            }
-            End::Graceful => {
-                il.link.finish();
-                None
-            }
-            End::Abort(abort) => {
-                match abort.to_send() {
-                    Some(msg) => {
-                        il.link.send(vec![msg]);
-                        il.link.finish();
-                    }
-                    None => il.link.close(),
-                }
-                Some(abort)
-            }
-        };
+        how.close_link(&il.link);
         match self.window.disconnected(id, now) {
             Some(paired) => {
                 let attempt = il.attempt.unwrap_or_else(|| self.next_attempt());
@@ -3127,7 +3143,7 @@ impl PairingFlow {
             }
             None if !il.reported => {
                 if let Some(attempt) = il.attempt {
-                    self.emit_failed(attempt, abort.as_ref(), false);
+                    self.emit_failed(attempt, how.reason(true));
                 }
             }
             None => {}
@@ -3139,35 +3155,15 @@ impl PairingFlow {
         let Some(mut o) = self.outbound.take() else {
             return;
         };
-        let abort = match how {
-            End::Hard => {
-                if let Some(link) = &o.link {
-                    link.close();
-                }
-                None
-            }
-            End::Graceful => {
-                if let Some(link) = &o.link {
-                    link.finish();
-                }
-                None
-            }
-            End::Abort(abort) => {
-                if let Some(link) = &o.link {
-                    match abort.to_send() {
-                        Some(msg) => {
-                            link.send(vec![msg]);
-                            link.finish();
-                        }
-                        None => link.close(),
-                    }
-                }
-                Some(abort)
-            }
-        };
+        if let Some(link) = &o.link {
+            how.close_link(link);
+        }
         match o.pairing.as_mut().and_then(OutboundPairing::disconnected) {
             Some(paired) => self.emit_paired(o.attempt, paired, o.decision, true, o.target.take()),
-            None if !o.reported => self.emit_failed(o.attempt, abort.as_ref(), o.target_closed),
+            None if !o.reported => self.emit_failed(
+                o.attempt,
+                how.reason(o.awaiting_decision || o.decision.is_some()),
+            ),
             None => {}
         }
     }
@@ -4479,24 +4475,36 @@ mod tests {
     #[test]
     fn pairing_flow_gives_up_when_nobody_decides() {
         let mut p = Pair::start(NetTuning {
-            pair_dialog_timeout: Duration::from_millis(300),
+            pair_dialog_timeout: Duration::from_secs(5),
             ..loopback()
         });
-        p.run(None, None, |p| {
-            !p.la.results.is_empty() && !p.lb.results.is_empty()
-        });
+        p.run(None, None, prompts_shown);
+        // Kedua aktor melihat tenggat dialog sebelum menerima EOF dari lawan.
+        let now = Instant::now() + Duration::from_secs(5);
+        let a = p.fa.tick(now);
+        absorb(&mut p.fa, a, None, &mut p.la);
+        let b = p.fb.tick(now);
+        absorb(&mut p.fb, b, None, &mut p.lb);
         assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
-        assert_eq!(
-            p.la.results.last(),
-            Some(&(false, Some("failed".to_owned())))
-        );
-        assert_eq!(
-            p.lb.results.last(),
-            Some(&(false, Some("failed".to_owned())))
-        );
+        assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
+        assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
         assert!(p.fa.inbound.is_empty(), "sesi masuk dibebaskan");
         p.fb.expect_outbound(2, Instant::now())
             .expect("koneksi keluar ditutup sendiri");
+    }
+
+    #[test]
+    fn pairing_window_expiry_reports_the_reason_to_both_dialogs() {
+        let mut p = Pair::start(loopback());
+        p.run(None, None, prompts_shown);
+        let now = Instant::now() + pairing::PAIRING_WINDOW;
+        let a = p.fa.tick(now);
+        absorb(&mut p.fa, a, None, &mut p.la);
+        p.run(None, None, |p| !p.lb.results.is_empty());
+        assert!(p.la.closed.contains(&CloseReason::Expired));
+        assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
+        assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
+        assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
     }
 
     /// K30-P10: dialog lawan harus tertutup segera, jauh sebelum tenggat dialog

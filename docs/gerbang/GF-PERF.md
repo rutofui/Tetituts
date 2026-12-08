@@ -26,12 +26,28 @@ These are the initial targets from the “Input response” and “Disconnection
 
 ## Cross-host timing
 
-K-9 defines `TETITUTS_LATENCY_LOG` timestamps from the system monotonic clock on each host. Two devices use separate clocks. The one-host L-14 benchmark uses one clock throughout.
+The diagnostic logger writes host-monotonic and UTC nanoseconds on version 2 rows. Four-column lifecycle rows use the local monotonic clock. L-14 uses a single host clock.
 
 - **Single-host measurement.** Compute elapsed time from timestamps recorded on the same host. This works for target key release in GF-PERF.4, return to local control on the controller, and lease events (`granted`, `expired`, `ended`).
-- **Method A, required for cross-host input latency passes in GF-PERF.2, .3, and .5.** Synchronize both hosts to a common source, using PTP or NTP with one LAN host or server as the reference. Measure and record offset and jitter before and after each session, for example with `chronyc tracking`, `sntp -d`, or `w32tm /stripchart`. Record the synchronization error ε and report p95 alongside it. A pass requires p95 + ε ≤ the threshold. The log needs synchronized wall-clock timestamps. WS-30/WS-40 must add them or provide equivalent cross-host instrumentation before these tests can pass.
+- **Method A, required for cross-host input latency passes in GF-PERF.2, .3, and .5.** Synchronize both hosts to a common source, using PTP or NTP with one LAN host or server as the reference. Measure and record offset and jitter before and after each session, for example with `chronyc tracking`, `sntp -d`, or `w32tm /stripchart`. Record the synchronization error ε and report p95 alongside it. A pass requires p95 + ε ≤ the threshold. Use a conservative pairwise ε in nanoseconds that bounds both hosts throughout the run. For each host, take the larger of its before/after absolute offset plus synchronization uncertainty (including jitter and drift), then sum the two host bounds. Keep the raw calibration readings. A clock step or missing calibration makes the measurement inconclusive.
 - **Method B, a comparison estimate.** Add the controller's local elapsed time (router intake to socket write), one-way network time, and the target's local elapsed time (frame receive to dispatch complete). A full application RTT from `Ping`/`Pong` bounds each one-way interval without assuming symmetry. RTT/2 estimates one-way latency only when the route is symmetric. The building plan does not specify logging points for socket write and frame receive. Those points await WS-30. Report Method B separately for comparison.
 - Use synchronized wall-clock measurements for cross-host subtraction. Label any RTT/2 estimate with the method and error.
+
+### Collect and correlate a paced trial
+
+Use fresh file paths on each host for each trial. The latency log appends. Keep SHA-256 of both diagnostic executables (D), their source SHA and build flags, and record the uninstrumented distribution artifact (B) separately. Repeat the same scripted workload with logging off and on. Set `TETITUTS_PLAYBACK_REPORT` to a fresh output path on the scripted controller in each trial. Leave `TETITUTS_LATENCY_LOG` unset on both hosts for the logging-off trial. The standalone report carries playback status, admitted counts and source jitter. Compare these with CPU/RSS and use independent timing and delivery counts for the overhead comparison. Build B without `dev-hooks` and check its marker/log behavior separately.
+
+On the controller, supply a synthetic script via `TETITUTS_SCRIPT_PATH`. Put `wait-us 1000` between every two inputs (adjust the declared interval to the test rate). Use paired downs/ups and interleave motion. A short preflight can verify the route before collecting 10,000 events. Desktop playback starts once, on remote focus. The worker schedules from an absolute monotonic origin and stops on loss of suppression or an admission deadline. Restart with fresh files to repeat.
+
+Collect the controller log `a.lat`, its sibling `a.lat.playback.json`, and the native target log `b.lat` after the worker reports completion and counts settle. Confirm the adapter and independent visible input in the pilot document. Run the offline analyzer with the calibrated integer error bound in nanoseconds:
+
+```sh
+sh scripts/local/latency.sh --cross-host a.lat b.lat a.lat.playback.json 10000 "$EPSILON_NS"
+```
+
+Version 2 rows contain `v2 mono_ns utc_ns lease|- event n first last count`. Controller `capture` rows mark drained inputs with source timestamps. A `mux` row assigns a capture span to a wire sequence and lease. Target `dispatch` marks successful sink delivery. Separate `mux_entry` and `dispatch_entry` rows identify the control entry MoveTo. Each merged capture is charged the interval from the oldest capture in the span to dispatch. Check the scheduled, admitted, drained and delivered counts, merges, source jitter, duplicates, missing sequences, and final backlog. A single physical playback must retain its lease throughout.
+
+For the transfer trial append the transfer start and completion UTC nanoseconds measured at the target. Use enough scripted events for **at least 10,000 complete samples within that transfer window** after the uncertainty margin. Record source and destination file hashes, verified size, and lease expiry count during the trial. The analyzer reports exact p50/p95/p99 and maximum in nanoseconds and adds ε to the unrounded p95. Its exit code 0 means complete correlation in the selected window. QA checks sample count, threshold, route, native sink, hashes, source timing, overhead and calibration before signing a result. A mux-only trace or a legacy cross-host pair gives inconclusive evidence. Retain the aggregate report and keep raw diagnostics local.
 
 ## Step 0. Build and launch
 

@@ -30,6 +30,10 @@
     </div>
   </aside>
   <main class="shell-main">
+    <div data-state-recovery hidden>
+      <span role="status">Current device state is unavailable. Retry to resume sharing. Use the Tetituts tray menu to return control.</span>
+      <button type="button" data-retry-state>Retry connection</button>
+    </div>
     <section data-panel="devices" aria-label="Devices"></section>
     <section data-panel="connect" aria-label="Connections" hidden></section>
     <section data-panel="layout" aria-label="Layout" hidden></section>

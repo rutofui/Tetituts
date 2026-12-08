@@ -19,13 +19,23 @@ Share one keyboard and mouse across your computers. Tetituts also shares your cl
 
 The current targets are **macOS** and **Windows x64**. Linux support is experimental. Tetituts is in early development, and some input, clipboard, and transfer scenarios still need verification on physical devices. [Platform and testing status](docs/matriks-kemampuan.md).
 
-1. Run the same Tetituts version on both computers. Look for packages in [Releases](https://github.com/rutofui/Tetituts/releases), or follow the [packaging guide](desktop/packaging/README.md) to build from source.
+1. Install the same version on both computers. Look for the macOS DMG or Windows x64 installer in Releases. Actions also provides test packages, including the experimental Linux x64 AppImage and Debian package. If Releases is empty, use a test build. [GitHub Releases](https://github.com/rutofui/Tetituts/releases) · [Get a test build](#getting-a-test-build)
 2. On macOS, grant the Accessibility and Input Monitoring permissions requested for keyboard and mouse control. Allow Local Network access for LAN discovery. Windows requires WebView2. [System prerequisites](https://v2.tauri.app/start/prerequisites/).
 3. On the receiving computer, open **Devices → Allow pairing**. On the other computer, select **Pair** next to the device and confirm that both pairing codes match.
 4. Enable **Control other devices** in **Settings** on the computer with the keyboard and mouse. Arrange the displays in **Layout**, then move the pointer across the shared edge.
 5. Optional: to share one pointer, turn on **Settings → Share one pointer across devices** on every computer. Pair every computer with every other one, and on each computer allow the others to control it. **Control other devices** is not required for this mode. The pointer starts on the computer whose mouse moves first, and it moves to another computer across the edges set in **Layout**. **Devices** and the tray menu show which computer has the pointer. To bring it to the computer you are sitting at, choose **Bring pointer here** or press the return shortcut. Linux does not support this mode yet. [Status and known limits](docs/matriks-kemampuan.md#shared-pointer-mode).
 
-Signed release builds for macOS, Windows x64, and Linux x64 (AppImage) check for updates at startup. Install a new version from **Settings → App updates**. [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates).
+### Getting a test build
+
+If Releases is empty or you are testing a specific change, sign in to GitHub and open a successful **Desktop test packages** run for the commit you want (older runs were named **Desktop release**). Under **Artifacts**, download the ZIP for your platform and extract it. Use the same run for both computers. For example, the run for commit `7a8c52e` produced version `0.1.13`. If its artifacts have expired, choose a newer successful run or build that commit from source. [Desktop package runs](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml) · [Example run for 0.1.13](https://github.com/rutofui/Tetituts/actions/runs/47926782612)
+
+| Artifact suffix | What to open |
+|---|---|
+| `universal-apple-darwin` | Open the DMG and copy Tetituts to Applications. The ad hoc test signature can cause macOS to ask for input permissions again after an upgrade. |
+| `x86_64-pc-windows-msvc` | Run the x64 setup EXE. Windows test packages may show an unknown publisher. |
+| `x86_64-unknown-linux-gnu` | Make the AppImage executable and launch it, or install the matching `.deb` with your package manager. X11 and Wayland have separate capability records. Wayland requires a build with the experimental backend. |
+
+Download another build to update a test package. On macOS and Windows releases that include the updater, open **Settings → App updates**. For a manual Windows update, quit Tetituts and run the approved installer for the new version. On Linux, replace the experimental AppImage or upgrade the `.deb` through your package manager. To stop Tetituts before switching builds, choose **Quit** from its tray or menu-bar icon. [Troubleshooting and upgrade recovery](docs/troubleshooting.md) · [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates)
 
 ## Build from source
 

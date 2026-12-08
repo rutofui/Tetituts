@@ -204,7 +204,7 @@ pub fn desired_shortcut(state: &AppState) -> Option<String> {
 #[derive(Default)]
 pub struct AppSyncState {
     autostart: Mutex<Option<bool>>,
-    shortcut: Mutex<Option<String>>,
+    shortcut: Mutex<ShortcutRegistration>,
 }
 
 struct TrayCtl<R: Runtime> {
@@ -369,41 +369,126 @@ fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: bo
     }
 }
 
-fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Option<String>) {
-    if app.try_state::<GlobalShortcut<R>>().is_none() {
+#[derive(Default)]
+struct ShortcutRegistration {
+    desired: Option<String>,
+    active: Option<String>,
+    pending: bool,
+    attempts: u8,
+    active_generation: u64,
+    generation: u64,
+}
+
+impl ShortcutRegistration {
+    fn request(&mut self, want: Option<String>) -> Option<u64> {
+        if self.desired != want {
+            self.desired = want;
+            self.generation += 1;
+            self.pending = false;
+            self.attempts = 0;
+        }
+        if self.pending || self.desired == self.active || self.attempts >= 2 {
+            return None;
+        }
+        self.pending = true;
+        self.attempts += 1;
+        Some(self.generation)
+    }
+
+    fn install(
+        &mut self,
+        generation: u64,
+        unregister: impl FnOnce(&str) -> bool,
+        register: impl FnOnce(&str) -> bool,
+    ) -> bool {
+        if self.generation != generation {
+            return true;
+        }
+        if let Some(old) = &self.active {
+            if !unregister(old) {
+                return false;
+            }
+            self.active = None;
+        }
+        if let Some(new) = &self.desired {
+            if !register(new) {
+                return false;
+            }
+            self.active = Some(new.clone());
+            self.active_generation = generation;
+        }
+        self.pending = false;
+        true
+    }
+}
+
+fn shortcut_failed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
+    let sync = app.state::<AppSyncState>();
+    let mut reg = sync.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+    if reg.generation != generation {
         return;
     }
-    let (old, new_opt) = {
-        let mut cur = sync.shortcut.lock().unwrap_or_else(|e| e.into_inner());
-        if *cur == want {
-            return;
+    reg.pending = false;
+    if reg.attempts == 1 && reg.desired.is_some() {
+        drop(reg);
+        if let Some(rt) = app.try_state::<Rt>() {
+            rt.notice("shortcut_failed", "The return shortcut is unavailable. Choose Take control in the Tetituts tray menu.");
         }
-        let old = cur.take();
-        *cur = want.clone();
-        (old, want)
+    }
+}
+
+fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Option<String>) {
+    let Some(generation) = sync
+        .shortcut
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .request(want)
+    else {
+        return;
     };
     let handle = app.clone();
-    if let Err(e) = app.run_on_main_thread(move || {
-        let Some(gs) = handle.try_state::<GlobalShortcut<R>>() else {
-            return;
-        };
-        if let Some(old) = old {
-            if let Err(e) = gs.unregister(old.as_str()) {
-                eprintln!("Tetituts: could not unregister shortcut {old}: {e}");
+    if app
+        .run_on_main_thread(move || {
+            let sync = handle.state::<AppSyncState>();
+            let mut reg = sync.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+            if reg.generation != generation {
+                return;
             }
-        }
-        if let Some(new) = new_opt {
-            let r = gs.on_shortcut(new.as_str(), |app, _, event| {
-                if event.state() == ShortcutState::Pressed {
-                    take_over(app);
-                }
-            });
-            if let Err(e) = r {
-                eprintln!("Tetituts: could not register the take-control shortcut {new}: {e}");
+            let Some(gs) = handle.try_state::<GlobalShortcut<R>>() else {
+                drop(reg);
+                shortcut_failed(&handle, generation);
+                return;
+            };
+            let installed = reg.install(
+                generation,
+                |old| gs.unregister(old).is_ok(),
+                |new| {
+                    let chord = new.to_owned();
+                    gs.on_shortcut(new, move |app, _, event| {
+                        if event.state() != ShortcutState::Pressed {
+                            return;
+                        }
+                        let sync = app.state::<AppSyncState>();
+                        let reg = sync.shortcut.lock().unwrap_or_else(|e| e.into_inner());
+                        if reg.active_generation == generation
+                            && reg.desired.as_ref() == Some(&chord)
+                            && reg.active.as_ref() == Some(&chord)
+                        {
+                            drop(reg);
+                            take_over(app);
+                        }
+                    })
+                    .is_ok()
+                },
+            );
+            if !installed {
+                drop(reg);
+                shortcut_failed(&handle, generation);
             }
-        }
-    }) {
-        eprintln!("Tetituts: could not schedule the shortcut update: {e}");
+        })
+        .is_err()
+    {
+        shortcut_failed(app, generation);
     }
 }
 
@@ -796,6 +881,40 @@ mod tests {
             ..Chord::default()
         };
         Shortcut::from_str(&chord_accelerator(&digit).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn shortcut_registration_retries_until_confirmed_or_exhausted() {
+        let mut reg = ShortcutRegistration::default();
+        let chord = Some("Control+Escape".to_owned());
+        let first = reg.request(chord.clone()).unwrap();
+        assert_eq!(reg.active, None);
+        assert_eq!(reg.request(chord.clone()), None);
+        assert!(!reg.install(first, |_| panic!("nothing to unregister"), |_| false));
+        reg.pending = false;
+        assert_eq!(reg.active, None);
+        assert_eq!(reg.request(chord.clone()), Some(first));
+        assert!(reg.install(first, |_| panic!("nothing to unregister"), |_| true));
+        assert_eq!(reg.active, chord);
+        assert_eq!(reg.request(chord.clone()), None);
+        let other = Some("Shift+Escape".to_owned());
+        let next = reg.request(other.clone()).unwrap();
+        assert_ne!(first, next);
+        assert!(reg.install(
+            first,
+            |_| panic!("late callback"),
+            |_| panic!("late callback")
+        ));
+        assert_eq!(reg.active, chord);
+        assert!(reg.install(
+            next,
+            |old| Some(old) == chord.as_deref(),
+            |new| Some(new) == other.as_deref()
+        ));
+        assert_eq!(reg.active, other);
+        let stop = reg.request(None).unwrap();
+        assert!(reg.install(stop, |_| true, |_| panic!("nothing to register")));
+        assert_eq!(reg.active, None);
     }
 
     #[test]

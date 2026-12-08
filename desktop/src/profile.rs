@@ -1,6 +1,6 @@
 //! Profil aplikasi: `--profile <nama>` dan `--port <n>`.
 //!
-//! Semua fungsi di sini murni (tanpa I/O, tanpa env). Profil bawaan (tanpa
+//! Profil bawaan (tanpa
 //! `--profile`) tidak mengubah apa pun: nama perangkat, direktori, dan akun
 //! keyring sama dengan perilaku lama (`peer.rs`). Pemakaian nyata oleh WS-40.
 //!
@@ -11,13 +11,170 @@
 //! bukan `default` (tanpa memandang huruf besar/kecil; dicadangkan untuk profil bawaan).
 //! Catatan: APFS bawaan tidak peka huruf, jadi `Uji` dan `uji` berbagi direktori.
 
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// The file stays in place. The OS releases ownership when this handle closes.
+pub struct ProfileLock {
+    _file: File,
+}
+
+impl ProfileLock {
+    pub fn acquire(directory: &Path, wait: Duration) -> io::Result<Self> {
+        private_directory(directory)?;
+        let file = open_lock(&directory.join("profile.lock"))?;
+        lock_exclusive(
+            &file,
+            wait,
+            "This Tetituts profile is already open. Quit the other Tetituts instance and try again.",
+        )?;
+        Ok(Self { _file: file })
+    }
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.create(path)
+}
+
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+pub(crate) fn lock_exclusive(file: &File, wait: Duration, busy: &'static str) -> io::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, busy));
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
+            }
+        }
+    }
+}
+
+pub(crate) fn package_directory(config_root: &Path, package: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    #[cfg(target_os = "windows")]
+    let path = match package.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (package.parent(), package.file_name()) else {
+                return Err(error);
+            };
+            parent.canonicalize()?.join(name)
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(target_os = "windows"))]
+    let path = package.canonicalize()?;
+    // A package replacement changes file identity but preserves its path.
+    let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    Ok(config_root.join("package-locks").join(key))
+}
+
+/// Running profiles hold shared usage locks. Launch and installation serialize
+/// on the gate so a shared lock can be replaced without admitting a new profile.
+pub struct PackageUse {
+    gate: PathBuf,
+    usage: Arc<File>,
+}
+
+impl PackageUse {
+    pub fn acquire(config_root: &Path, package: &Path, wait: Duration) -> io::Result<Self> {
+        let directory = package_directory(config_root, package)?;
+        private_directory(&directory)?;
+        let gate = directory.join("gate");
+        let launch = open_lock(&gate)?;
+        lock_exclusive(&launch, wait, "Tetituts is updating. Wait and try again.")?;
+        #[cfg(target_os = "windows")]
+        if crate::windows_update::has_pending(&directory)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Tetituts has a pending Windows installation.",
+            ));
+        }
+        let usage = open_lock(&directory.join("usage"))?;
+        usage.try_lock_shared().map_err(io::Error::from)?;
+        Ok(Self {
+            gate,
+            usage: Arc::new(usage),
+        })
+    }
+
+    pub fn reserve_install(&self) -> io::Result<PackageInstall> {
+        let gate = open_lock(&self.gate)?;
+        lock_exclusive(&gate, Duration::ZERO, "Tetituts is updating.")?;
+        self.usage.unlock()?;
+        if let Err(error) = lock_exclusive(
+            &self.usage,
+            Duration::ZERO,
+            "Quit Tetituts in the other profiles before installing the update.",
+        ) {
+            restore_shared(&self.usage, gate)?;
+            return Err(error);
+        }
+        Ok(PackageInstall {
+            gate: Some(gate),
+            usage: Arc::clone(&self.usage),
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn directory(&self) -> &Path {
+        self.gate.parent().expect("package gate has a directory")
+    }
+}
+
+pub struct PackageInstall {
+    gate: Option<File>,
+    usage: Arc<File>,
+}
+
+impl Drop for PackageInstall {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            if self.usage.unlock().is_err() {
+                std::mem::forget(gate);
+            } else {
+                let _ = restore_shared(&self.usage, gate);
+            }
+        }
+    }
+}
+
+fn restore_shared(usage: &File, gate: File) -> io::Result<()> {
+    if let Err(error) = usage.try_lock_shared().map_err(io::Error::from) {
+        // If the OS cannot restore usage tracking, keep the gate closed until exit.
+        std::mem::forget(gate);
+        return Err(error);
+    }
+    Ok(())
+}
 
 pub const DEFAULT_PORT: u16 = 24832;
 pub const MAX_NAME_LEN: usize = 32;
 const KEYRING_ACCOUNT: &str = "device-identity-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "windows", derive(serde::Serialize, serde::Deserialize))]
 pub struct Profile {
     /// `None` = profil bawaan.
     pub name: Option<String>,
@@ -145,10 +302,11 @@ impl Profile {
 
     /// Folder penerimaan profil non-bawaan: `<Downloads>/Tetituts-<profil>` (bukan
     /// `<Downloads>/profiles/<profil>` yang janggal di folder Unduhan).
-    pub fn dirs(&self, config: &Path, download: &Path, cache: &Path) -> ProfileDirs {
-        let receive = match &self.name {
-            None => download.to_path_buf(),
-            Some(name) => download.join(format!("Tetituts-{name}")),
+    pub fn dirs(&self, config: &Path, download: Option<&Path>, cache: &Path) -> ProfileDirs {
+        let receive = match (download, &self.name) {
+            (Some(dir), Some(name)) => dir.join(format!("Tetituts-{name}")),
+            (Some(dir), None) => dir.to_path_buf(),
+            (None, _) => PathBuf::new(),
         };
         ProfileDirs {
             config: self.subdir(config),
@@ -172,6 +330,87 @@ mod tests {
 
     fn args(list: &[&str]) -> Result<Profile, String> {
         parse_args(list.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn profile_lock_excludes_other_processes_and_releases_after_crash() {
+        const CHILD_DIR: &str = "TETITUTS_TEST_PROFILE_LOCK_CHILD";
+        if let Some(dir) = std::env::var_os(CHILD_DIR) {
+            let dir = Path::new(&dir);
+            let _usage = PackageUse::acquire(dir, &dir.join("package"), Duration::ZERO).unwrap();
+            let _held = ProfileLock::acquire(dir, Duration::ZERO).unwrap();
+            fs::write(dir.join("ready"), []).unwrap();
+            // The parent kills this process without running destructors.
+            std::thread::sleep(Duration::from_secs(15));
+            panic!("lock test parent did not finish");
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let profile_dir = args(&["--profile=Uji"]).unwrap().subdir(temp.path());
+        fs::create_dir_all(&profile_dir).unwrap();
+        let package = profile_dir.join("package");
+        fs::write(&package, []).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "profile::tests::profile_lock_excludes_other_processes_and_releases_after_crash",
+                "--test-threads=1",
+            ])
+            .env(CHILD_DIR, &profile_dir)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !profile_dir.join("ready").exists() {
+            assert!(Instant::now() < deadline && child.try_wait().unwrap().is_none());
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let alias = args(&["--profile=uji"]).unwrap().subdir(temp.path());
+        assert!(
+            matches!(ProfileLock::acquire(&alias, Duration::from_millis(50)),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        let _other = ProfileLock::acquire(&temp.path().join("other"), Duration::ZERO).unwrap();
+        let usage = PackageUse::acquire(&profile_dir, &package, Duration::ZERO).unwrap();
+        assert!(matches!(
+            usage.reserve_install(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        let _next = ProfileLock::acquire(&alias, Duration::ZERO).unwrap();
+        let _installer = usage.reserve_install().unwrap();
+    }
+
+    #[test]
+    fn package_reservation_excludes_other_profiles_and_launches() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("installed-app");
+        let other_package = temp.path().join("other-app");
+        fs::write(&package, []).unwrap();
+        fs::write(&other_package, []).unwrap();
+        let first = PackageUse::acquire(temp.path(), &package, Duration::ZERO).unwrap();
+        let second = PackageUse::acquire(temp.path(), &package, Duration::ZERO).unwrap();
+        let other = PackageUse::acquire(temp.path(), &other_package, Duration::ZERO).unwrap();
+        assert!(matches!(
+            first.reserve_install(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            second.reserve_install(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        let _independent = other.reserve_install().unwrap();
+        drop(second);
+        let installer = first.reserve_install().unwrap();
+        assert!(matches!(
+            PackageUse::acquire(temp.path(), &package, Duration::ZERO),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(first.reserve_install().is_err());
+        drop(installer);
+        let next = PackageUse::acquire(temp.path(), &package, Duration::ZERO).unwrap();
+        assert!(next.reserve_install().is_err());
+        drop(first);
+        assert!(next.reserve_install().is_ok());
     }
 
     #[test]
@@ -292,7 +531,7 @@ mod tests {
     #[test]
     fn default_profile_keeps_base_directories_and_keyring_account() {
         let p = Profile::default();
-        let d = p.dirs(Path::new("/c"), Path::new("/d"), Path::new("/k"));
+        let d = p.dirs(Path::new("/c"), Some(Path::new("/d")), Path::new("/k"));
         assert_eq!(d.config, PathBuf::from("/c"));
         assert_eq!(d.receive, PathBuf::from("/d"));
         assert_eq!(d.cache, PathBuf::from("/k"));
@@ -302,10 +541,12 @@ mod tests {
     #[test]
     fn named_profile_uses_subdirectories_and_account() {
         let p = args(&["--profile", "b"]).unwrap();
-        let d = p.dirs(Path::new("/c"), Path::new("/d"), Path::new("/k"));
+        let d = p.dirs(Path::new("/c"), Some(Path::new("/d")), Path::new("/k"));
         assert_eq!(d.config, PathBuf::from("/c/profiles/b"));
         assert_eq!(d.receive, PathBuf::from("/d/Tetituts-b"));
         assert_eq!(d.cache, PathBuf::from("/k/profiles/b"));
         assert_eq!(p.keyring_account(), "device-identity-v1/b");
+        let without_downloads = p.dirs(Path::new("/c"), None, Path::new("/k"));
+        assert!(without_downloads.receive.as_os_str().is_empty());
     }
 }
