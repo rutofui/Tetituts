@@ -2495,15 +2495,18 @@ impl Engine {
         validate_settings(&new)?;
         let mut new = new;
         new.version = api::SETTINGS_VERSION;
-        let old = self.core.settings.clone();
-        if new == old {
+        if new == self.core.settings {
             return Ok(());
         }
         self.core
             .store
             .save_settings(&new)
             .map_err(|e| storage_err(&e))?;
-        self.core.settings = new.clone();
+        self.apply_committed_settings(new)
+    }
+
+    fn apply_committed_settings(&mut self, new: Settings) -> Result<(), EngineError> {
+        let old = std::mem::replace(&mut self.core.settings, new.clone());
         if new.name != old.name {
             self.core.pairing.set_name(new.name.clone());
             let advert = advert_name(&new.name, &self.core.cfg.profile);
@@ -2639,8 +2642,8 @@ impl Engine {
     }
 
     /// Simpan hasil pairing: entri kepercayaan + izin + peran + (pemrakarsa) alamat,
-    /// atomik lewat `Store::save_peers` (lalu `save_settings` bila peran berubah).
-    /// Gagal simpan = kepercayaan dikembalikan seperti semula.
+    /// Publikasikan trust hanya setelah store menyimpan peers, serta peran controller
+    /// dalam transaksi yang sama bila peran berubah.
     fn store_paired(&mut self, p: PairedPeer, now: Instant) -> Result<(), EngineError> {
         let id = p.paired.fingerprint;
         if id == self.core.id {
@@ -2668,6 +2671,15 @@ impl Engine {
                 tp.added_at = o.added_at;
             }
         }
+        let new_settings = (p.make_controller && !self.core.settings.controller).then(|| {
+            let mut s = self.core.settings.clone();
+            s.version = api::SETTINGS_VERSION;
+            s.controller = true;
+            s
+        });
+        if let Some(settings) = &new_settings {
+            validate_settings(settings)?;
+        }
         // `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
         let routes_before = self.core.net.checkpoint_routes();
         if let (true, Some(target)) = (p.initiator, &p.dialed) {
@@ -2684,44 +2696,44 @@ impl Engine {
                     "This device has reached its manual address limit. The new address was not added.",
                 );
             }
-            tp.addresses = self.core.net.persisted_addresses(id);
         }
+        tp.addresses = self.core.net.persisted_addresses(id);
         let pending = tp.pending;
-        self.core.trust.insert(tp);
-        // D-08 "disimpan atomik bersama entri kepercayaan": bila peran pengendali yang
-        // dipilih di dialog gagal disimpan, entri kepercayaan juga dibatalkan.
-        let mut peers_saved = false;
-        let saved = self
-            .persist_peers()
-            .map_err(|e| storage_err(&e))
-            .and_then(|()| {
-                peers_saved = true;
-                if p.make_controller && !self.core.settings.controller {
-                    let mut s = self.core.settings.clone();
-                    s.controller = true;
-                    self.apply_settings(s)
-                } else {
-                    Ok(())
-                }
-            });
-        if let Err(err) = saved {
-            match old {
-                Some(o) => {
-                    self.core.trust.insert(o);
-                }
-                None => {
-                    self.core.trust.remove(&id);
-                }
-            }
-            // Alamat Manual yang baru ditambahkan jangan yatim (old=None) dan jangan ikut
-            // tersimpan diam-diam pada persist berikutnya (old=Some).
+        // Network handshake workers read the shared trust map concurrently. Prepare
+        // the candidate records privately until storage commits the new decision.
+        let mut records = self.core.trust.to_records();
+        records.retain(|record| record.id != id);
+        for record in &mut records {
+            record.addresses = self.core.net.persisted_addresses(record.id);
+        }
+        records.push(tp.to_record());
+        records.sort_unstable_by_key(|record| record.id);
+        let saved = match &new_settings {
+            Some(settings) => self.core.store.save_pairing(&records, settings),
+            None => self.core.store.save_peers(&records),
+        };
+        if let Err(error) = saved {
             self.core.net.rollback_routes(routes_before);
-            if peers_saved {
-                // Upaya terbaik: kembalikan peers.json ke keadaan sebelum pairing.
-                let _ = self.persist_peers();
-            }
             self.notice(notice::STORE_FAILED, "Could not save the pairing.");
-            return Err(err);
+            return Err(storage_err(&error));
+        }
+        self.core.trust.insert(tp);
+        for record in records {
+            if record.id != id
+                && self
+                    .core
+                    .trust
+                    .get(&record.id)
+                    .is_some_and(|p| p.addresses != record.addresses)
+            {
+                let _ = self
+                    .core
+                    .trust
+                    .update(&record.id, |p| p.addresses = record.addresses);
+            }
+        }
+        if let Some(settings) = new_settings {
+            self.apply_committed_settings(settings)?;
         }
         self.core
             .net

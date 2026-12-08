@@ -17,6 +17,21 @@ pub const PEERS: &str = "peers.json";
 pub const SETTINGS: &str = "settings.json";
 pub const LAYOUT: &str = "layout.json";
 pub const LAYOUT_V1_BAK: &str = "layout.v1.bak";
+const PAIRING_UNDO: &str = "pairing-undo-v1.json";
+const PAIRING_COMMITTED: &str = "pairing-committed-v1.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PairingUndo {
+    peers: PriorFile,
+    settings: PriorFile,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum PriorFile {
+    Missing,
+    Json(String),
+}
 
 pub struct FileStore {
     dir: PathBuf,
@@ -31,11 +46,100 @@ impl FileStore {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
         builder.create(&dir)?;
-        Ok(FileStore { dir })
+        let store = FileStore { dir };
+        store.recover_pairing()?;
+        Ok(store)
     }
 
     fn path(&self, name: &str) -> PathBuf {
         self.dir.join(name)
+    }
+
+    fn remove_if_present(&self, name: &str) -> io::Result<()> {
+        match std::fs::remove_file(self.path(name)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        }
+    }
+
+    fn sync_dir(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        std::fs::File::open(&self.dir)?.sync_all()?;
+        Ok(())
+    }
+
+    fn move_marker(&self, from: &str, to: &str) -> io::Result<()> {
+        #[cfg(windows)]
+        return tetituts::transfer_storage::move_durable(&self.path(from), &self.path(to), false);
+        #[cfg(not(windows))]
+        std::fs::rename(self.path(from), self.path(to))
+    }
+
+    fn finish_pairing(&self) -> io::Result<()> {
+        self.move_marker(PAIRING_UNDO, PAIRING_COMMITTED)?;
+        if let Err(error) = self.sync_dir() {
+            self.move_marker(PAIRING_COMMITTED, PAIRING_UNDO)?;
+            return Err(error);
+        }
+        // A remaining committed marker is harmless. The next open cleans it up.
+        let _ = self.remove_if_present(PAIRING_COMMITTED);
+        Ok(())
+    }
+
+    fn recover_pairing(&self) -> io::Result<()> {
+        self.remove_if_present(PAIRING_COMMITTED)?;
+        let Some(bytes) = self.read(PAIRING_UNDO)? else {
+            return Ok(());
+        };
+        let prior: PairingUndo = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if let PriorFile::Json(body) = &prior.peers {
+            serde_json::from_str::<Vec<serde_json::Value>>(body).map_err(io::Error::other)?;
+        }
+        if let PriorFile::Json(body) = &prior.settings {
+            serde_json::from_str::<Settings>(body).map_err(io::Error::other)?;
+        }
+        for (name, file) in [(PEERS, prior.peers), (SETTINGS, prior.settings)] {
+            match file {
+                PriorFile::Json(contents) => self.write_bytes(name, contents.as_bytes())?,
+                PriorFile::Missing => self.remove_if_present(name)?,
+            }
+        }
+        self.sync_dir()?;
+        self.finish_pairing()
+    }
+
+    fn commit_pairing(
+        &self,
+        peers: &[PeerRecord],
+        write_settings: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.recover_pairing()?;
+        let before = |name| match self.read(name)? {
+            None => Ok(PriorFile::Missing),
+            Some(bytes) => String::from_utf8(bytes)
+                .map(PriorFile::Json)
+                .map_err(io::Error::other),
+        };
+        let prior = PairingUndo {
+            peers: before(PEERS)?,
+            settings: before(SETTINGS)?,
+        };
+        self.write(PAIRING_UNDO, &prior)?;
+        self.sync_dir()?;
+        let commit = self
+            .write(PEERS, peers)
+            .and_then(|()| write_settings())
+            .and_then(|()| self.sync_dir())
+            .and_then(|()| self.finish_pairing());
+        if let Err(e) = commit {
+            if self.read(PAIRING_UNDO)?.is_none() {
+                self.write(PAIRING_UNDO, &prior)?;
+                self.sync_dir()?;
+            }
+            self.recover_pairing()?;
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Baca bytes; `None` bila belum ada.
@@ -54,24 +158,27 @@ impl FileStore {
 
     fn write<T: serde::Serialize + ?Sized>(&self, name: &str, value: &T) -> io::Result<()> {
         let body = serde_json::to_vec_pretty(value).map_err(io::Error::other)?;
+        self.write_bytes(name, &body)
+    }
+
+    fn write_bytes(&self, name: &str, body: &[u8]) -> io::Result<()> {
         let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
-        file.write_all(&body)?;
+        file.write_all(body)?;
         file.as_file().sync_all()?;
         let target = self.path(name);
         #[cfg(windows)]
         {
             for attempt in 0..5 {
-                match file.persist(&target) {
-                    Ok(_) => return Ok(()),
+                match tetituts::transfer_storage::move_durable(file.path(), &target, true) {
+                    Ok(()) => return Ok(()),
                     Err(e)
                         if attempt < 4
-                            && (e.error.kind() == io::ErrorKind::PermissionDenied
-                                || matches!(e.error.raw_os_error(), Some(5 | 32 | 33))) =>
+                            && (e.kind() == io::ErrorKind::PermissionDenied
+                                || matches!(e.raw_os_error(), Some(5 | 32 | 33))) =>
                     {
-                        file = e.file;
                         std::thread::sleep(std::time::Duration::from_millis(25));
                     }
-                    Err(e) => return Err(e.error),
+                    Err(e) => return Err(e),
                 }
             }
             unreachable!()
@@ -133,7 +240,12 @@ impl FileStore {
 }
 
 impl Store for FileStore {
+    fn save_pairing(&self, peers: &[PeerRecord], settings: &Settings) -> io::Result<()> {
+        self.commit_pairing(peers, || self.write(SETTINGS, settings))
+    }
+
     fn load(&self) -> io::Result<Persisted> {
+        self.recover_pairing()?;
         Ok(Persisted {
             peers: self.load_peers()?,
             layout: self.load_layout()?,
@@ -142,6 +254,7 @@ impl Store for FileStore {
     }
 
     fn save_peers(&self, peers: &[PeerRecord]) -> io::Result<()> {
+        self.recover_pairing()?;
         self.write(PEERS, peers)
     }
 
@@ -150,6 +263,7 @@ impl Store for FileStore {
     }
 
     fn save_settings(&self, settings: &Settings) -> io::Result<()> {
+        self.recover_pairing()?;
         self.write(SETTINGS, settings)
     }
 }
@@ -196,6 +310,122 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = FileStore::new(dir.path().join("p")).unwrap();
         (dir, s)
+    }
+
+    #[test]
+    fn pairing_recovers_old_files_after_process_death_before_commit() {
+        const CHILD_DIR: &str = "TETITUTS_TEST_UNCOMMITTED_PAIR";
+        if let Some(path) = std::env::var_os(CHILD_DIR) {
+            let s = FileStore::new(path).unwrap();
+            let settings = Settings::secure_defaults("old", 24832, "/tmp/r".into());
+            s.save_settings(&settings).unwrap();
+            let mut changed = settings;
+            changed.controller = true;
+            s.commit_pairing(&[], || {
+                s.write(SETTINGS, &changed)?;
+                std::process::exit(42); // No destructors, no normal engine shutdown.
+            })
+            .unwrap();
+            unreachable!();
+        }
+        let (dir, s) = store();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "store::tests::pairing_recovers_old_files_after_process_death_before_commit",
+                "--test-threads=1",
+            ])
+            .env(CHILD_DIR, &s.dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
+        // First recovery cannot restore the file. The next attempt must use the same undo.
+        let obstruction = s.path(SETTINGS);
+        std::fs::remove_file(&obstruction).unwrap();
+        std::fs::create_dir(&obstruction).unwrap();
+        assert!(s.load().is_err());
+        assert!(s.path(PAIRING_UNDO).exists());
+        assert!(s.save_peers(&[]).is_err());
+        std::fs::remove_dir(obstruction).unwrap();
+        let recovered = FileStore::new(dir.path().join("p"))
+            .unwrap()
+            .load()
+            .unwrap();
+        assert_eq!(recovered.settings.unwrap().controller, false);
+        assert!(!s.path(PEERS).exists());
+        assert!(!s.path(PAIRING_UNDO).exists());
+        let mut updated = Settings::secure_defaults("new", 24833, "/tmp/r".into());
+        updated.controller = true;
+        s.commit_pairing(&[], || s.write(SETTINGS, &updated))
+            .unwrap();
+        assert_eq!(s.load().unwrap().settings, Some(updated));
+    }
+
+    #[test]
+    fn pairing_write_and_compensation_failure_leave_durable_undo() {
+        let (_d, s) = store();
+        let settings = Settings::secure_defaults("original", 24832, "/tmp/r".into());
+        s.save_settings(&settings).unwrap();
+        let result = s.commit_pairing(&[], || {
+            std::fs::remove_file(s.path(SETTINGS))?;
+            std::fs::create_dir(s.path(SETTINGS))?;
+            Err(io::Error::other("settings volume unavailable"))
+        });
+        assert!(result.is_err());
+        assert!(FileStore::new(&s.dir).is_err());
+        assert!(s.path(PAIRING_UNDO).exists());
+        std::fs::remove_dir(s.path(SETTINGS)).unwrap();
+        let reopened = FileStore::new(&s.dir).unwrap();
+        assert_eq!(reopened.load().unwrap().settings, Some(settings));
+        assert!(!s.path(PEERS).exists());
+    }
+
+    #[test]
+    fn committed_marker_left_after_restart_preserves_new_peer_decision() {
+        let (_d, s) = store();
+        let original = Settings::secure_defaults("before", 24832, "/tmp/r".into());
+        s.save_settings(&original).unwrap();
+        let mut settings = original.clone();
+        settings.controller = true;
+        let identity = tetituts::identity::Identity::generate().unwrap();
+        let prior_peer = tetituts::trust::TrustedPeer::new(
+            identity.certificate().clone(),
+            "test peer",
+            Default::default(),
+        )
+        .unwrap()
+        .to_record();
+        s.save_peers(std::slice::from_ref(&prior_peer)).unwrap();
+        let mut peer = prior_peer.clone();
+        peer.perms.files_send = true;
+        s.save_pairing(std::slice::from_ref(&peer), &settings)
+            .unwrap();
+        // Simulate a cleanup unlink which did not persist. The durable rename
+        // marks these old values as obsolete, even though the marker survived.
+        s.write(
+            PAIRING_COMMITTED,
+            &PairingUndo {
+                peers: PriorFile::Json(serde_json::to_string(&[prior_peer]).unwrap()),
+                settings: PriorFile::Json(serde_json::to_string(&original).unwrap()),
+            },
+        )
+        .unwrap();
+        let reopened = FileStore::new(&s.dir).unwrap();
+        let state = reopened.load().unwrap();
+        assert_eq!(state.settings, Some(settings));
+        assert_eq!(state.peers, vec![peer]);
+        assert!(!reopened.path(PAIRING_COMMITTED).exists());
+    }
+
+    #[test]
+    fn incomplete_undo_fails_closed_without_touching_trust() {
+        let (_dir, s) = store();
+        s.write(PEERS, &vec!["prior"]).unwrap();
+        std::fs::write(s.path(PAIRING_UNDO), b"{}").unwrap();
+        let original = s.read(PEERS).unwrap();
+        assert!(s.load().is_err());
+        assert!(s.save_peers(&[]).is_err());
+        assert_eq!(s.read(PEERS).unwrap(), original);
     }
 
     #[test]

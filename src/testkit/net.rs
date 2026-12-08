@@ -302,6 +302,8 @@ enum StoreFailure {
     Always,
     /// Hanya `save_settings` berikutnya yang gagal (sekali).
     SettingsOnce,
+    /// The volume stops accepting any writes when the next settings write begins.
+    FromSettings,
 }
 
 struct StoreState {
@@ -360,7 +362,7 @@ impl Default for MemoryStore {
 
 fn store_failed(st: &mut StoreState) -> io::Result<()> {
     match st.failure {
-        StoreFailure::None | StoreFailure::SettingsOnce => Ok(()),
+        StoreFailure::None | StoreFailure::SettingsOnce | StoreFailure::FromSettings => Ok(()),
         f => {
             if f == StoreFailure::Once {
                 st.failure = StoreFailure::None;
@@ -372,6 +374,16 @@ fn store_failed(st: &mut StoreState) -> io::Result<()> {
 }
 
 impl Store for MemoryStore {
+    fn save_pairing(&self, peers: &[PeerRecord], settings: &Settings) -> io::Result<()> {
+        let mut st = lock(&self.shared);
+        st.save_peers_calls += 1;
+        store_failed(&mut st)?;
+        settings_write_allowed(&mut st)?;
+        st.data.peers = peers.to_vec();
+        st.data.settings = Some(settings.clone());
+        Ok(())
+    }
+
     fn load(&self) -> io::Result<Persisted> {
         Ok(lock(&self.shared).data.clone())
     }
@@ -394,16 +406,27 @@ impl Store for MemoryStore {
 
     fn save_settings(&self, settings: &Settings) -> io::Result<()> {
         let mut st = lock(&self.shared);
-        st.save_settings_calls += 1;
-        if st.failure == StoreFailure::SettingsOnce {
-            st.failure = StoreFailure::None;
-            st.failed_saves += 1;
-            return Err(io::Error::other("injected settings failure"));
-        }
-        store_failed(&mut st)?;
+        settings_write_allowed(&mut st)?;
         st.data.settings = Some(settings.clone());
         Ok(())
     }
+}
+
+fn settings_write_allowed(st: &mut StoreState) -> io::Result<()> {
+    st.save_settings_calls += 1;
+    if matches!(
+        st.failure,
+        StoreFailure::SettingsOnce | StoreFailure::FromSettings
+    ) {
+        st.failure = if st.failure == StoreFailure::FromSettings {
+            StoreFailure::Always
+        } else {
+            StoreFailure::None
+        };
+        st.failed_saves += 1;
+        return Err(io::Error::other("injected settings failure"));
+    }
+    store_failed(st)
 }
 
 impl StoreHandle {
@@ -455,6 +478,10 @@ impl StoreHandle {
     /// Hanya `save_settings` berikutnya gagal sekali; `save_peers`/`save_layout` normal.
     pub fn fail_next_settings_save(&self) {
         lock(&self.shared).failure = StoreFailure::SettingsOnce;
+    }
+
+    pub fn fail_all_from_next_settings_save(&self) {
+        lock(&self.shared).failure = StoreFailure::FromSettings;
     }
 
     /// Semua `save_*` gagal sampai `clear_failure`.

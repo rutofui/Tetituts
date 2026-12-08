@@ -276,6 +276,14 @@ pub trait Store: Send {
     fn save_peers(&self, peers: &[PeerRecord]) -> io::Result<()>;
     fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()>;
     fn save_settings(&self, settings: &Settings) -> io::Result<()>;
+    /// Commit a pairing that also enables the controller role. Stores must make
+    /// both changes atomically recoverable before returning success.
+    fn save_pairing(&self, _peers: &[PeerRecord], _settings: &Settings) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "This store cannot atomically save a pairing and controller role.",
+        ))
+    }
 }
 
 // ---------------------------------------------------------------- galat dan balasan

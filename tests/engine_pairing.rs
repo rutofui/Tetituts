@@ -386,6 +386,37 @@ fn controller_role_save_failure_rolls_back_the_trust_entry() {
     });
 }
 
+#[test]
+fn failed_repair_keeps_prior_permissions_role_and_manual_route() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            make_controller: false,
+            ..PairOpts::default()
+        },
+    );
+    let before = guest.store.peers();
+    assert_eq!(before.len(), 1);
+    let mut changed = before[0].perms;
+    changed.files_send = !changed.files_send;
+    let relay = TcpRelay::in_front_of(&host);
+    let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    guest.store.fail_all_from_next_settings_save();
+    confirm(&guest, at.guest_attempt, true, changed, true);
+    assert!(!pairing_result(&guest, at.guest_attempt).0);
+    assert_eq!(guest.store.peers(), before);
+    guest.expect_state("prior permissions after a rejected re-pair", |s| {
+        !s.settings.controller
+            && s.peers
+                .iter()
+                .any(|p| p.id == host.id && p.my_perms == before[0].perms && !p.pending_pair)
+    });
+}
+
 /// probe Tailscale otomatis saat start dan berkala (CLI tiruan, jam manual),
 /// tanpa perintah `ProbeTailscale`; selang digandakan selama Tailscale tidak berjalan.
 #[cfg(unix)]
