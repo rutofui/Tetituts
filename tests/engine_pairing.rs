@@ -427,15 +427,15 @@ fn tailscale_is_probed_at_start_and_periodically() {
     let dir = TempDir::new("ts-palsu");
     let count = dir.path().join("hitung");
     let mode = dir.path().join("mode");
-    std::fs::write(&mode, "jalan").unwrap();
     let json = r#"{"BackendState":"Running","Self":{"HostName":"saya","TailscaleIPs":["100.64.0.1"],"Online":true},"Peer":{}}"#;
+    std::fs::write(&mode, json).unwrap();
     let cli = dir.path().join("tailscale");
     std::fs::write(
         &cli,
         format!(
             // Mode dibaca SEBELUM hitungan dicatat: begitu `wait_runs(n)` melihat probe ke-n,
             // probe itu sudah memilih hasilnya, jadi tulisan `mode` sesudahnya tidak ikut.
-            "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\nif [ \"$m\" = jalan ]; then echo '{json}'; else exit 1; fi\n",
+            "#!/bin/sh\nm=$(cat '{}')\necho x >> '{}'\n[ -n \"$m\" ] && printf '%s\\n' \"$m\"\n",
             mode.display(),
             count.display()
         ),
@@ -465,10 +465,16 @@ fn tailscale_is_probed_at_start_and_periodically() {
     p.advance(Duration::from_secs(59));
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(runs(), 1, "belum waktunya");
+    let next_address = "100.64.0.2";
+    std::fs::write(&mode, json.replace("100.64.0.1", next_address)).unwrap();
     p.advance(Duration::from_secs(2));
+    // Jadwal berikutnya dihitung saat aktor menerapkan hasil probe, sesudah CLI keluar.
+    p.expect_state("hasil probe kedua sudah diterapkan", |s| {
+        s.me.tailscale.addresses.iter().any(|a| a == next_address)
+    });
     assert_eq!(wait_runs(2), 2, "probe berkala 60 s");
     // Tailscale berhenti: probe berikutnya Stopped, lalu selang menjadi 120 s.
-    std::fs::write(&mode, "henti").unwrap();
+    std::fs::write(&mode, "").unwrap();
     p.advance(Duration::from_secs(61));
     assert_eq!(wait_runs(3), 3);
     p.expect_state("Stopped", |s| {
