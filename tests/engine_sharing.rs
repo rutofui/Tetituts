@@ -1862,3 +1862,36 @@ fn settings_rev_naik_hanya_saat_pengaturan_berubah() {
     settle(&r.a);
     assert_eq!(r.a.state().settings_rev, after);
 }
+
+#[test]
+fn busy_listener_commits_sharing_policy_and_retries_the_saved_port() {
+    let r = Rig::new();
+    update_settings(&r.b, |s| s.auto_accept_files = true);
+    let previous = r.b.expect_state("auto accept on", |s| s.settings.auto_accept_files);
+    let busy = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut want = previous.settings;
+    want.port = busy.local_addr().unwrap().port();
+    want.auto_accept_files = false;
+    want.clipboard_paused = true;
+    let Reply::Settings { settings_rev } = r.b.call_ok(Cmd::UpdateSettings(want.clone())) else {
+        panic!("expected committed settings revision")
+    };
+    assert_eq!(settings_rev, previous.settings_rev + 1);
+    assert_eq!(r.b.store.persisted().settings, Some(want.clone()));
+    let state = r.b.expect_state("saved sharing policy", |s| {
+        s.settings_rev == settings_rev && s.clipboard.paused
+    });
+    assert_eq!(state.me.port, previous.me.port);
+    assert!(r.b.wait_event(|e| match e {
+        EngineEvent::Notice { code: "listen_gagal", message } => Some(message.clone()),
+        _ => None,
+    }, QUIET).unwrap().contains("retry"));
+    let file = write_file(r.scratch.path(), "approval.txt", 100, 4);
+    let offer = send(&r.a, r.b.id, &[file]);
+    wait_transfer(&r.b, offer, "approval required", offered);
+    answer(&r.b, offer, false);
+    drop(busy);
+    r.b.call_ok(Cmd::SetListening(true));
+    let state = r.b.expect_state("retry bound saved port", |s| s.me.port == want.port);
+    assert_eq!(state.settings_rev, settings_rev);
+}

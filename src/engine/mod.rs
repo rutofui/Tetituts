@@ -1817,6 +1817,11 @@ impl Engine {
 
     fn cmd_set_listening(&mut self, on: bool) -> Result<Reply, EngineError> {
         let mut s = self.core.settings.clone();
+        if on && s.listening {
+            self.apply_listening()?;
+            self.dirty();
+            return Ok(Reply::Done);
+        }
         s.listening = on;
         self.apply_settings(s)?;
         Ok(Reply::Done)
@@ -2221,9 +2226,20 @@ impl Engine {
     }
 
     fn cmd_update_settings(&mut self, settings: Settings) -> Result<Reply, EngineError> {
-        self.apply_settings(settings.clone())?;
-        let cmd = Cmd::UpdateSettings(settings);
-        self.forward_to_hooks(&cmd);
+        let previous = self.core.settings.clone();
+        let listener_error = match self.apply_settings(settings) {
+            Err(e) if e.code == err::LISTEN => Some(e),
+            result => {
+                result?;
+                None
+            }
+        };
+        if previous != self.core.settings {
+            self.forward_to_hooks(&Cmd::UpdateSettings(self.core.settings.clone()));
+        }
+        if let Some(error) = listener_error {
+            self.notice(notice::LISTEN_FAILED, error.message);
+        }
         // Revisi ditetapkan saat perubahan diterapkan, bukan saat snapshot berikutnya dibangun:
         // UI menahan nilai hasil Simpan sampai snapshot mencapai revisi ini.
         Ok(Reply::Settings {
@@ -2390,8 +2406,8 @@ impl Engine {
             Err(e) => Err(engine_err(
                 err::LISTEN,
                 format!(
-                    "Could not start listening on the configured port: {:?}",
-                    e.kind()
+                    "Could not listen on port {port} ({:?}). Free the port and retry the listener, or choose another port in Settings.",
+                    e.kind(),
                 ),
             )),
         }
