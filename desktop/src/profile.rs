@@ -43,7 +43,7 @@ fn private_directory(path: &Path) -> io::Result<()> {
     dirs.create(path)
 }
 
-fn open_lock(path: &Path) -> io::Result<File> {
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
     File::options()
         .read(true)
         .write(true)
@@ -52,7 +52,7 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
-fn lock_exclusive(file: &File, wait: Duration, busy: &'static str) -> io::Result<()> {
+pub(crate) fn lock_exclusive(file: &File, wait: Duration, busy: &'static str) -> io::Result<()> {
     let deadline = Instant::now() + wait;
     loop {
         match file.try_lock() {
@@ -69,6 +69,27 @@ fn lock_exclusive(file: &File, wait: Duration, busy: &'static str) -> io::Result
     }
 }
 
+pub(crate) fn package_directory(config_root: &Path, package: &Path) -> io::Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+
+    #[cfg(target_os = "windows")]
+    let path = match package.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(name)) = (package.parent(), package.file_name()) else {
+                return Err(error);
+            };
+            parent.canonicalize()?.join(name)
+        }
+        Err(error) => return Err(error),
+    };
+    #[cfg(not(target_os = "windows"))]
+    let path = package.canonicalize()?;
+    // A package replacement changes file identity but preserves its path.
+    let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+    Ok(config_root.join("package-locks").join(key))
+}
+
 /// Running profiles hold shared usage locks. Launch and installation serialize
 /// on the gate so a shared lock can be replaced without admitting a new profile.
 pub struct PackageUse {
@@ -78,16 +99,18 @@ pub struct PackageUse {
 
 impl PackageUse {
     pub fn acquire(config_root: &Path, package: &Path, wait: Duration) -> io::Result<Self> {
-        use sha2::{Digest, Sha256};
-
-        let path = package.canonicalize()?;
-        // A package replacement changes file identity but preserves its path.
-        let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
-        let directory = config_root.join("package-locks").join(key);
+        let directory = package_directory(config_root, package)?;
         private_directory(&directory)?;
         let gate = directory.join("gate");
         let launch = open_lock(&gate)?;
         lock_exclusive(&launch, wait, "Tetituts is updating. Wait and try again.")?;
+        #[cfg(target_os = "windows")]
+        if crate::windows_update::has_pending(&directory)? {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Tetituts has a pending Windows installation.",
+            ));
+        }
         let usage = open_lock(&directory.join("usage"))?;
         usage.try_lock_shared().map_err(io::Error::from)?;
         Ok(Self {
@@ -112,6 +135,11 @@ impl PackageUse {
             gate: Some(gate),
             usage: Arc::clone(&self.usage),
         })
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn directory(&self) -> &Path {
+        self.gate.parent().expect("package gate has a directory")
     }
 }
 
@@ -146,6 +174,7 @@ pub const MAX_NAME_LEN: usize = 32;
 const KEYRING_ACCOUNT: &str = "device-identity-v1";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(target_os = "windows", derive(serde::Serialize, serde::Deserialize))]
 pub struct Profile {
     /// `None` = profil bawaan.
     pub name: Option<String>,

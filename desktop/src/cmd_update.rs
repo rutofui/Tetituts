@@ -90,7 +90,8 @@ fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'
     {
         return Some(UNAVAILABLE);
     }
-    if cfg!(target_os = "windows") {
+    #[cfg(target_os = "windows")]
+    if !crate::windows_update::available() {
         return Some("Close Tetituts in every profile and use the Windows installer to update.");
     }
     #[cfg(target_os = "linux")]
@@ -122,10 +123,31 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
     if let Some(reason) = unavailable_reason(app) {
         return Err(unavailable(reason));
     }
-    let builder = app
+    #[cfg(target_os = "windows")]
+    let local_qa = app
+        .config()
+        .plugins
+        .0
+        .get("updater")
+        .and_then(|value| value["endpoints"].as_array())
+        .is_some_and(|endpoints| {
+            !endpoints.is_empty()
+                && endpoints.iter().all(|value| {
+                    value
+                        .as_str()
+                        .and_then(|url| tauri::Url::parse(url).ok())
+                        .is_some_and(|url| crate::windows_update::qa_loopback(&url))
+                })
+        });
+    #[cfg(not(target_os = "windows"))]
+    let local_qa = false;
+    let mut builder = app
         .updater_builder()
         .timeout(Duration::from_secs(20))
-        .configure_client(|client| client.https_only(true));
+        .configure_client(move |client| client.https_only(!local_qa));
+    if local_qa {
+        builder = builder.no_proxy();
+    }
     builder.build().map_err(update_error)
 }
 
@@ -185,6 +207,7 @@ pub async fn app_update_check<R: tauri::Runtime>(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(not(target_os = "windows"), test))]
 fn install_when_idle<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     install: impl FnOnce() -> Result<(), EngineError>,
@@ -202,6 +225,46 @@ fn install_when_idle<R: tauri::Runtime>(
     // The package has changed. Hold its reservation until process exit even if teardown times out.
     app.manage(reservation);
     permit.shutdown()
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    update: &tauri_plugin_updater::Update,
+    package: &[u8],
+) -> Result<(), EngineError> {
+    let rt = app
+        .try_state::<crate::app_rt::Rt>()
+        .ok_or_else(|| unavailable("Device state is unavailable."))?;
+    let permit = LifecyclePermit::acquire(&rt.engine)?;
+    let usage = app
+        .try_state::<crate::profile::PackageUse>()
+        .ok_or_else(|| unavailable("The application package reservation is unavailable."))?;
+    let profile = app
+        .try_state::<crate::profile::Profile>()
+        .ok_or_else(|| unavailable("The active update profile is unavailable."))?;
+    let reservation = usage.reserve_install().map_err(|e| {
+        EngineError::new("paket_sibuk", format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {e}"))
+    })?;
+    let launch_error = |error: Box<dyn std::error::Error + Send + Sync>| {
+        EngineError::new("pembaruan_gagal", error.to_string())
+    };
+    let prepared = crate::windows_update::Prepared::new(
+        usage.directory(),
+        update,
+        package,
+        profile.inner().clone(),
+    )
+    .map_err(launch_error)?;
+    // The helper has created the verified installer suspended. It will not resume until this
+    // process has exited. A failed actor shutdown drops Prepared and cancels the helper's job.
+    prepared.approve().map_err(launch_error)?;
+    permit.shutdown()?;
+    app.manage(reservation);
+    prepared.commit();
+    crate::windows_update::qa_report("started", &update.version);
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -232,6 +295,14 @@ pub async fn app_update_install<R: tauri::Runtime>(
                     "The release version has changed. Check for updates again.",
                 )
             })?;
+        #[cfg(target_os = "windows")]
+        if update.download_url.scheme() != "https"
+            && !crate::windows_update::qa_loopback(&update.download_url)
+        {
+            return Err(unavailable(
+                "The Windows updater requires an HTTPS installer URL.",
+            ));
+        }
         update.timeout = Some(Duration::from_secs(300));
         let mut downloaded = 0;
         let mut total = None;
@@ -258,12 +329,17 @@ pub async fn app_update_install<R: tauri::Runtime>(
             )
             .await
             .map_err(update_error)?;
-        install_when_idle(&app, || {
-            emit_progress("installing", downloaded, total);
-            update.install(package).map_err(update_error)
-        })?;
-        app.request_restart();
-        Ok(())
+        emit_progress("installing", downloaded, total);
+        #[cfg(target_os = "windows")]
+        {
+            install_windows(&app, &update, &package)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            install_when_idle(&app, || update.install(package).map_err(update_error))?;
+            app.request_restart();
+            Ok(())
+        }
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {

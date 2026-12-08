@@ -5,6 +5,7 @@
     "windows": {
       "nsis": {
         "installMode": "currentUser",
+        "installerHooks": "packaging/windows-update.nsh",
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
         "languages": ["English"]

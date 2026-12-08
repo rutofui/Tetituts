@@ -4904,6 +4904,7 @@ dependencies = [
  "tetituts-platform-linux",
  "tetituts-platform-macos",
  "tetituts-platform-windows",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

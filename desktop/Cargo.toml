@@ -40,6 +40,9 @@ dev-hooks = ["tetituts/dev-hooks", "platform-macos/dev-hooks"]
 wayland = ["platform-linux/wayland"]
 # Transport BLE eksperimental (bawaan mati; diisi WS-74).
 ble = ["dep:platform-ble"]
+# Reserved for qualified current-user NSIS builds. Ordinary Windows builds stay manual.
+windows-update = []
+windows-update-qa = ["windows-update"]
 
 [target.'cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))'.dependencies]
 tauri-plugin-updater = { version = "2.14.1", default-features = false, features = ["rustls-tls", "system-proxy"] }
@@ -49,6 +52,7 @@ keyring = { version = "3.6.3", features = ["apple-native"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring = { version = "3.6.3", features = ["windows-native"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Registry", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust"] }

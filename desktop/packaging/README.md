@@ -148,6 +148,14 @@ Find `Tetituts_<version>_x64-setup.exe` in `desktop/target/release/bundle/nsis/`
 
 In GitHub, open **Actions → Windows installer → Run workflow**. After the installation and uninstallation test passes, download the **Tetituts-Windows-x64** artifact and extract the installer from the ZIP file.
 
+### Test the packaged Windows updater
+
+Dispatch **Windows installer** with `qa_runtime=true` on the candidate source SHA. The job builds two disposable current-user NSIS versions with `windows-update-qa`, signs the newer installer with a temporary Tauri updater key, and serves the test feed on loopback. It exercises launch refusal, upgrade and restart, and offline repair after the keeper and installer are terminated before NSIS writes its completion receipt. Check that both matrix jobs pass on the same SHA. The job keeps the temporary packages inside the runners.
+
+Ordinary Windows installers use manual updates. The `windows-update` feature is for qualified current-user installations at `%LOCALAPPDATA%\Tetituts` with a configured updater trust root and HTTPS feed. Qualify both the published Windows signature and the Tauri package signature, then repeat the two-version tests with the exact candidate installer. The production workflow currently builds the manual installer.
+
+During an admitted update, Tetituts keeps the old profile and package locks until the helper can start the verified installer. The helper runs from `%APPDATA%\local.tetituts.desktop\package-locks` outside the installation being replaced. If the installed executable still runs, reopening Tetituts after an interruption attempts repair from the cached installer after checking the version-bound Tauri signature again. If the executable is missing or cannot start, repair using Tetituts’ official signed installer. The application keeps profiles closed until it verifies the NSIS receipt and installed files. Keep the transaction directory available while investigating an interrupted qualified update.
+
 ## Desktop releases and updates
 
 A change to application or packaging code on `main` builds test packages for macOS universal, Windows x64 and Linux x64. Sign in to GitHub, open the successful run for your commit, download the ZIP under **Artifacts** and extract it. A test macOS DMG uses ad hoc signing. An extracted AppImage needs executable permission (`chmod +x Tetituts_*.AppImage`). The test packages have in-app updates disabled. [Desktop test packages](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml)

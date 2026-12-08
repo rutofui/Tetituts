@@ -7,12 +7,17 @@ on:
         description: 'Run the disposable native handoff probe with a test-signed NSIS installer'
         type: boolean
         default: false
+      qa_runtime:
+        description: 'Exercise the installed Windows updater and recovery with two test-signed packages'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   installer:
+    if: ${{ ! inputs.qa_runtime }}
     runs-on: windows-latest
     timeout-minutes: 60
     steps:
@@ -109,3 +114,36 @@ jobs:
           name: Tetituts-Windows-x64
           path: desktop/target/release/bundle/nsis/*-setup.exe
           if-no-files-found: error
+
+  runtime-update:
+    if: inputs.qa_runtime
+    runs-on: windows-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [success, interrupted]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Test Windows process identity and suspended installer lifetime
+        if: matrix.scenario == 'success'
+        shell: pwsh
+        run: |
+          $output = cargo test --release --locked -j1 --manifest-path desktop/Cargo.toml --features 'tauri/custom-protocol,windows-update-qa' windows_update::process::tests '--' '--test-threads=1'
+          $output | Write-Output
+          if ($LASTEXITCODE -ne 0 -or -not ($output -match 'test result: ok\. 2 passed; 0 failed;')) {
+            throw 'Expected both native process tests to pass.'
+          }
+      - name: Build two QA packages and run the installed updater
+        shell: pwsh
+        env:
+          CARGO_BUILD_JOBS: 1
+        run: ./desktop/packaging/tests/windows-runtime-update.ps1 -Scenario ${{ matrix.scenario }}
