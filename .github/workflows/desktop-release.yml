@@ -136,6 +136,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          LINUX_ONLY: ${{ inputs.linux_smoke_only }}
         run: |
           python3 - <<'PYTHON'
           import hashlib, json, os
@@ -152,6 +153,8 @@ jobs:
                   for chunk in iter(lambda: payload.read(1024 * 1024), b""):
                       digest.update(chunk)
                   files[path.name] = digest.hexdigest()
+                  if e.get("LINUX_ONLY") == "true":
+                      print(f"{files[path.name]}  {path.name}")
           (root / "test-package.json").write_text(json.dumps({
               "sha":e["GITHUB_SHA"], "target":e["TARGET"], "version":e["VERSION"], "mode":"test",
               "updater_enabled":False, "files":files}, indent=2))
