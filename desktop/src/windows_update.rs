@@ -92,17 +92,21 @@ fn verify_supported_package(package: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) fn available() -> bool {
-    cfg!(feature = "windows-update")
-        && std::env::current_exe()
-            .and_then(|package| verify_supported_package(&package))
-            .is_ok()
-}
-
 pub(crate) fn qa_host() -> bool {
     cfg!(feature = "windows-update-qa")
         && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true")
         && std::env::var("RUNNER_ENVIRONMENT").as_deref() == Ok("github-hosted")
+}
+
+fn runtime_enabled() -> bool {
+    cfg!(feature = "windows-update") && (!cfg!(feature = "windows-update-qa") || qa_host())
+}
+
+pub(crate) fn available() -> bool {
+    runtime_enabled()
+        && std::env::current_exe()
+            .and_then(|package| verify_supported_package(&package))
+            .is_ok()
 }
 
 pub(crate) fn qa_loopback(url: &tauri::Url) -> bool {
@@ -327,6 +331,62 @@ fn completed(transaction: &Path, target: &Path, version: &str) -> Result<bool> {
         && process::registration_matches(installation, version)?)
 }
 
+/// Explicit operator action after a verified manual installer restored the package. The
+/// installed version and registry must match, and none of the old writers can still be live.
+pub(crate) fn reconcile_manual<R: Runtime>(
+    app: &AppHandle<R>,
+    config: &Path,
+    target: &Path,
+    version: &str,
+) -> Result<()> {
+    verify_supported_package(target)?;
+    let installed = &app.package_info().version;
+    if installed.to_string() != version {
+        return Err(invalid(
+            "The manually installed Tetituts version did not match the requested version.",
+        )
+        .into());
+    }
+    let directory = package_directory(config, target)?;
+    let transaction = directory.join(DIR);
+    verify_directories(&transaction, 4)?;
+    let gate = open_lock(&directory.join("gate"))?;
+    lock_exclusive(&gate, Duration::ZERO, BUSY)?;
+    let keeper = open_lock(&directory.join(KEEPER_LOCK))?;
+    lock_exclusive(&keeper, Duration::ZERO, BUSY)?;
+    let usage = open_lock(&directory.join("usage"))?;
+    lock_exclusive(&usage, Duration::ZERO, BUSY)?;
+    for name in [KEEPER_ID, INSTALLER_ID] {
+        let identity = transaction.join(name);
+        if identity.try_exists()? && read_json::<Identity>(&identity)?.alive()? {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, BUSY).into());
+        }
+    }
+    let intent: Intent = read_json(&transaction.join(INTENT))?;
+    let pending = intent.version.parse()?;
+    if intent.owner.alive()? || installed.cmp(&pending).is_lt() {
+        return Err(invalid("Quit the previous instance and install the pending version or a newer signed version first.").into());
+    }
+    let expected = installer_target()?;
+    let parent = expected
+        .parent()
+        .ok_or_else(|| invalid("Missing install directory"))?;
+    if !target.with_file_name("uninstall.exe").is_file()
+        || !process::registration_matches(parent, version)?
+    {
+        return Err(invalid(
+            "The manually restored current-user NSIS registration or files are incomplete.",
+        )
+        .into());
+    }
+    let archive = tempfile::Builder::new()
+        .prefix("manual-repair-")
+        .tempdir_in(directory)?;
+    process::replace(&transaction, &archive.path().join(DIR))?;
+    let _ = archive.keep();
+    Ok(())
+}
+
 /// Runs before the normal profile and engine are opened. The same package gate is checked
 /// once more in PackageUse::acquire, closing the interval between this lookup and normal launch.
 pub(crate) fn startup<R: Runtime>(
@@ -426,7 +486,7 @@ pub(crate) fn helper_args(args: &[String]) -> Option<(&Path, bool)> {
 }
 
 pub(crate) fn run_helper(transaction: &Path, repair: bool) -> Result<()> {
-    if !cfg!(feature = "windows-update") {
+    if !runtime_enabled() {
         return Err(invalid("This Tetituts build uses manual Windows updates.").into());
     }
     // Only the updater plugin is initialized. No profile, engine, tray or webview is opened.
@@ -505,8 +565,14 @@ fn install<R: Runtime>(
     let mut args = std::ffi::OsString::from("/S /NS /UPDATE /TETITUTS_RECEIPT=\"");
     args.push(&receipt);
     args.push("\"");
-    if qa_host() && std::env::var("TETITUTS_QA_UPDATE_FAULT").as_deref() == Ok("installing") {
-        args.push(" /TETITUTS_QA_PAUSE=\"");
+    let fault = std::env::var("TETITUTS_QA_UPDATE_FAULT");
+    let pause = match fault.as_deref() {
+        Ok("installing") if qa_host() => Some(" /TETITUTS_QA_PAUSE=\""),
+        Ok("precopy") if qa_host() => Some(" /TETITUTS_QA_PRECOPY=\""),
+        _ => None,
+    };
+    if let Some(argument) = pause {
+        args.push(argument);
         args.push(transaction.join("nsis-paused"));
         args.push("\"");
     }
@@ -515,7 +581,7 @@ fn install<R: Runtime>(
         .ok_or_else(|| invalid("Missing install directory"))?;
     args.push(" /D=");
     args.push(installation);
-    if qa_host() && std::env::var("TETITUTS_QA_UPDATE_FAULT").as_deref() == Ok("refuse") {
+    if qa_host() && fault.as_deref() == Ok("refuse") {
         let result = Installer::suspended(&transaction.join("missing-installer.exe"), &args);
         return Err(match result {
             Err(error) => format!("refused-installer: {error}").into(),

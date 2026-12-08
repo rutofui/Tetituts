@@ -250,6 +250,11 @@ fn main() {
     }
     #[cfg(target_os = "windows")]
     let update_successor = args.iter().any(|arg| arg == windows_update::SUCCESSOR_ARG);
+    #[cfg(target_os = "windows")]
+    let manual_repair = args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--reconcile-windows-manual-install="))
+        .map(str::to_owned);
     // Argumen yang ditambahkan macOS/Tauri (mis. `-psn_...`) diabaikan oleh parse_args.
     let profile = match profile::parse_args(args) {
         Ok(profile) => profile,
@@ -279,6 +284,24 @@ fn main() {
             #[cfg(target_os = "windows")]
             {
                 let version = app.package_info().version.to_string();
+                if let Some(repair_version) = &manual_repair {
+                    let status = match windows_update::reconcile_manual(
+                        app.handle(),
+                        &config_root,
+                        &package,
+                        repair_version,
+                    ) {
+                        Ok(()) => 0,
+                        Err(error) => {
+                            eprintln!(
+                                "Tetituts could not reconcile the manual installation: {error}"
+                            );
+                            2
+                        }
+                    };
+                    app.handle().exit(status);
+                    return Ok(());
+                }
                 match windows_update::startup(
                     app.handle(),
                     &config_root,
@@ -287,22 +310,19 @@ fn main() {
                 ) {
                     Ok(windows_update::Startup::Continue) => {}
                     Ok(windows_update::Startup::Repairing) => {
-                        app.exit(0);
-                        return Ok(());
-                    }
-                    Ok(windows_update::Startup::Busy) if windows_update::qa_host() => {
-                        windows_update::qa_report("busy", &version);
-                        app.exit(2);
+                        app.handle().exit(0);
                         return Ok(());
                     }
                     Ok(windows_update::Startup::Busy) => {
-                        fail_start(app.handle(), "Tetituts is updating. Wait and try again.");
+                        windows_update::qa_report("busy", &version);
+                        eprintln!("Tetituts is updating. Wait and try again.");
+                        app.handle().exit(2);
                         return Ok(());
                     }
                     Err(error) => {
                         if windows_update::qa_host() {
                             windows_update::qa_report("error", &error.to_string());
-                            app.exit(2);
+                            app.handle().exit(2);
                         } else {
                             fail_start(app.handle(), &error.to_string());
                         }
@@ -317,6 +337,13 @@ fn main() {
             ) {
                 Ok(usage) => app.manage(usage),
                 Err(e) => {
+                    #[cfg(target_os = "windows")]
+                    if e.kind() == std::io::ErrorKind::WouldBlock {
+                        windows_update::qa_report("busy", &app.package_info().version.to_string());
+                        eprintln!("Tetituts is updating. Wait and try again.");
+                        app.handle().exit(2);
+                        return Ok(());
+                    }
                     fail_start(app.handle(), &e.to_string());
                     return Ok(());
                 }

@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][ValidateSet('success', 'interrupted')][string]$Scenario)
+param([Parameter(Mandatory)][ValidateSet('success', 'interrupted', 'manual')][string]$Scenario)
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Requires a fresh GitHub-hosted Windows runner.'
@@ -18,6 +18,7 @@ $new = '0.1.4'
 $old = '0.1.3'
 $result = Join-Path $root 'owner.log'
 $server = $null
+$installer = $null
 
 function Invoke-Tauri {
     node $tauri @args | Out-Null
@@ -41,8 +42,8 @@ function Build-Package($Version, $Destination) {
     if ($built.Count -ne 1) { throw "Expected one packaged installer for version $Version" }
     Copy-Item -LiteralPath $built[0].FullName -Destination $Destination
 }
-function Install-Silent($Path) {
-    $run = Start-Process -FilePath $Path -ArgumentList '/S' -Wait -PassThru
+function Install-Silent($Path, [string[]]$Options = @('/S')) {
+    $run = Start-Process -FilePath $Path -ArgumentList $Options -Wait -PassThru
     if ($run.ExitCode -ne 0) { throw "NSIS exited with $($run.ExitCode): $Path" }
 }
 function Read-Registration {
@@ -82,7 +83,7 @@ function Wait-For($Description, [scriptblock]$Test, $Seconds = 90) {
     }
     throw "Timed out waiting for $Description."
 }
-function Start-App($ProfileName, $Log, [switch]$Update, [ValidateSet('refuse', 'installing')][string]$Fault) {
+function Start-App($ProfileName, $Log, [switch]$Update, [ValidateSet('refuse', 'installing', 'precopy')][string]$Fault) {
     $start = [Diagnostics.ProcessStartInfo]::new($app)
     $start.UseShellExecute = $false
     $port = if ($ProfileName -eq 'other') { '43873' } else { '43872' }
@@ -171,32 +172,60 @@ try {
         if ($other.HasExited -or $refused.HasExited) { throw 'Both old-version profiles must remain available.' }
         foreach ($process in @($other, $refused)) { $process.Kill(); $process.WaitForExit() }
         Write-Output 'PASS refused installer kept the original profile locked and reopened package admission.'
-        $owner = Start-App 'update' $result -Update
+        $owner = Start-App 'update' $result -Update -Fault precopy
     } else {
         $owner = Start-App 'update' $result -Update -Fault installing
     }
-    if ($Scenario -eq 'interrupted') {
-        $marker = Wait-For 'NSIS postinstall checkpoint' {
-            Get-ChildItem -LiteralPath $locks -Recurse -Filter 'nsis-paused' -File -ErrorAction SilentlyContinue
-        }
-        $transaction = $marker.Directory.FullName
-        if ((Test-Path (Join-Path $transaction 'nsis-receipt')) -or -not $owner.HasExited -or
-            (Get-FileHash $app).Hash -ne $expected) { throw 'Unexpected state at pre-receipt checkpoint.' }
-        $keeper = Read-Identity (Join-Path $transaction 'keeper-identity.json')
-        $installer = Read-Identity (Join-Path $transaction 'installer-identity.json')
-        $otherLog = Join-Path $root 'other.log'
-        $other = Start-App 'other' $otherLog
-        if (-not $other.WaitForExit(15000) -or $other.ExitCode -eq 0 -or
-            (Get-Content $otherLog) -notcontains "busy:$new") { throw 'Another profile was admitted during installation.' }
+    $marker = Wait-For 'NSIS checkpoint' {
+        Get-ChildItem -LiteralPath $locks -Recurse -Filter 'nsis-paused' -File -ErrorAction SilentlyContinue
+    }
+    $transaction = $marker.Directory.FullName
+    $checkpointHash = if ($Scenario -eq 'success') { $original } else { $expected }
+    $checkpointVersion = if ($Scenario -eq 'success') { $old } else { $new }
+    if ((Test-Path (Join-Path $transaction 'nsis-receipt')) -or -not $owner.HasExited -or
+        (Get-FileHash $app).Hash -ne $checkpointHash) { throw 'Unexpected package at NSIS checkpoint.' }
+    $keeper = Read-Identity (Join-Path $transaction 'keeper-identity.json')
+    $installer = Read-Identity (Join-Path $transaction 'installer-identity.json')
+    $otherLog = Join-Path $root 'other.log'
+    $other = Start-App 'other' $otherLog
+    if (-not $other.WaitForExit(15000) -or $other.ExitCode -eq 0 -or
+        (Get-Content $otherLog) -notcontains "busy:$checkpointVersion") { throw 'Another profile was admitted during installation.' }
 
+    if ($Scenario -eq 'success') {
+        [IO.File]::WriteAllText((Join-Path $transaction 'nsis-resume'), '')
+    } else {
         $server.Kill()
         $server.WaitForExit()
         $keeper.Kill()
         $keeper.WaitForExit()
-        if (-not $installer.WaitForExit(3000)) { $installer.Kill(); $installer.WaitForExit() }
+        if (-not $installer.WaitForExit(3000)) { throw 'NSIS survived keeper termination for three seconds.' }
         Assert-Registration $referenceRegistration
         Set-ItemProperty -LiteralPath $registry -Name DisplayVersion -Value $old
         Remove-Item -LiteralPath $uninstall
+        if ($Scenario -eq 'manual') {
+            Remove-Item -LiteralPath $app
+            if ((Test-Path $app) -or (Test-Path $uninstall)) { throw 'Expected both installed executables to be missing.' }
+            $intentFile = Join-Path $transaction 'intent.json'
+            $intentHash = (Get-FileHash -LiteralPath $intentFile).Hash
+            $intent = Get-Content -LiteralPath $intentFile -Raw | ConvertFrom-Json
+            if ($intent.version -ne $new -or $intent.installer_sha -ne (Get-FileHash $candidate).Hash) {
+                throw 'Manual installer differs from the package previously verified by the updater.'
+            }
+            Install-Silent $candidate @('/S', '/NS')
+            $wrong = Start-Process $app -ArgumentList "--reconcile-windows-manual-install=$old" -Wait -PassThru
+            if ($wrong.ExitCode -ne 2 -or (Get-FileHash -LiteralPath $intentFile).Hash -ne $intentHash) {
+                throw 'Reconciliation accepted the wrong version or changed its pending intent.'
+            }
+            $repaired = Start-Process $app -ArgumentList "--reconcile-windows-manual-install=$new" -Wait -PassThru
+            $archives = @(Get-ChildItem -LiteralPath (Split-Path -Parent $transaction) -Directory -Filter 'manual-repair-*')
+            if ($repaired.ExitCode -ne 0 -or (Test-Path $transaction) -or $archives.Count -ne 1) {
+                throw 'Manual reconciliation did not archive the pending transaction.'
+            }
+            $archivedIntent = Join-Path $archives[0].FullName 'windows-update/intent.json'
+            if ((Get-FileHash -LiteralPath $archivedIntent).Hash -ne $intentHash) {
+                throw 'The archived intent differs from the original transaction.'
+            }
+        }
         [void](Start-App 'update' $result)
     }
 
@@ -212,7 +241,17 @@ try {
             $_.CommandLine -match '--port[= ]+"?43872"?(?: |$)' -and $_.CommandLine -notmatch '--qa-update-version' })
     if ($successors.Count -ne 1) { throw 'Expected one successor retaining the original profile and port.' }
     Write-Output "PASS packaged NSIS $old -> $new ($Scenario), candidate SHA256 $expected, installed files and uninstall registry verified."
+} catch {
+    if ($result -and (Test-Path -LiteralPath $result)) {
+        Write-Warning (Get-Content -LiteralPath $result -Raw)
+    }
+    if ($transaction) {
+        $failure = Join-Path $transaction 'failure.txt'
+        if (Test-Path -LiteralPath $failure) { Write-Warning (Get-Content -LiteralPath $failure -Raw) }
+    }
+    throw
 } finally {
+    if ($installer -and -not $installer.HasExited) { $installer.Kill(); $installer.WaitForExit() }
     if ($server -and -not $server.HasExited) { $server.Kill(); $server.WaitForExit() }
     if (Test-Path $root) { Remove-Item -LiteralPath $root -Recurse -Force }
 }
