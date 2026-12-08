@@ -59,6 +59,8 @@ jobs:
         shell: pwsh
         run: |
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable runner required' }
+          cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml profile::tests -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Profile and package lock regressions failed' }
           $fixture = Join-Path $env:RUNNER_TEMP ("tetituts-nsis-qa-" + [guid]::NewGuid())
           New-Item -ItemType Directory -Path $fixture | Out-Null
           try {
@@ -79,7 +81,7 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw 'Test key generation failed' }
             node $tauri signer sign --private-key-path $key --password $password --app-version $env:TETITUTS_QA_VERSION $env:TETITUTS_QA_INSTALLER | Out-Null
             if ($LASTEXITCODE -ne 0) { throw 'Test signing failed' }
-            cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml cmd_update::tests::qa_handoff_verifies_signed_installer_bytes -- --ignored --exact --test-threads=1
+            cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml cmd_update::tests -- --include-ignored --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw 'Tauri installer verification failed' }
             $verified = (Get-Content -Raw -LiteralPath $env:TETITUTS_QA_VERIFIED_HASH).Trim()
             $expected = (Get-FileHash -Algorithm SHA256 desktop/target/release/tetituts-desktop.exe).Hash
