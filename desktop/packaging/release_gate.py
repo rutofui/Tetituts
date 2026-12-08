@@ -166,7 +166,7 @@ def verify_assets(directory, release, sha, version, run_id):
                             "-x", str(sig)], check=True)
             for key in TARGETS[target]:
                 platforms[key] = {"url": url, "signature": signature}
-    require(set(names) - {"latest.json", "qa.json"} == set(hashes), "Unexpected or missing draft assets")
+    require(set(names) - {"latest.json"} == set(hashes), "Unexpected or missing draft assets")
     return {"version": version, "platforms": platforms}, hashes
 
 
@@ -205,8 +205,9 @@ if __name__ == "__main__":
             run_jobs(run_id, sha, "desktop-production.yml", {"Build darwin", "Build windows", "Seal draft"})
             require(read_json(directory / "latest.json") == manifest, "Updater manifest mismatch")
             hashes["latest.json"] = digest(directory / "latest.json")
-            require(digest(directory / "qa.json") == os.environ["QA_DIGEST"], "QA digest mismatch")
-            verify_qa(read_json(directory / "qa.json"), sha, version, run_id, hashes)
+            qa_bytes = base64.b64decode(os.environ["QA_RECEIPT_B64"], validate=True)
+            require(hashlib.sha256(qa_bytes).hexdigest() == os.environ["QA_DIGEST"], "QA digest mismatch")
+            verify_qa(json.loads(qa_bytes), sha, version, run_id, hashes)
             write_json(Path("promotion.json"), {"tag": "v" + version, "sha": sha, "files": hashes,
                        "qa_digest": os.environ["QA_DIGEST"], "reviewer": reviewer,
                        "asset_ids": {asset["name"]: asset["id"] for asset in release["assets"]},

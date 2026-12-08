@@ -76,7 +76,8 @@ class Gates(unittest.TestCase):
                 (directory / names[2]).write_bytes(b"modified")
                 with self.assertRaises(ValueError): verify(release)
                 (directory / names[2]).write_bytes(b"package")
-                with self.assertRaises(ValueError): verify(release | {"assets":assets + [{"name":"linux.AppImage"}]})
+                for forbidden in ("linux.AppImage", "qa.json"):
+                    with self.assertRaises(ValueError): verify(release | {"assets":assets + [{"name":forbidden}]})
                 minisign.side_effect = RuntimeError("bad signature")
                 with self.assertRaises(RuntimeError): verify(release)
             results = {k:{"result":"pass","evidence":"synthetic fixture"} for k in gate.GATES}

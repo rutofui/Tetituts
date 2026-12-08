@@ -4,7 +4,7 @@ RELEASE_ID=$(jq -er .release_id promotion.json)
 draft=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID")
 # Re-fetch asset IDs/digests directly before publication. A stale or edited draft fails closed.
 jq -en --argjson release "$draft" --slurpfile audit promotion.json '
-  $audit[0] as $a | ($a.files + {"qa.json":$a.qa_digest}) as $files |
+  $audit[0] as $a | $a.files as $files |
   $release.draft and $release.id == $a.release_id and $release.tag_name == $a.tag and
   $release.target_commitish == $a.sha and ($release.assets | length) == ($files | length) and
   all($release.assets[]; .state == "uploaded" and .id == $a.asset_ids[.name] and .digest == ("sha256:" + $files[.name]))'
@@ -22,7 +22,7 @@ probe=$(mktemp -d)
 trap 'rm -rf "$probe"' EXIT
 while IFS=$'\t' read -r name url; do
   curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --output "$probe/file" "$url"
-  expected=$(jq -r --arg file "$name" '(.files + {"qa.json":.qa_digest})[$file]' promotion.json)
+  expected=$(jq -r --arg file "$name" '.files[$file]' promotion.json)
   test "$(sha256sum "$probe/file" | cut -d ' ' -f 1)" = "$expected"
 done < <(jq -r '.assets[] | [.name,.browser_download_url] | @tsv' <<<"$draft")
 while IFS=$'\t' read -r url name; do

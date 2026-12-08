@@ -43,10 +43,16 @@ class PushPolicy < Minitest::Test
     jobs = workflow.fetch("jobs")
     assert_equal "inputs.mode == 'candidate'", jobs.fetch("reserve").fetch("if")
     assert_equal "reserve", jobs.fetch("build").fetch("needs")
-    assert_equal "inputs.mode == 'promote'", jobs.fetch("fetch").fetch("if")
+    assert_equal "inputs.mode == 'promote'", jobs.fetch("verify").fetch("if")
     assert_equal "verify", jobs.fetch("publish").fetch("needs")
     assert_equal "read", workflow.fetch("permissions").fetch("contents")
-    assert_nil jobs.fetch("verify")["permissions"]
+    assert_equal "desktop-production", jobs.fetch("verify").fetch("environment")
+    uploads = jobs.flat_map do |id, job|
+      job.fetch("steps", []).select { |s| s["uses"].to_s.start_with?("actions/upload-artifact@") }
+         .map { |s| [id, s.fetch("with").fetch("path")] }
+    end
+    assert_equal [["build", "release/native-${{ matrix.target }}.json"], ["verify", "promotion.json"]], uploads
+    refute_includes File.read(path), "draft-snapshot"
     steps = jobs.fetch("build").fetch("steps")
     config = steps.find { |s| s["name"] == "Build production bytes" }.fetch("run")
     js = config.match(/node --input-type=module <<'JS'\n(.+?)\nJS/m)[1]
