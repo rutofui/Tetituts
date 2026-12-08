@@ -826,9 +826,10 @@ fn run(mut e: Engine, mut poll: Poll) {
 impl Engine {
     /// Satu putaran: waktu, layanan I/O, penutupan, minat soket. `Err` = berakhir.
     fn step(&mut self, poll: &Poll) -> io::Result<()> {
-        self.tick(Instant::now())?;
+        let now = Instant::now();
+        self.tick(now)?;
         self.service()?;
-        self.check_end()?;
+        self.check_end(now)?;
         self.sync_interest(poll)
     }
 
@@ -852,11 +853,6 @@ impl Engine {
                 n: KEEPALIVE_N_BASE + self.ping_count,
             });
             self.next_ping = now + self.shared.cfg.keepalive_interval;
-        }
-        if self.stalled.is_none()
-            && now.saturating_duration_since(self.last_rx) >= self.shared.cfg.dead_after
-        {
-            return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
     }
@@ -1189,7 +1185,7 @@ impl Engine {
     }
 
     /// Penutupan lokal selesai: `close_notify` terkirim dan lawan sudah menutup.
-    fn check_end(&mut self) -> io::Result<()> {
+    fn check_end(&self, poll_woke_at: Instant) -> io::Result<()> {
         if self.stalled.is_some() {
             return Ok(());
         }
@@ -1201,6 +1197,12 @@ impl Engine {
         }
         if self.peer_eof {
             return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        // Sesudah poll, baca dulu byte yang sudah tersedia sebelum menilai peer mati.
+        if self.closing.is_none()
+            && poll_woke_at.saturating_duration_since(self.last_rx) >= self.shared.cfg.dead_after
+        {
+            return Err(io::ErrorKind::TimedOut.into());
         }
         Ok(())
     }
@@ -1847,20 +1849,38 @@ mod tests {
     }
 
     #[test]
+    fn keepalive_reads_queued_data_before_reporting_idle_timeout() {
+        let p = nb_connection_pair(DuplexOpts::default()).unwrap();
+        let mut raw = RawPeer::new(p.server);
+        raw.send_msg(&Message::Pong {
+            n: KEEPALIVE_N_BASE,
+        });
+        raw.send_msg(&result_msg(7));
+        // Byte sudah tiba sebelum thread mux mulai. Tenggat yang amat pendek
+        // memastikan pengiriman ke konsumen tetap didahulukan saat mux terlambat.
+        let cfg = MuxConfig {
+            keepalive_interval: Duration::from_nanos(1),
+            dead_after: Duration::from_nanos(2),
+            ..MuxConfig::default()
+        };
+        let s = side(p.client, cfg);
+        assert_eq!(next_msg(&s), result_msg(7));
+        assert_eq!(wait_closed(&s), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
     fn keepalive_menjaga_koneksi_idle_hidup_tanpa_bocor_ke_inbound() {
         let cfg = MuxConfig {
             keepalive_interval: Duration::from_millis(40),
-            dead_after: Duration::from_millis(300),
+            dead_after: Duration::from_secs(1),
             ..MuxConfig::default()
         };
         let (a, b) = pair(DuplexOpts::default(), cfg.clone(), cfg);
         for s in [&a, &b] {
+            let received = s.rx.recv_timeout(Duration::from_millis(1200));
             assert!(
-                matches!(
-                    s.rx.recv_timeout(Duration::from_millis(1200)),
-                    Err(RecvTimeoutError::Timeout)
-                ),
-                "keepalive tidak boleh muncul di Inbound dan tidak boleh mati"
+                matches!(received, Err(RecvTimeoutError::Timeout)),
+                "keepalive tidak boleh muncul di Inbound dan tidak boleh mati: {received:?}"
             );
         }
         assert!(a.h.binding().is_alive() && b.h.binding().is_alive());
