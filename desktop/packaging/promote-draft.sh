@@ -24,8 +24,12 @@ while IFS=$'\t' read -r name url; do
   curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --output "$probe/file" "$url"
   expected=$(jq -r --arg file "$name" '.files[$file]' promotion.json)
   test "$(sha256sum "$probe/file" | cut -d ' ' -f 1)" = "$expected"
+  if [[ "$name" == latest.json ]]; then cp "$probe/file" "$probe/manifest"; fi
 done < <(jq -r '.assets[] | [.name,.browser_download_url] | @tsv' <<<"$draft")
+updater_assets=$(jq -er --slurpfile manifest "$probe/manifest" '
+  [$manifest[0].platforms[].url] as $urls | .assets[] |
+  select(.url as $url | $urls | index($url)) | [.url,.name] | @tsv' <<<"$draft")
 while IFS=$'\t' read -r url name; do
   curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error -H 'Accept: application/octet-stream' --output "$probe/update" "$url"
   test "$(sha256sum "$probe/update" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[$name]' promotion.json)"
-done < <(jq -r '.assets[] | select(.name | endswith(".app.tar.gz")) | [.url,.name] | @tsv' <<<"$draft")
+done <<<"$updater_assets"

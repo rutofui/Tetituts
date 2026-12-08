@@ -3,6 +3,7 @@ import base64
 import copy
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -53,24 +54,54 @@ class Gates(unittest.TestCase):
                         with self.assertRaises(ValueError): gate.approval()
 
     def test_native_asset_draft_manifest_and_qa(self):
+        for delivery in ("manual", "updater"):
+            with self.subTest(delivery=delivery):
+                self.check_candidate(delivery)
+
+    def check_candidate(self, delivery):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"SHA":SHA, "VERSION":VERSION, "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"1","VERIFIED_PUBLISHER":"test-publisher","VERIFIED_EXE_SHA256":"a"*64,"PUBLIC_KEY":"dGVzdA=="}):
             directory = Path(tmp)
+            originals = directory / "original"
             names = ["Tetituts.dmg","Tetituts.app.tar.gz","Tetituts-setup.exe"]
             for name in names: (directory / name).write_bytes(b"package")
-            signature = base64.b64encode(b"trusted comment: timestamp:123\tversion:1.2.3\n").decode()
+            signature = base64.b64encode(b"untrusted comment: test\nsignature\ntrusted comment: timestamp:123\tversion:1.2.3\nmac\n").decode()
             (directory / (names[1]+".sig")).write_text(signature)
+            if delivery == "updater":
+                (directory / (names[2]+".sig")).write_text(signature)
             for target in gate.FILES:
-                gate.native(target, directory)
+                gate.native(target, directory, delivery)
+                (originals / target).mkdir(parents=True)
+                # Check historical full receipts and the new digest-only Actions artifacts.
+                artifact = directory / (f"native-{target}.json" if delivery == "manual" else f"native-{target}.sha256")
+                shutil.copy(artifact, originals / target)
                 names.append(f"native-{target}.json")
             assets = [{"name": n, "state":"uploaded", "id":i,
                        "url":f"https://api.github.com/repos/{gate.REPO}/releases/assets/{i}"} for i,n in enumerate(names,1)]
             release = {"assets":assets,"tag_name":"v"+VERSION,"draft":True,"target_commitish":SHA}
             def verify(meta):
-                return gate.verify_assets(directory,meta,SHA,VERSION,"12")
+                return gate.verify_assets(directory,originals,meta,SHA,VERSION,"12")
             with patch.object(gate.subprocess, "run") as minisign:
                 manifest, hashes = verify(release)
-                self.assertEqual(1, minisign.call_count)
-                self.assertEqual(set(gate.TARGETS["darwin"]),set(manifest["platforms"]))
+                platforms = manifest["platforms"]
+                self.assertEqual(2 if delivery == "updater" else 1, minisign.call_count)
+                expected = set(gate.TARGETS["darwin"])
+                if delivery == "updater":
+                    expected.update(gate.TARGETS["windows"])
+                    for key in gate.TARGETS["windows"]:
+                        self.assertEqual({"url":assets[2]["url"], "signature":signature}, platforms[key])
+                self.assertEqual(expected, set(platforms))
+                gate.verify_delivery(delivery, platforms)
+                with self.assertRaises(ValueError):
+                    gate.verify_delivery("manual" if delivery == "updater" else "updater", platforms)
+                with self.assertRaises(ValueError):
+                    gate.verify_delivery("", platforms)
+                receipt = directory / "native-windows.json"
+                original = receipt.read_bytes()
+                altered = gate.read_json(receipt)
+                altered["updater"] = gate.updater_config(delivery != "updater")
+                gate.write_json(receipt, altered)
+                with self.assertRaisesRegex(ValueError, "original native receipts"): verify(release)
+                receipt.write_bytes(original)
                 with self.assertRaises(ValueError): verify(release | {"draft":False})
                 with self.assertRaises(ValueError): verify(release | {"target_commitish":"b"*40})
                 (directory / names[2]).write_bytes(b"modified")
@@ -81,14 +112,20 @@ class Gates(unittest.TestCase):
                 minisign.side_effect = RuntimeError("bad signature")
                 with self.assertRaises(RuntimeError): verify(release)
             results = {k:{"result":"pass","evidence":"synthetic fixture"} for k in gate.GATES}
+            manual = {k:v for k,v in results.items() if k not in ("pilot_p_to_b","pilot_n_to_b","relaunch")}
             qa = {"sha":SHA,"version":VERSION,"candidate_run":"12","files":hashes,
-                  "targets":{"darwin":results,"windows":{k:v for k,v in results.items() if k not in
-                             ("pilot_p_to_b","pilot_n_to_b","relaunch")}}}
-            gate.verify_qa(qa,SHA,VERSION,"12",hashes)
+                  "targets":{"darwin":results,"windows":dict(results) if delivery == "updater" else manual}}
+            gate.verify_qa(qa,SHA,VERSION,"12",hashes,platforms)
             wrong = copy.deepcopy(qa)
             wrong["targets"]["darwin"]["pilot_n_to_b"]["result"] = "pending"
-            with self.assertRaises(ValueError): gate.verify_qa(wrong,SHA,VERSION,"12",hashes)
-            with self.assertRaises(ValueError): gate.verify_qa(qa,SHA,VERSION,"13",hashes)
+            with self.assertRaises(ValueError): gate.verify_qa(wrong,SHA,VERSION,"12",hashes,platforms)
+            with self.assertRaises(ValueError): gate.verify_qa(qa,SHA,VERSION,"13",hashes,platforms)
+            if delivery == "updater":
+                for name in ("pilot_p_to_b", "pilot_n_to_b", "relaunch"):
+                    wrong = copy.deepcopy(qa)
+                    del wrong["targets"]["windows"][name]
+                    with self.assertRaisesRegex(ValueError, "gates missing"):
+                        gate.verify_qa(wrong,SHA,VERSION,"12",hashes,platforms)
 
     def test_version_bounds(self):
         gate.validate_inputs(SHA, "65535.65535.65535")

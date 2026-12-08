@@ -40,6 +40,9 @@ class PushPolicy < Minitest::Test
     # Psych 3 parses the unquoted GitHub key "on" as boolean true.
     triggers = workflow["on"] || workflow.fetch(true)
     assert_equal ["workflow_dispatch"], triggers.keys
+    delivery = triggers.dig("workflow_dispatch","inputs","windows_delivery")
+    assert_equal "manual", delivery.fetch("default")
+    assert_equal %w[manual updater], delivery.fetch("options")
     jobs = workflow.fetch("jobs")
     assert_equal "inputs.mode == 'candidate'", jobs.fetch("reserve").fetch("if")
     assert_equal "reserve", jobs.fetch("build").fetch("needs")
@@ -51,26 +54,30 @@ class PushPolicy < Minitest::Test
       job.fetch("steps", []).select { |s| s["uses"].to_s.start_with?("actions/upload-artifact@") }
          .map { |s| [id, s.fetch("with").fetch("path")] }
     end
-    assert_equal [["build", "release/native-${{ matrix.target }}.json"], ["verify", "promotion.json"]], uploads
+    assert_equal [["build", "release/native-${{ matrix.target }}.sha256"], ["verify", "promotion.json"]], uploads
     refute_includes File.read(path), "draft-snapshot"
     steps = jobs.fetch("build").fetch("steps")
     config = steps.find { |s| s["name"] == "Build production bytes" }.fetch("run")
     js = config.match(/node --input-type=module <<'JS'\n(.+?)\nJS/m)[1]
-    %w[darwin windows].each do |target|
+    %w[darwin windows].product(%w[manual updater]).each do |target, delivery|
       Dir.mktmpdir do |dir|
-        env = {"TARGET"=>target, "VERSION"=>"1.2.3", "PUBLIC_KEY"=>"test-only",
+        env = {"TARGET"=>target, "WINDOWS_DELIVERY"=>delivery, "VERSION"=>"1.2.3", "PUBLIC_KEY"=>"test-only",
                "TIMESTAMP_URL"=>"https://example.invalid", "THUMBPRINT"=>"test",
                "GH_REPO"=>"rutofui/Tetituts"}
         out, status = Open3.capture2e(env, "node", "--input-type=module", "-", stdin_data: js, chdir: dir)
         assert status.success?, out
         result = JSON.parse(File.read(File.join(dir, "tauri.release.json")))
-        assert_equal target == "darwin", result.dig("bundle","createUpdaterArtifacts")
-        if target == "darwin"
+        windows_update = target == "windows" && delivery == "updater"
+        assert_equal windows_update ? ["windows-update"] : [], result.dig("build","features")
+        updater = target == "darwin" || delivery == "updater"
+        assert_equal updater, result.dig("bundle","createUpdaterArtifacts")
+        if updater
           assert_equal "test-only", result.dig("plugins","updater","pubkey")
+          assert_equal ["https://github.com/rutofui/Tetituts/releases/latest/download/latest.json"], result.dig("plugins","updater","endpoints")
         else
           assert_empty result.fetch("plugins")
-          assert_equal "test", result.dig("bundle","windows","certificateThumbprint")
         end
+        assert_equal "test", result.dig("bundle","windows","certificateThumbprint") if target == "windows"
       end
     end
   end

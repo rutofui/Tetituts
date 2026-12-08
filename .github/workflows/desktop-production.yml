@@ -7,6 +7,11 @@ on:
         type: choice
         options: [candidate, promote]
         required: true
+      windows_delivery:
+        description: Windows delivery for candidate builds (leave at manual on promotion)
+        type: choice
+        options: [manual, updater]
+        default: manual
       sha:
         description: Full commit SHA of candidate B
         required: true
@@ -34,7 +39,6 @@ env:
   VERSION: ${{ inputs.version }}
   CI_RUN: ${{ inputs.ci_run }}
   GH_REPO: rutofui/Tetituts
-  PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
   CANDIDATE_RUN: ${{ inputs.candidate_run || github.run_id }}
   QA_DIGEST: ${{ inputs.qa_sha256 }}
 
@@ -54,6 +58,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
           MODE: ${{ inputs.mode }}
+          WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
           set -eu
           test "$GITHUB_RUN_ATTEMPT" = 1
@@ -62,7 +68,9 @@ jobs:
           if [[ "$MODE" == candidate ]]; then
             test "$GITHUB_SHA" = "$SHA"
             test "$CANDIDATE_RUN" = "$GITHUB_RUN_ID"
+            [[ "$WINDOWS_DELIVERY" == manual || "$WINDOWS_DELIVERY" == updater ]]
           else
+            test "$WINDOWS_DELIVERY" = manual
             [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$QA_DIGEST" =~ ^[0-9a-f]{64}$ ]]
           fi
 
@@ -116,6 +124,7 @@ jobs:
       TARGET: ${{ matrix.target }}
       TRIPLE: ${{ matrix.triple }}
       BUNDLES: ${{ matrix.bundles }}
+      WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
@@ -149,8 +158,9 @@ jobs:
       - name: Build production bytes
         working-directory: desktop
         env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ runner.os == 'macOS' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ runner.os == 'macOS' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ (runner.os == 'macOS' || inputs.windows_delivery == 'updater') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (runner.os == 'macOS' || inputs.windows_delivery == 'updater') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
           APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
           APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
           APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
@@ -162,21 +172,25 @@ jobs:
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
         run: |
           set -eu
-          if [[ "$TARGET" == darwin ]]; then
+          if [[ "$TARGET" == darwin || "$WINDOWS_DELIVERY" == updater ]]; then
             : "${TAURI_SIGNING_PRIVATE_KEY:?}" "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:?}"
+          fi
+          if [[ "$TARGET" == darwin ]]; then
             : "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_SIGNING_IDENTITY:?}" "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_PASSWORD:?}"
           fi
           node --input-type=module <<'JS'
           import {writeFileSync} from 'node:fs';
           const e = process.env;
-          const updater = e.TARGET === 'darwin';
+          const windowsUpdate = e.TARGET === 'windows' && e.WINDOWS_DELIVERY === 'updater';
+          const updater = e.TARGET === 'darwin' || windowsUpdate;
           const bundle = {createUpdaterArtifacts: updater};
           if (e.TARGET === 'windows') {
             const url = new URL(e.TIMESTAMP_URL);
             if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) throw Error('Expected HTTPS timestamp service');
             bundle.windows = {certificateThumbprint:e.THUMBPRINT, digestAlgorithm:'sha256', timestampUrl:e.TIMESTAMP_URL};
           }
-          writeFileSync('tauri.release.json', JSON.stringify({version:e.VERSION, bundle, plugins:updater ? {updater:{
+          writeFileSync('tauri.release.json', JSON.stringify({version:e.VERSION, bundle,
+            build:{features:windowsUpdate ? ['windows-update'] : []}, plugins:updater ? {updater:{
             pubkey:e.PUBLIC_KEY.trim(), endpoints:[`https://github.com/${e.GH_REPO}/releases/latest/download/latest.json`]
           }} : {}}));
           JS
@@ -187,6 +201,7 @@ jobs:
             cp "$root"/dmg/*.dmg "$root"/macos/*.app.tar.gz{,.sig} ../release/
           else
             cp "$root"/nsis/*-setup.exe ../release/
+            if [[ "$WINDOWS_DELIVERY" == updater ]]; then cp "$root"/nsis/*-setup.exe.sig ../release/; fi
           fi
       - name: Verify notarized macOS packages
         if: runner.os == 'macOS'
@@ -205,6 +220,8 @@ jobs:
           PUBLISHER_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
         run: desktop/packaging/verify-candidate-windows.ps1
       - name: Record byte hashes and updater signatures
+        env:
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: python3 -B desktop/packaging/release_gate.py native "$TARGET" release
       - name: Upload verified packages directly to the reserved draft
         env:
@@ -225,7 +242,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: production-${{ matrix.target }}
-          path: release/native-${{ matrix.target }}.json
+          path: release/native-${{ matrix.target }}.sha256
           if-no-files-found: error
 
   seal:
@@ -245,6 +262,8 @@ jobs:
       - name: Assemble fixed target set and verify manifest references
         env:
           RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
+          WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
           set -eu
           sudo apt-get update && sudo apt-get install -y minisign
@@ -252,7 +271,6 @@ jobs:
           gh release download "v$VERSION" --dir release
           for target in darwin windows; do
             gh run download "$GITHUB_RUN_ID" --name "production-$target" --dir "original/$target"
-            cmp "original/$target/native-$target.json" "release/native-$target.json"
           done
           python3 -B desktop/packaging/release_gate.py manifest
           gh release upload "v$VERSION" release/latest.json
@@ -282,12 +300,12 @@ jobs:
           gh api "repos/$GH_REPO/releases/$id" > draft.json
           for target in darwin windows; do
             gh run download "$CANDIDATE_RUN" --name "production-$target" --dir "original/$target"
-            cmp "original/$target/native-$target.json" "release/native-$target.json"
           done
       - name: Verify exact draft bytes and passing gates
         env:
           QA_RECEIPT_B64: ${{ secrets.QA_RECEIPT_B64 }}
           GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: python3 -B desktop/packaging/release_gate.py promote
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

@@ -14,8 +14,9 @@ REPO = "rutofui/Tetituts"
 CI = {"test (macos)", "test (windows)", "desktop --features dev-hooks (macos)",
       "desktop --features ble (macos)", "ui tests + rustfmt"}
 TARGETS = {"darwin": ("darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"),
-           "windows": ()}
+           "windows": ("windows-x86_64", "windows-x86_64-nsis")}
 FILES = {"darwin": (".dmg", ".app.tar.gz"), "windows": ("-setup.exe",)}
+UPDATE_FILE = {"darwin": ".app.tar.gz", "windows": "-setup.exe"}
 GATES = {"clean_install", "upgrade", "uninstall_reinstall", "no_hooks", "pilot_n_to_b",
          "pilot_p_to_b", "native_signature", "relaunch", "accessibility", "bundled_claims",
          "dependency_review"}
@@ -100,34 +101,38 @@ def write_json(path, doc):
     path.write_text(json.dumps(doc, indent=2) + "\n")
 
 
-def updater_config(target):
-    if target == "windows":
+def updater_config(enabled):
+    if not enabled:
         return {"enabled": False}
     key = base64.b64decode(os.environ["PUBLIC_KEY"].strip(), validate=True)
     return {"enabled": True, "key_sha256": hashlib.sha256(key).hexdigest(),
             "endpoint": f"https://github.com/{REPO}/releases/latest/download/latest.json"}
 
 
-def native(target, directory):
+def native(target, directory, windows_delivery):
     """Called after the native verifier on the runner that produced these files."""
+    require(windows_delivery in ("manual", "updater"), "Missing Windows candidate delivery mode")
+    enabled = target == "darwin" or windows_delivery == "updater"
     files = {}
     for suffix in FILES[target]:
         matches = list(directory.glob("*" + suffix))
         require(len(matches) == 1, f"Expected one {suffix} on {target}")
         path = matches[0]
         item = {"sha256": digest(path)}
-        if suffix == ".app.tar.gz":
+        if enabled and suffix == UPDATE_FILE[target]:
             item["signature"] = Path(str(path) + ".sig").read_text().strip()
         files[path.name] = item
-    write_json(directory / f"native-{target}.json", {
+    receipt = directory / f"native-{target}.json"
+    write_json(receipt, {
         "repository": REPO, "sha": os.environ["SHA"], "version": os.environ["VERSION"],
         "mode": "production", "run": os.environ["GITHUB_RUN_ID"], "target": target,
-        "updater": updater_config(target), "installed_exe_sha256": os.environ["VERIFIED_EXE_SHA256"],
+        "updater": updater_config(enabled), "installed_exe_sha256": os.environ["VERIFIED_EXE_SHA256"],
         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "publisher": os.environ["VERIFIED_PUBLISHER"],
         "native_verified": True, "files": files})
+    receipt.with_suffix(".sha256").write_text(digest(receipt) + "\n")
 
 
-def verify_assets(directory, release, sha, version, run_id):
+def verify_assets(directory, originals, release, sha, version, run_id):
     require(release["draft"] and release["target_commitish"] == sha
             and release["tag_name"] == "v" + version, "Wrong draft, SHA or tag")
     names = {a["name"]: a for a in release["assets"]}
@@ -135,14 +140,22 @@ def verify_assets(directory, release, sha, version, run_id):
     platforms, hashes = {}, {}
     for target, suffixes in FILES.items():
         receipt_name = f"native-{target}.json"
-        receipt = read_json(directory / receipt_name)
+        receipt_path = directory / receipt_name
+        hashes[receipt_name] = digest(receipt_path)
+        original = originals / target / receipt_name
+        seal = original.with_suffix(".sha256")
+        # Earlier builds uploaded the native receipt itself to the original run.
+        expected = seal.read_text().strip() if seal.is_file() else digest(original)
+        require(hashes[receipt_name] == expected, "Draft and original native receipts differ")
+        receipt = read_json(receipt_path)
         require(all(receipt[k] == v for k, v in {
             "repository": REPO, "sha": sha, "version": version, "run": run_id,
             "mode": "production", "target": target, "native_verified": True, "run_attempt": "1"}.items()), "Native receipt mismatch")
         require(isinstance(receipt["publisher"], str) and receipt["publisher"].strip(), "Missing verified publisher")
         require(re.fullmatch(r"[a-f0-9]{64}", receipt["installed_exe_sha256"]), "Missing native executable hash")
-        require(receipt["updater"] == updater_config(target), "Updater key or endpoint mismatch")
-        hashes[receipt_name] = digest(directory / receipt_name)
+        enabled = receipt["updater"]["enabled"]
+        require(type(enabled) is bool and (target != "darwin" or enabled)
+                and receipt["updater"] == updater_config(enabled), "Updater key, mode or endpoint mismatch")
         files = receipt["files"]
         require(len(files) == len(suffixes), "Unexpected number of packages")
         for suffix in suffixes:
@@ -155,13 +168,16 @@ def verify_assets(directory, release, sha, version, run_id):
             require(asset["url"] == url and asset["state"] == "uploaded", "Wrong asset ID or URL")
             hashes[name] = digest(directory / name)
             require(hashes[name] == files[name]["sha256"], "Native package SHA-256 mismatch")
-            if suffix != ".app.tar.gz":
+            if not enabled or suffix != UPDATE_FILE[target]:
+                require("signature" not in files[name], "Unexpected updater signature on this package")
                 continue
             signature = files[name]["signature"]
             sig = directory / "signature.minisig"
             sig.write_bytes(base64.b64decode(signature, validate=True))
-            require(any(line.startswith("trusted comment: ") and line.split("\t")[-1] == "version:" + version
-                        for line in sig.read_text().splitlines()), "Missing signed version")
+            lines = sig.read_text().splitlines()
+            require(len(lines) == 4 and lines[2].startswith("trusted comment: ")
+                    and [x for x in lines[2].split("\t") if x.startswith("version:")] == ["version:" + version],
+                    "Missing or ambiguous signed version")
             subprocess.run(["minisign", "-Vm", str(directory / name), "-p", str(directory / "updater.pub"),
                             "-x", str(sig)], check=True)
             for key in TARGETS[target]:
@@ -170,11 +186,17 @@ def verify_assets(directory, release, sha, version, run_id):
     return {"version": version, "platforms": platforms}, hashes
 
 
-def verify_qa(qa, sha, version, run_id, hashes):
+def verify_delivery(delivery, platforms):
+    require(delivery in ("manual", "updater") and
+            (TARGETS["windows"][0] in platforms) == (delivery == "updater"),
+            "Windows native receipt disagrees with candidate dispatch")
+
+
+def verify_qa(qa, sha, version, run_id, hashes, platforms):
     require(qa["sha"] == sha and qa["version"] == version and qa["candidate_run"] == run_id
             and qa["files"] == hashes and set(qa["targets"]) == set(TARGETS), "QA receipt identity mismatch")
     for target, results in qa["targets"].items():
-        required = GATES if target == "darwin" else GATES - {"pilot_n_to_b", "pilot_p_to_b", "relaunch"}
+        required = GATES if TARGETS[target][0] in platforms else GATES - {"pilot_n_to_b", "pilot_p_to_b", "relaunch"}
         require(set(results) == required, "QA gates missing or unexpected: " + target)
         for name, result in results.items():
             require(result["result"] == "pass" and isinstance(result["evidence"], str)
@@ -186,7 +208,7 @@ if __name__ == "__main__":
     sha, version = os.environ["SHA"], os.environ["VERSION"]
     validate_inputs(sha, version)
     if mode == "native":
-        native(sys.argv[2], Path(sys.argv[3]))
+        native(sys.argv[2], Path(sys.argv[3]), os.environ["WINDOWS_DELIVERY"])
     elif mode == "authorize":
         print(approval())
         run_jobs(os.environ["CI_RUN"], sha, "ci.yml", CI)
@@ -196,8 +218,9 @@ if __name__ == "__main__":
         release = read_json(Path("draft.json")) if mode == "promote" else api("releases/" + str(int(os.environ["RELEASE_ID"])))
         run_id = os.environ["CANDIDATE_RUN"]
         (directory / "updater.pub").write_bytes(base64.b64decode(os.environ["PUBLIC_KEY"].strip(), validate=True))
-        manifest, hashes = verify_assets(directory, release, sha, version, run_id)
+        manifest, hashes = verify_assets(directory, Path("original"), release, sha, version, run_id)
         if mode == "manifest":
+            verify_delivery(os.environ["WINDOWS_DELIVERY"], manifest["platforms"])
             write_json(directory / "latest.json", manifest)
         else:
             reviewer = approval()
@@ -207,7 +230,7 @@ if __name__ == "__main__":
             hashes["latest.json"] = digest(directory / "latest.json")
             qa_bytes = base64.b64decode(os.environ["QA_RECEIPT_B64"], validate=True)
             require(hashlib.sha256(qa_bytes).hexdigest() == os.environ["QA_DIGEST"], "QA digest mismatch")
-            verify_qa(json.loads(qa_bytes), sha, version, run_id, hashes)
+            verify_qa(json.loads(qa_bytes), sha, version, run_id, hashes, manifest["platforms"])
             write_json(Path("promotion.json"), {"tag": "v" + version, "sha": sha, "files": hashes,
                        "qa_digest": os.environ["QA_DIGEST"], "reviewer": reviewer,
                        "asset_ids": {asset["name"]: asset["id"] for asset in release["assets"]},
