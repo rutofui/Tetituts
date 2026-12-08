@@ -442,7 +442,13 @@ pub fn app_relaunch<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     rt: tauri::State<'_, Rt>,
 ) -> Result<(), EngineError> {
-    crate::runtime::shutdown(&rt);
+    if rt.state().is_none() {
+        return Err(EngineError::new(
+            "belum_tersedia",
+            "Device state is unavailable. Wait for the engine before restarting.",
+        ));
+    }
+    crate::cmd_update::LifecyclePermit::acquire(&rt.engine)?.shutdown()?;
     app.restart();
     #[allow(unreachable_code)]
     Ok(())

@@ -335,6 +335,9 @@ pub struct DetectedMonitors {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    LifecyclePermit {
+        epoch: u64,
+    },
     Done,
     /// `UpdateSettings -> { settings_rev }`: revisi pengaturan efektif sesudah perubahan
     /// diterapkan (sama dengan `AppState.settings_rev` snapshot yang memuatnya). Aditif.
@@ -465,6 +468,9 @@ impl From<BroadcastModeView> for Mode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    AcquireLifecycle,
+    ReleaseLifecycle(u64),
+    ShutdownLifecycle(u64),
     SetListening(bool),
     /// Jendela 60 detik, aksi eksplisit.
     OpenPairing,
@@ -506,7 +512,10 @@ pub enum EngineCommand {
     },
     ApplyLayout(LayoutDoc),
     /// Commit an editor draft only if the complete document it started from is still current.
-    ApplyLayoutIfCurrent { base: LayoutDoc, doc: LayoutDoc },
+    ApplyLayoutIfCurrent {
+        base: LayoutDoc,
+        doc: LayoutDoc,
+    },
     Identify,
     Focus(FocusTarget),
     TakeOver,
@@ -1277,6 +1286,9 @@ impl<'a> HookCtx<'a> {
 /// tidak boleh memblokir pada I/O jaringan atau disk. Broadcast bukan subsistem
 /// kait.
 pub trait SharingHooks: Send {
+    fn lifecycle_busy(&self) -> bool {
+        false
+    }
     fn on_message(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId, msg: &Message);
     fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand);
     /// Fokus keluar di pengendali.

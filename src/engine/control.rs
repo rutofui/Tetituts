@@ -155,6 +155,12 @@ pub(crate) struct PeerUp {
 
 /// Aktor -> thread pengendali.
 pub(crate) enum CtlCmd {
+    Fence {
+        epoch: u64,
+        until: Instant,
+        ack: Sender<(u64, bool)>,
+    },
+    Unfence(u64),
     PeerUp(PeerUp),
     /// Sesi `gen` peer berakhir (peer offline bagi router).
     PeerDown {
@@ -214,6 +220,12 @@ pub(crate) enum CtlCmd {
 
 /// Aktor -> thread tujuan.
 pub(crate) enum TgtCmd {
+    Fence {
+        epoch: u64,
+        until: Instant,
+        ack: Sender<(u64, bool)>,
+    },
+    Unfence(u64),
     PeerUp {
         peer: DeviceId,
         gen: u64,
@@ -562,7 +574,8 @@ impl Control {
 
     /// Kirim `Shutdown` ke kedua thread (kembali lokal, lepas tuts, hentikan sumber)
     /// lalu `join` dengan batas waktu wajar (<= 2 detik; thread yang macet dilepas).
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) -> bool {
+        let mut clean = true;
         self.handle.controller(CtlCmd::Shutdown);
         self.handle.target(TgtCmd::Shutdown);
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -571,10 +584,9 @@ impl Control {
                 std::thread::sleep(Duration::from_millis(5));
             }
             // Thread yang macet (mis. `InputSink::dispatch` tersangkut) dilepas.
-            if t.is_finished() {
-                let _ = t.join();
-            }
+            clean &= t.is_finished() && t.join().is_ok();
         }
+        clean
     }
 }
 
@@ -662,6 +674,32 @@ impl LatencyLog {
         let _ = g.out.flush();
     }
 
+    #[cfg(feature = "dev-hooks")]
+    pub(crate) fn record_v2(
+        &self,
+        lease: Option<SessionId>,
+        event: &str,
+        n: u64,
+        span: (u64, u64, u64),
+        age: Duration,
+    ) {
+        let (first, last, count) = span;
+        let mono = Self::now_ns().saturating_sub(age.as_nanos() as u64);
+        let utc = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.saturating_sub(age).as_nanos());
+        let lease = lease.map_or_else(
+            || "-".to_owned(),
+            |id| id.iter().map(|b| format!("{b:02x}")).collect(),
+        );
+        let mut g = lock(&self.inner);
+        let _ = writeln!(
+            g.out,
+            "v2 {mono} {utc} {lease} {event} {n} {first} {last} {count}"
+        );
+        let _ = g.out.flush();
+    }
+
     /// Cap waktu ns untuk satu catatan: [`host_monotonic_ns`].
     pub fn now_ns() -> u64 {
         host_monotonic_ns()
@@ -671,7 +709,7 @@ impl LatencyLog {
 /// Jam monotonik sistem dalam ns, sama untuk semua proses di satu host (K-9;
 /// bukan `Instant`, yang nilainya tak dapat dibandingkan lintas proses).
 /// macOS `CLOCK_UPTIME_RAW` (basis `Instant`), Linux `CLOCK_MONOTONIC`.
-/// ponytail: platform lain jatuh ke jam dinding; tambah QueryPerformanceCounter di WS-70.
+/// Windows memakai QueryPerformanceCounter, dengan fallback waktu sistem bila OS gagal.
 pub fn host_monotonic_ns() -> u64 {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -694,6 +732,22 @@ pub fn host_monotonic_ns() -> u64 {
         // SAFETY: `ts` adalah timespec 64-bit yang valid dan dapat ditulis.
         if unsafe { clock_gettime(CLK, &mut ts) } == 0 {
             return ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn QueryPerformanceCounter(counter: *mut i64) -> i32;
+            fn QueryPerformanceFrequency(freq: *mut i64) -> i32;
+        }
+        let (mut ticks, mut freq) = (0i64, 0i64);
+        // SAFETY: both calls receive valid writable i64 pointers.
+        if unsafe {
+            QueryPerformanceFrequency(&mut freq) != 0 && QueryPerformanceCounter(&mut ticks) != 0
+        } && freq > 0
+        {
+            return (i128::from(ticks) * 1_000_000_000 / i128::from(freq)) as u64;
         }
     }
     SystemTime::now()
@@ -849,6 +903,8 @@ fn is_cancel(input: &RouterIn) -> bool {
 /// dapat menjalankannya serempak dengan jam manual; thread hanya memutar
 /// [`ctl_main`].
 pub(crate) struct Ctl {
+    self_id: DeviceId,
+    fence: Option<u64>,
     ev: EvTx,
     /// Pengirim ke kanal masukan sendiri (untuk pekerja `InputSource::start`).
     me: Sender<CtlIn>,
@@ -866,6 +922,7 @@ pub(crate) struct Ctl {
     source_gen: u64,
     captured_pending: Arc<AtomicUsize>,
     bridge_stop: Option<Arc<AtomicBool>>,
+    source_workers: Vec<std::thread::JoinHandle<()>>,
     chord: Chord,
     /// `settings.shared_pointer` (`CtlCmd::SetShared`).
     shared: bool,
@@ -883,6 +940,8 @@ pub(crate) struct Ctl {
     /// (menunggu tuts dilepas): bila router membatalkannya karena tenggat,
     /// aktor/UI diberi `Unavailable` (K30-42).
     granted_wait: Option<(DeviceId, u64)>,
+    #[cfg(feature = "dev-hooks")]
+    routing_capture: u64,
     inputs: u64,
 }
 
@@ -901,6 +960,8 @@ impl Ctl {
     ) -> Ctl {
         let source_caps = source.caps();
         Ctl {
+            self_id,
+            fence: None,
             ev,
             me,
             tgt,
@@ -915,6 +976,7 @@ impl Ctl {
             source_gen: 0,
             captured_pending: Arc::new(AtomicUsize::new(0)),
             bridge_stop: None,
+            source_workers: Vec::new(),
             chord,
             shared: false,
             belief: Shared::new(self_id),
@@ -924,6 +986,8 @@ impl Ctl {
             peers: BTreeMap::new(),
             members: BTreeMap::new(),
             granted_wait: None,
+            #[cfg(feature = "dev-hooks")]
+            routing_capture: 0,
             inputs: 0,
         }
     }
@@ -1010,6 +1074,41 @@ impl Ctl {
 
     fn on_cmd(&mut self, cmd: CtlCmd, now: Instant, q: &mut VecDeque<RouterIn>) {
         match cmd {
+            CtlCmd::Fence { epoch, until, ack } => {
+                let idle = now < until
+                    && self.fence.is_none()
+                    && self.router.is_local()
+                    && !self.starting
+                    && !self.release_failed
+                    && self.router.capture_mode() == CaptureMode::Observe
+                    && self.granted_wait.is_none()
+                    && self.members.is_empty()
+                    && self
+                        .belief
+                        .holder()
+                        .is_none_or(|holder| holder == self.self_id)
+                    && self.peers.values().all(|p| {
+                        p.cur.is_none()
+                            && p.want.is_none()
+                            && p.ending.is_none()
+                            && p.lease.next_deadline().is_none()
+                    });
+                if idle {
+                    self.fence = Some(epoch);
+                    // FIFO after every shared grant already forwarded by this worker.
+                    let _ = self
+                        .tgt
+                        .send(TgtIn::Cmd(TgtCmd::Fence { epoch, until, ack }));
+                } else {
+                    let _ = ack.send((epoch, false));
+                }
+            }
+            CtlCmd::Unfence(epoch) => {
+                if self.fence == Some(epoch) {
+                    self.fence = None;
+                    let _ = self.tgt.send(TgtIn::Cmd(TgtCmd::Unfence(epoch)));
+                }
+            }
             CtlCmd::PeerUp(up) => self.peer_up(up, now, q),
             CtlCmd::PeerDown { peer, gen } => {
                 if self.peers.get(&peer).is_some_and(|p| p.gen == gen) {
@@ -1238,7 +1337,8 @@ impl Ctl {
         if self.peers.get(&peer).is_none_or(|p| p.gen != gen) {
             return;
         }
-        let grant = self.is_shared(peer)
+        let grant = self.fence.is_none()
+            && self.is_shared(peer)
             && match purpose {
                 LeasePurpose::Follow => self.router.is_local(),
                 LeasePurpose::Focus => self.router.is_local() || self.yield_to(peer, now),
@@ -1383,11 +1483,15 @@ impl Ctl {
                     }
                 }
             });
-        if let Err(e) = spawned {
-            self.starting = false;
-            self.stop_bridge();
-            self.ev
-                .ctl(CtlEvent::Source(SourceState::StartFailed(e.kind())));
+        self.source_workers.retain(|worker| !worker.is_finished());
+        match spawned {
+            Ok(worker) => self.source_workers.push(worker),
+            Err(e) => {
+                self.starting = false;
+                self.stop_bridge();
+                self.ev
+                    .ctl(CtlEvent::Source(SourceState::StartFailed(e.kind())));
+            }
         }
     }
 
@@ -1432,6 +1536,16 @@ impl Ctl {
         match &c {
             Captured::Input { input, at } => {
                 self.inputs += 1;
+                #[cfg(feature = "dev-hooks")]
+                if let Some(log) = &self.latency {
+                    log.record_v2(
+                        None,
+                        "capture",
+                        self.inputs,
+                        (self.inputs, self.inputs, 1),
+                        at.elapsed(),
+                    );
+                }
                 lat(&self.latency, None, LatencyEvent::InputIn, self.inputs);
                 if let (true, Input::Motion { dx, dy }) = (self.shared, *input) {
                     // C1: hanya gerakan fisik dari jembatan capture yang boleh
@@ -1484,6 +1598,15 @@ impl Ctl {
                     } => Some((*peer, *req)),
                     _ => None,
                 };
+                #[cfg(feature = "dev-hooks")]
+                {
+                    self.routing_capture =
+                        if matches!(input, RouterIn::Captured(Captured::Input { .. })) {
+                            self.inputs
+                        } else {
+                            0
+                        };
+                }
                 let outs = self.router.handle(input, now, probe(&self.capture));
                 self.apply(outs, cancel, q, now);
                 if let Some((peer, req)) = granted {
@@ -1654,6 +1777,14 @@ impl Ctl {
         now: Instant,
         q: &mut VecDeque<RouterIn>,
     ) {
+        if self.fence.is_some() {
+            q.push_back(RouterIn::Lease {
+                peer,
+                req,
+                event: RLease::Denied(DenyReason::Busy),
+            });
+            return;
+        }
         let Some(p) = self.peers.get_mut(&peer) else {
             q.push_back(RouterIn::Lease {
                 peer,
@@ -1870,6 +2001,23 @@ impl Ctl {
         let Some(id) = p.lease.active_id() else {
             return;
         };
+        #[cfg(feature = "dev-hooks")]
+        if let Some(log) = &self.latency {
+            let n = if entry { 0 } else { self.routing_capture };
+            let trace = crate::link::InputTrace {
+                log: log.clone(),
+                first: n,
+                last: n,
+                count: u64::from(n != 0),
+            };
+            if matches!(
+                p.mux.send_traced_input(id, input, entry, trace),
+                Err(SendError::Overflow | SendError::Backpressure)
+            ) {
+                self.overflow(peer, now, q);
+            }
+            return;
+        }
         let result = if entry {
             p.mux.send_entry_input(id, input)
         } else {
@@ -2012,6 +2160,9 @@ impl Ctl {
         if let Some(cap) = self.capture.take() {
             cap.stop();
         }
+        for worker in self.source_workers.drain(..) {
+            let _ = worker.join();
+        }
         self.controlling.store(false, Ordering::Release);
     }
 }
@@ -2059,6 +2210,7 @@ struct Slot {
 /// Keadaan thread tujuan: `TargetLease` + `InputSink`. Murni terhadap waktu
 /// seperti [`Ctl`].
 pub(crate) struct Tgt {
+    fence: Option<u64>,
     sink: Box<dyn InputSink>,
     /// Lease klasik tunggal (aturan lama tak berubah).
     lease: TargetLease,
@@ -2095,6 +2247,7 @@ impl Tgt {
         ctl: Sender<CtlIn>,
     ) -> Tgt {
         Tgt {
+            fence: None,
             sink,
             shared: BTreeMap::new(),
             ctl,
@@ -2363,6 +2516,23 @@ impl Tgt {
 
     fn on_cmd(&mut self, cmd: TgtCmd, now: Instant) {
         match cmd {
+            TgtCmd::Fence { epoch, until, ack } => {
+                let idle = now < until
+                    && self.fence.is_none()
+                    && self.lease.active_conn().is_none()
+                    && !self.lease.has_pending_releases()
+                    && self.shared.is_empty()
+                    && !self.sink.cleanup_pending();
+                if idle {
+                    self.fence = Some(epoch);
+                }
+                let _ = ack.send((epoch, idle));
+            }
+            TgtCmd::Unfence(epoch) => {
+                if self.fence == Some(epoch) {
+                    self.fence = None;
+                }
+            }
             TgtCmd::PeerUp { peer, gen, mux } => {
                 if let Some(old_gen) = self.peers.get(&peer).map(|(g, _)| *g) {
                     if old_gen != gen && self.owner.is_some_and(|(p, g)| p == peer && g == old_gen)
@@ -2396,7 +2566,11 @@ impl Tgt {
                 purpose,
                 shared,
             } => {
-                if shared {
+                if self.fence.is_some() {
+                    if self.peers.get(&peer).is_some_and(|(g, _)| *g == gen) {
+                        self.deny(peer, DenyReason::Busy);
+                    }
+                } else if shared {
                     self.grant_shared(peer, gen, purpose, now);
                 } else {
                     self.grant(peer, gen, purpose, now);
@@ -2532,10 +2706,44 @@ impl Tgt {
         let LeaseItem::Frame(frame) = item else {
             return;
         };
+        #[cfg(feature = "dev-hooks")]
+        let log = self.latency.clone();
+        let on_frame = |lease: &mut TargetLease, apply: &mut dyn FnMut(Input) -> io::Result<()>| {
+            #[cfg(feature = "dev-hooks")]
+            let trace = match frame {
+                Frame::Input { id, seq, event }
+                    if lease.active_id() == Some(id)
+                        && lease.next_deadline().is_some_and(|d| now < d) =>
+                {
+                    Some((id, seq, event))
+                }
+                _ => None,
+            };
+            lease.on_frame(frame, now, |input| {
+                apply(input)?;
+                #[cfg(feature = "dev-hooks")]
+                if let (Some(log), Some((id, seq, event))) = (&log, trace) {
+                    if input == event {
+                        log.record_v2(
+                            Some(id),
+                            if matches!(input, Input::MoveTo { .. }) {
+                                "dispatch_entry"
+                            } else {
+                                "dispatch"
+                            },
+                            seq,
+                            (0, 0, 0),
+                            Duration::ZERO,
+                        );
+                    }
+                }
+                Ok(())
+            })
+        };
         // Lease bersama peer ini; frame ber-id lain diabaikan mesinnya sendiri,
         // jadi frame yang sama aman diteruskan juga ke lease klasik di bawah.
         if self.shared.get(&peer).is_some_and(|s| s.gen == gen) {
-            self.slot_op(peer, |l, a| l.on_frame(frame, now, a));
+            self.slot_op(peer, on_frame);
         }
         if self.lease.active_conn() != Some(gen) || self.owner != Some((peer, gen)) {
             return;
@@ -2543,7 +2751,7 @@ impl Tgt {
         if let Frame::Input { seq, .. } = frame {
             self.seq = seq;
         }
-        let out = self.with_apply(|l, a| l.on_frame(frame, now, a));
+        let out = self.with_apply(on_frame);
         let owner = self.owner;
         self.deliver(out, owner);
     }
@@ -5076,6 +5284,107 @@ mod tests {
         assert!(lock(&m.at(HOST).tgt).shared.is_empty());
         assert_eq!(m.focus(B), FocusView::Local);
         m.clean();
+    }
+
+    #[test]
+    fn lifecycle_fence_orders_worker_grants_and_ignores_stale_cancel() {
+        let mut mesh = Mesh::new(2);
+        let until = mesh.clock.now() + ms(500);
+        let request = |mesh: &mut Mesh, epoch, until| {
+            let (ack, reply) = mpsc::channel();
+            mesh.cmd(HOST, CtlCmd::Fence { epoch, until, ack });
+            reply
+        };
+        let expired = mesh.clock.now();
+        assert_eq!(
+            request(&mut mesh, 1, expired).recv_timeout(ms(1000)),
+            Ok((1, false))
+        );
+        assert_eq!(
+            request(&mut mesh, 2, until).recv_timeout(ms(1000)),
+            Ok((2, true))
+        );
+        mesh.cmd(HOST, CtlCmd::Unfence(1));
+        mesh.cmd(HOST, CtlCmd::Focus(FocusTarget::Peer(B)));
+        mesh.tgt_cmd(
+            HOST,
+            TgtCmd::Grant {
+                peer: B,
+                gen: 1,
+                purpose: LeasePurpose::Focus,
+                shared: false,
+            },
+        );
+        assert!(mesh.at(HOST).ctl.router.is_local());
+        assert!(lock(&mesh.at(HOST).tgt).lease.active_conn().is_none());
+        mesh.cmd(HOST, CtlCmd::Unfence(2));
+        mesh.cmd(
+            HOST,
+            CtlCmd::SharedGrant {
+                peer: B,
+                gen: 1,
+                purpose: LeasePurpose::Follow,
+            },
+        );
+        // The target must see the grant already sent by the controller before its fence.
+        assert_eq!(
+            request(&mut mesh, 3, until).recv_timeout(ms(1000)),
+            Ok((3, false))
+        );
+        mesh.cmd(HOST, CtlCmd::Unfence(3));
+    }
+
+    #[test]
+    fn lifecycle_late_target_ack_stays_with_its_epoch() {
+        let mut m = Mesh::new(2);
+        let target = m.at(HOST).tgt.clone();
+        let pause = lock(&target);
+        let until = m.clock.now() + ms(500);
+        let (ack, stale) = mpsc::channel();
+        m.cmd(
+            HOST,
+            CtlCmd::Fence {
+                epoch: 1,
+                until,
+                ack,
+            },
+        );
+        assert_eq!(stale.try_recv(), Err(mpsc::TryRecvError::Empty));
+        m.cmd(HOST, CtlCmd::Unfence(1));
+        let (ack, current) = mpsc::channel();
+        m.cmd(
+            HOST,
+            CtlCmd::Fence {
+                epoch: 2,
+                until,
+                ack,
+            },
+        );
+        drop(pause);
+        assert_eq!(stale.recv_timeout(ms(1000)), Ok((1, true)));
+        assert_eq!(current.recv_timeout(ms(1000)), Ok((2, true)));
+        m.cmd(HOST, CtlCmd::Unfence(1));
+        assert_eq!(lock(&target).fence, Some(2));
+        m.cmd(HOST, CtlCmd::Unfence(2));
+    }
+
+    #[test]
+    fn lifecycle_rejects_shared_holder_with_follower_and_remote_follower() {
+        let mut m = Mesh::settled(2);
+        for host in [HOST, B] {
+            let until = m.clock.now() + ms(500);
+            let (ack, reply) = mpsc::channel();
+            m.cmd(
+                host,
+                CtlCmd::Fence {
+                    epoch: 1,
+                    until,
+                    ack,
+                },
+            );
+            assert_eq!(reply.recv_timeout(ms(1000)), Ok((1, false)));
+            m.cmd(host, CtlCmd::Unfence(1));
+        }
     }
 
     #[test]

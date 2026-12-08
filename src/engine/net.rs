@@ -2814,6 +2814,10 @@ impl PairingFlow {
         }
     }
 
+    pub fn lifecycle_busy(&self) -> bool {
+        self.gate_open || self.outbound.is_some() || !self.inbound.is_empty()
+    }
+
     /// Tutup semua link dan jendela (`Shutdown`).
     pub fn shutdown(&mut self) {
         let now = Instant::now();

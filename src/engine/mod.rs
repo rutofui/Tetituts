@@ -515,6 +515,7 @@ fn build(
         takeover_until: None,
         roster: Vec::new(),
         snapshot: SnapshotGate::default(),
+        hook_workers: Vec::new(),
         jobs_tx,
         jobs_rx,
         last_os_poll: None,
@@ -534,6 +535,11 @@ fn build(
     };
     core.snapshot.mark();
     let engine = Engine {
+        epoch: 0,
+        fenced: false,
+        pending_fence: None,
+        deferred_monitors: false,
+        stop_reply: None,
         core,
         hooks,
         rx: ev_rx,
@@ -811,6 +817,7 @@ pub(crate) struct Core {
     /// `Roster` dari hub yang mengendalikan kita (tujuan) atau hitungan lokal (hub).
     pub roster: Vec<RosterView>,
     pub snapshot: SnapshotGate,
+    hook_workers: Vec<JoinHandle<()>>,
     pub jobs_tx: mpsc::Sender<Box<dyn Any + Send>>,
     pub jobs_rx: mpsc::Receiver<Box<dyn Any + Send>>,
     pub last_os_poll: Option<Instant>,
@@ -840,7 +847,18 @@ pub(crate) struct Core {
 }
 
 /// Aktor: state + kait + kanal masuk.
+struct PendingFence {
+    until: Instant,
+    ack: Receiver<(u64, bool)>,
+    reply: api::ReplyTx,
+}
+
 pub(crate) struct Engine {
+    epoch: u64,
+    fenced: bool,
+    pending_fence: Option<PendingFence>,
+    deferred_monitors: bool,
+    stop_reply: Option<api::ReplyTx>,
     pub core: Core,
     pub hooks: Box<dyn SharingHooks>,
     pub rx: Receiver<Ev>,
@@ -960,9 +978,13 @@ impl HookHost for HostView<'_> {
         let tx = JobTx::new(self.core.jobs_tx.clone(), self.core.ev.waker());
         // Gagal membuat thread: pekerja tidak jalan; kait menerima kehilangan hasil
         // seperti pekerja yang mati (tidak ada `on_job`).
-        let _ = std::thread::Builder::new()
+        self.core.hook_workers.retain(|h| !h.is_finished());
+        if let Ok(handle) = std::thread::Builder::new()
             .name(format!("tetituts-job-{name}"))
-            .spawn(move || job(tx));
+            .spawn(move || job(tx))
+        {
+            self.core.hook_workers.push(handle);
+        }
     }
     fn now(&self) -> Instant {
         self.core.clock.now()
@@ -1306,13 +1328,11 @@ fn min_opt(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
 }
 
 /// Tunggu `h` selesai paling lama sampai `deadline`; setelahnya dilepas (detach).
-fn join_until(h: JoinHandle<()>, deadline: Instant) {
+fn join_until(h: JoinHandle<()>, deadline: Instant) -> bool {
     while !h.is_finished() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(5));
     }
-    if h.is_finished() {
-        let _ = h.join();
-    }
+    h.is_finished() && h.join().is_ok()
 }
 
 // ------------------------------------------------------------------ loop aktor
@@ -1356,7 +1376,21 @@ impl Engine {
                 break;
             }
         }
-        self.finish();
+        // Release blocked event producers before joining them.
+        drop(std::mem::replace(&mut self.rx, mpsc::channel().1));
+        let clean = self.finish();
+        let reply = self.stop_reply.take();
+        drop(self);
+        if let Some(reply) = reply {
+            let _ = reply.send(if clean {
+                Ok(Reply::Done)
+            } else {
+                Err(engine_err(
+                    "shutdown_incomplete",
+                    "Workers have not finished shutting down. Close Tetituts manually.",
+                ))
+            });
+        }
     }
 
     /// Tenggat terdekat aktor (tanpa memanggil jam di dalam).
@@ -1382,7 +1416,10 @@ impl Engine {
                 d = min_opt(d, Some(at));
             }
         }
-        if any_live {
+        if self.pending_fence.is_some() {
+            d = min_opt(d, Some(now + Duration::from_millis(10)));
+        }
+        if !self.fenced && (any_live || self.hooks.lifecycle_busy()) {
             d = min_opt(d, Some(c.last_hook_tick.map_or(now, |t| t + HOOK_TICK)));
         }
         d
@@ -1390,7 +1427,7 @@ impl Engine {
 
     /// Peer yang boleh di-dial (terlepas dari backoff).
     fn dial_candidate(&self, e: &PeerEntry) -> bool {
-        if e.dial.hold || e.live.is_some() || e.dial.inflight {
+        if self.fenced || e.dial.hold || e.live.is_some() || e.dial.inflight {
             return false;
         }
         e.dial.forced
@@ -1418,15 +1455,129 @@ impl Engine {
     /// pernah menyentuh kait.
     fn handle_call(&mut self, call: Call) {
         let Call { cmd, reply } = call;
+        if cmd == Cmd::AcquireLifecycle {
+            self.acquire_lifecycle(reply);
+            return;
+        }
+        if let Cmd::ShutdownLifecycle(epoch) = cmd {
+            if self.fenced && self.pending_fence.is_none() && self.epoch == epoch {
+                self.core.shutting_down = true;
+                self.stop_reply = Some(reply);
+                return;
+            }
+        }
         let result = self.dispatch(cmd);
         let _ = reply.send(result);
+    }
+
+    fn lifecycle_busy(&self) -> bool {
+        let c = &self.core;
+        c.shutting_down
+            || c.focus != FocusView::Local
+            || c.incoming.is_some()
+            || !c.outgoing.is_empty()
+            || !c.shared_incoming.is_empty()
+            || c.broadcast.is_some()
+            || c.holder.is_some_and(|id| id != c.id)
+            || c.pairing.lifecycle_busy()
+            || c.peers.values().any(|p| p.pending_since.is_some())
+            || self.hooks.lifecycle_busy()
+            || !c.hook_workers.is_empty()
+    }
+
+    fn acquire_lifecycle(&mut self, reply: api::ReplyTx) {
+        // Once every producer finished, drain its final messages before testing idle.
+        self.core.hook_workers.retain(|h| !h.is_finished());
+        self.drain_jobs();
+        if self.fenced || self.lifecycle_busy() {
+            let _ = reply.send(Err(engine_err(
+                "sesi_aktif",
+                "Finish pairing, device control and file transfers before continuing.",
+            )));
+            return;
+        }
+        self.epoch += 1;
+        self.fenced = true;
+        let until = Instant::now() + Duration::from_secs(2);
+        let (ack, rx) = mpsc::channel();
+        self.ctl_cmd(CtlCmd::Fence {
+            epoch: self.epoch,
+            until,
+            ack,
+        });
+        self.pending_fence = Some(PendingFence {
+            until,
+            ack: rx,
+            reply,
+        });
+    }
+
+    fn poll_fence(&mut self) {
+        let Some(pending) = &self.pending_fence else {
+            return;
+        };
+        let result = pending.ack.try_recv();
+        let in_time = Instant::now() < pending.until;
+        if in_time && matches!(result, Err(mpsc::TryRecvError::Empty)) {
+            return;
+        }
+        let pending = self.pending_fence.take().unwrap();
+        if in_time && result == Ok((self.epoch, true)) && !self.lifecycle_busy() {
+            if pending
+                .reply
+                .send(Ok(Reply::LifecyclePermit { epoch: self.epoch }))
+            {
+                return;
+            }
+        } else {
+            let _ = pending.reply.send(Err(engine_err(
+                "sesi_aktif",
+                "Device control is busy or the engine did not confirm idle in time.",
+            )));
+        }
+        // Dropping a timed-out caller must also restore admission.
+        self.unfence();
+    }
+
+    fn unfence(&mut self) {
+        self.ctl_cmd(CtlCmd::Unfence(self.epoch));
+        self.fenced = false;
+        if std::mem::take(&mut self.deferred_monitors) {
+            self.handle_os(OsEvent::MonitorsChanged);
+        }
     }
 
     /// Satu `EngineCommand` -> satu metode `cmd_*` -> `Reply`. Pemetaan tetap
     /// (dokumen desain, tabel perintah). Kait (`SharingHooks::on_command`) dipanggil
     /// di dalam metode yang berhak (lihat [`Engine::forward_to_hooks`]).
     fn dispatch(&mut self, cmd: Cmd) -> Result<Reply, EngineError> {
+        if self.fenced
+            && !matches!(
+                cmd,
+                Cmd::ReleaseLifecycle(_)
+                    | Cmd::Shutdown
+                    | Cmd::ShutdownLifecycle(_)
+                    | Cmd::TakeOver
+                    | Cmd::Focus(api::FocusTarget::Local)
+                    | Cmd::BroadcastStop
+                    | Cmd::GetLayout
+            )
+        {
+            return Err(engine_err(
+                "sesi_aktif",
+                "Restart or installation is in progress.",
+            ));
+        }
         match cmd {
+            Cmd::ReleaseLifecycle(epoch)
+                if self.fenced && self.epoch == epoch && self.pending_fence.is_none() =>
+            {
+                self.unfence();
+                Ok(Reply::Done)
+            }
+            Cmd::ReleaseLifecycle(_) | Cmd::AcquireLifecycle | Cmd::ShutdownLifecycle(_) => Err(
+                engine_err("sesi_aktif", "Lifecycle permission is unavailable."),
+            ),
             Cmd::SetListening(on) => self.cmd_set_listening(on),
             Cmd::OpenPairing => self.cmd_open_pairing(),
             Cmd::ClosePairing => self.cmd_close_pairing(),
@@ -2644,6 +2795,12 @@ impl Engine {
     fn handle_net(&mut self, ev: NetEvent) {
         let now = self.now();
         match ev {
+            NetEvent::Incoming { .. } | NetEvent::DataConn { .. } if self.fenced => {}
+            NetEvent::Dialed { peer, .. } if self.fenced => {
+                if let Some(e) = self.core.peers.get_mut(&peer) {
+                    e.dial.inflight = false;
+                }
+            }
             NetEvent::ListenFailed { error, detail } => {
                 self.notice(
                     notice::LISTEN_FAILED,
@@ -2664,6 +2821,9 @@ impl Engine {
             } => self.on_dialed(peer, target, conn, first, remote),
             NetEvent::DialFailed { peer, errors } => self.on_dial_failed(peer, errors),
             NetEvent::DataConn { peer, offer, conn } => self.on_data_conn(peer, offer, conn),
+            NetEvent::Pair(
+                PairNetEvent::Inbound { link, .. } | PairNetEvent::Outbound { link, .. },
+            ) if self.fenced => link.close(),
             NetEvent::Pair(p) => {
                 let outs = self.core.pairing.on_net(p, now);
                 self.apply_pairing(outs);
@@ -3050,6 +3210,9 @@ impl Engine {
             return;
         }
         match what {
+            Upward::Hello(_) | Upward::Msg(_) if self.fenced => {
+                self.end_session(peer, Some(ByeReason::Shutdown), CloseWhy::Local);
+            }
             Upward::Hello(info) => self.on_hello(peer, gen, info),
             Upward::Msg(msg) => self.on_peer_msg(peer, msg),
             Upward::LeaseRequest(purpose) => self.on_lease_request(peer, gen, purpose),
@@ -3299,7 +3462,11 @@ impl Engine {
             controlling_others: self.core.ctl.handle().is_controlling(),
             shared,
         };
-        match grant_policy(&ctx) {
+        match if self.fenced {
+            Err(crate::proto::DenyReason::Busy)
+        } else {
+            grant_policy(&ctx)
+        } {
             Ok(()) if shared => self.ctl_cmd(CtlCmd::SharedGrant { peer, gen, purpose }),
             Ok(()) => self.tgt_cmd(TgtCmd::Grant {
                 peer,
@@ -3609,6 +3776,7 @@ impl Engine {
                     self.ctl_cmd(CtlCmd::SetLocked(false));
                 }
             }
+            OsEvent::MonitorsChanged if self.fenced => self.deferred_monitors = true,
             OsEvent::MonitorsChanged => {
                 let Ok(mut list) = self.core.monitors.monitors() else {
                     return;
@@ -3647,7 +3815,9 @@ impl Engine {
         self.poll_os(now);
         self.auto_probe_tailscale(now);
         let any_live = self.core.peers.values().any(|e| e.live.is_some());
-        if any_live
+        self.poll_fence();
+        if !self.fenced
+            && (any_live || self.hooks.lifecycle_busy())
             && self
                 .core
                 .last_hook_tick
@@ -3946,7 +4116,7 @@ impl Engine {
 
     /// Berhenti rapi: pairing, sesi (`Bye { Shutdown }`), jaringan, thread kendali,
     /// power guard; thread pump di-join dengan batas waktu.
-    fn finish(&mut self) {
+    fn finish(&mut self) -> bool {
         self.core.pairing.shutdown();
         self.core.gate.close();
         let live: Vec<DeviceId> = self
@@ -3961,12 +4131,13 @@ impl Engine {
             pumps.extend(self.end_session(id, Some(ByeReason::Shutdown), CloseWhy::Local));
         }
         self.core.net.shutdown();
-        self.core.ctl.shutdown();
+        let mut clean = self.core.ctl.shutdown();
         self.core.power_guard = None;
         let deadline = Instant::now() + JOIN_BUDGET;
-        for h in pumps {
-            join_until(h, deadline);
+        for h in pumps.into_iter().chain(self.core.hook_workers.drain(..)) {
+            clean &= join_until(h, deadline);
         }
+        clean
     }
 }
 
@@ -4329,6 +4500,59 @@ mod tests {
         have.pop();
         have.pop();
         assert!(!manual_full(&have, &target), "7 alamat: masih muat");
+    }
+
+    #[test]
+    fn lifecycle_fence_checks_live_actor_and_shutdown_releases_listener() {
+        let temp = crate::testkit::TempDir::new("lifecycle");
+        let cfg = EngineConfig::new(
+            "Lifecycle",
+            0,
+            "test",
+            temp.path().join("recv"),
+            temp.path().join("cache"),
+        );
+        let env = EngineEnv {
+            net: NetTuning {
+                bind: BindMode::Loopback,
+                advertise: false,
+                tailscale_auto: None,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (engine, events) = start_with(
+            cfg,
+            Identity::generate().unwrap(),
+            fake_adapters(),
+            Box::new(MemoryStore::default()),
+            env,
+        )
+        .unwrap();
+        let port = loop {
+            if let EngineEvent::State(s) = events.recv_timeout(Duration::from_secs(2)).unwrap() {
+                assert!(s.me.listening);
+                break s.me.port;
+            }
+        };
+        engine.call(Cmd::OpenPairing).unwrap();
+        assert!(engine.call(Cmd::AcquireLifecycle).is_err());
+        engine.call(Cmd::ClosePairing).unwrap();
+        let acquire = || match engine.call(Cmd::AcquireLifecycle).unwrap() {
+            Reply::LifecyclePermit { epoch } => epoch,
+            _ => panic!("expected epoch"),
+        };
+        let first = acquire();
+        assert!(engine.call(Cmd::AcquireLifecycle).is_err());
+        assert!(engine.call(Cmd::OpenPairing).is_err());
+        engine.call(Cmd::ReleaseLifecycle(first)).unwrap();
+        let second = acquire();
+        assert_ne!(first, second);
+        assert!(engine.call(Cmd::ReleaseLifecycle(first)).is_err());
+        engine
+            .call_timeout(Cmd::ShutdownLifecycle(second), Duration::from_secs(5))
+            .unwrap();
+        std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
     }
 
     /// simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer

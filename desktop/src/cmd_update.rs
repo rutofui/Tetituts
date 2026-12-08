@@ -12,6 +12,49 @@ use tauri_plugin_updater::{Updater, UpdaterExt};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use tetituts::engine::api::{AppState, FocusMode, TransferState};
 
+/// The actor owns admission. An installer error releases exactly this epoch.
+pub(crate) struct LifecyclePermit<'a> {
+    engine: &'a tetituts::engine::EngineHandle,
+    epoch: u64,
+}
+
+impl<'a> LifecyclePermit<'a> {
+    pub fn acquire(engine: &'a tetituts::engine::EngineHandle) -> Result<Self, EngineError> {
+        use tetituts::engine::api::{EngineCommand, Reply};
+        match engine.call_timeout(
+            EngineCommand::AcquireLifecycle,
+            std::time::Duration::from_secs(4),
+        )? {
+            Reply::LifecyclePermit { epoch } => Ok(Self { engine, epoch }),
+            _ => Err(unavailable(
+                "The engine did not confirm permission to restart.",
+            )),
+        }
+    }
+
+    pub fn shutdown(self) -> Result<(), EngineError> {
+        use tetituts::engine::api::{EngineCommand, Reply};
+        match self.engine.call_timeout(
+            EngineCommand::ShutdownLifecycle(self.epoch),
+            std::time::Duration::from_secs(8),
+        )? {
+            Reply::Done => Ok(()),
+            _ => Err(unavailable(
+                "The engine did not confirm a complete shutdown.",
+            )),
+        }
+    }
+}
+
+impl Drop for LifecyclePermit<'_> {
+    fn drop(&mut self) {
+        let _ = self.engine.call_timeout(
+            tetituts::engine::EngineCommand::ReleaseLifecycle(self.epoch),
+            std::time::Duration::from_secs(2),
+        );
+    }
+}
+
 #[derive(Serialize)]
 pub struct UpdateInfo {
     version: String,
@@ -47,6 +90,9 @@ fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'
     {
         return Some(UNAVAILABLE);
     }
+    if cfg!(target_os = "windows") {
+        return Some("Close Tetituts in every profile and use the Windows installer to update.");
+    }
     #[cfg(target_os = "linux")]
     {
         use tauri::utils::{config::BundleType, platform::bundle_type};
@@ -80,19 +126,6 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
         .updater_builder()
         .timeout(Duration::from_secs(20))
         .configure_client(|client| client.https_only(true));
-    #[cfg(target_os = "windows")]
-    let builder = {
-        let app = app.clone();
-        builder.on_before_exit(move || {
-            // NSIS menutup proses langsung, tanpa mengirim RunEvent::Exit.
-            // Lepaskan kendali sumber dan target, tanpa menghentikan engine bila NSIS gagal dibuka.
-            use tetituts::engine::api::{EngineCommand, FocusTarget};
-            if let Some(rt) = app.try_state::<crate::app_rt::Rt>() {
-                let _ = rt.call(EngineCommand::TakeOver);
-                let _ = rt.call(EngineCommand::Focus(FocusTarget::Local));
-            }
-        })
-    };
     builder.build().map_err(update_error)
 }
 
@@ -105,17 +138,17 @@ fn busy_reason(state: &AppState) -> Option<&'static str> {
     if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
         return Some("End the device control or broadcast session before installing updates.");
     }
+    if state.pairing.open_until.is_some() || state.peers.iter().any(|peer| peer.pending_pair) {
+        return Some("Finish pairing or close the pairing window before installing updates.");
+    }
     let transfer_pending = state.transfers.iter().any(|transfer| {
-        matches!(
+        !matches!(
             transfer.state,
-            TransferState::Offered
-                | TransferState::Accepted
-                | TransferState::Running
-                | TransferState::Verified
-                | TransferState::Conflict { .. }
+            TransferState::Done { .. } | TransferState::Failed { .. } | TransferState::Cancelled
         )
     });
-    transfer_pending.then_some("Complete file transfers before installing updates.")
+    transfer_pending
+        .then_some("Finish or cancel pending transfers in Files before installing updates.")
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -123,7 +156,10 @@ fn ensure_idle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), Engin
     let state = app
         .try_state::<crate::app_rt::Rt>()
         .and_then(|rt| rt.state());
-    if let Some(reason) = state.as_ref().and_then(busy_reason) {
+    let state = state.ok_or_else(|| {
+        unavailable("Device state is unavailable. Try again when the engine is ready.")
+    })?;
+    if let Some(reason) = busy_reason(&state) {
         return Err(EngineError::new("sesi_aktif", reason));
     }
     Ok(())
@@ -148,6 +184,26 @@ pub async fn app_update_check<R: tauri::Runtime>(
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn install_when_idle<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    install: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let rt = app
+        .try_state::<crate::app_rt::Rt>()
+        .ok_or_else(|| unavailable("Device state is unavailable."))?;
+    let permit = LifecyclePermit::acquire(&rt.engine)?;
+    let usage = app
+        .try_state::<crate::profile::PackageUse>()
+        .ok_or_else(|| unavailable("The application package reservation is unavailable."))?;
+    let reservation = usage.reserve_install().map_err(|e|
+        EngineError::new("paket_sibuk", format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {e}")))?;
+    install()?;
+    // The package has changed. Hold its reservation until process exit even if teardown times out.
+    app.manage(reservation);
+    permit.shutdown()
+}
+
 #[tauri::command]
 pub async fn app_update_install<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
@@ -163,8 +219,8 @@ pub async fn app_update_install<R: tauri::Runtime>(
                 "An update is already being installed.",
             )
         })?;
-        let updater = updater(&app)?;
         ensure_idle(&app)?;
+        let updater = updater(&app)?;
         let mut update = updater
             .check()
             .await
@@ -202,11 +258,10 @@ pub async fn app_update_install<R: tauri::Runtime>(
             )
             .await
             .map_err(update_error)?;
-        // Sesi baru bisa dimulai ketika unduhan masih berlangsung.
-        ensure_idle(&app)?;
-        emit_progress("installing", downloaded, total);
-        update.install(package).map_err(update_error)?;
-        // macOS dan Linux mengganti paket lalu meluncurkan ulang. Windows ditangani oleh NSIS.
+        install_when_idle(&app, || {
+            emit_progress("installing", downloaded, total);
+            update.install(package).map_err(update_error)
+        })?;
         app.request_restart();
         Ok(())
     }
@@ -244,6 +299,60 @@ mod tests {
     }
 
     #[test]
+    fn fake_installer_requires_both_permissions_and_rolls_back_errors() {
+        use crate::cmd_state::testkit::Harness;
+        use crate::profile::PackageUse;
+        use tetituts::engine::api::{EngineCommand as Cmd, Reply};
+
+        let h = Harness::with_reply(|cmd| match cmd {
+            Cmd::AcquireLifecycle => Ok(Reply::LifecyclePermit { epoch: 4 }),
+            _ => Ok(Reply::Done),
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let launch = || PackageUse::acquire(temp.path(), temp.path(), Duration::ZERO);
+        h.app.manage(launch().unwrap());
+        let second = launch().unwrap();
+        let app = h.app.handle();
+        assert_eq!(
+            install_when_idle(app, || panic!("other profile is running"))
+                .unwrap_err()
+                .code,
+            "paket_sibuk"
+        );
+        drop(second);
+        let result = install_when_idle(app, || {
+            assert!(launch().is_err(), "new process must wait");
+            Err(unavailable("synthetic installer failure"))
+        });
+        assert!(result.unwrap_err().message.contains("synthetic"));
+        assert_eq!(
+            h.sent(),
+            vec![
+                Cmd::AcquireLifecycle,
+                Cmd::ReleaseLifecycle(4),
+                Cmd::AcquireLifecycle,
+                Cmd::ReleaseLifecycle(4)
+            ]
+        );
+        assert!(launch().is_ok(), "failure restores shared package use");
+        install_when_idle(app, || Ok(())).unwrap();
+        assert!(launch().is_err(), "success keeps reservation through exit");
+        assert!(h.sent().contains(&Cmd::ShutdownLifecycle(4)));
+    }
+
+    #[test]
+    fn missing_runtime_blocks_install_before_updater_configuration() {
+        use tauri::test::{mock_app, MockRuntime};
+
+        let app = mock_app();
+        let result = tauri::async_runtime::block_on(app_update_install::<MockRuntime>(
+            app.handle().clone(),
+            "test".into(),
+        ));
+        assert!(result.unwrap_err().message.contains("Device state"));
+    }
+
+    #[test]
     fn installation_waits_for_device_control_and_unfinished_transfers() {
         use tetituts::engine::api::{ControlledBy, FocusState};
 
@@ -251,13 +360,18 @@ mod tests {
             serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
         state.focus = FocusState::local();
         state.controlled_by = None;
+        state.pairing.open_until = None;
         state.transfers.truncate(1);
         state.transfers[0].state = TransferState::Offered;
         assert!(busy_reason(&state).is_some());
         state.transfers[0].state = TransferState::Running;
         assert!(busy_reason(&state).is_some());
         state.transfers[0].state = TransferState::Suspended;
-        assert_eq!(busy_reason(&state), None);
+        assert!(busy_reason(&state).unwrap().contains("Files"));
+        state.transfers[0].state = TransferState::Cancelled;
+        state.pairing.open_until = Some(1);
+        assert!(busy_reason(&state).unwrap().contains("pairing"));
+        state.pairing.open_until = None;
         state.focus.mode = FocusMode::Broadcast;
         assert!(busy_reason(&state).is_some());
         state.focus = FocusState::local();

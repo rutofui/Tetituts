@@ -760,6 +760,19 @@ impl Sharing {
 }
 
 impl SharingHooks for Sharing {
+    fn lifecycle_busy(&self) -> bool {
+        use crate::engine::api::TransferState;
+        !self.files.is_empty()
+            || self.xfer.has_pending_sweep()
+            || self.xfer.views().iter().any(|v| {
+                !matches!(
+                    v.state,
+                    TransferState::Done { .. }
+                        | TransferState::Failed { .. }
+                        | TransferState::Cancelled
+                )
+            })
+    }
     fn on_message(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId, msg: &Message) {
         self.reconcile(cx);
         let mut reqs = Vec::new();

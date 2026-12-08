@@ -409,11 +409,30 @@ impl Cache {
     }
 }
 
+#[cfg(all(feature = "net", any(target_os = "macos", target_os = "linux")))]
+pub(crate) use unix::remove_recorded_stage;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn new_stage_name() -> io::Result<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random)
+        .map_err(|_| io::Error::other("could not generate a staging name"))?;
+    Ok(format!(".tetituts-s2-{:032x}", u128::from_be_bytes(random)))
+}
+
+/// Volume, file identifier, and creation time of the pinned destination and stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct StageIdentity {
+    parent: [u64; 3],
+    stage: [u64; 3],
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use unix::Receiver;
 
+#[cfg(all(windows, feature = "net"))]
+pub(crate) use win::remove_recorded_stage;
 #[cfg(windows)]
-pub use win::Receiver;
+pub use win::{move_durable, Receiver};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub use unsupported::Receiver;
@@ -446,7 +465,63 @@ mod unix {
         .union(OFlags::NOFOLLOW)
         .union(OFlags::CLOEXEC);
 
-    struct Stage {
+    fn open_destination(destination: &Path) -> io::Result<OwnedFd> {
+        if !destination.is_absolute() {
+            return Err(input("destination must be an absolute path"));
+        }
+        let mut directory = openat(CWD, "/", DIRECTORY_FLAGS, Mode::empty())?;
+        for component in destination.components().skip(1) {
+            let Component::Normal(name) = component else {
+                return Err(input("invalid destination path component"));
+            };
+            directory = openat(&directory, name, DIRECTORY_FLAGS, Mode::empty())?;
+        }
+        let metadata = fstat(&directory)?;
+        if metadata.st_uid != geteuid().as_raw() || metadata.st_mode & 0o022 != 0 {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                "destination must be user-owned and writable only by its owner",
+            ));
+        }
+
+        Ok(directory)
+    }
+
+    fn file_id(fd: &OwnedFd) -> io::Result<[u64; 3]> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = File::from(fd.try_clone()?).metadata()?;
+        let birth = meta
+            .created()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos() as u64);
+        Ok([meta.dev(), meta.ino(), birth])
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn remove_recorded_stage(
+        destination: &Path,
+        name: &str,
+        expected: super::StageIdentity,
+    ) -> io::Result<()> {
+        let destination = open_destination(destination)?;
+        let directory = openat(&destination, name, DIRECTORY_FLAGS, Mode::empty())?;
+        let mut stage = Stage {
+            destination,
+            directory,
+            name: name.to_owned(),
+            published: true,
+            cleaned: false,
+        };
+        if expected.stage[1] == 0 || expected.stage[2] == 0 || stage.identity()? != expected {
+            return Err(io::Error::other("recorded staging identity changed"));
+        }
+        stage.clean()?;
+        rustix::fs::fsync(&stage.destination)?;
+        Ok(())
+    }
+
+    pub(super) struct Stage {
         destination: OwnedFd,
         directory: OwnedFd,
         name: String,
@@ -455,29 +530,15 @@ mod unix {
     }
 
     impl Stage {
-        fn create(destination: &Path) -> io::Result<Self> {
-            if !destination.is_absolute() {
-                return Err(input("destination must be an absolute path"));
-            }
-            let mut directory = openat(CWD, "/", DIRECTORY_FLAGS, Mode::empty())?;
-            for component in destination.components().skip(1) {
-                let Component::Normal(name) = component else {
-                    return Err(input("invalid destination path component"));
-                };
-                directory = openat(&directory, name, DIRECTORY_FLAGS, Mode::empty())?;
-            }
-            let metadata = fstat(&directory)?;
-            if metadata.st_uid != geteuid().as_raw() || metadata.st_mode & 0o022 != 0 {
-                return Err(io::Error::new(
-                    ErrorKind::PermissionDenied,
-                    "destination must be user-owned and writable only by its owner",
-                ));
-            }
+        fn identity(&self) -> io::Result<super::StageIdentity> {
+            Ok(super::StageIdentity {
+                parent: file_id(&self.destination)?,
+                stage: file_id(&self.directory)?,
+            })
+        }
 
-            let mut random = [0; 16];
-            getrandom::fill(&mut random)
-                .map_err(|_| io::Error::other("could not generate a staging name"))?;
-            let name = format!(".tetituts-{:032x}", u128::from_be_bytes(random));
+        pub(super) fn create(destination: &Path, name: String) -> io::Result<Self> {
+            let directory = open_destination(destination)?;
             mkdirat(&directory, name.as_str(), Mode::RWXU)?;
             let staging = match openat(&directory, name.as_str(), DIRECTORY_FLAGS, Mode::empty()) {
                 Ok(staging) => staging,
@@ -690,6 +751,16 @@ mod unix {
             hashes: Vec<[u8; 32]>,
             byte_limit: u64,
         ) -> io::Result<Self> {
+            Self::begin_recorded(destination, manifest, hashes, byte_limit, |_, _| Ok(()))
+        }
+
+        pub(crate) fn begin_recorded(
+            destination: &Path,
+            manifest: ValidatedManifest,
+            hashes: Vec<[u8; 32]>,
+            byte_limit: u64,
+            record: impl FnOnce(&str, &dyn Fn() -> io::Result<super::StageIdentity>) -> io::Result<()>,
+        ) -> io::Result<Self> {
             if manifest.total_file_bytes() > byte_limit {
                 return Err(input("manifest exceeds the receive byte limit"));
             }
@@ -717,7 +788,8 @@ mod unix {
                     return Err(input("manifest exceeds the filesystem object limit"));
                 }
             }
-            let stage = Stage::create(destination)?;
+            let stage = Stage::create(destination, super::new_stage_name()?)?;
+            record(&stage.name, &|| stage.identity())?;
             // Parents sort before children. Create each distinct manifest spelling
             // exclusively so case/Unicode aliases supplied by the volume collide.
             for path in directories {
@@ -1058,10 +1130,6 @@ mod winpure {
         is_exists_code(code) || is_transient_code(code)
     }
 
-    pub fn staging_name(random: [u8; 16]) -> String {
-        format!(".tetituts-{:032x}", u128::from_be_bytes(random))
-    }
-
     /// Jalur manifest ('/') menjadi jalur relatif per komponen di bawah `base`.
     pub fn join_manifest(base: &Path, path: &str) -> PathBuf {
         let mut out = base.to_path_buf();
@@ -1097,8 +1165,8 @@ mod winpure {
 #[cfg(windows)]
 mod win {
     use super::winpure::{
-        is_transient_code, join_manifest, keeps_staged_code, staging_name, take_retry_delay,
-        wide_path, MOVE_RETRY_BUDGET_MS,
+        is_transient_code, join_manifest, keeps_staged_code, take_retry_delay, wide_path,
+        MOVE_RETRY_BUDGET_MS,
     };
     use super::{PublishAction, PublishOutcome, ReceivePosition, MAX_CHUNK_BYTES};
     use crate::transfer_manifest::{
@@ -1169,10 +1237,28 @@ mod win {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error),
         }
-        let wide = |p: &Path| wide_path(&p.as_os_str().encode_wide().collect::<Vec<u16>>());
-        let (from, to) = (wide(from), wide(to));
+        move_durable(from, to, false)
+    }
+
+    /// Commit a same-volume rename with Windows write-through semantics.
+    pub fn move_durable(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
+        use windows_sys::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING;
+        let flags = MOVEFILE_WRITE_THROUGH
+            | if replace {
+                MOVEFILE_REPLACE_EXISTING
+            } else {
+                0
+            };
+        let wide = |p: &Path| -> io::Result<Vec<u16>> {
+            let units: Vec<_> = p.as_os_str().encode_wide().collect();
+            if units.contains(&0) {
+                return Err(input("path contains a NUL character"));
+            }
+            Ok(wide_path(&units))
+        };
+        let (from, to) = (wide(from)?, wide(to)?);
         // SAFETY: kedua buffer berakhir NUL dan hidup selama panggilan.
-        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1188,7 +1274,9 @@ mod win {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
         let metadata = file.metadata()?;
-        if metadata.file_type().is_symlink()
+        if metadata.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
             || metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0
         {
             return Err(io::Error::new(
@@ -1207,7 +1295,10 @@ mod win {
                 Component::Prefix(_) | Component::RootDir => current.push(component),
                 Component::Normal(_) => {
                     current.push(component);
-                    if fs::symlink_metadata(&current)?.file_type().is_symlink() {
+                    if fs::symlink_metadata(&current)?.file_attributes()
+                        & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                        != 0
+                    {
                         return Err(io::Error::new(
                             ErrorKind::PermissionDenied,
                             "destination path contains a symlink or junction",
@@ -1229,7 +1320,9 @@ mod win {
         };
         match (
             metadata.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0,
-            metadata.file_type().is_symlink(),
+            metadata.file_attributes()
+                & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+                != 0,
         ) {
             (true, true) => fs::remove_dir(path),
             (true, false) => fs::remove_dir_all(path),
@@ -1237,7 +1330,71 @@ mod win {
         }
     }
 
-    struct Stage {
+    fn file_id(file: &File) -> io::Result<[u64; 3]> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: file owns the live handle, info is a writable output buffer.
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok([
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+            u64::from(info.ftCreationTime.dwHighDateTime) << 32
+                | u64::from(info.ftCreationTime.dwLowDateTime),
+        ])
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn remove_recorded_stage(
+        destination: &Path,
+        name: &str,
+        expected: super::StageIdentity,
+    ) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+            FILE_READ_ATTRIBUTES,
+        };
+        let parent = pin_directory(destination)?;
+        let path = destination.join(name);
+        let pin = OpenOptions::new()
+            .access_mode(DELETE | FILE_READ_ATTRIBUTES)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        reject_reparse_components(&path)?;
+        if expected.stage[1] == 0
+            || expected.stage[2] == 0
+            || !pin.metadata()?.is_dir()
+            || file_id(&parent)? != expected.parent
+            || file_id(&pin)? != expected.stage
+        {
+            return Err(io::Error::other("recorded staging identity changed"));
+        }
+        for entry in fs::read_dir(&path)? {
+            remove_entry(&entry?.path())?;
+        }
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        // SAFETY: pin owns the verified handle; info lives throughout the call.
+        if unsafe {
+            SetFileInformationByHandle(
+                pin.as_raw_handle(),
+                FileDispositionInfo,
+                (&info as *const FILE_DISPOSITION_INFO).cast(),
+                std::mem::size_of_val(&info) as u32,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) struct Stage {
         destination: PathBuf,
         // Penahan (tidak dibaca): menjaga tujuan/staging dari rename/hapus.
         _destination_pin: File,
@@ -1266,7 +1423,14 @@ mod win {
     }
 
     impl Stage {
-        fn create(destination: &Path) -> io::Result<Self> {
+        fn identity(&self) -> io::Result<super::StageIdentity> {
+            Ok(super::StageIdentity {
+                parent: file_id(&self._destination_pin)?,
+                stage: file_id(self.pin.as_ref().ok_or(io::ErrorKind::NotFound)?)?,
+            })
+        }
+
+        pub(super) fn create(destination: &Path, name: String) -> io::Result<Self> {
             if !destination.is_absolute() {
                 return Err(input("destination must be an absolute path"));
             }
@@ -1274,10 +1438,6 @@ mod win {
             // Setelah penahanan: komponen induk tak bisa lagi diganti.
             reject_reparse_components(destination)?;
 
-            let mut random = [0; 16];
-            getrandom::fill(&mut random)
-                .map_err(|_| io::Error::other("could not generate a staging name"))?;
-            let name = staging_name(random);
             let dir = destination.join(&name);
             fs::create_dir(&dir)?;
             let pin = match pin_directory(&dir) {
@@ -1416,6 +1576,16 @@ mod win {
             hashes: Vec<[u8; 32]>,
             byte_limit: u64,
         ) -> io::Result<Self> {
+            Self::begin_recorded(destination, manifest, hashes, byte_limit, |_, _| Ok(()))
+        }
+
+        pub(crate) fn begin_recorded(
+            destination: &Path,
+            manifest: ValidatedManifest,
+            hashes: Vec<[u8; 32]>,
+            byte_limit: u64,
+            record: impl FnOnce(&str, &dyn Fn() -> io::Result<super::StageIdentity>) -> io::Result<()>,
+        ) -> io::Result<Self> {
             if manifest.total_file_bytes() > byte_limit {
                 return Err(input("manifest exceeds the receive byte limit"));
             }
@@ -1443,7 +1613,8 @@ mod win {
                     return Err(input("manifest exceeds the filesystem object limit"));
                 }
             }
-            let stage = Stage::create(destination)?;
+            let stage = Stage::create(destination, super::new_stage_name()?)?;
+            record(&stage.name, &|| stage.identity())?;
             // Parents sort before children. `create_dir` fails when the name exists,
             // so case-insensitive aliases on the volume collide.
             for path in directories {
@@ -1765,13 +1936,6 @@ mod winpure_tests {
     }
 
     #[test]
-    fn staging_name_is_reserved_prefix_with_32_hex() {
-        let name = staging_name([0xab; 16]);
-        assert_eq!(name, format!(".tetituts-{}", "ab".repeat(16)));
-        assert!(super::validate_publish_name(&name).is_err());
-    }
-
-    #[test]
     fn manifest_path_joins_per_component() {
         let joined = join_manifest(Path::new("base"), "a/b/c.txt");
         assert_eq!(joined, Path::new("base").join("a").join("b").join("c.txt"));
@@ -1810,6 +1974,14 @@ mod winpure_tests {
     }
 }
 
+#[cfg(all(
+    feature = "net",
+    not(any(target_os = "linux", target_os = "macos", windows))
+))]
+pub(crate) fn remove_recorded_stage(_: &Path, _: &str, _: StageIdentity) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unsupported {
     use super::{PublishAction, PublishOutcome, ReceivePosition};
@@ -1822,6 +1994,16 @@ mod unsupported {
     }
 
     impl Receiver {
+        pub(crate) fn begin_recorded(
+            _: &Path,
+            _: ValidatedManifest,
+            _: Vec<[u8; 32]>,
+            _: u64,
+            _: impl FnOnce(&str, &dyn Fn() -> io::Result<super::StageIdentity>) -> io::Result<()>,
+        ) -> io::Result<Self> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+
         pub fn begin(_: &Path, _: ValidatedManifest, _: Vec<[u8; 32]>, _: u64) -> io::Result<Self> {
             Err(io::ErrorKind::Unsupported.into())
         }
@@ -1866,6 +2048,27 @@ mod unsupported {
             Err(io::ErrorKind::Unsupported.into())
         }
     }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+#[test]
+fn forced_staging_collision_preserves_existing_directory_and_contents() {
+    #[cfg(not(windows))]
+    use unix::Stage;
+    #[cfg(windows)]
+    use win::Stage;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = prepare_receive_dir(tmp.path()).unwrap();
+    let name = new_stage_name().unwrap();
+    assert!(validate_publish_name(&name).is_err());
+    let stage = root.join(&name);
+    std::fs::create_dir(&stage).unwrap();
+    std::fs::write(stage.join("sentinel"), b"original").unwrap();
+    assert_eq!(
+        Stage::create(&root, name).err().unwrap().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(std::fs::read(stage.join("sentinel")).unwrap(), b"original");
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

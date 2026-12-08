@@ -717,10 +717,62 @@ fn control_session_switch_mid_transfer_resumes_at_positive_offset() {
     assert_clean(&r.b);
 }
 
+fn assert_lifecycle_available(peer: &TestPeer) {
+    let mut permit = None;
+    assert!(poll_until(WAIT, || {
+        match peer.call(Cmd::AcquireLifecycle) {
+            Ok(Reply::LifecyclePermit { epoch }) => {
+                permit = Some(epoch);
+                true
+            }
+            Err(e) if e.code == "sesi_aktif" => false, // cleanup worker may still be finishing
+            result => panic!("unexpected lifecycle reply: {result:?}"),
+        }
+    }));
+    peer.call_ok(Cmd::ReleaseLifecycle(permit.unwrap()));
+}
+
+#[test]
+fn suspended_transfer_expiry_restores_lifecycle_permission_offline() {
+    let r = Rig::with(|name, mut o| {
+        if name == "tujuan-b" {
+            o.limits = Some(Limits {
+                suspend_retain_secs: 3,
+                ..Limits::default()
+            });
+        }
+        o
+    });
+    r.auto_accept_all();
+    r.b.call_ok(Cmd::ClosePairing);
+    let src = write_file(r.scratch.path(), "expire.bin", 4 * MIB, 19);
+    r.rb.throttle(Some(2 * MIB as u64));
+    send(&r.a, r.b.id, std::slice::from_ref(&src));
+    let inc = wait_incoming(&r.b, &[], "bytes staged", running_with_progress);
+    r.rb.refuse(true);
+    r.rb.cut();
+    wait_transfer(&r.b, inc.offer, "suspended", |t| {
+        t.state == TransferState::Suspended
+    });
+    assert_eq!(
+        r.b.call(Cmd::AcquireLifecycle).unwrap_err().code,
+        "sesi_aktif"
+    );
+    wait_transfer(
+        &r.b,
+        inc.offer,
+        "retention expired offline",
+        |t| matches!(&t.state, TransferState::Failed { why } if why == "expired"),
+    );
+    assert_clean(&r.b);
+    assert_lifecycle_available(&r.b);
+}
+
 #[test]
 fn permission_revoked_while_suspended_cleans_staging() {
     let r = Rig::new();
     r.auto_accept_all();
+    r.b.call_ok(Cmd::ClosePairing);
     let src = write_file(r.scratch.path(), "dicabut.bin", 4 * MIB, 8);
     r.rb.throttle(Some(2 * MIB as u64));
     let offer = send(&r.a, r.b.id, std::slice::from_ref(&src));
@@ -734,6 +786,10 @@ fn permission_revoked_while_suspended_cleans_staging() {
         !leftovers(r.b.dir.path()).is_empty(),
         "staging tertangguh seharusnya dipertahankan"
     );
+    assert_eq!(
+        r.b.call(Cmd::AcquireLifecycle).unwrap_err().code,
+        "sesi_aktif"
+    );
     r.b.call_ok(Cmd::SetPerms {
         peer: r.a.id,
         perms: Perms {
@@ -745,6 +801,7 @@ fn permission_revoked_while_suspended_cleans_staging() {
         is_final(&t.state) && !is_done(&t.state)
     });
     assert_clean(&r.b);
+    assert_lifecycle_available(&r.b);
 
     r.rb.refuse(false);
     r.rb.throttle(None);
@@ -1685,6 +1742,80 @@ fn relay_with_conflict_answered_after_32s_still_completes() {
     for p in [&r.a, &r.b, &r.c] {
         assert_clean(p);
     }
+}
+
+/// Hold B's verified bytes in Conflict while a second profile starts, receives,
+/// changes destination and cancels its own transfer in the same folder.
+#[test]
+fn independent_profiles_share_destination_without_touching_each_others_stages() {
+    let c_identity = Identity::generate().unwrap().credential_record().to_vec();
+    let r = Rig::with(|name, opts| {
+        if name == "tujuan-c" {
+            opts.identity(Identity::from_credential_record(&c_identity).unwrap())
+        } else {
+            opts
+        }
+    });
+    let shared = TempDir::new("shared-receive");
+    let dir = shared.path().canonicalize().unwrap();
+    let dest = tetituts::transfer_storage::prepare_receive_dir(&dir).unwrap();
+    for peer in [&r.b, &r.c] {
+        update_settings(peer, |s| s.receive_dir = dir.clone());
+    }
+    let src = write_file(r.scratch.path(), "payload.bin", 32 * 1024, 7);
+    fs::write(dest.join("payload.bin"), b"user file").unwrap();
+    let start = |peer: &TestPeer| {
+        let offer = send(&r.a, peer.id, std::slice::from_ref(&src));
+        wait_transfer(peer, offer, "await offer", offered);
+        answer(peer, offer, true);
+        wait_transfer(peer, offer, "await conflict", |t| {
+            matches!(t.state, TransferState::Conflict { .. })
+        });
+        offer
+    };
+    let b = start(&r.b);
+    let c = start(&r.c);
+    assert_eq!(leftovers(&dir).len(), 2);
+    update_settings(&r.c, |s| s.receive_dir = recv_dir(&r.c));
+    update_settings(&r.c, |s| s.receive_dir = dir.clone());
+    r.c.call_ok(Cmd::CancelTransfer { offer: c });
+    assert!(poll_until(WAIT, || leftovers(&dir).len() == 1));
+    // Start and drop a successor sharing driver for C with the same identity,
+    // cache and destination. B's transfer still owns the only live stage.
+    r.c.shutdown();
+    let cfg = tetituts::engine::api::EngineConfig::new(
+        "successor",
+        0,
+        "profile-c",
+        dir.clone(),
+        r.c.dir.path().join("cache"),
+    );
+    let id = Identity::from_credential_record(&c_identity).unwrap();
+    let mut opts = PeerOpts::new("successor");
+    let cfg_settings = Settings::secure_defaults("successor", 0, dir.clone());
+    opts.hooks = Some(Box::new(tetituts::engine::sharing::Sharing::new(
+        r.c.id,
+        &cfg,
+        &cfg_settings,
+    )));
+    let successor = TestPeer::start(opts.identity(id));
+    // Its first tick dispatches C's sealed batch.
+    let books = r.c.dir.path().join("cache/staging-ledger-v2");
+    assert!(poll_until(WAIT, || fs::read_dir(&books).unwrap().all(
+        |e| !e.unwrap().file_name().to_string_lossy().contains(".batch-")
+    )));
+    successor.shutdown();
+    r.b.call_ok(Cmd::ResolveTransfer {
+        offer: b,
+        actions: vec![(
+            "payload.bin".into(),
+            EntryAction::Rename("verified.bin".into()),
+        )],
+    });
+    wait_done(&r.b, b);
+    assert_same_file(&src, &dest.join("verified.bin"));
+    assert_eq!(fs::read(dest.join("payload.bin")).unwrap(), b"user file");
+    assert!(leftovers(&dir).is_empty());
 }
 
 /// B-3: Forget pada pengirim yang MASIH tersambung membatalkan transfer (bukan Suspended)
