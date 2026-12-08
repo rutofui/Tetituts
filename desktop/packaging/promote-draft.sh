@@ -1,0 +1,31 @@
+#!/bin/bash
+set -euo pipefail
+RELEASE_ID=$(jq -er .release_id promotion.json)
+draft=$(gh api "repos/$GH_REPO/releases/$RELEASE_ID")
+# Re-fetch asset IDs/digests directly before publication. A stale or edited draft fails closed.
+jq -en --argjson release "$draft" --slurpfile audit promotion.json '
+  $audit[0] as $a | ($a.files + {"qa.json":$a.qa_digest}) as $files |
+  $release.draft and $release.id == $a.release_id and $release.tag_name == $a.tag and
+  $release.target_commitish == $a.sha and ($release.assets | length) == ($files | length) and
+  all($release.assets[]; .state == "uploaded" and .id == $a.asset_ids[.name] and .digest == ("sha256:" + $files[.name]))'
+refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION")
+jq -e --arg tag "refs/tags/v$VERSION" --arg sha "$SHA" 'all(.[] | select(.ref == $tag); .object.sha == $sha)' <<<"$refs"
+releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100")
+highest=$(jq -r '.[][] | select(.draft == false and .prerelease == false) | .tag_name |
+  select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .[1:]' <<<"$releases" | sort -V | tail -1)
+latest=false
+if [[ "$(printf '%s\n' "$highest" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]; then latest=true; fi
+gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false -f "make_latest=$latest" |
+  jq -e --arg sha "$SHA" '.draft == false and .target_commitish == $sha'
+# Anonymous client probes the actual public channel after the transition.
+probe=$(mktemp -d)
+trap 'rm -rf "$probe"' EXIT
+while IFS=$'\t' read -r name url; do
+  curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --output "$probe/file" "$url"
+  expected=$(jq -r --arg file "$name" '(.files + {"qa.json":.qa_digest})[$file]' promotion.json)
+  test "$(sha256sum "$probe/file" | cut -d ' ' -f 1)" = "$expected"
+done < <(jq -r '.assets[] | [.name,.browser_download_url] | @tsv' <<<"$draft")
+while IFS=$'\t' read -r url name; do
+  curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error -H 'Accept: application/octet-stream' --output "$probe/update" "$url"
+  test "$(sha256sum "$probe/update" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[$name]' promotion.json)"
+done < <(jq -r '.assets[] | select(.name | endswith(".app.tar.gz")) | [.url,.name] | @tsv' <<<"$draft")

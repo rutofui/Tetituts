@@ -1,0 +1,8 @@
+{
+  "name": "tetituts-packaging",
+  "version": "1.0.0",
+  "private": true,
+  "dependencies": {
+    "@tauri-apps/cli": "2.13.0"
+  }
+}

@@ -1,0 +1,215 @@
+"""Verify GitHub run provenance and candidate bytes before changing draft visibility."""
+import base64
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import quote
+
+REPO = "rutofui/Tetituts"
+CI = {"test (macos)", "test (windows)", "desktop --features dev-hooks (macos)",
+      "desktop --features ble (macos)", "ui tests + rustfmt"}
+TARGETS = {"darwin": ("darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"),
+           "windows": ()}
+FILES = {"darwin": (".dmg", ".app.tar.gz"), "windows": ("-setup.exe",)}
+GATES = {"clean_install", "upgrade", "uninstall_reinstall", "no_hooks", "pilot_n_to_b",
+         "pilot_p_to_b", "native_signature", "relaunch", "accessibility", "bundled_claims",
+         "dependency_review"}
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def gh(*args):
+    return subprocess.check_output(["gh", *map(str, args)])
+
+
+def api(path):
+    return json.loads(gh("api", f"repos/{REPO}/{path}"))
+
+
+def digest(path):
+    result = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1024 * 1024), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def validate_inputs(sha, version):
+    require(re.fullmatch(r"[0-9a-f]{40}", sha), "Invalid candidate SHA")
+    parts = version.split(".")
+    require(len(parts) == 3 and all(re.fullmatch(r"0|[1-9][0-9]{0,4}", x)
+                                    and int(x) <= 65535 for x in parts), "Invalid Windows version")
+
+
+def run_jobs(run_id, sha, workflow, required):
+    require(re.fullmatch(r"[1-9][0-9]*", run_id), "Invalid run ID")
+    workflow_id = api("actions/workflows/" + workflow)["id"]
+    run = api("actions/runs/" + run_id)
+    require(run["workflow_id"] == workflow_id and run["repository"]["full_name"] == REPO
+            and run["head_repository"]["full_name"] == REPO and run["head_branch"] == "main"
+            and run["event"] in ("push", "workflow_dispatch", "schedule")
+            and run["head_sha"] == sha and run["status"] == "completed"
+            and run["conclusion"] == "success", "Run provenance, SHA or conclusion mismatch")
+    recent = api(f"actions/workflows/{workflow_id}/runs?branch=main&head_sha={sha}&per_page=100")
+    require(len(recent["workflow_runs"]) == recent["total_count"], "Incomplete same-SHA run list")
+    eligible = [item["id"] for item in recent["workflow_runs"] if item["event"] in ("push", "workflow_dispatch", "schedule")]
+    # A later promotion dispatch shares the production workflow, but never replaces a candidate build.
+    if workflow == "ci.yml":
+        require(eligible and max(eligible) == int(run_id), "A more recent CI run exists at this SHA")
+    attempt = run["run_attempt"]
+    data = api(f"actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
+    require(len(data["jobs"]) == data["total_count"], "Incomplete job list")
+    for name in required:
+        matches = [job for job in data["jobs"] if job["name"] == name]
+        require(len(matches) == 1 and matches[0]["conclusion"] == "success"
+                and matches[0]["head_sha"] == sha, f"Missing or unsuccessful job: {name}")
+
+
+def approval():
+    env = "desktop-production"
+    require(os.environ["GITHUB_REPOSITORY"] == REPO and os.environ["GITHUB_REF"] == "refs/heads/main"
+            and os.environ["GITHUB_REF_PROTECTED"] == "true", "Protected main required")
+    actor = os.environ["GITHUB_ACTOR"]
+    require(os.environ["GITHUB_TRIGGERING_ACTOR"] == actor and os.environ["GITHUB_RUN_ATTEMPT"] == "1",
+            "A fresh dispatch by the original actor is required")
+    perm = api("collaborators/" + quote(actor, safe="") + "/permission")
+    require(perm["permission"] == "admin", "Release dispatch requires a repository administrator")
+    rules = api("environments/" + env)["protection_rules"]
+    require(any(rule["type"] == "required_reviewers" and rule.get("prevent_self_review")
+                for rule in rules), "Independent required environment reviewer missing")
+    reviews = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
+    approved = [r for r in reviews if r["state"] == "approved" and r["user"]["login"] != actor
+                and any(e["name"] == env for e in r["environments"])]
+    require(approved, "Run lacks host-recorded independent production approval")
+    return approved[-1]["user"]["login"]
+
+
+def read_json(path):
+    return json.loads(path.read_text())
+
+
+def write_json(path, doc):
+    path.write_text(json.dumps(doc, indent=2) + "\n")
+
+
+def updater_config(target):
+    if target == "windows":
+        return {"enabled": False}
+    key = base64.b64decode(os.environ["PUBLIC_KEY"].strip(), validate=True)
+    return {"enabled": True, "key_sha256": hashlib.sha256(key).hexdigest(),
+            "endpoint": f"https://github.com/{REPO}/releases/latest/download/latest.json"}
+
+
+def native(target, directory):
+    """Called after the native verifier on the runner that produced these files."""
+    files = {}
+    for suffix in FILES[target]:
+        matches = list(directory.glob("*" + suffix))
+        require(len(matches) == 1, f"Expected one {suffix} on {target}")
+        path = matches[0]
+        item = {"sha256": digest(path)}
+        if suffix == ".app.tar.gz":
+            item["signature"] = Path(str(path) + ".sig").read_text().strip()
+        files[path.name] = item
+    write_json(directory / f"native-{target}.json", {
+        "repository": REPO, "sha": os.environ["SHA"], "version": os.environ["VERSION"],
+        "mode": "production", "run": os.environ["GITHUB_RUN_ID"], "target": target,
+        "updater": updater_config(target), "installed_exe_sha256": os.environ["VERIFIED_EXE_SHA256"],
+        "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "publisher": os.environ["VERIFIED_PUBLISHER"],
+        "native_verified": True, "files": files})
+
+
+def verify_assets(directory, release, sha, version, run_id):
+    require(release["draft"] and release["target_commitish"] == sha
+            and release["tag_name"] == "v" + version, "Wrong draft, SHA or tag")
+    names = {a["name"]: a for a in release["assets"]}
+    require(len(names) == len(release["assets"]), "Duplicate draft asset")
+    platforms, hashes = {}, {}
+    for target, suffixes in FILES.items():
+        receipt_name = f"native-{target}.json"
+        receipt = read_json(directory / receipt_name)
+        require(all(receipt[k] == v for k, v in {
+            "repository": REPO, "sha": sha, "version": version, "run": run_id,
+            "mode": "production", "target": target, "native_verified": True, "run_attempt": "1"}.items()), "Native receipt mismatch")
+        require(isinstance(receipt["publisher"], str) and receipt["publisher"].strip(), "Missing verified publisher")
+        require(re.fullmatch(r"[a-f0-9]{64}", receipt["installed_exe_sha256"]), "Missing native executable hash")
+        require(receipt["updater"] == updater_config(target), "Updater key or endpoint mismatch")
+        hashes[receipt_name] = digest(directory / receipt_name)
+        files = receipt["files"]
+        require(len(files) == len(suffixes), "Unexpected number of packages")
+        for suffix in suffixes:
+            candidates = [k for k in files if k.endswith(suffix)]
+            require(len(candidates) == 1, "Missing or ambiguous native package")
+            name = candidates[0]
+            require(re.fullmatch(r"[A-Za-z0-9_.+ -]+", name) and name in names, "Invalid asset name")
+            asset = names[name]
+            url = f"https://api.github.com/repos/{REPO}/releases/assets/{asset['id']}"
+            require(asset["url"] == url and asset["state"] == "uploaded", "Wrong asset ID or URL")
+            hashes[name] = digest(directory / name)
+            require(hashes[name] == files[name]["sha256"], "Native package SHA-256 mismatch")
+            if suffix != ".app.tar.gz":
+                continue
+            signature = files[name]["signature"]
+            sig = directory / "signature.minisig"
+            sig.write_bytes(base64.b64decode(signature, validate=True))
+            require(any(line.startswith("trusted comment: ") and line.split("\t")[-1] == "version:" + version
+                        for line in sig.read_text().splitlines()), "Missing signed version")
+            subprocess.run(["minisign", "-Vm", str(directory / name), "-p", str(directory / "updater.pub"),
+                            "-x", str(sig)], check=True)
+            for key in TARGETS[target]:
+                platforms[key] = {"url": url, "signature": signature}
+    require(set(names) - {"latest.json", "qa.json"} == set(hashes), "Unexpected or missing draft assets")
+    return {"version": version, "platforms": platforms}, hashes
+
+
+def verify_qa(qa, sha, version, run_id, hashes):
+    require(qa["sha"] == sha and qa["version"] == version and qa["candidate_run"] == run_id
+            and qa["files"] == hashes and set(qa["targets"]) == set(TARGETS), "QA receipt identity mismatch")
+    for target, results in qa["targets"].items():
+        required = GATES if target == "darwin" else GATES - {"pilot_n_to_b", "pilot_p_to_b", "relaunch"}
+        require(set(results) == required, "QA gates missing or unexpected: " + target)
+        for name, result in results.items():
+            require(result["result"] == "pass" and isinstance(result["evidence"], str)
+                    and result["evidence"].strip(), f"Missing passing QA evidence: {target}/{name}")
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    sha, version = os.environ["SHA"], os.environ["VERSION"]
+    validate_inputs(sha, version)
+    if mode == "native":
+        native(sys.argv[2], Path(sys.argv[3]))
+    elif mode == "authorize":
+        print(approval())
+        run_jobs(os.environ["CI_RUN"], sha, "ci.yml", CI)
+    else:
+        require(mode in ("manifest", "promote"), "Invalid mode")
+        directory = Path("release")
+        release = read_json(Path("draft.json")) if mode == "promote" else api("releases/" + str(int(os.environ["RELEASE_ID"])))
+        run_id = os.environ["CANDIDATE_RUN"]
+        (directory / "updater.pub").write_bytes(base64.b64decode(os.environ["PUBLIC_KEY"].strip(), validate=True))
+        manifest, hashes = verify_assets(directory, release, sha, version, run_id)
+        if mode == "manifest":
+            write_json(directory / "latest.json", manifest)
+        else:
+            reviewer = approval()
+            run_jobs(os.environ["CI_RUN"], sha, "ci.yml", CI)
+            run_jobs(run_id, sha, "desktop-production.yml", {"Build darwin", "Build windows", "Seal draft"})
+            require(read_json(directory / "latest.json") == manifest, "Updater manifest mismatch")
+            hashes["latest.json"] = digest(directory / "latest.json")
+            require(digest(directory / "qa.json") == os.environ["QA_DIGEST"], "QA digest mismatch")
+            verify_qa(read_json(directory / "qa.json"), sha, version, run_id, hashes)
+            write_json(Path("promotion.json"), {"tag": "v" + version, "sha": sha, "files": hashes,
+                       "qa_digest": os.environ["QA_DIGEST"], "reviewer": reviewer,
+                       "asset_ids": {asset["name"]: asset["id"] for asset in release["assets"]},
+                       "actor": os.environ["GITHUB_ACTOR"], "candidate_run": run_id,
+                       "ci_run": os.environ["CI_RUN"], "promotion_run": os.environ["GITHUB_RUN_ID"],
+                       "approved_at": datetime.now(timezone.utc).isoformat(), "release_id": release["id"]})

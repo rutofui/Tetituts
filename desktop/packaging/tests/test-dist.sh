@@ -12,6 +12,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 build="$here/../build-macos-app.sh"
 bin=${1:-$here/../../target/debug/tetituts-desktop}
 
+[[ "$bin" = /* ]] || bin="$PWD/$bin"
+
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 fails=0

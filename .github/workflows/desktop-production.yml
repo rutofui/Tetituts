@@ -1,0 +1,324 @@
+name: Desktop production
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [candidate, promote]
+        required: true
+      sha:
+        description: Full commit SHA of candidate B
+        required: true
+      version:
+        description: Candidate version (major.minor.patch)
+        required: true
+      ci_run:
+        description: Successful CI run ID for B
+        required: true
+      candidate_run:
+        description: Original successful candidate run ID (promotion only)
+      qa_sha256:
+        description: SHA-256 of independently reviewed qa.json on draft (promotion only)
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: desktop-production
+  cancel-in-progress: false
+
+env:
+  SHA: ${{ inputs.sha }}
+  VERSION: ${{ inputs.version }}
+  CI_RUN: ${{ inputs.ci_run }}
+  GH_REPO: rutofui/Tetituts
+  PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+  CANDIDATE_RUN: ${{ inputs.candidate_run || github.run_id }}
+  QA_DIGEST: ${{ inputs.qa_sha256 }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  authorize:
+    runs-on: ubuntu-24.04
+    environment: desktop-production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify protected dispatch, reviewer and CI provenance
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          set -eu
+          test "$GITHUB_RUN_ATTEMPT" = 1
+          python3 -B desktop/packaging/release_gate.py authorize
+          test -n "$PUBLIC_KEY"
+          if [[ "$MODE" == candidate ]]; then
+            test "$GITHUB_SHA" = "$SHA"
+            test "$CANDIDATE_RUN" = "$GITHUB_RUN_ID"
+          else
+            [[ "$CANDIDATE_RUN" =~ ^[0-9]+$ && "$QA_DIGEST" =~ ^[0-9a-f]{64}$ ]]
+          fi
+
+  reserve:
+    name: Reserve candidate version
+    needs: authorize
+    if: inputs.mode == 'candidate'
+    environment: desktop-production
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    outputs:
+      release_id: ${{ steps.reserve.outputs.release_id }}
+    steps:
+      - id: reserve
+        run: |
+          set -eu
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/v$VERSION")
+          jq -e --arg tag "refs/tags/v$VERSION" 'all(.[]; .ref != $tag)' <<<"$refs"
+          existing=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100")
+          jq -e --arg tag "v$VERSION" 'all(.[][]; .tag_name != $tag)' <<<"$existing"
+          gh release create "v$VERSION" --target "$SHA" --draft --title "Tetituts v$VERSION" --notes 'macOS universal and Windows x64 installers.'
+          id=$(gh release view "v$VERSION" --json databaseId --jq .databaseId)
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: reserve
+    environment: desktop-production
+    timeout-minutes: 100
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin
+            os: macos-latest
+            triple: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: app,dmg
+          - target: windows
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            bundles: nsis
+    env:
+      TARGET: ${{ matrix.target }}
+      TRIPLE: ${{ matrix.triple }}
+      BUNDLES: ${{ matrix.bundles }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.rust_targets }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Prepare locked CLI
+        run: npm ci --prefix desktop/packaging/cli --ignore-scripts --no-audit
+      - name: Import Windows publisher certificate
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PFX: ${{ secrets.WINDOWS_CERTIFICATE }}
+          PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+          PUBLISHER_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:PUBLISHER_THUMBPRINT -notmatch '^[0-9a-fA-F]{40}$') { throw 'Invalid signing thumbprint' }
+          $file = Join-Path $env:RUNNER_TEMP 'publisher.pfx'
+          try {
+            [IO.File]::WriteAllBytes($file, [Convert]::FromBase64String($env:PFX))
+            $password = ConvertTo-SecureString -String $env:PASSWORD -AsPlainText -Force
+            $cert = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password $password
+            if ($env:PUBLISHER_THUMBPRINT -notin $cert.Thumbprint) { throw 'Publisher mismatch' }
+          } finally { Remove-Item $file -ErrorAction SilentlyContinue }
+      - name: Build production bytes
+        working-directory: desktop
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ runner.os == 'macOS' && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ runner.os == 'macOS' && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
+          APPLE_CERTIFICATE: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE || '' }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
+          APPLE_SIGNING_IDENTITY: ${{ runner.os == 'macOS' && secrets.APPLE_SIGNING_IDENTITY || '' }}
+          APPLE_ID: ${{ runner.os == 'macOS' && secrets.APPLE_ID || '' }}
+          APPLE_PASSWORD: ${{ runner.os == 'macOS' && secrets.APPLE_PASSWORD || '' }}
+          APPLE_TEAM_ID: ${{ runner.os == 'macOS' && secrets.APPLE_TEAM_ID || '' }}
+          THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+          TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+          TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
+        run: |
+          set -eu
+          if [[ "$TARGET" == darwin ]]; then
+            : "${TAURI_SIGNING_PRIVATE_KEY:?}" "${TAURI_SIGNING_PRIVATE_KEY_PASSWORD:?}"
+            : "${APPLE_CERTIFICATE:?}" "${APPLE_CERTIFICATE_PASSWORD:?}" "${APPLE_SIGNING_IDENTITY:?}" "${APPLE_ID:?}" "${APPLE_TEAM_ID:?}" "${APPLE_PASSWORD:?}"
+          fi
+          node --input-type=module <<'JS'
+          import {writeFileSync} from 'node:fs';
+          const e = process.env;
+          const updater = e.TARGET === 'darwin';
+          const bundle = {createUpdaterArtifacts: updater};
+          if (e.TARGET === 'windows') {
+            const url = new URL(e.TIMESTAMP_URL);
+            if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) throw Error('Expected HTTPS timestamp service');
+            bundle.windows = {certificateThumbprint:e.THUMBPRINT, digestAlgorithm:'sha256', timestampUrl:e.TIMESTAMP_URL};
+          }
+          writeFileSync('tauri.release.json', JSON.stringify({version:e.VERSION, bundle, plugins:updater ? {updater:{
+            pubkey:e.PUBLIC_KEY.trim(), endpoints:[`https://github.com/${e.GH_REPO}/releases/latest/download/latest.json`]
+          }} : {}}));
+          JS
+          node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TRIPLE" --bundles "$BUNDLES" -- --locked
+          mkdir ../release
+          root="target/$TRIPLE/release/bundle"
+          if [[ "$TARGET" == darwin ]]; then
+            cp "$root"/dmg/*.dmg "$root"/macos/*.app.tar.gz{,.sig} ../release/
+          else
+            cp "$root"/nsis/*-setup.exe ../release/
+          fi
+      - name: Verify notarized macOS packages
+        if: runner.os == 'macOS'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: bash desktop/packaging/verify-candidate-macos.sh
+      - name: Verify installed Windows publisher and production binary
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PUBLISHER_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: desktop/packaging/verify-candidate-windows.ps1
+      - name: Record byte hashes and updater signatures
+        run: python3 -B desktop/packaging/release_gate.py native "$TARGET" release
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: production-${{ matrix.target }}
+          path: |
+            release/*
+            !release/*.sig
+          if-no-files-found: error
+          compression-level: 0
+
+  seal:
+    name: Seal draft
+    needs: [reserve, build]
+    runs-on: ubuntu-24.04
+    environment: desktop-production
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Assemble fixed target set and verify manifest references
+        env:
+          RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
+        run: |
+          set -eu
+          sudo apt-get update && sudo apt-get install -y minisign
+          gh run download "$GITHUB_RUN_ID" --name production-darwin --dir release
+          gh run download "$GITHUB_RUN_ID" --name production-windows --dir release
+          test "$(gh release view "v$VERSION" --json databaseId --jq .databaseId)" = "$RELEASE_ID"
+          gh release upload "v$VERSION" release/*
+          python3 -B desktop/packaging/release_gate.py manifest
+          gh release upload "v$VERSION" release/latest.json
+
+  fetch:
+    name: Read private draft
+    needs: authorize
+    if: inputs.mode == 'promote'
+    runs-on: ubuntu-24.04
+    # GitHub requires a write-capable token to read unpublished drafts.
+    permissions:
+      contents: write
+    steps:
+      - name: Download candidate, native receipts and independent QA receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download "v$VERSION" --dir release
+          id=$(gh release view "v$VERSION" --json databaseId --jq .databaseId)
+          gh api "repos/$GH_REPO/releases/$id" > draft.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: draft-snapshot
+          path: |
+            draft.json
+            release/*
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  verify:
+    name: Verify promotion
+    needs: fetch
+    runs-on: ubuntu-24.04
+    environment: desktop-production
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Bind draft receipts to original native artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          sudo apt-get update && sudo apt-get install -y minisign
+          gh run download "$GITHUB_RUN_ID" --name draft-snapshot --dir snapshot
+          mv snapshot/release release
+          mv snapshot/draft.json draft.json
+          for target in darwin windows; do
+            gh run download "$CANDIDATE_RUN" --name "production-$target" --dir "original/$target"
+            cmp "original/$target/native-$target.json" "release/native-$target.json"
+          done
+      - name: Verify exact draft bytes and passing gates
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
+        run: python3 -B desktop/packaging/release_gate.py promote
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: promotion-receipt
+          path: promotion.json
+          if-no-files-found: error
+  publish:
+    name: Publish approved bytes
+    needs: verify
+    runs-on: ubuntu-24.04
+    environment: desktop-production
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Fetch promotion receipt
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh run download "$GITHUB_RUN_ID" --name promotion-receipt --dir .
+      - name: Recheck approval and CI after the final environment wait
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
+        run: python3 -B desktop/packaging/release_gate.py authorize
+      - name: Publish verified release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash desktop/packaging/promote-draft.sh

@@ -13,6 +13,8 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: '37 3 * * 1'
   workflow_dispatch:
     inputs:
       include_linux:
@@ -49,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON(inputs.include_linux && '["macos", "windows", "linux"]' || '["macos", "windows"]') }}
+        platform: ${{ fromJSON((inputs.include_linux || github.event_name == 'schedule') && '["macos", "windows", "linux"]' || '["macos", "windows"]') }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -121,7 +123,7 @@ jobs:
 
   # Experimental Wayland backend on Ubuntu. The `wayland` feature is disabled by default.
   wayland:
-    if: inputs.include_linux
+    if: inputs.include_linux || github.event_name == 'schedule'
     name: desktop --features wayland (ubuntu)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -207,6 +209,10 @@ jobs:
         with:
           toolchain: "1.99.1"
           components: rustfmt
+      - name: Test release policies
+        run: |
+          ruby desktop/packaging/tests/test-push-policy.rb
+          python3 -B desktop/packaging/tests/test-release-gate.py
       - name: Test the UI
         run: node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
       - name: rustfmt (root and desktop)

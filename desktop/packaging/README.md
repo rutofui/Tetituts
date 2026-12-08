@@ -140,7 +140,8 @@ Run these commands in PowerShell from the repository root.
 
 ```powershell
 Set-Location desktop
-npm.cmd exec --yes --package=@tauri-apps/cli@2.13.0 --package=@tauri-apps/cli-win32-x64-msvc@2.13.0 -- tauri build --bundles nsis -- --locked
+npm.cmd ci --prefix packaging/cli --ignore-scripts --no-audit
+node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis -- --locked
 ```
 
 Find `Tetituts_<version>_x64-setup.exe` in `desktop/target/release/bundle/nsis/`. The version for both platforms comes from `desktop/Cargo.toml`. Windows installer settings are in `desktop/tauri.windows.conf.json`. The installer installs for the current user and downloads WebView2 when needed. [Tauri Windows installer options](https://v2.tauri.app/distribute/windows-installer/#webview2-installation-options).
@@ -149,26 +150,41 @@ In GitHub, open **Actions → Windows installer → Run workflow**. After the in
 
 ## Desktop releases and updates
 
-A push that changes application code or packaging on `main` triggers the **Desktop release** workflow. It builds a universal macOS DMG for Apple Silicon and Intel, an NSIS installer for Windows x64, and AppImage and `.deb` packages for Linux x64.
+A change to application or packaging code on `main` builds test packages for macOS universal, Windows x64 and Linux x64. Sign in to GitHub, open the successful run for your commit, download the ZIP under **Artifacts** and extract it. A test macOS DMG uses ad hoc signing. An extracted AppImage needs executable permission (`chmod +x Tetituts_*.AppImage`). The test packages have in-app updates disabled. [Desktop test packages](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml)
 
-If Apple credentials are incomplete, get the test packages from **Actions → Desktop release → select a run → Artifacts**. Extract the ZIP to get the installer. Test DMGs are signed ad hoc, so macOS may ask for permissions again after installing another build. Make an extracted AppImage executable with `chmod +x Tetituts_*.AppImage`. Test mode publishes Actions artifacts only. Tags, GitHub releases, and in-app updates require production mode.
+### Create a production candidate
 
-With all Apple credentials configured, the workflow publishes to GitHub Releases after verifying all packages and updater signatures. For in-app updates on Linux, keep the AppImage in a writable folder and launch it there. For `.deb` installations, download and install the new package from GitHub Releases.
+A repository administrator dispatches **Desktop production** on protected `main` in `candidate` mode with the exact main SHA, an explicit version and the CI run ID. Use a new version with three decimal components in the range 0–65535. Check the latest run attempt for all required macOS, Windows and UI jobs. If GitHub failed to allocate a runner, record the run ID and job, then rerun all CI jobs on the same SHA so the latest attempt includes the complete check set. Investigate a test failure before retrying.
 
-Tetituts checks for updates at startup. When a version is available, open **Settings → App updates** and select **Install version …**. The panel shows download progress and Tetituts restarts after installation. If a transfer, remote control, or Broadcast session is active, installation waits and can be retried after the session ends. Enable **Install updates automatically at startup** to install updates when you open Tetituts. This setting defaults to off. Updates preserve profiles, paired devices, and layouts. To switch from an older or local build, install the first release that supports updates over the existing app.
+The workflow reserves a draft before building. The candidate contains a Developer ID signed universal DMG, a signed macOS updater archive, and a timestamped Authenticode signed Windows x64 installer for manual upgrade. Windows in-app installation awaits validated installer reservation across process exit. Linux packages remain Actions artifacts. A failed or interrupted candidate keeps its draft for investigation. Make corrections in a new candidate with a fresh version. Preserve the build run and its native receipt artifacts through the pilot.
 
-Production releases serve packages and `latest.json` through GitHub Releases. The workflow uses the built-in GitHub Actions token. Configure the Tauri settings below to run the workflow. Add the Apple credentials when ready to publish production releases.
+Configure the `desktop-production` GitHub Environment to allow deployments only from protected main, require an independent reviewer, prevent self-review and restrict bypass. Protect release tags and workflow changes. The authorization check requires a host-recorded review, administrator dispatch, protected ref and successful CI at the specified SHA. If the built-in read token lacks access to environment protection rules or collaborator permissions, provision a read-only `RELEASE_AUDIT_TOKEN` for those endpoints. Keep the signing secrets exclusively in the protected environment.
 
-| Type | Name | Value |
-| --- | --- | --- |
-| Variable | `TAURI_UPDATER_PUBLIC_KEY` | Contents of the `.pub` file created by `tauri signer generate` |
-| Secret | `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Contents of the private updater key and its password |
-| Secret | `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Base64-encoded Developer ID Application `.p12` certificate, its export password, and the signing identity name |
-| Secret | `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple Developer account, app-specific password, and team ID for notarization |
+| Environment setting | Purpose |
+| --- | --- |
+| Variable `TAURI_UPDATER_PUBLIC_KEY` | Contents of the Tauri updater public key file |
+| Secrets `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | macOS updater signature |
+| Secrets `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Base64 Developer ID Application P12, export password and signing identity |
+| Secrets `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple notarization account, app-specific password and team |
+| Secrets `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Base64 code-signing PFX and export password |
+| Variables `WINDOWS_CERTIFICATE_THUMBPRINT`, `WINDOWS_TIMESTAMP_URL` | Expected signing identity and trusted HTTPS timestamp service |
 
-Back up the updater key and reuse the same updater key pair and macOS signing identity for later releases. The updater signature verifies the package and version. Windows Authenticode signing follows the separate Windows distribution process. [Tauri updater](https://v2.tauri.app/plugin/updater/) · [macOS code signing](https://v2.tauri.app/distribute/sign/macos/).
+### Qualify and promote the same bytes
 
-The major and minor release numbers come from `desktop/Cargo.toml`. The patch number is the manifest's patch plus the workflow run number. Rerunning the same workflow run uses the same version and commit. To start a new release series, update the major or minor version in the manifest and synchronize `desktop/Cargo.lock`. After adding or correcting credentials, run **Desktop release** from `main` or rerun all jobs to recheck configuration. For broader Linux testing, enable **Include experimental Linux builds** when running **CI**.
+Run clean install, profile-preserving upgrade and uninstall/reinstall checks for each target. Test macOS updates using a controlled HTTPS pilot feed with eligible clients N and P pointing to the exact archived bytes of B. Record each client version, SHA, artifact hash, endpoint, signing key ID and outcome. Attach the diagnostic binary D hash and source SHA separately when a bundled claim uses dev-hooks. Production package hashes always identify B. Keep credentials, personal identifiers and raw logs out of release assets. [Physical release gates](../../docs/gerbang/README.md)
+
+Attach a sanitized `qa.json` to the existing draft. Its top-level fields are `sha`, `version`, `candidate_run` (string), `files` and `targets`. Under `files`, map every installer, updater archive, native receipt and `latest.json` filename to its lowercase SHA-256. Under `targets.darwin` and `targets.windows`, use each applicable gate name below. Each entry contains `"result": "pass"` and `"evidence"` with a reference to the exact passing record. The release owner reviews the referenced records and the frozen target scope.
+
+| Targets | Required QA records |
+| --- | --- |
+| Both | `clean_install`, `upgrade`, `uninstall_reinstall`, `no_hooks`, `native_signature`, `accessibility`, `bundled_claims`, `dependency_review` |
+| macOS | `pilot_n_to_b`, `pilot_p_to_b`, `relaunch` |
+
+The dependency reviewer records Rust and frontend advisory triage, pinned action revisions and the integrity-locked packaging CLI against the candidate SHA. Assign any actionable advisory to a named maintainer before approval. Keep the evidence outside the frozen source commit.
+
+Dispatch `promote` with that candidate's SHA, version, original successful candidate run ID, latest successful CI run ID and SHA-256 of the reviewed QA receipt. The environment reviewer checks those input values. Promotion matches the draft bytes against the original native Actions receipts, verifies the updater signature, and checks release asset IDs and digests immediately before changing visibility. A newer stable version keeps its latest designation. Inspect the public download checks and the `promotion-receipt` run artifact after publication. A failed public download probe requires an operator to investigate the published release immediately.
+
+Keep encrypted offline backups of signing keys under release-owner control. On suspected compromise, suspend production dispatches, revoke the affected signing credentials and timestamped access tokens as applicable, and review existing releases and audit records. Distribute a replacement updater trust root through a verified manual installer or an explicitly tested transition from a still-trusted client. Recheck N→B and P→B with the replacement credentials before resuming promotion.
 
 ## macOS bundles
 

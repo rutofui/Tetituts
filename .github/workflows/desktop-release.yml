@@ -56,17 +56,14 @@ jobs:
             target: universal-apple-darwin
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             bundles: app,dmg
-            cli_native: cli-darwin-arm64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             rust_targets: x86_64-pc-windows-msvc
             bundles: nsis
-            cli_native: cli-win32-x64-msvc
           - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             rust_targets: x86_64-unknown-linux-gnu
             bundles: appimage,deb
-            cli_native: cli-linux-x64-gnu
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
@@ -112,7 +109,7 @@ jobs:
           JS
 
       - name: Install the Tauri CLI
-        run: npm install --global @tauri-apps/cli@2.13.0 @tauri-apps/${{ matrix.cli_native }}@2.13.0
+        run: npm ci --prefix desktop/packaging/cli --ignore-scripts --no-audit
 
       - name: Build test packages
         working-directory: desktop
@@ -121,13 +118,39 @@ jobs:
           BUNDLES: ${{ matrix.bundles }}
           APPIMAGE_EXTRACT_AND_RUN: '1'
           TAURI_BUNDLER_DMG_IGNORE_CI: 'true'
-        run: tauri build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
+        run: node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TARGET" --bundles "$BUNDLES" -- --locked
+
+      - name: Record test package SHA-256 hashes
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          python3 - <<'PYTHON'
+          import hashlib, json, os
+          from pathlib import Path
+          e = os.environ
+          root = Path("desktop/target") / e["TARGET"] / "release/bundle"
+          patterns = {"universal-apple-darwin": ["dmg/*.dmg"], "x86_64-pc-windows-msvc": ["nsis/*-setup.exe"],
+                      "x86_64-unknown-linux-gnu": ["appimage/*.AppImage", "deb/*.deb"]}
+          files = {}
+          for pattern in patterns[e["TARGET"]]:
+              (path,) = root.glob(pattern)
+              with path.open("rb") as payload:
+                  digest = hashlib.sha256()
+                  for chunk in iter(lambda: payload.read(1024 * 1024), b""):
+                      digest.update(chunk)
+                  files[path.name] = digest.hexdigest()
+          (root / "test-package.json").write_text(json.dumps({
+              "sha":e["GITHUB_SHA"], "target":e["TARGET"], "version":e["VERSION"], "mode":"test",
+              "updater_enabled":False, "files":files}, indent=2))
+          PYTHON
 
       - name: Upload test packages to Actions
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Tetituts-${{ needs.prepare.outputs.version }}-${{ matrix.target }}
           path: |
+            desktop/target/${{ matrix.target }}/release/bundle/test-package.json
             desktop/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
             desktop/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
             desktop/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage

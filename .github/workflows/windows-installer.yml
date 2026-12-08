@@ -21,11 +21,10 @@ jobs:
 
       - name: Build the x64 NSIS installer
         working-directory: desktop
-        run: >-
-          npm.cmd exec --yes
-          --package=@tauri-apps/cli@2.13.0
-          --package=@tauri-apps/cli-win32-x64-msvc@2.13.0
-          -- tauri build --bundles nsis -- --locked
+        run: |
+          npm.cmd ci --prefix packaging/cli --ignore-scripts --no-audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --bundles nsis -- --locked
 
       - name: Verify pages and assets in the release build
         working-directory: desktop
