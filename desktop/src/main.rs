@@ -244,7 +244,26 @@ fn main() {
     };
     let builder = register(tauri::Builder::default())
         .setup(move |app| {
-            let directory = profile.subdir(&app.path().app_config_dir()?);
+            let config_root = app.path().app_config_dir()?;
+            let package = std::env::current_exe()?;
+            #[cfg(target_os = "linux")]
+            let package = app
+                .env()
+                .appimage
+                .map(std::path::PathBuf::from)
+                .unwrap_or(package);
+            match profile::PackageUse::acquire(
+                &config_root,
+                &package,
+                std::time::Duration::from_secs(2),
+            ) {
+                Ok(usage) => app.manage(usage),
+                Err(e) => {
+                    fail_start(app.handle(), &e.to_string());
+                    return Ok(());
+                }
+            };
+            let directory = profile.subdir(&config_root);
             match profile::ProfileLock::acquire(&directory, std::time::Duration::from_secs(2)) {
                 Ok(lock) => app.manage(lock),
                 Err(e) => {

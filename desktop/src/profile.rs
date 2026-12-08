@@ -14,6 +14,7 @@
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The file stays in place. The OS releases ownership when this handle closes.
@@ -23,33 +24,121 @@ pub struct ProfileLock {
 
 impl ProfileLock {
     pub fn acquire(directory: &Path, wait: Duration) -> io::Result<Self> {
-        let mut dirs = fs::DirBuilder::new();
-        dirs.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-        dirs.create(directory)?;
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(directory.join("profile.lock"))?;
-        let deadline = Instant::now() + wait;
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(Self { _file: file }),
-                Err(std::fs::TryLockError::Error(e)) => return Err(e),
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
-                        return Err(io::Error::new(io::ErrorKind::WouldBlock,
-                            "This Tetituts profile is already open. Quit the other Tetituts instance and try again."));
-                    }
-                    std::thread::sleep(remaining.min(Duration::from_millis(50)));
+        private_directory(directory)?;
+        let file = open_lock(&directory.join("profile.lock"))?;
+        lock_exclusive(
+            &file,
+            wait,
+            "This Tetituts profile is already open. Quit the other Tetituts instance and try again.",
+        )?;
+        Ok(Self { _file: file })
+    }
+}
+
+fn private_directory(path: &Path) -> io::Result<()> {
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.create(path)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+}
+
+fn lock_exclusive(file: &File, wait: Duration, busy: &'static str) -> io::Result<()> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, busy));
                 }
+                std::thread::sleep(remaining.min(Duration::from_millis(50)));
             }
         }
     }
+}
+
+/// Running profiles hold shared usage locks. Launch and installation serialize
+/// on the gate so a shared lock can be replaced without admitting a new profile.
+pub struct PackageUse {
+    gate: PathBuf,
+    usage: Arc<File>,
+}
+
+impl PackageUse {
+    pub fn acquire(config_root: &Path, package: &Path, wait: Duration) -> io::Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let path = package.canonicalize()?;
+        // A package replacement changes file identity but preserves its path.
+        let key = format!("{:x}", Sha256::digest(path.as_os_str().as_encoded_bytes()));
+        let directory = config_root.join("package-locks").join(key);
+        private_directory(&directory)?;
+        let gate = directory.join("gate");
+        let launch = open_lock(&gate)?;
+        lock_exclusive(&launch, wait, "Tetituts is updating. Wait and try again.")?;
+        let usage = open_lock(&directory.join("usage"))?;
+        usage.try_lock_shared().map_err(io::Error::from)?;
+        Ok(Self {
+            gate,
+            usage: Arc::new(usage),
+        })
+    }
+
+    pub fn reserve_install(&self) -> io::Result<PackageInstall> {
+        let gate = open_lock(&self.gate)?;
+        lock_exclusive(&gate, Duration::ZERO, "Tetituts is updating.")?;
+        self.usage.unlock()?;
+        if let Err(error) = lock_exclusive(
+            &self.usage,
+            Duration::ZERO,
+            "Quit Tetituts in the other profiles before installing the update.",
+        ) {
+            restore_shared(&self.usage, gate)?;
+            return Err(error);
+        }
+        Ok(PackageInstall {
+            gate: Some(gate),
+            usage: Arc::clone(&self.usage),
+        })
+    }
+}
+
+pub struct PackageInstall {
+    gate: Option<File>,
+    usage: Arc<File>,
+}
+
+impl Drop for PackageInstall {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate.take() {
+            if self.usage.unlock().is_err() {
+                std::mem::forget(gate);
+            } else {
+                let _ = restore_shared(&self.usage, gate);
+            }
+        }
+    }
+}
+
+fn restore_shared(usage: &File, gate: File) -> io::Result<()> {
+    if let Err(error) = usage.try_lock_shared().map_err(io::Error::from) {
+        // If the OS cannot restore usage tracking, keep the gate closed until exit.
+        std::mem::forget(gate);
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub const DEFAULT_PORT: u16 = 24832;
@@ -218,6 +307,7 @@ mod tests {
         const CHILD_DIR: &str = "TETITUTS_TEST_PROFILE_LOCK_CHILD";
         if let Some(dir) = std::env::var_os(CHILD_DIR) {
             let dir = Path::new(&dir);
+            let _usage = PackageUse::acquire(dir, &dir.join("package"), Duration::ZERO).unwrap();
             let _held = ProfileLock::acquire(dir, Duration::ZERO).unwrap();
             fs::write(dir.join("ready"), []).unwrap();
             // The parent kills this process without running destructors.
@@ -226,6 +316,9 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let profile_dir = args(&["--profile=Uji"]).unwrap().subdir(temp.path());
+        fs::create_dir_all(&profile_dir).unwrap();
+        let package = profile_dir.join("package");
+        fs::write(&package, []).unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -246,9 +339,48 @@ mod tests {
             Err(e) if e.kind() == io::ErrorKind::WouldBlock)
         );
         let _other = ProfileLock::acquire(&temp.path().join("other"), Duration::ZERO).unwrap();
+        let usage = PackageUse::acquire(&profile_dir, &package, Duration::ZERO).unwrap();
+        assert!(matches!(
+            usage.reserve_install(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
         child.kill().unwrap();
         child.wait().unwrap();
         let _next = ProfileLock::acquire(&alias, Duration::ZERO).unwrap();
+        let _installer = usage.reserve_install().unwrap();
+    }
+
+    #[test]
+    fn package_reservation_excludes_other_profiles_and_launches() {
+        let temp = tempfile::tempdir().unwrap();
+        let package = temp.path().join("installed-app");
+        let other_package = temp.path().join("other-app");
+        fs::write(&package, []).unwrap();
+        fs::write(&other_package, []).unwrap();
+        let first = PackageUse::acquire(temp.path(), &package, Duration::ZERO).unwrap();
+        let second = PackageUse::acquire(temp.path(), &package, Duration::ZERO).unwrap();
+        let other = PackageUse::acquire(temp.path(), &other_package, Duration::ZERO).unwrap();
+        assert!(matches!(
+            first.reserve_install(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(matches!(
+            second.reserve_install(),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        let _independent = other.reserve_install().unwrap();
+        drop(second);
+        let installer = first.reserve_install().unwrap();
+        assert!(matches!(
+            PackageUse::acquire(temp.path(), &package, Duration::ZERO),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock
+        ));
+        assert!(first.reserve_install().is_err());
+        drop(installer);
+        let next = PackageUse::acquire(temp.path(), &package, Duration::ZERO).unwrap();
+        assert!(next.reserve_install().is_err());
+        drop(first);
+        assert!(next.reserve_install().is_ok());
     }
 
     #[test]
