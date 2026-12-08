@@ -300,6 +300,7 @@ const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
 const OWN_ADDRESS = "That is this computer’s own address. Enter the other computer’s address.";
 const PAIR_SENT = "Pairing request sent. If no code appears, select Allow pairing on the other computer and try again.";
 const PAIR_CLOSED = "Select Allow pairing on the other computer, then select Pair again.";
+export const PAIR_EXPIRED = "The pairing code expired. Select Allow pairing on the receiving device and compare the new code on both devices.";
 const STEPS = [
   "Open Tetituts on both computers, on the same Wi-Fi or wired network.",
   "On the computer you want to add, select Allow pairing.",
@@ -532,6 +533,7 @@ export function mount(root, ctx) {
     if (ev.ok) return setText(statusTarget, "Paired.");
     setText(statusTarget, "");
     if (ev.why === "target_window_closed") return setText(errorTarget, PAIR_CLOSED);
+    if (ev.why === "expired") return setText(errorTarget, PAIR_EXPIRED);
     // Ditolak pengguna: jaringannya baik, diagnosis hanya akan menyesatkan.
     if (ev.why === "rejected") return setText(errorTarget, "Pairing was declined.");
     setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");

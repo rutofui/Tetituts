@@ -1,4 +1,4 @@
-import { DEFAULT_PORT, lanDiscovery, localAddressList, parseManual, sortAddresses } from "./connect.js";
+import { DEFAULT_PORT, lanDiscovery, localAddressList, PAIR_EXPIRED, parseManual, sortAddresses } from "./connect.js";
 import { element } from "../lib/dom.js";
 import { formatChord } from "../lib/keyboard.js";
 import { localOs, supportFor } from "../lib/support.js";
@@ -34,7 +34,7 @@ const CLOSED = {
   closed: "Closed",
   paired: "Paired successfully",
 };
-const WHY = { rejected: "rejected", failed: "failed", expired: "time expired", attempts_exhausted: "no attempts left", closed: "the pairing window was closed",
+const WHY = { rejected: "rejected", failed: "the session ended before pairing completed", attempts_exhausted: "no attempts left", closed: "the pairing window was closed",
   target_window_closed: "select “Allow pairing” on the target device, then try again" };
 const HINT_CONTROLLER =
   "Turn on “Control other devices” in Settings to use your mouse and keyboard on another device.";
@@ -526,9 +526,8 @@ export function mount(root, ctx) {
       renderDialog();
     } else if (ev.type === "pairing_result") {
       if (dlg?.attempt === ev.attempt) closeDialog();
-      const t = ev.ok ? "Pairing succeeded" : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`;
-      if (ev.ok) say(t);
-      else sayError(t, { panel: "devices" });
+      if (ev.ok) say("Pairing succeeded");
+      else sayError(ev.why === "expired" ? PAIR_EXPIRED : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`, { panel: "devices" });
     }
   }
 
