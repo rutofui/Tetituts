@@ -312,12 +312,12 @@ pub fn dev_fixtures() -> Result<Value, EngineError> {
 use std::fs::File;
 use std::io;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tetituts::engine::api::{AppState, EngineConfig, FocusMode};
 use tetituts::lease::{Control, Input};
-use tetituts::ports::{Adapters, Captured, InputSink, SinkCaps, SourceCaps};
+use tetituts::ports::{Adapters, InputSink, SinkCaps, SourceCaps};
 use tetituts::proto::MonitorInfo;
-use tetituts::testkit::{MemoryClipboard, RecordingSink, ScriptedSource};
+use tetituts::testkit::{MemoryClipboard, RecordingSink, ScriptedSource, SourceHandle};
 
 /// `RecordingSink` yang juga menulis JSONL (`seq`, `kind`, `t_ns`; `code` bila DETAIL).
 /// Tidak pernah menulis isi clipboard atau teks.
@@ -380,7 +380,8 @@ impl InputSink for Recorder {
 
 /// Satu event per baris: `down|up key|button <kode>`, `motion <dx> <dy>`, `scroll <dx> <dy>`;
 /// `#` komentar.
-pub fn parse_script(text: &str) -> Result<Vec<Input>, String> {
+fn parse_script(text: &str) -> Result<Vec<(Duration, Input)>, String> {
+    let mut offset = Duration::ZERO;
     let mut events = Vec::new();
     for (n, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -390,30 +391,41 @@ pub fn parse_script(text: &str) -> Result<Vec<Input>, String> {
         let bad = || format!("Script line {}: unrecognized format", n + 1);
         let words: Vec<&str> = line.split_whitespace().collect();
         let num = |s: &str| s.parse::<i32>().map_err(|_| bad());
-        events.push(match words[..] {
-            [edge @ ("down" | "up"), dev @ ("key" | "button"), code] => {
-                let code = code.parse::<u16>().map_err(|_| bad())?;
-                let control = if dev == "key" {
-                    Control::Key(code)
-                } else {
-                    Control::Button(code)
-                };
-                if edge == "down" {
-                    Input::Down(control)
-                } else {
-                    Input::Up(control)
+        if let ["wait-us", micros] = words[..] {
+            let delay = Duration::from_micros(micros.parse().map_err(|_| bad())?);
+            offset = offset
+                .checked_add(delay)
+                .filter(|d| *d <= Duration::from_secs(3600))
+                .ok_or_else(bad)?;
+            continue;
+        }
+        events.push((
+            offset,
+            match words[..] {
+                [edge @ ("down" | "up"), dev @ ("key" | "button"), code] => {
+                    let code = code.parse::<u16>().map_err(|_| bad())?;
+                    let control = if dev == "key" {
+                        Control::Key(code)
+                    } else {
+                        Control::Button(code)
+                    };
+                    if edge == "down" {
+                        Input::Down(control)
+                    } else {
+                        Input::Up(control)
+                    }
                 }
-            }
-            ["motion", dx, dy] => Input::Motion {
-                dx: num(dx)?,
-                dy: num(dy)?,
+                ["motion", dx, dy] => Input::Motion {
+                    dx: num(dx)?,
+                    dy: num(dy)?,
+                },
+                ["scroll", dx, dy] => Input::Scroll {
+                    dx: num(dx)?,
+                    dy: num(dy)?,
+                },
+                _ => return Err(bad()),
             },
-            ["scroll", dx, dy] => Input::Scroll {
-                dx: num(dx)?,
-                dy: num(dy)?,
-            },
-            _ => return Err(bad()),
-        });
+        ));
     }
     Ok(events)
 }
@@ -476,18 +488,78 @@ pub fn install(
     );
     adapters.source = Box::new(source);
     cfg.controller = true;
-    let mut played = false;
+    let mut report = hooks
+        .latency_log
+        .as_ref()
+        .map(|path| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(".playback.json");
+            File::create(name).map_err(|e| format!("Playback report: {:?}", e.kind()))
+        })
+        .transpose()?;
+    let mut pending = Some(script);
     Ok(Some(Box::new(move |state: &AppState| {
-        if !played && state.focus.mode == FocusMode::Remote {
-            played = true;
-            for input in &script {
-                handle.emit(Captured::Input {
-                    input: *input,
-                    at: Instant::now(),
-                });
+        if state.focus.mode == FocusMode::Remote {
+            if let Some(epoch) = handle.playback_epoch() {
+                if let Some(script) = pending.take() {
+                    let handle = handle.clone();
+                    let report = report.take();
+                    std::thread::spawn(move || {
+                        let metrics = playback(&script, &handle, epoch);
+                        if let Some(report) = report {
+                            if let Err(err) = serde_json::to_writer(report, &metrics) {
+                                eprintln!("Playback report: {}", err);
+                            }
+                        }
+                    });
+                }
             }
         }
     })))
+}
+
+fn playback(script: &[(Duration, Input)], handle: &SourceHandle, epoch: Instant) -> Value {
+    let start_ns = tetituts::engine::control::host_monotonic_ns();
+    let start = Instant::now();
+    let mut admitted = 0;
+    let mut max_late = Duration::ZERO;
+    let mut status = "complete";
+    'events: for &(offset, input) in script {
+        let due = start + offset;
+        loop {
+            if handle.playback_epoch() != Some(epoch) {
+                status = "cancelled";
+                break 'events;
+            }
+            let now = Instant::now();
+            if now < due {
+                std::thread::sleep((due - now).min(Duration::from_millis(5)));
+                continue;
+            }
+            if now - due > Duration::from_secs(1) {
+                status = "deadline";
+                break 'events;
+            }
+            match handle.try_playback(epoch, input) {
+                Ok(()) => {
+                    admitted += 1;
+                    max_late = max_late.max(due.elapsed());
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Err(_) => {
+                    status = "cancelled";
+                    break 'events;
+                }
+            }
+        }
+    }
+    json!({"status": status, "scheduled": script.len(), "admitted": admitted,
+        "start_mono_ns": start_ns, "end_mono_ns": tetituts::engine::control::host_monotonic_ns(),
+        "paced_intervals": script.windows(2).filter(|w| w[0].0 < w[1].0).count(),
+        "backlog": handle.backlog(), "jitter_max_ns": max_late.as_nanos() as u64})
 }
 
 #[cfg(test)]
@@ -624,11 +696,13 @@ mod tests {
 
     #[test]
     fn script_parser_reads_all_event_kinds_and_rejects_junk() {
-        let text = "# komentar\ndown key 4\nup button 1  # akhir\nmotion 3 -2\nscroll 0 120\n";
+        let text = "# komentar\ndown key 4\nwait-us 1500\nup button 1  # akhir\nmotion 3 -2\nscroll 0 120\n";
         let events = parse_script(text).unwrap();
         assert_eq!(events.len(), 4);
-        assert!(matches!(events[0], Input::Down(Control::Key(4))));
-        assert!(matches!(events[2], Input::Motion { dx: 3, dy: -2 }));
+        assert_eq!(events[1].0, Duration::from_micros(1500));
+        assert!(parse_script("wait-us 3600000001").is_err());
+        assert!(matches!(events[0].1, Input::Down(Control::Key(4))));
+        assert!(matches!(events[2].1, Input::Motion { dx: 3, dy: -2 }));
         assert!(parse_script("press key 4").unwrap_err().contains("line 1"));
         assert!(parse_script("down key 99999").is_err());
     }
@@ -704,24 +778,86 @@ mod tests {
 
     #[test]
     fn script_source_makes_controller_and_plays_once_on_remote_focus() {
+        use std::sync::mpsc::sync_channel;
+        use tetituts::ports::{CaptureMode, Captured};
+
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("s.txt");
-        std::fs::write(&script, "motion 1 1\n").unwrap();
+        let latency = dir.path().join("a.lat");
+        std::fs::write(&script, "motion 1 1\nwait-us 5000\nmotion -1 -1\n").unwrap();
         let hooks = parse(&[
             ("TETITUTS_SOURCE", "script"),
             ("TETITUTS_SCRIPT_PATH", script.to_str().unwrap()),
+            ("TETITUTS_LATENCY_LOG", latency.to_str().unwrap()),
         ])
         .unwrap();
         let mut adapters = testkit_adapters();
         let mut cfg = cfg();
-        let hook = install(&hooks, &mut adapters, &mut cfg).unwrap();
-        assert!(hook.is_some() && cfg.controller);
+        let mut hook = install(&hooks, &mut adapters, &mut cfg).unwrap().unwrap();
+        assert!(cfg.controller);
+        let (tx, rx) = sync_channel(4);
+        let ctl = adapters.source.start(tx).unwrap();
+        let mut state: AppState = serde_json::from_str(FIXTURES[0].1).unwrap();
+        state.focus.mode = FocusMode::Local;
+        hook(&state);
+        assert!(rx.try_recv().is_err());
+        ctl.set_mode(CaptureMode::Suppress).unwrap();
+        state.focus.mode = FocusMode::Remote;
+        hook(&state);
+        hook(&state);
+        for dx in [1, -1] {
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                Captured::Input { input: Input::Motion { dx: x, .. }, .. } if x == dx));
+        }
+        let report_path = dir.path().join("a.lat.playback.json");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let report: Value = loop {
+            if let Ok(report) = serde_json::from_slice(&std::fs::read(&report_path).unwrap()) {
+                break report;
+            }
+            assert!(Instant::now() < deadline, "missing playback report");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        assert_eq!(report["scheduled"], 2);
+        assert_eq!(report["admitted"], 2);
+        assert_eq!(report["paced_intervals"], 1);
+        assert_eq!(report["backlog"], 0);
+        assert!(rx.try_recv().is_err());
         let bad = parse(&[
             ("TETITUTS_SOURCE", "script"),
             ("TETITUTS_SCRIPT_PATH", "/tidak/ada"),
         ])
         .unwrap();
         assert!(install(&bad, &mut testkit_adapters(), &mut cfg).is_err());
+    }
+
+    #[test]
+    fn playback_bounds_saturation_and_cancels_after_regrant() {
+        use std::sync::mpsc::sync_channel;
+        use tetituts::ports::{CaptureMode, InputSource};
+
+        let mut source = ScriptedSource::observing();
+        let handle = source.handle();
+        let (tx, rx) = sync_channel(1);
+        let control = source.start(tx).unwrap();
+        control.set_mode(CaptureMode::Suppress).unwrap();
+        let epoch = handle.playback_epoch().unwrap();
+        let input = Input::Motion { dx: 1, dy: 1 };
+        let script = vec![(Duration::ZERO, input); 2];
+        let report = playback(&script, &handle, epoch);
+        assert_eq!(report["status"], "deadline");
+        assert_eq!(report["admitted"], 1);
+        assert_eq!(report["backlog"], 0);
+        assert!(rx.try_recv().is_ok());
+        control.release(None, None).unwrap();
+        control.set_mode(CaptureMode::Suppress).unwrap();
+        let report = playback(&script, &handle, epoch);
+        assert_eq!(report["status"], "cancelled");
+        assert_eq!(report["admitted"], 0);
+        assert!(rx.try_recv().is_err());
+        let report = playback(&script[..1], &handle, handle.playback_epoch().unwrap());
+        assert_eq!(report["status"], "complete");
+        assert_eq!(report["admitted"], 1);
     }
 
     #[test]

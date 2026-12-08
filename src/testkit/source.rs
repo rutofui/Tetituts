@@ -204,6 +204,7 @@ impl InputSource for ScriptedSource {
         let mut s = lock(&self.shared);
         s.starts += 1;
         s.stopped = false;
+        s.suppress_started_at = None;
         s.chords.clear();
         s.tx = Some(events);
         let script = std::mem::take(&mut s.script);
@@ -337,6 +338,35 @@ impl CaptureControl for Control {
 }
 
 impl SourceHandle {
+    /// Identify the current suppression interval, including a regrant to the same peer.
+    #[cfg(feature = "dev-hooks")]
+    pub fn playback_epoch(&self) -> Option<Instant> {
+        let s = lock(&self.shared);
+        if s.stopped || s.modes.last() != Some(&CaptureMode::Suppress) {
+            return None;
+        }
+        s.suppress_started_at
+    }
+
+    /// Admit directly into the bounded source channel while the same suppression
+    /// interval is active. Never leave a pending event for a subsequent lease.
+    #[cfg(feature = "dev-hooks")]
+    pub fn try_playback(&self, epoch: Instant, input: Input) -> io::Result<()> {
+        let s = lock(&self.shared);
+        if s.suppress_started_at != Some(epoch) || s.modes.last() != Some(&CaptureMode::Suppress) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let tx = s.tx.as_ref().ok_or(io::ErrorKind::BrokenPipe)?;
+        tx.try_send(Captured::Input {
+            input,
+            at: Instant::now(),
+        })
+        .map_err(|err| match err {
+            TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+            TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+        })
+    }
+
     /// Kirim ulang peristiwa yang tertahan karena kanal penuh; jumlah terkirim.
     pub fn pump(&self) -> usize {
         lock(&self.shared).flush()
