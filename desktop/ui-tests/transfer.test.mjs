@@ -317,6 +317,34 @@ test("zona drop di tujuan memakai roster; ditolak bila files_receive mati", asyn
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: MAC, paths: ["/tmp/a"] }]);
 });
 
+test("two file-only peers can send directly without a controller or roster", async () => {
+  const m = await open((s) => {
+    s.me.controller = false;
+    s.roster = [];
+    s.peers[0].my_perms.control = false;
+    s.peers[0].their_perms.control = false;
+  });
+  const zone = () => m.root.querySelector(`[data-zone="${PC}"]`);
+  one(zone(), /^Select$/).click();
+  await m.drops[0](["/tmp/direct.txt"]);
+  one(m.root, /^Send files to Office PC$/).click();
+  await tick();
+  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args),
+    [{ peer: PC, paths: ["/tmp/direct.txt"] }]);
+
+  const next = structuredClone(m.s);
+  next.peers[0].their_perms.files_receive = false;
+  next.roster = [{ id: PC, name: "Office PC", files_receive: true, receive_label: "old" }];
+  m.panel.update(next);
+  assert.equal(m.root.querySelectorAll(`[data-zone="${PC}"]`).length, 1);
+  assert.match(txt(zone()), /not accepting files/);
+  assert.ok(one(zone(), /^(Select|Selected)$/).hasAttribute("disabled"));
+  next.peers[0].their_perms.files_receive = true;
+  next.peers[0].caps = [];
+  m.panel.update(structuredClone(next));
+  assert.ok(one(zone(), /^(Select|Selected)$/).hasAttribute("disabled"));
+});
+
 // tujuan terpilih hilang -> tidak pernah jatuh ke zona lain; minta pilih ulang.
 test("tujuan terpilih hilang: drop tidak dikirim ke perangkat lain", async () => {
   const m = await open((s) => { const c = structuredClone(s.peers[0]); c.id = X; c.name = "Laptop X"; s.peers.push(c); });
