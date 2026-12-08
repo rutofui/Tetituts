@@ -173,7 +173,7 @@ fn valid_gate_date(date: &str) -> bool {
         return false;
     }
     let year: u32 = date[..4].parse().unwrap();
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     let days = match &date[5..7] {
         "04" | "06" | "09" | "11" => 30,
         "02" => {

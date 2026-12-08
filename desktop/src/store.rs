@@ -351,7 +351,7 @@ mod tests {
             .unwrap()
             .load()
             .unwrap();
-        assert_eq!(recovered.settings.unwrap().controller, false);
+        assert!(!recovered.settings.unwrap().controller);
         assert!(!s.path(PEERS).exists());
         assert!(!s.path(PAIRING_UNDO).exists());
         let mut updated = Settings::secure_defaults("new", 24833, "/tmp/r".into());
