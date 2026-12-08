@@ -13,6 +13,8 @@ param(
 
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows) { throw 'The handoff probe requires PowerShell on Windows.' }
+$self = [Diagnostics.Process]::GetCurrentProcess()
+$hostImage = $self.MainModule.FileName
 if ($InstallerPath -or $Scenario -eq 'nsis') {
     if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
         throw 'The real NSIS case requires a disposable GitHub-hosted Windows runner.'
@@ -26,6 +28,8 @@ if ($InstallerPath) {
     $env:TETITUTS_NSIS_PROBE_PATH = (Get-Item -LiteralPath $InstallerPath).FullName
     $env:TETITUTS_NSIS_PROBE_SHA = $VerifiedInstallerSha
     $env:TETITUTS_NSIS_PROBE_APP_SHA = $ExpectedAppSha
+    $defaultApp = Join-Path $env:LOCALAPPDATA 'Tetituts/tetituts-desktop.exe'
+    if (Test-Path -LiteralPath $defaultApp) { throw "Reference NSIS installation was not removed: $defaultApp" }
 }
 
 function Path-For([string]$Name) { Join-Path $CasePath $Name }
@@ -33,15 +37,24 @@ function Mark([string]$Name) { [IO.File]::WriteAllText((Path-For $Name), '') }
 function Await-Mark([string]$Name) {
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     while (-not (Test-Path -LiteralPath (Path-For $Name))) {
-        if ($deadline.Elapsed.TotalSeconds -ge 12) { throw "Missing checkpoint: $Name" }
+        if ($deadline.Elapsed.TotalSeconds -ge 12) {
+            Report-KeeperFailure
+            throw "Missing checkpoint: $Name"
+        }
         Start-Sleep -Milliseconds 25
+    }
+}
+function Report-KeeperFailure {
+    $path = Path-For 'keeper-failure.txt'
+    if (Test-Path -LiteralPath $path) {
+        Write-Warning (Get-Content -Raw -LiteralPath $path)
     }
 }
 function Open-PackageFile([string]$Name, [IO.FileShare]$Share = [IO.FileShare]::None) {
     [IO.File]::Open((Path-For $Name), 'OpenOrCreate', 'ReadWrite', $Share)
 }
 function Start-Role([string]$NextRole, [string]$Mode = $Scenario) {
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $PSHOME 'pwsh.exe'))
+    $start = [Diagnostics.ProcessStartInfo]::new($hostImage)
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     foreach ($arg in @('-NoProfile', '-NonInteractive', '-File', $PSCommandPath,
@@ -64,15 +77,15 @@ function Write-State([string]$Name, [hashtable]$State) {
     } finally { $file.Dispose() }
     [IO.File]::Move("$path.tmp", $path, $true)
 }
-function Process-Identity($Child) {
-    @{ process_id = $Child.Id; started = "$($Child.StartTime.ToFileTimeUtc())"; image = $Child.MainModule.FileName }
+function Process-Identity($Child, [string]$Image) {
+    @{ process_id = $Child.Id; started = "$($Child.StartTime.ToFileTimeUtc())"; image = $Image }
 }
 function Resolve-Identity([string]$Name) {
     $identity = Get-Content -LiteralPath (Path-For $Name) -Raw | ConvertFrom-Json
     $child = [Diagnostics.Process]::GetProcessById($identity.process_id)
     # Pin the process object before it exits. A later PID lookup cannot recover its exit code.
     [void]$child.SafeHandle
-    $actual = Process-Identity $child
+    $actual = Process-Identity $child $child.MainModule.FileName
     if ($actual.started -ne $identity.started -or $actual.image -ne $identity.image) {
         throw "Process identity changed: $Name (start $($identity.started) vs $($actual.started); image $($identity.image) vs $($actual.image))"
     }
@@ -128,8 +141,7 @@ switch ($Role) {
     'keeper' {
         $handoff = Open-PackageFile 'handoff'
         try {
-            $self = [Diagnostics.Process]::GetCurrentProcess()
-            Write-State 'keeper.json' (Process-Identity $self)
+            Write-State 'keeper.json' (Process-Identity $self $hostImage)
             Write-State 'reservation.json' @{ phase = 'preparing' }
             if ($Scenario -eq 'refusal') {
                 try {
@@ -156,7 +168,8 @@ switch ($Role) {
                     $installer = [Diagnostics.Process]::Start($start)
                     try {
                         [void]$installer.SafeHandle
-                        $identity = Process-Identity $installer
+                        # The pinned launch path remains known even if NSIS exits immediately.
+                        $identity = Process-Identity $installer $path
                         $identity.phase = 'installing'
                         Write-State 'reservation.json' $identity
                         Mark 'installer-observed'
@@ -170,13 +183,17 @@ switch ($Role) {
                         $installer.Dispose()
                     }
                     $appPath = Path-For 'installed/tetituts-desktop.exe'
-                    Assert-Equal $env:TETITUTS_NSIS_PROBE_APP_SHA (Get-FileHash -LiteralPath $appPath).Hash 'Installed executable mismatch'
+                    if (-not (Test-Path -LiteralPath $appPath)) {
+                        $defaultApp = Join-Path $env:LOCALAPPDATA 'Tetituts/tetituts-desktop.exe'
+                        throw "Missing installed executable at $appPath (default path exists: $(Test-Path -LiteralPath $defaultApp))"
+                    }
+                    Assert-Equal $env:TETITUTS_NSIS_PROBE_APP_SHA (Get-FileHash -LiteralPath $appPath).Hash "Installed executable mismatch at $appPath"
                     Remove-Item -LiteralPath (Path-For 'reservation.json')
                 } finally { $pin.Dispose() }
                 exit 0
             }
             $installer = Start-Role 'installer'
-            $identity = Process-Identity $installer
+            $identity = Process-Identity $installer $hostImage
             $identity.phase = 'installing'
             Write-State 'reservation.json' $identity
             Mark 'installer-observed'
@@ -186,10 +203,15 @@ switch ($Role) {
             } elseif ($code -eq 42 -and (Get-Content -Raw -LiteralPath (Path-For 'package.txt')) -eq 'original') {
                 Remove-Item -LiteralPath (Path-For 'reservation.json')
             } else { throw "Installer exit $code left an unverified package." }
+        } catch {
+            $details = "$($_.Exception.GetType().FullName): $($_.Exception.Message)`n$($_.ScriptStackTrace)"
+            [IO.File]::WriteAllText((Path-For 'keeper-failure.txt'), $details)
+            throw
         } finally { $handoff.Dispose() }
         exit 0
     }
     'installer' {
+        Mark 'installer-started'
         Await-Mark 'finish-installer'
         if ($Scenario -eq 'cancel') { exit 42 }
         [IO.File]::WriteAllText((Path-For 'package.txt'), 'updated')
@@ -245,6 +267,7 @@ try {
         Assert-Equal $false (Can-StartProfile) 'Launch admitted before installer creation'
         Mark 'launch-installer'
         Await-Mark 'installer-observed'
+        Await-Mark 'installer-started'
         $installer = Own-Child (Resolve-Identity 'reservation.json')
         Assert-Equal $false (Can-StartProfile) 'Launch admitted during active installation'
         if ($mode -eq 'crash') {
@@ -256,7 +279,9 @@ try {
             Assert-Equal $false (Can-StartProfile) 'A dead installer PID cleared an unverified reservation'
         } else {
             Mark 'finish-installer'
-            Assert-Equal 0 (Wait-Child $keeper) 'Keeper failed to validate installer result'
+            $keeperExit = Wait-Child $keeper
+            if ($keeperExit -ne 0) { Report-KeeperFailure }
+            Assert-Equal 0 $keeperExit 'Keeper failed to validate installer result'
             Assert-Equal $true (Can-StartProfile) 'Completed installation kept admission closed'
             $content = if ($mode -eq 'success') { 'updated' } else { 'original' }
             Assert-Equal $content (Get-Content -Raw -LiteralPath (Path-For 'package.txt')) 'Package contents do not match installer outcome'
@@ -266,6 +291,7 @@ try {
 
     if ($InstallerPath) {
         New-Case 'real-nsis'
+        [void][IO.Directory]::CreateDirectory((Path-For 'installed'))
         $a = Own-Child (Start-Role 'owner' 'nsis')
         Assert-Equal 0 (Wait-Child $a) 'Owner did not hand off before NSIS'
         $keeper = Own-Child (Resolve-Identity 'keeper.json')
@@ -274,11 +300,15 @@ try {
         Await-Mark 'installer-observed'
         Assert-Equal $false (Can-StartProfile) 'Launch admitted before real NSIS was reconciled'
         Mark 'installer-admission-checked'
-        Assert-Equal 0 (Wait-Child $keeper 135000) 'Keeper failed to validate real NSIS result'
+        $keeperExit = Wait-Child $keeper 135000
+        if ($keeperExit -ne 0) { Report-KeeperFailure }
+        Assert-Equal 0 $keeperExit 'Keeper failed to validate real NSIS result'
         Assert-Equal $true (Can-StartProfile) 'Verified NSIS completion kept admission closed'
+        $appPath = Path-For 'installed/tetituts-desktop.exe'
+        Write-Output "Handoff NSIS installed executable SHA-256 $((Get-FileHash -LiteralPath $appPath -Algorithm SHA256).Hash) ($appPath)"
         $uninstaller = Start-Process -FilePath (Path-For 'installed/uninstall.exe') -ArgumentList '/S' -Wait -PassThru
         Assert-Equal 0 $uninstaller.ExitCode 'Fixture uninstaller failed'
-        Assert-Equal $false (Test-Path -LiteralPath (Path-For 'installed/tetituts-desktop.exe')) 'Fixture uninstall left an executable'
+        Assert-Equal $false (Test-Path -LiteralPath $appPath) 'Fixture uninstall left an executable'
         Write-Output 'PASS real NSIS supervised after owner exit and installed executable SHA-256 verified'
     }
 } finally {

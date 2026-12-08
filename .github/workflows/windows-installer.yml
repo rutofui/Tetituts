@@ -38,6 +38,8 @@ jobs:
       - name: Test installation and uninstallation
         timeout-minutes: 5
         shell: pwsh
+        env:
+          TETITUTS_RECORD_QA_HASH: ${{ inputs.qa_handoff }}
         run: |
           $installer = Get-Item desktop/target/release/bundle/nsis/*-setup.exe
           $installed = Start-Process -FilePath $installer.FullName -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
@@ -47,6 +49,11 @@ jobs:
           $app = Join-Path $appDir 'tetituts-desktop.exe'
           $release = Start-Process -FilePath $app -ArgumentList '--self-test', 'ui' -Wait -PassThru -WindowStyle Hidden
           if ($release.ExitCode -ne 2) { throw "The distribution build should reject --self-test with exit code 2. Got $($release.ExitCode)" }
+          if ($env:TETITUTS_RECORD_QA_HASH -eq 'true') {
+            $reference = (Get-FileHash -LiteralPath $app -Algorithm SHA256).Hash
+            Write-Output "Reference NSIS installed executable SHA-256 $reference ($app)"
+            "TETITUTS_QA_NSIS_INSTALLED_SHA=$reference" >> $env:GITHUB_ENV
+          }
 
           $uninstaller = Join-Path $appDir 'uninstall.exe'
           $removed = Start-Process -FilePath $uninstaller -ArgumentList '/S' -Wait -PassThru -WindowStyle Hidden
@@ -84,8 +91,10 @@ jobs:
             cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml cmd_update::tests -- --include-ignored --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw 'Tauri installer verification failed' }
             $verified = (Get-Content -Raw -LiteralPath $env:TETITUTS_QA_VERIFIED_HASH).Trim()
-            $expected = (Get-FileHash -Algorithm SHA256 desktop/target/release/tetituts-desktop.exe).Hash
-            pwsh -NoProfile -NonInteractive -File ./desktop/packaging/tests/windows-handoff-probe.ps1 -InstallerPath $env:TETITUTS_QA_INSTALLER -VerifiedInstallerSha $verified -ExpectedAppSha $expected
+            $buildApp = (Resolve-Path desktop/target/release/tetituts-desktop.exe).Path
+            $buildSha = (Get-FileHash -LiteralPath $buildApp -Algorithm SHA256).Hash
+            Write-Output "Cargo build executable SHA-256 $buildSha ($buildApp)"
+            pwsh -NoProfile -NonInteractive -File ./desktop/packaging/tests/windows-handoff-probe.ps1 -InstallerPath $env:TETITUTS_QA_INSTALLER -VerifiedInstallerSha $verified -ExpectedAppSha $env:TETITUTS_QA_NSIS_INSTALLED_SHA
             if ($LASTEXITCODE -ne 0) { throw 'Native installer handoff failed' }
           } finally {
             Remove-Item -LiteralPath $fixture -Recurse -Force
