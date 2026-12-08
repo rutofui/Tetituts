@@ -8,7 +8,8 @@ param(
     [string]$CasePath,
     [string]$InstallerPath,
     [string]$VerifiedInstallerSha,
-    [string]$ExpectedAppSha
+    [string]$ExpectedAppSha,
+    [string]$OwnerPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,10 +23,11 @@ if ($InstallerPath -or $Scenario -eq 'nsis') {
 }
 if ($InstallerPath) {
     if ($Role -ne 'probe' -or $VerifiedInstallerSha -notmatch '^[0-9a-f]{64}$' -or
-        $ExpectedAppSha -notmatch '^[0-9a-f]{64}$') {
-        throw 'The NSIS probe requires the hash verified by Tauri and the expected installed app hash.'
+        $ExpectedAppSha -notmatch '^[0-9a-f]{64}$' -or -not $OwnerPath) {
+        throw 'The NSIS probe requires both verified hashes and the QA owner test binary.'
     }
     $env:TETITUTS_NSIS_PROBE_PATH = (Get-Item -LiteralPath $InstallerPath).FullName
+    $OwnerPath = (Get-Item -LiteralPath $OwnerPath).FullName
     $env:TETITUTS_NSIS_PROBE_SHA = $VerifiedInstallerSha
     $env:TETITUTS_NSIS_PROBE_APP_SHA = $ExpectedAppSha
     $defaultApp = Join-Path $env:LOCALAPPDATA 'Tetituts/tetituts-desktop.exe'
@@ -229,6 +231,27 @@ function New-Case([string]$Name) {
     [IO.File]::WriteAllText((Path-For 'package.txt'), 'original')
 }
 function Own-Child($Child) { $children.Add($Child); $Child }
+function Invoke-QAOwner([switch]$AbortAfterReady) {
+    [void][IO.Directory]::CreateDirectory((Path-For 'installed'))
+    $start = [Diagnostics.ProcessStartInfo]::new($OwnerPath)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    foreach ($arg in @('--exact', 'cmd_update::tests::qa_handoff_verifies_signed_installer_bytes',
+            '--ignored', '--test-threads=1')) { $start.ArgumentList.Add($arg) }
+    $start.Environment['TETITUTS_QA_OWNER_CASE'] = $CasePath
+    $start.Environment['TETITUTS_QA_PROBE_SCRIPT'] = $PSCommandPath
+    $start.Environment['TETITUTS_QA_PWSH'] = $hostImage
+    if ($AbortAfterReady) { $start.Environment['TETITUTS_QA_ABORT_OWNER'] = '1' }
+    $owner = Own-Child ([Diagnostics.Process]::Start($start))
+    $ownerExit = Wait-Child $owner 45000
+    if ($ownerExit -ne 0) {
+        Write-Warning ($owner.StandardOutput.ReadToEnd() + $owner.StandardError.ReadToEnd())
+        Report-KeeperFailure
+    }
+    Assert-Equal 0 $ownerExit 'QA owner did not complete its handoff scenario'
+}
 try {
     New-Case 'two-profiles'
     $a = Own-Child (Start-Role 'profile' 'first')
@@ -290,10 +313,14 @@ try {
     }
 
     if ($InstallerPath) {
+        New-Case 'refused-keeper-handoff'
+        Invoke-QAOwner -AbortAfterReady
+        Assert-Equal $false (Test-Path -LiteralPath (Path-For 'installer-observed')) 'Aborted owner started the installer'
+        Write-Output 'PASS owner abort after keeper readiness restored actor admission and package use'
+
         New-Case 'real-nsis'
-        [void][IO.Directory]::CreateDirectory((Path-For 'installed'))
-        $a = Own-Child (Start-Role 'owner' 'nsis')
-        Assert-Equal 0 (Wait-Child $a) 'Owner did not hand off before NSIS'
+        Invoke-QAOwner
+        Write-Output 'PASS QA owner verified the signed installer, used Tetituts actor and locks, and exited before NSIS'
         $keeper = Own-Child (Resolve-Identity 'keeper.json')
         Assert-Equal $false (Can-StartProfile) 'Launch admitted before real NSIS was started'
         Mark 'launch-installer'

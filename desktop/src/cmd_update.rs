@@ -431,10 +431,144 @@ mod tests {
         let mut damaged = installer;
         damaged[0] ^= 1;
         assert!(update.verify(damaged.as_slice()).is_err());
+        if let Some(case) = std::env::var_os("TETITUTS_QA_OWNER_CASE") {
+            assert_eq!(digest, std::env::var("TETITUTS_NSIS_PROBE_SHA").unwrap());
+            qa_handoff_owner(app.handle(), std::path::Path::new(&case));
+            return;
+        }
         let mut receipt =
             std::fs::File::create_new(std::env::var_os("TETITUTS_QA_VERIFIED_HASH").unwrap())
                 .unwrap();
         writeln!(receipt, "{digest}").unwrap();
+        if let Some(receipt) = std::env::var_os("TETITUTS_QA_OWNER_RECEIPT") {
+            let exe = std::env::current_exe().unwrap();
+            writeln!(
+                std::fs::File::create_new(receipt).unwrap(),
+                "{}",
+                exe.display()
+            )
+            .unwrap();
+        }
+    }
+
+    fn qa_handoff_owner(app: &tauri::AppHandle<tauri::test::MockRuntime>, case: &std::path::Path) {
+        use crate::app_rt::{Rt, SharedPerms};
+        use crate::profile::{PackageUse, ProfileLock};
+        use std::process::{Command, Stdio};
+        use std::sync::{Arc, Mutex};
+        use tetituts::engine::api::{codes, EngineCommand as Cmd};
+        use tetituts::testkit::{
+            net::{PeerOpts, TestPeer},
+            GrantedPermissions,
+        };
+
+        struct Keeper(Option<std::process::Child>);
+
+        impl Drop for Keeper {
+            fn drop(&mut self) {
+                if let Some(child) = &mut self.0 {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        assert!(case.join(".synthetic-fixture").is_file());
+        let package = case.join("installed/tetituts-desktop.exe");
+        std::fs::write(&package, b"old QA package contents").unwrap();
+        let config = case.join("config");
+        let profile_a = config.join("a");
+        let _profile = ProfileLock::acquire(&profile_a, Duration::ZERO).unwrap();
+        let launch = || PackageUse::acquire(&config, &package, Duration::ZERO);
+        app.manage(launch().unwrap());
+        let peer = TestPeer::start(PeerOpts::new("windows-handoff-owner").sharing());
+        peer.call_ok(Cmd::SetListening(true));
+        let state = peer.expect_state("QA owner listening on loopback", |state| {
+            state.me.listening && state.me.port != 0
+        });
+        let port = state.me.port;
+        app.manage(Rt {
+            engine: peer.handle.clone(),
+            last_state: Arc::new(Mutex::new(Some(state))),
+            perms: SharedPerms::new(Box::new(GrantedPermissions::new())),
+            emit: Arc::new(|_, _| {}),
+            profile_dir: profile_a.clone(),
+            sharing: true,
+            startup_notices: Default::default(),
+        });
+
+        peer.call_ok(Cmd::OpenPairing);
+        let error = install_when_idle(app, || panic!("actor admitted update during pairing"));
+        assert_eq!(error.unwrap_err().code, "sesi_aktif");
+        peer.call_ok(Cmd::ClosePairing);
+        let profile_b = ProfileLock::acquire(&config.join("b"), Duration::ZERO).unwrap();
+        let second = launch().unwrap();
+        let error = install_when_idle(app, || panic!("package still used by other profile"));
+        assert_eq!(error.unwrap_err().code, "paket_sibuk");
+        drop((second, profile_b));
+
+        let abort = std::env::var_os("TETITUTS_QA_ABORT_OWNER").is_some();
+        let mut keeper = Keeper(None);
+        let result = install_when_idle(app, || {
+            assert!(ProfileLock::acquire(&profile_a, Duration::ZERO).is_err());
+            assert!(launch().is_err(), "owner must hold the package reservation");
+            assert_eq!(peer.call(Cmd::OpenPairing).unwrap_err().code, "sesi_aktif");
+            let child = Command::new(std::env::var_os("TETITUTS_QA_PWSH").unwrap())
+                .args(["-NoProfile", "-NonInteractive", "-File"])
+                .arg(std::env::var_os("TETITUTS_QA_PROBE_SCRIPT").unwrap())
+                .args(["-Role", "keeper", "-Scenario", "nsis", "-CasePath"])
+                .arg(case)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| unavailable(&format!("Could not start QA keeper: {e}")))?;
+            let child = keeper.0.insert(child);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while !case.join("keeper-ready").is_file() {
+                if child.try_wait().unwrap().is_some() {
+                    return Err(unavailable(
+                        "QA keeper exited before reserving installation",
+                    ));
+                }
+                if Instant::now() >= deadline {
+                    return Err(unavailable(
+                        "QA keeper did not confirm reserving installation",
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if abort {
+                Err(unavailable("QA owner aborted after keeper was ready"))
+            } else {
+                Ok(())
+            }
+        });
+        if abort {
+            assert_eq!(
+                result.unwrap_err().message,
+                "QA owner aborted after keeper was ready"
+            );
+            drop(keeper);
+            assert!(launch().is_ok(), "failure restored shared package use");
+            assert!(ProfileLock::acquire(&profile_a, Duration::ZERO).is_err());
+            peer.call_ok(Cmd::OpenPairing);
+            peer.call_ok(Cmd::ClosePairing);
+            return;
+        }
+        result.unwrap();
+        let error = peer.call(Cmd::GetLayout).unwrap_err();
+        assert!(matches!(
+            error.code.as_str(),
+            codes::ENGINE_STOPPED | codes::NOT_AVAILABLE
+        ));
+        assert!(std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).is_ok());
+        assert!(
+            launch().is_err(),
+            "package remains reserved until owner exit"
+        );
+        // From here the external coordinator owns the live keeper.
+        drop(keeper.0.take());
     }
 
     #[test]

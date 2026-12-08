@@ -79,6 +79,7 @@ jobs:
             $env:TETITUTS_QA_PUBLIC_KEY = "$key.pub"
             $env:TETITUTS_QA_SIGNATURE = "$($env:TETITUTS_QA_INSTALLER).sig"
             $env:TETITUTS_QA_VERIFIED_HASH = Join-Path $fixture 'verified.sha256'
+            $env:TETITUTS_QA_OWNER_RECEIPT = Join-Path $fixture 'owner.path'
             $cargoManifest = Get-Content desktop/Cargo.toml -Raw
             $env:TETITUTS_QA_VERSION = [regex]::Match($cargoManifest, '(?m)^version = "([^"]+)"').Groups[1].Value
             if (-not $env:TETITUTS_QA_VERSION) { throw 'Missing fixture package version' }
@@ -91,10 +92,11 @@ jobs:
             cargo test --locked -j1 --release --features tauri/custom-protocol --manifest-path desktop/Cargo.toml cmd_update::tests -- --include-ignored --test-threads=1
             if ($LASTEXITCODE -ne 0) { throw 'Tauri installer verification failed' }
             $verified = (Get-Content -Raw -LiteralPath $env:TETITUTS_QA_VERIFIED_HASH).Trim()
+            $owner = (Get-Content -Raw -LiteralPath $env:TETITUTS_QA_OWNER_RECEIPT).Trim()
             $buildApp = (Resolve-Path desktop/target/release/tetituts-desktop.exe).Path
             $buildSha = (Get-FileHash -LiteralPath $buildApp -Algorithm SHA256).Hash
             Write-Output "Cargo build executable SHA-256 $buildSha ($buildApp)"
-            pwsh -NoProfile -NonInteractive -File ./desktop/packaging/tests/windows-handoff-probe.ps1 -InstallerPath $env:TETITUTS_QA_INSTALLER -VerifiedInstallerSha $verified -ExpectedAppSha $env:TETITUTS_QA_NSIS_INSTALLED_SHA
+            pwsh -NoProfile -NonInteractive -File ./desktop/packaging/tests/windows-handoff-probe.ps1 -InstallerPath $env:TETITUTS_QA_INSTALLER -VerifiedInstallerSha $verified -ExpectedAppSha $env:TETITUTS_QA_NSIS_INSTALLED_SHA -OwnerPath $owner
             if ($LASTEXITCODE -ne 0) { throw 'Native installer handoff failed' }
           } finally {
             Remove-Item -LiteralPath $fixture -Recurse -Force
