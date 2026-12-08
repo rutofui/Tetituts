@@ -26,6 +26,22 @@ while IFS=$'\t' read -r name url; do
   test "$(sha256sum "$probe/file" | cut -d ' ' -f 1)" = "$expected"
   if [[ "$name" == latest.json ]]; then cp "$probe/file" "$probe/manifest"; fi
 done < <(jq -r '.assets[] | [.name,.browser_download_url] | @tsv' <<<"$draft")
+if [[ "$latest" == true ]]; then
+  channel="https://github.com/$GH_REPO/releases/latest/download/latest.json"
+  matched=false
+  for delay in 0 2 5 10; do
+    sleep "$delay"
+    if curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error --max-time 30 \
+        --output "$probe/channel" "$channel" && cmp -s "$probe/channel" "$probe/manifest"; then
+      matched=true
+      break
+    fi
+  done
+  if [[ "$matched" != true ]]; then
+    echo "The public updater endpoint does not serve the verified manifest for v$VERSION." >&2
+    exit 1
+  fi
+fi
 updater_assets=$(jq -er --slurpfile manifest "$probe/manifest" '
   [$manifest[0].platforms[].url] as $urls | .assets[] |
   select(.url as $url | $urls | index($url)) | [.url,.name] | @tsv' <<<"$draft")

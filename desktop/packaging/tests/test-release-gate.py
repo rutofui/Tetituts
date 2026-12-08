@@ -113,15 +113,20 @@ class Gates(unittest.TestCase):
                 with self.assertRaises(RuntimeError): verify(release)
             results = {k:{"result":"pass","evidence":"synthetic fixture"} for k in gate.GATES}
             manual = {k:v for k,v in results.items() if k not in ("pilot_p_to_b","pilot_n_to_b","relaunch")}
+            windows = dict(manual)
+            if delivery == "updater":
+                windows = dict(results)
+                for name in ("interruption", "repair"):
+                    windows[name] = {"result":"pass","evidence":"synthetic Windows fixture"}
             qa = {"sha":SHA,"version":VERSION,"candidate_run":"12","files":hashes,
-                  "targets":{"darwin":results,"windows":dict(results) if delivery == "updater" else manual}}
+                  "targets":{"darwin":results,"windows":windows}}
             gate.verify_qa(qa,SHA,VERSION,"12",hashes,platforms)
             wrong = copy.deepcopy(qa)
             wrong["targets"]["darwin"]["pilot_n_to_b"]["result"] = "pending"
             with self.assertRaises(ValueError): gate.verify_qa(wrong,SHA,VERSION,"12",hashes,platforms)
             with self.assertRaises(ValueError): gate.verify_qa(qa,SHA,VERSION,"13",hashes,platforms)
             if delivery == "updater":
-                for name in ("pilot_p_to_b", "pilot_n_to_b", "relaunch"):
+                for name in ("pilot_p_to_b", "pilot_n_to_b", "relaunch", "interruption", "repair"):
                     wrong = copy.deepcopy(qa)
                     del wrong["targets"]["windows"][name]
                     with self.assertRaisesRegex(ValueError, "gates missing"):

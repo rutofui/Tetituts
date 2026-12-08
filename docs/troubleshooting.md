@@ -17,6 +17,7 @@ Use the return shortcut shown in **Devices**, or open the Tetituts menu-bar or t
 
 ## Recover a file transfer
 
+- **The incoming file banner disappeared.** Open Tetituts from the tray or menu bar and select **Files**. While the offer is pending, check the sender and file name, then choose **Accept** or **Decline**. If the offer expired, ask the sender to send it again.
 - **Disconnected during a direct transfer.** Keep both Tetituts processes open and restore the connection. A suspended transfer can resume during its retention period, which defaults to 120 seconds. Cancel ends the offer. Once the engine marks it failed after expiry, send a new offer. Restarting the app ends the in-memory session.
 - **Destination full, unwritable, or unable to save files safely.** On the receiving computer, open **Settings → Destination folder** and choose a writable folder on a local drive with enough free space. Save, then send a new offer. If the problem repeats, you can report the size of a synthetic test file.
 - **A name already exists.** Open the offer in **Files**. Choose a new name or skip the conflicting entry, review the remaining entries, then apply. Check the saved-file count before treating the transfer as complete.

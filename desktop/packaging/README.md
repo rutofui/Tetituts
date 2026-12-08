@@ -189,6 +189,7 @@ Keep the reviewed `qa.json` in the private QA records. Set the protected environ
 | --- | --- |
 | Both | `clean_install`, `upgrade`, `uninstall_reinstall`, `no_hooks`, `native_signature`, `accessibility`, `bundled_claims`, `dependency_review` |
 | macOS and updater-enabled Windows | `pilot_n_to_b`, `pilot_p_to_b`, `relaunch` |
+| Updater-enabled Windows | `interruption`, `repair` |
 
 The dependency reviewer records Rust and frontend advisory triage, pinned action revisions and the integrity-locked packaging CLI against the candidate SHA. Assign any actionable advisory to a named maintainer before approval. Keep the evidence outside the frozen source commit.
 

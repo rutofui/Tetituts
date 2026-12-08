@@ -35,7 +35,7 @@ If Releases is empty or you are testing a specific change, sign in to GitHub and
 | `x86_64-pc-windows-msvc` | Run the x64 setup EXE. Windows test packages may show an unknown publisher. |
 | `x86_64-unknown-linux-gnu` | Make the AppImage executable and launch it, or install the matching `.deb` with your package manager. X11 and Wayland have separate capability records. Wayland requires a build with the experimental backend. |
 
-Test packages receive updates by downloading another build. On signed macOS builds with the updater enabled, open **Settings → App updates**. On Windows, quit the app and run the approved installer for the new version. On Linux, replace the experimental AppImage or upgrade the `.deb` through your package manager. To stop Tetituts before switching builds, choose **Quit** from its tray or menu-bar icon. [Troubleshooting and upgrade recovery](docs/troubleshooting.md) · [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates)
+Download another build to update a test package. On macOS and Windows releases that include the updater, open **Settings → App updates**. For a manual Windows update, quit Tetituts and run the approved installer for the new version. On Linux, replace the experimental AppImage or upgrade the `.deb` through your package manager. To stop Tetituts before switching builds, choose **Quit** from its tray or menu-bar icon. [Troubleshooting and upgrade recovery](docs/troubleshooting.md) · [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates)
 
 ## Build from source
 

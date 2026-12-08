@@ -57,6 +57,11 @@ class PushPolicy < Minitest::Test
     assert_equal [["build", "release/native-${{ matrix.target }}.sha256"], ["verify", "promotion.json"]], uploads
     refute_includes File.read(path), "draft-snapshot"
     steps = jobs.fetch("build").fetch("steps")
+    upload = steps.find { |step| step["name"] == "Upload verified packages directly to the reserved draft" }
+    encode = upload.fetch("run").match(/encoded=\$\(([^\n]+)\)/).captures.first
+    encoded, status = Open3.capture2e({"name" => "Tetituts test+.exe"}, "bash", "-ec", encode)
+    assert status.success?, encoded
+    assert_equal "Tetituts%20test%2B.exe", encoded
     config = steps.find { |s| s["name"] == "Build production bytes" }.fetch("run")
     js = config.match(/node --input-type=module <<'JS'\n(.+?)\nJS/m)[1]
     %w[darwin windows].product(%w[manual updater]).each do |target, delivery|

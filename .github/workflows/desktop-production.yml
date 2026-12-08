@@ -234,7 +234,7 @@ jobs:
           for path in release/*; do
             name=${path##*/}
             if [[ "$path" != "$receipt" ]] && ! jq -e --arg name "$name" '.files | has($name)' "$receipt" > /dev/null; then continue; fi
-            encoded=$(jq -nr --arg name "$name" '$name | @uri')
+            encoded=$(jq -nj --arg name "$name" '$name | @uri')
             curl --proto '=https' --fail --silent --show-error --output /dev/null \
               -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
               --data-binary "@$path" "https://uploads.github.com/repos/$GH_REPO/releases/$RELEASE_ID/assets?name=$encoded"

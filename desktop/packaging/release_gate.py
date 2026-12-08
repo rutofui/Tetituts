@@ -196,7 +196,11 @@ def verify_qa(qa, sha, version, run_id, hashes, platforms):
     require(qa["sha"] == sha and qa["version"] == version and qa["candidate_run"] == run_id
             and qa["files"] == hashes and set(qa["targets"]) == set(TARGETS), "QA receipt identity mismatch")
     for target, results in qa["targets"].items():
-        required = GATES if TARGETS[target][0] in platforms else GATES - {"pilot_n_to_b", "pilot_p_to_b", "relaunch"}
+        required = GATES
+        if TARGETS[target][0] not in platforms:
+            required = GATES - {"pilot_n_to_b", "pilot_p_to_b", "relaunch"}
+        elif target == "windows":
+            required = GATES | {"interruption", "repair"}
         require(set(results) == required, "QA gates missing or unexpected: " + target)
         for name, result in results.items():
             require(result["result"] == "pass" and isinstance(result["evidence"], str)
