@@ -499,6 +499,14 @@ mod capability_tests {
     }
 
     #[test]
+    fn native_zoom_permission_is_limited_to_the_main_webkit_window() {
+        let cap = json("capabilities/main-zoom.json");
+        assert_eq!(cap["windows"], serde_json::json!(["main"]));
+        assert_eq!(cap["platforms"], serde_json::json!(["macOS", "linux"]));
+        assert_eq!(perms(&cap), set(&["core:webview:allow-set-webview-zoom"]));
+    }
+
+    #[test]
     fn identify_windows_and_wildcards_have_no_capability() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities");
         let mut seen = BTreeSet::new();
@@ -595,6 +603,7 @@ mod capability_tests {
         assert_eq!(w["label"], "main");
         assert_eq!(w["url"], "index.html");
         assert_eq!(w["dragDropEnabled"], true);
+        assert_eq!(w["zoomHotkeysEnabled"], true);
         assert_eq!(
             conf["app"]["windows"].as_array().unwrap().len(),
             1,

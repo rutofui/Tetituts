@@ -137,6 +137,8 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
     if let Some(w) = context.config_mut().app.windows.first_mut() {
         w.url = tauri::WebviewUrl::App("selftest.html".into());
         w.title = "Tetituts self-test ui".into();
+        w.width = w.min_width.unwrap_or(w.width);
+        w.height = w.min_height.unwrap_or(w.height);
     }
     let sink = Sink {
         report,
