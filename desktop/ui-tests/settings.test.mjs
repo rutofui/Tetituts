@@ -26,6 +26,13 @@ const edit = (m, f, v) => {
   n.dispatch("change");
 };
 const rawSettings = () => readRawFixtures().events.settings;
+const waylandCell = status => ({ os: "linux_wayland", role: "controller", feature: "capture", route: "lan", status });
+async function linuxWithWayland() {
+  const m = await open({ ctx: { os: "linux" } });
+  m.panel.update({ ...m.raw.state, support: [waylandCell("adapter-compiled")] });
+  assert.ok(!field(m, "exp_wayland").hasAttribute("disabled"));
+  return m;
+}
 
 test("memuat dari settings_get", async () => {
   const m = await open();
@@ -143,7 +150,7 @@ test("cadangan state.settings bila settings_get gagal", async () => {
 });
 
 test("simpan mengirim objek lengkap dengan perubahan", async () => {
-  const m = await open();
+  const m = await linuxWithWayland();
   edit(m, "name", "  Laptop Baru ");
   edit(m, "port", "30000");
   edit(m, "auto_accept_files", true);
@@ -279,7 +286,7 @@ test("label status dukungan mengikuti state.support", async () => {
   assert.equal(lbl("auto_accept_files"), "No verified build for this operating system");
   assert.equal(lbl("drag_native"), "Unavailable on this operating system");
   assert.equal(lbl("ble"), ""); // satu-satunya sel route ble lulus
-  assert.equal(lbl("wayland"), ""); // sel lulus saja
+  assert.equal(lbl("wayland"), "Only available on Linux");
   assert.ok(q(m, '[data-support="ble"]').hidden);
 });
 
@@ -444,7 +451,7 @@ test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () =>
 
 // ---- WS-40/S3: sakelar eksperimental + keterangan mulai ulang
 test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang; tersimpan lewat settings_set", async () => {
-  const m = await open();
+  const m = await linuxWithWayland();
   for (const k of ["wayland", "drag_native", "ble"]) assert.ok(field(m, `exp_${k}`), k);
   assert.match(q(m, '[data-role="experimental_restart"]').textContent, /restart the app/);
   edit(m, "exp_wayland", true);
@@ -460,7 +467,7 @@ test("C-4: drag_native selalu nonaktif; ble nonaktif hanya bila tidak ada di bui
   const off = (k) => field(m, `exp_${k}`).hasAttribute("disabled") && field(m, `exp_${k}`).getAttribute("aria-disabled") === "true";
   assert.ok(off("drag_native"));
   assert.ok(!off("ble"));
-  assert.ok(!off("wayland"));
+  assert.ok(off("wayland"));
   const bleCell = (status) => ({ os: "macos", role: "both", feature: "clipboard_text", route: "ble", status });
   m.panel.update({ ...m.raw.state, support: [bleCell("not-in-build")] });
   assert.ok(off("ble"));
@@ -846,4 +853,38 @@ test("saved revision, bind failure and retry preserve unsaved edits in both noti
     assert.equal(status.textContent, "Listening on port 25101.");
     m.panel.unmount();
   }
+});
+
+test("Unavailable backends stay disabled and preserve saved preferences", async () => {
+  for (const os of ["macos", "windows", "linux"]) {
+    const m = await open({ ctx: { os } });
+    const support = [waylandCell(os === "linux" ? "not-in-build" : "passed"),
+      { os, feature: "capture", route: "ble", status: "not-in-build" }];
+    m.panel.update({ ...m.raw.state, support });
+    assert.ok(field(m, "exp_wayland").hasAttribute("disabled"));
+    assert.ok(field(m, "exp_ble").hasAttribute("disabled"));
+    edit(m, "name", "Test desktop");
+    q(m, '[data-action="save"]').click();
+    await tick();
+    assert.deepEqual(setCalls(m)[0].args.settings.experimental, rawSettings().experimental);
+  }
+});
+
+test("a busy shared pointer explains how to stop sharing before any download", async () => {
+  const reason = "Another device is following this pointer. Turn off shared pointer in Settings.";
+  const m = await open({ ctx: { os: "macos", ipc: { async invoke(cmd) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "0.1.4", enabled: true };
+    if (cmd === "app_update_check") return "0.1.5";
+    if (cmd === "app_update_install") throw { code: "sesi_aktif", message: reason };
+  } } } });
+  const button = q(m, '[data-action="app-update"]');
+  const status = q(m, '[data-role="app-update-status"]');
+  button.click();
+  assert.match(status.textContent, /Checking whether Tetituts can restart/);
+  assert.ok(q(m, "progress").parent.hidden);
+  await tick();
+  assert.equal(status.textContent, reason);
+  assert.equal(button.textContent, "Install version 0.1.5");
+  m.panel.unmount();
 });

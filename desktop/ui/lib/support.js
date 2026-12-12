@@ -44,3 +44,15 @@ export function localOs(nav = globalThis.navigator) {
   if (p.includes("linux")) return "linux";
   return null;
 }
+
+// The desktop marks omitted backends in its matrix. Older snapshots only
+// signalled BLE exclusion. Wayland needs positive evidence of an input backend.
+export function availableBackends(support = [], os = localOs()) {
+  const cells = support ?? [];
+  return {
+    ble: !cells.some(c => c.route === "ble" && c.status === STATUS_NOT_IN_BUILD),
+    wayland: os === "linux" && cells.some(c => c.os === "linux_wayland" &&
+      c.route === "lan" && c.feature === "capture" &&
+      ["passed", "pending-validation", "adapter-compiled"].includes(c.status)),
+  };
+}

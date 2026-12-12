@@ -1,0 +1,157 @@
+{
+  "actions": [
+    {
+      "detail": "15 events",
+      "name": "fixtures",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "shell-start",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:devices",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:onboarding",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:layout",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:transfer",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:broadcast",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:connect",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "mount:settings",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "state-snapshot",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: devices",
+      "name": "nav:devices",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: onboarding",
+      "name": "nav:onboarding",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: layout",
+      "name": "nav:layout",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: transfer",
+      "name": "nav:transfer",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: broadcast",
+      "name": "nav:broadcast",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: connect",
+      "name": "nav:connect",
+      "status": "pass"
+    },
+    {
+      "detail": "visible: settings",
+      "name": "nav:settings",
+      "status": "pass"
+    },
+    {
+      "detail": "All panels at 200%, pending file focus and reset verified at initial width 520px",
+      "name": "webkit-zoom-shortcuts",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "event:event_state",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "event:event_pairing_result",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "event:event_layout_preview",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "event:event_transfer",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "event:event_diagnosis",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "event:event_notice",
+      "status": "pass"
+    },
+    {
+      "detail": "Final name confirmed by Enter and sent once.",
+      "name": "transfer-edit-rename",
+      "status": "pass"
+    },
+    {
+      "detail": "dialog has focus",
+      "name": "pairing-prompt-from-connect",
+      "status": "pass"
+    },
+    {
+      "detail": "Checked both pairing roles and one confirmation per request.",
+      "name": "pairing-confirm-permissions",
+      "status": "pass"
+    },
+    {
+      "detail": "Checked device ID, file permission and manual address focus.",
+      "name": "same-name-permission-and-address-shortcuts",
+      "status": "pass"
+    },
+    {
+      "detail": "",
+      "name": "unmount",
+      "status": "pass"
+    },
+    {
+      "detail": "no console errors",
+      "name": "console-errors",
+      "status": "pass"
+    }
+  ],
+  "console_errors": [],
+  "mode": "ui",
+  "version": 1
+}

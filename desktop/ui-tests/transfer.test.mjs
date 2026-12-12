@@ -46,6 +46,8 @@ test("tanpa akses __TAURI__ dan tanpa innerHTML", () => {
 });
 
 const variants = [
+  [{ type: "queued" }, /Queued/],
+  [{ type: "preparing" }, /Preparing files to send/],
   [{ type: "offered" }, /Waiting for the recipient/],
   [{ type: "accepted" }, /Offer accepted/],
   [{ type: "running" }, /In progress/],
@@ -62,6 +64,10 @@ for (const [st, re] of variants) {
     const li = m.root.querySelector(`[data-transfer="${OFFER}"]`);
     assert.match(txt(li), re);
     assert.equal(li.getAttribute("data-state"), st.type);
+    if (["queued", "preparing"].includes(st.type)) {
+      assert.doesNotMatch(txt(li), /Waiting for the recipient/);
+      one(li, /^Cancel transfer$/);
+    }
   });
 }
 
@@ -290,7 +296,8 @@ test("drop menampilkan nama berkas dan penerima, konfirmasi mengirim satu kali",
   confirm.click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send"), [{ cmd: "files_send", args: { peer: PC, paths: ["/tmp/a.txt", "/tmp/b.txt"] } }]);
-  assert.match(txt(m.root), /Offered 2 items to Office PC/);
+  assert.match(txt(m.root), /Requested transfer of 2 items to Office PC/);
+  assert.doesNotMatch(txt(m.root), /Offered 2 items/);
 });
 
 test("zona drop menolak bila izin file mati (pengendali)", async () => {
@@ -629,6 +636,74 @@ test("N-4b: kursor input konflik pulih saat kartunya dibangun ulang", async () =
   });
 });
 
+for (const previous of ["Rename", "Skip", "Skip all", "Retry all saves"]) {
+  test(`editing a name after ${previous} requires reconfirmation and keeps focus during progress`, async () => {
+    await withFocus(async () => {
+      const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt"] }, { direction: "receive" }));
+      const row = () => m.root.querySelector('li[data-entry="a.txt"]');
+      const input = () => row().querySelector("input");
+      const apply = () => one(m.root, /^Apply choices$/);
+      const calls = () => m.ipc.calls().filter((call) => call.cmd === "transfer_resolve");
+      one(m.root, /^Skip all$/).click();
+      if (previous === "Rename") {
+        input().value = "first.pdf";
+        input().dispatch("input");
+        one(row(), /^Rename$/).click();
+      } else if (previous === "Skip") one(row(), /^Skip$/).click();
+      else if (previous === "Retry all saves") one(m.root, /^Retry all saves$/).click();
+      assert.equal(apply().getAttribute("aria-disabled"), null);
+      const live = input();
+      live.focus();
+      live.value = "final.pdf";
+      live.setSelectionRange(2, 4);
+      live.dispatch("input");
+      assert.equal(apply().getAttribute("aria-disabled"), "true");
+      assert.ok(row().querySelectorAll("button").every(b => b.getAttribute("aria-pressed") === "false"));
+      assert.doesNotMatch(txt(row()), /Choice:|first.pdf/);
+      const updated = structuredClone(m.s);
+      updated.transfers[0].done++;
+      m.panel.update(updated);
+      assert.equal(input(), live);
+      assert.equal(m.doc.activeElement, live);
+      assert.deepEqual([live.selectionStart, live.selectionEnd], [2, 4]);
+      apply().click();
+      assert.equal(calls().length, 0);
+      input().dispatch("keydown", { key: "Enter", isComposing: true });
+      assert.equal(apply().getAttribute("aria-disabled"), "true");
+      if (previous === "Rename" || previous === "Skip all") input().dispatch("keydown", { key: "Enter" });
+      else one(row(), /^Rename$/).click();
+      assert.match(txt(row()), /Choice: rename to final.pdf/);
+      apply().click();
+      await tick();
+      assert.equal(calls().length, 1);
+      assert.deepEqual(calls()[0].args.actions, [
+        { entry: "a.txt", action: { type: "rename", name: "final.pdf" } },
+        { entry: "b.txt", action: { type: previous === "Retry all saves" ? "retry" : "skip" } },
+      ]);
+      m.panel.unmount();
+    });
+  });
+}
+
+test("Apply validates the visible name even when the WebView missed an input event", async () => {
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt"] }, { direction: "receive" }));
+  const input = () => m.root.querySelector('li[data-entry="a.txt"]').querySelector("input");
+  const apply = () => one(m.root, /^Apply choices$/);
+  input().value = "first.pdf";
+  one(m.root, /^Rename$/).click();
+  input().value = "final.pdf";
+  apply().click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "transfer_resolve").length, 0);
+  assert.equal(input().value, "final.pdf");
+  for (const name of [".TETITUTS-temp", "NUL.txt", "Lpt²", "x.", "x ", "x:y", "é".repeat(128)]) {
+    input().value = name;
+    one(m.root, /^Rename$/).click();
+    assert.match(txt(m.root), /Enter a valid new name for a.txt/);
+    assert.equal(apply().getAttribute("aria-disabled"), "true");
+  }
+  m.panel.unmount();
+});
+
 test("N-4c: transfer_cancel gagal -> bendera batal dibersihkan, tombol muncul lagi, galat tampil", async () => {
   let n = 0;
   const m = await open(withTransfer({ type: "running" }), { transfer_cancel: () => { n++; throw new Error("koneksi putus"); } });
@@ -688,7 +763,7 @@ test("N-6: asal dibandingkan lewat device, bukan nama", async () => {
   assert.match(txt(m.root), /Receiving from Office PC: photos/);
   // perangkat lain bernama sama: tetap "lewat ... dari ..."
   m = await open(mk({ device: X, name: "Office PC" }));
-  assert.match(txt(m.root), /Receiving via Office PC, from Office PC: photos/);
+  assert.match(txt(m.root), /Receiving via Office PC · ID 33333333, from Office PC · ID 44444444: photos/);
 });
 
 test("N-6: pengumuman yang sama berturut-turut tetap diumumkan ulang", async () => {
@@ -999,6 +1074,61 @@ test("incoming offers show file size and remaining time from the monotonic clock
     for (const x of mounted) x.panel.unmount(); // timer hitung mundur tidak boleh tertinggal
   }
 });
+
+test("a conflict has its own countdown, notifies once and takes priority close to expiry", async () => {
+  let now = 0;
+  const m = await open(withTransfer({ type: "offered" }, { direction: "receive", answer_in_ms: 8000 }), {}, { now: () => now });
+  try {
+    const notices = [];
+    m.ctx.notify = (message, opts) => notices.push({ message, opts });
+    m.root.hidden = true;
+    const snapshot = structuredClone(m.s);
+    const conflict = snapshot.transfers[0];
+    conflict.state = { type: "conflict", entries: ["b.txt"] };
+    conflict.answer_in_ms = 300000;
+    m.panel.update(snapshot);
+    assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 300 seconds/);
+    now += 290000;
+    m.panel.update(structuredClone(snapshot));
+    assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 10 seconds/);
+    snapshot.transfers[0].state.entries = ["remaining.txt"];
+    now += 5000;
+    m.panel.update(structuredClone(snapshot));
+    assert.match(txt(m.root.querySelector("[data-deadline]")), /Resolve names in about 5 seconds/);
+    assert.equal(notices.length, 1);
+    assert.deepEqual(notices[0].opts, { panel: "transfer", label: "View transfer", offer: OFFER });
+    assert.match(notices[0].message, /Resolve file names/);
+    snapshot.transfers.unshift({ ...m.s.transfers[0], offer: RECV, answer_in_ms: 15000 });
+    m.panel.update(snapshot);
+    assert.equal(m.root.querySelector("[data-awaiting]").getAttribute("data-transfer"), OFFER);
+  } finally {
+    m.panel.unmount();
+  }
+});
+
+for (const [end, reason] of [
+  [{ type: "cancelled" }, /Canceled the transfer of 1 remaining item/],
+  [{ type: "failed", why: "conflict_timeout" }, /Time expired before 1 remaining item/],
+]) {
+  test(`partial results remain visible after ${end.why ?? end.type} and reveal the saved file`, async () => {
+    const partial = { total: 2, entries: [{ entry: "a.txt", outcome: { type: "published", renamed: "a2.txt" } }] };
+    const m = await open(withTransfer({ type: "conflict", entries: ["b.txt"] }, { direction: "receive", can_reveal: true, partial }));
+    assert.match(txt(m.root.querySelector("[data-status]")), /Saved 1 of 2 items/);
+    const stopped = structuredClone(m.s);
+    stopped.transfers[0].state = end;
+    m.panel.update(stopped);
+    const status = txt(m.root.querySelector("[data-status]"));
+    assert.match(status, /Saved 1 of 2 items/);
+    assert.match(status, reason);
+    assert.match(txt(m.root.querySelector("[data-results]")), /a.txt: Saved as a2.txt/);
+    assert.equal(m.root.querySelector("[data-deadline]"), null);
+    assert.equal(m.root.querySelector("[data-conflicts]"), null);
+    one(m.root, /^Show files$/).click();
+    await tick();
+    assert.deepEqual(m.ipc.calls().filter(c => c.cmd === "transfer_reveal").map(c => c.args), [{ offer: OFFER }]);
+    m.panel.unmount();
+  });
+}
 
 test("transfer masuk selesai menampilkan berkasnya di folder tempat ia disimpan", async () => {
   const done = { type: "done", entries: [{ entry: "a.txt", outcome: { type: "published", renamed: null } }] };

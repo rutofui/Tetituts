@@ -92,7 +92,7 @@ body {
   height: 100vh;
   padding: 10px;
   display: grid;
-  grid-template: "side main" minmax(0, 1fr) / 184px minmax(0, 1fr);
+  grid-template: "side main" minmax(0, 1fr) "side notice" auto / 184px minmax(0, 1fr);
   column-gap: 10px;
   overflow: hidden;
   background: var(--wallpaper);
@@ -208,18 +208,17 @@ body:has(.dev-dialog) .shell-notice { visibility: hidden; }
 }
 .shell-main > section { max-width: 100%; min-height: 100%; margin-inline: 0; padding: 16px 20px; }
 .shell-main > section:focus { outline: none; }
+/* Reserve space for actions so no notification covers a focused control. */
 .shell-notice {
-  position: fixed;
-  right: 18px;
-  bottom: 16px;
-  z-index: 25;
-  max-width: min(460px, calc(100vw - 220px));
+  grid-area: notice;
+  justify-self: end;
+  max-width: 100%;
   max-height: 25vh;
   display: flex;
   align-items: center;
   gap: 8px;
   overflow: auto;
-  margin: 0;
+  margin: 6px 0 0;
   padding: 8px 12px;
   border-radius: 12px;
   background: var(--dialog);
@@ -340,11 +339,27 @@ progress { accent-color: var(--fill); }
   * { transition: none !important; animation: none !important; }
 }
 
+.shell-compact { display: none; }
+.shell-session {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--link);
+  background: var(--soft);
+  padding: 7px;
+  font-size: .87rem;
+  border-radius: 10px;
+  overflow-wrap: anywhere;
+}
+.shell-session span { color: var(--muted); }
+.shell-session button { padding: 4px 7px; font-size: inherit; }
+.shell-main :focus { scroll-margin-block: 8px; }
 @media (max-width: 780px) {
-  body { grid-template: "side" auto "main" minmax(0, 1fr) / minmax(0, 1fr); padding: 8px; overflow: auto; height: auto; min-height: 100vh; }
+  body { grid-template: "side" auto "main" minmax(0, 1fr) "notice" auto / minmax(0, 1fr); padding: 8px; }
   .shell-sidebar {
     display: grid;
-    grid-template: "brand local" auto "nav nav" auto / auto 1fr;
+    grid-template: "brand local" auto "nav nav" auto "session session" auto / auto minmax(0, 1fr);
+    max-height: 45vh;
     gap: 8px;
     padding: 10px 12px;
     margin-bottom: 8px;
@@ -357,5 +372,21 @@ progress { accent-color: var(--fill); }
   .shell-nav button { padding: 5px 8px; font-size: .85rem; gap: 6px; }
   .shell-nav [data-nav="onboarding"] { margin: 0; }
   .shell-main > section { padding: 14px; }
-  .shell-notice { right: 12px; bottom: 12px; max-width: calc(100vw - 24px); }
+  .shell-session { grid-area: session; flex-direction: row; align-items: center; flex-wrap: wrap; }
+  .shell-session strong { flex: 1 1 9em; }
+}
+
+@media (max-width: 460px), (max-width: 780px) and (max-height: 460px) {
+  body { padding: 5px; }
+  .shell-sidebar { display: flex; padding: 6px; gap: 4px; margin-bottom: 5px; border-radius: 12px; }
+  .shell-brand, .shell-local, .shell-nav { display: none; }
+  .shell-compact { display: flex; gap: 6px; }
+  .shell-compact select { flex: 1; min-width: 0; }
+  .shell-compact button { flex: none; color: var(--on-accent); background: var(--fill); }
+  .shell-session { flex-shrink: 0; gap: 4px; }
+  .shell-main > section { padding: 10px; overflow-wrap: anywhere; }
+  .shell-main :is(input, select, button) { max-width: 100%; min-width: 0; }
+  .shell-notice { flex-wrap: wrap; gap: 4px; padding: 5px 8px; }
+  .onb-list .onb-row { grid-template-columns: minmax(0, 1fr); }
+  .onb-list .onb-row button { grid-column: 1; justify-self: start; }
 }

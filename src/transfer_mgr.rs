@@ -26,7 +26,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::api::{
-    EngineEvent, EntryAction, EntryResult, TransferDirection, TransferState, TransferView,
+    EngineEvent, EntryAction, EntryResult, PartialTransfer, TransferDirection, TransferState,
+    TransferView,
 };
 use crate::proto::{
     transfer_done_bounded, CancelReason, DeviceId, EntryKindWire, EntryOutcome, EntryWire, Limits,
@@ -39,6 +40,8 @@ use crate::transfer_storage::{PublishAction, PublishOutcome};
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Lama menunggu `TransferAnswer` (pengirim) atau keputusan pengguna (penerima).
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time for a receiver to choose names for staged entries.
+pub const CONFLICT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Antrean lokal `SendFiles` yang menunggu slot (di luar 2 transfer aktif).
 pub const MAX_QUEUED: usize = 16;
 /// Tawaran masuk yang menunggu keputusan pengguna sekaligus.
@@ -427,10 +430,14 @@ struct Xfer {
     done: u64,
     flags: JobFlags,
     deadline: Option<Instant>,
+    // Fixed once the first conflict appears. While a retry is publishing, the
+    // worker has its own I/O timeout and the choice timer is not scheduled.
+    conflict_deadline: Option<Instant>,
     claimed: [bool; 2],
     retries: u32,
     conflicts: Vec<u32>,
     outcomes: BTreeMap<u32, EntryOutcome>,
+    partial: Option<PartialTransfer>,
     last_emit: Option<Instant>,
     dirty: bool,
     finished_at: Option<Instant>,
@@ -461,9 +468,9 @@ impl Xfer {
     }
     fn state(&self) -> TransferState {
         match self.phase {
-            Phase::Queued | Phase::Manifesting | Phase::Offered | Phase::AwaitUser => {
-                TransferState::Offered
-            }
+            Phase::Queued => TransferState::Queued,
+            Phase::Manifesting => TransferState::Preparing,
+            Phase::Offered | Phase::AwaitUser => TransferState::Offered,
             Phase::Preparing | Phase::Accepted => TransferState::Accepted,
             Phase::Running => TransferState::Running,
             Phase::Suspended => TransferState::Suspended,
@@ -478,6 +485,38 @@ impl Xfer {
             Phase::Terminal => self.terminal.clone().unwrap_or(TransferState::Cancelled),
         }
     }
+}
+
+fn final_outcome(outcome: PublishOutcome) -> Option<EntryOutcome> {
+    match outcome {
+        PublishOutcome::Published { renamed } => Some(EntryOutcome::Published { renamed }),
+        PublishOutcome::Skipped => Some(EntryOutcome::Skipped),
+        PublishOutcome::Failed => Some(EntryOutcome::Failed),
+        PublishOutcome::Conflict => None,
+    }
+}
+
+fn entry_results(
+    tops: &[(u32, String)],
+    outcomes: &BTreeMap<u32, EntryOutcome>,
+) -> Vec<EntryResult> {
+    // Match the index order of TransferDone, including implicit directories.
+    let mut results: Vec<_> = tops
+        .iter()
+        .filter_map(|(idx, name)| {
+            outcomes.get(idx).map(|outcome| {
+                (
+                    *idx,
+                    EntryResult {
+                        entry: name.clone(),
+                        outcome: outcome.into(),
+                    },
+                )
+            })
+        })
+        .collect();
+    results.sort_unstable_by_key(|(idx, _)| *idx);
+    results.into_iter().map(|(_, result)| result).collect()
 }
 
 fn to_wire(manifest: &ValidatedManifest) -> Vec<EntryWire> {
@@ -773,10 +812,12 @@ impl TransferMgr {
             done: 0,
             flags: JobFlags::new(env.lease_active),
             deadline: None,
+            conflict_deadline: None,
             claimed: [false; 2],
             retries: 0,
             conflicts: Vec::new(),
             outcomes: BTreeMap::new(),
+            partial: None,
             last_emit: None,
             dirty: false,
             finished_at: None,
@@ -857,6 +898,10 @@ impl TransferMgr {
         if x.role != Role::In || x.phase != Phase::Conflict {
             return out;
         }
+        if x.deadline.is_some_and(|d| now >= d) {
+            self.expire_conflict(now, offer, &mut out);
+            return out;
+        }
         let mut chosen: Vec<(u32, PublishAction)> = Vec::new();
         let mut invalid: Vec<String> = Vec::new();
         for (name, action) in actions {
@@ -869,7 +914,7 @@ impl TransferMgr {
             let a = match action {
                 EntryAction::Rename(n) => {
                     if crate::transfer_storage::validate_publish_name(&n).is_err() {
-                        invalid.push(n);
+                        invalid.push(name);
                         continue;
                     }
                     PublishAction::Rename(n)
@@ -882,7 +927,7 @@ impl TransferMgr {
         for n in invalid {
             out.push(notice(
                 "invalid_name",
-                &format!("\"{n}\" is not a valid name for the received file. Choose another name."),
+                &format!("Choose another name for {n}. Its new name is invalid."),
             ));
         }
         if chosen.is_empty() {
@@ -890,6 +935,20 @@ impl TransferMgr {
         }
         self.begin_publish(now, offer, chosen, &mut out);
         out
+    }
+
+    fn expire_conflict(&mut self, now: Instant, offer: OfferId, out: &mut Vec<Effect>) {
+        self.end(
+            now,
+            offer,
+            TransferState::Failed {
+                why: "conflict_timeout".into(),
+            },
+            CleanupReason::Expired,
+            Some(CancelReason::Timeout),
+            None,
+            out,
+        );
     }
 
     /// `Receiver::publish_entries` mengembalikan `Err` sebagai panggilan (bukan
@@ -923,6 +982,10 @@ impl TransferMgr {
             return out;
         };
         if x.is_terminal() {
+            return out;
+        }
+        if x.phase == Phase::Conflict && x.deadline.is_some_and(|d| now >= d) {
+            self.expire_conflict(now, offer, &mut out);
             return out;
         }
         if x.role == Role::In && x.phase == Phase::AwaitUser {
@@ -1148,6 +1211,34 @@ impl TransferMgr {
         out
     }
 
+    /// The local control queue rejected a file offer. There is no answer to wait for.
+    pub(crate) fn offer_not_sent(
+        &mut self,
+        now: Instant,
+        offer: OfferId,
+        peer: DeviceId,
+    ) -> Vec<Effect> {
+        let mut out = Vec::new();
+        if self.xfers.get(&offer).is_some_and(|x| {
+            x.phase == Phase::Offered
+                && x.purpose == Purpose::Drop
+                && x.peer2.unwrap_or(x.peer) == peer
+        }) {
+            self.end(
+                now,
+                offer,
+                TransferState::Failed {
+                    why: "offer_not_sent".into(),
+                },
+                CleanupReason::Failed,
+                Some(CancelReason::Error),
+                Some(peer),
+                &mut out,
+            );
+        }
+        out
+    }
+
     /// Penerima siap (`Receiver::begin` atau staging dipertahankan): `position`
     /// = `Receiver::position()` dipetakan ke `(file_index, offset)` dan diisi
     /// APA ADANYA ke `TransferAnswer.resume` (`None` = semua byte sudah ada).
@@ -1285,6 +1376,40 @@ impl TransferMgr {
         out
     }
 
+    /// Cancellation or an I/O error can race the worker after its first atomic
+    /// move. Only that attempt's receiver can complete the local result summary,
+    /// even if a different transfer has since reused this offer ID.
+    pub(crate) fn interrupted_publication(
+        &mut self,
+        offer: OfferId,
+        cancel: &Arc<AtomicBool>,
+        tops: Vec<(u32, String)>,
+        completed: Vec<(u32, PublishOutcome)>,
+    ) {
+        let Some(x) = self.xfers.get_mut(&offer) else {
+            return;
+        };
+        if x.role != Role::In
+            || x.purpose != Purpose::Drop
+            || !Arc::ptr_eq(cancel, &x.flags.cancel)
+            || !matches!(x.phase, Phase::Publishing | Phase::Terminal)
+            || matches!(x.terminal, Some(TransferState::Done { .. }))
+        {
+            return;
+        }
+        let outcomes = completed
+            .into_iter()
+            .filter_map(|(idx, o)| final_outcome(o).map(|o| (idx, o)))
+            .collect();
+        let entries = entry_results(&tops, &outcomes);
+        if !entries.is_empty() {
+            x.partial = Some(PartialTransfer {
+                total: tops.len(),
+                entries,
+            });
+        }
+    }
+
     /// Hasil `Effect::Publish`.
     pub fn publish_finished(
         &mut self,
@@ -1305,19 +1430,10 @@ impl TransferMgr {
                 continue;
             }
             x.conflicts.retain(|c| *c != idx);
-            match res {
-                PublishOutcome::Published { renamed } => {
-                    x.outcomes.insert(idx, EntryOutcome::Published { renamed });
-                }
-                PublishOutcome::Skipped => {
-                    x.outcomes.insert(idx, EntryOutcome::Skipped);
-                }
-                PublishOutcome::Failed => {
-                    x.outcomes.insert(idx, EntryOutcome::Failed);
-                }
-                PublishOutcome::Conflict => {
-                    conflicts.push(idx);
-                }
+            if let Some(outcome) = final_outcome(res) {
+                x.outcomes.insert(idx, outcome);
+            } else {
+                conflicts.push(idx);
             }
         }
         // Entri tanpa hasil dan tanpa konflik dianggap gagal (tidak menggantung).
@@ -1337,6 +1453,18 @@ impl TransferMgr {
         x.conflicts.dedup();
         if !x.conflicts.is_empty() {
             x.phase = Phase::Conflict;
+            let deadline = *x.conflict_deadline.get_or_insert(now + CONFLICT_TIMEOUT);
+            x.deadline = Some(deadline);
+            if x.purpose != Purpose::Clipboard && !x.outcomes.is_empty() {
+                x.partial = Some(PartialTransfer {
+                    total: x.top.len(),
+                    entries: entry_results(&x.top, &x.outcomes),
+                });
+            }
+            if now >= deadline {
+                self.expire_conflict(now, offer, &mut out);
+                return out;
+            }
             self.emit(now, offer, true, &mut out);
             return out;
         }
@@ -1518,6 +1646,7 @@ impl TransferMgr {
                     None,
                     &mut out,
                 ),
+                (Role::In, Phase::Conflict) => self.expire_conflict(now, offer, &mut out),
                 (Role::In, Phase::AwaitUser) => self.decline_in(
                     now,
                     offer,
@@ -1603,14 +1732,15 @@ impl TransferMgr {
                 done: x.done,
                 total: x.total,
                 state: x.state(),
+                partial: x.partial.clone(),
                 // Pengisi origin/relay: WS-31 (G3).
                 origin: None,
                 relay: false,
                 answer_in_ms: None,
-                // Tawaran masuk menunggu pengguna: tenggat jawab (dikonversi build_state).
-                answer_deadline: x
-                    .deadline
-                    .filter(|_| x.role == Role::In && x.phase == Phase::AwaitUser),
+                // Incoming offers and name conflicts use the same monotonic clock.
+                answer_deadline: x.deadline.filter(|_| {
+                    x.role == Role::In && matches!(x.phase, Phase::AwaitUser | Phase::Conflict)
+                }),
                 saved_dir: None,
                 can_reveal: false,
             })
@@ -1697,9 +1827,13 @@ impl TransferMgr {
         }
         x.flags.cancel.store(true, Ordering::SeqCst);
         x.phase = Phase::Terminal;
+        if matches!(term, TransferState::Done { .. }) {
+            x.partial = None;
+        }
         x.terminal = Some(term);
         x.finished_at = Some(now);
         x.deadline = None;
+        x.conflict_deadline = None;
         // Catatan berakhir hanya dipakai tampilan (label/done/total/status):
         // buang manifest agar retensi `VIEW_RETAIN` tidak menahan memori.
         x.entries = Vec::new();
@@ -2015,15 +2149,7 @@ impl TransferMgr {
         let peer = x.peer;
         let wire: Vec<(u32, EntryOutcome)> =
             x.outcomes.iter().map(|(i, o)| (*i, o.clone())).collect();
-        let results: Vec<EntryResult> = wire
-            .iter()
-            .filter_map(|(i, o)| {
-                x.name_of(*i).map(|n| EntryResult {
-                    entry: n.to_owned(),
-                    outcome: o.into(),
-                })
-            })
-            .collect();
+        let results = entry_results(&x.top, &x.outcomes);
         let msg = transfer_done_bounded(offer, wire);
         self.terminals
             .insert((peer, offer), (TerminalRecord::Done(msg.clone()), now));
@@ -2230,10 +2356,12 @@ impl TransferMgr {
                 done: 0,
                 flags: JobFlags::new(false),
                 deadline: Some(now + ANSWER_TIMEOUT),
+                conflict_deadline: None,
                 claimed: [false; 2],
                 retries: 0,
                 conflicts: Vec::new(),
                 outcomes: BTreeMap::new(),
+                partial: None,
                 last_emit: None,
                 dirty: false,
                 finished_at: None,
@@ -2399,10 +2527,12 @@ impl TransferMgr {
                 done: 0,
                 flags: JobFlags::new(envc.lease_active),
                 deadline: Some(now + ANSWER_TIMEOUT),
+                conflict_deadline: None,
                 claimed: [false; 2],
                 retries: 0,
                 conflicts: Vec::new(),
                 outcomes: BTreeMap::new(),
+                partial: None,
                 last_emit: None,
                 dirty: false,
                 finished_at: None,
@@ -3322,8 +3452,12 @@ mod tests {
         // SendFiles ketiga: antre lokal (tanpa BuildManifest), jalan setelah slot bebas.
         let e = m.send_files(now, [4; 16], C, C, vec!["/z".into()], Purpose::Drop);
         assert_eq!(count(&e, |e| matches!(e, Effect::BuildManifest { .. })), 0);
-        assert_eq!(state_of(&m, [4; 16]), TransferState::Offered);
+        assert_eq!(state_of(&m, [4; 16]), TransferState::Queued);
+        assert_eq!(states(&e), vec![TransferState::Queued]);
         let e = m.cancel(now, [1; 16]);
+        assert_eq!(state_of(&m, [4; 16]), TransferState::Preparing);
+        assert!(states(&e).contains(&TransferState::Preparing));
+        assert!(!states(&e).contains(&TransferState::Offered));
         assert!(matches!(
             e.iter().find(|e| matches!(e, Effect::BuildManifest { .. })),
             Some(Effect::BuildManifest { offer, .. }) if *offer == [4; 16]
@@ -3558,6 +3692,178 @@ mod tests {
                 entries: vec!["b.txt".into()]
             }
         );
+    }
+
+    #[test]
+    fn retries_share_the_first_conflict_deadline_even_after_a_slow_initial_save() {
+        for retry_seconds in [291, 301] {
+            let (mut m, now) = mgr_with(&[(B, true)]);
+            receive_until_accepted(
+                &mut m,
+                now,
+                vec![fw("a.txt", 1), fw("b.txt", 1)],
+                Some((0, 0)),
+            );
+            m.receive_complete(now, OFFER, cur(&m));
+            let first = now + Duration::from_secs(119);
+            let deadline = first + CONFLICT_TIMEOUT;
+            m.publish_finished(
+                first,
+                OFFER,
+                vec![
+                    (0, PublishOutcome::Published { renamed: None }),
+                    (1, PublishOutcome::Conflict),
+                ],
+            );
+            assert_eq!(view(&m).answer_deadline, Some(deadline));
+            let retry = first + Duration::from_secs(290);
+            let effects = m.resolve(retry, OFFER, vec![("b.txt".into(), EntryAction::Retry)]);
+            assert!(publish_of(&effects).is_some());
+            assert_eq!(view(&m).answer_deadline, None);
+            let result_at = first + Duration::from_secs(retry_seconds);
+            let effects = m.publish_finished(result_at, OFFER, vec![(1, PublishOutcome::Conflict)]);
+            if result_at < deadline {
+                assert_eq!(view(&m).answer_deadline, Some(deadline));
+                assert!(m.tick(deadline - Duration::from_millis(1)).is_empty());
+                assert_eq!(count(&m.tick(deadline), is_cleanup), 1);
+            } else {
+                assert_eq!(count(&effects, is_cleanup), 1);
+            }
+            let stopped = view(&m);
+            assert_eq!(
+                stopped.state,
+                TransferState::Failed {
+                    why: "conflict_timeout".into()
+                }
+            );
+            assert_eq!(stopped.received_results().unwrap()[0].entry, "a.txt");
+            assert_eq!(stopped.answer_deadline, None);
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn mixed_conflict_choices_keep_omitted_entries_staged_until_explicitly_resolved() {
+        use crate::transfer_storage::Receiver;
+        use sha2::{Digest, Sha256};
+        use std::fs;
+
+        for finish in ["skip", "rename", "cancel", "expire", "late_apply"] {
+            let (mut m, now) = mgr_with(&[(B, true)]);
+            receive_until_accepted(
+                &mut m,
+                now,
+                vec![fw("a.txt", 1), fw("b.txt", 1)],
+                Some((0, 0)),
+            );
+            let initial = m.receive_complete(now, OFFER, cur(&m));
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().canonicalize().unwrap();
+            let manifest =
+                validated(&[("a.txt", EntryKind::File, 1), ("b.txt", EntryKind::File, 1)]);
+            let mut rx =
+                Receiver::begin(&dir, manifest, vec![Sha256::digest(b"x").into(); 2], 2).unwrap();
+            for _ in 0..2 {
+                rx.write_chunk(rx.position().unwrap(), b"x").unwrap();
+            }
+            fs::write(dir.join("a.txt"), b"first").unwrap();
+            fs::write(dir.join("b.txt"), b"second").unwrap();
+            let result = rx
+                .publish_entries(&publish_of(&initial).unwrap(), || Ok(()))
+                .unwrap();
+            m.publish_finished(now, OFFER, result);
+            fs::rename(dir.join("a.txt"), dir.join("moved.txt")).unwrap();
+            let choices = m.resolve(
+                now,
+                OFFER,
+                vec![
+                    ("a.txt".into(), EntryAction::Rename(".tetituts-x".into())),
+                    ("b.txt".into(), EntryAction::Rename("b2.txt".into())),
+                ],
+            );
+            assert!(choices.iter().any(|e| matches!(e,
+                Effect::Emit(EngineEvent::Notice { code: "invalid_name", message })
+                if message.contains("a.txt"))));
+            let result = rx
+                .publish_entries(&publish_of(&choices).unwrap(), || Ok(()))
+                .unwrap();
+            assert_eq!(result.len(), 1);
+            m.publish_finished(now, OFFER, result);
+            let v = view(&m);
+            assert_eq!(
+                v.state,
+                TransferState::Conflict {
+                    entries: vec!["a.txt".into()]
+                }
+            );
+            assert_eq!(v.answer_deadline, Some(now + CONFLICT_TIMEOUT));
+            assert_eq!(v.partial.as_ref().unwrap().total, 2);
+            assert_eq!(
+                v.received_results().unwrap(),
+                [EntryResult {
+                    entry: "b.txt".into(),
+                    outcome: EntryOutcome::Published {
+                        renamed: Some("b2.txt".into())
+                    }
+                    .into(),
+                }]
+            );
+            assert_eq!(rx.pending(), vec![0]);
+            assert!(rx
+                .publish_entries(&[], || panic!("no choice"))
+                .unwrap()
+                .is_empty());
+            assert!(!dir.join("a.txt").exists());
+            let after = now + CONFLICT_TIMEOUT + Duration::from_secs(1);
+            if matches!(finish, "cancel" | "expire" | "late_apply") {
+                let effects = match finish {
+                    "cancel" => m.cancel(now, OFFER),
+                    "expire" => m.tick(after),
+                    _ => m.resolve(after, OFFER, vec![("a.txt".into(), EntryAction::Retry)]),
+                };
+                assert_eq!(count(&effects, is_cleanup), 1);
+                assert!(publish_of(&effects).is_none());
+                let final_view = view(&m);
+                assert_eq!(final_view.answer_deadline, None);
+                assert_eq!(final_view.partial, v.partial);
+                assert_eq!(
+                    final_view.state,
+                    if finish == "cancel" {
+                        TransferState::Cancelled
+                    } else {
+                        TransferState::Failed {
+                            why: "conflict_timeout".into(),
+                        }
+                    }
+                );
+                rx.cancel().unwrap();
+            } else {
+                let action = if finish == "skip" {
+                    EntryAction::Skip
+                } else {
+                    EntryAction::Rename("a2.txt".into())
+                };
+                let e = m.resolve(now, OFFER, vec![("a.txt".into(), action)]);
+                let result = rx
+                    .publish_entries(&publish_of(&e).unwrap(), || Ok(()))
+                    .unwrap();
+                m.publish_finished(now, OFFER, result);
+                let done = view(&m);
+                assert!(done.partial.is_none());
+                assert!(
+                    matches!(done.state, TransferState::Done { entries } if entries.len() == 2)
+                );
+            }
+            assert!(!dir.join("a.txt").exists());
+            assert_eq!(dir.join("a2.txt").exists(), finish == "rename");
+            assert_eq!(fs::read(dir.join("b2.txt")).unwrap(), b"x");
+            assert_eq!(fs::read(dir.join("moved.txt")).unwrap(), b"first");
+            assert_eq!(fs::read(dir.join("b.txt")).unwrap(), b"second");
+            assert_eq!(
+                fs::read_dir(&dir).unwrap().count(),
+                if finish == "rename" { 4 } else { 3 }
+            );
+        }
     }
 
     #[test]

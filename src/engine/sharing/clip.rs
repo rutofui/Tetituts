@@ -261,12 +261,16 @@ impl ClipPart {
                         }
                         _ => None,
                     };
-                    let files = match &msg {
+                    let pending = match &msg {
                         Message::ClipOffer {
-                            payload: crate::proto::ClipPayload::Files { offer },
-                            version,
-                            ..
-                        } => Some((*offer, *version)),
+                            payload, version, ..
+                        } => Some((
+                            *version,
+                            match payload {
+                                crate::proto::ClipPayload::Files { offer } => Some(*offer),
+                                crate::proto::ClipPayload::Text(_) => None,
+                            },
+                        )),
                         _ => None,
                     };
                     match cx.send(to, msg) {
@@ -276,13 +280,14 @@ impl ClipPart {
                             }
                         }
                         Err(_) => {
-                            if let Some((offer, version)) = files {
+                            if let Some((version, file)) = pending {
                                 let result = Message::ClipResult {
                                     version,
                                     applied: false,
                                 };
                                 let env = Self::env(cx);
                                 q.extend(self.sync().on_message(to, &result, env));
+                                let Some(offer) = file else { continue };
                                 reqs.push(ClipReqK2::CancelFiles {
                                     peer: Endpoint::Peer(to),
                                     offer,
@@ -671,6 +676,7 @@ impl ClipPart {
                     let now = cx.now();
                     let observed = self.observe_local(cx, now, ClipboardObservation::Send);
                     let Ok(observed) = observed else {
+                        self.sync().supersede_send_status();
                         self.status = ClipboardStatus::Failed;
                         self.origin = None;
                         self.recipient = Some(self.peer_name(*peer));
@@ -1074,6 +1080,7 @@ mod tests {
     struct Host {
         clip: TestClipboard,
         sent: Vec<(DeviceId, Message)>,
+        reject_offer: bool,
         events: Vec<EngineEvent>,
         perms: BTreeMap<DeviceId, (Perms, Perms)>,
         focus: FocusView,
@@ -1093,6 +1100,9 @@ mod tests {
 
     impl HookHost for Host {
         fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), LinkSendError> {
+            if self.reject_offer && matches!(msg, Message::ClipOffer { .. }) {
+                return Err(LinkSendError::Backpressure);
+            }
             self.sent.push((peer, msg));
             Ok(())
         }
@@ -1173,6 +1183,7 @@ mod tests {
                     write_busy: false,
                 },
                 sent: vec![],
+                reject_offer: false,
                 events: vec![],
                 perms,
                 focus,
@@ -1455,6 +1466,111 @@ mod tests {
             }]
         ));
         assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+    }
+
+    #[test]
+    fn text_offer_backpressure_fails_without_retrying() {
+        let mut r = rig(false, FocusView::Broadcast { members: vec![T1] });
+        r.host.reject_offer = true;
+        r.h.external_set_text("one copy");
+        r.tick(300);
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+        r.host.reject_offer = false;
+        r.tick(90_000);
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+        assert!(!r
+            .sent_kinds()
+            .iter()
+            .any(|m| matches!(m, Message::ClipOffer { .. })));
+    }
+
+    #[test]
+    fn timeout_is_unconfirmed_and_late_results_do_not_retry_or_overwrite() {
+        let (mut r, version) = waiting_for_t1();
+        let before = r.host.sent.len();
+        r.tick(59_999);
+        assert_eq!(r.part.view().status, ClipboardStatus::Sending);
+        r.tick(60_000);
+        assert_eq!(r.part.view().status, ClipboardStatus::Unconfirmed);
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version,
+                applied: true,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Unconfirmed);
+        assert_eq!(r.host.sent.len(), before);
+        let (mut r, version) = waiting_for_t1();
+        r.host.t0 += Duration::from_secs(60);
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version,
+                applied: false,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Unconfirmed);
+    }
+
+    #[test]
+    fn old_text_result_cannot_confirm_new_offer_after_reconnect() {
+        let (mut r, old) = waiting_for_t1();
+        r.part.session_down_k2(cx!(r), T1);
+        r.part.session_up_k2(
+            cx!(r),
+            T1,
+            ClipSession {
+                name: "lawan".into(),
+                peer_is_controller: false,
+                generation: 2,
+            },
+        );
+        r.h.external_set_text("new");
+        r.tick(600);
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        let Some((T1, Message::ClipOffer { version, .. })) = r.host.sent.last() else {
+            panic!()
+        };
+        let version = *version;
+        assert_ne!(version, old);
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version: old,
+                applied: true,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Sending);
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version,
+                applied: true,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Applied);
+    }
+
+    #[test]
+    fn new_explicit_send_with_failed_peek_owns_status_even_after_old_result_or_timeout() {
+        for result in [Some(true), Some(false), None] {
+            let (mut r, version) = waiting_for_t1();
+            r.host.clip.first_peek_busy.set(true);
+            r.part
+                .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T2 });
+            let failed = r.part.view();
+            assert_eq!(failed.status, ClipboardStatus::Failed);
+            assert_eq!(failed.recipient.as_ref().unwrap().device, T2);
+            if let Some(applied) = result {
+                r.msg(T1, Message::ClipResult { version, applied });
+            }
+            r.tick(61_000);
+            assert_eq!(r.part.view(), failed);
+        }
     }
 
     fn waiting_for_t1() -> (Rig, u64) {

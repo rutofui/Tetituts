@@ -326,3 +326,18 @@ test("macOS: izin input yang hilang tampil di atas kartu jaringan dan memegang t
   assert.deepEqual(primary(), ["network-settings"]);
   m.panel.unmount();
 });
+
+test("Mac without BLE never prompts for Bluetooth, including after rechecking permissions", async () => {
+  const raw = readRawFixtures();
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+  const withoutBle = { ...raw.state, support: [{ os: "macos", route: "ble", status: "not-in-build" }] };
+  m.panel.update(withoutBle);
+  assert.ok(row(m, "bluetooth") === null);
+  m.root.querySelector('[data-action="recheck"]').click();
+  await tick();
+  m.panel.update(withoutBle);
+  assert.ok(row(m, "bluetooth") === null);
+  m.panel.update(raw.state);
+  assert.ok(row(m, "bluetooth"));
+  m.panel.unmount();
+});

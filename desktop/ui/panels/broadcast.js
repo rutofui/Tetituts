@@ -1,3 +1,5 @@
+import { deviceLabel } from "../lib/device-label.js";
+
 const MODES = [
   ["keyboard", "Keyboard"],
   ["pointer", "Mouse"],
@@ -32,7 +34,8 @@ export function mount(root, ctx) {
     return e;
   };
 
-  let state = ctx.state?.get?.() ?? null;
+  const labeledState = (s) => s && { ...s, peers: (s.peers ?? []).map((p) => ({ ...p, name: deviceLabel(s, p.id) })) };
+  let state = labeledState(ctx.state?.get?.());
   const chosen = new Map(); // peer -> ID monitor stabil; null bila perlu dipilih kembali
   let mode = "both";
   // "Dikeluarkan" = peer yang broadcast_start-nya BERHASIL dari panel ini (started) DAN pernah
@@ -53,8 +56,7 @@ export function mount(root, ctx) {
   const selectedTargets = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p))
     .map((p) => ({ peer: p.id, monitor: p.monitors.findIndex((m) => m.id === chosen.get(p.id)) }));
   const canStart = (targets) => state?.me?.controller === true && !busy && !active()
-    && targets.length > 0 && targets.every((t) => t.monitor >= 0)
-    && !peers().some((p) => p.online && chosen.get(p.id) === null);
+    && targets.length > 0 && targets.length === chosen.size && targets.every((t) => t.monitor >= 0);
 
   // Teks yang sama berturut-turut diberi/dilepas NBSP di akhir supaya aria-live tetap diumumkan ulang.
   function say(t) {
@@ -243,10 +245,10 @@ export function mount(root, ctx) {
     if (!canStart(targets)) go.setAttribute("aria-disabled", "true");
     // Alasan tombol Mulai nonaktif; pengendali mati sudah dijelaskan petunjuk di atas.
     const lostSel = peers().filter((p) => p.online && chosen.get(p.id) === null);
-    const unavailable = peers().filter((p) => chosen.has(p.id) && chosen.get(p.id) !== null && unavailableReason(p));
+    const unavailable = peers().filter((p) => chosen.has(p.id) && unavailableReason(p));
     const why = active() || busy || state?.me?.controller !== true ? ""
       : lostSel.length ? lostSel.map(lostMonitorText).join(" ")
-      : !targets.length && unavailable.length ? `The selected devices are unavailable. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
+      : unavailable.length ? `Deselect unavailable devices to continue. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
       : targets.length ? ""
       : !peers().length ? "Pair a device first, then select it here."
       : peers().every(unavailableReason) ? "No device can receive a broadcast yet. See the reason next to each device."
@@ -272,10 +274,15 @@ export function mount(root, ctx) {
   return {
     update(s) {
       if (dead) return;
-      state = s;
+      state = labeledState(s);
       for (const [id, mon] of [...chosen]) {
         const p = peers().find((x) => x.id === id);
-        if (!p) chosen.delete(id);
+        // Never start a smaller broadcast silently after a device is forgotten.
+        if (!p && !active()) {
+          chosen.clear();
+          message = "A selected device is no longer paired. Select the broadcast targets again.";
+          break;
+        } else if (!p) chosen.delete(id);
         else if (p.online && mon != null && !p.monitors?.some((m) => m.id === mon)) {
           chosen.set(id, null);
         }

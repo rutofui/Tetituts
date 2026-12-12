@@ -1,3 +1,5 @@
+import { deviceLabel } from "../lib/device-label.js";
+
 const TRANSFER_EVENT = "tetituts://transfer";
 
 // Kode `why` dari src/transfer_mgr.rs (reject_text, cancel_text, dan literal Failed{why}).
@@ -16,7 +18,9 @@ const WHY = {
   nothing_to_send: "there are no files to send",
   file_too_large: "the file is too large",
   expired: "the offer expired",
+  conflict_timeout: "the time to resolve file names expired",
   no_answer: "the recipient did not respond",
+  offer_not_sent: "the file offer could not be sent. Check the connection and try again",
   declined: "the recipient declined the offer",
   no_permission: "permission to send files is required",
   busy: "the target device is busy",
@@ -49,9 +53,13 @@ function errText(e) {
   return (e && typeof e.message === "string" && e.message) || "Something went wrong.";
 }
 
-// Nama baru dari pengguna: tanpa pemisah path dan bukan "." / "..".
+// Early feedback for common invalid names. The desktop and storage both
+// enforce validate_publish_name, including the UTF-8 component limit.
 function badName(name) {
-  return !name || name === "." || name === ".." || /[\\/\0]/.test(name);
+  const stem = name.split(".", 1)[0].replace(/ +$/, "");
+  return !name || new TextEncoder().encode(name).length > 255 || /[. ]$/.test(name)
+    || /^\.tetituts-/i.test(name) || /[\\/:<>"|?*\p{Cc}\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]/u.test(name)
+    || /^(con|prn|aux|nul|conin\$|conout\$|(com|lpt)[0-9¹²³])$/i.test(stem);
 }
 
 export function mount(root, ctx) {
@@ -159,10 +167,8 @@ export function mount(root, ctx) {
   const leftCol = h("div", { class: "transfer-col" }, secZones, secClip);
   const grid = h("div", { class: "transfer-grid" }, leftCol, secTransfers);
 
-  const nameOf = (id) => {
-    const p = state?.peers?.find((x) => x.id === id) ?? state?.roster?.find((x) => x.id === id);
-    return p?.name ?? `device ${String(id ?? "").slice(0, 8)}`;
-  };
+  const nameOf = (id, origin) => deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`, [origin]);
+  const routeName = (p, other) => p?.name && deviceLabel(state, p.device, p.name, [p, other]);
 
   // ---------------------------------------------------------------- data
   function ingest(next) {
@@ -180,13 +186,13 @@ export function mount(root, ctx) {
         prev.t = now;
       }
       if (t.state?.type !== "conflict") { choices.delete(t.offer); drafts.delete(t.offer); }
-      if (!needsAnswer(t)) answerAt.delete(t.offer);
+      if (!needsAction(t) || answerAt.get(t.offer)?.phase !== t.state.type) answerAt.delete(t.offer);
       // ID tawaran bisa dipakai ulang setelah catatan berakhir kedaluwarsa: tawaran aktif baru
       // dengan ID yang pernah disembunyikan harus tampil lagi.
       if (!TERMINAL.has(t.state?.type)) dismissed.delete(t.offer);
       const held = resolving.get(t.offer);
       if (held && held.sig !== conflictSig(t)) { clearTimeout(held.timer); resolving.delete(t.offer); }
-      if (!["offered", "accepted", "running", "suspended", "verified", "conflict"].includes(t.state?.type)) cancelling.delete(t.offer);
+      if (!["queued", "preparing", "offered", "accepted", "running", "suspended", "verified", "conflict"].includes(t.state?.type)) cancelling.delete(t.offer);
     }
     for (const m of [rates, choices, drafts, notes, seenStatus, cards, answerAt]) for (const k of [...m.keys()]) if (!live.has(k)) m.delete(k);
     for (const k of [...dismissed.keys()]) if (!live.has(k)) dismissed.delete(k);
@@ -204,13 +210,15 @@ export function mount(root, ctx) {
   function stamp(snapshot) {
     const t0 = mono();
     for (const t of snapshot.transfers ?? []) {
-      if (!needsAnswer(t)) continue;
+      if (!needsAction(t)) continue;
       // Snapshot penuh tanpa sisa waktu: jangan biarkan angka lama tampil.
       // Tenggat tidak pernah mundur selama tawaran yang sama menunggu: snapshot yang tertunda
       // di jalan tidak memperpanjang hitung mundur.
       if (Number.isFinite(t.answer_in_ms)) {
         const at = t0 + t.answer_in_ms;
-        answerAt.set(t.offer, Math.min(at, answerAt.get(t.offer) ?? at));
+        const prev = answerAt.get(t.offer);
+        const phase = t.state.type;
+        answerAt.set(t.offer, { phase, at: prev?.phase === phase ? Math.min(at, prev.at) : at });
       } else answerAt.delete(t.offer);
     }
   }
@@ -246,21 +254,22 @@ export function mount(root, ctx) {
   function zones() {
     if (!state) return [];
     const direct = (state.peers ?? []).filter((p) => state.me?.controller || p.online).map((p) => {
+      const name = nameOf(p.id);
       const fix = p.online && !p.my_perms?.files_send;
       let why = null;
       if (!p.online) why = "device disconnected";
-      else if (fix) why = `In Devices, allow this computer to send files to ${p.name}.`;
+      else if (fix) why = `In Devices, allow this computer to send files to ${name}.`;
       else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
         why = "this device is not accepting files";
       }
-      return { id: p.id, name: p.name, label: p.receive_label, why, fix };
+      return { id: p.id, name, label: p.receive_label, why, fix };
     });
     if (state.me?.controller) return direct;
 
     // The engine sends to connected peers directly, even if neither controls input.
     const directIds = new Set(direct.map((p) => p.id));
     const relayed = (state.roster ?? []).filter((r) => !directIds.has(r.id)).map((r) => ({
-      id: r.id, name: r.name, label: r.receive_label,
+      id: r.id, name: nameOf(r.id), label: r.receive_label,
       why: !r.files_receive ? "this device is not accepting files" : null,
     }));
     return direct.concat(relayed);
@@ -318,7 +327,7 @@ export function mount(root, ctx) {
       await ctx.ipc.invoke("files_send", { peer: z.id, paths });
       if (dead) return;
       files = [];
-      dropMsg = `Offered ${paths.length} item${paths.length === 1 ? "" : "s"} to ${z.name}.`;
+      dropMsg = `Requested transfer of ${paths.length} item${paths.length === 1 ? "" : "s"} to ${z.name}.`;
     } catch (e) {
       if (dead) return;
       dropMsg = `Could not send files to ${z.name}. ${errText(e)}`;
@@ -355,7 +364,8 @@ export function mount(root, ctx) {
       if (z.label) details.appendChild(text("span", {}, `Destination folder: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
       li.appendChild(details);
-      if (z.fix) li.appendChild(btn("Manage permissions", () => ctx.show?.("devices"), { "data-fk": `z:${z.id}|perms` }));
+      if (z.fix) li.appendChild(btn("Manage permissions", () => ctx.show?.("devices", { filesFor: z.id }),
+        { "data-fk": `z:${z.id}|perms`, "aria-label": `Manage permissions for ${z.name}` }));
       const label = on ? "Selected" : "Select";
       li.appendChild(btn(label, () => {
         if (sending || z.why) return;
@@ -404,22 +414,48 @@ export function mount(root, ctx) {
     const locked = resolving.has(t.offer);
     const lock = (attrs) => (locked ? { ...attrs, "aria-disabled": "true" } : attrs);
     const ul = h("ul", { "data-conflicts": "" });
+    const inputs = new Map();
     for (const entry of entries) {
       const row = h("li", { "data-entry": entry });
       row.appendChild(text("span", {}, entry));
       const input = h("input", { type: "text", "aria-label": `New name for ${entry}`, placeholder: "New name", "data-fk": fk("name", entry), readonly: locked });
       input.value = dr.get(entry) ?? "";
-      input.addEventListener("input", () => dr.set(entry, input.value));
+      inputs.set(entry, input);
+      input.addEventListener("input", () => {
+        const card = cards.get(t.offer);
+        if (card?.li !== li || resolving.has(t.offer)) return;
+        dr.set(entry, input.value);
+        // Editing invalidates even a bulk choice. Keep the live input node
+        // and its selection, including during IME composition and progress events.
+        const cleared = ch.delete(entry);
+        if (cleared) {
+          for (const button of row.querySelectorAll("button")) button.setAttribute("aria-pressed", "false");
+          apply.setAttribute("aria-disabled", "true");
+        }
+        setText(summary, input.value ? "Select Rename or press Enter to confirm the new name." : "No action selected");
+        const hadNote = notes.delete(t.offer);
+        if (hadNote) {
+          const note = li.querySelector("[data-note]");
+          if (note) note.hidden = true;
+        }
+        if (hadNote || cleared) card.sig = cardSig(t);
+      });
       row.appendChild(input);
       const pick = (action) => { if (resolving.has(t.offer)) return; ch.set(entry, action); notes.delete(t.offer); render(); };
       const doRename = () => {
         if (resolving.has(t.offer)) return;
-        const name = (input.value ?? "").trim();
-        dr.set(entry, input.value ?? "");
-        if (badName(name)) { notes.set(t.offer, `Enter a valid new name for ${entry} without slashes.`); render(); shout(announce, notes.get(t.offer)); return; }
+        const name = input.value ?? "";
+        dr.set(entry, name);
+        if (badName(name)) {
+          ch.delete(entry);
+          notes.set(t.offer, `Enter a valid new name for ${entry}. Avoid reserved names, path separators, and trailing spaces or periods.`);
+          render();
+          shout(announce, notes.get(t.offer));
+          return;
+        }
         pick({ type: "rename", name });
       };
-      input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); doRename(); } });
+      input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault?.(); doRename(); } });
       const c = ch.get(entry);
       const on = (type) => ({ "aria-pressed": String(c?.type === type) }); // pilihan terlihat pada tombolnya
       row.appendChild(btn("Rename", doRename, lock({ "data-fk": fk("rename", entry), ...on("rename") })));
@@ -427,7 +463,10 @@ export function mount(root, ctx) {
       row.appendChild(btn("Retry save", () => pick({ type: "retry" }), lock({
         "data-fk": fk("retry", entry), ...on("retry"), title: "Try saving with the same name after moving the existing file",
       })));
-      row.appendChild(text("span", { "data-choice": "" }, c ? ` Choice: ${c.type === "rename" ? `rename to ${c.name}` : c.type === "skip" ? "skip" : "retry with the same name"}` : " No action selected"));
+      const summary = text("span", { "data-choice": "", "aria-live": "polite" }, c
+        ? `Choice: ${c.type === "rename" ? `rename to ${c.name}` : c.type === "skip" ? "skip" : "retry with the same name"}`
+        : input.value ? "Select Rename or press Enter to confirm the new name." : "No action selected");
+      row.appendChild(summary);
       ul.appendChild(row);
     }
     li.appendChild(text("p", { class: "conflict-help" },
@@ -439,10 +478,27 @@ export function mount(root, ctx) {
         btn("Retry all saves", () => all({ type: "retry" }), lock({ "data-fk": `t:${t.offer}|retry-all` }))));
     }
     li.appendChild(ul);
-    const ready = entries.length > 0 && entries.every((e) => ch.has(e));
-    li.appendChild(btn("Apply choices", () => {
-      if (!ready) { notes.set(t.offer, "Choose an action for each conflicting name."); render(); shout(announce, notes.get(t.offer)); return; }
-      if (resolving.has(t.offer)) return; // klik ganda sebelum engine menjawab
+    const ready = () => entries.length > 0 && entries.every((entry) => {
+      const action = ch.get(entry);
+      const value = inputs.get(entry).value;
+      return action && value === (dr.get(entry) ?? "")
+        && (action.type !== "rename" || (action.name === value && !badName(value)));
+    });
+    const apply = btn("Apply choices", () => {
+      if (cards.get(t.offer)?.li !== li || resolving.has(t.offer)) return;
+      // Validate the visible value again in case the WebView missed an input event.
+      if (!ready()) {
+        for (const [entry, input] of inputs) {
+          if (input.value !== (dr.get(entry) ?? "")) {
+            dr.set(entry, input.value);
+            ch.delete(entry);
+          }
+        }
+        notes.set(t.offer, "Choose an action for each conflicting name.");
+        render();
+        shout(announce, notes.get(t.offer));
+        return;
+      }
       // Setiap pengiriman punya identitas sendiri: jawaban terlambat dari pengiriman lama
       // tidak boleh melepas kunci pengiriman yang lebih baru.
       const held = { sig: conflictSig(t), timer: null };
@@ -463,11 +519,11 @@ export function mount(root, ctx) {
         held.timer = setTimeout(unlock, RESOLVE_HOLD_MS);
         held.timer?.unref?.();
       });
-    }, { "data-fk": `t:${t.offer}|apply`, ...(ready && !resolving.has(t.offer) ? {} : { "aria-disabled": "true" }), ...(resolving.has(t.offer) ? { "aria-busy": "true" } : {}) }));
+    }, { "data-fk": `t:${t.offer}|apply`, ...(ready() && !locked ? {} : { "aria-disabled": "true" }), ...(locked ? { "aria-busy": "true" } : {}) });
+    li.appendChild(apply);
   }
 
-  function renderDone(t, li) {
-    const entries = t.state.entries ?? [];
+  function renderResults(t, li, entries) {
     const ul = h("ul", { "data-results": "" });
     for (const e of entries) {
       const o = e.outcome?.type;
@@ -488,10 +544,10 @@ export function mount(root, ctx) {
 
   function renderTransfer(t, changes) {
     const li = h("li", { "data-transfer": t.offer, "data-state": t.state?.type ?? "", "data-fk": `t:${t.offer}`, tabindex: "-1" });
-    const via = nameOf(t.peer);
+    const via = nameOf(t.peer, t.origin);
     // PeerName = { device, name } (KLARIFIKASI KEPUTUSAN-KONTRAK); asal dibandingkan lewat device.
     const direct = t.origin?.device === t.peer;
-    const from = t.origin?.name && !direct ? `, from ${t.origin.name}` : "";
+    const from = t.origin?.name && !direct ? `, from ${routeName(t.origin)}` : "";
     const dir = t.direction === "receive"
       ? (direct ? `Receiving from ${via}` : `Receiving via ${via}${from}`)
       : `Sending via ${via}`;
@@ -499,7 +555,10 @@ export function mount(root, ctx) {
     const st = t.state ?? {};
     let status = "";
     let cancelable = !needsAnswer(t);
+    const partial = t.direction === "receive" && ["conflict", "cancelled", "failed"].includes(st.type) ? t.partial : null;
     switch (st.type) {
+      case "queued": status = "Queued. Waiting for a transfer slot."; break;
+      case "preparing": status = "Preparing files to send…"; break;
       case "offered": status = t.direction === "receive" ? "Accept this transfer?" : "Waiting for the recipient"; break;
       case "accepted": status = "Offer accepted. Preparing transfer…"; break;
       case "running": status = "In progress"; break;
@@ -522,31 +581,45 @@ export function mount(root, ctx) {
       case "cancelled": status = "Canceled"; cancelable = false; break;
       default: status = "Unknown status"; cancelable = false;
     }
+    if (partial?.entries?.length) {
+      const saved = partial.entries.filter((e) => e.outcome?.type === "published").length;
+      const left = partial.total - partial.entries.length;
+      const remaining = `${left} remaining item${left === 1 ? "" : "s"}`;
+      if (st.type === "cancelled") status = left > 0 ? `Canceled the transfer of ${remaining}.` : "Cancellation arrived after saving finished.";
+      else if (st.why === "conflict_timeout") status = `Time expired before ${remaining} could be saved.`;
+      status = `Saved ${saved} of ${partial.total} item${partial.total === 1 ? "" : "s"}. ${status}`;
+    }
     li.appendChild(text("p", { "data-status": "" }, status));
     const prev = seenStatus.get(t.offer);
     if (needsAction(t)) li.setAttribute("data-awaiting", "");
     if (prev !== status && (prev !== undefined || needsAction(t))) changes.push(`${dir}: ${t.label}. ${status}.`);
-    if (prev !== status && needsAnswer(t) && root.hidden) {
-      ctx.notify?.(`${dir}: ${t.label}. Accept or decline this transfer.`, { panel: "transfer", label: "View transfer", offer: t.offer });
+    const previousPhase = cards.get(t.offer)?.li.getAttribute("data-state");
+    if (previousPhase !== st.type && t.direction === "receive" && needsAction(t) && root.hidden) {
+      const prompt = needsAnswer(t) ? "Accept or decline this transfer." : "Resolve file names to finish saving.";
+      ctx.notify?.(`${dir}: ${t.label}. ${prompt}`, { panel: "transfer", label: "View transfer", offer: t.offer });
     }
     seenStatus.set(t.offer, status);
 
     let prog = null, line = null, deadline = null;
     if (needsAnswer(t)) {
       if (Number.isFinite(t.total) && t.total >= 0) li.appendChild(text("p", { "data-size": "" }, `Size: ${fmtBytes(t.total)}`));
-      deadline = li.appendChild(text("p", { "data-deadline": "" }, ""));
     }
+    if (needsAction(t)) deadline = li.appendChild(text("p", { "data-deadline": "" }, ""));
     if (["running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {
       prog = li.appendChild(h("progress", { "aria-label": `Progress for ${t.label}` }));
       line = li.appendChild(text("p", { "data-progress": "" }, ""));
     }
 
     if (st.type === "offered" && t.direction === "receive") {
-      li.appendChild(btn("Accept", () => call(t.offer, "transfer_answer", { offer: t.offer, accept: true }), { "data-fk": `t:${t.offer}|accept` }));
-      li.appendChild(btn("Decline", () => call(t.offer, "transfer_answer", { offer: t.offer, accept: false }), { "data-fk": `t:${t.offer}|decline` }));
+      for (const [action, label] of [["accept", "Accept"], ["decline", "Decline"]]) {
+        li.appendChild(btn(label, () => call(t.offer, "transfer_answer", { offer: t.offer, accept: action === "accept" }), {
+          "data-fk": `t:${t.offer}|${action}`, "aria-label": `${label} ${t.label}. ${dir}`,
+        }));
+      }
     }
     if (st.type === "conflict") renderConflict(t, li);
-    if (st.type === "done") renderDone(t, li);
+    if (st.type === "done") renderResults(t, li, st.entries ?? []);
+    else if (partial?.entries?.length) renderResults(t, li, partial.entries);
 
     if (cancelable) {
       if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Waiting for cancellation confirmation."));
@@ -570,12 +643,13 @@ export function mount(root, ctx) {
   // Sisa waktu menjawab tawaran masuk, diperbarui di tempat; kembalikan ms sampai detik berikutnya.
   function fillDeadline(c, t) {
     if (!c.deadline) return Infinity;
-    const at = answerAt.get(t.offer);
+    const at = answerAt.get(t.offer)?.at;
     c.deadline.hidden = at === undefined; // engine lama tanpa answer_in_ms: jangan menebak
     if (at === undefined) return Infinity;
     const left = at - mono();
     const secs = Math.max(0, Math.ceil(left / 1000));
-    setText(c.deadline, secs > 0 ? `Respond in about ${secs} second${secs === 1 ? "" : "s"}.` : "Time to respond is almost up.");
+    const action = t.state?.type === "conflict" ? "Resolve names" : "Respond";
+    setText(c.deadline, secs > 0 ? `${action} in about ${secs} second${secs === 1 ? "" : "s"}.` : "Time to respond is almost up.");
     return secs > 0 ? left - (secs - 1) * 1000 : Infinity;
   }
 
@@ -597,7 +671,7 @@ export function mount(root, ctx) {
   // Semua yang memengaruhi isi kartu selain `done` (progres diperbarui di tempat).
   function cardSig(t) {
     const { done, answer_in_ms, ...rest } = t; // eslint-disable-line no-unused-vars
-    return JSON.stringify([rest, nameOf(t.peer), notes.get(t.offer) ?? null, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
+    return JSON.stringify([rest, nameOf(t.peer, t.origin), routeName(t.origin), notes.get(t.offer) ?? null, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
   }
 
   // Progres + laju di tempat. Laju lebih tua dari STALL_MS tidak ditampilkan; kembalikan sisa waktu
@@ -618,8 +692,11 @@ export function mount(root, ctx) {
   const listUl = h("ul", {});
   const listEmpty = text("p", {}, "No transfers yet.");
   function drawTransfers() {
+    const deadline = (t) => answerAt.get(t.offer)?.at ?? Infinity;
     const list = [...(state?.transfers ?? [])].filter((t) => !dismissed.has(t.offer)).sort((a, b) =>
-      Number(needsAnswer(b)) - Number(needsAnswer(a)) || Number(needsAction(b)) - Number(needsAction(a)));
+      Number(needsAction(b)) - Number(needsAction(a))
+      || deadline(a) - deadline(b)
+      || Number(needsAnswer(b)) - Number(needsAnswer(a)));
     sync(grid, list.length && needsAction(list[0]) ? [secTransfers, leftCol] : [leftCol, secTransfers]);
     const changes = [];
     const now = Date.now();
@@ -649,6 +726,7 @@ export function mount(root, ctx) {
       s = ({
         idle: "Sync enabled",
         sending: "Sending clipboard contents",
+        unconfirmed: "Receipt not confirmed. Check the destination clipboard before sending again.",
         receiving: "Preparing files. You can still use your local clipboard.",
         applied: "Ready to paste",
         too_large: "Clipboard contents are too large to send",
@@ -657,12 +735,12 @@ export function mount(root, ctx) {
     }
     setText(clipStatus, s);
     // Alur B -> C: origin/recipient hanya bila backend mengisinya (KEPUTUSAN-KONTRAK, diisi di G3).
-    const o = cb.origin?.name, r = cb.recipient?.name;
+    const o = routeName(cb.origin, cb.recipient), r = routeName(cb.recipient, cb.origin);
     setText(clipRoute, `${o ? `From: ${o}` : ""}${o && r ? ". " : ""}${r ? `Recipient: ${r}` : ""}`);
     clipRoute.hidden = !(o || r);
     setText(clipLive, clipMsg);
     const sig = JSON.stringify([cb.paused, !!state?.me?.controller,
-      (state?.peers ?? []).map((p) => [p.id, p.name, p.online, p.my_perms?.clip_read, p.their_perms?.clip_write])]);
+      (state?.peers ?? []).map((p) => [p.id, nameOf(p.id), p.online, p.my_perms?.clip_read, p.their_perms?.clip_write])]);
     if (sig === sigs.clip) return;
     sigs.clip = sig;
     const kids = [btn(cb.paused ? "Resume sync" : "Pause sync", async () => {
@@ -675,12 +753,14 @@ export function mount(root, ctx) {
         // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
         // mengizinkan clipboard-nya ditulis.
         const why = cb.paused ? "sync is paused" : !p.online ? "device disconnected" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "clipboard access requires permission" : null;
-        kids.push(btn(`Send to ${p.name}`, async () => {
-          if (why) { clipMsg = `Could not send the clipboard to ${p.name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
+        const name = nameOf(p.id);
+        kids.push(btn(`Send to ${name}`, async () => {
+          if (dead || sig !== sigs.clip) return; // The device or its permissions changed before activation.
+          if (why) { clipMsg = `Could not send the clipboard to ${name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
           try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
           shout(clipLive, clipMsg);
           render();
-        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Send to ${p.name}, ${why}` } : {}) }));
+        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Send to ${name}, ${why}` } : {}) }));
       }
     }
     clipBox.replaceChildren(...kids);

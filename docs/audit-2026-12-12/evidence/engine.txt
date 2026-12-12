@@ -1,0 +1,29 @@
+2792e672facb9b3ed42a3fc7ef333380f5e1a367
+Rust · temporary tests · diagnostic output only
+
+test engine::sharing::clip::tests::audit_text_offer_backpressure ... rejecting text offer with Backpressure
+immediate status=Sending, extra requests=0
+time=1000ms status=Sending
+time=30000ms status=Sending
+time=300000ms status=Sending
+time=3600000ms status=Sending
+
+test transfer_mgr::tests::audit_choices_to_real_storage ... first result: [(0, Conflict), (1, Conflict)]
+actions [(1, Rename("b2.txt"))] -> [(0, Published { renamed: None }), (1, Published { renamed: Some("b2.txt") })]
+final state Done { entries: [EntryResult { entry: "a.txt", outcome: Published { renamed: None } }, EntryResult { entry: "b.txt", outcome: Published { renamed: Some("b2.txt") } }] }, original a now contains received payload: true
+first result: [(0, Published { renamed: None }), (1, Conflict)]
+final state Cancelled, original a now contains received payload: true
+
+test audit_denied_broadcast_lifecycle ... lifecycle before start: OK
+mode=Local, target controlled=false, lifecycle=sesi_aktif
+mode=Local, target controlled=false, lifecycle=sesi_aktif
+mode=Local, target controlled=false, lifecycle=sesi_aktif
+
+test audit_wake_without_unlock ... before sleep: rejected
+after wake (no unlock), controlled=true
+
+test engine::control::tests::audit_observe_after_failure ... fault=false epoch=1 focus=Local adapter=Some(Observe) release_failed=false controller_approved=true
+fault=false epoch=2 focus=Local adapter=Some(Observe) release_failed=false controller_approved=true
+fault=true epoch=1 focus=Local adapter=Some(Suppress) release_failed=true controller_approved=false
+fault=true epoch=2 focus=Local adapter=Some(Observe) release_failed=true controller_approved=false
+

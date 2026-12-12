@@ -762,6 +762,7 @@ mod unix {
         failed: bool,
         tops: Vec<(u32, String)>,
         done: BTreeMap<u32, PublishOutcome>,
+        conflicts: BTreeSet<u32>,
         entries_started: bool,
     }
 
@@ -836,6 +837,7 @@ mod unix {
             let mut receiver = Self {
                 tops,
                 done: BTreeMap::new(),
+                conflicts: BTreeSet::new(),
                 entries_started: false,
                 stage,
                 manifest,
@@ -971,7 +973,8 @@ mod unix {
         /// transfer lengkap, tidak gagal, dan `publish` belum dipakai (selain itu
         /// `InvalidInput`). Indeks tak dikenal atau nama `Rename` tidak sah ditolak
         /// (`InvalidInput`) sebelum menyentuh apa pun; aksi untuk entri yang sudah
-        /// berstatus akhir diabaikan; entri tanpa aksi memakai `Keep`.
+        /// berstatus akhir diabaikan. Hanya entri baru yang memakai `Keep` secara
+        /// default. Konflik memerlukan aksi eksplisit pada percobaan berikutnya.
         /// `authorize` dipanggil sebelum tiap rename/hapus; `Err` menghentikan
         /// panggilan (yang sudah terbit tetap terbit dan tercatat di `outcomes`).
         /// `Conflict` (nama terpakai atau nama cadangan `.tetituts-`) bukan status
@@ -1021,7 +1024,13 @@ mod unix {
                 if self.done.contains_key(index) {
                     continue;
                 }
-                let action = chosen.get(index).copied().unwrap_or(&PublishAction::Keep);
+                // A conflict stays staged until the owner explicitly chooses an
+                // action, even if the original name is now free.
+                let action = match chosen.get(index) {
+                    Some(action) => *action,
+                    None if self.conflicts.contains(index) => continue,
+                    None => &PublishAction::Keep,
+                };
                 let outcome = match action {
                     PublishAction::Skip => {
                         authorize()?;
@@ -1069,7 +1078,10 @@ mod unix {
                         }
                     }
                 };
-                if outcome != PublishOutcome::Conflict {
+                if outcome == PublishOutcome::Conflict {
+                    self.conflicts.insert(*index);
+                } else {
+                    self.conflicts.remove(index);
                     self.done.insert(*index, outcome.clone());
                 }
                 results.push((*index, outcome));
@@ -1580,6 +1592,7 @@ mod win {
         failed: bool,
         tops: Vec<(u32, String)>,
         done: BTreeMap<u32, PublishOutcome>,
+        conflicts: BTreeSet<u32>,
         entries_started: bool,
     }
 
@@ -1647,6 +1660,7 @@ mod win {
             let mut receiver = Self {
                 tops,
                 done: BTreeMap::new(),
+                conflicts: BTreeSet::new(),
                 entries_started: false,
                 stage,
                 manifest,
@@ -1815,7 +1829,13 @@ mod win {
                 if self.done.contains_key(index) {
                     continue;
                 }
-                let action = chosen.get(index).copied().unwrap_or(&PublishAction::Keep);
+                // A conflict stays staged until the owner explicitly chooses an
+                // action, even if the original name is now free.
+                let action = match chosen.get(index) {
+                    Some(action) => *action,
+                    None if self.conflicts.contains(index) => continue,
+                    None => &PublishAction::Keep,
+                };
                 let source = self.stage.dir.join(name);
                 let outcome = match action {
                     PublishAction::Skip => {
@@ -1862,7 +1882,10 @@ mod win {
                         }
                     }
                 };
-                if outcome != PublishOutcome::Conflict {
+                if outcome == PublishOutcome::Conflict {
+                    self.conflicts.insert(*index);
+                } else {
+                    self.conflicts.remove(index);
                     self.done.insert(*index, outcome.clone());
                 }
                 results.push((*index, outcome));

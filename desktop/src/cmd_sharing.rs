@@ -3,7 +3,7 @@
 //!
 //! Perintah: diteruskan ke engine lewat
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
-//! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
+//! Invalid rename choices stay pending. A mixed batch forwards only valid actions.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `peer`: `hex_arg::PeerArg` (hex 64 karakter = `DeviceId`); `offer`: `hex_arg::OfferArg` (hex 32 karakter = `OfferId`); id rusak ditolak di batas IPC.
 //! - `paths`: 1..=10000 jalur absolut (<= 4096 karakter, tanpa `..`/NUL); `actions`: <= 10000 `ResolveAction`
@@ -11,7 +11,7 @@
 //! - Hasil `files_send`: `Reply::Offer` -> `{ offer: "<32 hex>" }`.
 //! - `transfer_reveal`: perlihatkan berkas yang diterima tawaran itu di pengelola berkas. Lokasi
 //!   diambil dari `TransferView.saved_dir` snapshot terakhir (folder terbit aktual, bukan
-//!   pengaturan saat ini); hanya transfer masuk berkas yang selesai dengan entri terbit.
+//!   pengaturan saat ini); hanya transfer masuk dengan entri terbit.
 //! - Engine produksi selalu memasang kait berbagi (TIKET T1), jadi `runtime::build`
 //!   menyalakan `Rt::sharing`. Penjaga `belum_tersedia` (Notice, tanpa memanggil engine) tetap
 //!   ada untuk `Rt` tanpa kait (runtime uji `Harness::without_sharing`).
@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tetituts::engine::api::{
     codes, hexid, AppState, EngineCommand, EngineError, EntryAction, EntryOutcomeView, Reply,
-    ResolveAction, TransferDirection, TransferState,
+    ResolveAction,
 };
 
 const MAX_PATHS: usize = 10_000;
@@ -132,20 +132,6 @@ fn check_entry(entry: &str) -> Result<(), EngineError> {
     Ok(())
 }
 
-fn check_rename(name: &str) -> Result<(), EngineError> {
-    let bad = name.is_empty()
-        || name.len() > 255
-        || name == "."
-        || name == ".."
-        || name.contains(['/', '\\', '\0']);
-    if bad {
-        return Err(invalid(
-            "Provide one file name without path separators or NUL characters. The names '.' and '..' are reserved.",
-        ));
-    }
-    Ok(())
-}
-
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn transfer_resolve(
     rt: tauri::State<'_, Rt>,
@@ -158,17 +144,37 @@ pub fn transfer_resolve(
             "A maximum of {MAX_ACTIONS} actions is allowed."
         )));
     }
-    for a in &actions {
+    let mut valid = Vec::with_capacity(actions.len());
+    let mut rejected = Vec::new();
+    for a in actions {
         check_entry(&a.entry)?;
-        if let EntryAction::Rename(name) = &a.action {
-            check_rename(name)?;
+        if matches!(&a.action, EntryAction::Rename(name)
+            if tetituts::transfer_storage::validate_publish_name(name).is_err())
+        {
+            rejected.push(a.entry);
+        } else {
+            valid.push(a.into_pair());
         }
+    }
+    if let Some(entry) = rejected.first() {
+        let message = if rejected.len() == 1 {
+            format!("Choose a valid new name for {entry}.")
+        } else {
+            format!(
+                "Choose valid new names for {} items, including {entry}.",
+                rejected.len()
+            )
+        };
+        if valid.is_empty() {
+            return Err(invalid(message));
+        }
+        rt.notice("invalid_name", message);
     }
     done(
         &rt,
         EngineCommand::ResolveTransfer {
             offer: offer.offer_id(),
-            actions: actions.into_iter().map(ResolveAction::into_pair).collect(),
+            actions: valid,
         },
     )
 }
@@ -196,12 +202,8 @@ fn reveal_target(state: &AppState, offer: [u8; 16]) -> Result<PathBuf, EngineErr
         .iter()
         .find(|t| t.offer == offer)
         .ok_or_else(|| invalid("The transfer could not be found."))?;
-    let (TransferDirection::Receive, TransferState::Done { entries }, Some(dir)) =
-        (&t.direction, &t.state, &t.saved_dir)
-    else {
-        return Err(invalid(
-            "The selected transfer is not a completed incoming file transfer.",
-        ));
+    let (Some(entries), Some(dir)) = (t.received_results(), &t.saved_dir) else {
+        return Err(invalid("No saved files are available for this transfer."));
     };
     let names: Vec<&str> = entries
         .iter()
@@ -256,6 +258,7 @@ pub fn transfer_reveal(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), 
 mod tests {
     use super::*;
     use crate::cmd_state::testkit::Harness;
+    use tetituts::engine::api::{TransferDirection, TransferState};
 
     const P: PeerArg = crate::hex_arg::HexId([0x11; 32]);
     const O: OfferArg = crate::hex_arg::HexId([0x22; 16]);
@@ -294,6 +297,27 @@ mod tests {
         let done = |entries| TransferState::Done { entries };
         let code = |r: Result<PathBuf, EngineError>| r.unwrap_err().code;
 
+        t.partial = Some(tetituts::engine::api::PartialTransfer {
+            total: 2,
+            entries: vec![published("a.txt", Some("a (2).txt"))],
+        });
+        for state in [
+            TransferState::Conflict {
+                entries: vec!["b.txt".into()],
+            },
+            TransferState::Cancelled,
+            TransferState::Failed {
+                why: "conflict_timeout".into(),
+            },
+        ] {
+            t.state = state;
+            set(&mut st, &t);
+            assert_eq!(
+                reveal_target(&st, [0x22; 16]).unwrap(),
+                dir.join("a (2).txt")
+            );
+        }
+        t.partial = None;
         t.state = done(vec![published("a.txt", None)]);
         set(&mut st, &t);
         assert_eq!(reveal_target(&st, [0x22; 16]).unwrap(), dir.join("a.txt"));
@@ -449,6 +473,37 @@ mod tests {
     }
 
     #[test]
+    fn transfer_resolve_submits_only_valid_choices_and_names_the_pending_entry() {
+        let h = Harness::new();
+        transfer_resolve(
+            h.rt(),
+            O,
+            vec![
+                ResolveAction {
+                    entry: "a.txt".into(),
+                    action: EntryAction::Rename(".tetituts-temp".into()),
+                },
+                ResolveAction {
+                    entry: "b.txt".into(),
+                    action: EntryAction::Rename("b2.txt".into()),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            h.sent(),
+            vec![EngineCommand::ResolveTransfer {
+                offer: [0x22; 16],
+                actions: vec![("b.txt".into(), EntryAction::Rename("b2.txt".into()))],
+            }]
+        );
+        let events = h.events.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].1["code"], "invalid_name");
+        assert!(events[0].1["message"].as_str().unwrap().contains("a.txt"));
+    }
+
+    #[test]
     fn transfer_resolve_maps_actions_and_validates_names() {
         let h = Harness::new();
         let ok = vec![
@@ -474,7 +529,18 @@ mod tests {
             }]
         );
         let n = h.sent().len();
-        for bad in ["", "a/b", "a\\b", "..", ".", "a\0b", &"x".repeat(256)] {
+        for bad in [
+            "",
+            "a/b",
+            "a\\b",
+            "..",
+            ".",
+            "a\0b",
+            ".TeTiTuTs-x",
+            "nul.txt",
+            "a.",
+            &"x".repeat(256),
+        ] {
             let a = vec![ResolveAction {
                 entry: "e".into(),
                 action: EntryAction::Rename(bad.into()),

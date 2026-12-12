@@ -17,7 +17,6 @@
   align-items: start;
   margin-top: 10px;
 }
-.dev-grid[data-empty] [data-section="candidates"] { order: -1; }
 .dev-section {
   margin: 0;
   padding: 12px 14px;
@@ -113,6 +112,8 @@
 .dev-section[data-section="pairing-window"] { background: var(--soft); padding: 10px 14px; border-radius: 14px; border-color: var(--line); }
 .dev-window-actions > div { flex: 1 1 240px; }
 .dev-section[data-section="pairing-window"] p { margin: 2px 0 0; font-size: .88em; }
+.dev-section[data-section="pairing-window"] .dev-details { margin-top: 6px; }
+.dev-details [data-field="local-id"] { font-size: .85em; overflow-wrap: anywhere; }
 .local-addresses { display: grid; gap: 4px; margin-top: 6px; }
 .local-addresses > div { display: flex; flex-wrap: wrap; gap: 6px; }
 .local-addresses input { min-width: 0; flex: 1 1 14em; font-family: var(--mono); }

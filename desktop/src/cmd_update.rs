@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use tauri_plugin_updater::{Updater, UpdaterExt};
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-use tetituts::engine::api::{AppState, FocusMode, TransferState};
 
 /// The actor owns admission. An installer error releases exactly this epoch.
 pub(crate) struct LifecyclePermit<'a> {
     engine: &'a tetituts::engine::EngineHandle,
     epoch: u64,
+    released: bool,
 }
 
 impl<'a> LifecyclePermit<'a> {
@@ -25,9 +24,29 @@ impl<'a> LifecyclePermit<'a> {
             EngineCommand::AcquireLifecycle,
             std::time::Duration::from_secs(4),
         )? {
-            Reply::LifecyclePermit { epoch } => Ok(Self { engine, epoch }),
+            Reply::LifecyclePermit { epoch } => Ok(Self {
+                engine,
+                epoch,
+                released: false,
+            }),
             _ => Err(unavailable(
                 "The engine did not confirm permission to restart.",
+            )),
+        }
+    }
+
+    fn release(&mut self) -> Result<(), EngineError> {
+        use tetituts::engine::api::{EngineCommand, Reply};
+        match self.engine.call_timeout(
+            EngineCommand::ReleaseLifecycle(self.epoch),
+            std::time::Duration::from_secs(2),
+        )? {
+            Reply::Done => {
+                self.released = true;
+                Ok(())
+            }
+            _ => Err(unavailable(
+                "The engine did not confirm the end of the update check.",
             )),
         }
     }
@@ -48,10 +67,9 @@ impl<'a> LifecyclePermit<'a> {
 
 impl Drop for LifecyclePermit<'_> {
     fn drop(&mut self) {
-        let _ = self.engine.call_timeout(
-            tetituts::engine::EngineCommand::ReleaseLifecycle(self.epoch),
-            std::time::Duration::from_secs(2),
-        );
+        if !self.released {
+            let _ = self.release();
+        }
     }
 }
 
@@ -152,39 +170,15 @@ fn updater<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<Updater, Engi
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-fn busy_reason(state: &AppState) -> Option<&'static str> {
-    // Pengikut pointer bersama tidak sedang "mengendalikan": sebut tindakan yang benar.
-    if state.pointer_on.is_some_and(|h| h != state.me.id) {
-        return Some("Bring the pointer to this computer before installing updates.");
-    }
-    if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
-        return Some("End the device control or broadcast session before installing updates.");
-    }
-    if state.pairing.open_until.is_some() || state.peers.iter().any(|peer| peer.pending_pair) {
-        return Some("Finish pairing or close the pairing window before installing updates.");
-    }
-    let transfer_pending = state.transfers.iter().any(|transfer| {
-        !matches!(
-            transfer.state,
-            TransferState::Done { .. } | TransferState::Failed { .. } | TransferState::Cancelled
-        )
-    });
-    transfer_pending
-        .then_some("Finish or cancel pending transfers in Files before installing updates.")
-}
-
-#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn ensure_idle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), EngineError> {
-    let state = app
-        .try_state::<crate::app_rt::Rt>()
-        .and_then(|rt| rt.state());
-    let state = state.ok_or_else(|| {
+    let rt = app.try_state::<crate::app_rt::Rt>().ok_or_else(|| {
         unavailable("Device state is unavailable. Try again when the engine is ready.")
     })?;
-    if let Some(reason) = busy_reason(&state) {
-        return Err(EngineError::new("sesi_aktif", reason));
-    }
-    Ok(())
+    // A local pointer in the snapshot says nothing about active followers.
+    // Release the probe before the network operation. Installation must obtain
+    // a fresh permit after download, even when this probe succeeded.
+    let mut permit = LifecyclePermit::acquire(&rt.engine)?;
+    permit.release()
 }
 
 #[tauri::command]
@@ -313,6 +307,8 @@ pub async fn app_update_install<R: tauri::Runtime>(
                 serde_json::json!({ "phase": phase, "downloaded": downloaded, "total": total }),
             );
         };
+        // A session may have started while fetching the release metadata.
+        ensure_idle(&app)?;
         emit_progress("downloading", downloaded, total);
         let mut last_progress = Instant::now();
         let package = update
@@ -660,41 +656,44 @@ mod tests {
     }
 
     #[test]
-    fn installation_waits_for_device_control_and_unfinished_transfers() {
-        use tetituts::engine::api::{ControlledBy, FocusState};
+    fn update_uses_engine_admission_before_download_and_again_at_install() {
+        use crate::cmd_state::testkit::Harness;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use tetituts::engine::api::{EngineCommand as Cmd, Reply};
 
-        let mut state: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
-        state.focus = FocusState::local();
-        state.controlled_by = None;
-        state.pairing.open_until = None;
-        state.transfers.truncate(1);
-        state.transfers[0].state = TransferState::Offered;
-        assert!(busy_reason(&state).is_some());
-        state.transfers[0].state = TransferState::Running;
-        assert!(busy_reason(&state).is_some());
-        state.transfers[0].state = TransferState::Suspended;
-        assert!(busy_reason(&state).unwrap().contains("Files"));
-        state.transfers[0].state = TransferState::Cancelled;
-        state.pairing.open_until = Some(1);
-        assert!(busy_reason(&state).unwrap().contains("pairing"));
-        state.pairing.open_until = None;
-        state.focus.mode = FocusMode::Broadcast;
-        assert!(busy_reason(&state).is_some());
-        state.focus = FocusState::local();
-        state.controlled_by = Some(ControlledBy {
-            peer: state.me.id,
-            broadcast: false,
+        let active = Arc::new(AtomicBool::new(true));
+        let follower = active.clone();
+        let reason = "Another device is following this pointer. Turn off sharing in Settings.";
+        let h = Harness::with_reply(move |cmd| match cmd {
+            Cmd::AcquireLifecycle if follower.load(Ordering::Acquire) => {
+                Err(EngineError::new("sesi_aktif", reason))
+            }
+            Cmd::AcquireLifecycle => Ok(Reply::LifecyclePermit { epoch: 7 }),
+            _ => Ok(Reply::Done),
         });
-        assert!(busy_reason(&state).is_some());
-        // Pengikut pointer bersama: alasan menyebut pointer, bukan sesi kendali.
-        state.controlled_by = None;
-        state.focus.mode = FocusMode::Remote;
-        state.focus.peer = Some(state.peers[0].id);
-        state.pointer_on = state.focus.peer;
-        assert!(busy_reason(&state).unwrap().contains("Bring the pointer"));
-        state.focus = FocusState::local();
+        let app = h.app.handle();
+        let mut state = h.set_state();
         state.pointer_on = Some(state.me.id);
-        assert_eq!(busy_reason(&state), None);
+        state.focus = tetituts::engine::api::FocusState::local();
+        *h.rt().last_state.lock().unwrap() = Some(state);
+
+        // No updater is configured. A busy holder must stop before the first
+        // network request and propagate the actionable engine error unchanged.
+        let result = tauri::async_runtime::block_on(app_update_install(app.clone(), "test".into()));
+        assert_eq!(result.unwrap_err().message, reason);
+        assert_eq!(h.sent(), vec![Cmd::AcquireLifecycle]);
+
+        active.store(false, Ordering::Release);
+        ensure_idle(app).unwrap();
+        assert!(h
+            .sent()
+            .ends_with(&[Cmd::AcquireLifecycle, Cmd::ReleaseLifecycle(7)]));
+        active.store(true, Ordering::Release);
+        let result = install_when_idle(app, || panic!("a session started during download"));
+        assert_eq!(result.unwrap_err().message, reason);
+        assert_eq!(h.sent().last(), Some(&Cmd::AcquireLifecycle));
     }
 }

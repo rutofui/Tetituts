@@ -62,8 +62,13 @@ export async function runUiSelfTest(env) {
   await step("fixtures", async () => {
     raw = await ipc.invoke("dev_fixtures"); // sebelum useFake: satu-satunya panggilan nyata
     const ok = !!raw?.state && Object.keys(raw?.events ?? {}).length > 0;
-    if (ok) ipc.useFake(fixtures.toFake(raw));
-    return { ok, detail: ok ? `${Object.keys(raw.events).length} eventss` : "dev_fixtures is incomplete" };
+    if (ok) {
+      const fake = fixtures.toFake(raw);
+      fake.handlers.pairing_confirm = () => undefined;
+      fake.handlers.transfer_resolve = () => undefined;
+      ipc.useFake(fake);
+    }
+    return { ok, detail: ok ? `${Object.keys(raw.events).length} events` : "dev_fixtures is incomplete" };
   });
   if (!raw?.state) return actions;
 
@@ -114,8 +119,46 @@ export async function runUiSelfTest(env) {
       }
       for (const [key, scale] of [["=", 1.2], ["+", 1.4], ["+", 1.6], ["+", 1.8], ["+", 2], ["-", 1.8], ["0", 1]]) {
         await zoom(key, scale);
+        if (scale !== 2) continue;
+        const picker = doc.querySelector("[data-panel-picker]");
+        const main = doc.querySelector("main");
+        if (!picker?.getClientRects().length || main.clientHeight < win.innerHeight * .35) {
+          throw new Error(`At 200% main height is ${main.clientHeight} of ${win.innerHeight}, picker width ${picker?.clientWidth}`);
+        }
+        picker.focus();
+        for (const panel of names) {
+          picker.value = panel;
+          picker.dispatchEvent(new win.Event("change", { bubbles: true }));
+          await tick();
+          if (!isFocused(picker) || doc.querySelector(`[data-panel="${panel}"]`).hidden) {
+            throw new Error(`At 200% the picker lost focus or failed to open ${panel}`);
+          }
+        }
+        const pending = doc.querySelector("[data-pending-files]");
+        if (!pending.getClientRects().length) throw new Error("Missing pending transfer indicator");
+        pending.click();
+        await tick();
+        const checkFocus = () => {
+          const target = doc.activeElement;
+          const r = target.getBoundingClientRect(), m = main.getBoundingClientRect();
+          if (!target.matches("button,input") || !target.closest("[data-awaiting]") ||
+              r.top < m.top - 1 || r.bottom > m.bottom + 1 || r.left < m.left - 1 || r.right > m.right + 1)
+            throw new Error("The pending transfer decision was not fully in view");
+        };
+        checkFocus();
+        shell.show("settings");
+        const incoming = { ...raw.state.transfers[0], direction: "receive", state: { type: "offered" }, answer_in_ms: 45000 };
+        ipc.emit(ipc.EVENTS.state, { ...raw.state, transfers: [incoming] });
+        await tick();
+        doc.querySelector('[data-action="notice-open"]').click();
+        await tick();
+        checkFocus();
+        if (doc.activeElement.dataset.fk !== `t:${incoming.offer}|accept`) throw new Error("View transfer opened the wrong offer");
+        ipc.emit(ipc.EVENTS.state, structuredClone(raw.state));
+        shell.show("settings");
       }
-      return { ok: isFocused(button), detail: `200% and reset verified at initial width ${initial}px` };
+      button.focus();
+      return { ok: isFocused(button), detail: `All panels at 200%, pending file focus and reset verified at initial width ${initial}px` };
     });
   }
   for (const [file, channel] of EVENT_MAP) {
@@ -125,6 +168,52 @@ export async function runUiSelfTest(env) {
       await tick();
     });
   }
+  await step("transfer-edit-rename", async () => {
+    ipc.emit(ipc.EVENTS.state, structuredClone(raw.state));
+    doc.querySelector('[data-nav="transfer"]').click();
+    await tick();
+    const panel = doc.querySelector('[data-panel="transfer"]');
+    const conflict = raw.state.transfers.find(t => t.state.type === "conflict");
+    const entry = conflict.state.entries[0];
+    const control = (key) => panel.querySelector(`[data-fk="t:${conflict.offer}|${key}"]`);
+    const edit = (name) => {
+      const input = control(`name|${entry}`);
+      input.focus();
+      input.value = name;
+      input.setSelectionRange?.(2, 4);
+      if (win) input.dispatchEvent(new win.Event("input", { bubbles: true }));
+      else input.dispatch("input");
+      return input;
+    };
+    const submissions = () => ipc.calls().filter(c => c.cmd === "transfer_resolve");
+    edit("first.pdf");
+    control(`rename|${entry}`).click();
+    const changed = edit("final.pdf");
+    const running = raw.state.transfers.find(t => t.state.type === "running");
+    ipc.emit(ipc.EVENTS.transfer, {
+      type: "transfer", offer: running.offer, state: running.state,
+      done: running.done + 1, total: running.total,
+    });
+    await tick();
+    if (!isFocused(changed) || (win && (changed.selectionStart !== 2 || changed.selectionEnd !== 4))) {
+      return { ok: false, detail: "Editing lost focus or selection during a progress update." };
+    }
+    if (control("apply").getAttribute("aria-disabled") !== "true") return { ok: false, detail: "Old name is still selected." };
+    control("apply").click();
+    if (submissions().length) return { ok: false, detail: "Sent the previous name." };
+    const input = control(`name|${entry}`);
+    if (win) input.dispatchEvent(new win.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    else input.dispatch("keydown", { key: "Enter" });
+    const summary = panel.querySelector("[data-choice]").textContent;
+    control("apply").click();
+    await tick();
+    const calls = submissions();
+    const sent = calls[0]?.args;
+    const ok = calls.length === 1 && sent.offer === conflict.offer && sent.actions.length === 1
+      && sent.actions[0].entry === entry && sent.actions[0].action.type === "rename"
+      && sent.actions[0].action.name === "final.pdf" && summary.includes("final.pdf");
+    return { ok, detail: ok ? "Final name confirmed by Enter and sent once." : "Rename summary and IPC disagree." };
+  });
   // pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
   await step("pairing-prompt-from-connect", async () => {
     if (!raw.events.event_pairing_prompt) return { ok: false, detail: "event_pairing_prompt fixture is missing" };
@@ -136,6 +225,55 @@ export async function runUiSelfTest(env) {
     if (devices.hasAttribute("hidden")) return { ok: false, detail: "Devices panel is hidden" };
     if (!dlg) return { ok: false, detail: "dialog did not render" };
     return { ok: !!isFocused(dlg), detail: isFocused(dlg) ? "dialog has focus" : "dialog lacks focus" };
+  });
+  await step("pairing-confirm-permissions", async () => {
+    const prompt = raw.events.event_pairing_prompt;
+    const answers = () => ipc.calls().filter((c) => c.cmd === "pairing_confirm");
+    const before = answers().length;
+    for (const initiator of [false, true]) {
+      const attempt = prompt.attempt + Number(initiator);
+      if (initiator) ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator });
+      const dlg = doc.querySelector('[role="dialog"]');
+      const accept = dlg.querySelector('[data-action="pair-accept"]');
+      const controls = [...dlg.querySelectorAll("[data-dperm]")];
+      const expected = controls.map((input) => input.checked);
+      accept.click();
+      await tick();
+      const close = dlg.querySelector('[data-action="pair-close"]');
+      if (!close || !isFocused(close)) return { ok: false, detail: "Close did not receive focus after confirmation." };
+      for (const input of controls) input.click();
+      dlg.querySelector('[data-action="pair-accept"]').click();
+      const sent = answers().at(-1)?.args;
+      const locked = controls.length === (initiator ? 7 : 6) && controls.every((input, i) => {
+        const key = input.getAttribute("data-dperm");
+        const value = key === "make_controller" ? sent.make_controller : sent.perms[key];
+        return input.disabled && input.checked === expected[i] && input.checked === value;
+      });
+      if (!locked || !sent.accept || sent.attempt !== attempt) return { ok: false, detail: "Pairing choices differ from the submitted permissions." };
+      close.click();
+      if (doc.querySelector('[role="dialog"]')) return { ok: false, detail: "Close kept the pairing dialog open." };
+    }
+    return { ok: answers().length === before + 2, detail: "Checked both pairing roles and one confirmation per request." };
+  });
+  await step("same-name-permission-and-address-shortcuts", async () => {
+    const s = structuredClone(raw.state);
+    const [a, b] = s.peers;
+    b.name = a.name;
+    b.receive_label = a.receive_label;
+    b.online = true;
+    b.my_perms.files_send = false;
+    s.me.controller = true;
+    ipc.emit(ipc.EVENTS.state, s);
+    doc.querySelector('[data-nav="transfer"]').click();
+    const target = doc.querySelector(`[data-fk="z:${b.id}|perms"]`);
+    if (!target?.getAttribute("aria-label")?.includes(b.id.slice(0, 8))) return { ok: false, detail: "Same-name destination lacks its device ID." };
+    target.click();
+    const devices = doc.querySelector('[data-panel="devices"]');
+    const permission = devices.querySelector(`[data-peer="${b.id}"]`).querySelector('[data-perm="files_send"]');
+    if (!isFocused(permission) || !permission.closest("details").hasAttribute("open")) return { ok: false, detail: "Wrong file permission focused." };
+    devices.querySelector('[data-action="connect-address"]').click();
+    const host = doc.querySelector('[data-field="host"]');
+    return { ok: isFocused(host) && host.closest("details").hasAttribute("open"), detail: "Checked device ID, file permission and manual address focus." };
   });
   await step("unmount", async () => { shell.stop(); });
   add("console-errors", errors.length === 0, errors.length ? errors.slice(0, 5).join(" | ") : "no console errors");
@@ -167,7 +305,11 @@ function buildShell(doc, app) {
   const notice = doc.createElement("div");
   notice.className = "shell-notice";
   notice.setAttribute("data-notice", "");
-  doc.body.append(nav, main, notice);
+  const sidebar = doc.createElement("aside");
+  sidebar.className = "shell-sidebar";
+  sidebar.setAttribute("data-sidebar", "");
+  sidebar.append(nav);
+  doc.body.append(sidebar, main, notice);
 }
 
 async function main() {

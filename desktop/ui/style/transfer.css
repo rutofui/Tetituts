@@ -63,6 +63,10 @@
 [data-panel="transfer"] [data-conflicts] li > span { flex-basis: 100%; }
 [data-panel="transfer"] [data-conflicts] input { flex: 1 1 8em; max-width: 100%; min-width: 0; }
 [data-panel="transfer"] [data-conflicts] button { margin: 0; }
+[data-panel="transfer"] [data-conflicts] button[aria-pressed="true"] { box-shadow: inset 0 0 0 2px var(--accent); }
+[data-panel="transfer"] [data-deadline] { font-variant-numeric: tabular-nums; }
+[data-panel="transfer"] [data-results] { margin-block: .35rem; }
+[data-panel="transfer"] [data-results] li { padding-block: .15rem; }
 [data-panel="transfer"] li[data-state="failed"] [data-status], [data-panel="transfer"] li[data-outcome="failed"] { color: var(--danger); }
 [data-panel="transfer"] li[data-outcome="skipped"] { color: var(--muted); }
 [data-panel="transfer"] .zone button { flex: none; white-space: nowrap; }

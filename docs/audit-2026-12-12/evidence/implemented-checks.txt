@@ -1,0 +1,111 @@
+Tetituts · 2026-12-12 · macOS arm64
+Cuplikan ringkasan lokal. Putaran pengujian ulang mencakup kasus yang sama.
+Lihat IMPLEMENTATION.md untuk perhitungan dan batas verifikasi.
+
+Inti · seluruh target
+Running unittests src/lib.rs
+test result: ok. 964 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 131.78s
+Running tests/ble_link.rs
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.29s
+Running tests/engine_broadcast.rs
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.43s
+Running tests/engine_control.rs
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.37s
+Running tests/engine_pairing.rs
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.73s
+Running tests/engine_shared.rs
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 45.01s
+Running tests/engine_sharing.rs
+test result: ok. 43 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 81.20s
+Running tests/ipc_snapshot.rs
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/layout_sync.rs
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.87s
+Running tests/lease_slow_link.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 52.94s
+Running tests/loopback_control.rs
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Running tests/proto_bounds.rs
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+Running unittests examples/headless_peer.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Inti · pustaka sesudah dua tes tambahan
+Running unittests src/lib.rs
+test result: ok. 966 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 131.30s
+
+Inti · pengulangan lintas engine
+Running tests/engine_broadcast.rs
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.63s
+Running tests/engine_control.rs
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 29.13s
+Running tests/engine_shared.rs
+test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 46.07s
+
+Inti · pengulangan IPC
+Running tests/ipc_snapshot.rs
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+Inti · transfer 1 GiB
+Running tests/engine_sharing.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 43 filtered out; finished in 420.70s
+
+Desktop
+Running unittests src/main.rs
+test result: ok. 137 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.99s
+
+Desktop · paket QA sementara
+Running unittests src/main.rs
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 137 filtered out; finished in 0.04s
+
+Adapter macOS
+Running unittests src/lib.rs
+test result: ok. 156 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 4.85s
+Running tests/input_cursor.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Running tests/system_clipboard.rs
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+Running tests/system_monitors.rs
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 3.09s
+Running tests/system_permissions.rs
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+Running tests/system_power.rs
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests/system_session.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+Doc-tests platform_macos
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+macOS · enumerasi monitor
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.07s
+
+macOS · daya
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 20.01s
+
+macOS · tes opsional kursor, dicatat terpisah saat eksekusi
+FAILED  cursor::input_tests::system_background_hide_is_effective_and_restored
+platform/macos/src/cursor.rs:424  hide latar tidak berpengaruh
+
+Pemeriksaan terpisah dengan AppKit
+Background true property status 0
+Visibility before, immediately, 52ms and after restore 1 1 1 1 restore status 0
+
+UI · Node
+ℹ tests 457
+ℹ suites 0
+ℹ pass 457
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 8124.524041
+
+UI · WebKit
+PASS 520x560-1x-light
+PASS 520x560-1x-dark
+PASS 520x560-2x-light
+PASS 520x560-2x-dark
+PASS 1140x800-1x-light
+PASS 1140x800-1x-dark
+PASS 1140x800-2x-light
+PASS 1140x800-2x-dark

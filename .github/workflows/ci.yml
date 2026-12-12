@@ -153,7 +153,7 @@ jobs:
       - name: Test platform/linux --features wayland
         run: cargo test --locked --manifest-path platform/linux/Cargo.toml --features wayland
 
-  # Compile test hooks on macOS to keep the check fast. Distribution builds never include them.
+  # Run synthetic UI tests on macOS. Distribution builds never include dev hooks.
   dev-hooks:
     name: desktop --features dev-hooks (macos)
     runs-on: macos-latest
@@ -171,6 +171,22 @@ jobs:
             platform/macos
       - name: Build desktop --features dev-hooks
         run: cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks
+
+      - name: Exercise the desktop WebView with fake IPC
+        run: |
+          mkdir -p "$RUNNER_TEMP/ui-checks"
+          desktop/target/debug/tetituts-desktop --self-test ui --report "$RUNNER_TEMP/ui-checks/report.json"
+          python3 desktop/ui-tests/check-webview.py "$RUNNER_TEMP/ui-checks/report.json"
+      - name: Check all panels in light and dark WebKit at 100% and 200%
+        if: ${{ !cancelled() }}
+        run: swift desktop/ui-tests/webkit.swift "$RUNNER_TEMP/ui-checks"
+      - name: Preserve the synthetic WebView report and snapshots on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: webview-diagnostics
+          path: ${{ runner.temp }}/ui-checks/
+          retention-days: 7
 
   # K-36 (board:406, review-WS-74 F-7): the BLE feature gate test requires `ble` (mutant G1 survived
   # without it). Experimental BLE is outside the `test` matrix. This job runs `ble_gate` and Clippy.

@@ -123,8 +123,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Dapat diatur lewat `EngineEnv::takeover_pause`.
 pub(crate) const TAKEOVER_PAUSE: Duration = Duration::from_secs(2);
 
-/// Selang `retry_releases` selagi ada tuts yang gagal dilepas (thread tujuan).
+/// Retry interval for capture release and target key cleanup.
 pub(crate) const RELEASE_RETRY: Duration = Duration::from_millis(100);
+const CAPTURE_RELEASE_RETRIES: u8 = 3;
 
 /// Batas tunggu ack `TgtCmd::EndShared` (thread tujuan paling lama sibuk satu
 /// `dispatch`). Lewat = kegagalan capture: router kembali lokal.
@@ -203,8 +204,7 @@ pub(crate) enum CtlCmd {
     /// Sumber berjalan HANYA karena pointer bersama (setelan pengendali mati):
     /// lintas tepi dan fokus hanya ke peer bersama (`RouterIn::SharedOnly`).
     SharedOnly(bool),
-    /// Layar terkunci ATAU tidur (dikirim sebelum `ReturnLocal`), dan `false`
-    /// saat terbuka/bangun: selama itu tidak ada klaim maupun follow.
+    /// Lock or sleep cancels outgoing control and blocks new requests.
     SetLocked(bool),
     /// `LeaseRequest` `Focus`/`Follow` dari peer bersama yang lolos kebijakan
     /// statis aktor. Thread pengendali memutuskan dan SELALU menjawab.
@@ -283,6 +283,8 @@ pub(crate) enum LeaseOutcome {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceState {
+    Recovering,
+    Recovered,
     /// `start` berhasil (kemampuan sumber).
     Started(SourceCaps),
     /// Sumber mati (`Captured::Stopped`).
@@ -323,6 +325,12 @@ pub(crate) enum TargetEvent {
 /// Thread -> aktor (`Ev::Ctl`).
 #[derive(Debug)]
 pub(crate) enum CtlEvent {
+    BroadcastStarted {
+        attempt: u64,
+        members: Vec<(DeviceId, u16)>,
+        mode: Mode,
+    },
+    BroadcastEnded(u64),
     /// Fokus router berubah (`RouterOut::FocusChanged`). Aktor memanggil
     /// `SharingHooks::on_focus_changed(old, new)` dan menyegarkan `AppState.focus`.
     Focus(FocusView),
@@ -899,6 +907,31 @@ fn is_cancel(input: &RouterIn) -> bool {
     )
 }
 
+#[derive(Clone, Copy)]
+enum RestoreCapture {
+    Release {
+        activation: Option<u64>,
+        at: Option<(i32, i32)>,
+    },
+    Observe,
+}
+
+impl RestoreCapture {
+    fn run(self, cap: &dyn CaptureControl) -> io::Result<()> {
+        match self {
+            Self::Release { activation, at } => cap.release(activation, at),
+            Self::Observe => cap.set_mode(CaptureMode::Observe),
+        }
+    }
+}
+
+struct CaptureRecovery {
+    action: RestoreCapture,
+    retries: u8,
+    // None after retiring the failed source. Only a new Observe ACK can unblock it.
+    next: Option<Instant>,
+}
+
 /// Keadaan thread pengendali. Murni terhadap waktu (`now` disuntik) agar tes
 /// dapat menjalankannya serempak dengan jam manual; thread hanya memutar
 /// [`ctl_main`].
@@ -930,12 +963,14 @@ pub(crate) struct Ctl {
     belief: Shared,
     /// Chord darurat/pengguna meminta kembali: klaim setelah router `Local`.
     claim_after: bool,
-    /// `release`/`set_mode(Observe)` gagal sejak dikosongkan (lihat `yield_to`).
-    release_failed: bool,
+    locked: bool,
+    recovery: Option<CaptureRecovery>,
     watchdog: Option<Duration>,
     peers: BTreeMap<DeviceId, PeerCtl>,
     /// Antrean anggota Broadcast: `peer -> (req, antrean)`.
     members: BTreeMap<DeviceId, (u64, TargetInput)>,
+    last_broadcast: u64,
+    broadcast_attempt: Option<u64>,
     /// Lease `Focus` yang sudah `Granted` tetapi router belum `Remote`
     /// (menunggu tuts dilepas): bila router membatalkannya karena tenggat,
     /// aktor/UI diberi `Unavailable` (K30-42).
@@ -981,10 +1016,13 @@ impl Ctl {
             shared: false,
             belief: Shared::new(self_id),
             claim_after: false,
-            release_failed: false,
+            locked: false,
+            recovery: None,
             watchdog,
             peers: BTreeMap::new(),
             members: BTreeMap::new(),
+            last_broadcast: 0,
+            broadcast_attempt: None,
             granted_wait: None,
             #[cfg(feature = "dev-hooks")]
             routing_capture: 0,
@@ -999,6 +1037,7 @@ impl Ctl {
             .filter_map(|p| p.lease.next_deadline())
             .chain(self.router.next_deadline())
             .chain(self.belief.next_deadline())
+            .chain(self.recovery.as_ref().and_then(|r| r.next))
             .min()
     }
 
@@ -1014,13 +1053,14 @@ impl Ctl {
             CtlIn::Lease { peer, gen, item } => self.on_lease(peer, gen, item, now, &mut q),
             CtlIn::Captured { gen, item } => {
                 self.captured_pending.fetch_sub(1, Ordering::AcqRel);
-                self.on_captured(gen, item, &mut q);
+                self.on_captured(gen, item, now, &mut q);
             }
             CtlIn::SourceReady { gen, res } => self.on_source_ready(gen, res),
             CtlIn::Injected { pos, dx, dy, held } => {
                 // Hanya pemegang yang diam yang menilai tepi; umpan yang tiba
                 // setelah host ini berhenti `Local` (atau selagi drag) dibuang.
                 let idle = self.shared
+                    && !self.control_blocked()
                     && self.capture.is_some()
                     && self.router.is_local()
                     && self.router.capture_mode() == CaptureMode::Observe;
@@ -1041,6 +1081,15 @@ impl Ctl {
     pub(crate) fn tick(&mut self, now: Instant) {
         let mut q = VecDeque::new();
         let mut acted = false;
+        if self
+            .recovery
+            .as_ref()
+            .and_then(|r| r.next)
+            .is_some_and(|t| t <= now)
+        {
+            self.retry_release(now, &mut q);
+            acted = true;
+        }
         let due: Vec<DeviceId> = self
             .peers
             .iter()
@@ -1079,19 +1128,22 @@ impl Ctl {
                     && self.fence.is_none()
                     && self.router.is_local()
                     && !self.starting
-                    && !self.release_failed
+                    && self.recovery.is_none()
                     && self.router.capture_mode() == CaptureMode::Observe
                     && self.granted_wait.is_none()
                     && self.members.is_empty()
-                    && self
-                        .belief
-                        .holder()
-                        .is_none_or(|holder| holder == self.self_id)
+                    // The last belief survives disabling sharing or losing a
+                    // peer. Neither can produce a new follow request.
+                    && self.belief.holder().is_none_or(|holder| {
+                        holder == self.self_id || !self.shared || !self.belief.usable(holder)
+                    })
                     && self.peers.values().all(|p| {
                         p.cur.is_none()
                             && p.want.is_none()
                             && p.ending.is_none()
-                            && p.lease.next_deadline().is_none()
+                            // A cancelled or expired request can only answer a
+                            // late Grant with End. Its cleanup timer is harmless.
+                            && !p.lease.is_active()
                     });
                 if idle {
                     self.fence = Some(epoch);
@@ -1152,10 +1204,16 @@ impl Ctl {
                 peer_monitors,
             }),
             CtlCmd::Focus(target) => {
-                if matches!(target, FocusTarget::Peer(_)) && self.capture.is_none() {
+                if matches!(target, FocusTarget::Peer(_))
+                    && (self.capture.is_none() || self.control_blocked())
+                {
                     self.ev.ctl(CtlEvent::Unavailable {
                         action: UnavailableAction::Focus(target),
-                        reason: UnavailableReason::NoSource,
+                        reason: if self.control_blocked() {
+                            UnavailableReason::Busy
+                        } else {
+                            UnavailableReason::NoSource
+                        },
                     });
                 } else {
                     // C3: pengguna menarik pointer ke sini selagi mengikuti.
@@ -1165,10 +1223,14 @@ impl Ctl {
                 }
             }
             CtlCmd::BroadcastStart { members, mode } => {
-                if !members.is_empty() && self.capture.is_none() {
+                if !members.is_empty() && (self.capture.is_none() || self.control_blocked()) {
                     self.ev.ctl(CtlEvent::Unavailable {
                         action: UnavailableAction::Broadcast,
-                        reason: UnavailableReason::NoSource,
+                        reason: if self.control_blocked() {
+                            UnavailableReason::Busy
+                        } else {
+                            UnavailableReason::NoSource
+                        },
                     });
                 } else {
                     q.push_back(RouterIn::BroadcastStart { members, mode });
@@ -1211,6 +1273,11 @@ impl Ctl {
             }
             CtlCmd::SharedOnly(on) => q.push_back(RouterIn::SharedOnly(on)),
             CtlCmd::SetLocked(locked) => {
+                self.locked = locked;
+                if locked {
+                    self.claim_after = false;
+                    q.push_back(RouterIn::Focus(FocusTarget::Local));
+                }
                 // `SharedGrant` yang antre sebelum kunci bisa dikabulkan SETELAH
                 // `End { Locked }` aktor lewat di thread tujuan: akhiri lagi dari
                 // sini, di belakang `Grant` kita sendiri (kanal FIFO).
@@ -1309,7 +1376,7 @@ impl Ctl {
                 // (ke peer non-bersama) tidak direbut; coba-ulang sudah terjadwal.
                 Act::Follow(peer) => {
                     let free = self.router.heading().is_none_or(|h| self.is_shared(h));
-                    if self.capture.is_some() && free {
+                    if self.capture.is_some() && free && !self.control_blocked() {
                         q.push_back(RouterIn::Follow { peer });
                     }
                 }
@@ -1338,6 +1405,7 @@ impl Ctl {
             return;
         }
         let grant = self.fence.is_none()
+            && !self.control_blocked()
             && self.is_shared(peer)
             && match purpose {
                 LeasePurpose::Follow => self.router.is_local(),
@@ -1379,10 +1447,9 @@ impl Ctl {
         if self.router.heading() != Some(peer) || self.belief.holder() != Some(peer) {
             return false;
         }
-        self.release_failed = false;
         let mut q = VecDeque::from([RouterIn::Focus(FocusTarget::Local)]);
         self.settle(&mut q, now);
-        self.router.is_local() && !self.release_failed
+        self.router.is_local() && !self.control_blocked()
     }
 
     /// Akhiri semua lease bersama di thread tujuan dan tunggu ack-nya.
@@ -1430,6 +1497,77 @@ impl Ctl {
 
     // ------------------------------------------------------------ sumber
 
+    fn control_blocked(&self) -> bool {
+        self.locked || self.recovery.is_some()
+    }
+
+    fn confirm_release(&mut self) {
+        if self.recovery.take().is_some() {
+            self.ev.ctl(CtlEvent::Source(SourceState::Recovered));
+        }
+    }
+
+    fn restore_capture(&mut self, action: RestoreCapture, now: Instant) {
+        let Some(cap) = self.capture.as_deref() else {
+            return;
+        };
+        // Releasing an obsolete barrier activation is a successful no-op.
+        // Only an explicit Observe ACK can resolve that ambiguity on retry.
+        let activation_only = matches!(
+            action,
+            RestoreCapture::Release {
+                activation: Some(_),
+                ..
+            }
+        );
+        if action.run(cap).is_ok() {
+            if !activation_only {
+                self.confirm_release();
+            }
+        } else if self.recovery.is_none() {
+            self.recovery = Some(CaptureRecovery {
+                action: if activation_only {
+                    RestoreCapture::Observe
+                } else {
+                    action
+                },
+                retries: CAPTURE_RELEASE_RETRIES,
+                next: Some(now + RELEASE_RETRY),
+            });
+            self.ev.ctl(CtlEvent::Source(SourceState::Recovering));
+        }
+    }
+
+    fn retry_release(&mut self, now: Instant, q: &mut VecDeque<RouterIn>) {
+        let Some(recovery) = &mut self.recovery else {
+            return;
+        };
+        let Some(cap) = self.capture.as_deref() else {
+            recovery.next = None;
+            return;
+        };
+        if recovery.action.run(cap).is_ok() {
+            self.confirm_release();
+            return;
+        }
+        recovery.retries -= 1;
+        if recovery.retries > 0 {
+            recovery.next = Some(now + RELEASE_RETRY);
+            return;
+        }
+        // A hung adapter must not keep suppressing input while we wait for a
+        // user action. Retire its bridge and require Observe on the new source.
+        recovery.next = None;
+        self.stop_bridge();
+        if let Some(cap) = self.capture.take() {
+            cap.stop();
+        }
+        q.push_back(RouterIn::Captured(Captured::Stopped(StopReason::Fatal)));
+        if self.want_source {
+            self.start_source();
+        }
+    }
+
     fn set_controller(&mut self, on: bool, q: &mut VecDeque<RouterIn>) {
         if on {
             self.want_source = true;
@@ -1446,8 +1584,21 @@ impl Ctl {
             cap.stop();
         }
         if !self.starting {
-            self.ev.ctl(CtlEvent::Source(SourceState::Off));
+            self.source_off();
         }
+    }
+
+    /// Disabling capture is also a safe exit from recovery. The native
+    /// control has stopped, and no pending start or bridge may outlive it.
+    fn source_off(&mut self) {
+        debug_assert!(!self.want_source && !self.starting && self.capture.is_none());
+        if self.recovery.is_some() {
+            for worker in self.source_workers.drain(..) {
+                let _ = worker.join();
+            }
+            self.confirm_release();
+        }
+        self.ev.ctl(CtlEvent::Source(SourceState::Off));
     }
 
     fn stop_bridge(&mut self) {
@@ -1503,14 +1654,26 @@ impl Ctl {
             return;
         }
         self.starting = false;
+        if !self.want_source {
+            // Disabled while start was running, possibly during recovery.
+            self.stop_bridge();
+            if let Ok(cap) = r {
+                cap.stop();
+            }
+            self.source_off();
+            return;
+        }
         match r {
             Ok(cap) => {
-                if !self.want_source {
-                    // Dimatikan selagi `start` berjalan.
-                    self.stop_bridge();
-                    cap.stop();
-                    self.ev.ctl(CtlEvent::Source(SourceState::Off));
-                    return;
+                if self.recovery.is_some() {
+                    if let Err(e) = cap.set_mode(CaptureMode::Observe) {
+                        self.stop_bridge();
+                        cap.stop();
+                        self.ev
+                            .ctl(CtlEvent::Source(SourceState::StartFailed(e.kind())));
+                        return;
+                    }
+                    self.confirm_release();
                 }
                 // Galat di sini tidak fatal: sumber memakai chord/watchdog bawaannya.
                 let _ = cap.set_chord(&self.chord);
@@ -1528,10 +1691,33 @@ impl Ctl {
         }
     }
 
-    fn on_captured(&mut self, gen: u64, c: Captured, q: &mut VecDeque<RouterIn>) {
+    fn on_captured(&mut self, gen: u64, c: Captured, now: Instant, q: &mut VecDeque<RouterIn>) {
         // Sisa kiriman jembatan lama setelah sumber dimatikan/mati/diganti.
         if gen != self.source_gen || self.capture.is_none() {
             return;
+        }
+        if self.control_blocked() {
+            match c {
+                // Keep the router's pre-lock held-key bookkeeping current.
+                Captured::Input {
+                    input: Input::Up(_),
+                    ..
+                } => {}
+                Captured::Input { .. } | Captured::Pointer { .. } => return,
+                Captured::Activated { activation, .. } => {
+                    // A barrier can already be holding the local pointer. Never
+                    // let the router defer this handoff until after unlock.
+                    self.restore_capture(
+                        RestoreCapture::Release {
+                            activation: Some(activation),
+                            at: None,
+                        },
+                        now,
+                    );
+                    return;
+                }
+                _ => {}
+            }
         }
         match &c {
             Captured::Input { input, at } => {
@@ -1567,6 +1753,10 @@ impl Ctl {
                     cap.stop();
                 }
                 self.ev.ctl(CtlEvent::Source(SourceState::Stopped(*why)));
+                if *why != StopReason::PermissionLost && self.recovery.is_some() && self.want_source
+                {
+                    self.start_source();
+                }
             }
             _ => {}
         }
@@ -1607,7 +1797,37 @@ impl Ctl {
                             0
                         };
                 }
+                let start = match &input {
+                    RouterIn::BroadcastStart { members, mode } => Some((members.clone(), *mode)),
+                    _ => None,
+                };
                 let outs = self.router.handle(input, now, probe(&self.capture));
+                if let Some((members, mode)) = start {
+                    self.last_broadcast += 1;
+                    let attempt = self.last_broadcast;
+                    if outs.iter().any(|o| {
+                        matches!(
+                            o,
+                            RouterOut::Unavailable {
+                                action: UnavailableAction::Broadcast,
+                                ..
+                            }
+                        )
+                    }) {
+                        // A rejected reselect must not replace the pending attempt.
+                        self.ev.ctl(CtlEvent::BroadcastEnded(attempt));
+                    } else {
+                        let replaced = self.broadcast_attempt.replace(attempt);
+                        self.ev.ctl(CtlEvent::BroadcastStarted {
+                            attempt,
+                            members,
+                            mode,
+                        });
+                        if let Some(prev) = replaced {
+                            self.ev.ctl(CtlEvent::BroadcastEnded(prev));
+                        }
+                    }
+                }
                 self.apply(outs, cancel, q, now);
                 if let Some((peer, req)) = granted {
                     self.note_granted(peer, req);
@@ -1615,12 +1835,21 @@ impl Ctl {
             }
             self.drain_members(now, q);
             // C2/C3 (W1): klaim baru setelah router benar-benar `Local`.
-            if std::mem::take(&mut self.claim_after) && self.router.is_local() {
+            if std::mem::take(&mut self.claim_after)
+                && self.router.is_local()
+                && !self.control_blocked()
+            {
                 let acts = self.belief.claim();
                 self.act(acts, q);
             }
             if q.is_empty() {
                 break;
+            }
+        }
+        // The last request can fail without ever changing the visible focus.
+        if !self.router.broadcasting() {
+            if let Some(attempt) = self.broadcast_attempt.take() {
+                self.ev.ctl(CtlEvent::BroadcastEnded(attempt));
             }
         }
         self.refresh_controlling();
@@ -1672,28 +1901,28 @@ impl Ctl {
                     self.end_lease(peer, req, now);
                 }
                 RouterOut::SetCapture(mode) => {
+                    if mode == CaptureMode::Observe {
+                        lat(&self.latency, None, LatencyEvent::CaptureMode, 0);
+                        self.restore_capture(RestoreCapture::Observe, now);
+                        continue;
+                    }
                     // Berhenti menjadi pemegang (aturan 10): lease bersama di
                     // tujuan diakhiri dan diakui SEBELUM input lokal ditahan.
-                    let result =
-                        if mode == CaptureMode::Suppress && self.shared && !self.end_shared() {
-                            Err(io::Error::from(io::ErrorKind::TimedOut))
-                        } else {
-                            self.set_capture(mode)
-                        };
-                    if mode == CaptureMode::Suppress {
-                        match result {
-                            Ok(()) => {
-                                let at = self
-                                    .capture
-                                    .as_ref()
-                                    .and_then(|c| c.suppress_started_at())
-                                    .unwrap_or_else(Instant::now);
-                                self.router.capture_confirmed(at);
-                            }
-                            Err(e) => capture_failure = Some(e.kind()),
+                    let result = if self.control_blocked() || (self.shared && !self.end_shared()) {
+                        Err(io::Error::from(io::ErrorKind::TimedOut))
+                    } else {
+                        self.set_capture(mode)
+                    };
+                    match result {
+                        Ok(()) => {
+                            let at = self
+                                .capture
+                                .as_ref()
+                                .and_then(|c| c.suppress_started_at())
+                                .unwrap_or_else(Instant::now);
+                            self.router.capture_confirmed(at);
                         }
-                    } else if result.is_err() {
-                        self.release_failed = true;
+                        Err(e) => capture_failure = Some(e.kind()),
                     }
                 }
                 RouterOut::SetBarriers { rev, barriers } => {
@@ -1706,13 +1935,7 @@ impl Ctl {
                     if activation.is_none() {
                         lat(&self.latency, None, LatencyEvent::CaptureMode, 0);
                     }
-                    if let Some(c) = &self.capture {
-                        // Galat `release`/`warp` tidak fatal (K30-39, H6); hanya
-                        // `yield_to` yang membacanya.
-                        if c.release(activation, at).is_err() {
-                            self.release_failed = true;
-                        }
-                    }
+                    self.restore_capture(RestoreCapture::Release { activation, at }, now);
                 }
                 RouterOut::WarpLocal { x, y } => {
                     if self.source_caps.pointer_observe {
@@ -1764,6 +1987,8 @@ impl Ctl {
             q.push_front(RouterIn::Captured(Captured::ForceLocal(
                 force_reason_for_suppress_error(kind),
             )));
+        } else if self.recovery.is_some() && !self.router.is_local() {
+            q.push_front(RouterIn::Focus(FocusTarget::Local));
         }
     }
 
@@ -1777,7 +2002,7 @@ impl Ctl {
         now: Instant,
         q: &mut VecDeque<RouterIn>,
     ) {
-        if self.fence.is_some() {
+        if self.fence.is_some() || self.control_blocked() {
             q.push_back(RouterIn::Lease {
                 peer,
                 req,
@@ -1822,6 +2047,13 @@ impl Ctl {
         }
         let belief = &mut self.belief;
         let mut outcome = |ev: &EvTx, cur: (u64, LeasePurpose), o: LeaseOutcome| {
+            // Router still needs stray grants to return the lease, but an old
+            // denial or timeout must not evict a new selection of this peer.
+            if matches!(cur.1, LeasePurpose::Broadcast { .. })
+                && !self.router.broadcast_request(peer, cur.0)
+            {
+                return;
+            }
             Self::report(ev, belief, shared, peer, gen, cur, o, now);
         };
         for e in out.events {
@@ -1910,7 +2142,11 @@ impl Ctl {
     fn end_lease(&mut self, peer: DeviceId, req: u64, now: Instant) {
         // Anggota Broadcast: router menaruh `Up` terakhir di antreannya tepat sebelum
         // `EndLease`; kirim dulu agar tuts di tujuan dilepas, bukan menunggu masa lease.
-        if let Some((_, queue)) = self.members.remove(&peer) {
+        if self.members.get(&peer).is_some_and(|(id, _)| *id == req) {
+            let (_, queue) = self
+                .members
+                .remove(&peer)
+                .expect("matching Broadcast member");
             if let Some(id) = self.peers.get(&peer).and_then(|p| p.lease.active_id()) {
                 let mux = &self.peers[&peer].mux;
                 while let Ok(input) = queue.try_recv() {
@@ -2108,16 +2344,30 @@ impl Ctl {
                         event: RLease::Ended(*why),
                     });
                     let ended = LeaseOutcome::Ended(*why);
-                    Self::report(
-                        &self.ev,
-                        &mut self.belief,
-                        shared,
-                        peer,
-                        gen,
-                        cur,
-                        ended,
-                        now,
-                    );
+                    if matches!(cur.1, LeasePurpose::Broadcast { .. })
+                        && !self.router.broadcast_request(peer, req)
+                    {
+                        // The actor must retire the old lease by request ID.
+                        // It must not report an eviction in a newer Broadcast.
+                        self.ev.ctl(CtlEvent::LeaseOutcome {
+                            peer,
+                            gen,
+                            req,
+                            outcome: ended,
+                            quiet: true,
+                        });
+                    } else {
+                        Self::report(
+                            &self.ev,
+                            &mut self.belief,
+                            shared,
+                            peer,
+                            gen,
+                            cur,
+                            ended,
+                            now,
+                        );
+                    }
                 }
             }
         }
@@ -2135,6 +2385,7 @@ impl Ctl {
             .any(|p| p.lease.is_pending() || p.lease.is_active() || p.want.is_some());
         // H5 (K30-41): router yang masih menahan `Suppress` dianggap mengendalikan.
         let flag = controlling_flag(&self.router.focus(), any)
+            || self.recovery.is_some()
             || self.router.capture_mode() == CaptureMode::Suppress;
         self.controlling.store(flag, Ordering::Release);
     }
@@ -3260,16 +3511,20 @@ mod tests {
 
     impl Rig {
         fn new(ids: &[DeviceId]) -> Rig {
-            let clock = ManualClock::new();
-            let (ev, cev) = EvTx::channel();
-            let (me, rx) = mpsc::channel();
-            let (source, src) = ScriptedSource::pair(
+            Self::with_caps(
+                ids,
                 SourceCaps {
                     pointer_observe: true,
                     barriers: false,
                 },
-                Vec::new(),
-            );
+            )
+        }
+
+        fn with_caps(ids: &[DeviceId], caps: SourceCaps) -> Rig {
+            let clock = ManualClock::new();
+            let (ev, cev) = EvTx::channel();
+            let (me, rx) = mpsc::channel();
+            let (source, src) = ScriptedSource::pair(caps, Vec::new());
             let controlling = Arc::new(AtomicBool::new(false));
             let (tgt, _tgt_rx) = mpsc::channel();
             let ctl = Ctl::new(
@@ -3393,6 +3648,20 @@ mod tests {
         fn advance(&mut self, by: Duration) {
             self.clock.advance(by);
             self.pump();
+        }
+
+        /// Probe the controller half of lifecycle admission. This rig has no
+        /// local target worker, so the forwarded target ACK cannot arrive.
+        fn controller_idle(&mut self) -> bool {
+            let (ack, _) = mpsc::channel();
+            self.cmd(CtlCmd::Fence {
+                epoch: 1,
+                until: self.clock.now() + ms(500),
+                ack,
+            });
+            let idle = self.ctl.fence == Some(1);
+            self.cmd(CtlCmd::Unfence(1));
+            idle
         }
 
         fn collect(&mut self) {
@@ -3547,6 +3816,248 @@ mod tests {
         n.events
             .iter()
             .any(|e| matches!(e, TargetEvent::LeaseEnded { why: w, .. } if *w == why))
+    }
+
+    #[test]
+    fn locked_barrier_activation_is_released_without_delayed_handoff() {
+        let mut rig = Rig::with_caps(
+            &[B],
+            SourceCaps {
+                pointer_observe: false,
+                barriers: true,
+            },
+        );
+        let (rev, edges) = rig.src.barrier_history().pop().unwrap();
+        assert!(!edges.is_empty());
+        rig.src.set_any_held(true);
+        rig.cmd(CtlCmd::SetLocked(true));
+        rig.src.arm_activation(rev, 25, 1, 2019, 500);
+        assert_eq!(rig.src.fire(rev), 1);
+        rig.pump();
+        assert!(rig.src.releases().contains(&(Some(25), None)));
+        assert_eq!(rig.src.current_activation(), None);
+        rig.cmd(CtlCmd::SetLocked(false));
+        rig.src.set_any_held(false);
+        rig.emit(KEY_UP);
+        assert!(rig.controller_idle());
+        assert_eq!(rig.focus_now(), FocusView::Local);
+        assert!(rig.node(B).events.is_empty());
+    }
+
+    #[test]
+    fn stale_broadcast_end_cannot_evict_same_peer_in_new_attempt() {
+        let mut rig = Rig::new(&[B]);
+        let start = || CtlCmd::BroadcastStart {
+            members: vec![(B, 0)],
+            mode: Mode::Both,
+        };
+        rig.cmd(start());
+        rig.pump();
+        rig.cmd(CtlCmd::BroadcastStop);
+        let old @ (id, (req, _)) = rig.ctl.peers[&B].ending.unwrap();
+        rig.pump();
+        rig.cmd(start());
+        rig.pump();
+        let gen = rig.ctl.peers[&B].gen;
+        assert_ne!(rig.ctl.peers[&B].cur.unwrap().0, req);
+        // Simulate a delayed end on the same transport generation.
+        rig.ctl.peers.get_mut(&B).unwrap().ending = Some(old);
+        rig.events.clear();
+        rig.ctl.on_in(
+            CtlIn::Lease {
+                peer: B,
+                gen,
+                item: LeaseItem::Msg(Message::LeaseEnded {
+                    id,
+                    why: EndReason::Locked,
+                }),
+            },
+            rig.clock.now(),
+        );
+        rig.pump();
+        assert_eq!(rig.focus_now(), FocusView::Broadcast { members: vec![B] });
+        assert!(rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::LeaseOutcome {
+            peer: B, req: ended, outcome: LeaseOutcome::Ended(EndReason::Locked), quiet: true, ..
+        } if *ended == req)));
+    }
+
+    #[test]
+    fn release_recovery_blocks_routing_and_lifecycle_until_adapter_ack() {
+        let mut rig = Rig::new(&[B, C]);
+        rig.focus(B);
+        rig.src.reject_release(true);
+        rig.cmd(CtlCmd::ReturnLocal);
+        rig.pump();
+        assert_eq!(rig.focus_now(), FocusView::Local);
+        assert_eq!(rig.src.last_mode(), Some(CaptureMode::Suppress));
+        assert!(rig.controlling.load(Ordering::Acquire));
+        assert!(!rig.controller_idle());
+        assert!(rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Source(SourceState::Recovering))));
+
+        rig.focus(C);
+        rig.cmd(CtlCmd::BroadcastStart {
+            members: vec![(C, 0)],
+            mode: Mode::Both,
+        });
+        rig.emit(KEY);
+        rig.emit(KEY_UP);
+        assert!(rig.node(C).events.is_empty());
+        assert_eq!(rig.focus_now(), FocusView::Local);
+
+        rig.src.reject_release(false);
+        rig.advance(RELEASE_RETRY);
+        assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
+        assert_eq!(rig.src.start_count(), 1);
+        assert!(rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Source(SourceState::Recovered))));
+        assert!(!rig.controlling.load(Ordering::Acquire));
+        assert!(rig.controller_idle());
+        rig.focus(C);
+        assert_eq!(rig.focus_now(), FocusView::Peer(C));
+        assert!(
+            got(&rig.node(C).sink).is_empty(),
+            "input during recovery must be discarded"
+        );
+        rig.cmd(CtlCmd::ReturnLocal);
+        rig.pump();
+        assert!(rig.controller_idle());
+    }
+
+    #[test]
+    fn persistent_release_failure_restarts_capture_once_and_confirms_observe() {
+        let mut rig = Rig::new(&[B]);
+        rig.focus(B);
+        rig.src.reject_release(true);
+        rig.cmd(CtlCmd::ReturnLocal);
+        rig.pump();
+        for _ in 0..CAPTURE_RELEASE_RETRIES {
+            assert!(!rig.controller_idle());
+            assert_eq!(rig.src.last_mode(), Some(CaptureMode::Suppress));
+            rig.advance(RELEASE_RETRY);
+        }
+        assert_eq!(rig.src.start_count(), 2);
+        assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
+        assert!(rig.controller_idle());
+        rig.advance(ms(2000));
+        assert_eq!(rig.src.start_count(), 2);
+    }
+
+    #[test]
+    fn disable_during_release_recovery_stops_capture_before_admitting_lifecycle() {
+        let mut rig = Rig::new(&[B]);
+        rig.focus(B);
+        rig.src.reject_release(true);
+        rig.src.reject_observe(true);
+        rig.cmd(CtlCmd::ReturnLocal);
+        rig.pump();
+        assert!(!rig.controller_idle());
+        rig.cmd(CtlCmd::SetController(false));
+        rig.pump();
+        assert!(rig.src.is_stopped());
+        assert!(rig.ctl.source_workers.is_empty());
+        assert!(rig.controller_idle());
+        rig.advance(ms(1000));
+        assert_eq!(rig.src.start_count(), 1);
+        assert!(!rig.controlling.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn unexpected_stop_during_release_recovery_restarts_before_admitting_lifecycle() {
+        let mut rig = Rig::new(&[B]);
+        rig.focus(B);
+        rig.src.reject_release(true);
+        rig.cmd(CtlCmd::ReturnLocal);
+        rig.pump();
+        assert!(!rig.controller_idle());
+        rig.src.emit(Captured::Stopped(StopReason::Fatal));
+        rig.pump();
+        assert_eq!(rig.src.start_count(), 2);
+        assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
+        assert!(rig.controller_idle());
+        rig.advance(ms(1000));
+        assert_eq!(rig.src.start_count(), 2);
+    }
+
+    #[test]
+    fn unconfirmed_replacement_capture_stays_blocked_without_a_restart_loop() {
+        let mut rig = Rig::new(&[B]);
+        rig.focus(B);
+        rig.src.reject_release(true);
+        rig.src.reject_observe(true);
+        rig.cmd(CtlCmd::ReturnLocal);
+        rig.pump();
+        for _ in 0..CAPTURE_RELEASE_RETRIES {
+            rig.advance(RELEASE_RETRY);
+        }
+        rig.advance(ms(5000));
+        assert_eq!(rig.src.start_count(), 2);
+        assert!(rig.src.is_stopped());
+        assert!(!rig.controller_idle());
+        rig.focus(B);
+        assert_eq!(rig.focus_now(), FocusView::Local);
+        assert!(rig
+            .events
+            .iter()
+            .any(|e| matches!(e, CtlEvent::Source(SourceState::StartFailed(_)))));
+        rig.src.reject_observe(false);
+        rig.cmd(CtlCmd::RestartSource);
+        rig.pump();
+        assert_eq!(rig.src.start_count(), 3);
+        assert_eq!(rig.src.last_mode(), Some(CaptureMode::Observe));
+        assert!(rig.controller_idle());
+    }
+
+    #[test]
+    fn broadcast_without_a_first_grant_ends_on_stop_or_timeout_and_ignores_late_grant() {
+        for stop in [true, false] {
+            let mut rig = Rig::new(&[B, C]);
+            rig.node(B).hold = true;
+            let start = |p| CtlCmd::BroadcastStart {
+                members: vec![(p, 0)],
+                mode: Mode::Both,
+            };
+            rig.cmd(start(B));
+            rig.pump();
+            assert_eq!(rig.node(B).held.len(), 1);
+            assert!(!rig.controller_idle());
+            let first = rig.ctl.broadcast_attempt.unwrap();
+            if stop {
+                rig.cmd(CtlCmd::BroadcastStop);
+                rig.pump();
+            } else {
+                rig.advance(LEASE_FAST_DEFAULT.2);
+            }
+            assert!(rig.focus_events().is_empty());
+            assert!(rig
+                .events
+                .iter()
+                .any(|e| matches!(e, CtlEvent::BroadcastEnded(id) if *id == first)));
+            assert!(rig.controller_idle());
+            rig.cmd(start(C));
+            rig.pump();
+            let second = rig.ctl.broadcast_attempt.unwrap();
+            assert_ne!(first, second);
+            rig.release_held(B);
+            assert_eq!(rig.ctl.broadcast_attempt, Some(second));
+            assert_eq!(rig.focus_now(), FocusView::Broadcast { members: vec![C] });
+            // The synthetic timeout can put the rig clock ahead of the
+            // adapter's real ACK time. This key belongs to the second lease.
+            rig.src.emit(Captured::Input {
+                input: KEY,
+                at: rig.clock.now().max(Instant::now()),
+            });
+            rig.pump();
+            assert!(got(&rig.node(B).sink).is_empty());
+            assert_eq!(got(&rig.node(C).sink), vec![KEY]);
+        }
     }
 
     #[test]

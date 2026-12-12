@@ -1,7 +1,7 @@
 import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { EVENTS } from "../lib/ipc.js";
 import { element } from "../lib/dom.js";
-import { supportFor, localOs, STATUS_NOT_IN_BUILD } from "../lib/support.js";
+import { supportFor, localOs, availableBackends, LABEL_NOT_IN_BUILD } from "../lib/support.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 const MODS = ["ctrl", "alt", "shift", "meta"];
@@ -281,18 +281,19 @@ export function mount(root, ctx) {
     if (touched.has("receive_dir")) out.receive_dir = draftDir;
     for (const m of MODS) if (touched.has(`chord_${m}`)) out.chord[m] = !!controls[`chord_${m}`].checked;
     if (touched.has("chord_key")) out.chord.key = controls.chord_key.value.trim();
-    for (const [k] of EXPERIMENTAL) if (touched.has(`exp_${k}`)) out.experimental[k] = !!controls[`exp_${k}`].checked;
+    for (const [k] of EXPERIMENTAL) if (touched.has(`exp_${k}`) && !controls[`exp_${k}`].hasAttribute("disabled")) out.experimental[k] = !!controls[`exp_${k}`].checked;
     return out;
   }
 
   function showSupport() {
-    const os = ctx.os ?? localOs();
+    const available = availableBackends(support, os);
     const labels = {
       controller: supportFor(support, { os, role: "controller", feature: "capture" }),
       auto_accept_files: supportFor(support, { os, feature: "file_transfer" }),
       drag_native: supportFor(support, { os, feature: "drag_native" }),
       ble: supportFor(support, { os, route: "ble" }),
-      wayland: supportFor(support, { os: "linux_wayland" }),
+      wayland: os !== "linux" ? "Only available on Linux" :
+        available.wayland ? supportFor(support, { os: "linux_wayland", route: "lan" }) : LABEL_NOT_IN_BUILD,
     };
     for (const [k, node] of Object.entries(supports)) {
       node.textContent = labels[k] ?? "";
@@ -303,7 +304,8 @@ export function mount(root, ctx) {
     // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
     const inert = {
       drag_native: true,
-      ble: (support ?? []).some((c) => c.route === "ble" && c.status === STATUS_NOT_IN_BUILD),
+      ble: !available.ble,
+      wayland: !available.wayland,
     };
     for (const [k, off] of Object.entries(inert)) {
       const c = controls[`exp_${k}`];
@@ -408,13 +410,18 @@ export function mount(root, ctx) {
   };
 
   const stopProgress = ctx.ipc.listen?.(EVENTS.app_update_progress, (event) => {
-    if (!alive || !installing || updateProgress.hidden) return;
+    if (!alive || !installing) return;
     if (event?.phase === "installing") {
       updateStatus.textContent = `Installing version ${availableVersion}…`;
       updateProgress.hidden = true;
       return;
     }
-    const { downloaded, total } = event ?? {};
+    if (event?.phase !== "downloading") return;
+    if (updateProgress.hidden) {
+      updateStatus.textContent = `Downloading version ${availableVersion}…`;
+      updateProgress.hidden = false;
+    }
+    const { downloaded, total } = event;
     if (Number.isFinite(total) && total > 0 && Number.isFinite(downloaded) && downloaded >= 0) {
       const value = Math.min(100, Math.floor(downloaded / total * 100));
       progress.setAttribute("value", String(value));
@@ -455,10 +462,10 @@ export function mount(root, ctx) {
       locked = [...Object.values(controls), pick, save].filter((node) => !node.hasAttribute("disabled"));
       for (const node of locked) node.setAttribute("disabled", "");
       ctx.dismiss_notice?.(updateNotice);
-      updateStatus.textContent = `Downloading version ${availableVersion}…`;
+      updateStatus.textContent = "Checking whether Tetituts can restart…";
       progress.removeAttribute("value");
       percent.textContent = "";
-      updateProgress.hidden = false;
+      updateProgress.hidden = true;
       await ctx.ipc.invoke("app_update_install", { version: availableVersion });
       restarting = true;
       if (!alive) return;

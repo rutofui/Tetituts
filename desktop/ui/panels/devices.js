@@ -1,5 +1,6 @@
 import { DEFAULT_PORT, lanDiscovery, localAddressList, PAIR_EXPIRED, parseManual, sortAddresses } from "./connect.js";
 import { element } from "../lib/dom.js";
+import { deviceCode, deviceLabel } from "../lib/device-label.js";
 import { formatChord } from "../lib/keyboard.js";
 import { localOs, supportFor } from "../lib/support.js";
 
@@ -56,6 +57,7 @@ export function mount(root, ctx) {
   let dead = false;
   let timer = null;
   let dlg = null;
+  let pendingAnswer = null;
   let forgetAsk = null;
   // sumber|nama -> alamat pilihan pengguna (satu per kandidat). Kandidat bernama sama punya
   // alamat berbeda, jadi pilihan dipulihkan dari alamat yang masih ada di daftar kandidat itu;
@@ -79,7 +81,10 @@ export function mount(root, ctx) {
     const i = el("input", { type: "checkbox", ...attrs });
     i.checked = !!checked;
     if (checked) i.setAttribute("checked", "");
-    i.addEventListener("change", () => onChange(!!i.checked));
+    i.addEventListener("change", () => {
+      if (i.disabled) i.checked = i.hasAttribute("checked");
+      else onChange(!!i.checked);
+    });
     l.append(i, el("span", {}, label));
     return l;
   };
@@ -98,14 +103,19 @@ export function mount(root, ctx) {
   const heading = el("h2", { tabindex: "-1" }, "Devices");
   head.append(heading, back);
   const peersEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
-  const candEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
+  const candEl = el("section", { class: "dev-section", id: "dev-nearby", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
   const grid = el("div", { class: "dev-grid" });
-  grid.append(peersEl, candEl);
   const winEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
   const winControls = el("div", { class: "dev-window-actions" });
-  winEl.append(winControls, addresses.root);
+  const localDetails = el("details", { class: "dev-details" });
+  const localSummary = el("summary", { "data-field": "local-code" });
+  const localId = el("code", { "data-field": "local-id" });
+  localDetails.append(localSummary, localId, addresses.root);
+  winEl.append(winControls, localDetails);
+  const content = el("div");
+  let firstUse;
   const dlgSlot = el("div", { "data-slot": "dialog" });
-  root.replaceChildren(head, status, pointerNote, permBanner, hint, winEl, grid, dlgSlot);
+  root.replaceChildren(head, status, pointerNote, content, dlgSlot);
 
   // Pemberitahuan shell untuk galat terakhir; ditarik saat pesan berikutnya menggantikannya.
   let errNotice = 0;
@@ -148,10 +158,11 @@ export function mount(root, ctx) {
   async function run(cmd, args, okText) {
     try {
       await ctx.ipc.invoke(cmd, args);
+      if (cmd === "pairing_confirm" && pendingAnswer !== args) return false;
       if (okText) say(okText);
       return true;
     } catch (e) {
-      if (dead) return false;
+      if (dead || (cmd === "pairing_confirm" && pendingAnswer !== args)) return false;
       const msg = e?.code === "bukan_pengendali" ? HINT_CONTROLLER : (typeof e?.message === "string" && e.message) || "Something went wrong.";
       if (cmd === "pairing_confirm" && dlg?.attempt === args.attempt) { say(msg); dlg.error.textContent = msg; }
       else sayError(msg);
@@ -174,7 +185,8 @@ export function mount(root, ctx) {
   function peerRow(p, expanded, chord) {
     const row = el("li", { class: "dev-peer", "data-peer": p.id });
     const info = el("div", { class: "dev-info" });
-    info.append(el("strong", { "data-field": "name" }, p.name || "Unnamed device"));
+    const name = deviceLabel(state, p.id);
+    info.append(el("strong", { "data-field": "name" }, name));
     const meta = el("div", { class: "dev-meta" });
     meta.append(el("span", { "data-field": "status", "data-online": String(!!p.online) }, p.online ? "Connected" : "Disconnected"));
     const r = p.route;
@@ -197,7 +209,6 @@ export function mount(root, ctx) {
     if (p.last_error) notes.push(el("p", { class: "dev-error", "data-field": "last_error" }, `Last error: ${p.last_error}`));
 
     const acts = el("div", { class: "dev-actions" });
-    const name = p.name || "this device";
     const disconnect = btn("disconnect", p.online ? "Disconnect" : "Cancel connection attempt", () => run("peer_disconnect", { peer: p.id }));
     if (p.online) {
       // Kendali hanya bisa dimulai bila komputer ini pengendali DAN perangkat itu mengizinkannya.
@@ -272,6 +283,7 @@ export function mount(root, ctx) {
     os.append(check("Swap Ctrl and Cmd", o.swap_ctrl_cmd, sendOpt, { "data-option": "swap_ctrl_cmd" }));
     details.append(os, manage);
     row.append(details);
+    for (const action of row.querySelectorAll("[data-action]")) action.setAttribute("aria-label", `${action.textContent} · ${name}`);
     return row;
   }
   const THEIR = {
@@ -349,7 +361,7 @@ export function mount(root, ctx) {
   function renderWindow() {
     const pv = state?.pairing;
     const info = el("div");
-    info.append(el("h3", { id: "dev-h-win" }, "Incoming pairing"));
+    info.append(el("h3", { id: "dev-h-win" }, firstUse && !winOpen() ? "Add your first device" : "Incoming pairing"));
     const kids = [info];
     if (winOpen()) {
       info.append(el("p", { "data-field": "countdown" }, countdownText()));
@@ -359,14 +371,24 @@ export function mount(root, ctx) {
     } else {
       const listening = state?.me?.listening !== false;
       info.append(listening
-        ? el("p", {}, `To add this computer from another one, select Allow pairing here, then select Pair next to ${state?.me?.name || "this computer"} on the other computer. Pairing stays open for 60 seconds.`)
+        ? el("p", {}, firstUse
+          ? "On one computer, allow pairing for 60 seconds. On the other, choose the nearby computer and select Pair."
+          : "Allow another computer to pair with this one for 60 seconds.")
         : el("p", { id: "dev-listen-off", "data-field": "listening-off" }, "Incoming connections are off. Turn on “Accept incoming connections” in Settings to pair from another computer."));
       if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
+      if (firstUse) kids.push(btn("find-nearby", "Pair with a nearby computer",
+        () => candEl.querySelector('[id="dev-h-cand"]')?.focus?.(), { "aria-controls": "dev-nearby" }));
       if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
-      kids.push(btn("pairing-open", "Allow pairing", () => run("pairing_open", undefined, "Accepting pairing requests."),
+      kids.push(btn("pairing-open", firstUse ? "Allow pairing on this computer" : "Allow pairing", () => run("pairing_open", undefined, "Accepting pairing requests."),
         listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", title: "Turn on “Accept incoming connections” in Settings" }));
     }
     addresses.update(state?.me);
+    const id = state?.me?.id;
+    const code = deviceCode(state, id);
+    localDetails.hidden = !code && addresses.root.hidden;
+    localSummary.textContent = [code && `This computer’s ID · ${code}`, !addresses.root.hidden && "Local addresses"].filter(Boolean).join(" · ");
+    localId.hidden = !id;
+    if (localId.textContent !== id) localId.textContent = id ?? "";
     winControls.replaceChildren(...kids);
     if (winOpen() && !timer) timer = setInterval(tick, 1000);
     else if (!winOpen() && timer) stopTimer();
@@ -392,13 +414,25 @@ export function mount(root, ctx) {
     }
   }
   function renderActs(d) {
+    for (const input of d.box.querySelectorAll("[data-dperm]")) {
+      input.disabled = !!d.sent;
+      if (d.sent) {
+        input.setAttribute("disabled", "");
+        const key = input.getAttribute("data-dperm");
+        input.checked = key === "make_controller" ? d.sent.make_controller : d.sent.perms[key];
+        if (input.checked) input.setAttribute("checked", "");
+        else input.removeAttribute("checked");
+      } else input.removeAttribute("disabled");
+    }
     const kids = [];
     const a = btn("pair-accept", "Codes match", () => answer(true));
     const r = btn("pair-reject", "Codes differ", () => answer(false));
     for (const b of [a, r]) if (d.sent) { b.disabled = true; b.setAttribute("disabled", ""); }
     if (d.hold) a.setAttribute("aria-disabled", "true"); // bukan disabled: fokus tidak boleh jatuh ke body
     kids.push(a, r);
-    if (d.sent) kids.push(btn("pair-close", "Close", closeDialog), el("p", { role: "status" }, "Waiting for the other device to confirm…"));
+    if (d.sent) kids.push(btn("pair-close", "Close", closeDialog, { "aria-describedby": "dev-pair-wait" }),
+      el("p", { id: "dev-pair-wait", role: "status" },
+        `Waiting for ${d.name || "the other device"} to confirm. Closing this dialog keeps pairing in progress. You can change permissions in Devices after pairing.`));
     d.acts.replaceChildren(...kids);
     if (d.sent) kids[2].focus?.();
   }
@@ -457,10 +491,11 @@ export function mount(root, ctx) {
       ? { attempt: d.attempt, accept: true, perms: allPerms(d.perms), make_controller: d.initiator ? !!d.make : false }
       : rejectArgs(d.attempt);
     // Menolak adalah keputusan lokal: dialog selalu menutup, pengiriman best-effort.
-    if (accept) { d.error.textContent = ""; d.sent = true; renderActs(d); } else closeDialog();
+    pendingAnswer = args;
+    if (accept) { d.error.textContent = ""; d.sent = args; renderActs(d); } else closeDialog();
     const ok = await run("pairing_confirm", args, accept ? "Waiting for the other device to confirm…" : "Pairing declined.");
     if (!ok && accept && !dead && dlg === d) {
-      d.sent = false;
+      pendingAnswer = d.sent = null;
       renderActs(d);
       d.box.focus?.();
     }
@@ -496,6 +531,8 @@ export function mount(root, ctx) {
   function onPairing(ev) {
     if (dead || !ev) return;
     if (ev.type === "pairing_prompt") {
+      if (pendingAnswer?.attempt === ev.attempt) return;
+      pendingAnswer = null;
       // Tolak permintaan lama sebelum menampilkan kode pengganti.
       const old = dlg;
       if (old?.holdTimer) { clearTimeout(old.holdTimer); old.holdTimer = null; }
@@ -525,6 +562,7 @@ export function mount(root, ctx) {
       }
       renderDialog();
     } else if (ev.type === "pairing_result") {
+      if (pendingAnswer?.attempt === ev.attempt) pendingAnswer = null;
       if (dlg?.attempt === ev.attempt) closeDialog();
       if (ev.ok) say("Pairing succeeded");
       else sayError(ev.why === "expired" ? PAIR_EXPIRED : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`, { panel: "devices" });
@@ -537,7 +575,7 @@ export function mount(root, ctx) {
     const a = doc.activeElement;
     if (!a?.closest || !root.contains(a)) return null;
     // Judul daftar kandidat (tujuan fokus saat kandidat terfokus hilang) dibangun ulang tiap render.
-    if (a.getAttribute("id") === "dev-h-cand") return { heading: "dev-h-cand" };
+    if (["dev-h-cand", "dev-h-peers"].includes(a.getAttribute("id"))) return { heading: a.getAttribute("id") };
     const at = ["data-perm", "data-option", "data-action"].find((x) => a.getAttribute(x) != null);
     if (!at) return null;
     for (const s of SCOPES) {
@@ -563,6 +601,10 @@ export function mount(root, ctx) {
     if (!k) return;
     if (k.heading) { const target = root.querySelector(`[id="${k.heading}"]`); target?.focus?.(); return !!target; }
     let c = Array.from(root.querySelectorAll(`[${k.s}]`)).find((r) => r.getAttribute(k.s) === k.sv);
+    if (!c && k.s === "data-peer" && k.at === "data-perm") {
+      missingPeer()?.focus?.();
+      return true;
+    }
     // Discovery menambah/mengurangi alamat kandidat yang sama: cari kandidat dengan nama sama
     // yang masih berbagi alamat. Bila tidak tepat satu, identitasnya ambigu (lihat di bawah).
     if (!c && k.base) {
@@ -581,6 +623,10 @@ export function mount(root, ctx) {
       ?? (k.s === "data-cand-id" ? root.querySelector('[id="dev-h-cand"]') : null);
     next?.focus?.();
     return !!next;
+  }
+  function missingPeer() {
+    say("This device is no longer paired. Choose another device or pair it again.");
+    return peersEl.querySelector('[id="dev-h-peers"]');
   }
   let candSig = null;
   // Masih terpasang di panel (bukan simpul lama yang sudah diganti render).
@@ -621,7 +667,7 @@ export function mount(root, ctx) {
     pointerNote.hidden = !on && !enabled;
     if (!hint.hidden && on && eligible) hintText.textContent = HINT_CONTROLLER_SHARED;
     const onText = !on ? (!enabled ? "" : eligible ? "Shared pointer enabled. Waiting for a pointer holder." : "Shared pointer enabled. Connect a compatible device and allow control in both directions.") : here ? "Pointer is on this computer"
-      : `Pointer is on ${peers.find((p) => p.id === on)?.name || "another device"}`;
+      : `Pointer is on ${deviceLabel(state, on, "another device")}`;
     // Hanya saat berubah: render ulang lain tidak boleh mengumumkannya lagi.
     if (pointerNote.textContent !== onText) pointerNote.textContent = onText;
     back.replaceChildren(...(f && f.mode !== "local"
@@ -629,7 +675,7 @@ export function mount(root, ctx) {
       : []));
     const open = new Set(Array.from(peersEl.querySelectorAll("[data-peer]"))
       .filter((row) => row.querySelector("details[open]")).map((row) => row.getAttribute("data-peer")));
-    const header = el("h3", { id: "dev-h-peers", class: "dev-list-heading" }, "Paired devices");
+    const header = el("h3", { id: "dev-h-peers", class: "dev-list-heading", tabindex: "-1" }, "Paired devices");
     const pl = el("ul", { class: "dev-list" });
     const chord = formatChord(state?.settings?.chord, ctx.os ?? localOs());
     pl.append(...peers.map((p) => peerRow(p, open.has(p.id), chord)));
@@ -640,9 +686,19 @@ export function mount(root, ctx) {
     if (chord && away) back.append(shortcut);
     peersEl.replaceChildren(header, ...(chord && canControl && !away ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" },
       state ? "No paired devices yet. Select Allow pairing on the other computer, then select Pair next to it under Nearby devices." : "Loading devices…"));
-    // Tanpa peer: daftar perangkat terdekat tampil lebih dulu (CSS order).
-    if (peers.length) grid.removeAttribute("data-empty");
-    else grid.setAttribute("data-empty", "");
+    // Match reading and keyboard order to the primary task, without detaching
+    // controls on unrelated snapshots such as transfer progress.
+    const empty = !!state && !peers.length;
+    if (firstUse !== empty) {
+      firstUse = empty;
+      if (empty) {
+        grid.replaceChildren(candEl, peersEl);
+        content.replaceChildren(winEl, grid, permBanner, hint);
+      } else {
+        grid.replaceChildren(peersEl, candEl);
+        content.replaceChildren(permBanner, hint, winEl, grid);
+      }
+    }
     const cands = state?.candidates ?? [];
     // Daftar kandidat dibangun ulang hanya bila isinya berubah: snapshot lain (mis. progres
     // transfer) tidak boleh melepas pemilih alamat yang sedang terbuka.
@@ -651,7 +707,7 @@ export function mount(root, ctx) {
       candSig = nextCandSig;
       const nearby = el("div", { class: "dev-list-heading" });
       nearby.append(el("h3", { id: "dev-h-cand", tabindex: "-1" }, "Nearby devices"),
-        btn("connect-address", "Connect by address", () => ctx.show("connect")));
+        btn("connect-address", "Connect by address", () => ctx.show("connect", { manual: true })));
       const cl = el("ul", { class: "dev-list" });
       cl.append(...cands.map(candRow));
       candEl.replaceChildren(nearby);
@@ -676,6 +732,12 @@ export function mount(root, ctx) {
   render();
 
   return {
+    showFilePermission(id) {
+      const row = Array.from(peersEl.querySelectorAll("[data-peer]")).find((p) => p.getAttribute("data-peer") === id);
+      if (!row) return missingPeer();
+      row.querySelector("details").setAttribute("open", "");
+      return row.querySelector('[data-perm="files_send"]');
+    },
     update(s) { if (dead) return; state = s ?? null; render(); },
     unmount() {
       dead = true;

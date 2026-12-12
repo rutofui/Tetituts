@@ -65,6 +65,8 @@ pub const FILE_IDLE: Duration = Duration::from_secs(60);
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Jumlah maksimum percobaan tulis (tulis awal + ulang) saat clipboard OS sibuk.
 pub const MAX_BUSY_RETRIES: u8 = 8;
+/// Give a slow link time to deliver a full text offer. Never resend on timeout.
+pub const TEXT_RESULT_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_OUTSTANDING: usize = 64;
 
 /// Status clipboard untuk AppState. Sama dengan `engine::api::ClipboardStatus`
@@ -73,6 +75,8 @@ const MAX_OUTSTANDING: usize = 64;
 pub enum ClipboardStatus {
     Idle,
     Sending,
+    /// Text was queued, but the receiver did not confirm the result in time.
+    Unconfirmed,
     Receiving,
     Applied,
     TooLarge,
@@ -86,6 +90,7 @@ impl From<ClipboardStatus> for crate::engine::api::ClipboardStatus {
         match s {
             ClipboardStatus::Idle => A::Idle,
             ClipboardStatus::Sending => A::Sending,
+            ClipboardStatus::Unconfirmed => A::Unconfirmed,
             ClipboardStatus::Receiving => A::Receiving,
             ClipboardStatus::Applied => A::Applied,
             ClipboardStatus::TooLarge => A::TooLarge,
@@ -230,8 +235,14 @@ struct PeerState {
     info: PeerInfo,
     /// Batas versi announce dari peer ini pada sesi ini (hub).
     announce_limit: Option<u64>,
-    /// Versi `ClipOffer` keluar terakhir ke peer ini pada sesi ini (hub).
-    out_version: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PendingResult {
+    peer: DeviceId,
+    session: u64,
+    version: u64,
+    text_deadline: Option<Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -474,7 +485,9 @@ pub struct ClipSync {
     pub(crate) permission_issue: Option<PermissionIssue>,
     outstanding: Vec<Outstanding>,
     /// Jalur yang ditampilkan di UI. Hanya jawaban tawaran ini boleh mengubah status kirim.
-    pending_result: Option<(DeviceId, u64)>,
+    pending_result: Option<PendingResult>,
+    // Keep offer versions unique across reconnects, including the first offer of a new session.
+    out_version: u64,
     // tujuan
     lease: Option<(DeviceId, LeasePurpose)>,
     staging: Vec<Staging>,
@@ -542,6 +555,7 @@ impl ClipSync {
             permission_issue: None,
             outstanding: Vec::new(),
             pending_result: None,
+            out_version: 0,
             lease: None,
             staging: Vec::new(),
             inflight: Vec::new(),
@@ -602,7 +616,6 @@ impl ClipSync {
             PeerState {
                 info,
                 announce_limit: None,
-                out_version: 0,
             },
         );
         self.drain(&mut out);
@@ -982,6 +995,7 @@ impl ClipSync {
                 ..
             } => self.handle_offer(peer, *version, *explicit, payload, env, &mut out),
             Message::ClipResult { version, applied } if role == Role::Target => {
+                self.expire_text_result(env.now, &mut out);
                 self.handle_result(peer, *version, *applied, &mut out);
             }
             _ => {}
@@ -1097,7 +1111,7 @@ impl ClipSync {
     ) {
         self.outstanding
             .retain(|o| !(o.dest == peer && o.out_version == version));
-        if self.pending_result == Some((peer, version)) {
+        if self.pending_matches(peer, version) {
             self.pending_result = None;
             out.push(Output::Status(if applied {
                 ClipboardStatus::Applied
@@ -1318,9 +1332,16 @@ impl ClipSync {
         out
     }
 
+    /// A new explicit send owns the visible status, even if reading the OS
+    /// clipboard fails before we can start a job. Keep file cleanup independent.
+    pub(crate) fn supersede_send_status(&mut self) {
+        self.pending_result = None;
+        self.visible_file_job = None;
+    }
+
     /// Hub: kirim eksplisit isi terbaru ke satu peer (berlaku juga saat Broadcast).
     pub fn send_to(&mut self, peer: DeviceId, env: Env) -> Result<Vec<Output>, SendError> {
-        self.pending_result = None;
+        self.supersede_send_status();
         let ps = self.peers.get(&peer).ok_or(SendError::UnknownPeer)?;
         if ps.info.role != Role::Target {
             return Err(SendError::NotController);
@@ -1440,7 +1461,7 @@ impl ClipSync {
                 peer: Endpoint::Peer(o.dest),
                 offer: o.offer,
             }];
-            if self.pending_result == Some((o.dest, o.out_version)) {
+            if self.pending_matches(o.dest, o.out_version) {
                 self.pending_result = None;
                 out.push(Output::Status(ClipboardStatus::Failed));
             }
@@ -1564,7 +1585,7 @@ impl ClipSync {
         }
         match dst {
             Endpoint::Peer(d) => {
-                let v = self.next_out(d);
+                let v = self.next_out(d, None);
                 let msg = Message::ClipOffer {
                     version: v,
                     origin: self.origin(l.source),
@@ -1818,6 +1839,7 @@ impl ClipSync {
 
     pub fn tick(&mut self, env: Env) -> Vec<Output> {
         let mut out = Vec::new();
+        self.expire_text_result(env.now, &mut out);
         if let Some(f) = &self.fetch {
             if env.now.saturating_duration_since(f.since) >= FETCH_TIMEOUT {
                 let v = f.version;
@@ -2177,15 +2199,19 @@ impl ClipSync {
             }
             match job.dest {
                 Endpoint::Peer(d) => {
-                    let v = self.next_out(d);
+                    let v = self.next_out(d, Some(env.now + TEXT_RESULT_TIMEOUT));
                     let msg = Message::ClipOffer {
                         version: v,
                         origin: self.origin(l.source),
                         explicit: job.explicit,
                         payload: ClipPayload::Text(text.clone()),
                     };
-                    self.send(out, d, msg);
-                    out.push(Output::Status(ClipboardStatus::Sending));
+                    if msg.validate().is_ok() {
+                        out.push(Output::Send(d, msg));
+                        out.push(Output::Status(ClipboardStatus::Sending));
+                    } else {
+                        self.fail_pending_result(d, out);
+                    }
                 }
                 Endpoint::Local => {
                     let Endpoint::Peer(s) = l.source else {
@@ -2215,14 +2241,39 @@ impl ClipSync {
         }
     }
 
-    fn next_out(&mut self, d: DeviceId) -> u64 {
-        match self.peers.get_mut(&d) {
-            Some(p) => {
-                p.out_version += 1;
-                self.pending_result = Some((d, p.out_version));
-                p.out_version
-            }
-            None => 0,
+    fn next_out(&mut self, peer: DeviceId, text_deadline: Option<Instant>) -> u64 {
+        let Some(p) = self.peers.get(&peer) else {
+            return 0;
+        };
+        self.out_version += 1;
+        self.pending_result = Some(PendingResult {
+            peer,
+            session: p.info.session,
+            version: self.out_version,
+            text_deadline,
+        });
+        self.out_version
+    }
+
+    fn pending_matches(&self, peer: DeviceId, version: u64) -> bool {
+        self.pending_result.is_some_and(|p| {
+            p.peer == peer
+                && p.version == version
+                && self
+                    .peers
+                    .get(&peer)
+                    .is_some_and(|current| current.info.session == p.session)
+        })
+    }
+
+    fn expire_text_result(&mut self, now: Instant, out: &mut Vec<Output>) {
+        if self
+            .pending_result
+            .and_then(|p| p.text_deadline)
+            .is_some_and(|end| now >= end)
+        {
+            self.pending_result = None;
+            out.push(Output::Status(ClipboardStatus::Unconfirmed));
         }
     }
 
@@ -2244,7 +2295,7 @@ impl ClipSync {
                 .partition(|o| pred(o));
         self.outstanding = keep;
         for o in cancel {
-            if self.pending_result == Some((o.dest, o.out_version)) {
+            if self.pending_matches(o.dest, o.out_version) {
                 self.pending_result = None;
                 out.push(Output::Status(ClipboardStatus::Idle));
             }
@@ -2289,7 +2340,7 @@ impl ClipSync {
     }
 
     fn fail_pending_result(&mut self, peer: DeviceId, out: &mut Vec<Output>) {
-        if self.pending_result.is_some_and(|(p, _)| p == peer) {
+        if self.pending_result.is_some_and(|p| p.peer == peer) {
             self.pending_result = None;
             out.push(Output::Status(ClipboardStatus::Failed));
         }

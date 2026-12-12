@@ -5,9 +5,9 @@
 
 use std::time::Instant;
 use tetituts::broadcast::Mode;
-use tetituts::engine::api::{EngineCommand as Cmd, FocusMode};
+use tetituts::engine::api::{EngineCommand as Cmd, EngineEvent, FocusMode, FocusTarget, Reply};
 use tetituts::lease::{Control, Input};
-use tetituts::ports::{Captured, ChordAction};
+use tetituts::ports::{Captured, ChordAction, SessionEvent};
 use tetituts::proto::{DeviceId, Perms};
 use tetituts::testkit::misc::monitor;
 use tetituts::testkit::net::*;
@@ -106,6 +106,80 @@ fn wait_controlled(f: &Fleet, i: usize) {
     f.targets[i].expect_state("tujuan dikendalikan lewat Broadcast", |s| {
         s.controlled_by.is_some_and(|c| c.broadcast)
     });
+}
+
+fn wait_idle(f: &Fleet) {
+    assert!(poll_until(WAIT, || {
+        match f.controller.call(Cmd::AcquireLifecycle) {
+            Ok(Reply::LifecyclePermit { epoch }) => {
+                f.controller.call_ok(Cmd::ReleaseLifecycle(epoch));
+                true
+            }
+            Err(e) if e.code == "sesi_aktif" => false,
+            result => panic!("unexpected lifecycle reply: {result:?}"),
+        }
+    }));
+}
+
+fn expect_locked(f: &Fleet) {
+    f.controller
+        .expect_event("denied while locked or sleeping", |e| match e {
+            EngineEvent::Notice {
+                code: "fokus_tidak_tersedia",
+                message,
+            } if message.contains("screen is locked") => Some(()),
+            _ => None,
+        });
+}
+
+#[test]
+fn lock_and_sleep_block_both_modes_and_a_denied_broadcast_releases_lifecycle() {
+    use SessionEvent::{DidWake, Locked, Unlocked, WillSleep};
+    for (clear, last) in [(DidWake, Unlocked), (Unlocked, DidWake)] {
+        let f = fleet(2);
+        let target = &f.targets[0];
+        assert!(poll_until(WAIT, || target.session.watcher_count() > 0));
+        start_and_join(&f, &[(0, 0)]);
+        wait_controlled(&f, 0);
+        for event in [Locked, WillSleep, clear, clear] {
+            target.session.emit(event);
+        }
+        wait_free(&f, 0);
+        wait_local(&f);
+        wait_idle(&f);
+
+        f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+        expect_locked(&f);
+        start(&f, &[(0, 0)]);
+        expect_locked(&f);
+        wait_idle(&f);
+        assert_eq!(f.controller.state().focus.mode, FocusMode::Local);
+
+        start(&f, &[(0, 0), (1, 0)]);
+        expect_locked(&f);
+        wait_controlled(&f, 1);
+        assert!(poll_until(WAIT, || members(&f) == Some(vec![f.id(1)])));
+        assert_eq!(
+            f.controller.call(Cmd::AcquireLifecycle).unwrap_err().code,
+            "sesi_aktif"
+        );
+        emit(&f, DOWN);
+        emit(&f, UP);
+        wait_received(&f, 1, UP);
+        f.controller.call_ok(Cmd::BroadcastStop);
+        wait_local(&f);
+        wait_idle(&f);
+        target.session.emit(last);
+        target.session.emit(last);
+        f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+        target.expect_state("fresh classic lease", |s| {
+            s.controlled_by.is_some_and(|c| !c.broadcast)
+        });
+        assert!(
+            !received(&f, 0, DOWN),
+            "input from the denied session was replayed"
+        );
+    }
 }
 
 #[test]

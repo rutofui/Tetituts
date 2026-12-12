@@ -141,7 +141,7 @@ test("peer jadi offline antara pratinjau dan Terapkan: gambar = jawaban layout_a
   assert.equal(m.applies.length, 1);
   assert.deepEqual(drawn(m.root), [], "rute pratinjau lama tidak dipakai");
   assert.deepEqual(conflictsShown(m.root).map((e) => e.getAttribute("data-conflict")), ["monitor_unplaced"]);
-  assert.match(statusText(m.root), /applied/);
+  assert.match(statusText(m.root), /applied on this computer/);
   await tick(DEBOUNCE);
   assert.equal(m.previews.length, 1, "Terapkan tidak memicu pratinjau baru");
   m.panel.unmount();
@@ -789,7 +789,7 @@ test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & m
   const m = await boot({ reply, answer: () => ({ routes: [], conflicts: [] }) });
   const syncEl = m.root.querySelector("[data-sync-status]");
   assert.equal(syncEl.hasAttribute("hidden"), false);
-  assert.match(syncEl.textContent, /Automatically/);
+  assert.match(syncEl.textContent, /Automatically arranged and saved on this computer/);
   assert.doesNotMatch(syncEl.textContent, /rev/, "nomor revisi internal tidak ditampilkan");
 
   button(m.root, "auto-arrange").click();
@@ -799,11 +799,30 @@ test("status sinkronisasi dan tombol Susun otomatis menyusun semua perangkat & m
   assert.equal(m.previews[0].doc.devices[0].x, 0);
   assert.equal(m.previews[0].doc.devices[1].x, 1920);
   assert.equal(m.previews[0].doc.devices[1].y, 180);
+  assert.match(syncEl.textContent, /Apply to save/);
+  assert.doesNotMatch(statusText(m.root), /sync|all devices/i);
 
   button(m.root, "apply").click();
   await tick();
   assert.equal(m.applies.length, 1);
   assert.equal(m.applies[0].doc.devices.length, 2);
+  m.panel.unmount();
+});
+
+test("layout revision does not imply delivery to offline or unsupported peers", async () => {
+  const fx = fixtures.find((f) => f.name === "dua-perangkat-kiri-kanan");
+  const reply = { doc: { ...fx.doc, sync: { revision: 2, auto: false } }, detected: toDetected(fx), routes: [], conflicts: [] };
+  const state = toState(fx);
+  const m = await boot({ reply, state: { ...state, peers: [] } });
+  const status = m.root.querySelector("[data-sync-status]");
+  assert.equal(status.textContent, "Saved on this computer");
+  for (const p of state.peers) {
+    p.caps = [];
+    p.name = state.me.name;
+  }
+  m.panel.update(state);
+  assert.equal(status.textContent, "Saved on this computer");
+  for (const c of cards(m.root)) assert.match(c.getAttribute("aria-label"), / · ID /);
   m.panel.unmount();
 });
 

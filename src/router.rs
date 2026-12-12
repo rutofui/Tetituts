@@ -637,6 +637,27 @@ impl Router {
         matches!(self.state, State::Local)
     }
 
+    /// Focus remains local while the first Broadcast lease is pending.
+    pub(crate) fn broadcasting(&self) -> bool {
+        matches!(
+            &self.state,
+            State::Broadcast(_)
+                | State::Switching(Switching {
+                    phase: Phase::Free(Action::Broadcast { .. })
+                        | Phase::Ending {
+                            action: Action::Broadcast { .. },
+                            ..
+                        },
+                    ..
+                })
+        )
+    }
+
+    /// Only a reply to the current request may evict a selected member.
+    pub(crate) fn broadcast_request(&self, peer: DeviceId, req: u64) -> bool {
+        matches!(&self.state, State::Broadcast(b) if b.members.get(&peer).is_some_and(|m| m.req == req))
+    }
+
     /// Peer yang sedang dikendalikan (`Remote`) atau yang dituju perpindahan
     /// fokus (`Switching`). Pointer bersama: pengikut yang diminta menerima
     /// pointer dari peer itu mengalah (`RouterIn::Focus(Local)`) dulu.
@@ -2567,9 +2588,7 @@ impl Router {
         b
     }
 
-    /// Keluarkan anggota. `end_lease`: akhiri lease yang masih hidup
-    /// (`Joined`/`Granted`); anggota yang baru `Requested` cukup dilupakan
-    /// (`Granted` terlambat dijawab `EndLease`).
+    /// Cancel pending requests too. ControllerLease answers late grants with End.
     fn bcast_remove(
         &mut self,
         b: &mut Bcast,
@@ -2580,19 +2599,11 @@ impl Router {
         let Some(m) = b.members.remove(&peer) else {
             return;
         };
-        match m.state {
-            MemberState::Requested => {}
-            MemberState::Granted => {
-                if end_lease {
-                    out.push(RouterOut::EndLease { peer, req: m.req });
-                }
-            }
-            MemberState::Joined(session) => {
-                b.group.detach(peer, session);
-                if end_lease {
-                    out.push(RouterOut::EndLease { peer, req: m.req });
-                }
-            }
+        if let MemberState::Joined(session) = m.state {
+            b.group.detach(peer, session);
+        }
+        if end_lease {
+            out.push(RouterOut::EndLease { peer, req: m.req });
         }
         if !matches!(m.state, MemberState::Requested) && b.entered_at.is_some() {
             let members = joined(b);
@@ -2821,12 +2832,10 @@ impl Router {
             }
             b.group.finish();
             for (peer, m) in &b.members {
-                if matches!(m.state, MemberState::Joined(_) | MemberState::Granted) {
-                    out.push(RouterOut::EndLease {
-                        peer: *peer,
-                        req: m.req,
-                    });
-                }
+                out.push(RouterOut::EndLease {
+                    peer: *peer,
+                    req: m.req,
+                });
             }
         } else {
             b.group.stop();

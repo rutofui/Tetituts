@@ -1,4 +1,5 @@
 import { bounds, collisions, fitView, globalRects, overlap, snap, toLogical, toView } from "../lib/geometry.js";
+import { deviceLabel } from "../lib/device-label.js";
 
 const PREVIEW_DELAY_MS = 100;
 const SNAP_VIEW_PX = 10; // ambang snap dalam piksel peta; dibagi skala jadi satuan logis
@@ -79,7 +80,7 @@ export function mount(root, ctx) {
   };
 
   const peer = (id) => st?.peers?.find((p) => p.id === id);
-  const nameOf = (id) => (id === "self" ? st?.me?.name ?? short(id) : peer(id)?.name ?? short(id));
+  const nameOf = (id) => deviceLabel(st, id === "self" ? st?.me?.id : id, short(id));
   const isController = (id) => (id === "self" ? !!st?.me?.controller : st?.controlled_by?.peer === id);
   const isOffline = (id) => id !== "self" && peer(id)?.online === false;
   const deviceKey = (id) => id === st?.me?.id ? "self" : id;
@@ -236,11 +237,11 @@ export function mount(root, ctx) {
     const syncMeta = dirty() ? null : active.doc?.sync;
     if (syncMeta && typeof syncMeta === "object") {
       syncBadge.textContent = syncMeta.auto
-        ? "Automatically arranged and synced to connected devices"
-        : "Synced to connected devices";
+        ? "Automatically arranged and saved on this computer"
+        : "Saved on this computer";
       syncBadge.hidden = false;
     } else if (loaded && dirty()) {
-      syncBadge.textContent = "Local draft. Select Apply to sync.";
+      syncBadge.textContent = "Local draft. Select Apply to save.";
       syncBadge.hidden = false;
     } else {
       syncBadge.textContent = "";
@@ -553,7 +554,7 @@ export function mount(root, ctx) {
     const r = ++req;
     const first = next.devices[0];
     render(`${first.device}:${first.monitors[0].id}`);
-    say(dirty() ? "Layout arranged. Select Apply to sync it to all devices."
+    say(dirty() ? "Layout arranged. Select Apply to save it on this computer."
       : "The current layout already matches the detected monitors.");
     ctx.ipc.invoke("layout_preview", { req: r, doc: clone(draft) }).catch(fail);
   }
@@ -587,7 +588,7 @@ export function mount(root, ctx) {
       if (dead) return;
       const newer = lastStateLayout !== atSubmit && incoming && JSON.stringify(incoming.doc) !== JSON.stringify(base);
       load(newer ? incoming : { ...res, detected: res.detected ?? detected });
-      say("Layout applied.");
+      say("Layout applied on this computer.");
     } catch (e) {
       fail(e);
       if (e?.code === "layout_conflict") {
@@ -609,7 +610,7 @@ export function mount(root, ctx) {
     if (dead || busy || !incoming) return;
     if (confirmBase !== incoming) {
       confirmBase = incoming;
-      say("Replace the latest layout on connected devices with this draft? Select Confirm replacement to apply.");
+      say("Replace the latest saved layout with this draft? Select Confirm replacement to apply.");
       render();
       return;
     }

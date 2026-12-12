@@ -32,7 +32,8 @@ test("selftest ui: semua aksi pass, laporan K-LAPORAN", async () => {
   const bad = actions.filter((a) => a.status !== "pass");
   assert.deepEqual(bad, []);
   const names = actions.map((a) => a.name);
-  for (const n of ["fixtures", "shell-start", "state-snapshot", "mount:devices", "mount:settings", "nav:connect", "event:event_transfer", "pairing-prompt-from-connect", "console-errors"]) {
+  for (const n of ["fixtures", "shell-start", "state-snapshot", "mount:devices", "mount:settings", "nav:connect", "event:event_transfer",
+    "transfer-edit-rename", "pairing-prompt-from-connect", "pairing-confirm-permissions", "same-name-permission-and-address-shortcuts", "console-errors"]) {
     assert.ok(names.includes(n), n);
   }
   assert.equal(report.version, 1);

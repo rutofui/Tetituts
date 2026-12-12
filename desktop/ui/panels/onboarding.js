@@ -1,5 +1,5 @@
 // Panel "onboarding": status izin OS, panduan macOS terarah, dan tombol minta izin. Semua lewat ctx.ipc.
-import { localOs } from "../lib/support.js";
+import { availableBackends, localOs } from "../lib/support.js";
 
 const PERMS = [
   ["post_events", "Mouse and keyboard control", "Lets other devices use their mouse and keyboard on this computer."],
@@ -28,6 +28,7 @@ export function mount(root, ctx) {
   const isMac = os === "macos";
   let dead = false;
   let perms = null;
+  let bleAvailable;
   let recheck_result = null; // hasil Periksa ulang, diprioritaskan sampai state berubah
   let last_state = null; // os_permissions terakhir dari state
   let recheck_base = null; // isi os_permissions di state saat Periksa ulang
@@ -268,7 +269,7 @@ export function mount(root, ctx) {
     summary.hidden = isMac;
 
     let need = 0, unknown = 0, granted = 0;
-    const rows = PERMS.filter(([k]) => network.hidden || k !== "local_network").map(([k, name, why]) => {
+    const rows = PERMS.filter(([k]) => (network.hidden || k !== "local_network") && (bleAvailable || k !== "bluetooth")).map(([k, name, why]) => {
       const s = stateOf(k);
       const portal = os === "linux" && (k === "post_events" || k === "listen_events") && s === "not_determined";
       const btnText = portal ? null : btnTextFor(k, s);
@@ -340,6 +341,7 @@ export function mount(root, ctx) {
   }
   const initial = ctx.state?.get?.();
   lanVisible = hasLanDevice(initial);
+  bleAvailable = availableBackends(initial?.support, os).ble;
   perms = last_state = initial?.os_permissions ?? null;
   render();
 
@@ -352,10 +354,12 @@ export function mount(root, ctx) {
       }
       const sp = state?.os_permissions ?? null;
       last_state = sp;
-      if (recheck_result && same(sp, recheck_base)) return; // state belum berubah: pertahankan hasil Periksa ulang
-      recheck_result = null;
-      if (same(sp, perms)) return;
-      perms = sp;
+      const { ble } = availableBackends(state?.support, os);
+      const keepRecheck = recheck_result && same(sp, recheck_base);
+      if (!keepRecheck) recheck_result = null;
+      if (bleAvailable === ble && (keepRecheck || same(sp, perms))) return;
+      bleAvailable = ble;
+      if (!keepRecheck) perms = sp;
       render();
     },
     unmount() {

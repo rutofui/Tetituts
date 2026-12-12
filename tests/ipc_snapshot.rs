@@ -195,6 +195,7 @@ fn transfers() -> Vec<TransferView> {
             state: TransferState::Running,
             origin: None,
             relay: false,
+            partial: None,
             answer_in_ms: None,
             answer_deadline: None,
             saved_dir: None,
@@ -212,6 +213,7 @@ fn transfers() -> Vec<TransferView> {
             },
             origin: None,
             relay: false,
+            partial: None,
             answer_in_ms: None,
             answer_deadline: None,
             saved_dir: None,
@@ -504,6 +506,51 @@ fn to_json<T: serde::Serialize>(v: &T) -> Value {
 #[test]
 fn snapshot_app_state() {
     check_snapshot("app_state.json", &render(&app_state()));
+}
+
+#[test]
+fn text_result_timeout_roundtrips_as_unconfirmed() {
+    let mut state = app_state();
+    state.clipboard.status = ClipboardStatus::Unconfirmed;
+    let snapshot = to_json(&state);
+    assert_eq!(snapshot["clipboard"]["status"], "unconfirmed");
+    let parsed: AppState = serde_json::from_value(snapshot).unwrap();
+    assert_eq!(parsed.clipboard.status, ClipboardStatus::Unconfirmed);
+}
+
+#[test]
+fn transfer_phases_and_partial_receipts_preserve_the_private_destination() {
+    use std::time::{Duration, Instant};
+    assert_eq!(to_json(&TransferState::Queued)["type"], "queued");
+    assert_eq!(to_json(&TransferState::Preparing)["type"], "preparing");
+    let mut state = app_state();
+    let now = Instant::now();
+    let received = &mut state.transfers[1];
+    assert!(to_json(received).get("partial").is_none());
+    received.saved_dir = Some(PathBuf::from("/private/destination"));
+    received.answer_deadline = Some(now + Duration::from_secs(300));
+    received.partial = Some(PartialTransfer {
+        total: 2,
+        entries: vec![EntryResult {
+            entry: "a.txt".into(),
+            outcome: EntryOutcomeView::Published {
+                renamed: Some("a2.txt".into()),
+            },
+        }],
+    });
+    state.refresh_answer_times(now + Duration::from_secs(3));
+    let v = to_json(&state.transfers[1]);
+    assert_eq!(v["answer_in_ms"], 297_000);
+    assert!(v.get("answer_deadline").is_none());
+    assert!(v.get("saved_dir").is_none());
+    assert_eq!(v["partial"]["total"], 2);
+    assert_eq!(v["partial"]["entries"][0]["outcome"]["renamed"], "a2.txt");
+    let mut back: TransferView = serde_json::from_value(v).unwrap();
+    assert_eq!(back.partial, state.transfers[1].partial);
+    back.state = TransferState::Cancelled;
+    assert_eq!(back.received_results().unwrap()[0].entry, "a.txt");
+    back.direction = TransferDirection::Send;
+    assert_eq!(back.received_results(), None);
 }
 
 #[test]

@@ -1,5 +1,6 @@
 import { element } from "../lib/dom.js";
-import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, localOs, supportFor } from "../lib/support.js";
+import { deviceLabel } from "../lib/device-label.js";
+import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, localOs, supportFor } from "../lib/support.js";
 
 // ---- Validasi alamat: port JS setia dari src/routes.rs (valid_host, RouteTarget::parse_input). ----
 export const DEFAULT_PORT = 24832;
@@ -543,7 +544,7 @@ export function mount(root, ctx) {
 
   // ---- BLE: pindai hanya selagi panel terlihat dan experimental.ble hidup ----
   let bleActive = false; // ble_browse(true) sudah diterima engine
-  const bleEnabled = () => !!current?.settings?.experimental?.ble;
+  const bleEnabled = () => !!current?.settings?.experimental?.ble && availableBackends(current?.support, ctx.os).ble;
   function bleErrorText(e) {
     if (e?.code !== "belum_tersedia") return errorText(e);
     if (ble.support.textContent === LABEL_NOT_IN_BUILD) return "This build of Tetituts does not include Bluetooth.";
@@ -692,6 +693,7 @@ export function mount(root, ctx) {
     const addr = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (addr.ok) li.append(rowButton("try", "Check connection", () => act(() => diagnose(addr.canonical))));
     li.append(rowButton("connect", "Connect", () => act(() => ipc.invoke("peer_connect", { peer: p.id }))));
+    for (const b of li.querySelectorAll("button")) b.setAttribute("aria-label", `${b.textContent} to ${p.name}`);
     return li;
   }
 
@@ -793,7 +795,7 @@ export function mount(root, ctx) {
       if (discovery.error && lanCandidates.length) reportLanError("");
     }
     showLanEmpty(s && lanCandidates.length === 0 && lanError.hidden);
-    const offline = (s?.peers ?? []).filter((p) => !p.online);
+    const offline = (s?.peers ?? []).filter((p) => !p.online).map((p) => ({ ...p, name: deviceLabel(s, p.id) }));
     const nextPairedSig = JSON.stringify(offline.map((p) => [p.id, p.name, !!p.connecting, p.last_error ?? "", p.addresses ?? [], s?.me?.port ?? 0]));
     if (nextPairedSig !== pairedSig) {
       pairedSig = nextPairedSig;
@@ -853,6 +855,10 @@ export function mount(root, ctx) {
   startLan();
 
   return {
+    showManual() {
+      showManual();
+      return hostInput;
+    },
     update(state) {
       if (!alive) return;
       current = state;

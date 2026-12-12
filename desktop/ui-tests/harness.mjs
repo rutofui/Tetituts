@@ -79,10 +79,13 @@ export function createDocument(panels = PANELS) {
   const doc = new Element("html");
   doc.ownerDocument = doc;
   const body = doc.appendChild(new Element("body", doc));
+  const sidebar = body.appendChild(new Element("aside", doc));
+  sidebar.setAttribute("data-sidebar", "");
   for (const p of panels) {
     const b = new Element("button", doc);
     b.setAttribute("data-nav", p);
-    body.append(b);
+    b.textContent = p;
+    sidebar.append(b);
   }
   for (const p of panels) {
     const s = new Element("section", doc);

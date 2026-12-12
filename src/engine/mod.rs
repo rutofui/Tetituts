@@ -111,6 +111,7 @@ pub(crate) mod notice {
     pub const LEASE_ENDED: &str = "lease_berakhir";
     /// Sumber capture mati (`Stopped`) atau gagal start.
     pub const SOURCE_STOPPED: &str = "capture_berhenti";
+    pub const SOURCE_RECOVERY: &str = "capture_pemulihan";
     /// Perangkat lawan meminta penandaan monitor (`Message::Identify`).
     pub const IDENTIFY: &str = "identify";
     /// Saluran kendali macet (Overflow) sehingga lease diakhiri.
@@ -509,9 +510,7 @@ fn build(
         incoming: None,
         shared_incoming: BTreeMap::new(),
         controlled_by: None,
-        locked: false,
-        screen_locked: false,
-        asleep: false,
+        session_blocks: SessionBlocks::default(),
         takeover_until: None,
         roster: Vec::new(),
         snapshot: SnapshotGate::default(),
@@ -526,6 +525,7 @@ fn build(
         backoff_cfg,
         os_status,
         source_perm_lost: false,
+        source_recovering: false,
         outgoing: BTreeMap::new(),
         peers_dirty: true,
         last_hook_tick: None,
@@ -743,9 +743,32 @@ pub(crate) struct PeerEntry {
 
 /// Parameter Broadcast aktif (untuk `AppState.focus`).
 pub(crate) struct BroadcastInfo {
+    attempt: u64,
     pub members: Vec<(DeviceId, u16)>,
     pub mode: Mode,
     pub evicted: Vec<DeviceId>,
+}
+
+/// Lock and sleep notifications are independent and may be repeated.
+#[derive(Default)]
+struct SessionBlocks {
+    screen_locked: bool,
+    asleep: bool,
+}
+
+impl SessionBlocks {
+    fn blocked(&self) -> bool {
+        self.screen_locked || self.asleep
+    }
+
+    fn update(&mut self, event: SessionEvent) {
+        match event {
+            SessionEvent::Locked => self.screen_locked = true,
+            SessionEvent::Unlocked => self.screen_locked = false,
+            SessionEvent::WillSleep => self.asleep = true,
+            SessionEvent::DidWake => self.asleep = false,
+        }
+    }
 }
 
 /// Kedaluwarsa entri `pending`.
@@ -806,12 +829,7 @@ pub(crate) struct Core {
     /// dihitung untuk power guard dan `lease_active`.
     pub shared_incoming: BTreeMap<DeviceId, (u64, LeasePurpose)>,
     pub controlled_by: Option<ControlledBy>,
-    /// Layar terkunci atau tidur (dari `SessionWatch`).
-    pub locked: bool,
-    /// Kunci layar dan tidur, dilacak TERPISAH untuk pointer bersama: `locked`
-    /// (klasik) dihapus `DidWake` walau layar masih terkunci.
-    pub screen_locked: bool,
-    pub asleep: bool,
+    session_blocks: SessionBlocks,
     /// Grant ditolak (`TakenOver`) sampai waktu ini.
     pub takeover_until: Option<Instant>,
     /// `Roster` dari hub yang mengendalikan kita (tujuan) atau hitungan lokal (hub).
@@ -833,8 +851,9 @@ pub(crate) struct Core {
     pub os_status: PermStatus,
     /// Sumber capture berhenti karena izin hilang; mulai ulang saat izin pulih.
     pub source_perm_lost: bool,
-    /// Lease pengendali aktif ke peer (peer -> generasi), untuk `lease_active` dan power guard.
-    pub outgoing: BTreeMap<DeviceId, u64>,
+    source_recovering: bool,
+    /// Active leases by peer, session generation and request id.
+    pub outgoing: BTreeMap<DeviceId, (u64, u64)>,
     /// Daftar peer berubah: hitung ulang dan kirim `Roster`.
     pub peers_dirty: bool,
     pub last_hook_tick: Option<Instant>,
@@ -1470,30 +1489,44 @@ impl Engine {
         let _ = reply.send(result);
     }
 
-    fn lifecycle_busy(&self) -> bool {
+    fn lifecycle_busy_reason(&self) -> Option<&'static str> {
         let c = &self.core;
-        c.shutting_down
-            || c.focus != FocusView::Local
+        if c.source_recovering {
+            Some("Local input release is still unconfirmed. Wait for capture to recover before continuing.")
+        } else if !c.shared_incoming.is_empty() {
+            Some("Another device is following this pointer. Turn off “Share one pointer across devices” in Settings before continuing.")
+        } else if c
+            .holder
+            .is_some_and(|id| id != c.id && self.is_shared_peer(id))
+        {
+            Some("This computer is following another device’s pointer. Turn off “Share one pointer across devices” in Settings before continuing.")
+        } else if c.focus != FocusView::Local
             || c.incoming.is_some()
             || !c.outgoing.is_empty()
-            || !c.shared_incoming.is_empty()
             || c.broadcast.is_some()
-            || c.holder.is_some_and(|id| id != c.id)
-            || c.pairing.lifecycle_busy()
-            || c.peers.values().any(|p| p.pending_since.is_some())
-            || self.hooks.lifecycle_busy()
-            || !c.hook_workers.is_empty()
+        {
+            Some("End the device control or broadcast session before continuing.")
+        } else if c.pairing.lifecycle_busy() || c.peers.values().any(|p| p.pending_since.is_some())
+        {
+            Some("Finish pairing or close the pairing window before continuing.")
+        } else if self.hooks.lifecycle_busy() || !c.hook_workers.is_empty() {
+            Some("Finish or cancel pending transfers in Files and wait for background work to finish.")
+        } else if c.shutting_down {
+            Some("The application is shutting down.")
+        } else {
+            None
+        }
     }
 
     fn acquire_lifecycle(&mut self, reply: api::ReplyTx) {
         // Once every producer finished, drain its final messages before testing idle.
         self.core.hook_workers.retain(|h| !h.is_finished());
         self.drain_jobs();
-        if self.fenced || self.lifecycle_busy() {
-            let _ = reply.send(Err(engine_err(
-                "sesi_aktif",
-                "Finish pairing, device control and file transfers before continuing.",
-            )));
+        if let Some(reason) = self.lifecycle_busy_reason().or(self
+            .fenced
+            .then_some("Restart or installation is in progress."))
+        {
+            let _ = reply.send(Err(engine_err("sesi_aktif", reason)));
             return;
         }
         self.epoch += 1;
@@ -1522,7 +1555,8 @@ impl Engine {
             return;
         }
         let pending = self.pending_fence.take().unwrap();
-        if in_time && result == Ok((self.epoch, true)) && !self.lifecycle_busy() {
+        let reason = self.lifecycle_busy_reason();
+        if in_time && result == Ok((self.epoch, true)) && reason.is_none() {
             if pending
                 .reply
                 .send(Ok(Reply::LifecyclePermit { epoch: self.epoch }))
@@ -1532,7 +1566,9 @@ impl Engine {
         } else {
             let _ = pending.reply.send(Err(engine_err(
                 "sesi_aktif",
-                "Device control is busy or the engine did not confirm idle in time.",
+                reason.unwrap_or(
+                    "Device control is busy or the engine did not confirm idle in time.",
+                ),
             )));
         }
         // Dropping a timed-out caller must also restore admission.
@@ -2348,13 +2384,7 @@ impl Engine {
         for (p, _) in &members {
             self.require_peer(p)?;
         }
-        self.core.broadcast = Some(BroadcastInfo {
-            members: members.clone(),
-            mode,
-            evicted: Vec::new(),
-        });
         self.ctl_cmd(CtlCmd::BroadcastStart { members, mode });
-        self.dirty();
         Ok(Reply::Done)
     }
 
@@ -3174,7 +3204,12 @@ impl Engine {
                 self.call_hooks(|h, cx| h.on_target_lease_changed(cx, None));
             }
             self.end_shared_incoming(peer, live.gen);
-            if self.core.outgoing.get(&peer) == Some(&live.gen) {
+            if self
+                .core
+                .outgoing
+                .get(&peer)
+                .is_some_and(|(gen, _)| *gen == live.gen)
+            {
                 self.core.outgoing.remove(&peer);
             }
             self.call_hooks(|h, cx| h.on_peer_gone(cx, peer));
@@ -3474,8 +3509,7 @@ impl Engine {
             purpose,
             sink_usable: sink_usable(sink),
             local_monitor_count: self.core.local_monitors.len(),
-            // Peer bersama: bangun di layar kunci belum "terbuka" (lihat `handle_os`).
-            locked: self.core.locked || (shared && (self.core.screen_locked || self.core.asleep)),
+            locked: self.core.session_blocks.blocked(),
             takeover_pause: self.core.takeover_until.is_some_and(|t| now < t),
             controlling_others: self.core.ctl.handle().is_controlling(),
             shared,
@@ -3504,27 +3538,47 @@ impl Engine {
     /// `LinkFault`, `Target` (kait `on_target_lease_changed`, `controlled_by`).
     fn handle_ctl(&mut self, ev: CtlEvent) {
         match ev {
+            CtlEvent::BroadcastStarted {
+                attempt,
+                members,
+                mode,
+            } => {
+                self.core.broadcast = Some(BroadcastInfo {
+                    attempt,
+                    members,
+                    mode,
+                    evicted: Vec::new(),
+                });
+                self.dirty();
+            }
+            CtlEvent::BroadcastEnded(attempt) => {
+                if self
+                    .core
+                    .broadcast
+                    .as_ref()
+                    .is_some_and(|bc| bc.attempt == attempt)
+                {
+                    self.core.broadcast = None;
+                    self.dirty();
+                }
+            }
             CtlEvent::Focus(view) => {
                 let old = std::mem::replace(&mut self.core.focus, view.clone());
-                match (&old, &view) {
-                    (
-                        FocusView::Broadcast { members: prev },
-                        FocusView::Broadcast { members: next },
-                    ) => {
-                        if let Some(bc) = self.core.broadcast.as_mut() {
-                            for p in prev {
-                                if !next.contains(p)
-                                    && bc.members.iter().any(|(m, _)| m == p)
-                                    && !bc.evicted.contains(p)
-                                {
-                                    bc.evicted.push(*p);
-                                }
+                if let (
+                    FocusView::Broadcast { members: prev },
+                    FocusView::Broadcast { members: next },
+                ) = (&old, &view)
+                {
+                    if let Some(bc) = self.core.broadcast.as_mut() {
+                        bc.evicted.retain(|p| !next.contains(p));
+                        for p in prev {
+                            if !next.contains(p)
+                                && bc.members.iter().any(|(m, _)| m == p)
+                                && !bc.evicted.contains(p)
+                            {
+                                bc.evicted.push(*p);
                             }
                         }
-                    }
-                    (_, FocusView::Broadcast { .. }) => {}
-                    _ => {
-                        self.core.broadcast = None;
                     }
                 }
                 if old != view {
@@ -3536,9 +3590,9 @@ impl Engine {
             CtlEvent::LeaseOutcome {
                 peer,
                 gen,
+                req,
                 outcome,
                 quiet,
-                ..
             } => {
                 let current = self
                     .core
@@ -3546,19 +3600,21 @@ impl Engine {
                     .get(&peer)
                     .and_then(|e| e.live.as_ref())
                     .is_some_and(|l| l.gen == gen);
+                if !current {
+                    return;
+                }
+                let id = (gen, req);
+                if outcome == LeaseOutcome::Granted {
+                    self.core.outgoing.insert(peer, id);
+                } else if self.core.outgoing.get(&peer) == Some(&id) {
+                    self.core.outgoing.remove(&peer);
+                }
                 match outcome {
-                    LeaseOutcome::Granted => {
-                        if current {
-                            self.core.outgoing.insert(peer, gen);
-                        }
-                    }
+                    LeaseOutcome::Granted => {}
                     // `quiet` (pointer bersama): thread pengendali mencoba lagi
                     // sendiri; pembukuan tetap, tanpa Notice.
-                    LeaseOutcome::Denied(_) if quiet => {
-                        self.core.outgoing.remove(&peer);
-                    }
+                    LeaseOutcome::Denied(_) if quiet => {}
                     LeaseOutcome::Denied(why) => {
-                        self.core.outgoing.remove(&peer);
                         self.note_broadcast_evicted(peer);
                         self.notice(
                             notice::FOCUS_UNAVAILABLE,
@@ -3566,9 +3622,6 @@ impl Engine {
                         );
                     }
                     LeaseOutcome::Expired => {
-                        if self.core.outgoing.get(&peer) == Some(&gen) {
-                            self.core.outgoing.remove(&peer);
-                        }
                         if !quiet {
                             self.note_broadcast_evicted(peer);
                             self.notice(
@@ -3578,9 +3631,6 @@ impl Engine {
                         }
                     }
                     LeaseOutcome::Ended(why) => {
-                        if self.core.outgoing.get(&peer) == Some(&gen) {
-                            self.core.outgoing.remove(&peer);
-                        }
                         if why != EndReason::Released && !quiet {
                             self.note_broadcast_evicted(peer);
                             self.notice(
@@ -3594,13 +3644,26 @@ impl Engine {
                 self.dirty();
             }
             CtlEvent::Unavailable { action, reason } => {
-                if matches!(action, crate::router::UnavailableAction::Broadcast) {
-                    self.core.broadcast = None;
-                }
-                self.notice(notice::FOCUS_UNAVAILABLE, unavailable_text(reason));
+                let message = match action {
+                    crate::router::UnavailableAction::Broadcast => {
+                        format!("Could not start Broadcast. {}", unavailable_text(reason))
+                    }
+                    crate::router::UnavailableAction::Focus(_) => {
+                        unavailable_text(reason).to_owned()
+                    }
+                };
+                self.notice(notice::FOCUS_UNAVAILABLE, message);
                 self.dirty();
             }
             CtlEvent::Source(state) => match state {
+                SourceState::Recovering => {
+                    self.core.source_recovering = true;
+                    self.notice(notice::SOURCE_RECOVERY, "Waiting for local input to be released. Retrying automatically. Device control is paused.");
+                }
+                SourceState::Recovered => {
+                    self.core.source_recovering = false;
+                    self.notice(notice::SOURCE_RECOVERY, "Local input is available again.");
+                }
                 SourceState::Started(_) => {
                     self.core.source_perm_lost = false;
                     self.push_layout();
@@ -3617,6 +3680,8 @@ impl Engine {
                     }
                     let msg = if kind == io::ErrorKind::PermissionDenied {
                         "Enable Input Monitoring in System permissions.".to_string()
+                    } else if self.core.source_recovering {
+                        "Input capture did not restart. Turn off device control and pointer sharing in Settings, then enable them again to retry.".to_string()
                     } else {
                         format!("Could not start input capture ({kind:?}).")
                     };
@@ -3755,43 +3820,25 @@ impl Engine {
         self.dirty();
     }
 
-    /// `Locked/WillSleep` -> `TgtCmd::End(Locked/Sleep)`; `Unlocked/DidWake` -> bersih;
+    /// `Locked/WillSleep` -> `TgtCmd::End(Locked/Sleep)`; unblock only once both clear.
     /// `MonitorsChanged` -> baca ulang monitor, `TgtCmd::MonitorsChanged`, `CtlCmd::LayoutApplied`,
     /// kirim `Message::MonitorsChanged` ke semua sesi `exposed`.
     fn handle_os(&mut self, ev: OsEvent) {
         match ev {
-            // `SetLocked` sebelum `ReturnLocal`: kembali lokal ini bukan klaim
-            // pemegang, dan selama terkunci/tidur tidak ada follow ulang.
-            OsEvent::Session(SessionEvent::Locked) => {
-                self.core.locked = true;
-                self.core.screen_locked = true;
-                self.ctl_cmd(CtlCmd::SetLocked(true));
-                self.ctl_cmd(CtlCmd::ReturnLocal);
-                self.tgt_cmd(TgtCmd::End {
-                    why: EndReason::Locked,
-                });
-            }
-            OsEvent::Session(SessionEvent::WillSleep) => {
-                self.core.locked = true;
-                self.core.asleep = true;
-                self.ctl_cmd(CtlCmd::SetLocked(true));
-                self.ctl_cmd(CtlCmd::ReturnLocal);
-                self.tgt_cmd(TgtCmd::End {
-                    why: EndReason::Sleep,
-                });
-            }
-            OsEvent::Session(ev @ (SessionEvent::Unlocked | SessionEvent::DidWake)) => {
-                self.core.locked = false;
-                // Kedua OS memancarkan tidur dan kunci terpisah, dan `DidWake`
-                // tiba selagi layar masih terkunci: pointer bersama baru
-                // "terbuka" (follow, klaim, grant) setelah KEDUANYA usai.
-                if matches!(ev, SessionEvent::Unlocked) {
-                    self.core.screen_locked = false;
-                } else {
-                    self.core.asleep = false;
-                }
-                if !(self.core.screen_locked || self.core.asleep) {
-                    self.ctl_cmd(CtlCmd::SetLocked(false));
+            OsEvent::Session(event) => {
+                let before = self.core.session_blocks.blocked();
+                self.core.session_blocks.update(event);
+                let blocked = self.core.session_blocks.blocked();
+                if before != blocked {
+                    self.ctl_cmd(CtlCmd::SetLocked(blocked));
+                    if blocked {
+                        let why = if event == SessionEvent::Locked {
+                            EndReason::Locked
+                        } else {
+                            EndReason::Sleep
+                        };
+                        self.tgt_cmd(TgtCmd::End { why });
+                    }
                 }
             }
             OsEvent::MonitorsChanged if self.fenced => self.deferred_monitors = true,
@@ -4422,6 +4469,24 @@ mod tests {
     }
 
     #[test]
+    fn lock_and_sleep_are_independent_in_either_order_including_duplicate_events() {
+        use SessionEvent::{DidWake, Locked, Unlocked, WillSleep};
+        for (first, second) in [(Locked, WillSleep), (WillSleep, Locked)] {
+            for (clear, last) in [(Unlocked, DidWake), (DidWake, Unlocked)] {
+                let mut blocks = SessionBlocks::default();
+                for event in [first, first, second, second, clear, clear] {
+                    blocks.update(event);
+                    assert!(blocks.blocked(), "{first:?} {second:?} {event:?}");
+                }
+                for event in [last, last] {
+                    blocks.update(event);
+                    assert!(!blocks.blocked());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn focus_state_maps_router_view() {
         assert_eq!(focus_state(&FocusView::Local, None), FocusState::local());
         assert_eq!(
@@ -4429,6 +4494,7 @@ mod tests {
             FocusState::remote([3; 32])
         );
         let bc = BroadcastInfo {
+            attempt: 1,
             members: vec![([1; 32], 2), ([2; 32], 0)],
             mode: Mode::Both,
             evicted: Vec::new(),

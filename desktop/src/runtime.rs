@@ -117,11 +117,17 @@ impl Bridge {
     }
 }
 
-/// Snapshot dapat berulang. Setelah tawaran terlihat di aplikasi, menyembunyikan
-/// jendela tidak memunculkan notifikasi kedua untuk tawaran yang sama.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum FileDecision {
+    Offer,
+    Conflict,
+}
+
+/// Notify once per decision, even if an accepted offer and its conflict are
+/// consecutive snapshots. Never expose names or paths on the lock screen.
 fn notify_new_offers(
     state: &AppState,
-    previous: &mut HashSet<OfferId>,
+    previous: &mut HashSet<(OfferId, FileDecision)>,
     window_state: impl Fn() -> Option<(bool, bool, bool)>,
     mut notify: impl FnMut(String, &str, &str) -> bool,
     mut request_attention: impl FnMut(),
@@ -129,11 +135,25 @@ fn notify_new_offers(
     use tetituts::engine::api::{TransferDirection, TransferState};
     let mut pending = HashSet::new();
     for t in &state.transfers {
-        if t.direction != TransferDirection::Receive || t.state != TransferState::Offered {
+        if t.direction != TransferDirection::Receive {
             continue;
         }
-        pending.insert(t.offer);
-        if previous.contains(&t.offer) {
+        let (decision, title, body) = match &t.state {
+            TransferState::Offered => (
+                FileDecision::Offer,
+                "Incoming file transfer",
+                "Open Tetituts to review the offer.",
+            ),
+            TransferState::Conflict { .. } => (
+                FileDecision::Conflict,
+                "File names need your attention",
+                "Open Tetituts to choose how to save the remaining files before time runs out.",
+            ),
+            _ => continue,
+        };
+        let key = (t.offer, decision);
+        pending.insert(key);
+        if previous.contains(&key) {
             continue;
         }
         let Some((visible, focused, minimized)) = window_state() else {
@@ -142,11 +162,7 @@ fn notify_new_offers(
         if visible && focused && !minimized {
             continue;
         }
-        if !notify(
-            tetituts::engine::api::hexid::encode(&t.offer),
-            "Incoming file transfer",
-            "Open Tetituts to review the offer.",
-        ) {
+        if !notify(tetituts::engine::api::hexid::encode(&t.offer), title, body) {
             request_attention();
         }
     }
@@ -691,6 +707,40 @@ mod tests {
             );
         }
         assert_eq!(fallback, 2, "one fallback per new offer");
+    }
+
+    #[test]
+    fn a_conflict_after_an_offer_gets_one_private_actionable_notification() {
+        use tetituts::engine::api::{TransferDirection, TransferState};
+        let mut state: AppState =
+            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        state.transfers.truncate(1);
+        state.transfers[0].direction = TransferDirection::Receive;
+        let id = tetituts::engine::api::hexid::encode(&state.transfers[0].offer);
+        let mut previous = HashSet::new();
+        let mut titles = Vec::new();
+        let conflict = TransferState::Conflict {
+            entries: vec!["private.pdf".into()],
+        };
+        for phase in [TransferState::Offered, conflict.clone(), conflict] {
+            state.transfers[0].state = phase;
+            notify_new_offers(
+                &state,
+                &mut previous,
+                || Some((false, false, false)),
+                |offer, title, body| {
+                    assert_eq!(offer, id);
+                    assert!(!body.contains("private.pdf"));
+                    titles.push(title.to_owned());
+                    true
+                },
+                || panic!("unexpected fallback"),
+            );
+        }
+        assert_eq!(
+            titles,
+            ["Incoming file transfer", "File names need your attention"]
+        );
     }
 
     #[test]

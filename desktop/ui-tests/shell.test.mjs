@@ -212,8 +212,10 @@ test("app.js dapat dimuat dengan DOM tiruan + backend palsu", async () => {
 
 // ---- WS-40/S3: K-15/K-18 (pairing_prompt), notify ber-panel, notice engine, drop native, K-09
 
-async function boot(panels) {
-  const env = await setupFake();
+async function boot(panels, { noTransfers = false } = {}) {
+  const raw = readRawFixtures();
+  if (noTransfers) raw.state.transfers = [];
+  const env = await setupFake(raw);
   const app = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
   const doc = createDocument(panels);
   const shell = await app.start(doc);
@@ -223,7 +225,7 @@ async function boot(panels) {
 test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan dialog", async () => {
   const focused = [];
   Element.prototype.focus = function () { focused.push(this); };
-  const { env, shell, doc, visible } = await boot();
+  const { env, shell, doc, visible } = await boot(undefined, { noTransfers: true });
   try {
     doc.querySelector('[data-nav="connect"]').click();
     assert.ok(visible("connect") && !visible("devices"));
@@ -428,7 +430,7 @@ test("notice capture_berhenti menampilkan tombol Buka menuju panel Izin sistem",
 });
 
 test("notice code identify diabaikan; tombol tutup membersihkan toast", async () => {
-  const { env, shell, doc } = await boot();
+  const { env, shell, doc } = await boot(undefined, { noTransfers: true });
   env.ipc.emit("tetituts://notice", { type: "notice", code: "identify", message: "3;0=1,1=2" });
   const notice = doc.querySelector("[data-notice]");
   assert.equal(notice.textContent, "");
@@ -634,5 +636,66 @@ test("late bind notice stays quiet after the actual listener matches saved setti
     env.ipc.emit(env.ipc.EVENTS.notice, failed);
     assert.equal(notice.textContent, "");
     assert.equal(doc.querySelector('[data-role="listener"]').textContent, "Listening on port 25999.");
+  } finally { shell.stop(); }
+});
+
+test("compact panel picker, pending conflicts and pairing modal share navigation state", async () => {
+  const { env, shell, doc, visible } = await boot();
+  try {
+    const picker = doc.querySelector("[data-panel-picker]");
+    const pending = doc.querySelector("[data-pending-files]");
+    assert.equal(picker.getAttribute("aria-label"), "Current panel");
+    for (const name of PANELS) {
+      picker.value = name;
+      picker.dispatch("change");
+      assert.ok(visible(name));
+      assert.equal(doc.querySelector(`[data-nav="${name}"]`).getAttribute("aria-current"), "page");
+    }
+    const t = { ...env.raw.state.transfers[0], direction: "receive", state: { type: "conflict", entries: [0] } };
+    env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [t] });
+    assert.ok(!pending.hidden);
+    assert.equal(pending.getAttribute("aria-label"), "View 1 pending transfer");
+    assert.equal(picker.querySelector('[value="transfer"]').textContent, "Files, 1 pending transfer");
+    pending.click();
+    assert.ok(visible("transfer"));
+    assert.equal(picker.value, "transfer");
+    env.ipc.emit(env.ipc.EVENTS.pairing, env.raw.events.event_pairing_prompt);
+    picker.value = "layout";
+    picker.dispatch("change");
+    assert.equal(picker.value, "devices");
+    assert.ok(visible("devices"));
+    env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [] });
+    assert.ok(pending.hidden);
+  } finally { shell.stop(); }
+});
+
+test("session summary follows pointer, recipient, controller and Broadcast across panels", async () => {
+  const { env, shell, doc } = await boot();
+  try {
+    const session = doc.querySelector("[data-session]");
+    const summary = () => session.querySelector("strong").textContent;
+    const send = s => env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, controlled_by: null, pointer_on: null, ...s });
+    const peers = env.raw.state.peers.map(p => ({ ...p, name: "Office" }));
+    const peer = peers[0].id;
+    const focus = { mode: "remote", peer };
+    send({ peers, focus });
+    shell.show("settings");
+    assert.match(summary(), /Controlling Office · ID /);
+    assert.ok(!session.hidden);
+    const button = session.querySelector("button");
+    button.click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(env.ipc.calls().at(-1), { cmd: "focus_set", args: { target: { type: "local" } } });
+    send({ peers, focus, pointer_on: peer });
+    assert.match(summary(), /Pointer is on Office/);
+    assert.equal(button.textContent, "Bring pointer here");
+    send({ peers, controlled_by: { peer } });
+    assert.match(summary(), /Controlled by Office/);
+    assert.equal(button.textContent, "Take control");
+    send({ focus: { mode: "broadcast", members: [peer] } });
+    assert.equal(summary(), "Broadcasting to 1 device");
+    send({ focus: { mode: "local" }, clipboard: { status: "unconfirmed" } });
+    assert.ok(session.hidden);
+    assert.match(doc.querySelector("[data-clip-status]").textContent, /not confirmed.*before sending again/);
   } finally { shell.stop(); }
 });

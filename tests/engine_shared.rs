@@ -688,6 +688,36 @@ fn app_state_reports_which_device_shows_the_pointer() {
     m.clean();
 }
 
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn lifecycle_explains_both_roles_and_allows_restart_after_sharing_ends() {
+    let m = mesh(2);
+    let (a, b) = (&m.p[A], &m.p[B]);
+    m.settle_on_a();
+    for (p, role) in [(a, "Another device"), (b, "This computer")] {
+        let e = p.call(Cmd::AcquireLifecycle).unwrap_err();
+        assert_eq!(e.code, "sesi_aktif");
+        assert!(
+            e.message.contains(role) && e.message.contains("Share one pointer across devices"),
+            "{e}"
+        );
+    }
+    // Both probes must leave the active session alone.
+    m.expect_holder(A);
+    set_shared(b, false);
+    for p in [a, b] {
+        assert!(poll_until(WAIT, || match p.call(Cmd::AcquireLifecycle) {
+            Ok(Reply::LifecyclePermit { epoch }) => {
+                p.call_ok(Cmd::ReleaseLifecycle(epoch));
+                true
+            }
+            Err(e) if e.code == "sesi_aktif" => false,
+            other => panic!("unexpected lifecycle result: {other:?}"),
+        }));
+    }
+    m.clean();
+}
+
 // 7. Pemegang terkunci: pengikut gagal-terbuka dan tidak mengikuti lagi.
 #[test]
 #[cfg(not(target_os = "linux"))]

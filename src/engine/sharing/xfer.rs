@@ -73,12 +73,14 @@ const META_TTL: Duration = Duration::from_secs(120);
 const META_MAX: usize = 256;
 /// Selang sapuan cache clipboard-file.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
-/// fase tanpa tenggat di mgr tidak boleh memegang slot selamanya. Prompt konflik
-/// penerima (pengguna memilih nama), `Publishing` (pekerja terbit macet), dan
-/// `Verified` pengirim (menunggu `TransferDone`; harus melebihi tenggat konflik).
-const CONFLICT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Phases without a manager deadline must eventually release their slot.
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(120);
-const VERIFIED_TIMEOUT: Duration = Duration::from_secs(360);
+/// Allow the initial save, the single conflict window, a last-second retry,
+/// and one minute for the control messages to reach the sender.
+const VERIFIED_TIMEOUT: Duration = PUBLISH_TIMEOUT
+    .saturating_mul(2)
+    .saturating_add(crate::transfer_mgr::CONFLICT_TIMEOUT)
+    .saturating_add(Duration::from_secs(60));
 
 /// Active books belong to this profile. Only immutable, previously sealed paths
 /// are handed to recovery workers. Revisiting a destination keeps its active book.
@@ -391,7 +393,7 @@ fn sweep_batch(dir: &Path, batch: &Path) -> io::Result<usize> {
 
 /// Kode `why` yang dipetakan tabel WHY `desktop/ui/panels/transfer.js`. Kode baru
 /// WAJIB lewat TIKET (tambahkan di tabel UI lalu di sini).
-pub(crate) const WHY_CODES: [&str; 24] = [
+pub(crate) const WHY_CODES: [&str; 26] = [
     "relay_broken",
     "peer_gone",
     "peer_cancelled",
@@ -406,7 +408,9 @@ pub(crate) const WHY_CODES: [&str; 24] = [
     "nothing_to_send",
     "file_too_large",
     "expired",
+    "conflict_timeout",
     "no_answer",
+    "offer_not_sent",
     "declined",
     "no_permission",
     "busy",
@@ -1046,13 +1050,19 @@ impl XferPart {
                     v.relay = m.relay;
                     if m.kind == Kind::In && m.purpose != Purpose::Clipboard {
                         v.saved_dir = m.saved_dir.clone();
-                        // Hanya hasil akhir dengan berkas terbit: sama dengan syarat `transfer_reveal`.
+                        // A saved entry remains available even after cancellation or expiry.
                         // Linux tidak didukung: pengelola berkasnya hanya menerima nama jalur
                         // lewat `xdg-open`, yang dapat menjalankan berkas bila jalur ditukar.
                         v.can_reveal = cfg!(any(target_os = "macos", target_os = "windows"))
                             && v.saved_dir.is_some()
-                            && matches!(&v.state, TransferState::Done { entries }
-                                if entries.iter().any(|e| matches!(e.outcome, crate::engine::api::EntryOutcomeView::Published { .. })));
+                            && v.received_results().is_some_and(|entries| {
+                                entries.iter().any(|e| {
+                                    matches!(
+                                        e.outcome,
+                                        crate::engine::api::EntryOutcomeView::Published { .. }
+                                    )
+                                })
+                            });
                     }
                 }
                 v.label = nfc(&v.label);
@@ -1516,6 +1526,14 @@ impl XferPart {
                     | Message::TransferDone { offer, .. } => Some(*offer),
                     _ => None,
                 };
+                let file_offer = match &msg {
+                    Message::TransferOffer {
+                        offer,
+                        purpose: Purpose::Drop,
+                        ..
+                    } => Some(*offer),
+                    _ => None,
+                };
                 let sent = cx.send(peer, msg).is_ok();
                 if let Some((offer, manifest)) = binding {
                     if sent && manifest {
@@ -1525,6 +1543,10 @@ impl XferPart {
                     }
                 }
                 if !sent {
+                    if let Some(offer) = file_offer {
+                        let effects = self.mgr.offer_not_sent(cx.now(), offer, peer);
+                        self.run(cx, effects);
+                    }
                     if let Some(offer) = control_offer.filter(|o| {
                         self.meta
                             .get(o)
@@ -1535,6 +1557,16 @@ impl XferPart {
                     self.ev("send_failed");
                 }
             }
+            // A failed send above already emitted the terminal state. Discard the
+            // pending offer event from that same batch of effects.
+            Effect::Emit(EngineEvent::Transfer {
+                offer,
+                state: TransferState::Offered,
+                ..
+            }) if !self
+                .mgr
+                .offer_record(&offer)
+                .is_some_and(|(_, active)| active) => {}
             Effect::Emit(ev) => cx.emit(sanitize(ev)),
             Effect::BuildManifest {
                 offer,
@@ -2678,11 +2710,27 @@ impl XferPart {
                 receiver,
                 res,
             } => {
-                let known = self.meta.get(&offer).is_some_and(|m| {
-                    m.purpose != Purpose::Clipboard
-                        || (!cancel.load(Ordering::Acquire)
-                            && self.fresh(cx, offer, peer, generation, attempt))
-                });
+                let known = self
+                    .cancel_flag(offer)
+                    .is_some_and(|flag| Arc::ptr_eq(&cancel, &flag))
+                    && self.meta.get(&offer).is_some_and(|m| {
+                        m.purpose != Purpose::Clipboard
+                            || (!cancel.load(Ordering::Acquire)
+                                && self.fresh(cx, offer, peer, generation, attempt))
+                    });
+                if (!known || res.is_err())
+                    && self
+                        .meta
+                        .get(&offer)
+                        .is_some_and(|m| m.purpose == Purpose::Drop)
+                {
+                    self.mgr.interrupted_publication(
+                        offer,
+                        &cancel,
+                        receiver.top_level(),
+                        receiver.outcomes(),
+                    );
+                }
                 let Some(run) = self.run.get_mut(&offer).filter(|_| known) else {
                     self.dispose(cx, offer, receiver);
                     self.ev("published_orphan");
@@ -2857,7 +2905,6 @@ impl XferPart {
         let mut seen: Vec<OfferId> = Vec::new();
         for v in self.mgr.views() {
             let (kind, limit) = match (v.direction, &v.state) {
-                (Receive, TransferState::Conflict { .. }) => (1u8, CONFLICT_TIMEOUT),
                 (Receive, TransferState::Verified) => (2, PUBLISH_TIMEOUT),
                 (Send, TransferState::Verified) => (3, VERIFIED_TIMEOUT),
                 _ => continue,
@@ -2881,7 +2928,7 @@ impl XferPart {
             let eff = match kind {
                 // Penerbitan macet: `Failed{expired}` + `TransferCancel{Error}` + Cleanup.
                 2 => self.mgr.publish_failed(now, offer, "expired".into()),
-                // Konflik tak dijawab / `Verified` pengirim: batal (staging bersih).
+                // Sender is still waiting for TransferDone.
                 _ => self.mgr.cancel(now, offer),
             };
             self.run(cx, eff);
@@ -3267,6 +3314,40 @@ mod tests {
         (x, h, offer, file)
     }
 
+    #[test]
+    fn an_unsent_offer_never_announces_waiting_for_the_recipient() {
+        let tmp = TempDir::new("xfer-offer-rejected");
+        let file = tmp.path().join("file.txt");
+        std::fs::write(&file, b"data").unwrap();
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = x
+            .send_files(&mut HookCtx::new(&mut h), P, vec![file])
+            .unwrap();
+        assert_eq!(state_of(&x, offer), TransferState::Preparing);
+        // The link closes after manifest creation but before its offer can be enqueued.
+        h.peers.remove(&P);
+        pump(&mut x, &mut h);
+        assert!(h.sent.is_empty());
+        assert_eq!(
+            state_of(&x, offer),
+            TransferState::Failed {
+                why: "offer_not_sent".into()
+            }
+        );
+        assert!(!h.emitted.iter().any(|ev| matches!(
+            ev,
+            EngineEvent::Transfer {
+                state: TransferState::Offered,
+                ..
+            }
+        )));
+        assert_eq!(x.mgr.active_count(), 0);
+        assert!(!x.run.contains_key(&offer));
+    }
+
     fn data_conn() -> Connection {
         // Koneksi apa pun cukup: validasi M-2 terjadi sebelum bind dan `conn` dijatuhkan
         // pada penolakan.
@@ -3594,6 +3675,77 @@ mod tests {
             }],
             hashes: vec![[3; 32]],
         }
+    }
+
+    #[test]
+    fn cancellation_between_atomic_save_and_worker_reply_keeps_local_results() {
+        let tmp = TempDir::new("xfer-late-save");
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        let mut x = part(tmp.path());
+        up(&mut x, &mut h, P);
+        let offer = [0x68; 16];
+        let mut msg = inbound_offer(offer);
+        if let Message::TransferOffer {
+            entries, hashes, ..
+        } = &mut msg
+        {
+            entries[0].size = 1;
+            entries.push(EntryWire {
+                path: "other.txt".into(),
+                kind: EntryKindWire::File,
+                size: 1,
+            });
+            *hashes = vec![Sha256::digest(b"x").into(); 2];
+        }
+        x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+        x.on_command(
+            &mut HookCtx::new(&mut h),
+            &EngineCommand::AnswerTransfer {
+                offer,
+                accept: true,
+            },
+        );
+        pump(&mut x, &mut h);
+        let dir = x.meta[&offer].saved_dir.clone().unwrap();
+        std::fs::write(dir.join("other.txt"), b"original").unwrap();
+        let run = x.run.get_mut(&offer).unwrap();
+        let attempt = run.start.as_ref().unwrap().attempt;
+        let mut receiver = run.receiver.take().unwrap();
+        for _ in 0..2 {
+            receiver
+                .write_chunk(receiver.position().unwrap(), b"x")
+                .unwrap();
+        }
+        let received = Job::Received {
+            offer,
+            peer: P,
+            gen: 1,
+            attempt,
+            receiver,
+            res: Ok(()),
+        };
+        assert!(x
+            .on_job(&mut HookCtx::new(&mut h), Box::new(received))
+            .is_ok());
+        // The mock worker ran inline, but Published is still queued.
+        assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), b"x");
+        x.on_command(
+            &mut HookCtx::new(&mut h),
+            &EngineCommand::CancelTransfer { offer },
+        );
+        pump(&mut x, &mut h);
+        let result = x.views().into_iter().find(|v| v.offer == offer).unwrap();
+        assert_eq!(result.state, TransferState::Cancelled);
+        assert_eq!(result.partial.as_ref().unwrap().total, 2);
+        assert_eq!(result.received_results().unwrap()[0].entry, "f.bin");
+        assert_eq!(std::fs::read(dir.join("other.txt")).unwrap(), b"original");
+        assert_eq!(std::fs::read(dir.join("f.bin")).unwrap(), b"x");
+        assert!(!std::fs::read_dir(&dir).unwrap().any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".tetituts-")));
     }
 
     #[test]
@@ -4118,7 +4270,10 @@ mod tests {
         std::fs::rename(&st, dir.join("replacement")).unwrap();
         std::fs::rename(&moved, &st).unwrap();
         let three = fresh_ledger(&cache);
-        assert_eq!(three.open(&dir, ME).unwrap(), [batch.clone()]);
+        assert_eq!(
+            three.open(&dir, ME).unwrap().as_slice(),
+            std::slice::from_ref(&batch)
+        );
         assert_eq!(sweep_batch(&dir, &batch).unwrap(), 1);
         assert!(dir.join(legacy_stage).exists());
     }
@@ -4208,6 +4363,10 @@ mod tests {
         }
         {
             let mut cx = HookCtx::new(&mut h);
+            let last_save =
+                t0 + PUBLISH_TIMEOUT + crate::transfer_mgr::CONFLICT_TIMEOUT + PUBLISH_TIMEOUT;
+            x.tick(&mut cx, last_save);
+            assert_eq!(state(&x), TransferState::Verified);
             x.tick(&mut cx, t0 + VERIFIED_TIMEOUT - Duration::from_secs(1));
         }
         assert_eq!(state(&x), TransferState::Verified, "belum waktunya");

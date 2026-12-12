@@ -835,6 +835,9 @@ fn conflict_setup() -> (Rig, OfferId, OfferId, PathBuf, PathBuf) {
         TransferState::Conflict { entries } => assert_eq!(entries, &["b.txt".to_string()]),
         other => panic!("{other:?}"),
     }
+    assert!(at_b.answer_in_ms.is_some_and(|ms| ms > 0 && ms <= 300_000));
+    assert_eq!(at_b.partial.as_ref().unwrap().total, 2);
+    assert_eq!(at_b.received_results().unwrap()[0].entry, "a.txt");
     // Entri pertama sudah terbit sebelum konflik dilaporkan.
     assert_same_file(&a_txt, &recv_dir(&r.b).join("a.txt"));
     assert_eq!(fs::read(recv_dir(&r.b).join("b.txt")).unwrap(), b"lama");
@@ -887,11 +890,26 @@ fn conflict_after_first_entry_skip_completes_on_both_sides() {
 
 #[test]
 fn conflict_after_first_entry_cancel_ends_both_sides_without_touching_the_old_file() {
-    let (r, offer, at_b, _, _) = conflict_setup();
+    let (r, offer, at_b, a_txt, _) = conflict_setup();
     r.b.call_ok(Cmd::CancelTransfer { offer: at_b });
-    wait_transfer(&r.b, at_b, "B batal", |t| {
+    let vb = wait_transfer(&r.b, at_b, "B batal", |t| {
         is_final(&t.state) && !is_done(&t.state)
     });
+    assert_eq!(vb.state, TransferState::Cancelled);
+    assert_eq!(vb.answer_in_ms, None);
+    assert_eq!(vb.partial.as_ref().unwrap().total, 2);
+    assert_eq!(
+        vb.received_results().unwrap(),
+        [EntryResult {
+            entry: "a.txt".into(),
+            outcome: EntryOutcomeView::Published { renamed: None },
+        }]
+    );
+    assert_eq!(
+        vb.can_reveal,
+        cfg!(any(target_os = "macos", target_os = "windows"))
+    );
+    assert_same_file(&a_txt, &recv_dir(&r.b).join("a.txt"));
     let va = wait_transfer(&r.a, offer, "A berakhir tanpa Done", |t| is_final(&t.state));
     assert!(!is_done(&va.state), "{va:?}");
     assert_eq!(fs::read(recv_dir(&r.b).join("b.txt")).unwrap(), b"lama");

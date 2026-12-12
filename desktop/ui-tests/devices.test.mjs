@@ -601,6 +601,89 @@ test("m-7: Tidak cocok selalu menutup dialog walau pairing_confirm gagal", async
 const ESC = () => ({ key: "Escape", flag: {}, preventDefault() { this.flag.p = true; } });
 const focusDialog = (m) => { m.root.ownerDocument.activeElement = q(m, '[role="dialog"]'); };
 
+for (const initiator of [false, true]) {
+  test(`pairing freezes the submitted permissions and supports retry (initiator=${initiator})`, () => withDom(async (focused) => {
+    const m = await open();
+    let fail;
+    await remount(m, base(), { pairing_confirm: () => new Promise((_, reject) => { fail = reject; }) });
+    const event = prompt({ initiator });
+    m.ipc.emit(PAIRING, event);
+    const controls = qa(m, "[data-dperm]");
+    for (const input of controls) {
+      input.checked = !input.checked;
+      input.dispatch("change");
+    }
+    const submitted = flags(m, "data-dperm");
+    const accept = q(m, '[data-action="pair-accept"]');
+    accept.click();
+    accept.click();
+    m.ipc.emit(PAIRING, event);
+    assert.equal(cmds(m, "pairing_confirm").length, 1);
+    const { perms, make_controller } = cmds(m, "pairing_confirm")[0].args;
+    assert.deepEqual(submitted, initiator ? { ...perms, make_controller } : perms);
+    assert.match(q(m, '[id="dev-pair-wait"]').textContent, /Closing this dialog keeps pairing in progress/);
+    assert.ok(controls.every((input) => input.disabled && input.hasAttribute("disabled")));
+    for (const input of controls) {
+      input.checked = !input.checked;
+      input.dispatch("change");
+    }
+    assert.deepEqual(flags(m, "data-dperm"), submitted);
+    m.doc.activeElement = q(m, '[data-action="pair-close"]');
+    m.doc.dispatch("keydown", TAB());
+    assert.ok(focused.at(-1) === q(m, '[data-field="fingerprint_box"] summary'));
+    fail({ message: "Try again" });
+    await tick();
+    assert.ok(focused.at(-1) === q(m, '[role="dialog"]'));
+    assert.ok(controls.every((input) => !input.disabled && !input.hasAttribute("disabled")));
+    const control = q(m, '[data-dperm="control"]');
+    control.checked = !control.checked;
+    control.dispatch("change");
+    q(m, '[data-action="pair-accept"]').click();
+    assert.equal(cmds(m, "pairing_confirm")[1].args.perms.control, !submitted.control);
+    m.panel.unmount();
+  }));
+}
+
+test("a previous pairing response cannot unlock or overwrite a newer confirmation", async () => {
+  const m = await open();
+  const failures = [];
+  await remount(m, base(), { pairing_confirm: () => new Promise((_, reject) => failures.push(reject)) });
+  m.ipc.emit(PAIRING, prompt());
+  q(m, '[data-action="pair-accept"]').click();
+  q(m, '[data-action="pair-close"]').click();
+  m.ipc.emit(PAIRING, prompt({ attempt: 4, initiator: true }));
+  q(m, '[data-action="pair-accept"]').click();
+  failures[0]({ message: "Old error" });
+  await tick();
+  assert.ok(qa(m, "[data-dperm]").every((input) => input.disabled));
+  assert.equal(q(m, "[data-pair-error]").textContent, "");
+  assert.doesNotMatch(q(m, '[role="status"]').textContent, /Old error/);
+  assert.equal(cmds(m, "pairing_confirm").length, 2);
+  m.panel.unmount();
+});
+
+test("first use puts pairing before optional setup and keeps addresses behind a disclosure", () => withDom(async (focused) => {
+  const s = base();
+  s.pairing = {};
+  s.peers = [];
+  s.me.controller = false;
+  s.me.listening = true;
+  s.me.addresses = ["192.168.1.21"];
+  const m = await open(s);
+  const window = q(m, '[data-section="pairing-window"]');
+  assert.ok(window.parent.children[0] === window);
+  const nearby = q(m, '[data-action="find-nearby"]');
+  nearby.click();
+  assert.ok(focused.at(-1) === q(m, '[id="dev-h-cand"]'));
+  assert.equal(cmds(m, "pairing_open").length, 0);
+  assert.match(q(m, '[data-field="local-code"]').textContent, /11111111/);
+  assert.equal(q(m, '[data-field="local-id"]').textContent, s.me.id);
+  assert.ok(!window.querySelector("details").hasAttribute("open"));
+  assert.ok(window.querySelector("input[readonly]"));
+  assert.ok(q(m, '[data-action="pairing-open"]'));
+  m.panel.unmount();
+}));
+
 test("m-7: Escape = Tidak cocok sebelum menunggu hasil", async () => {
   const m = await open();
   m.ipc.emit(PAIRING, prompt());

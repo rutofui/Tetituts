@@ -1,6 +1,9 @@
 import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
-import { localOs } from "./lib/support.js";
+import { availableBackends, localOs } from "./lib/support.js";
+
+import { mountNavigation } from "./lib/navigation.js";
+import { deviceLabel } from "./lib/device-label.js";
 
 export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
 
@@ -60,7 +63,7 @@ export async function start(doc = globalThis.document) {
       return ipc.invoke(cmd, args);
     } },
     state,
-    show(name) { show(name, true); },
+    show(name, opts) { return show(name, true, opts); },
     on_file_drop(fn) {
       drops.add(fn);
       return () => drops.delete(fn);
@@ -77,6 +80,7 @@ export async function start(doc = globalThis.document) {
         settingsNav?.removeAttribute("data-attention");
         settingsNav?.removeAttribute("aria-label");
       }
+      navigation.sync();
     },
     notify(text, opts) {
       if (!noticeEl || (opts?.ifIdle && noticeEl.textContent)) return 0;
@@ -116,6 +120,7 @@ export async function start(doc = globalThis.document) {
     },
   };
 
+  const navigation = mountNavigation(doc, show, ctx);
   const mounted = {};
   for (const name of PANELS) {
     const root = sections[name];
@@ -136,37 +141,36 @@ export async function start(doc = globalThis.document) {
       if (n === name) el.removeAttribute("hidden");
       else el.setAttribute("hidden", "");
     }
-    for (const b of doc.querySelectorAll("[data-nav]")) {
-      if (b.getAttribute("data-nav") === name) b.setAttribute("aria-current", "page");
-      else b.removeAttribute("aria-current");
-    }
+    navigation.select(name);
     if (main && changed) main.scrollTop = 0;
-    if (changed) doc.scrollingElement?.scrollTo?.(0, 0); // jendela sempit: dokumen yang bergulir, bukan main
     if (focus) {
       sections[name].setAttribute("tabindex", "-1");
       let dest = sections[name];
-      if (name === "transfer") {
-        const item = Array.from(dest.querySelectorAll("[data-transfer]")).find(
-          row => opts.offer && row.getAttribute("data-transfer") === opts.offer,
-        );
+      if (name === "connect" && opts.manual) {
+        dest = mounted.connect?.showManual() ?? dest;
+      } else if (name === "devices" && opts.filesFor) {
+        dest = mounted.devices?.showFilePermission(opts.filesFor) ?? dest;
+      } else if (name === "transfer") {
         const review = opts.review && dest.querySelector("[data-send-review]");
-        const accept = Array.from(item?.querySelectorAll("button") ?? []).find(b => b.getAttribute("data-fk") === `t:${opts.offer}|accept`);
-        if (opts.offer) {
-          dest = accept || item || dest;
-          if (currentKnown && (!item || item.getAttribute("data-state") !== "offered")) ctx.notify("This offer is no longer pending.");
+        if (!opts.offer && review && !review.hidden) {
+          dest = review;
         } else {
-          dest = (review && !review.hidden && review) || dest.querySelector("[data-awaiting]") || dest;
+          const item = opts.offer
+            ? Array.from(dest.querySelectorAll("[data-transfer]")).find(row => row.getAttribute("data-transfer") === opts.offer)
+            : dest.querySelector("[data-awaiting]");
+          const offer = item?.getAttribute("data-transfer");
+          const accept = item?.querySelector(`[data-fk="t:${offer}|accept"]`);
+          dest = accept || item?.querySelector("input") || item || dest;
+          if (currentKnown && opts.offer && !item?.hasAttribute("data-awaiting")) ctx.notify("This offer is no longer pending.");
         }
       } else if (name === "settings" && opts.update) {
         const updates = dest.querySelector("[data-app-updates]");
         if (updates && !updates.hidden) dest = updates;
       }
       dest.focus?.();
+      if (dest !== sections[name]) dest.scrollIntoView?.({ block: "nearest" });
     }
     return true;
-  }
-  for (const b of doc.querySelectorAll("[data-nav]")) {
-    b.addEventListener("click", () => show(b.getAttribute("data-nav")));
   }
   show("devices");
 
@@ -178,7 +182,7 @@ export async function start(doc = globalThis.document) {
       listenNotice = 0;
     }
     if (local && localName) {
-      const name = s?.me?.name ?? "";
+      const name = s?.me?.name ? deviceLabel(s, s.me.id, s.me.name) : "";
       if (localName.textContent !== name) localName.textContent = name;
       local.hidden = !name;
     }
@@ -190,7 +194,9 @@ export async function start(doc = globalThis.document) {
       );
       // Di Windows/Linux tanpa izin yang perlu ditindaklanjuti, menu ini hanya berisi
       // "Tidak berlaku": sembunyikan agar navigasi tidak menambah pilihan kosong.
-      const nothingToDo = !isMac && p && Object.values(p).every((v) => v === "granted" || v === "not_applicable");
+      const { ble } = availableBackends(s?.support, ctx.os);
+      const nothingToDo = !isMac && p && Object.entries(p).every(([key, v]) =>
+        (key === "bluetooth" && !ble) || v === "granted" || v === "not_applicable");
       onboardingNav.hidden = !!nothingToDo;
       if (needPerm) {
         onboardingNav.setAttribute("data-attention", "true");
@@ -200,8 +206,8 @@ export async function start(doc = globalThis.document) {
         onboardingNav.removeAttribute("aria-label");
       }
     }
+    const pending = (s?.transfers ?? []).filter(t => t.direction === "receive" && ["offered", "conflict"].includes(t.state?.type));
     if (transferNav) {
-      const pending = (s?.transfers ?? []).filter(t => t.direction === "receive" && t.state?.type === "offered");
       if (noticeOffer && !pending.some(t => t.offer === noticeOffer)) clearNotice();
       const count = pending.length;
       if (count) {
@@ -212,6 +218,7 @@ export async function start(doc = globalThis.document) {
         transferNav.removeAttribute("aria-label");
       }
     }
+    navigation.update(s, pending.length);
     for (const p of Object.values(mounted)) {
       try {
         p.update(s);

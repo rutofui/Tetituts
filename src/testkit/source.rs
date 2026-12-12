@@ -44,6 +44,7 @@ struct State {
     reject_suppress: bool,
     reject_park: bool,
     reject_release: bool,
+    reject_observe: bool,
     down_before_ack: Option<crate::lease::Control>,
     inputs_at_switch: Option<crate::lease::Control>,
     suppress_started_at: Option<Instant>,
@@ -141,6 +142,7 @@ impl ScriptedSource {
                 reject_suppress: false,
                 reject_park: false,
                 reject_release: false,
+                reject_observe: false,
                 down_before_ack: None,
                 inputs_at_switch: None,
                 suppress_started_at: None,
@@ -219,6 +221,9 @@ impl InputSource for ScriptedSource {
 impl CaptureControl for Control {
     fn set_mode(&self, mode: CaptureMode) -> io::Result<()> {
         let mut s = lock(&self.shared);
+        if mode == CaptureMode::Observe && s.reject_observe {
+            return Err(io::Error::other("Observe not acknowledged"));
+        }
         if mode == CaptureMode::Suppress {
             if s.reject_suppress {
                 return Err(io::Error::new(
@@ -433,6 +438,11 @@ impl SourceHandle {
     /// `release` gagal tanpa mengubah mode (input lokal tetap tertahan).
     pub fn reject_release(&self, reject: bool) {
         lock(&self.shared).reject_release = reject;
+    }
+
+    /// Fail an explicit Observe request, including after a capture restart.
+    pub fn reject_observe(&self, reject: bool) {
+        lock(&self.shared).reject_observe = reject;
     }
 
     pub fn start_count(&self) -> u32 {

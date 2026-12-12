@@ -232,9 +232,13 @@ fn support_cells(entries: Vec<MatrixEntry>) -> Vec<SupportCell> {
     entries
         .into_iter()
         .map(|e| {
-            // rute BLE tidak ikut di build tanpa fitur Cargo `ble`; UI menonaktifkan
-            // sakelar `experimental.ble` dan menulis "Tidak disertakan di build ini".
-            let status = if e.route == "ble" && !cfg!(feature = "ble") {
+            // BLE cells describe the radio build independently of the input backend.
+            let omitted = if e.route == "ble" {
+                !cfg!(feature = "ble")
+            } else {
+                e.os == "linux_wayland" && !cfg!(all(target_os = "linux", feature = "wayland"))
+            };
+            let status = if omitted {
                 STATUS_NOT_IN_BUILD.to_owned()
             } else {
                 e.ipc_status().to_owned()
@@ -712,10 +716,13 @@ mod tests {
                 "{c:?}"
             );
         }
-        assert!(cells
-            .iter()
-            .filter(|c| c.route != "ble")
-            .all(|c| c.status != STATUS_NOT_IN_BUILD));
+        for c in cells.iter().filter(|c| c.route != "ble") {
+            assert_eq!(
+                c.status == STATUS_NOT_IN_BUILD,
+                c.os == "linux_wayland" && !cfg!(all(target_os = "linux", feature = "wayland")),
+                "{c:?}"
+            );
+        }
     }
 
     #[test]

@@ -602,6 +602,10 @@ pub struct EntryResult {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TransferState {
+    /// Waiting for a local transfer slot.
+    Queued,
+    /// The sender is scanning files before making an offer.
+    Preparing,
     Offered,
     Accepted,
     Running,
@@ -824,6 +828,14 @@ pub struct PeerName {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartialTransfer {
+    /// Number of top-level entries in the original offer.
+    pub total: usize,
+    /// Only entries whose publication is final.
+    pub entries: Vec<EntryResult>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferView {
     #[serde(with = "hexid::id16")]
     pub offer: OfferId,
@@ -835,6 +847,9 @@ pub struct TransferView {
     pub done: u64,
     pub total: u64,
     pub state: TransferState,
+    /// Local results while resolving conflicts or after an interrupted save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial: Option<PartialTransfer>,
     /// Perangkat asal berkas bila berbeda dari/selain `peer` (peer koneksi).
     /// Aditif batas G2→G3, dihilangkan dari JSON bila `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -843,7 +858,7 @@ pub struct TransferView {
     /// dari JSON bila `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
-    /// Tawaran masuk yang menunggu jawaban: sisa waktu menjawab (ms) dari jam
+    /// Tawaran masuk atau konflik nama: sisa waktu menjawab (ms) dari jam
     /// monoton engine, dihitung ulang tiap kali snapshot diserahkan ke UI
     /// ([`AppState::refresh_answer_times`]). Aditif; dihilangkan bila `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -860,6 +875,22 @@ pub struct TransferView {
     /// berkasnya. Aditif; dihilangkan bila `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_reveal: bool,
+}
+
+impl TransferView {
+    /// File results confirmed by the local receiver. Never infer them from byte progress.
+    pub fn received_results(&self) -> Option<&[EntryResult]> {
+        if self.direction != TransferDirection::Receive {
+            return None;
+        }
+        match &self.state {
+            TransferState::Done { entries } => Some(entries),
+            TransferState::Failed { .. }
+            | TransferState::Cancelled
+            | TransferState::Conflict { .. } => self.partial.as_ref().map(|p| p.entries.as_slice()),
+            _ => None,
+        }
+    }
 }
 
 impl AppState {
@@ -881,6 +912,8 @@ impl AppState {
 pub enum ClipboardStatus {
     Idle,
     Sending,
+    /// Text was queued, but the receiver did not confirm the result in time.
+    Unconfirmed,
     Receiving,
     Applied,
     TooLarge,

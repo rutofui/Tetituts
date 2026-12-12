@@ -1,0 +1,94 @@
+{
+  "revision": "2792e672facb9b3ed42a3fc7ef333380f5e1a367",
+  "backend": "WKWebView + synthetic IPC",
+  "pairing": {
+    "before": true,
+    "after_edit_while_waiting": false,
+    "submitted_permissions": [
+      {
+        "control": true,
+        "broadcast": false,
+        "clip_read": false,
+        "clip_write": false,
+        "files_send": false,
+        "files_receive": false
+      }
+    ]
+  },
+  "duplicate_names": {
+    "select_aria_labels": [
+      "Select: Office PC",
+      "Select: Office PC"
+    ],
+    "clipboard_labels": [
+      "Send to Office PC",
+      "Send to Office PC"
+    ]
+  },
+  "conflict": {
+    "submitted_actions": [
+      {
+        "entry": "report.pdf",
+        "action": {
+          "type": "rename",
+          "name": "first.pdf"
+        }
+      }
+    ]
+  },
+  "shortcuts": {
+    "manual_active_element": "SECTION",
+    "manual_expanded": false,
+    "permissions_focused_panel": "devices",
+    "permissions_expanded": false
+  },
+  "capabilities": {
+    "bluetooth_row": "Bluetooth\n\nOptional for Bluetooth connections.\n\nPermission needed\nOpen System Settings",
+    "wayland_disabled": false,
+    "ble_disabled": true
+  },
+  "layout_without_peers": {
+    "visible_text": "Synced to connected devices"
+  },
+  "geometry": [
+    {
+      "css_viewport": [
+        1140,
+        800
+      ],
+      "dark": false,
+      "offer_button_bottom_css_px": {
+        "Accept": 213,
+        "Decline": 213
+      },
+      "settings_document_height_css_px": 800,
+      "settings_main_scroll_height_css_px": 778
+    },
+    {
+      "css_viewport": [
+        520,
+        560
+      ],
+      "dark": true,
+      "offer_button_bottom_css_px": {
+        "Accept": 331,
+        "Decline": 331
+      },
+      "settings_document_height_css_px": 1283,
+      "settings_main_scroll_height_css_px": 1143
+    },
+    {
+      "css_viewport": [
+        260,
+        280
+      ],
+      "dark": false,
+      "offer_button_bottom_css_px": {
+        "Accept": 439,
+        "Decline": 439
+      },
+      "settings_document_height_css_px": 1600,
+      "settings_main_scroll_height_css_px": 1371
+    }
+  ]
+}
