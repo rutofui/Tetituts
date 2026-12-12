@@ -36,14 +36,12 @@ Batas konfirmasi teks 60 detik merupakan keputusan implementasi. Setelah verifik
 | Inti Rust | 1.140 lulus pada putaran seluruh target, satu tes 1 GiB dipisahkan. Setelah dua regresi tambahan, 966 tes pustaka lulus, termasuk dua kasus baru. Tes kontrol, Broadcast, shared pointer dan IPC juga diulang dan lulus. Total 1.142 kasus inti standar yang berbeda. |
 | Transfer 1 GiB | [Tes terpisah](../../tests/engine_sharing.rs#L1704) lulus. Ukuran dan SHA-256 cocok serta staging bersih. Endpoint berjalan lokal dengan data buatan. |
 | Desktop Tauri | 137 lulus pada konfigurasi biasa. Uji fitur BLE juga lulus dengan fitur dikompilasi. Verifikasi updater terpisah lulus memakai paket macOS tanpa payload dan kunci QA sementara. Uji mencakup versi salah, byte yang diubah dan kesesuaian hash. Tidak ada instalasi. |
-| Adapter macOS | 184 lulus pada putaran biasa. Dua tes opsional untuk enumerasi monitor dan aktivitas daya lulus. Satu tes opsional untuk visibilitas kursor gagal. |
+| Adapter macOS | 184 lulus pada putaran biasa. Dua tes opsional untuk enumerasi monitor dan aktivitas daya lulus. Satu tes opsional untuk visibilitas kursor gagal pada putaran awal dan [lulus setelah perbaikan](#perbaikan-kursor-macos). |
 | UI dan pengemasan | 457 tes Node, 30 aksi Tauri, 8 kombinasi WebKit, 2 tes kebijakan push, 4 tes gerbang rilis dan 7 tes pengolah latensi lulus. |
 | Format dan lint | Format Rust dan pemeriksaan diff lulus. Clippy seluruh target inti dan desktop lulus dengan peringatan sebagai galat. Clippy adapter macOS lulus. Kompilasi inti tanpa fitur jaringan masih menghasilkan sembilan peringatan kode tidak terpakai yang tercatat saat audit. |
 | Pemeriksaan lintas target | Inti Windows x64 termasuk target tes lolos pemeriksaan kompilasi menggunakan Clang dan header sementara. Adapter Windows juga lolos. Inti Linux x64 diperiksa tanpa fitur bawaan. Belum ada eksekusi native Windows atau Linux. |
 
-**Total Rust unik setelah tes tambahan adalah 1.467 lulus dan satu gagal.** Jumlah ini menghitung setiap kasus satu kali, termasuk tes 1 GiB serta verifikasi tanda tangan sementara. Pengulangan lintas fitur tidak ditambahkan.
-
-**Kursor macOS masih perlu perhatian.** Pada macOS 27.3 dengan dua monitor, [tes penyembunyian kursor dari latar](../../platform/macos/src/cursor.rs#L416) gagal. CoreGraphics menerima permintaan sembunyi, tetapi pemeriksaan visibilitas tetap melaporkan kursor terlihat. Percobaan terpisah dengan AppKit menghasilkan hasil yang sama. Setelah pemulihan, sistem melaporkan kursor terlihat. Modul kursor tidak diubah dalam pekerjaan ini. Pengujian ini belum membuktikan apakah pengguna melihat dua kursor saat pengendalian lintas perangkat. Pertahankan status [GF-POINTER](../gerbang/GF-POINTER.md) tertunda.
+**Hasil awal Rust sebelum perbaikan kursor adalah 1.467 lulus dan satu gagal.** Jumlah ini menghitung setiap kasus satu kali, termasuk tes 1 GiB serta verifikasi tanda tangan sementara. Pengulangan lintas fitur tidak ditambahkan.
 
 [Hasil 30 aksi Tauri](evidence/implemented-webview.json) mencakup pembesaran, fokus tawaran, nama tujuan, izin pairing dan penyuntingan konflik. Seluruh aksi lulus tanpa galat konsol. [Tampilan awal pada 100%](evidence/implemented-first-run.png) dan [pemilih panel pada 200%](evidence/implemented-zoom.png) memakai data uji. Pemeriksaan WebKit memuat halaman aplikasi asli di luar layar pada 520 × 560 dan 1140 × 800, tema terang dan gelap, pembesaran 100% dan 200%. Delapan kombinasi lulus pemeriksaan pembukaan tujuh panel, ruang isi, lebar dan posisi fokus.
 
@@ -62,6 +60,22 @@ rtk node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
 rtk cargo run --locked --manifest-path desktop/Cargo.toml --features dev-hooks -- --self-test ui --report "$TMPDIR/tetituts-ui.json"
 rtk python3 desktop/ui-tests/check-webview.py "$TMPDIR/tetituts-ui.json"
 rtk swift desktop/ui-tests/webkit.swift "$TMPDIR/tetituts-webkit"
+```
+
+## Perbaikan kursor macOS
+
+Pada macOS 27.3 dengan dua monitor, tes awal pernah gagal walau CoreGraphics menerima permintaan sembunyi. Saat diulang sebelum perubahan, tes yang sama lulus. Pemicu kejadian awal belum dipastikan. [Tes regresi baru](../../platform/macos/src/cursor.rs#L589) mereproduksi kegagalan dengan menonaktifkan properti latar pada koneksi WindowServer proses uji setelah pemakaian pertama. Versi yang menyimpan hasil pengaturan sekali per proses gagal dalam kondisi ini.
+
+[Penjaga kursor](../../platform/macos/src/cursor.rs#L155) kini memasang kembali properti pada setiap permintaan sembunyi. Pengaturan ini tetap bergantung pada simbol privat macOS. Pemeriksaan pertama menunggu 40 ms tanpa menghentikan pemrosesan input. Bila diperlukan, aplikasi mencoba ulang maksimal tiga kali. Setiap permintaan sembunyi yang berhasil harus diimbangi dengan permintaan tampil sebelum mencoba lagi. [Capture](../../platform/macos/src/capture.rs#L1334) tetap dapat menyembunyikan kursor saat pemisahan gerak mouse ditolak dan posisi ditahan dengan mengembalikan kursor ke titik semula.
+
+Sesudah perbaikan, **379 tes lulus** dalam pemeriksaan terarah. Jumlah ini mencakup 214 tes adaptor macOS dengan seluruh fitur, dua tes kursor nyata yang dijalankan terpisah, 137 tes desktop, dan 26 tes integrasi shared pointer. Format dan Clippy adaptor lulus. Dua tes opsional monitor dan daya serta tes paket updater tidak diulang dalam pemeriksaan ini.
+
+Pemeriksaan terpisah memakai ScreenCaptureKit untuk membandingkan area 64 × 64 titik di sekitar kursor dengan latar tanpa kursor. Pada dua pengukuran, jumlah piksel berbeda sebelum, saat tersembunyi, dan setelah pulih adalah 873 → 0 → 873 dan 1.339 → 0 → 1.339. Gambar awal dan akhir identik dalam setiap pengukuran. Status CoreGraphics juga berubah dari terlihat menjadi tersembunyi lalu terlihat lagi. Perbandingan dilakukan dalam memori tanpa menyimpan gambar layar pengguna. Pengujian fisik lintas perangkat [GF-POINTER](../gerbang/GF-POINTER.md) masih tertunda.
+
+Untuk mengulangi dua tes kursor nyata, gunakan sesi macOS aktif dengan layar terbuka dan kursor terlihat. Biarkan mouse diam selama pengujian. Tes menyembunyikan kursor sebentar dan memeriksa pemulihannya.
+
+```sh
+rtk cargo test --locked --manifest-path platform/macos/Cargo.toml --lib -- system_background_hide --ignored --test-threads=1
 ```
 
 ## Yang masih perlu dibuktikan

@@ -1247,13 +1247,11 @@ impl Engine {
     /// Simpan penjaga `Suppress`; mode pointer bersama menyembunyikan kursornya dulu. Hide
     /// yang gagal/tak berpengaruh = seperti dulu (kursor beku dan terlihat; `keep_hidden` di
     /// `serve` yang memeriksanya).
-    fn keep_cursor(&mut self, mut cursor: Option<CursorGuard>) {
+    fn keep_cursor(&mut self, mut cursor: CursorGuard) {
         if self.shared.hide_cursor.load(Ordering::Acquire) {
-            if let Some(guard) = cursor.as_mut() {
-                let _ = guard.hide();
-            }
+            let _ = cursor.hide();
         }
-        self.cursor = cursor;
+        self.cursor = Some(cursor);
     }
 
     /// Input lokal kembali: kursor diasosiasikan DULU (H6), lalu tap aktif dilepas.
@@ -1333,7 +1331,7 @@ impl Engine {
         let anchor = (x.floor(), y.floor());
         // Proses latar: pemisahan bisa ditolak atau diabaikan dan mouse sedang bergerak;
         // penahan lewat warp di bawah yang menjadi bukti.
-        let cursor = CursorGuard::freeze().ok();
+        let cursor = CursorGuard::for_capture();
         hold_anchor(anchor)?;
         self.cb().owners.allow_suppress(physical_held())?;
         eprintln!(
@@ -2517,7 +2515,7 @@ mod input_tests {
         let enter = |e: &mut Engine| {
             let guard = fake_guard();
             take_log(); // buang "assoc0"
-            e.keep_cursor(Some(guard));
+            e.keep_cursor(guard);
         };
         let mut e = bare_engine(&ctl.shared);
 

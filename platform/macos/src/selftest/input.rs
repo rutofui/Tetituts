@@ -1477,11 +1477,13 @@ fn probe_kt1(report: &mut Report, ui: &mut Ui) -> bool {
     ));
     // (e): sembunyikan kursor (dari proses depan; batas latar tercatat di cursor.rs).
     let hide = guard.hide();
+    // Pembacaan langsung bisa mencerminkan keadaan sebelum WindowServer memproses hide.
+    ui.pump(Duration::from_millis(50));
     let visible_hidden = unsafe { CGCursorIsVisible() } != 0;
     notes.push((
         "probe-kt1-e-hide",
         Ok(format!(
-            "KT-1 (e): hide() returned {:?}. CGCursorIsVisible after hide={visible_hidden}. This covers the foreground process. KT-1 H4 covers background hiding",
+            "KT-1 (e): hide() returned {:?}. CGCursorIsVisible 50 ms after hide={visible_hidden}. This covers the foreground process. KT-1 H4 covers background hiding",
             hide.as_ref().map(|_| "Ok").map_err(|e| e.to_string())
         )),
     ));
