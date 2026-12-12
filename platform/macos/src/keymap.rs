@@ -26,6 +26,27 @@ pub(crate) const MODIFIERS: [(u64, u64); 8] = [
     (FLAG_META, 0x10),
 ];
 
+/// Flag `CGEventFlags` bawaan tuts (bukan modifier yang ditahan): Fn/Globe
+/// (`SecondaryFn`), keypad (`NumericPad`) dan `Help`.
+pub(crate) const FLAG_FN: u64 = 1 << 23;
+pub(crate) const FLAG_KEYPAD: u64 = 1 << 21;
+pub(crate) const FLAG_HELP: u64 = 1 << 22;
+
+/// Flag bawaan yang dibawa keyboard fisik Mac untuk kode tuts `code`: Fn pada F1..F20,
+/// panah dan klaster navigasi; keypad pada panah dan tuts keypad. Flag ini dihitung ulang,
+/// (sama dengan nilai bawaan `CGEventCreateKeyboardEvent`, termasuk Help dan Keypad Clear),
+/// tidak diwarisi dari keadaan sumber event: Fn yang terwarisi membuat `E` menjadi Globe+E
+/// (pemilih emoji), `F` layar penuh, `A` Dock, dst.
+pub(crate) fn intrinsic_flags(code: u16) -> u64 {
+    match code {
+        123..=126 => FLAG_FN | FLAG_KEYPAD,
+        114 => FLAG_FN | FLAG_HELP,
+        65 | 67 | 69 | 75 | 76 | 78 | 81..=89 | 91 | 92 => FLAG_KEYPAD,
+        64 | 71 | 79 | 80 | 90 | 96..=101 | 103 | 105..=107 | 109 | 111 | 113..=122 => FLAG_FN,
+        _ => 0,
+    }
+}
+
 /// HID usage -> kode tuts virtual macOS; `None` bila tidak dipetakan.
 ///
 /// Batasan injeksi: Mute/Volume (0x7f..=0x81) dan tuts media lain pada sebagian sistem

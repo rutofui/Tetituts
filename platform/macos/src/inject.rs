@@ -499,6 +499,15 @@ enum Spec {
     },
 }
 
+/// Flag akhir event: bit lain dari `inherited` (mis. Caps Lock, non-coalesced) dipertahankan,
+/// modifier diganti modifier sesi jarak jauh, dan Fn/keypad/Help diganti flag bawaan tuts.
+/// Event dari sumber NULL mewarisi Fn basi (mis. setelah panah/F-key), yang membuat `E`
+/// diterima sebagai Globe+E dan membuka pemilih emoji.
+fn event_flags(inherited: u64, modifiers: u64, intrinsic: u64) -> u64 {
+    let owned = modifier_mask() | keymap::FLAG_FN | keymap::FLAG_KEYPAD | keymap::FLAG_HELP;
+    (inherited & !owned) | modifiers | intrinsic
+}
+
 /// Membuat event, menandai (TAG + modifier), dan memposting.
 fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
     if !can_post() {
@@ -509,12 +518,14 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
     }
     // SAFETY: event dibuat, diisi, diposting, dan dilepas di sini.
     unsafe {
+        let mut intrinsic = 0;
         let event = match *spec {
             Spec::Key {
                 code,
                 down,
                 autorepeat,
             } => {
+                intrinsic = keymap::intrinsic_flags(code);
                 let e = CGEventCreateKeyboardEvent(std::ptr::null(), code, down);
                 if !e.is_null() && autorepeat {
                     CGEventSetIntegerValueField(e, F_AUTOREPEAT, 1);
@@ -550,10 +561,7 @@ fn post_spec(spec: &Spec, flags: u64) -> io::Result<()> {
             return Err(io::Error::other("Could not create the Quartz event"));
         }
         CGEventSetIntegerValueField(event, F_USER_DATA, TAG);
-        let modifier_mask = modifier_mask();
-        // Pertahankan flag bawaan event seperti keypad, tetapi gunakan modifier sesi
-        // jarak jauh untuk bit umum dan sisi fisiknya.
-        CGEventSetFlags(event, (CGEventGetFlags(event) & !modifier_mask) | flags);
+        CGEventSetFlags(event, event_flags(CGEventGetFlags(event), flags, intrinsic));
         CGEventPost(0, event);
         CFRelease(event);
     }
@@ -936,6 +944,30 @@ mod input_tests {
         match s {
             Spec::Mouse { at, .. } => *at,
             other => panic!("bukan event mouse: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stale_fn_flag_never_reaches_letters() {
+        use keymap::{intrinsic_flags, FLAG_FN, FLAG_HELP, FLAG_KEYPAD, FLAG_SHIFT};
+        let caps_lock = 1 << 16;
+        let stale = FLAG_FN | FLAG_KEYPAD | FLAG_HELP | caps_lock | 0x100;
+        // `E` (kVK 14) dengan Fn basi -> Fn dibuang (tanpa itu: Globe+E = pemilih emoji).
+        let e = event_flags(stale, FLAG_SHIFT | 0x2, intrinsic_flags(14));
+        assert_eq!(e, caps_lock | 0x100 | FLAG_SHIFT | 0x2);
+        // Tuts yang memang membawa Fn/keypad pada keyboard fisik tetap membawanya.
+        let left_arrow = event_flags(0, 0, intrinsic_flags(123));
+        assert_eq!(left_arrow, FLAG_FN | FLAG_KEYPAD);
+        // F1, Forward Delete, keypad 1.
+        assert_eq!(event_flags(0, 0, intrinsic_flags(122)), FLAG_FN);
+        assert_eq!(event_flags(0, 0, intrinsic_flags(117)), FLAG_FN);
+        assert_eq!(event_flags(0, 0, intrinsic_flags(83)), FLAG_KEYPAD);
+        // Help/Insert dan Keypad Clear mengikuti flag bawaan macOS.
+        assert_eq!(event_flags(0, 0, intrinsic_flags(114)), FLAG_FN | FLAG_HELP);
+        assert_eq!(event_flags(0, 0, intrinsic_flags(71)), FLAG_FN);
+        // Tidak ada tuts huruf/angka/tanda baca yang membawa Fn.
+        for code in (0x04..=0x38u16).filter_map(keymap::keycode) {
+            assert_eq!(intrinsic_flags(code), 0, "kVK {code}");
         }
     }
 
