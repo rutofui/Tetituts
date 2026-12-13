@@ -1,19 +1,12 @@
 import { DEFAULT_PORT, lanDiscovery, localAddressList, PAIR_EXPIRED, parseManual, sortAddresses } from "./connect.js";
 import { element } from "../lib/dom.js";
 import { deviceCode, deviceLabel } from "../lib/device-label.js";
+import { controlReason, crossing, showControl } from "../lib/control.js";
+import { sessionReceiverLabel, sessionView, sharedPointerEnabled } from "../lib/session.js";
+import { PERMS, allPerms, pairingChoices, pairingDecision, pairingSummary } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
 import { localOs, supportFor } from "../lib/support.js";
 
-// Izin yang SAYA berikan (proto::Perms). Setiap label menyebut siapa melakukan apa ke siapa,
-// supaya arah izin tidak tertukar. `n` = nama perangkat lain.
-const PERMS = [
-  ["control", (n) => `Allow ${n} to control this computer`],
-  ["broadcast", (n) => `Allow ${n} to broadcast mouse and keyboard input to this computer`],
-  ["clip_read", (n) => `Allow ${n} to read this computer’s clipboard`],
-  ["clip_write", (n) => `Allow ${n} to write to this computer’s clipboard`],
-  ["files_send", (n) => `Allow this computer to send files to ${n}`],
-  ["files_receive", (n) => `Allow ${n} to send files to this computer`],
-];
 const CAPS = {
   control_target: "Receives remote input",
   control_source: "Controls other devices",
@@ -36,15 +29,14 @@ const CLOSED = {
   paired: "Paired successfully",
 };
 const WHY = { rejected: "rejected", failed: "the session ended before pairing completed", attempts_exhausted: "no attempts left", closed: "the pairing window was closed",
+  gagal_simpan: "could not save the pairing. Check storage and try again",
   target_window_closed: "select “Allow pairing” on the target device, then try again" };
 const HINT_CONTROLLER =
   "Turn on “Control other devices” in Settings to use your mouse and keyboard on another device.";
 
 // Pointer bersama: mouse dan keyboard sudah lintas perangkat tanpa peran pengendali.
-const HINT_CONTROLLER_SHARED =
-  "The shared pointer already works across devices. Turn on “Control other devices” in Settings to also take control from this list.";
+const HINT_CONTROLLER_SHARED = "Shared pointer does not require the controller role. To switch to manual control, turn off shared pointer and enable “Control other devices” in Settings.";
 
-const allPerms = (v) => Object.fromEntries(PERMS.map(([k]) => [k, !!v?.[k]]));
 const allOpts = (o) => ({ auto_connect: !!o?.auto_connect, swap_ctrl_cmd: !!o?.swap_ctrl_cmd });
 const HOLD_MS = 1000; // Cegah klik untuk kode lama menyetujui kode baru.
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -58,6 +50,9 @@ export function mount(root, ctx) {
   let timer = null;
   let dlg = null;
   let pendingAnswer = null;
+  let pendingGoal = "";
+  let followup = null;
+  let adding = false;
   let forgetAsk = null;
   // sumber|nama -> alamat pilihan pengguna (satu per kandidat). Kandidat bernama sama punya
   // alamat berbeda, jadi pilihan dipulihkan dari alamat yang masih ada di daftar kandidat itu;
@@ -90,21 +85,29 @@ export function mount(root, ctx) {
   };
 
   const status = el("p", { class: "dev-status", role: "status", "aria-live": "polite" });
-  // Wilayah hidup: keyboard mengetik di perangkat pemegang pointer, jadi serah-terima diumumkan.
-  const pointerNote = el("p", { class: "dev-hint", "data-role": "pointer-note", role: "status", "aria-live": "polite" });
+  // Shell mengumumkan lokasi pointer. Tambahkan hanya petunjuk penyiapan di sini.
+  const pointerNote = el("p", { class: "dev-hint", "data-role": "pointer-note" });
   pointerNote.hidden = true;
   const permBanner = el("div", { class: "dev-hint dev-perm-banner", "data-role": "macos-perm-banner" });
   permBanner.hidden = true;
   const hint = el("div", { class: "dev-hint dev-controller" });
   const hintText = el("span", { "data-hint": "controller", id: "dev-controller-hint" });
   hint.append(hintText, btn("settings", "Open Settings", () => ctx.show("settings")));
-  const back = el("div", { "data-slot": "back" });
   const head = el("div", { class: "dev-head" });
-  const heading = el("h2", { tabindex: "-1" }, "Devices");
-  head.append(heading, back);
+  const heading = el("h2", { id: "dev-h-peers", tabindex: "-1" }, "Paired devices");
+  const addDevice = btn("add-device", "Add device", () => {
+    if (!add.hidden) {
+      adding = false;
+      renderAdd();
+      addDevice.focus?.();
+    } else showAddDevice()?.focus?.();
+  }, { "aria-controls": "dev-add" });
+  head.append(heading, addDevice);
   const peersEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
   const candEl = el("section", { class: "dev-section", id: "dev-nearby", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
-  const grid = el("div", { class: "dev-grid" });
+  const add = el("div", { class: "dev-add", id: "dev-add" });
+  const next = el("div", { class: "dev-next", "data-section": "after-pairing" });
+  next.hidden = true;
   const winEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
   const winControls = el("div", { class: "dev-window-actions" });
   const localDetails = el("details", { class: "dev-details" });
@@ -112,10 +115,10 @@ export function mount(root, ctx) {
   const localId = el("code", { "data-field": "local-id" });
   localDetails.append(localSummary, localId, addresses.root);
   winEl.append(winControls, localDetails);
-  const content = el("div");
+  add.append(candEl, winEl);
   let firstUse;
   const dlgSlot = el("div", { "data-slot": "dialog" });
-  root.replaceChildren(head, status, pointerNote, content, dlgSlot);
+  root.replaceChildren(head, status, next, add, pointerNote, peersEl, permBanner, hint, dlgSlot);
 
   // Pemberitahuan shell untuk galat terakhir; ditarik saat pesan berikutnya menggantikannya.
   let errNotice = 0;
@@ -173,16 +176,7 @@ export function mount(root, ctx) {
     if (!(await run(cmd, args, okText)) && !dead) { onFail?.(); render(); }
   }
 
-  // Pointer bersama (`AppState.pointer_on`): pengikut tidak "mengendalikan" pemegang;
-  // semua perangkat menyebut layar yang sama.
-  function focusNote(p) {
-    const f = state?.focus;
-    if (state?.pointer_on === p.id) return "Pointer is on this device";
-    if (f?.mode === "remote" && f.peer === p.id) return "You are controlling this device";
-    if (f?.mode === "broadcast" && (f.members ?? []).some((m) => m.peer === p.id)) return "Receiving broadcast";
-    return "";
-  }
-  function peerRow(p, expanded, chord) {
+  function peerRow(p, expanded, chord, session) {
     const row = el("li", { class: "dev-peer", "data-peer": p.id });
     const info = el("div", { class: "dev-info" });
     const name = deviceLabel(state, p.id);
@@ -198,8 +192,10 @@ export function mount(root, ctx) {
     }
     if (p.pending_pair) meta.append(el("span", { "data-field": "pending" }, "Waiting for pairing confirmation"));
     if (!p.online && p.connecting) meta.append(el("span", { "data-field": "connecting" }, "Trying to connect…"));
-    const fn = focusNote(p);
-    if (fn) meta.append(el("span", { "data-field": "focus" }, fn));
+    if (session.receivers.has(p.id)) {
+      const label = sessionReceiverLabel(state, session);
+      meta.append(el("span", { "data-field": "focus" }, session.kind === "broadcast" ? `Broadcast · ${label}` : label));
+    }
     if (state?.controlled_by?.peer === p.id) {
       meta.append(el("span", { "data-field": "controlling" }, "Controlling this computer"));
     }
@@ -210,25 +206,32 @@ export function mount(root, ctx) {
 
     const acts = el("div", { class: "dev-actions" });
     const disconnect = btn("disconnect", p.online ? "Disconnect" : "Cancel connection attempt", () => run("peer_disconnect", { peer: p.id }));
-    if (p.online) {
-      // Kendali hanya bisa dimulai bila komputer ini pengendali DAN perangkat itu mengizinkannya.
-      const notController = state?.me?.controller === false;
-      const why = !notController && !p.their_perms?.control ? `Allow this computer to control ${name} in that device’s permissions.` : "";
-      const focus = btn("focus", "Take control", () => run("focus_set", { target: { type: "peer", peer: p.id } }));
-      const described = [];
-      if (notController || why) {
+    if (p.online && showControl(state, p, ctx.os)) {
+      const why = controlReason(state, p, ctx.os);
+      const focus = btn("focus", `Control ${name}`, async () => {
+        if (focus.disabled || ctx.pendingControl?.() || !attached(focus)) return;
+        if (ctx.controlPeer) return ctx.controlPeer(p.id);
+        focus.disabled = true;
+        try {
+          await run("focus_set", { target: { type: "peer", peer: p.id } });
+        } finally {
+          if (attached(focus)) focus.disabled = false;
+        }
+      });
+      if (why) {
         focus.disabled = true;
         focus.setAttribute("disabled", "");
-      }
-      if (notController) described.push("dev-controller-hint"); // petunjuk pengendali di atas daftar
-      else if (why) {
-        const whyId = `dev-why-${p.id}`;
-        notes.push(el("p", { class: "dev-hint", id: whyId, "data-field": "control-why" }, why));
-        described.push(whyId);
-      } else if (state?.me?.controller && chord && (state.focus?.mode ?? "local") === "local") described.push("dev-return-shortcut"); // saat jauh, petunjuk itu milik tombol Kembali
-      if (described.length) focus.setAttribute("aria-describedby", described.join(" "));
-      acts.append(focus, disconnect);
-    } else {
+        if (state.me?.controller === false) focus.setAttribute("aria-describedby", "dev-controller-hint");
+        else {
+          const whyId = `dev-why-${p.id}`;
+          notes.push(el("p", { class: "dev-hint", id: whyId, "data-field": "control-why" }, why));
+          focus.setAttribute("aria-describedby", whyId);
+        }
+      } else if (chord && session.kind === "local") focus.setAttribute("aria-describedby", "dev-return-shortcut");
+      acts.append(focus);
+    }
+    if (p.online) acts.append(disconnect);
+    else if (!p.connecting && !p.pending_pair) {
       acts.append(btn("connect", "Connect", () => run("peer_connect", { peer: p.id }, "Connecting…")));
     }
     row.append(info, acts, ...notes);
@@ -238,6 +241,7 @@ export function mount(root, ctx) {
     details.append(el("summary", { "data-action": "details" }, "Device permissions and settings"));
     const caps = (p.caps ?? []).map((c) => CAPS[c] ?? c).join(", ");
     details.append(el("p", { "data-field": "caps" }, `Capabilities: ${caps || "unknown"}`));
+    if (p.addresses?.length) details.append(el("p", { "data-field": "addresses" }, `Addresses: ${p.addresses.join(", ")}`));
     const manage = el("div", { class: "dev-actions" });
     // Hentikan percobaan hanya bila engine melaporkan percobaan menyambung yang masih berjalan.
     if (!p.online && p.connecting) manage.append(disconnect);
@@ -258,7 +262,9 @@ export function mount(root, ctx) {
     const mine = settle(pendingPerms, p.id, allPerms(p.my_perms));
     const fs = el("fieldset", { class: "dev-perms" });
     fs.append(el("legend", {}, `Permissions for ${name}`));
-    for (const [k, label] of PERMS) {
+    fs.append(el("p", { class: "dev-hint" }, "Changes take effect immediately."));
+    for (const [k, label, group] of PERMS) {
+      if (group) fs.append(el("h4", {}, group));
       fs.append(check(label(name), mine[k], () => {
         const perms = Object.fromEntries(PERMS.map(([pk]) => [pk, !!fs.querySelector(`[data-perm="${pk}"]`)?.checked]));
         pendingPerms.set(p.id, perms);
@@ -283,7 +289,9 @@ export function mount(root, ctx) {
     os.append(check("Swap Ctrl and Cmd", o.swap_ctrl_cmd, sendOpt, { "data-option": "swap_ctrl_cmd" }));
     details.append(os, manage);
     row.append(details);
-    for (const action of row.querySelectorAll("[data-action]")) action.setAttribute("aria-label", `${action.textContent} · ${name}`);
+    for (const action of row.querySelectorAll("[data-action]")) {
+      if (action.getAttribute("data-action") !== "focus") action.setAttribute("aria-label", `${action.textContent} · ${name}`);
+    }
     return row;
   }
   const THEIR = {
@@ -358,10 +366,27 @@ export function mount(root, ctx) {
   };
   const countdownText = () =>
     `Time left to receive requests: ${Math.max(0, Math.ceil((state.pairing.open_until - Date.now()) / 1000))} s.`;
+  function renderAdd() {
+    add.hidden = !state || (!firstUse && !adding && !winOpen());
+    addDevice.hidden = !state || firstUse || winOpen();
+    addDevice.textContent = add.hidden ? "Add device" : "Done";
+    addDevice.setAttribute("aria-expanded", String(!add.hidden));
+    heading.textContent = firstUse ? "Add your first device" : "Paired devices";
+    peersEl.hidden = firstUse;
+  }
+  function showAddDevice() {
+    if (!state) return heading;
+    adding = true;
+    renderAdd();
+    if (winOpen()) return winEl.querySelector('[data-action="pairing-close"]');
+    const candidates = Array.from(candEl.querySelectorAll("[data-candidate]"));
+    const first = candidates.find(row => !row.querySelector('[data-field="paired"]') && usable(row.querySelector('[data-action="pair"]')));
+    return first?.querySelector('[data-action="pair"]') ?? candEl.querySelector('[id="dev-h-cand"]');
+  }
   function renderWindow() {
     const pv = state?.pairing;
     const info = el("div");
-    info.append(el("h3", { id: "dev-h-win" }, firstUse && !winOpen() ? "Add your first device" : "Incoming pairing"));
+    info.append(el("h3", { id: "dev-h-win" }, "Incoming pairing"));
     const kids = [info];
     if (winOpen()) {
       info.append(el("p", { "data-field": "countdown" }, countdownText()));
@@ -371,15 +396,11 @@ export function mount(root, ctx) {
     } else {
       const listening = state?.me?.listening !== false;
       info.append(listening
-        ? el("p", {}, firstUse
-          ? "On one computer, allow pairing for 60 seconds. On the other, choose the nearby computer and select Pair."
-          : "Allow another computer to pair with this one for 60 seconds.")
+        ? el("p", {}, "Allow another computer to pair with this one for 60 seconds.")
         : el("p", { id: "dev-listen-off", "data-field": "listening-off" }, "Incoming connections are off. Turn on “Accept incoming connections” in Settings to pair from another computer."));
       if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
-      if (firstUse) kids.push(btn("find-nearby", "Pair with a nearby computer",
-        () => candEl.querySelector('[id="dev-h-cand"]')?.focus?.(), { "aria-controls": "dev-nearby" }));
       if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
-      kids.push(btn("pairing-open", firstUse ? "Allow pairing on this computer" : "Allow pairing", () => run("pairing_open", undefined, "Accepting pairing requests."),
+      kids.push(btn("pairing-open", "Allow pairing on this computer", () => run("pairing_open", undefined, "Accepting pairing requests."),
         listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", title: "Turn on “Accept incoming connections” in Settings" }));
     }
     addresses.update(state?.me);
@@ -399,7 +420,7 @@ export function mount(root, ctx) {
     const c = winEl.querySelector('[data-field="countdown"]');
     // Memperbarui teks di tempat menjaga fokus pada tombol penutup.
     if (c && winOpen()) c.textContent = countdownText();
-    else renderWindow();
+    else { renderWindow(); renderAdd(); }
   }
 
   function closeDialog() {
@@ -413,20 +434,27 @@ export function mount(root, ctx) {
       else if (!restoreFocus(restore.focus)) heading.focus?.();
     }
   }
-  function renderActs(d) {
+  function updateChoices(d) {
+    for (const option of d.box.querySelectorAll("[data-preset]")) {
+      option.setAttribute("aria-pressed", String(option.getAttribute("data-preset") === d.goal));
+      option.disabled = !!d.sent;
+    }
     for (const input of d.box.querySelectorAll("[data-dperm]")) {
       input.disabled = !!d.sent;
-      if (d.sent) {
-        input.setAttribute("disabled", "");
-        const key = input.getAttribute("data-dperm");
-        input.checked = key === "make_controller" ? d.sent.make_controller : d.sent.perms[key];
-        if (input.checked) input.setAttribute("checked", "");
-        else input.removeAttribute("checked");
-      } else input.removeAttribute("disabled");
+      if (d.sent) input.setAttribute("disabled", "");
+      else input.removeAttribute("disabled");
+      const key = input.getAttribute("data-dperm");
+      input.checked = key === "make_controller" ? d.make : d.perms[key];
+      if (input.checked) input.setAttribute("checked", "");
+      else input.removeAttribute("checked");
     }
+    d.summary.textContent = pairingSummary(d);
+  }
+  function renderActs(d) {
+    updateChoices(d);
     const kids = [];
-    const a = btn("pair-accept", "Codes match", () => answer(true));
-    const r = btn("pair-reject", "Codes differ", () => answer(false));
+    const a = btn("pair-accept", "Codes match · Pair", () => d === dlg && answer(true), { "aria-describedby": "dev-pair-summary" });
+    const r = btn("pair-reject", "Codes differ", () => d === dlg && answer(false));
     for (const b of [a, r]) if (d.sent) { b.disabled = true; b.setAttribute("disabled", ""); }
     if (d.hold) a.setAttribute("aria-disabled", "true"); // bukan disabled: fokus tidak boleh jatuh ke body
     kids.push(a, r);
@@ -439,13 +467,13 @@ export function mount(root, ctx) {
   function renderDialog() {
     if (!dlg) return dlgSlot.replaceChildren();
     const d = dlg;
-    const box = el("div", { class: "dev-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dev-dlg-title", tabindex: "-1", "data-attempt": String(d.attempt) });
+    const box = el("div", { class: "dev-dialog", role: "dialog", "aria-modal": "true", "aria-labelledby": "dev-dlg-title", "aria-describedby": "dev-pair-code dev-pair-name", tabindex: "-1", "data-attempt": String(d.attempt) });
     box.append(el("h3", { id: "dev-dlg-title" }, "Compare pairing codes"));
-    const sas = el("p", { class: "dev-code" });
+    const sas = el("p", { class: "dev-code", id: "dev-pair-code" });
     sas.append(el("span", { class: "sr-only" }, `Pairing code ${Array.from(d.code).join(" ")}`),
       el("span", { "aria-hidden": "true", "data-field": "code" }, d.code));
     box.append(sas);
-    box.append(el("p", { "data-field": "peer_name" }, `Device name: ${d.name}`));
+    box.append(el("p", { id: "dev-pair-name", "data-field": "peer_name" }, `Device name: ${d.name}`));
     box.append(el("p", { class: "dev-hint", "data-field": "name_note" },
       "This device name is unverified. Choose “Codes match” only if both screens show the same code."));
     if (d.changed) {
@@ -453,24 +481,48 @@ export function mount(root, ctx) {
         "A new request replaced the previous one. Check the code and device name again."));
     }
     const who = d.name || "this device";
+    const goals = el("div", { class: "dev-goals", role: "group", "aria-labelledby": "dev-goals-title" });
+    for (const [key, label, perms] of pairingChoices(d, (ctx.os ?? localOs()) !== "linux")) {
+      goals.append(btn("pair-goal", label, () => {
+        if (d.sent || d !== dlg) return;
+        d.goal = key;
+        d.perms = allPerms(perms);
+        d.make = key === "control" && d.initiator && !state?.me?.controller;
+        updateChoices(d);
+      }, { "data-preset": key }));
+    }
+    box.append(el("h4", { id: "dev-goals-title" }, "What should these computers share?"), goals);
+    d.summary = el("p", { id: "dev-pair-summary", role: "status" });
+    const customize = el("details", { "data-field": "customize" });
+    customize.append(el("summary", {}, "Customize permissions"));
     const fs = el("fieldset", {});
     fs.append(el("legend", {}, `Permissions for ${who}`));
-    for (const [k, label] of PERMS) {
-      fs.append(check(label(who), d.perms[k], (v) => { d.perms[k] = v; }, { "data-dperm": k }));
-    }
-    box.append(fs);
+    const edit = (key, value) => {
+      if (d.sent || d !== dlg) return;
+      if (key === "make_controller") d.make = value;
+      else d.perms[key] = value;
+      d.goal = "custom";
+      updateChoices(d);
+    };
     if (d.initiator) {
-      box.append(check("Use this computer as the controller", d.make, (v) => { d.make = v; }, { "data-dperm": "make_controller" }));
-      box.append(el("p", { class: "dev-hint", "data-field": "controller_note" },
-        "The controller can read the data it forwards, including keystrokes, clipboard contents, and files."));
+      fs.append(check("Enable “Control other devices” on this computer", d.make, v => edit("make_controller", v), { "data-dperm": "make_controller" }));
+      fs.append(el("p", { class: "dev-hint", "data-field": "controller_note" },
+        "The controller can read the data it forwards, including keystrokes, clipboard contents, and files." +
+        (state?.me?.controller ? " This setting is already on. Leaving this unchecked won’t turn it off." : "")));
     }
+    for (const [k, label, group] of PERMS) {
+      if (group) fs.append(el("h4", {}, group));
+      fs.append(check(label(who), d.perms[k], v => edit(k, v), { "data-dperm": k }));
+    }
+    customize.append(fs);
+    box.append(customize);
     // Rincian teknis di balik satu ringkasan: keputusan utama tetap kode + izin.
     const det = el("details", { "data-field": "fingerprint_box" });
     det.append(el("summary", {}, "Security details"));
     det.append(el("p", {}, "Device fingerprint:"), el("code", { "data-field": "fingerprint" }, d.fingerprint));
     det.append(el("p", { class: "dev-hint", "data-field": "stale_note" },
       "This dialog may stay open for up to 120 seconds after the other device declines. Choosing “Codes match” after a decline has no effect."));
-    box.append(det);
+    box.append(det, d.summary);
     d.box = box;
     d.acts = el("div", { class: "dev-actions" });
     d.error = el("p", { role: "alert", class: "dev-error", "data-pair-error": "" });
@@ -492,17 +544,20 @@ export function mount(root, ctx) {
       : rejectArgs(d.attempt);
     // Menolak adalah keputusan lokal: dialog selalu menutup, pengiriman best-effort.
     pendingAnswer = args;
+    pendingGoal = accept ? d.goal : "";
     if (accept) { d.error.textContent = ""; d.sent = args; renderActs(d); } else closeDialog();
     const ok = await run("pairing_confirm", args, accept ? "Waiting for the other device to confirm…" : "Pairing declined.");
     if (!ok && accept && !dead && dlg === d) {
       pendingAnswer = d.sent = null;
+      pendingGoal = "";
       renderActs(d);
       d.box.focus?.();
     }
   }
   function focusables(n, out = []) {
     for (const c of Array.from(n.children)) {
-      if (["BUTTON", "INPUT", "SUMMARY"].includes(c.tagName) && !c.hasAttribute("disabled")) out.push(c);
+      if (c.hidden || (n.tagName === "DETAILS" && !n.hasAttribute("open") && c.tagName !== "SUMMARY")) continue;
+      if (["BUTTON", "INPUT", "SUMMARY"].includes(c.tagName) && !c.disabled && !c.hasAttribute("disabled")) out.push(c);
       focusables(c, out);
     }
     return out;
@@ -533,8 +588,11 @@ export function mount(root, ctx) {
     if (ev.type === "pairing_prompt") {
       if (pendingAnswer?.attempt === ev.attempt) return;
       pendingAnswer = null;
+      pendingGoal = "";
       // Tolak permintaan lama sebelum menampilkan kode pengganti.
       const old = dlg;
+      if (old && old.attempt === ev.attempt && old.initiator === !!ev.initiator &&
+        old.fingerprint === ev.fingerprint && old.code === ev.code && old.name === ev.name) return;
       if (old?.holdTimer) { clearTimeout(old.holdTimer); old.holdTimer = null; }
       if (old && !old.sent && old.attempt !== ev.attempt) {
         try { Promise.resolve(ctx.ipc.invoke("pairing_confirm", rejectArgs(old.attempt))).catch(() => {}); } catch { /* best-effort */ }
@@ -544,10 +602,7 @@ export function mount(root, ctx) {
       dlg = {
         trigger: old ? old.trigger : trigger,
         focus: old ? old.focus : focusKey(),
-        attempt: ev.attempt, name: String(ev.name ?? ""), code: String(ev.code ?? ""),
-        fingerprint: String(ev.fingerprint ?? ""), initiator: !!ev.initiator,
-        perms: ev.initiator ? allPerms({}) : allPerms({ control: true }),
-        make: !!ev.initiator && state?.me?.controller === false,
+        ...pairingDecision(ev, state),
       };
       if (old && old.attempt !== ev.attempt) {
         dlg.changed = dlg.hold = true;
@@ -562,11 +617,88 @@ export function mount(root, ctx) {
       }
       renderDialog();
     } else if (ev.type === "pairing_result") {
-      if (pendingAnswer?.attempt === ev.attempt) pendingAnswer = null;
+      if ((dlg && dlg.attempt !== ev.attempt) || (pendingAnswer && pendingAnswer.attempt !== ev.attempt)) return;
+      const approved = pendingAnswer?.accept && pendingAnswer.attempt === ev.attempt;
+      if (approved && ev.ok && ev.peer) {
+        pendingPerms.delete(ev.peer);
+        followup = { id: ev.peer, goal: pendingGoal, perms: pendingAnswer.perms, make: pendingAnswer.make_controller };
+        adding = false;
+        renderNext();
+      }
+      pendingAnswer = null;
+      pendingGoal = "";
       if (dlg?.attempt === ev.attempt) closeDialog();
       if (ev.ok) say("Pairing succeeded");
       else sayError(ev.why === "expired" ? PAIR_EXPIRED : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`, { panel: "devices" });
     }
+  }
+
+  // PairingResult can precede the matching AppState. Never select another
+  // peer by name and never send test input or files on the user's behalf.
+  function renderNext() {
+    if (!followup) {
+      next.hidden = true;
+      next.replaceChildren();
+      return;
+    }
+    const { id, perms, goal, make } = followup;
+    const peer = state?.peers?.find(p => p.id === id);
+    const name = deviceLabel(state, id, "the paired computer");
+    const controls = el("div", { class: "dev-actions" });
+    const jump = (label, panel) => controls.append(btn(`next-${panel}`, label, () => ctx.show(panel)));
+    const finish = (label, action = "finish") => controls.append(btn(action, label, () => {
+      followup = null;
+      renderNext();
+      heading.focus?.();
+    }));
+    const wantsInput = make || goal === "control" || perms.control || perms.broadcast;
+    let message;
+    if (!peer || peer.pending_pair) message = "Waiting for this device to finish pairing.";
+    else if (!peer.online) {
+      message = `${name} is paired but not connected.`;
+      controls.append(btn("next-connect", "Review connection", () => showDevice(id)?.focus?.()));
+    } else if (!wantsInput) {
+      message = `Connected to ${name}.`;
+      if (perms.files_send || perms.files_receive || perms.clip_read || perms.clip_write) {
+        message += " Review the destination and permissions in Sharing.";
+        jump("Open Sharing", "transfer");
+      } else {
+        message += " No access granted.";
+        controls.append(btn("next-permissions", "Review permissions", () => showDevice(id)?.focus?.()));
+      }
+    } else if ((ctx.os ?? localOs()) === "macos" && ["accessibility", "listen_events", "post_events"]
+      .some(k => ["denied", "not_determined"].includes(state.os_permissions?.[k]))) {
+      message = "Check this Mac’s input permissions to use the mouse and keyboard.";
+      jump("Review permissions", "onboarding");
+    } else if (goal === "shared" && !state.settings?.shared_pointer) {
+      message = "Turn on “Share one pointer across devices” on both computers.";
+      jump("Open Settings", "settings");
+    } else if (goal !== "shared" && !make && perms.control) {
+      message = `To try controlling this computer, use the mouse and keyboard on ${name}. You can take back control from the tray.`;
+    } else {
+      const guidance = crossing(state, id);
+      const reason = goal === "shared"
+        ? (!peer.their_perms?.control || !peer.my_perms?.control ? "Allow control on both computers." :
+          !peer.caps?.includes("shared_pointer") || !state.pointer_on ? "Check shared pointer settings on both computers." : "")
+        : controlReason(state, peer);
+      if (reason || !guidance || followup.help) {
+        message = reason || `Check the display positions and the edge connecting this computer to ${name}.`;
+        jump("Arrange displays", "layout");
+        jump("Open Settings", "settings");
+      } else {
+        const chord = formatChord(state.settings?.chord, ctx.os ?? localOs());
+        message = `Return using the tray${chord ? ` or ${chord}` : ""}. ${guidance} Check that the pointer moves to ${name} and back.`;
+        finish("It worked", "trial-done");
+        controls.append(btn("next-help", "It didn’t work", () => {
+          followup.help = true;
+          renderNext();
+          next.querySelector("button")?.focus?.();
+        }));
+      }
+    }
+    finish("Finish later");
+    next.hidden = false;
+    next.replaceChildren(el("p", {}, message), controls);
   }
 
   // Kunci fokus = wadah terdekat (peer | kandidat | section | slot) + atribut aksi/izin/opsi.
@@ -626,7 +758,20 @@ export function mount(root, ctx) {
   }
   function missingPeer() {
     say("This device is no longer paired. Choose another device or pair it again.");
-    return peersEl.querySelector('[id="dev-h-peers"]');
+    return heading;
+  }
+  function showDevice(id, permission) {
+    const row = Array.from(peersEl.querySelectorAll("[data-peer]")).find(p => p.getAttribute("data-peer") === id);
+    if (!row) return missingPeer();
+    row.querySelector("details").setAttribute("open", "");
+    return permission ? row.querySelector(`[data-perm="${permission}"]`) : row.querySelector("summary");
+  }
+  function updateControl() {
+    for (const button of peersEl.querySelectorAll('[data-action="focus"]')) {
+      // Keep keyboard focus on this action until the engine reports a change.
+      if (ctx.pendingControl?.()) button.setAttribute("aria-disabled", "true");
+      else button.removeAttribute("aria-disabled");
+    }
   }
   let candSig = null;
   // Masih terpasang di panel (bukan simpul lama yang sudah diganti render).
@@ -657,52 +802,31 @@ export function mount(root, ctx) {
     }
     hint.hidden = state?.me?.controller !== false;
     hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
-    const f = state?.focus;
     const peers = state?.peers ?? [];
-    // Tanpa `pointer_on` (mode pointer bersama mati atau belum ada pemegang): tidak tampil.
-    const on = state?.pointer_on;
-    const here = on && on === state?.me?.id;
-    const enabled = state?.settings?.shared_pointer && (ctx.os ?? localOs()) !== "linux";
+    const session = sessionView(state, ctx.os);
+    const enabled = sharedPointerEnabled(state, ctx.os);
     const eligible = enabled && peers.some(p => p.online && !p.pending_pair && p.caps?.includes("shared_pointer") && p.my_perms?.control && p.their_perms?.control);
-    pointerNote.hidden = !on && !enabled;
-    if (!hint.hidden && on && eligible) hintText.textContent = HINT_CONTROLLER_SHARED;
-    const onText = !on ? (!enabled ? "" : eligible ? "Shared pointer enabled. Waiting for a pointer holder." : "Shared pointer enabled. Connect a compatible device and allow control in both directions.") : here ? "Pointer is on this computer"
-      : `Pointer is on ${deviceLabel(state, on, "another device")}`;
-    // Hanya saat berubah: render ulang lain tidak boleh mengumumkannya lagi.
-    if (pointerNote.textContent !== onText) pointerNote.textContent = onText;
-    back.replaceChildren(...(f && f.mode !== "local"
-      ? [btn("focus-local", on && !here ? "Bring pointer here" : "Return to this computer", () => run("focus_set", { target: { type: "local" } }))]
-      : []));
+    pointerNote.hidden = !enabled || session.kind !== "unknown";
+    if (!hint.hidden && enabled) hintText.textContent = HINT_CONTROLLER_SHARED;
+    pointerNote.textContent = pointerNote.hidden ? "" : eligible ? "Shared pointer enabled. Waiting for a pointer holder."
+      : "Shared pointer enabled. Connect a compatible device and allow control in both directions.";
     const open = new Set(Array.from(peersEl.querySelectorAll("[data-peer]"))
       .filter((row) => row.querySelector("details[open]")).map((row) => row.getAttribute("data-peer")));
-    const header = el("h3", { id: "dev-h-peers", class: "dev-list-heading", tabindex: "-1" }, "Paired devices");
     const pl = el("ul", { class: "dev-list" });
     const chord = formatChord(state?.settings?.chord, ctx.os ?? localOs());
-    pl.append(...peers.map((p) => peerRow(p, open.has(p.id), chord)));
-    const canControl = state?.me?.controller && peers.some(p => p.online);
-    const away = f && f.mode !== "local";
-    // Saat jauh, petunjuk ini duduk di samping tombol berlabel sama: jangan ulangi labelnya.
-    const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, away ? `Or press ${chord}.` : `Return to this computer: ${chord}.`);
-    if (chord && away) back.append(shortcut);
-    peersEl.replaceChildren(header, ...(chord && canControl && !away ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" },
-      state ? "No paired devices yet. Select Allow pairing on the other computer, then select Pair next to it under Nearby devices." : "Loading devices…"));
-    // Match reading and keyboard order to the primary task, without detaching
-    // controls on unrelated snapshots such as transfer progress.
-    const empty = !!state && !peers.length;
-    if (firstUse !== empty) {
-      firstUse = empty;
-      if (empty) {
-        grid.replaceChildren(candEl, peersEl);
-        content.replaceChildren(winEl, grid, permBanner, hint);
-      } else {
-        grid.replaceChildren(peersEl, candEl);
-        content.replaceChildren(permBanner, hint, winEl, grid);
-      }
-    }
+    pl.append(...peers.map((p) => peerRow(p, open.has(p.id), chord, session)));
+    const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, `Return to this computer: ${chord}.`);
+    const showHint = session.kind === "local" && chord && peers.some(p => !controlReason(state, p));
+    peersEl.replaceChildren(...(showHint ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" }, "Loading devices…"));
+    updateControl();
+    firstUse = !!state && !peers.length;
+    if (winOpen()) adding = true;
+    renderAdd();
     const cands = state?.candidates ?? [];
     // Daftar kandidat dibangun ulang hanya bila isinya berubah: snapshot lain (mis. progres
     // transfer) tidak boleh melepas pemilih alamat yang sedang terbuka.
-    const nextCandSig = JSON.stringify([cands, discovery.error ?? null, !!state, state?.me?.port ?? null]);
+    const needsNetwork = isMac && ["denied", "not_determined"].includes(osPerm?.local_network);
+    const nextCandSig = JSON.stringify([cands, discovery.error ?? null, !!state, state?.me?.port ?? null, needsNetwork]);
     if (nextCandSig !== candSig) {
       candSig = nextCandSig;
       const nearby = el("div", { class: "dev-list-heading" });
@@ -710,18 +834,30 @@ export function mount(root, ctx) {
         btn("connect-address", "Connect by address", () => ctx.show("connect", { manual: true })));
       const cl = el("ul", { class: "dev-list" });
       cl.append(...cands.map(candRow));
-      candEl.replaceChildren(nearby);
+      candEl.replaceChildren(nearby, el("p", { class: "dev-hint" },
+        "Select Allow pairing on the other computer, then select Pair next to its name here."));
       if (discovery.error) {
         candEl.append(el("p", { class: "dev-error", role: "alert" }, discovery.error),
           btn("lan-retry", "Try again", () => discovery.retry?.()));
       }
       if (cands.length) candEl.append(cl);
-      else if (!discovery.error) candEl.append(el("p", { class: "dev-empty" },
-        "No devices found yet. Open Tetituts on another computer on the same network."));
+      else {
+        if (!discovery.error) candEl.append(el("p", { class: "dev-empty" },
+          "No devices found yet. Open Tetituts on another computer on the same network."));
+        const actions = el("div", { class: "dev-actions" });
+        if (needsNetwork) actions.append(btn("network-permission", "Check Local Network access", () => ctx.show("onboarding")));
+        if (!discovery.error) actions.append(btn("lan-search", "Search again", () => {
+          discovery.retry?.();
+          if (!discovery.error) say("Looking for nearby computers…");
+        }));
+        actions.append(btn("network", "Network & Tailscale", () => ctx.show("connect")));
+        candEl.append(actions);
+      }
     }
     candEl.hidden = !state;
     winEl.hidden = !state;
     renderWindow();
+    renderNext();
     // Elemen terfokus yang masih terpasang tidak perlu (dan tidak boleh) difokus ulang.
     if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
   }
@@ -732,12 +868,11 @@ export function mount(root, ctx) {
   render();
 
   return {
-    showFilePermission(id) {
-      const row = Array.from(peersEl.querySelectorAll("[data-peer]")).find((p) => p.getAttribute("data-peer") === id);
-      if (!row) return missingPeer();
-      row.querySelector("details").setAttribute("open", "");
-      return row.querySelector('[data-perm="files_send"]');
-    },
+    updateControl,
+    showAddDevice,
+    showDevice: id => showDevice(id),
+    showFilePermission: id => showDevice(id, "files_send"),
+    showClipboardPermission: (id, direction) => showDevice(id, direction === "write" ? "clip_write" : "clip_read"),
     update(s) { if (dead) return; state = s ?? null; render(); },
     unmount() {
       dead = true;

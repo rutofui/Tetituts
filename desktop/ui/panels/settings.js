@@ -98,6 +98,8 @@ export function mount(root, ctx) {
   retry.hidden = true;
   device.append(listener, retry);
   line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
+  device.append(el("p", { class: "settings-hint" },
+    "Closing the window keeps Tetituts running. Reopen it or choose Quit from the menu bar or tray."));
 
   const control = group("Mouse and keyboard");
   line(control, "controller", "Control other devices", "checkbox", true);
@@ -129,6 +131,9 @@ export function mount(root, ctx) {
   dirBox.append(dirVal, pick);
   row(files, "receive_dir", "Destination folder", dirBox, false, "settings-receive_dir");
   line(files, "auto_accept_files", "Accept files automatically", "checkbox", true);
+  files.append(el("p", { class: "settings-hint", id: "accept-risk", "data-role": "accept-warning" },
+    "When enabled, paired devices with permission can save files here without asking you first."));
+  controls.auto_accept_files.setAttribute("aria-describedby", "accept-risk");
 
   const experiments = group("Experimental features");
   experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Save and restart the app to apply these changes."));
@@ -219,6 +224,14 @@ export function mount(root, ctx) {
       save.removeAttribute("aria-describedby");
     }
     dirtyNote.hidden = !dirty;
+    const general = doc.querySelector('[data-view="settings"]');
+    if (dirty) {
+      general?.setAttribute("data-draft", "");
+      general?.setAttribute("aria-label", "General, unsaved changes");
+    } else {
+      general?.removeAttribute("data-draft");
+      general?.removeAttribute("aria-label");
+    }
     showListener();
     const portChanged = touched.has("port") && !!latest && !same("port");
     portNote.hidden = !portChanged;

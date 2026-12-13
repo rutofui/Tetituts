@@ -7,7 +7,7 @@ report = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
 if report.get("mode") != "ui" or report.get("version") != 1 or report.get("console_errors") != []:
     sys.exit(f"Invalid UI report or console errors: {report.get('console_errors')}")
 
-panels = ["devices", "connect", "layout", "transfer", "broadcast", "onboarding", "settings"]
+panels = ["home", "devices", "connect", "layout", "transfer", "broadcast", "onboarding", "settings"]
 required = {f"{step}:{panel}" for step in ("mount", "nav") for panel in panels}
 required.update(f"event:event_{event}" for event in (
     "state", "pairing_result", "layout_preview", "transfer", "diagnosis", "notice",

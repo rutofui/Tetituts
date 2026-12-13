@@ -22,7 +22,7 @@
 .connect-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.6fr) minmax(240px, 1fr);
-  gap: 12px;
+  gap: 12px 28px;
   align-items: start;
 }
 .connect-col {
@@ -31,10 +31,8 @@
 }
 [data-panel="connect"] [data-section],
 [data-panel="connect"] [data-role="diagnosis"] {
-  padding: 12px 14px;
-  border: 1px solid var(--rim);
-  border-radius: 14px;
-  background: var(--card);
+  padding: 14px 0;
+  border-top: 1px solid var(--line);
 }
 [data-panel="connect"] h3 { margin: 0 0 6px; }
 [data-panel="connect"] p { margin: 4px 0 6px; overflow-wrap: anywhere; }

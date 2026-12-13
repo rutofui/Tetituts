@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const UI_DIR = path.resolve(here, "../ui");
 export const FIXTURES_DIR = path.resolve(here, "../../fixtures/ipc");
-export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
+export const PANELS = ["home", "devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
 
 export class Element {
   constructor(tag = "div", doc = null) {
@@ -81,10 +81,13 @@ export function createDocument(panels = PANELS) {
   const body = doc.appendChild(new Element("body", doc));
   const sidebar = body.appendChild(new Element("aside", doc));
   sidebar.setAttribute("data-sidebar", "");
-  for (const p of panels) {
+  const toolbar = body.appendChild(new Element("header", doc));
+  toolbar.setAttribute("data-toolbar", "");
+  const labels = { home: "Workspace", transfer: "Sharing", broadcast: "Broadcast", settings: "Settings" };
+  for (const p of panels.filter(p => Object.hasOwn(labels, p))) {
     const b = new Element("button", doc);
     b.setAttribute("data-nav", p);
-    b.textContent = p;
+    b.textContent = labels[p];
     sidebar.append(b);
   }
   for (const p of panels) {

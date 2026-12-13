@@ -490,7 +490,7 @@ test("drop tanpa tujuan jelas diminta memilih; unmount melepas drop dan event", 
 test("clipboard pause, status, and labels", async () => {
   const m = await open((s) => { s.clipboard = { paused: false, status: "receiving" }; });
   assert.match(txt(m.root.querySelector("[data-clip-status]")), /Preparing files\. You can still use your local clipboard/);
-  one(m.root, /^Pause sync$/).click();
+  one(m.root, /^Pause sharing$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_pause").map((c) => c.args), [{ on: true }]);
   const s2 = structuredClone(m.s);
@@ -500,7 +500,7 @@ test("clipboard pause, status, and labels", async () => {
   s2.clipboard = { paused: true, status: "idle" };
   m.panel.update(s2);
   assert.match(txt(m.root.querySelector("[data-clip-status]")), /paused/);
-  one(m.root, /^Resume sync$/).click();
+  one(m.root, /^Resume sharing$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_pause").at(-1).args, { on: false });
 });
@@ -557,7 +557,7 @@ test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_writ
 test("bukan pengendali: tombol kirim clipboard eksplisit tetap ada", async () => {
   const m = await open((s) => { s.me.controller = false; });
   assert.ok(buttons(m.root, /^Send to /).length > 0);
-  assert.equal(buttons(m.root, /Pause sync/).length, 1);
+  assert.equal(buttons(m.root, /Pause sharing/).length, 1);
 });
 
 // ---------------------------------------------------------------- Perbaikan 2 (review ulang 1: N-1..N-6)
@@ -1230,7 +1230,7 @@ test("transfer berakhir bisa disembunyikan satu per satu atau sekaligus", async 
   const clear = one(m.root, /^Clear history$/);
   assert.equal(clear.hidden, false);
   one(m.root.querySelector(`[data-transfer="${"c1".repeat(16)}"]`), /^Hide$/).click();
-  assert.deepEqual(shown(), ["c2".repeat(16), "c3".repeat(16)]);
+  assert.deepEqual(shown(), ["c3".repeat(16), "c2".repeat(16)], "transfer berjalan mendahului hasil sebelumnya");
   assert.equal(buttons(m.root.querySelector(`[data-transfer="${"c3".repeat(16)}"]`), /^Hide$/).length, 0, "transfer berjalan tidak bisa disembunyikan");
   clear.click();
   assert.deepEqual(shown(), ["c3".repeat(16)]);
@@ -1503,5 +1503,152 @@ test("konflik: aria-pressed menandai pilihan tiap nama dan pindah saat pilihan d
   input.dispatch("input");
   one(row("b.txt"), /^Rename$/).click();
   assert.deepEqual(pressed("b.txt"), { ...none, Rename: "true" });
+  m.panel.unmount();
+});
+
+test("clipboard scope distinguishes permissions from delivery, pairing and compatibility", async () => {
+  const { clipboardSummary } = await lib("sharing");
+  const { s } = derive();
+  const p = s.peers[0];
+  s.me.controller = false;
+  s.focus = { mode: "local" };
+  assert.equal(clipboardSummary(s), "Allowed to receive text · Office PC");
+  p.their_perms.clip_write = false;
+  assert.match(clipboardSummary(s), /No connected device has permission/);
+  p.their_perms.clip_write = true;
+  p.caps = ["clip_files"];
+  assert.match(clipboardSummary(s), /supports clipboard text/);
+  p.pending_pair = true;
+  assert.match(clipboardSummary(s), /No paired device is connected/);
+  p.pending_pair = false;
+  p.caps = ["clip_text", "clip_mesh"];
+  s.peers.push({ ...p, id: X });
+  assert.match(clipboardSummary(s), /Office PC · ID 33333333, Office PC · ID 44444444/);
+  s.clipboard.paused = true;
+  assert.match(clipboardSummary(s), /Sharing paused.*stay local/);
+  assert.doesNotMatch(clipboardSummary(s), /Office PC/);
+});
+
+test("idle clipboard identifies the local and remote fixes for both directions", async () => {
+  const routes = [];
+  const m = await open(s => {
+    s.clipboard.status = "idle";
+    s.peers[0].my_perms.clip_read = false;
+    s.peers[0].my_perms.clip_write = false;
+  }, {}, { show: (...args) => routes.push(args) });
+  const row = () => m.root.querySelector(`[data-clip-peer="${PC}"]`);
+  assert.match(txt(row()), /Allow Office PC to read this clipboard.*Allow Office PC to write to this clipboard/);
+  assert.doesNotMatch(txt(m.root.querySelector("[data-clip-status]")), /enabled|sent|delivered/i);
+  fkEl(m, `c|fix|read|${PC}`).click();
+  fkEl(m, `c|fix|write|${PC}`).click();
+  assert.deepEqual(routes, [
+    ["devices", { clipboardFor: PC, direction: "read" }],
+    ["devices", { clipboardFor: PC, direction: "write" }],
+  ]);
+  const peer = m.s.peers[0];
+  peer.my_perms.clip_read = peer.my_perms.clip_write = true;
+  peer.their_perms.clip_write = peer.their_perms.clip_read = false;
+  m.panel.update(m.s);
+  assert.match(txt(row()), /On Office PC, allow MacBook Ahmad to write.*On Office PC, allow MacBook Ahmad to read/);
+  assert.equal(row().querySelectorAll("button").length, 1);
+  peer.their_perms.clip_write = peer.their_perms.clip_read = true;
+  m.panel.update(m.s);
+  assert.match(txt(row()), /Send · Allowed.*Receive · Allowed.*may require an update/);
+  assert.equal(fkEl(m, `c|send|${PC}`).getAttribute("aria-disabled"), null);
+  peer.caps.push("clip_mesh");
+  m.panel.update(m.s);
+  assert.doesNotMatch(txt(row()), /may require an update/);
+  peer.pending_pair = true;
+  m.panel.update(m.s);
+  assert.match(txt(row()), /Finish pairing/);
+  fkEl(m, `c|send|${PC}`).click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "clipboard_send").length, 0);
+});
+
+test("Home and Sharing share one pause action and wait for an actual clipboard state", async () => {
+  let finish;
+  const requests = [];
+  const m = await open(s => { s.clipboard.status = "idle"; }, {
+    clipboard_pause: args => new Promise(resolve => { requests.push(args); finish = resolve; }),
+  });
+  const pending = m.panel.toggleClipboard();
+  fkEl(m, "c|pause").click();
+  fkEl(m, `c|send|${PC}`).click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "clipboard_send").length, 0);
+  assert.deepEqual(requests, [{ on: true }]);
+  finish();
+  await pending;
+  assert.match(fkEl(m, "c|pause").textContent, /^Pause sharing/);
+  m.panel.update(structuredClone(m.s));
+  fkEl(m, "c|pause").click();
+  fkEl(m, `c|send|${PC}`).click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "clipboard_send").length, 0);
+  assert.equal(requests.length, 1, "IPC acknowledgement should not enable a repeated request");
+  m.s.clipboard.paused = true;
+  m.panel.update(m.s);
+  assert.match(fkEl(m, "c|pause").textContent, /^Resume sharing/);
+  assert.match(txt(m.root.querySelector("[data-clip-status]")), /stay local/);
+  m.panel.unmount();
+  await m.panel.toggleClipboard();
+  assert.equal(requests.length, 1);
+});
+
+test("Home file picker opens once and preserves an existing draft until review or cancellation", async () => {
+  let picks = 0;
+  const m = await open(undefined, { pick_send_files: () => [`/example/sample-${++picks}.pdf`] });
+  const confirm = fkEl(m, "send|confirm");
+  fkEl(m, `z:${PC}|pick`).click();
+  await m.panel.showPicker();
+  await m.panel.showPicker();
+  assert.equal(picks, 1);
+  assert.equal(confirm.getAttribute("aria-disabled"), "true");
+  fkEl(m, `z:${PC}|pick`).click();
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /Office PC · Downloads.*sample-1.pdf/);
+  await m.panel.showPicker();
+  assert.equal(picks, 1);
+  fkEl(m, "send|cancel").click();
+  await m.drops[0](["/example/test.pdf"]);
+  assert.equal(confirm.getAttribute("aria-disabled"), "true");
+  fkEl(m, `z:${PC}|pick`).click();
+  confirm.click();
+  await tick();
+  await m.drops[0](["/example/next.pdf"]);
+  confirm.click();
+  assert.equal(confirm.getAttribute("aria-disabled"), "true");
+  assert.deepEqual(m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args),
+    [{ peer: PC, paths: ["/example/test.pdf"] }]);
+});
+
+test("replacing staged files or losing permissions requires a fresh recipient choice", async () => {
+  const m = await open();
+  await m.drops[0](["/example/old.pdf"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  await m.drops[0](["/example/replacement.pdf"]);
+  const confirm = fkEl(m, "send|confirm");
+  assert.equal(confirm.getAttribute("aria-disabled"), "true");
+  fkEl(m, `z:${PC}|pick`).click();
+  m.s.peers[0].their_perms.files_receive = false;
+  m.panel.update(m.s);
+  m.s.peers[0].their_perms.files_receive = true;
+  m.panel.update(m.s);
+  confirm.click();
+  assert.equal(confirm.getAttribute("aria-disabled"), "true");
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+});
+
+test("a files-only clipboard requires file permissions, not just clipboard permissions", async () => {
+  const m = await open(s => {
+    s.peers[0].caps = ["clip_files"];
+    s.peers[0].their_perms.files_receive = false;
+    s.clipboard.status = "idle";
+  });
+  const send = () => fkEl(m, `c|send|${PC}`);
+  assert.match(send().getAttribute("aria-label"), /Allow receiving files on Office PC/);
+  send().click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "clipboard_send").length, 0);
+  m.s.peers[0].their_perms.files_receive = true;
+  m.panel.update(m.s);
+  assert.equal(send().getAttribute("aria-disabled"), null);
+  assert.match(txt(m.root.querySelector("[data-clip-status]")), /supports clipboard text/);
   m.panel.unmount();
 });

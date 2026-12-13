@@ -1,8 +1,12 @@
 # Rencana implementasi UI dan UX Tetituts
 
-13 Desember 2026 · Usulan untuk desktop · Acuan kode `92f7291` · Belum diimplementasikan
+13 Desember 2026 · Acuan desain `92f7291` · Implementasi desktop di atas `d95dc03` · Menunggu uji pengguna dan perangkat
 
 [Mockup gabungan interaktif](mockup-ui-ux.html) · [Usulan UI di MacBook](sumber-macbook/README.md) · [Mockup asli](sumber-macbook/tetituts-mockup.html) · [Spesifikasi desain](DESAIN.md)
+
+**Status implementasi** — Build dari kode ini langsung memakai empat menu dan delapan panel, termasuk [Home](../../desktop/ui/panels/home.js). Peta membaca susunan yang sudah diterapkan. Editor menyimpan draf secara terpisah. [Status sesi](../../desktop/ui/lib/session.js) menentukan penerima input dan tindakan pemulihan. Izin saat pairing, tujuan kiriman, dan jeda clipboard memerlukan konfirmasi yang sesuai. Penyimpanan pengaturan tetap memakai `settings_rev` dan perubahan per kolom. Protokol serta format profil tetap sama.
+
+Lihat [hasil uji dan delapan tangkapan WebKit](VALIDASI.md#pemeriksaan-implementasi). Rencana, estimasi dan temuan versi acuan di bawah ini dipertahankan untuk penelusuran. Rilis ke perangkat pengguna masih menunggu pilot.
 
 **Rekomendasi saya** — Jadikan peta dan status sesi sebagai titik awal pekerjaan sehari-hari. Pertahankan empat menu global. Letakkan *Home* dan *Devices* bersebelahan di *Workspace* agar pengguna bisa berpindah dari gambaran meja ke koneksi dan izin tanpa mencari menu lain. Garis dan label menunjukkan penerima input. Memilih monitor hanya membuka rincian.
 
@@ -77,6 +81,8 @@ P1 dan P2 dapat berjalan bersamaan. Setelah P3, kerjakan P4 dan P6 paralel. Mula
 5. **Ubah tes bersama navigasi.** [Harness Node](../../desktop/ui-tests/harness.mjs), [uji mandiri Tauri](../../desktop/ui/selftest.js), [pemeriksa laporan](../../desktop/ui-tests/check-webview.py) dan [WebKit](../../desktop/ui-tests/webkit.swift) saat ini mengaitkan panel internal dengan tombol utama. Uji empat menu sekaligus akses ke tujuh fungsi lama melalui interaksi pengguna. Pertahankan pemeriksaan pemasangan, fokus, zoom, galat konsol dan pembongkaran panel di [CI](../../.github/workflows/ci.yml).
 
 ## Tahap peluncuran
+
+**Penyesuaian terhadap rencana awal** — Kode sekarang hanya memuat susunan baru. Untuk membandingkan kedua versi saat pilot, gunakan build acuan `d95dc03` dan build kandidat secara terpisah. Siapkan paket pemulihan yang kompatibel sebelum memperluas pilot. Tabel ini mendokumentasikan usulan peluncuran semula.
 
 | Tahap | Kandidat | Keputusan |
 |---|---|---|

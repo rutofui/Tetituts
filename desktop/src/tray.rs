@@ -18,19 +18,18 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Manager, Runtime};
 use tauri_plugin_global_shortcut::{GlobalShortcut, ShortcutState};
-use tetituts::engine::api::{AppState, Chord, EngineCommand, FocusMode};
-use tetituts::proto::FocusTarget;
+use tetituts::engine::api::{AppState, BroadcastModeView, Chord, EngineCommand, FocusMode};
+use tetituts::proto::{DeviceId, FocusTarget};
 
 pub const TRAY_ID: &str = "main";
 pub(crate) const MAIN_LABEL: &str = "main";
 
 const ID_SHOW: &str = "show";
-const ID_LOCAL: &str = "local";
-const ID_TAKEOVER: &str = "takeover";
+const ID_RECOVER: &str = "recover";
 const ID_PAIR: &str = "pair";
 const ID_PAUSE: &str = "pause";
 const ID_QUIT: &str = "quit";
-const LOCAL_LABEL: &str = "Return control here";
+const LOCAL_LABEL: &str = "Return to this computer";
 
 // ---------------------------------------------------------------- logika murni
 
@@ -87,42 +86,104 @@ pub fn tray_image(glyph: TrayGlyph) -> Image<'static> {
 pub struct TrayView {
     pub status: String,
     pub glyph: TrayGlyph,
-    pub can_return_local: bool,
-    pub local_label: &'static str,
-    pub can_take_over: bool,
+    recovery: Option<Recovery>,
     pub pairing_open: bool,
     pub pairing_enabled: bool,
     pub pause_checked: bool,
 }
 
-fn peer_name(state: &AppState, id: &tetituts::proto::DeviceId) -> String {
-    state
-        .peers
-        .iter()
-        .find(|p| &p.id == id)
-        .map_or_else(|| "another device".to_string(), |p| p.name.clone())
+// Match the shell's device label for duplicate names, including peers that
+// appear again in the controller roster. Extend the ID prefix on collisions.
+fn peer_name(state: &AppState, id: &DeviceId) -> String {
+    let devices = std::iter::once((&state.me.id, state.me.name.as_str()))
+        .chain(state.peers.iter().map(|p| (&p.id, p.name.as_str())))
+        .chain(state.roster.iter().map(|p| (&p.id, p.name.as_str())));
+    let Some((_, name)) = devices.clone().find(|(other, _)| *other == id) else {
+        return "another device".into();
+    };
+    fn display_name(s: &str) -> &str {
+        match s.trim() {
+            "" => "Unnamed device",
+            name => name,
+        }
+    }
+    let name = display_name(name);
+    let key = |s: &str| {
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let target = key(name);
+    let others = devices.filter(|(other, _)| *other != id);
+    if !others.clone().any(|(_, s)| key(display_name(s)) == target) {
+        return name.into();
+    }
+    let mut len = 4;
+    while len < id.len() && others.clone().any(|(other, _)| other[..len] == id[..len]) {
+        len += 2;
+    }
+    format!(
+        "{name} · ID {}",
+        tetituts::layout_doc::hexid::encode(&id[..len])
+    )
+}
+
+fn offline(state: &AppState, id: &DeviceId) -> bool {
+    state.peers.iter().any(|p| p.id == *id && !p.online)
 }
 
 pub fn status_text(state: &AppState) -> String {
     if let Some(by) = &state.controlled_by {
-        return format!("Controlled by {}", peer_name(state, &by.peer));
+        let prefix = if by.broadcast {
+            "Receiving a broadcast from"
+        } else {
+            "Controlled by"
+        };
+        return format!("{prefix} {}", peer_name(state, &by.peer));
     }
-    // Pointer bersama: pengikut tidak "mengendalikan" pemegang; semua perangkat
-    // menyebut hal yang sama, yaitu di layar mana pointer berada.
     if let Some(holder) = &state.pointer_on {
         return if *holder == state.me.id {
             "Pointer is on this computer".to_string()
+        } else if offline(state, holder) {
+            "Pointer location unknown".into()
         } else {
             format!("Pointer is on {}", peer_name(state, holder))
         };
     }
-    match (state.focus.mode, &state.focus.peer) {
-        (FocusMode::Remote, Some(p)) => return format!("Controlling {}", peer_name(state, p)),
-        (FocusMode::Broadcast, _) => {
-            let n = state.focus.members.as_ref().map_or(0, Vec::len);
-            return format!("Controlling {n} devices");
+    match state.focus.mode {
+        FocusMode::Remote => {
+            return match state.focus.peer {
+                Some(id) if !offline(state, &id) => {
+                    format!("Controlling {}", peer_name(state, &id))
+                }
+                _ => "Control destination unavailable".into(),
+            }
         }
-        _ => {}
+        FocusMode::Broadcast => {
+            let n = state
+                .focus
+                .members
+                .iter()
+                .flatten()
+                .filter(|m| !offline(state, &m.peer) && !state.focus.evicted.contains(&m.peer))
+                .count();
+            let input = match state.focus.broadcast_mode {
+                Some(BroadcastModeView::Keyboard) => " · Keyboard",
+                Some(BroadcastModeView::Pointer) => " · Mouse",
+                Some(BroadcastModeView::Both) => " · Mouse & keyboard",
+                None => "",
+            };
+            return match n {
+                0 => format!("Starting Broadcast{input}"),
+                1 => format!("Broadcasting to 1 device{input}"),
+                _ => format!("Broadcasting to {n} devices{input}"),
+            };
+        }
+        FocusMode::Local if state.settings.shared_pointer && !cfg!(target_os = "linux") => {
+            return "Pointer location unknown".into()
+        }
+        FocusMode::Local => {}
     }
     match state.peers.iter().filter(|p| p.online).count() {
         0 => "Not connected".to_string(),
@@ -131,13 +192,45 @@ pub fn status_text(state: &AppState) -> String {
     }
 }
 
-/// Label butir "kembali ke sini": saat mengikuti pemegang pointer bersama,
-/// perintah yang sama (`Focus(Local)`) berarti memindahkan pointer ke sini.
-pub fn local_label(state: &AppState) -> &'static str {
-    if state.pointer_on.is_some_and(|h| h != state.me.id) {
-        "Bring pointer here"
-    } else {
-        LOCAL_LABEL
+// One menu item. Its label and command must describe the same operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recovery {
+    TakeBack,
+    BringPointer,
+    ReturnLocal,
+    StopBroadcast,
+}
+
+impl Recovery {
+    fn label(self) -> &'static str {
+        match self {
+            Self::TakeBack => "Take back control",
+            Self::BringPointer => "Bring pointer here",
+            Self::ReturnLocal => LOCAL_LABEL,
+            Self::StopBroadcast => "Stop Broadcast",
+        }
+    }
+
+    fn command(self) -> EngineCommand {
+        match self {
+            Self::TakeBack => EngineCommand::TakeOver,
+            Self::BringPointer | Self::ReturnLocal => EngineCommand::Focus(FocusTarget::Local),
+            Self::StopBroadcast => EngineCommand::BroadcastStop,
+        }
+    }
+}
+
+fn recovery(state: &AppState) -> Option<Recovery> {
+    if state.controlled_by.is_some() {
+        return Some(Recovery::TakeBack);
+    }
+    if let Some(holder) = state.pointer_on {
+        return (holder != state.me.id).then_some(Recovery::BringPointer);
+    }
+    match state.focus.mode {
+        FocusMode::Remote => Some(Recovery::ReturnLocal),
+        FocusMode::Broadcast => Some(Recovery::StopBroadcast),
+        FocusMode::Local => None,
     }
 }
 
@@ -154,9 +247,7 @@ pub fn view(state: &AppState) -> TrayView {
     TrayView {
         status: status_text(state),
         glyph: glyph(state),
-        can_return_local: state.focus.mode != FocusMode::Local,
-        local_label: local_label(state),
-        can_take_over: state.controlled_by.is_some(),
+        recovery: recovery(state),
         pairing_open,
         pairing_enabled: !pairing_open && state.me.listening,
         pause_checked: state.clipboard.paused,
@@ -209,8 +300,7 @@ pub struct AppSyncState {
 
 struct TrayCtl<R: Runtime> {
     status: MenuItem<R>,
-    local: MenuItem<R>,
-    takeover: MenuItem<R>,
+    recover: MenuItem<R>,
     pair: MenuItem<R>,
     pause: CheckMenuItem<R>,
     last: Mutex<Option<TrayView>>,
@@ -220,8 +310,7 @@ struct TrayCtl<R: Runtime> {
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
     let show = MenuItem::with_id(app, ID_SHOW, "Open Tetituts", true, None::<&str>)?;
-    let local = MenuItem::with_id(app, ID_LOCAL, LOCAL_LABEL, false, None::<&str>)?;
-    let takeover = MenuItem::with_id(app, ID_TAKEOVER, "Take control", false, None::<&str>)?;
+    let recover = MenuItem::with_id(app, ID_RECOVER, LOCAL_LABEL, false, None::<&str>)?;
     let pair = MenuItem::with_id(app, ID_PAIR, pair_label(false), true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
     let sharing = app.try_state::<Rt>().is_some_and(|rt| rt.sharing);
@@ -240,8 +329,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             &status,
             &PredefinedMenuItem::separator(app)?,
             &show,
-            &local,
-            &takeover,
+            &recover,
             &pair,
             &pause,
             &PredefinedMenuItem::separator(app)?,
@@ -275,8 +363,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     }
     app.manage(TrayCtl {
         status,
-        local,
-        takeover,
+        recover,
         pair,
         pause,
         last: Mutex::new(None),
@@ -323,9 +410,15 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
             }
         };
         log("status", ctl.status.set_text(&v.status));
-        log("return control", ctl.local.set_text(v.local_label));
-        log("return control", ctl.local.set_enabled(v.can_return_local));
-        log("take control", ctl.takeover.set_enabled(v.can_take_over));
+        log(
+            "recovery action",
+            ctl.recover
+                .set_text(v.recovery.map_or(LOCAL_LABEL, Recovery::label)),
+        );
+        log(
+            "recovery action",
+            ctl.recover.set_enabled(v.recovery.is_some()),
+        );
         log("pairing", ctl.pair.set_text(pair_label(v.pairing_open)));
         log("pairing", ctl.pair.set_enabled(v.pairing_enabled));
         log("pause", ctl.pause.set_checked(v.pause_checked));
@@ -432,7 +525,7 @@ fn shortcut_failed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     if reg.attempts == 1 && reg.desired.is_some() {
         drop(reg);
         if let Some(rt) = app.try_state::<Rt>() {
-            rt.notice("shortcut_failed", "The return shortcut is unavailable. Choose Take control in the Tetituts tray menu.");
+            rt.notice("shortcut_failed", "The return shortcut is unavailable. Choose Take back control in the Tetituts tray menu.");
         }
     }
 }
@@ -613,12 +706,15 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
     }
     match id {
         ID_SHOW => {}
-        ID_LOCAL => engine(
-            app,
-            "return control here",
-            EngineCommand::Focus(FocusTarget::Local),
-        ),
-        ID_TAKEOVER => take_over(app),
+        ID_RECOVER => {
+            if let Some(action) = app
+                .try_state::<Rt>()
+                .and_then(|rt| rt.state())
+                .and_then(|state| recovery(&state))
+            {
+                engine(app, action.label(), action.command());
+            }
+        }
         ID_PAIR => engine(app, "open pairing", EngineCommand::OpenPairing),
         ID_PAUSE => toggle_pause(app),
         ID_QUIT => app.exit(0),
@@ -668,7 +764,7 @@ mod tests {
             menu_shows_main(ID_PAIR),
             "hitung mundur pemasangan harus terlihat"
         );
-        for id in [ID_LOCAL, ID_TAKEOVER, ID_PAUSE, ID_QUIT] {
+        for id in [ID_RECOVER, ID_PAUSE, ID_QUIT] {
             assert!(!menu_shows_main(id), "{id}");
         }
     }
@@ -708,10 +804,14 @@ mod tests {
         s.controlled_by = None;
         s.focus.mode = FocusMode::Remote;
         s.focus.peer = Some(peer_id(&s, "Office PC"));
+        assert_eq!(status_text(&s), "Control destination unavailable");
+        for p in &mut s.peers {
+            p.online = true;
+        }
         assert_eq!(status_text(&s), "Controlling Office PC");
         s.focus.mode = FocusMode::Broadcast;
         s.focus.members = Some(Vec::new());
-        assert_eq!(status_text(&s), "Controlling 0 devices");
+        assert_eq!(status_text(&s), "Starting Broadcast");
     }
 
     /// Pointer bersama: pemegang dan pengikut menyebut layar yang sama; pengikut
@@ -719,13 +819,12 @@ mod tests {
     #[test]
     fn shared_pointer_status_and_return_label() {
         let mut s = fixture();
-        assert_eq!(local_label(&s), "Return control here");
+        assert_eq!(recovery(&s), None);
         // Pemegang: fokus lokal, tidak ada yang perlu dikembalikan.
         s.pointer_on = Some(s.me.id);
         assert_eq!(status_text(&s), "Pointer is on this computer");
         let v = view(&s);
-        assert!(!v.can_return_local && !v.can_take_over);
-        assert_eq!(v.local_label, "Return control here");
+        assert_eq!(v.recovery, None);
         assert_eq!(v.glyph, TrayGlyph::Connected);
         // Pengikut: fokus = pemegang.
         let pc = peer_id(&s, "Office PC");
@@ -734,8 +833,8 @@ mod tests {
         s.focus.peer = Some(pc);
         assert_eq!(status_text(&s), "Pointer is on Office PC");
         let v = view(&s);
-        assert!(v.can_return_local && !v.can_take_over);
-        assert_eq!(v.local_label, "Bring pointer here");
+        assert_eq!(v.recovery, Some(Recovery::BringPointer));
+        assert_eq!(v.recovery.unwrap().label(), "Bring pointer here");
         // Lease klasik yang masuk tetap disebut apa adanya.
         s.controlled_by = Some(ControlledBy {
             peer: peer_id(&s, "Mac Mini"),
@@ -745,10 +844,84 @@ mod tests {
     }
 
     #[test]
+    fn only_one_recovery_matches_the_session_and_its_command() {
+        let mut state = fixture();
+        let pc = peer_id(&state, "Office PC");
+        let local_status = status_text(&state);
+        state.settings.shared_pointer = true;
+        if cfg!(target_os = "linux") {
+            assert_eq!(status_text(&state), local_status);
+        } else {
+            assert_eq!(status_text(&state), "Pointer location unknown");
+        }
+        assert_eq!(recovery(&state), None);
+        state.focus = tetituts::engine::api::FocusState::remote(pc);
+        let action = recovery(&state).unwrap();
+        assert_eq!(action.label(), "Return to this computer");
+        assert!(matches!(
+            action.command(),
+            EngineCommand::Focus(FocusTarget::Local)
+        ));
+        state.pointer_on = Some(pc);
+        let action = recovery(&state).unwrap();
+        assert_eq!(action.label(), "Bring pointer here");
+        assert!(matches!(
+            action.command(),
+            EngineCommand::Focus(FocusTarget::Local)
+        ));
+        state.controlled_by = Some(ControlledBy {
+            peer: pc,
+            broadcast: true,
+        });
+        let v = view(&state);
+        assert_eq!(v.status, "Receiving a broadcast from Office PC");
+        let action = v.recovery.unwrap();
+        assert_eq!(action.label(), "Take back control");
+        assert!(matches!(action.command(), EngineCommand::TakeOver));
+    }
+
+    #[test]
+    fn broadcast_menu_counts_active_devices_and_can_stop_during_startup() {
+        let mut state: AppState =
+            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        state.controlled_by = None;
+        state.focus.broadcast_mode = Some(BroadcastModeView::Keyboard);
+        for p in &mut state.peers {
+            p.online = true;
+        }
+        assert_eq!(status_text(&state), "Broadcasting to 2 devices · Keyboard");
+        let mac = peer_id(&state, "Mac Mini");
+        state.focus.evicted.push(mac);
+        let partial = view(&state);
+        assert_eq!(partial.status, "Broadcasting to 1 device · Keyboard");
+        assert_eq!(partial.recovery, Some(Recovery::StopBroadcast));
+        state.focus.members = Some(Vec::new());
+        let starting = view(&state);
+        assert_eq!(starting.status, "Starting Broadcast · Keyboard");
+        let action = starting.recovery.unwrap();
+        assert_eq!(action.label(), "Stop Broadcast");
+        assert!(matches!(action.command(), EngineCommand::BroadcastStop));
+    }
+
+    #[test]
+    fn tray_matches_duplicate_device_names_and_extends_ambiguous_id_prefixes() {
+        let mut state = fixture();
+        let pc = peer_id(&state, "Office PC");
+        state.focus = tetituts::engine::api::FocusState::remote(pc);
+        state.me.name = " OFFICE   pc ".into();
+        assert_eq!(status_text(&state), "Controlling Office PC · ID 33333333");
+        state.me.id[..4].copy_from_slice(&pc[..4]);
+        assert_eq!(
+            status_text(&state),
+            "Controlling Office PC · ID 333333333333"
+        );
+    }
+
+    #[test]
     fn view_flags_follow_state() {
         let mut s = fixture();
         let v = view(&s);
-        assert!(!v.can_return_local && !v.can_take_over);
+        assert_eq!(v.recovery, None);
         assert!(v.pairing_enabled && !v.pairing_open && !v.pause_checked);
 
         s.controlled_by = Some(ControlledBy {
@@ -756,12 +929,12 @@ mod tests {
             broadcast: false,
         });
         let v = view(&s);
-        assert!(v.can_take_over && !v.can_return_local);
+        assert_eq!(v.recovery, Some(Recovery::TakeBack));
 
         s.controlled_by = None;
         s.focus.mode = FocusMode::Remote;
         let v = view(&s);
-        assert!(v.can_return_local && !v.can_take_over);
+        assert_eq!(v.recovery, Some(Recovery::ReturnLocal));
 
         s.focus = tetituts::engine::api::FocusState::local();
         s.pairing.open_until = Some(1);

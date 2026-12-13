@@ -258,15 +258,94 @@ test("konflik tak dikenal tetap ditampilkan generik; aksesibilitas dasar", async
   m.panel.unmount();
 });
 
-test("label Pengendali dan Offline pada kartu", async () => {
+test("controller role is in details, separate from map receivers and offline status", async () => {
   const r = twoDevs();
   const st = clone(readRawFixtures().state);
-  st.me.controller = true; st.controlled_by = null; delete st.layout;
+  st.me.controller = true; st.controlled_by = null; st.focus = { mode: "local" }; delete st.layout;
   st.peers = [{ ...clone(st.peers[0]), id: "b".repeat(64), name: "PC B", online: false }];
   const m = await boot({ reply: r, state: st });
   const badges = (dev) => card(m.root, dev, dev === "self" ? "a" : "b").querySelectorAll("[data-badge]").map((b) => b.textContent);
-  assert.deepEqual(badges("self"), ["Controller"]);
+  assert.deepEqual(badges("self"), ["In use"]);
+  assert.match(m.root.querySelector('[data-device-row="self"]').querySelector('[data-badge="pengendali"]').textContent, /Controller/);
   assert.deepEqual(badges("b".repeat(64)), ["Offline"]);
+  m.panel.unmount();
+});
+
+test("receiver follows session updates without moving selection or replacing the map for transfers", async () => {
+  const st = readRawFixtures().state;
+  delete st.layout;
+  st.peers[0].id = B;
+  st.controlled_by = null;
+  st.focus = { mode: "remote", peer: B };
+  const reply = twoDevs();
+  reply.doc.devices[1].monitors.push({ id: "b2", x: 100, y: 0, w: 100, h: 100 });
+  const m = await boot({ reply, state: st });
+  const local = card(m.root, "self", "a");
+  const remote = card(m.root, B, "b");
+  const receiving = () => m.root.querySelectorAll("[data-receiving]").map(c => c.getAttribute("data-monitor"));
+  local.click();
+  assert.equal(local.getAttribute("aria-pressed"), "true");
+  assert.deepEqual(receiving(), ["b", "b2"]);
+  assert.match(remote.getAttribute("aria-label"), /Receiving input/);
+  assert.doesNotMatch(local.getAttribute("aria-label"), /Receiving input/);
+  const route = m.root.querySelector("[data-route]");
+  m.panel.update({ ...st, transfers: [] });
+  assert.equal(m.root.querySelector("[data-route]"), route, "transfer progress must not trigger a layout redraw");
+  m.panel.update({ ...st, controlled_by: { peer: B, broadcast: false } });
+  assert.deepEqual(receiving(), ["a"]);
+  assert.match(local.getAttribute("aria-label"), /This computer.*Receiving input/);
+  m.panel.update({ ...st, focus: { mode: "broadcast", members: [{ peer: B, monitor: 0 }], broadcast_mode: "keyboard" } });
+  assert.deepEqual(receiving(), ["b", "b2"]);
+  assert.equal(remote.querySelector('[data-badge="receiver"]').textContent, "Keyboard");
+  assert.equal(local.getAttribute("aria-pressed"), "true");
+  m.panel.update({ ...st, pointer_on: B });
+  assert.equal(remote.querySelector('[data-badge="receiver"]').textContent, "Pointer here");
+  m.ctx.os = "macos";
+  m.panel.update({ ...st, settings: { shared_pointer: true }, focus: { mode: "local" } });
+  assert.deepEqual(receiving(), []);
+  assert.equal(remote, card(m.root, B, "b"));
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "focus_set" || c.cmd === "layout_preview"));
+  m.panel.unmount();
+});
+
+test("move buttons adjust one selected group by 1, 10 or 100 px without saving or transferring control", async () => {
+  const reply = twoDevs();
+  reply.doc.devices[1].monitors.push({ id: "b2", x: 100, y: 0, w: 100, h: 100 });
+  const m = await boot({ reply });
+  const group = m.root.querySelector("[data-move-device]");
+  const step = m.root.querySelector("[data-move-step]");
+  const first = card(m.root, B, "b");
+  const second = card(m.root, B, "b2");
+  const move = dir => button(m.root, "move-" + dir).click();
+  move("down");
+  assert.equal(first.getAttribute("data-y"), "0");
+  assert.equal(m.panel.showDevice(B), first);
+  assert.equal(group.value, B);
+  assert.equal(second.getAttribute("aria-pressed"), "true");
+  move("left");
+  assert.match(statusText(m.root), /overlap/);
+  assert.equal(first.getAttribute("data-x"), "100");
+  move("right");
+  assert.equal(first.getAttribute("data-x"), "110");
+  assert.equal(second.getAttribute("data-x"), "210");
+  step.value = "1";
+  move("up");
+  assert.equal(first.getAttribute("data-y"), "-1");
+  step.value = "100";
+  move("down");
+  assert.equal(second.getAttribute("data-y"), "99");
+  group.value = "self";
+  group.dispatch("change");
+  assert.equal(first.getAttribute("aria-pressed"), "false");
+  move("left");
+  assert.equal(card(m.root, "self", "a").getAttribute("data-x"), "-100");
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 1);
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "focus_set" || c.cmd === "layout_apply"));
+  button(m.root, "cancel").click();
+  assert.equal(first.getAttribute("data-x"), "100");
+  assert.equal(second.getAttribute("data-y"), "0");
+  assert.equal(m.panel.showDevice("missing"), null);
   m.panel.unmount();
 });
 

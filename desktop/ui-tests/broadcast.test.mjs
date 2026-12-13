@@ -20,6 +20,7 @@ function idleRaw() {
   const raw = structuredClone(readRawFixtures());
   const st = raw.state;
   st.focus = { mode: "local" };
+  st.controlled_by = null;
   st.peers[0].their_perms.control = true;
   st.peers[0].their_perms.broadcast = true;
   const c = structuredClone(st.peers[0]);
@@ -49,7 +50,8 @@ test("render dari fixture: anggota, monitor, mode, tombol", async () => {
   assert.ok(text(m.root).includes("Office PC"));
   assert.ok(text(m.root).includes("Mac Mini"));
   assert.equal(row(m.root, A).querySelector("select").children.length, 2);
-  assert.equal(m.root.querySelectorAll("select").length, 3); // 2 monitor + mode
+  assert.equal(m.root.querySelectorAll("select").length, 2); // 1 perangkat aktif + mode
+  assert.equal(row(m.root, B).querySelector("select"), null); // monitor luring tidak ditebak
   assert.ok(btn(m.root, "start") && btn(m.root, "stop"));
   assert.equal(btn(m.root, "start").textContent, "Start broadcast");
 });
@@ -144,7 +146,8 @@ test("fixture asli (focus broadcast): anggota terdaftar tampil aktif", async () 
   const m = await mountPanel("broadcast");
   const state = structuredClone(m.raw.state);
   m.panel.update(state);
-  assert.ok(text(m.root).includes("Broadcasting to 2 devices"));
+  assert.ok(text(m.root).includes("Broadcasting to 1 device")); // fixture masih memuat B yang sudah luring
+  assert.equal(row(m.root, B).querySelector("input").checked, false);
   assert.equal(row(m.root, A).getAttribute("data-status"), "unavailable"); // fixture asli: izin tujuan tidak diberikan
   assert.equal(row(m.root, B).getAttribute("data-status"), "unavailable"); // offline
   assert.equal(row(m.root, A).querySelector("input").checked, true);
@@ -530,4 +533,84 @@ test("pemberitahuan shell monitor hilang ditarik saat pilihan diperbaiki", async
   sel.value = "0";
   sel.dispatch("change", { target: sel });
   assert.deepEqual(dismissed, [id]);
+});
+
+test("review names each monitor and input, and only confirmed receivers count after start", async () => {
+  const { m, raw } = await idle({ ok: true });
+  pick(m, A); pick(m, C);
+  const mode = fk(m, "mode");
+  mode.value = "keyboard";
+  mode.dispatch("change");
+  const monitor = fk(m, `b:${A}|monitor`);
+  monitor.value = "1";
+  monitor.dispatch("change");
+  const review = () => text(m.root.querySelector("[data-broadcast-review]"));
+  assert.match(review(), /Office PC · Monitor 2.*Laptop Tamu · Monitor 1/);
+  assert.equal(btn(m.root, "start").textContent, "Start keyboard broadcast to 2 devices");
+  btn(m.root, "start").click();
+  await tick();
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 1);
+  assert.match(text(m.root), /Waiting for the devices/);
+  assert.doesNotMatch(text(m.root), /Broadcasting to/);
+  const next = setActive(structuredClone(raw.state), [{ peer: A, monitor: 1 }, { peer: C, monitor: 0 }]);
+  next.focus.evicted = [C];
+  next.focus.broadcast_mode = "keyboard";
+  m.panel.update(next);
+  assert.match(text(m.root), /Broadcasting to 1 device · Keyboard · 2 requested/);
+  assert.match(review(), /Office PC · Monitor 2/);
+  assert.doesNotMatch(review(), /Laptop Tamu/);
+  assert.equal(row(m.root, C).getAttribute("data-status"), "removed");
+  m.panel.update(raw.state);
+  assert.match(text(m.root), /Broadcast ended/);
+  assert.ok(isOff(btn(m.root, "start")));
+  assert.equal(fk(m, `b:${A}|pick`).checked, false);
+  m.panel.unmount();
+});
+
+test("the shell owns Stop Broadcast and receives keyboard focus after starting", async () => {
+  await withFocus(async () => {
+    const { m, raw } = await idle({ ok: true });
+    const globalStop = m.doc.createElement("button");
+    globalStop.setAttribute("data-session-return", "");
+    m.doc.querySelector("[data-sidebar]").append(globalStop);
+    pick(m, A);
+    btn(m.root, "start").focus();
+    btn(m.root, "start").click();
+    await tick();
+    m.panel.update(setActive(structuredClone(raw.state), []));
+    assert.match(text(m.root), /Starting Broadcast/);
+    assert.doesNotMatch(text(m.root), /Broadcasting to 0/);
+    assert.equal(btn(m.root, "stop"), undefined);
+    assert.equal(m.doc.activeElement, globalStop);
+    m.panel.unmount();
+  });
+});
+
+test("a changed selection, pending pairing or incoming control cannot activate a stale broadcast", async () => {
+  const { m, raw } = await idle();
+  pick(m, A);
+  const stale = btn(m.root, "start");
+  pick(m, C);
+  stale.click();
+  const held = structuredClone(raw.state);
+  held.peers[0].pending_pair = true;
+  m.panel.update(held);
+  assert.match(text(m.root), /Finish pairing/);
+  btn(m.root, "start").click();
+  m.panel.update({ ...raw.state, controlled_by: { peer: A } });
+  assert.match(text(m.root), /Take back control before starting/);
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+});
+
+test("an ID-only Broadcast snapshot can name its recipient without claiming a monitor", async () => {
+  const { m, raw } = await idle();
+  m.panel.update(setActive(raw.state, [A]));
+  assert.equal(row(m.root, A).querySelector("input").checked, true);
+  assert.equal(row(m.root, A).querySelector("select"), null);
+  const review = text(m.root.querySelector("[data-broadcast-review]"));
+  assert.match(review, /Office PC/);
+  assert.doesNotMatch(review, /Monitor/);
+  m.panel.unmount();
 });

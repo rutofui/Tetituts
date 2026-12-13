@@ -2,10 +2,12 @@ import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
 import { availableBackends, localOs } from "./lib/support.js";
 
-import { mountNavigation } from "./lib/navigation.js";
+import { controlRequests } from "./lib/control.js";
+import { mountNavigation, parentMenu } from "./lib/navigation.js";
 import { deviceLabel } from "./lib/device-label.js";
 
-export const PANELS = ["devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
+export { MENUS } from "./lib/navigation.js";
+export const PANELS = ["home", "devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
 
 export async function start(doc = globalThis.document) {
   const drops = new Set();
@@ -15,7 +17,21 @@ export async function start(doc = globalThis.document) {
   const main = doc.querySelector("main");
   const local = doc.querySelector("[data-local]");
   const localName = doc.querySelector("[data-local-name]");
-  const onboardingNav = doc.querySelector('[data-nav="onboarding"]');
+  let currentPanel;
+  const history = [];
+  let updateVersion, permissionsNeeded = false;
+  function settingsAttention() {
+    const labels = [];
+    if (permissionsNeeded) labels.push("system permissions need attention");
+    if (updateVersion) labels.push(`version ${updateVersion} available`);
+    if (labels.length) {
+      settingsNav?.setAttribute("data-attention", "true");
+      settingsNav?.setAttribute("aria-label", `Settings, ${labels.join(", ")}`);
+    } else {
+      settingsNav?.removeAttribute("data-attention");
+      settingsNav?.removeAttribute("aria-label");
+    }
+  }
 
   const transferNav = doc.querySelector('[data-nav="transfer"]');
   const settingsNav = doc.querySelector('[data-nav="settings"]');
@@ -64,6 +80,24 @@ export async function start(doc = globalThis.document) {
     } },
     state,
     show(name, opts) { return show(name, true, opts); },
+    back() {
+      const previous = history.at(-1);
+      if (!previous || !show(previous.name, false, { back: true })) return;
+      if (main) main.scrollTop = previous.scroll;
+      const section = sections[previous.name];
+      section.setAttribute("tabindex", "-1");
+      const target = previous.key
+        ? Array.from(section.querySelectorAll("[data-fk]")).find(el => el.getAttribute("data-fk") === previous.key)
+        : previous.element;
+      if (target && doc.contains(target) && !target.closest?.("[hidden]") && !target.disabled) target.focus?.({ preventScroll: true });
+      if (!target || doc.activeElement !== target) section.focus?.({ preventScroll: true });
+    },
+    chooseFiles() {
+      if (show("transfer", true)) mounted.transfer?.showPicker();
+    },
+    toggleClipboard() { return mounted.transfer?.toggleClipboard(); },
+    clipboardPending() { return !!mounted.transfer?.clipboardPending(); },
+    refreshClipboard() { mounted.home?.refreshClipboard(); },
     on_file_drop(fn) {
       drops.add(fn);
       return () => drops.delete(fn);
@@ -73,13 +107,8 @@ export async function start(doc = globalThis.document) {
       if (id && id === noticeSeq) clearNotice();
     },
     update_available(version) {
-      if (version) {
-        settingsNav?.setAttribute("data-attention", "true");
-        settingsNav?.setAttribute("aria-label", `Settings, version ${version} available`);
-      } else {
-        settingsNav?.removeAttribute("data-attention");
-        settingsNav?.removeAttribute("aria-label");
-      }
+      updateVersion = version;
+      settingsAttention();
       navigation.sync();
     },
     notify(text, opts) {
@@ -120,8 +149,16 @@ export async function start(doc = globalThis.document) {
     },
   };
 
-  const navigation = mountNavigation(doc, show, ctx);
   const mounted = {};
+  const requests = controlRequests(ctx, () => {
+    navigation.updateSession();
+    mounted.home?.update(state.get());
+    mounted.devices?.updateControl();
+  });
+  const { controlPeer, recover, recheck, pendingControl } = requests;
+  Object.assign(ctx, { controlPeer, recover, recheck, pendingControl });
+  const navigation = mountNavigation(doc, show, ctx);
+  const onboardingNav = doc.querySelector('[data-view="onboarding"]');
   for (const name of PANELS) {
     const root = sections[name];
     if (!root) continue;
@@ -135,19 +172,41 @@ export async function start(doc = globalThis.document) {
 
   function show(name, focus = false, opts = {}) {
     if (!sections[name] || (name !== "devices" && pairingDialog())) return false;
+    if (name === "onboarding" && onboardingNav?.hasAttribute("data-unavailable")) return show("settings", focus);
+    if (opts.back) history.pop();
+    else if (!focus || opts.offer || opts.update) history.length = 0;
+    else if (currentPanel && currentPanel !== name) {
+      // One breadcrumb per destination. Keep only the live part of the path
+      // when a permission or setup shortcut returns to an earlier panel.
+      const visited = history.findIndex(entry => entry.name === name);
+      if (visited >= 0) history.length = visited;
+      else history.push({
+        name: currentPanel, scroll: main?.scrollTop ?? 0,
+        element: doc.activeElement, key: doc.activeElement?.getAttribute?.("data-fk"),
+      });
+    }
+    currentPanel = name;
     if (name === noticePanel) clearNotice();
     const changed = sections[name].hidden;
     for (const [n, el] of Object.entries(sections)) {
       if (n === name) el.removeAttribute("hidden");
       else el.setAttribute("hidden", "");
     }
-    navigation.select(name);
+    navigation.select(name, !!history.length);
     if (main && changed) main.scrollTop = 0;
     if (focus) {
       sections[name].setAttribute("tabindex", "-1");
       let dest = sections[name];
-      if (name === "connect" && opts.manual) {
+      if (name === "layout" && opts.device) {
+        dest = mounted.layout?.showDevice(opts.device) ?? dest;
+      } else if (name === "connect" && opts.manual) {
         dest = mounted.connect?.showManual() ?? dest;
+      } else if (name === "devices" && opts.add) {
+        dest = mounted.devices?.showAddDevice() ?? dest;
+      } else if (name === "devices" && opts.device) {
+        dest = mounted.devices?.showDevice(opts.device) ?? dest;
+      } else if (name === "devices" && opts.clipboardFor) {
+        dest = mounted.devices?.showClipboardPermission(opts.clipboardFor, opts.direction) ?? dest;
       } else if (name === "devices" && opts.filesFor) {
         dest = mounted.devices?.showFilePermission(opts.filesFor) ?? dest;
       } else if (name === "transfer") {
@@ -163,6 +222,10 @@ export async function start(doc = globalThis.document) {
           dest = accept || item?.querySelector("input") || item || dest;
           if (currentKnown && opts.offer && !item?.hasAttribute("data-awaiting")) ctx.notify("This offer is no longer pending.");
         }
+      } else if (name === "settings" && opts.network) {
+        dest = dest.querySelector('[data-field="port"]') ?? dest;
+      } else if (name === "settings" && opts.control) {
+        dest = dest.querySelector('[data-field="controller"]') ?? dest;
       } else if (name === "settings" && opts.update) {
         const updates = dest.querySelector("[data-app-updates]");
         if (updates && !updates.hidden) dest = updates;
@@ -172,10 +235,11 @@ export async function start(doc = globalThis.document) {
     }
     return true;
   }
-  show("devices");
+  show(sections.home ? "home" : "devices");
 
   const push = (s) => {
     currentKnown = !!s;
+    requests.reconcile(s);
     if (recovery) recovery.hidden = currentKnown;
     if (listenNotice && s?.me && s.settings && !listenerMismatch(s)) {
       ctx.dismiss_notice(listenNotice);
@@ -197,7 +261,11 @@ export async function start(doc = globalThis.document) {
       const { ble } = availableBackends(s?.support, ctx.os);
       const nothingToDo = !isMac && p && Object.entries(p).every(([key, v]) =>
         (key === "bluetooth" && !ble) || v === "granted" || v === "not_applicable");
-      onboardingNav.hidden = !!nothingToDo;
+      if (nothingToDo) onboardingNav.setAttribute("data-unavailable", "");
+      else onboardingNav.removeAttribute("data-unavailable");
+      onboardingNav.hidden = !!nothingToDo || parentMenu(currentPanel) !== "settings";
+      permissionsNeeded = !!needPerm;
+      settingsAttention();
       if (needPerm) {
         onboardingNav.setAttribute("data-attention", "true");
         onboardingNav.setAttribute("aria-label", "System permissions need attention");
@@ -212,13 +280,19 @@ export async function start(doc = globalThis.document) {
       const count = pending.length;
       if (count) {
         transferNav.setAttribute("data-pending", String(count));
-        transferNav.setAttribute("aria-label", `Files, ${count} pending transfer${count === 1 ? "" : "s"}`);
+        transferNav.setAttribute("aria-label", `Sharing, ${count} pending transfer${count === 1 ? "" : "s"}`);
       } else {
         transferNav.removeAttribute("data-pending");
         transferNav.removeAttribute("aria-label");
       }
     }
+    const prior = doc.activeElement;
     navigation.update(s, pending.length);
+    if (prior?.hidden && (prior.hasAttribute("data-session-return") || prior.hasAttribute("data-check-session"))) {
+      const panel = sections[currentPanel];
+      panel.setAttribute("tabindex", "-1");
+      panel.focus?.({ preventScroll: true });
+    }
     for (const p of Object.values(mounted)) {
       try {
         p.update(s);
@@ -240,7 +314,7 @@ export async function start(doc = globalThis.document) {
   };
   const stopPairing = ipc.listen(ipc.EVENTS.pairing, (ev) => {
     if (ev?.type !== "pairing_prompt") return;
-    show("devices");
+    show("devices", true);
     if (!focusDialog()) queueMicrotask(focusDialog); // pendengar panel bisa berjalan setelah pendengar ini
   });
   const stopOpenTransfers = ipc.listen("tetituts://open-transfers", (offer) => {
@@ -250,10 +324,11 @@ export async function start(doc = globalThis.document) {
     if (typeof ev === "object" && ev?.code === "identify") return;
     const msg = typeof ev === "string" ? ev : ev?.message;
     if (!msg) return;
+    if (ev?.code === "shortcut_failed") navigation.shortcutFailed();
     if (ev?.code === "listen_gagal" && mounted.settings) {
       mounted.settings.listenFailed(msg);
       if (sections.settings.hidden && listenerMismatch(state.get())) {
-        listenNotice = ctx.notify(msg, { panel: "settings", label: "Open Settings" });
+        listenNotice = ctx.notify(msg, { panel: "settings", network: true, label: "Open Settings" });
       }
       return;
     }
@@ -272,6 +347,7 @@ export async function start(doc = globalThis.document) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
       retryState?.removeEventListener("click", connectState);
+      requests.stop();
       stopState();
       state.reset();
       stopDrop();

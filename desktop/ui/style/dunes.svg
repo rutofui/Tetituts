@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 300" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <radialGradient id="sky" cx=".34" cy=".52" r=".76">
+      <stop stop-color="#ffe5c8"/><stop offset=".6" stop-color="#edaa86"/><stop offset="1" stop-color="#9c543c"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".42" y2=".9">
+      <stop stop-color="#c87552"/><stop offset=".43" stop-color="#ffd1aa"/><stop offset=".78" stop-color="#b95b3c"/><stop offset="1" stop-color="#612a20"/>
+    </linearGradient>
+    <linearGradient id="ridge" x2=".5" y2=".88">
+      <stop stop-color="#813021"/><stop offset=".53" stop-color="#da7c51"/><stop offset="1" stop-color="#46211d"/>
+    </linearGradient>
+    <linearGradient id="sand" x2=".17" y2=".95">
+      <stop stop-color="#f9b48b"/><stop offset=".7" stop-color="#a25135"/><stop offset="1" stop-color="#642c21"/>
+    </linearGradient>
+    <linearGradient id="shade" x1=".52" y1=".01" x2=".41" y2="1">
+      <stop stop-color="#ae5c40"/><stop offset=".5" stop-color="#683023"/><stop offset="1" stop-color="#2f1a1b"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h480v300H0z"/>
+  <path fill="url(#rim)" d="M0 226C245 239 223 65 407-8h73v311H0Z"/>
+  <path fill="url(#ridge)" d="M0 239C301 265 273 62 480-18v324H0Z"/>
+  <path fill="url(#shade)" d="M0 290C338 256 350 51 480 8v300H0Z"/>
+  <path fill="url(#sand)" d="M0 153c166-113 252 169 480-42v191H0Z"/>
+  <path fill="url(#ridge)" d="M0 195C152 42 250 327 480 161v141H0Z"/>
+  <path fill="url(#shade)" d="M0 220C150 76 306 354 480 213v89H0Z"/>
+</svg>

@@ -53,13 +53,13 @@ export function mount(root, ctx) {
   const networkTitle = el("h3", { id: "onb-network-title" });
   const networkDesc = el("p", { "data-role": "network-instruction" });
   const networkSettings = el("button", { type: "button", "data-action": "network-settings" }, "Open Local Network settings");
-  const networkDevices = el("button", { type: "button", "data-action": "network-devices" }, "View devices in Connections");
+  const networkDevices = el("button", { type: "button", "data-action": "network-devices" }, "View devices in Network");
   const networkActions = el("div", { class: "onb-macos-actions" });
   networkActions.append(networkSettings, networkDevices);
   const networkHelp = el("details", { class: "onb-macos-help" });
   networkHelp.append(
     el("summary", {}, "Tetituts missing from the list?"),
-    el("p", {}, "Open Tetituts on both computers and connect them to the same Wi-Fi or wired network. In Connections, you can also enter the target computer’s IP address and select Check connection. If macOS asks for local network access, choose Allow."),
+    el("p", {}, "Open Tetituts on both computers and connect them to the same Wi-Fi or wired network. In Settings → Network, you can also enter the target computer’s IP address and select Check connection. If macOS asks for local network access, choose Allow."),
     el("p", {}, "If the Local Network settings show a + button, use it to select Tetituts from the Applications folder."),
   );
   let openedNetworkSettings = false;
@@ -219,9 +219,9 @@ export function mount(root, ctx) {
     if (detected) networkTitle.textContent = "Devices found on the local network";
     else if (ready) networkTitle.textContent = "Local network access granted";
     else networkTitle.textContent = "Connect over the local network";
-    if (ready) networkDesc.textContent = "Open Connections to see available computers and choose a target device.";
-    else if (openedNetworkSettings) networkDesc.textContent = "In Privacy & Security → Local Network, turn on Tetituts. Then select “View devices in Connections” to find the target computer.";
-    else networkDesc.textContent = "Turn on Tetituts in Local Network settings. If it’s already on, select “View devices in Connections”.";
+    if (ready) networkDesc.textContent = "Open Settings → Network to see available computers and choose a target device.";
+    else if (openedNetworkSettings) networkDesc.textContent = "In Privacy & Security → Local Network, turn on Tetituts. Then select “View devices in Network” to find the target computer.";
+    else networkDesc.textContent = "Turn on Tetituts in Local Network settings. If it’s already on, select “View devices in Network”.";
     networkSettings.hidden = ready;
     networkHelp.hidden = ready;
     networkMessage.hidden = ready;

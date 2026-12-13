@@ -451,7 +451,7 @@ impl ClipPart {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_PERMITTED,
                 message: format!(
-                    "Clipboard {kind}: {}. Check permissions in Devices.",
+                    "Clipboard {kind}: {}. Check permissions in Workspace → Devices.",
                     issue.reason
                 ),
             });
@@ -683,7 +683,7 @@ impl ClipPart {
         {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_AVAILABLE,
-                message: "The other device did not accept the clipboard. In Devices, check its clipboard permissions and that it allows this computer to control it. Only this computer should have Control other devices turned on."
+                message: "The other device did not accept the clipboard. In Sharing, check read and write permissions on both computers. Make sure both versions of Tetituts support this transfer."
                     .into(),
             });
         }
@@ -1664,6 +1664,23 @@ mod tests {
             r.tick(61_000);
             assert_eq!(r.part.view(), failed);
         }
+    }
+
+    #[test]
+    fn rejected_clipboard_gives_permission_advice_without_requiring_control() {
+        let (mut r, version) = waiting_for_t1();
+        r.msg(
+            T1,
+            Message::ClipResult {
+                version,
+                applied: false,
+            },
+        );
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+        assert!(r.host.events.iter().any(
+            |e| matches!(e, EngineEvent::Notice { message, .. } if message.contains("read and write permissions")
+                && !message.to_lowercase().contains("control"))
+        ));
     }
 
     fn waiting_for_t1() -> (Rig, u64) {

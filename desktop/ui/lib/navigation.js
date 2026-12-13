@@ -1,20 +1,25 @@
 import { element } from "./dom.js";
-import { deviceLabel } from "./device-label.js";
 import { formatChord } from "./keyboard.js";
 import { localOs } from "./support.js";
+import { sessionView } from "./session.js";
 
-// Keep the wide and compact controls on the same list, including live badges.
-// Native select must retain focus on change so arrow keys keep working.
+export const MENUS = { home: "Workspace", transfer: "Sharing", broadcast: "Broadcast", settings: "Settings" };
+const parents = { devices: "home", layout: "home", connect: "settings", onboarding: "settings" };
+export const parentMenu = name => parents[name] ?? name;
+
+// Keep the compact selector and the four destinations in sync. Changing a
+// native select must not move focus while the user is still using arrow keys.
 export function mountNavigation(doc, show, ctx) {
   const sidebar = doc.querySelector("[data-sidebar]");
-  const buttons = [...doc.querySelectorAll("[data-nav]")];
+  const toolbar = doc.querySelector("[data-toolbar]") ?? sidebar;
   const el = (tag, attrs, text) => element(doc, tag, attrs, text);
   const compact = el("div", { class: "shell-compact" });
   const picker = el("select", { "aria-label": "Current panel", "data-panel-picker": "" });
   const pending = el("button", { type: "button", "data-pending-files": "" });
   pending.hidden = true;
   compact.append(picker, pending);
-  const options = buttons.map(button => {
+  sidebar?.append(compact);
+  const options = [...doc.querySelectorAll("[data-nav]")].map(button => {
     const name = button.getAttribute("data-nav");
     const option = el("option", { value: name }, button.textContent);
     button.addEventListener("click", () => show(name));
@@ -23,11 +28,9 @@ export function mountNavigation(doc, show, ctx) {
   });
   let selected;
   function sync() {
-    for (const { button, option, name } of options) {
+    for (const { button, option } of options) {
       const label = button.getAttribute("aria-label") || button.textContent;
       if (label !== option.textContent) option.textContent = label;
-      option.hidden = button.hidden && name !== selected;
-      option.disabled = option.hidden;
     }
     if (picker.value !== selected) picker.value = selected;
   }
@@ -35,74 +38,84 @@ export function mountNavigation(doc, show, ctx) {
     if (!show(picker.value)) picker.value = selected;
   });
   pending.addEventListener("click", () => show("transfer", true));
+
+  const head = el("div", { class: "shell-heading" });
+  const title = el("h1");
+  const back = el("button", { type: "button", "aria-label": "Back", "data-back": "" }, "Back");
+  back.hidden = true;
+  back.addEventListener("click", () => ctx.back());
+  const views = el("nav", { class: "shell-views" });
+  const sub = Object.entries({
+    home: "Home", devices: "Devices", layout: "Arrange displays",
+    settings: "General", onboarding: "System permissions", connect: "Network",
+  }).map(([name, text]) => {
+    const button = el("button", { type: "button", "data-view": name }, text);
+    button.addEventListener("click", () => show(name));
+    views.append(button);
+    return { button, name };
+  });
+  head.append(back, title, views);
   const session = el("div", { class: "shell-session", "data-session": "" });
   const status = el("strong", { role: "status" });
-  const shortcut = el("span", {});
+  const shortcut = el("span", { "data-session-shortcut": "" });
   const action = el("button", { type: "button", "data-session-return": "" });
-  session.hidden = true;
-  session.append(status, action, shortcut);
-  sidebar?.append(compact, session);
-  let command;
-  action.addEventListener("click", async () => {
-    if (!command || action.disabled) return;
-    action.disabled = true;
-    try {
-      await ctx.ipc.invoke(...command);
-    } catch (e) {
-      ctx.notify(`Could not return control. ${e?.message ?? e}`);
-    } finally {
-      action.disabled = false;
-    }
-  });
-  function updateSession(s) {
-    const owner = s?.controlled_by?.peer;
-    const holder = s?.pointer_on;
-    const focus = s?.focus;
-    const here = holder && holder === s.me?.id;
-    const name = id => deviceLabel(s, id, "another device");
-    let message = "";
-    let label = "";
-    command = undefined;
-    if (owner) {
-      message = `Controlled by ${name(owner)}`;
-      label = "Take control";
-      command = ["take_over"];
-    } else if (holder) {
-      message = here ? "Pointer is on this computer" : `Pointer is on ${name(holder)}`;
-      if (!here) label = "Bring pointer here";
-    } else if (focus?.mode === "remote" && focus.peer) {
-      message = `Controlling ${name(focus.peer)}`;
-      label = "Return to this computer";
-    } else if (focus?.mode === "broadcast") {
-      const count = focus.members?.length ?? 0;
-      message = count ? `Broadcasting to ${count} device${count === 1 ? "" : "s"}` : "Starting Broadcast";
-      label = "Stop Broadcast";
-      command = ["broadcast_stop"];
-    }
-    if (label && !command) command = ["focus_set", { target: { type: "local" } }];
-    if (status.textContent !== message) status.textContent = message;
-    if (action.textContent !== label) action.textContent = label;
-    action.hidden = !command;
-    const chord = command ? formatChord(s.settings?.chord, ctx.os ?? localOs()) : "";
-    if (shortcut.textContent !== chord) shortcut.textContent = chord;
-    shortcut.hidden = !chord;
-    session.hidden = !message;
+  const check = el("button", { type: "button", "data-check-session": "" }, "Check status");
+  const progress = el("span", { role: "status", "data-session-progress": "" });
+  session.hidden = check.hidden = progress.hidden = true;
+  session.append(status, progress, shortcut, action, check);
+  toolbar?.append(head, session);
+  let view, failedChord, current;
+  action.addEventListener("click", () => ctx.recover());
+  check.addEventListener("click", () => ctx.recheck());
+  function updateSession() {
+    if (!view) return;
+    const busy = ctx.pendingControl();
+    if (status.textContent !== view.message) status.textContent = view.message;
+    if (action.textContent !== view.label) action.textContent = view.label;
+    action.hidden = !view.command;
+    // Preserve keyboard focus while an in-flight recovery blocks a second request.
+    if (busy?.recovering && !busy.expired) action.setAttribute("aria-disabled", "true");
+    else action.removeAttribute("aria-disabled");
+    const chord = current?.settings?.chord;
+    shortcut.hidden = !view.command || !chord;
+    const hint = failedChord !== undefined && failedChord === JSON.stringify(chord) ? "Shortcut unavailable · Use the tray" : formatChord(chord, ctx.os ?? localOs());
+    if (shortcut.textContent !== hint) shortcut.textContent = hint;
+    check.hidden = view.kind !== "unknown" && !busy?.expired;
+    progress.hidden = !busy;
+    const text = busy?.expired ? "Still waiting for confirmation." : busy?.label ?? "";
+    if (progress.textContent !== text) progress.textContent = text;
+    session.hidden = !busy && (!current || view.kind === "local");
   }
   return {
-    select(name) {
-      selected = name;
+    select(name, canGoBack) {
+      selected = parentMenu(name);
       for (const { button, name: key } of options) {
+        if (key === selected) button.setAttribute("aria-current", "page");
+        else button.removeAttribute("aria-current");
+      }
+      for (const { button, name: key } of sub) {
+        // The permissions tab is independently omitted on platforms without actionable grants.
+        const visible = parentMenu(key) === selected && !(key === "onboarding" && button.hasAttribute("data-unavailable"));
+        button.hidden = !visible;
         if (key === name) button.setAttribute("aria-current", "page");
         else button.removeAttribute("aria-current");
       }
+      back.hidden = !canGoBack;
+      title.textContent = MENUS[selected];
+      views.hidden = !["home", "settings"].includes(selected);
+      views.setAttribute("aria-label", MENUS[selected] + " views");
       sync();
     },
     sync,
+    updateSession,
+    shortcutFailed() { failedChord = JSON.stringify(current?.settings?.chord); updateSession(); },
     update(state, count) {
+      current = state;
+      view = sessionView(state, ctx.os);
       pending.hidden = count === 0;
-      pending.textContent = `Files (${count})`;
+      pending.textContent = `Sharing (${count})`;
       pending.setAttribute("aria-label", `View ${count} pending transfer${count === 1 ? "" : "s"}`);
-      updateSession(state);
+      updateSession();
       sync();
     },
   };

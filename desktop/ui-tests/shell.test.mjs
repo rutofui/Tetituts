@@ -227,7 +227,8 @@ test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan 
   Element.prototype.focus = function () { focused.push(this); };
   const { env, shell, doc, visible } = await boot(undefined, { noTransfers: true });
   try {
-    doc.querySelector('[data-nav="connect"]').click();
+    doc.querySelector('[data-nav="settings"]').click();
+    doc.querySelector('[data-view="connect"]').click();
     assert.ok(visible("connect") && !visible("devices"));
     env.ipc.emit("tetituts://pairing", { ...env.raw.events.event_pairing_prompt });
     await Promise.resolve();
@@ -499,7 +500,7 @@ test("indikator kiriman dan pemberitahuan berakhir mengikuti status permintaan",
     const nav = doc.querySelector('[data-nav="transfer"]');
     env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: [t]});
     assert.equal(nav.getAttribute("data-pending"), "1");
-    assert.equal(nav.getAttribute("aria-label"), "Files, 1 pending transfer");
+    assert.equal(nav.getAttribute("aria-label"), "Sharing, 1 pending transfer");
     env.ipc.emit(env.ipc.EVENTS.state, {...env.raw.state, transfers: []});
     assert.equal(nav.hasAttribute("data-pending"), false);
     assert.equal(doc.querySelector("[data-notice]").textContent, "");
@@ -529,7 +530,8 @@ test("notifikasi kiriman bersih saat membuka Berkas dari sidebar atau sistem", a
   const { env, shell, doc } = await boot();
   try {
     for (const via of ["sidebar", "system"]) {
-      doc.querySelector('[data-nav="devices"]').click();
+      doc.querySelector('[data-nav="home"]').click();
+      doc.querySelector('[data-view="devices"]').click();
       shell.ctx.notify("View transfer", {panel: "transfer"});
       if (via === "sidebar") doc.querySelector('[data-nav="transfer"]').click();
       else env.ipc.emit("tetituts://open-transfers", null);
@@ -542,7 +544,8 @@ test("notifikasi kiriman bersih saat membuka Berkas dari sidebar atau sistem", a
 test("menu Izin sistem disembunyikan di luar macOS bila tidak ada izin yang perlu diurus", async () => {
   const { env, shell, doc } = await boot();
   try {
-    const nav = doc.querySelector('[data-nav="onboarding"]');
+    doc.querySelector('[data-nav="settings"]').click();
+    const nav = doc.querySelector('[data-view="onboarding"]');
     shell.ctx.os = "windows";
     const perms = (v) => Object.fromEntries(["post_events", "listen_events", "accessibility", "local_network", "bluetooth", "pasteboard"].map((k) => [k, v]));
     env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, os_permissions: perms("not_applicable") });
@@ -645,7 +648,8 @@ test("compact panel picker, pending conflicts and pairing modal share navigation
     const picker = doc.querySelector("[data-panel-picker]");
     const pending = doc.querySelector("[data-pending-files]");
     assert.equal(picker.getAttribute("aria-label"), "Current panel");
-    for (const name of PANELS) {
+    assert.equal(picker.children.length, 4);
+    for (const name of ["home", "transfer", "broadcast", "settings"]) {
       picker.value = name;
       picker.dispatch("change");
       assert.ok(visible(name));
@@ -655,14 +659,14 @@ test("compact panel picker, pending conflicts and pairing modal share navigation
     env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [t] });
     assert.ok(!pending.hidden);
     assert.equal(pending.getAttribute("aria-label"), "View 1 pending transfer");
-    assert.equal(picker.querySelector('[value="transfer"]').textContent, "Files, 1 pending transfer");
+    assert.equal(picker.querySelector('[value="transfer"]').textContent, "Sharing, 1 pending transfer");
     pending.click();
     assert.ok(visible("transfer"));
     assert.equal(picker.value, "transfer");
     env.ipc.emit(env.ipc.EVENTS.pairing, env.raw.events.event_pairing_prompt);
-    picker.value = "layout";
+    picker.value = "settings";
     picker.dispatch("change");
-    assert.equal(picker.value, "devices");
+    assert.equal(picker.value, "home");
     assert.ok(visible("devices"));
     env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [] });
     assert.ok(pending.hidden);
@@ -691,7 +695,7 @@ test("session summary follows pointer, recipient, controller and Broadcast acros
     assert.equal(button.textContent, "Bring pointer here");
     send({ peers, controlled_by: { peer } });
     assert.match(summary(), /Controlled by Office/);
-    assert.equal(button.textContent, "Take control");
+    assert.equal(button.textContent, "Take back control");
     send({ focus: { mode: "broadcast", members: [peer] } });
     assert.equal(summary(), "Broadcasting to 1 device");
     send({ focus: { mode: "local" }, clipboard: { status: "unconfirmed" } });

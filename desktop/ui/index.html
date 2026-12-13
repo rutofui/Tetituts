@@ -11,17 +11,15 @@
   <link rel="stylesheet" href="style/broadcast.css">
   <link rel="stylesheet" href="style/connect.css">
   <link rel="stylesheet" href="style/settings.css">
+  <link rel="stylesheet" href="style/home.css">
 </head>
 <body>
   <aside class="shell-sidebar" data-sidebar>
     <div class="shell-brand"><img src="tetituts.png" width="30" height="30" alt="">Tetituts</div>
     <nav class="shell-nav" aria-label="Main navigation">
-      <button type="button" data-nav="devices" aria-current="page">Devices</button>
-      <button type="button" data-nav="connect">Connections</button>
-      <button type="button" data-nav="layout">Layout</button>
-      <button type="button" data-nav="transfer">Files</button>
+      <button type="button" data-nav="home" aria-current="page">Workspace</button>
+      <button type="button" data-nav="transfer">Sharing</button>
       <button type="button" data-nav="broadcast">Broadcast</button>
-      <button type="button" data-nav="onboarding">System permissions</button>
       <button type="button" data-nav="settings">Settings</button>
     </nav>
     <div class="shell-local" data-local hidden>
@@ -29,15 +27,17 @@
       <strong data-local-name></strong>
     </div>
   </aside>
+  <header class="shell-toolbar" data-toolbar></header>
   <main class="shell-main">
     <div data-state-recovery hidden>
       <span role="status">Current device state is unavailable. Retry to resume sharing. Use the Tetituts tray menu to return control.</span>
       <button type="button" data-retry-state>Retry connection</button>
     </div>
-    <section data-panel="devices" aria-label="Devices"></section>
+    <section data-panel="home" aria-label="Workspace"></section>
+    <section data-panel="devices" aria-label="Devices" hidden></section>
     <section data-panel="connect" aria-label="Connections" hidden></section>
     <section data-panel="layout" aria-label="Layout" hidden></section>
-    <section data-panel="transfer" aria-label="Files" hidden></section>
+    <section data-panel="transfer" aria-label="Sharing" hidden></section>
     <section data-panel="broadcast" aria-label="Broadcast" hidden></section>
     <section data-panel="onboarding" aria-label="System permissions" hidden></section>
     <section data-panel="settings" aria-label="Settings" hidden></section>

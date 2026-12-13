@@ -48,6 +48,16 @@ export async function start(onFailure = () => {}) {
   return current;
 }
 
+// Rechecking must not disconnect listeners or replace an event that arrived
+// while the snapshot was in flight.
+export async function refresh() {
+  const gen = generation, before = current;
+  const snapshot = await invoke("app_state");
+  if (gen !== generation || current !== before) return;
+  if (!snapshot) throw new Error("No snapshot available");
+  set(snapshot);
+}
+
 export function reset() {
   generation++;
   if (stopListen) stopListen();

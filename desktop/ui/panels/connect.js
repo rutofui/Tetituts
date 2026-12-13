@@ -425,7 +425,8 @@ export function mount(root, ctx) {
   diagEl.hidden = true;
 
   const head = h("div", { class: "connect-head" });
-  head.append(h("h2", {}, "Connections"), commonSupport);
+  head.append(h("h2", {}, "Network connections"), commonSupport,
+    button("network-settings", "Port and incoming connections", () => ctx.show("settings", { network: true })));
   const steps = h("ol", { "data-role": "steps" });
   steps.append(...STEPS.map((t) => h("li", {}, t)));
   const leftCol = h("div", { class: "connect-col" });

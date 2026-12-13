@@ -4,7 +4,28 @@
 
 Ada tiga pertanyaan yang perlu dijawab secara terpisah. Apakah tindakan antarmuka memanggil perintah yang benar? Apakah pengguna memahami akibatnya? Apakah input atau berkas benar-benar sampai ke komputer tujuan? Tes otomatis, uji pengguna dan uji perangkat memberikan bukti untuk masing-masing pertanyaan.
 
-[Kondisi awal](#kondisi-awal) · [Matriks penerimaan](#matriks-penerimaan) · [Regresi visual](#regresi-visual) · [Uji pengguna](#uji-pengguna) · [Aksesibilitas](#pemeriksaan-aksesibilitas) · [Pengujian otomatis](#pengujian-otomatis) · [Uji perangkat](#uji-perangkat-dan-pemulihan)
+[Pemeriksaan implementasi](#pemeriksaan-implementasi) · [Kondisi awal](#kondisi-awal) · [Matriks penerimaan](#matriks-penerimaan) · [Regresi visual](#regresi-visual) · [Uji pengguna](#uji-pengguna) · [Aksesibilitas](#pemeriksaan-aksesibilitas) · [Pengujian otomatis](#pengujian-otomatis) · [Uji perangkat](#uji-perangkat-dan-pemulihan)
+
+## Pemeriksaan implementasi
+
+Pada 13 Desember 2026 di macOS, `HEAD` dan `origin/main` sama-sama menunjuk `d95dc03`. Hasil berikut mencakup perubahan lokal UI/UX di atas revisi tersebut. Sebelum perubahan, 458 tes UI lulus.
+
+| Pemeriksaan | Hasil | Cakupan |
+|---|---|---|
+| Node | 490 lulus | Termasuk [Home](../../desktop/ui-tests/home.test.mjs), [peran dan penerima](../../desktop/ui-tests/session.test.mjs), pairing, pengaturan, tata letak, clipboard, transfer, Broadcast dan respons yang terlambat. |
+| WKWebView | 8 dari 8 kombinasi lulus | Empat menu, delapan panel, navigasi pada jendela sempit, fokus, lebar konten, pengguliran dan pemisahan pilihan komputer dari tujuan input. |
+| Tauri dengan `dev-hooks` | 32 tindakan lulus, tanpa galat konsol | [Uji mandiri WebView](../../desktop/ui/selftest.js) pada build desktop dengan IPC simulasi. |
+| Rust desktop | 141 lulus, 1 diabaikan | Termasuk perintah tray dan kemampuan build standar. Uji serah terima installer bertanda tangan memerlukan paket QA dan kunci sementara. |
+| Rust di akar repo | 1.172 lulus, 1 diabaikan | Semua target pengujian pada host ini. Uji transfer 1 GiB disediakan khusus untuk konduktor. |
+
+**Bukti tampilan Home** — [Pengujian WebKit](../../desktop/ui-tests/webkit.swift) memuat aset aplikasi dari direktori UI. Nama, status serta susunan komputer berasal dari data sintetis. Dalam contoh ini, komputer lokal mengendalikan Office PC. Saat ruang sangat sempit, daftar perangkat menggantikan ilustrasi.
+
+| Jendela | Terang 100% | Gelap 100% | Terang 200% | Gelap 200% |
+|---|---|---|---|---|
+| 1140 × 800 | [PNG](bukti/implementasi/1140x800-1x-light.png) | [PNG](bukti/implementasi/1140x800-1x-dark.png) | [PNG](bukti/implementasi/1140x800-2x-light.png) | [PNG](bukti/implementasi/1140x800-2x-dark.png) |
+| 520 × 560 | [PNG](bukti/implementasi/520x560-1x-light.png) | [PNG](bukti/implementasi/520x560-1x-dark.png) | [PNG](bukti/implementasi/520x560-2x-light.png) | [PNG](bukti/implementasi/520x560-2x-dark.png) |
+
+**Batas validasi** — Lanjutkan ke pilot terisolasi sebelum rilis. Skenario V1–V5 baru tercakup sebagian. U1–U6, pembaca layar, izin macOS, paket Windows dan Linux, perpindahan input fisik dua arah, tujuan aktual clipboard dan file, serta pemulihan versi masih perlu dibuktikan. Pengujian ini tidak mengubah status dukungan platform.
 
 ## Kondisi awal
 
@@ -130,10 +151,10 @@ Perluas tes UI menggunakan [harness proyek](../../desktop/ui-tests/harness.mjs).
 
 Untuk V1–V5, perluas [tes Layout](../../desktop/ui-tests/layout.test.mjs), [sesi](../../desktop/ui-tests/shell.test.mjs) dan [matriks WebKit](../../desktop/ui-tests/webkit.swift). Periksa penanda penerima, fokus dan pilihan secara independen saat ID penerima berubah tanpa perubahan peran. Simulasikan peralihan halaman dan periksa jumlah perintah IPC.
 
-Jalankan dari akar repo. Dua perintah pertama adalah pemeriksaan kondisi awal yang diulang dalam penyusunan rencana ini. Perintah Tauri dan Rust berikutnya disediakan sebagai prosedur implementasi.
+Jalankan dari akar repo. Jalankan build `dev-hooks` dan build standar secara berurutan karena [build.rs](../../desktop/build.rs) membuat dan membersihkan berkas izin di direktori sumber yang sama. Pengujian paralel sempat membuat tes `dev_fixtures_exists_only_with_dev_hooks` membaca berkas milik build lain. Pengulangan berurutan lulus dan build standar terakhir sudah bebas dari kedua berkas izin pengujian.
 
 ```sh
-node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
+node --test desktop/ui-tests/*.test.mjs
 swift desktop/ui-tests/webkit.swift "$(mktemp -d)"
 
 # Uji mandiri macOS dengan IPC tiruan di paket dev-hooks
@@ -141,11 +162,12 @@ report_dir="$(mktemp -d)"
 cargo run --locked --manifest-path desktop/Cargo.toml --features dev-hooks -- --self-test ui --report "$report_dir/report.json"
 python3 desktop/ui-tests/check-webview.py "$report_dir/report.json"
 
-# Saat kode Rust atau kontrak desktop terpengaruh
+# Bangun kembali versi standar sebelum memeriksa izin dan tes Rust
+cargo build --locked --manifest-path desktop/Cargo.toml
 cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 cargo test --locked --all-targets -- --test-threads=1
-cargo fmt --check
-cargo fmt --check --manifest-path desktop/Cargo.toml
+cargo fmt --all -- --check
+cargo fmt --manifest-path desktop/Cargo.toml -- --check
 ```
 
 Cakup [pairing](../../tests/engine_pairing.rs), [kendali](../../tests/engine_control.rs), [pointer bersama](../../tests/engine_shared.rs), [Broadcast](../../tests/engine_broadcast.rs), [sharing](../../tests/engine_sharing.rs), [clipboard](../../src/clip_sync.rs) dan [snapshot IPC](../../tests/ipc_snapshot.rs) sesuai perubahan. Ikuti [panduan kontribusi](../../CONTRIBUTING.md) untuk adaptor OS. Setiap pekerjaan yang mengubah UI perlu laporan tanpa galat konsol dan tanpa aksi wajib yang hilang atau dilewati. Gunakan hanya data sintetis dalam artefak CI.

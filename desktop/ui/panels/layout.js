@@ -1,5 +1,6 @@
 import { bounds, collisions, fitView, globalRects, overlap, snap, toLogical, toView } from "../lib/geometry.js";
 import { deviceLabel } from "../lib/device-label.js";
+import { sessionReceiverLabel, sessionView } from "../lib/session.js";
 
 const PREVIEW_DELAY_MS = 100;
 const SNAP_VIEW_PX = 10; // ambang snap dalam piksel peta; dibagi skala jadi satuan logis
@@ -32,6 +33,9 @@ export function mount(root, ctx) {
   let req = 0;
   let timer = null;
   let lastStateLayout = null;
+  let lastPresentation = null;
+  let selected = "";
+  let groupOptions = "";
   let view = { scale: 1, ox: 0, oy: 0, bx: 0, by: 0 };
   let cardNodes = new Map();
   let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
@@ -54,6 +58,7 @@ export function mount(root, ctx) {
   const emptyMap = h("p", { class: "layout-empty", text: "No monitors in this layout yet." });
   const noRoute = h("p", { class: "layout-route-warning", "data-no-route": true, role: "status", hidden: true });
   const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Monitor layout map" }, emptyMap, monitors, overlay);
+  const legend = h("ul", { class: "layout-legend", "aria-label": "Monitor numbers by device", hidden: true });
   const devList = h("ul", { "data-devices": true, "aria-label": "Devices" });
   const routeList = h("ul", { "data-route-list": true, "aria-label": "Active routes" });
   const conflictList = h("ul", { "data-conflicts": true, "aria-label": "Conflicts" });
@@ -61,11 +66,25 @@ export function mount(root, ctx) {
   const unplaced = h("section", {}, h("h3", { text: "Unplaced" }), tray);
   const routesHeading = h("h3", { text: "Cursor crossing edges" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Layout details" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Drag screens until their edges meet. Move by 10 pixels with the arrow keys, 1 pixel with Alt and an arrow key, or 100 pixels with Shift and an arrow key." });
-  const header = h("div", { class: "layout-head" }, h("h2", { text: "Monitor layout" }), syncBadge);
-  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, bCancel, bApply, bOverride);
+  const hint = h("p", { class: "layout-hint", text: "Drag screens until their edges meet, or select a device and use the arrows. Screens on the same device move together." });
+  const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge);
+  const group = h("select", { "aria-label": "Device to move", "data-move-device": true });
+  const size = h("select", { "aria-label": "Move by", "data-move-step": true },
+    ...[1, STEP, BIG_STEP].map(n => h("option", { value: String(n), text: `${n} px` })));
+  size.value = String(STEP);
+  const arrows = [["Left", "←"], ["Up", "↑"], ["Down", "↓"], ["Right", "→"]].map(([dir, symbol]) => {
+    const b = btn(`move-${dir.toLowerCase()}`, symbol);
+    b.setAttribute("aria-label", `Move selected device ${dir.toLowerCase()}`);
+    b.addEventListener("click", () => move(selected, KEYS[`Arrow${dir}`], Number(size.value)));
+    return b;
+  });
+  const controls = h("div", { class: "layout-move", role: "group", "aria-label": "Move displays" },
+    h("span", { text: "Move" }), group, size, h("div", { class: "layout-arrows" }, ...arrows));
+  group.addEventListener("change", () => selectGroup(group.value));
+  const save = h("div", { class: "layout-save" }, bCancel, bApply, bOverride);
+  const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, save);
   const footer = h("div", { class: "layout-footer" }, noRoute, conflictList, unplaced, details);
-  root.replaceChildren(header, hint, map, toolbar, footer);
+  root.replaceChildren(header, hint, map, legend, controls, toolbar, footer);
 
   const say = (text, error = false) => {
     if (dead) return;
@@ -89,6 +108,27 @@ export function mount(root, ctx) {
   const monName = ([device, id]) => `${screenLabel(device, id)} (${nameOf(device)})`;
 
   const rectsNow = () => globalRects(draft);
+  function selectGroup(id) {
+    selected = id;
+    if (group.value !== selected) group.value = selected;
+    for (const { card } of cardNodes.values()) {
+      const pressed = String(card.getAttribute("data-device") === selected);
+      if (card.getAttribute("aria-pressed") !== pressed) card.setAttribute("aria-pressed", pressed);
+    }
+    for (const b of arrows) b.setAttribute("aria-disabled", String(!selected || busy || !!drag));
+  }
+  function updateGroups(rects) {
+    controls.hidden = !rects.length;
+    const ids = [...new Set(rects.map(r => r.device))];
+    const options = ids.map(id => [id, nameOf(id)]);
+    const signature = JSON.stringify(options);
+    if (signature !== groupOptions) {
+      groupOptions = signature;
+      group.replaceChildren(h("option", { value: "", text: "Select a device" }),
+        ...options.map(([value, text]) => h("option", { value, text })));
+    }
+    selectGroup(ids.includes(selected) ? selected : "");
+  }
   function computeView(rects) {
     const b = bounds(rects);
     const wide = b ? { x: b.x - b.w / 4, y: b.y - b.h / 4, w: b.w * 1.5, h: b.h * 1.5 } : [];
@@ -110,6 +150,10 @@ export function mount(root, ctx) {
 
   function render(focusKey) {
     if (dead) return;
+    const session = sessionView(st, ctx.os);
+    const receiver = id => session.receivers.has(id === "self" ? st?.me?.id : id)
+      ? sessionReceiverLabel(st, session) : "";
+    const explicitFocus = focusKey !== undefined;
     // Kartu dan baki dibangun ulang: pertahankan fokus elemen yang sedang aktif.
     const a = dom.activeElement;
     let trayKey = null;
@@ -156,25 +200,29 @@ export function mount(root, ctx) {
     const cards = {};
     const nextNodes = new Map();
     const nextCards = [];
+    let needLegend = false;
     for (const r of rects) {
       const key = `${r.device}:${r.id}`;
       const v = toView(r, view);
       const offline = isOffline(r.device);
       const controller = isController(r.device);
+      const receiving = receiver(r.device);
       const colliding = hit && rects.some((o) => o.device !== r.device && overlap(o, r));
       const dragging = drag?.device === r.device;
-      const dName = nameOf(r.device);
+      const dName = deviceKey(r.device) === "self" && st?.me?.name
+        ? `${nameOf(r.device)} · This computer` : nameOf(r.device);
       let entry = cardNodes.get(key);
       if (!entry) {
         const card = h("button", { type: "button", tabindex: "0", "data-device": r.device, "data-monitor": r.id });
         const title = h("strong");
         const sub = h("small", { text: dName });
-        const bCtrl = h("span", { "data-badge": "pengendali", text: "Controller" });
+        const bRecv = h("span", { "data-badge": "receiver" });
         const bOff = h("span", { "data-badge": "offline", text: "Offline" });
         const bCol = h("span", { "data-badge": "bentrok", text: "Overlap" });
         card.addEventListener("pointerdown", (ev) => startDrag(ev, r.device, r.id));
         card.addEventListener("keydown", (ev) => nudge(ev, r.device, key));
-        entry = { card, title, sub, bCtrl, bOff, bCol, sig: "" };
+        card.addEventListener("click", () => { if (!dead && !busy && !drag) selectGroup(r.device); });
+        entry = { card, title, sub, bRecv, bOff, bCol, sig: "" };
       }
       const cls = `layout-card${offline ? " offline" : ""}${colliding ? " collision" : ""}${dragging ? " dragging" : ""}`;
       if (entry.card.getAttribute("class") !== cls) entry.card.setAttribute("class", cls);
@@ -184,17 +232,25 @@ export function mount(root, ctx) {
       entry.title.setAttribute("data-n", label.replace(/^Monitor /, ""));
       if (v.w < 90) entry.card.setAttribute("data-narrow", "");
       else entry.card.removeAttribute("data-narrow");
+      if (v.w < 112 || v.h < 64) {
+        needLegend = true;
+        entry.card.setAttribute("data-compact", "");
+      } else entry.card.removeAttribute("data-compact");
       if (entry.sub.textContent !== dName) entry.sub.textContent = dName;
       entry.card.setAttribute("data-x", String(r.x));
       entry.card.setAttribute("data-y", String(r.y));
       entry.card.setAttribute("data-w", String(r.w));
       entry.card.setAttribute("data-h", String(r.h));
-      entry.card.setAttribute("aria-label", `${label}, ${dName}${controller ? ", controller" : ""}${offline ? ", offline" : ""}${colliding ? ", overlapping" : ""}. Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.`);
-      const bSig = `${controller ? 1 : 0}${offline ? 1 : 0}${colliding ? 1 : 0}`;
+      entry.card.setAttribute("aria-label", `${label}, ${dName}${receiving ? ", " + receiving : ""}${controller ? ", controller" : ""}${offline ? ", offline" : ""}${colliding ? ", overlapping" : ""}. Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.`);
+      const bSig = `${receiving}:${offline ? 1 : 0}${colliding ? 1 : 0}`;
       if (entry.sig !== bSig) {
         entry.sig = bSig;
         const kids = [entry.title, entry.sub];
-        if (controller) kids.push(entry.bCtrl);
+        if (receiving) {
+          entry.card.setAttribute("data-receiving", "");
+          entry.bRecv.textContent = receiving;
+          kids.push(entry.bRecv);
+        } else entry.card.removeAttribute("data-receiving");
         if (offline) kids.push(entry.bOff);
         if (colliding) kids.push(entry.bCol);
         entry.card.replaceChildren(...kids);
@@ -208,13 +264,28 @@ export function mount(root, ctx) {
     if (nextCards.length !== monitors.children.length || nextCards.some((c, i) => monitors.children[i] !== c)) {
       monitors.replaceChildren(...nextCards);
     }
-    cards[focusKey]?.focus?.();
+    if (explicitFocus && cards[focusKey]) selected = cards[focusKey].getAttribute("data-device");
+    updateGroups(rects);
+    if (cards[focusKey] !== dom.activeElement) cards[focusKey]?.focus?.();
+
+    // A small monitor cannot contain a readable name and status. Always keep
+    // both visible next to the matching physical display numbers in that case.
+    legend.hidden = !needLegend;
+    if (needLegend) legend.replaceChildren(...draft.devices.filter(d => d.monitors.length).map(d => {
+      const numbers = d.monitors.map(m => screenNumbers.get(`${deviceKey(d.device)}:${m.id}`) ?? m.id);
+      const label = [numbers.join(", "), nameOf(d.device)];
+      if (deviceKey(d.device) === "self" && st?.me?.name) label.push("This computer");
+      if (isOffline(d.device)) label.push("Offline");
+      return h("li", {}, h("span", { text: label.join(" · ") }),
+        ...(receiver(d.device) ? [h("strong", { "data-badge": "receiver", text: " · " + receiver(d.device) })] : []));
+    }));
 
     devList.replaceChildren(
       ...draft.devices.map((d) =>
         h("li", { "data-device-row": d.device },
           h("strong", { text: nameOf(d.device) }),
           h("span", { text: ` · ${d.monitors.length} monitor${d.monitors.length === 1 ? "" : "s"}` }),
+          ...(receiver(d.device) ? [h("span", { "data-badge": "receiver", text: " · " + receiver(d.device) })] : []),
           ...(isController(d.device) ? [h("span", { "data-badge": "pengendali", text: " · Controller" })] : []),
           ...(isOffline(d.device) ? [h("span", { "data-badge": "offline", text: " · Offline" })] : []),
         )),
@@ -396,6 +467,7 @@ export function mount(root, ctx) {
       view: computeView(rectsNow()),
     };
     map.setPointerCapture?.(ev.pointerId);
+    selectGroup(device);
     for (const e of cardNodes.values()) if (e.card.getAttribute("data-device") === device) e.card.classList?.add?.("dragging");
     ev.preventDefault?.();
   }
@@ -453,6 +525,11 @@ export function mount(root, ctx) {
     if (!v || busy || drag) return;
     ev.preventDefault?.();
     const step = ev.altKey ? 1 : ev.shiftKey ? BIG_STEP : STEP;
+    selectGroup(device);
+    move(device, v, step, key);
+  }
+  function move(device, v, step, key) {
+    if (dead || busy || drag || !device || ![1, STEP, BIG_STEP].includes(step)) return;
     let next = shift(draft, device, v[0] * step, v[1] * step);
     // Menolak hanya bila gerakan MENAMBAH benturan; dokumen yang sudah bentrok boleh diperbaiki.
     const current = rectsNow();
@@ -655,15 +732,33 @@ export function mount(root, ctx) {
   }, fail);
 
   return {
+    showDevice(id) {
+      const target = deviceKey(id);
+      for (const { card } of cardNodes.values()) {
+        const device = card.getAttribute("data-device");
+        if (deviceKey(device) !== target) continue;
+        selectGroup(device);
+        return card;
+      }
+      return trayBtns[`d:${target}`] ?? Object.entries(trayBtns).find(([key]) => key.startsWith(`m:${target}:`))?.[1] ?? null;
+    },
     update(state) {
       if (dead) return;
       st = state ?? st;
+      // Transfer progress, pairing countdowns, etc. must not rebuild the map.
+      const signature = JSON.stringify([
+        st?.me?.id, st?.me?.name, st?.me?.controller, st?.controlled_by, st?.pointer_on,
+        st?.settings?.shared_pointer, st?.focus,
+        st?.peers?.map(p => [p.id, p.name, p.online]), st?.roster?.map(p => [p.id, p.name]),
+      ]);
+      const changed = signature !== lastPresentation;
+      lastPresentation = signature;
       const key = state?.layout ? JSON.stringify(state.layout) : null;
       if (key && key !== lastStateLayout) {
         lastStateLayout = key;
         return receive(state.layout);
       }
-      render();
+      if (changed) render();
     },
     unmount() {
       dead = true;

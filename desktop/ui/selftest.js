@@ -92,7 +92,13 @@ export async function runUiSelfTest(env) {
   });
   for (const name of names) {
     await step(`nav:${name}`, async () => {
-      doc.querySelector(`[data-nav="${name}"]`).click();
+      const menu = { devices: "home", layout: "home", onboarding: "settings", connect: "settings" }[name] ?? name;
+      doc.querySelector(`[data-nav="${menu}"]`).click();
+      if (name !== menu) {
+        const view = doc.querySelector(`[data-view="${name}"]`);
+        if (view.hidden) throw new Error(`Hidden view: ${name}`);
+        view.click();
+      }
       await tick();
       const shown = [...doc.querySelectorAll("[data-panel]")].filter((s) => !s.hasAttribute("hidden")).map((s) => s.getAttribute("data-panel"));
       return { ok: shown.length === 1 && shown[0] === name, detail: `visible: ${shown.join(",")}` };
@@ -126,7 +132,7 @@ export async function runUiSelfTest(env) {
           throw new Error(`At 200% main height is ${main.clientHeight} of ${win.innerHeight}, picker width ${picker?.clientWidth}`);
         }
         picker.focus();
-        for (const panel of names) {
+        for (const panel of Object.keys(app.MENUS)) {
           picker.value = panel;
           picker.dispatchEvent(new win.Event("change", { bubbles: true }));
           await tick();
@@ -217,7 +223,8 @@ export async function runUiSelfTest(env) {
   // pairing_prompt dari tab Sambung membuka Perangkat dan memfokuskan dialog.
   await step("pairing-prompt-from-connect", async () => {
     if (!raw.events.event_pairing_prompt) return { ok: false, detail: "event_pairing_prompt fixture is missing" };
-    doc.querySelector('[data-nav="connect"]').click();
+    doc.querySelector('[data-nav="settings"]').click();
+    doc.querySelector('[data-view="connect"]').click();
     ipc.emit(ipc.EVENTS.pairing, structuredClone(raw.events.event_pairing_prompt));
     await tick();
     const devices = doc.querySelector('[data-panel="devices"]');
@@ -271,6 +278,7 @@ export async function runUiSelfTest(env) {
     const devices = doc.querySelector('[data-panel="devices"]');
     const permission = devices.querySelector(`[data-peer="${b.id}"]`).querySelector('[data-perm="files_send"]');
     if (!isFocused(permission) || !permission.closest("details").hasAttribute("open")) return { ok: false, detail: "Wrong file permission focused." };
+    devices.querySelector('[data-action="add-device"]')?.click();
     devices.querySelector('[data-action="connect-address"]').click();
     const host = doc.querySelector('[data-field="host"]');
     return { ok: isFocused(host) && host.closest("details").hasAttribute("open"), detail: "Checked device ID, file permission and manual address focus." };
@@ -286,17 +294,22 @@ export function buildReport(actions, errors = []) {
 }
 
 function buildShell(doc, app) {
-  const labels = { devices: "Devices", onboarding: "System permissions", layout: "Layout", transfer: "Files", broadcast: "Broadcast", connect: "Connections", settings: "Settings" };
+  const labels = { ...app.MENUS, devices: "Devices", onboarding: "System permissions", layout: "Arrange displays", connect: "Network" };
+  const toolbar = doc.createElement("header");
+  toolbar.className = "shell-toolbar";
+  toolbar.setAttribute("data-toolbar", "");
   const nav = doc.createElement("nav");
   nav.className = "shell-nav";
   const main = doc.createElement("main");
   main.className = "shell-main";
-  for (const p of app.PANELS) {
+  for (const p of Object.keys(app.MENUS)) {
     const b = doc.createElement("button");
     b.setAttribute("type", "button");
     b.setAttribute("data-nav", p);
     b.textContent = labels[p] ?? p;
     nav.append(b);
+  }
+  for (const p of app.PANELS) {
     const s = doc.createElement("section");
     s.setAttribute("data-panel", p);
     s.setAttribute("aria-label", labels[p] ?? p);
@@ -309,7 +322,7 @@ function buildShell(doc, app) {
   sidebar.className = "shell-sidebar";
   sidebar.setAttribute("data-sidebar", "");
   sidebar.append(nav);
-  doc.body.append(sidebar, main, notice);
+  doc.body.append(sidebar, toolbar, main, notice);
 }
 
 async function main() {

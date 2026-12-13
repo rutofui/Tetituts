@@ -19,8 +19,8 @@ final class Assets: NSObject, WKURLSchemeHandler {
             guard let url = task.request.url, let mime = types[url.pathExtension] else {
                 throw URLError(.unsupportedURL)
             }
-            let file = ui.appendingPathComponent(url.path).standardizedFileURL
-            guard file.path.hasPrefix(ui.path + "/") else { throw URLError(.badURL) }
+            let file = ui.appendingPathComponent(url.path).standardizedFileURL.resolvingSymlinksInPath()
+            guard file.path.hasPrefix(ui.resolvingSymlinksInPath().path + "/") else { throw URLError(.badURL) }
             let data: Data
             if url.path == "/fixture.js" {
                 let fixture = root.appendingPathComponent("fixtures/ipc")
@@ -37,6 +37,24 @@ final class Assets: NSObject, WKURLSchemeHandler {
                 const state = { ...events.app_state, controlled_by: null, pointer_on: null,
                   focus: {mode:"local"}, transfers: [], peers: [], roster: [] };
                 ipc.useFake(toFake({state, events}));
+                window.showWorkspace = () => {
+                  const peers = structuredClone(events.app_state.peers);
+                  const first = peers[0], second = peers[1];
+                  first.their_perms.control = true;
+                  second.online = true;
+                  second.pending_pair = false;
+                  const layout = structuredClone(state.layout);
+                  const pc = layout.doc.devices[1];
+                  const display = pc.monitors.pop();
+                  layout.doc.devices.push({ device: second.id, x: pc.x + display.x, y: 0,
+                    monitors: [{ ...display, x: 0 }] });
+                  layout.detected = layout.doc.devices.map(({ device, monitors }) => ({ device, monitors }));
+                  second.last_error = null;
+                  layout.doc.unplaced = [];
+                  layout.doc.unplaced_monitors = [];
+                  window.showLocal = () => ipc.emit(ipc.EVENTS.state, { ...state, peers, layout });
+                  ipc.emit(ipc.EVENTS.state, { ...state, peers, layout, focus: {mode:"remote", peer:first.id} });
+                };
                 await import("./app.js");
                 """.utf8)
             } else if url.path == "/index.html" {
@@ -111,13 +129,22 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
           if (Math.abs(innerWidth - \(width / zoom)) > 2 || matchMedia("(prefers-color-scheme: dark)").matches !== \(dark)) problems.push("wrong size or theme");
           if (main.clientHeight < innerHeight * .5) problems.push("navigation takes over half the window");
           const buttons = [...document.querySelectorAll("[data-nav]")];
-          if (buttons.length !== 7) problems.push("missing panel");
-          for (const b of buttons) {
-            const name = b.dataset.nav;
-            if (compact) { picker.value = name; picker.dispatchEvent(new Event("change")); }
-            else b.click();
+          if (buttons.length !== 4 || picker.options.length !== 4) problems.push("expected four menus");
+          const menu = { devices: "home", layout: "home", connect: "settings", onboarding: "settings" };
+          for (const name of ["home", "devices", "layout", "transfer", "broadcast", "connect", "onboarding", "settings"]) {
+            const parent = menu[name] || name;
+            if (compact) { picker.value = parent; picker.dispatchEvent(new Event("change")); }
+            else buttons.find(b => b.dataset.nav === parent).click();
+            if (menu[name]) {
+              const sub = document.querySelector('[data-view="' + name + '"]');
+              if (!sub?.getClientRects().length) problems.push("inaccessible view " + name);
+              sub?.click();
+            }
+            if (picker.value !== parent) problems.push("incorrect active menu " + name);
             const panel = document.querySelector('[data-panel="' + name + '"]');
             if (panel.hidden || !panel.children.length) problems.push(name + " not mounted");
+            if (main.scrollHeight > main.clientHeight && !["auto","scroll"].includes(getComputedStyle(main).overflowY))
+              problems.push(name + " content cannot scroll");
             const control = [...panel.querySelectorAll("button:enabled, input:enabled, select:enabled, summary")].find(c => c.getClientRects().length);
             if (!control) { problems.push(name + " missing controls"); continue; }
             control.focus();
@@ -128,7 +155,28 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
             if (main.scrollWidth > main.clientWidth + 2) problems.push(name + " overflow " + (main.scrollWidth - main.clientWidth));
             if (problems.length) break;
           }
-          if (!problems.length) document.querySelector('[data-nav=devices]').click();
+          if (!problems.length) {
+            document.querySelector('[data-nav=home]').click();
+            window.showWorkspace();
+            const receiver = document.querySelector('[data-select][data-receiving=true]');
+            const other = document.querySelector('[data-select][data-local-device=false][data-receiving=false]');
+            other?.click();
+            if (!receiver || !other || receiver.dataset.receiving !== "true" || other.getAttribute("aria-pressed") !== "true")
+              problems.push("selection changed the receiver");
+            if (!document.querySelector("[data-session-return]").getClientRects().length) problems.push("missing recovery");
+            if (main.scrollWidth > main.clientWidth + 2) problems.push("home content overflows");
+            const header = document.querySelector("[data-toolbar]");
+            if (header.scrollHeight > header.clientHeight + 2 || header.scrollWidth > header.clientWidth + 2)
+              problems.push("recovery or navigation outside toolbar");
+            other?.click();
+            const recovery = document.querySelector("[data-session-return]");
+            recovery.focus();
+            window.showLocal();
+            if (document.activeElement !== document.querySelector("[data-panel=home]"))
+              problems.push("lost keyboard focus when recovery disappeared");
+            window.showWorkspace();
+            document.activeElement.blur();
+          }
           return problems.join(", ");
         })()
         """)

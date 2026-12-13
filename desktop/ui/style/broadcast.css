@@ -1,6 +1,6 @@
 [data-panel="broadcast"] [data-role="state"] {
   color: var(--muted);
-  margin-bottom: 10px;
+  margin-bottom: 1.2rem;
 }
 .broadcast-hint {
   margin: 0 0 10px;
@@ -12,28 +12,28 @@
 }
 .broadcast-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.35fr) minmax(240px, .9fr);
-  gap: 12px;
+  grid-template-columns: minmax(0, 1.45fr) minmax(15rem, 1fr);
+  gap: 1.5rem 2rem;
   align-items: start;
 }
 .broadcast-card {
-  padding: 12px 14px;
-  border: 1px solid var(--rim);
-  border-radius: 14px;
-  background: var(--card);
+  min-width: 0;
+  padding: .9rem 0 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
 }
+.broadcast-card h3 { margin: 0 0 .8rem; font-size: 1.05rem; }
 [data-panel="broadcast"] ul {
   list-style: none;
   padding: 0;
-  margin: 0;
-  border-top: 1px solid var(--line);
+  margin: 0 0 .8rem;
 }
 [data-panel="broadcast"] li {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: .35rem .8rem;
-  padding: .55rem 0;
+  padding: .8rem 0;
   border-bottom: 1px solid var(--line);
 }
 [data-panel="broadcast"] li label,
@@ -42,9 +42,12 @@
   align-items: center;
   gap: .55rem;
 }
-[data-panel="broadcast"] li label { overflow-wrap: anywhere; }
+[data-panel="broadcast"] li label { overflow-wrap: anywhere; min-height: 28px; }
+[data-panel="broadcast"] li input { margin: 0; flex: none; }
 [data-panel="broadcast"] li select { margin-inline-start: auto; max-width: 100%; }
-.member-status { color: var(--muted); font-size: .88em; }
+.member-status { color: var(--muted); font-size: .92em; }
+[data-panel="broadcast"] li[data-status="ready"] .member-status { color: var(--accent); }
+[data-panel="broadcast"] [data-broadcast-review] li { padding-block: .55rem; font-size: .94em; }
 .broadcast-mode {
   display: grid;
   justify-items: stretch;
@@ -52,6 +55,8 @@
   margin-bottom: 12px;
 }
 .broadcast-actions { flex-wrap: wrap; }
+.broadcast-actions button { padding: .6rem .9rem; }
+.broadcast-caution { margin: 0 0 .65rem; color: var(--muted); font-size: .93em; }
 @media (max-width: 780px) {
   .broadcast-grid { grid-template-columns: minmax(0, 1fr); }
   [data-panel="broadcast"] li { flex-direction: column; align-items: start; }

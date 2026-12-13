@@ -1,4 +1,5 @@
 import { deviceLabel } from "../lib/device-label.js";
+import { clipboardAccess, clipboardSummary } from "../lib/sharing.js";
 
 const TRANSFER_EVENT = "tetituts://transfer";
 
@@ -102,6 +103,8 @@ export function mount(root, ctx) {
   let stallTimer = null;
   let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang panel/timer lagi
   let clipMsg = "";
+  let pausing = null;
+  let sendingClip = false;
 
   function h(tag, attrs, ...kids) {
     const el = doc.createElement(tag);
@@ -131,14 +134,15 @@ export function mount(root, ctx) {
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
   const zoneBox = h("div", {});
-  const heading = text("h2", {}, "Files");
-  const dropHint = text("p", { class: "drop-hint" }, "Select a target device, then choose files or drag them into this window to review before sending.");
+  const heading = text("h2", {}, "Sharing");
+  const dropHint = text("p", { class: "drop-hint" }, "Select a device and choose or drop files here. Review the recipient before sending.");
   const dropLive = text("p", { "aria-live": "polite", "data-drop-msg": "" }, "");
   const fileNames = h("ul", { class: "send-files", "aria-label": "Files to send" });
   const send = btn("Send files", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
   const cancel = btn("Cancel sending", () => {
     if (sending) return;
     files = [];
+    selected = null;
     dropMsg = "";
     render();
     pick.focus?.();
@@ -156,16 +160,26 @@ export function mount(root, ctx) {
     hide((state?.transfers ?? []).filter((t) => TERMINAL.has(t.state?.type) && !dismissed.has(t.offer)).map((t) => t.offer));
   }, { "data-fk": "t|clear" });
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
+  const actionList = h("ul", {});
+  const secActions = h("section", { "aria-labelledby": "tr-action-title", "data-transfers": "pending" },
+    text("h3", { id: "tr-action-title" }, "Needs your attention"), actionList);
   const secTransfers = h("section", { "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
     h("div", { class: "transfer-head" }, listHeading, clearDone), listBox, announce);
+  const clipScope = text("p", { "data-clip-scope": "" }, "");
   const clipStatus = text("p", { "aria-live": "polite", "data-clip-status": "" }, "");
   const clipRoute = text("p", { "data-clip-route": "" }, "");
   const clipBox = h("div", {});
+  const pause = btn("Pause sharing", toggleClipboard, { "data-fk": "c|pause" });
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
+  const clipAuto = text("p", { class: "clip-auto" }, "New text may be shared automatically with multiple devices, wherever your pointer is.");
+  const clipHelp = h("details", { class: "clip-help" },
+    text("summary", {}, "How sharing works"),
+    text("p", {}, "“Send to” requests a single transfer. It cannot recall earlier copies."),
+    text("p", {}, "Text already on the clipboard at launch or copied while paused requires an explicit send. Files need separate file permissions and may follow the controlled device."));
   const secClip = h("section", { "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
-    text("h3", { id: "tr-clip-judul" }, "Clipboard"), clipStatus, clipRoute, clipBox, clipLive);
-  const leftCol = h("div", { class: "transfer-col" }, secZones, secClip);
-  const grid = h("div", { class: "transfer-grid" }, leftCol, secTransfers);
+    h("div", { class: "transfer-head" }, text("h3", { id: "tr-clip-judul" }, "Clipboard"), pause),
+    clipScope, clipStatus, clipRoute, clipLive, clipAuto, clipHelp, clipBox);
+  const grid = h("div", { class: "transfer-grid" }, secActions, secZones, secClip, secTransfers);
 
   const nameOf = (id, origin) => deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`, [origin]);
   const routeName = (p, other) => p?.name && deviceLabel(state, p.device, p.name, [p, other]);
@@ -173,6 +187,11 @@ export function mount(root, ctx) {
   // ---------------------------------------------------------------- data
   function ingest(next) {
     state = next;
+    if (pausing && state?.clipboard?.paused === pausing.on) {
+      clearTimeout(pausing.timer);
+      pausing = null;
+      ctx.refreshClipboard?.();
+    }
     const now = Date.now();
     const live = new Set();
     for (const t of state?.transfers ?? []) {
@@ -199,7 +218,7 @@ export function mount(root, ctx) {
     for (const [k, held] of [...resolving]) if (!live.has(k)) { clearTimeout(held.timer); resolving.delete(k); }
     for (const k of [...latestResolve.keys()]) if (!live.has(k)) latestResolve.delete(k);
     for (const k of [...cancelling]) if (!live.has(k)) cancelling.delete(k);
-    if (selected !== null && !zones().some((z) => z.id === selected)) {
+    if (selected !== null && !zones().some((z) => z.id === selected && !z.why)) {
       selected = null;
       dropMsg = "The target device is no longer available. Choose another device.";
     }
@@ -257,19 +276,20 @@ export function mount(root, ctx) {
       const name = nameOf(p.id);
       const fix = p.online && !p.my_perms?.files_send;
       let why = null;
-      if (!p.online) why = "device disconnected";
-      else if (fix) why = `In Devices, allow this computer to send files to ${name}.`;
+      if (p.pending_pair) why = "finish pairing first";
+      else if (!p.online) why = "device disconnected";
+      else if (fix) why = `In Workspace → Devices, allow this computer to send files to ${name}.`;
       else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
         why = "this device is not accepting files";
       }
-      return { id: p.id, name, label: p.receive_label, why, fix };
+      return { id: p.id, name, label: p.receive_label, why, fix: fix && !p.pending_pair };
     });
     if (state.me?.controller) return direct;
 
     // The engine sends to connected peers directly, even if neither controls input.
     const directIds = new Set(direct.map((p) => p.id));
     const relayed = (state.roster ?? []).filter((r) => !directIds.has(r.id)).map((r) => ({
-      id: r.id, name: nameOf(r.id), label: r.receive_label,
+      id: r.id, name: nameOf(r.id), label: r.receive_label, relayed: true,
       why: !r.files_receive ? "this device is not accepting files" : null,
     }));
     return direct.concat(relayed);
@@ -285,6 +305,7 @@ export function mount(root, ctx) {
   function stage(paths, navigate) {
     if (dead || !Array.isArray(paths) || !paths.length) return;
     if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
+    if (files.length || (navigate && root.hidden)) selected = null;
     files = [...paths];
     fileNames.replaceChildren(...files.map((path) => text("li", { title: path }, path.replace(/^.*[\\/]/, "") || path)));
     const z = zones().find((x) => x.id === selected);
@@ -301,7 +322,7 @@ export function mount(root, ctx) {
   }
 
   async function pickFiles() {
-    if (picking || sending) return;
+    if (dead || picking || sending) return;
     picking = true;
     pick.setAttribute("aria-disabled", "true");
     const previous = files;
@@ -327,6 +348,7 @@ export function mount(root, ctx) {
       await ctx.ipc.invoke("files_send", { peer: z.id, paths });
       if (dead) return;
       files = [];
+      selected = null;
       dropMsg = `Requested transfer of ${paths.length} item${paths.length === 1 ? "" : "s"} to ${z.name}.`;
     } catch (e) {
       if (dead) return;
@@ -344,7 +366,8 @@ export function mount(root, ctx) {
     const zs = zones();
     const z = zs.find((x) => x.id === selected);
     review.hidden = !files.length;
-    setText(reviewTitle, `${files.length} item${files.length === 1 ? "" : "s"}${z ? ` for ${z.name}` : " selected"}`);
+    const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via controller" : ""}` : " selected";
+    setText(reviewTitle, `${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
     setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
     for (const [button, off] of [[pick, picking || sending], [send, sending || !z || !!z.why], [cancel, sending]]) {
       if (off) button.setAttribute("aria-disabled", "true");
@@ -356,19 +379,21 @@ export function mount(root, ctx) {
     sigs.zones = sig;
     const kids = [];
     dropHint.hidden = !zs.length;
-    if (!zs.length) kids.push(text("p", {}, "No devices to send to yet. Pair or connect a computer in Devices."));
+    if (!zs.length) kids.push(text("p", {}, "Pair or connect a device to send files."),
+      btn("Open Devices", () => ctx.show?.("devices"), { "data-fk": "z|devices" }));
     for (const z of zs) {
       const on = selected === z.id;
       const li = h("div", { "data-zone": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
       const details = h("div", {}, text("strong", {}, z.name));
+      if (z.relayed) details.appendChild(text("span", {}, "Via controller"));
       if (z.label) details.appendChild(text("span", {}, `Destination folder: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
+      if (z.fix) details.appendChild(btn("Manage permissions", () => ctx.show?.("devices", { filesFor: z.id }),
+        { class: "sharing-link", "data-fk": `z:${z.id}|perms`, "aria-label": `Manage permissions for ${z.name}` }));
       li.appendChild(details);
-      if (z.fix) li.appendChild(btn("Manage permissions", () => ctx.show?.("devices", { filesFor: z.id }),
-        { "data-fk": `z:${z.id}|perms`, "aria-label": `Manage permissions for ${z.name}` }));
       const label = on ? "Selected" : "Select";
       li.appendChild(btn(label, () => {
-        if (sending || z.why) return;
+        if (dead || sending || z.why || sig !== sigs.zones) return;
         selected = z.id;
         dropMsg = "";
         render();
@@ -696,8 +721,8 @@ export function mount(root, ctx) {
     const list = [...(state?.transfers ?? [])].filter((t) => !dismissed.has(t.offer)).sort((a, b) =>
       Number(needsAction(b)) - Number(needsAction(a))
       || deadline(a) - deadline(b)
-      || Number(needsAnswer(b)) - Number(needsAnswer(a)));
-    sync(grid, list.length && needsAction(list[0]) ? [secTransfers, leftCol] : [leftCol, secTransfers]);
+      || Number(needsAnswer(b)) - Number(needsAnswer(a))
+      || Number(TERMINAL.has(a.state?.type)) - Number(TERMINAL.has(b.state?.type)));
     const changes = [];
     const now = Date.now();
     let wake = Infinity;
@@ -708,9 +733,15 @@ export function mount(root, ctx) {
       wake = Math.min(wake, fillProgress(c, t, now), fillDeadline(c, t));
       return c.li;
     });
-    sync(listUl, lis);
+    // Keep time-sensitive decisions ahead of both sharing tools. Only move
+    // the affected rows, never the whole grid or an unrelated focused field.
+    const pending = list.filter(needsAction).length;
+    secActions.hidden = !pending;
+    sync(actionList, lis.slice(0, pending));
+    sync(listUl, lis.slice(pending));
     clearDone.hidden = !list.some((t) => TERMINAL.has(t.state?.type));
-    sync(listBox, [list.length ? listUl : listEmpty]);
+    setText(listEmpty, pending ? "No other transfers." : "No transfers yet.");
+    sync(listBox, [list.length > pending ? listUl : listEmpty]);
     if (changes.length) setText(announce, changes.join(" "));
     // Transfer macet tidak memicu snapshot; timer ini yang menghapus laju basi.
     clearTimeout(stallTimer);
@@ -718,51 +749,127 @@ export function mount(root, ctx) {
   }
 
   // ---------------------------------------------------------------- clipboard
-  function drawClipboard() {
-    const cb = state?.clipboard ?? { paused: false, status: "idle" };
-    let s;
-    if (cb.paused) s = "Sync paused";
-    else {
-      s = ({
-        idle: "Sync enabled",
-        sending: "Sending clipboard contents",
-        unconfirmed: "Receipt not confirmed. Check the destination clipboard before sending again.",
-        receiving: "Preparing files. You can still use your local clipboard.",
-        applied: "Ready to paste",
-        too_large: "Clipboard contents are too large to send",
-        failed: "Clipboard sync failed",
-      })[cb.status] ?? "Unknown sync status";
+  async function toggleClipboard() {
+    if (dead || pausing || !state?.clipboard) return;
+    const on = !state.clipboard.paused;
+    const request = pausing = { on };
+    ctx.refreshClipboard?.();
+    clipMsg = "";
+    render();
+    const fail = message => {
+      if (dead || pausing !== request) return;
+      pausing = null;
+      ctx.refreshClipboard?.();
+      clipMsg = message;
+      if (root.hidden) ctx.notify?.(clipMsg);
+      render();
+    };
+    try {
+      await ctx.ipc.invoke("clipboard_pause", { on });
+      // An IPC reply can precede the snapshot. Keep sending blocked until
+      // the requested state is observed, including when switching views.
+      if (dead || pausing !== request) return;
+      request.timer = setTimeout(() => fail("Clipboard status did not change. Check sharing before copying sensitive text."), 5000);
+      request.timer.unref?.();
+    } catch (e) {
+      fail(`Could not ${on ? "pause" : "resume"} sharing. ${errText(e)}`);
     }
-    setText(clipStatus, s);
-    // Alur B -> C: origin/recipient hanya bila backend mengisinya (KEPUTUSAN-KONTRAK, diisi di G3).
-    const o = routeName(cb.origin, cb.recipient), r = routeName(cb.recipient, cb.origin);
+  }
+
+  function clipboardRow(p, sig) {
+    const access = clipboardAccess(p);
+    const name = nameOf(p.id);
+    const local = nameOf(state.me?.id);
+    const unavailable = p.pending_pair ? "Finish pairing first" : !p.online ? "Device disconnected"
+      : !access.text && !access.files ? "Clipboard sharing is unavailable on this device" : "";
+    const info = h("div", {}, text("strong", {}, name));
+    const fixes = h("div", { class: "clip-fixes" });
+    const fix = (direction, label) => fixes.appendChild(btn(label, () => {
+      if (!dead && sig === sigs.clip) ctx.show?.("devices", { clipboardFor: p.id, direction });
+    }, { class: "sharing-link", "data-fk": `c|fix|${direction}|${p.id}`, "aria-label": `${label} for ${name}` }));
+    let outgoing = unavailable;
+    if (unavailable) {
+      info.appendChild(text("span", {}, unavailable));
+      if (!access.connected) fixes.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: p.id }),
+        { class: "sharing-link", "data-fk": `c|open|${p.id}`, "aria-label": `Open Devices to connect ${name}` }));
+    } else {
+      if (!p.my_perms?.clip_read) {
+        outgoing = `Allow ${name} to read this clipboard`;
+        fix("read", "Review read access");
+      } else if (!access.outgoing) outgoing = `On ${name}, allow ${local} to write to its clipboard`;
+      let incoming = "";
+      if (!p.my_perms?.clip_write) {
+        incoming = `Allow ${name} to write to this clipboard`;
+        fix("write", "Review write access");
+      } else if (!access.incoming) incoming = `On ${name}, allow ${local} to read its clipboard`;
+      if (!access.text) {
+        if (!outgoing && !p.my_perms?.files_send) outgoing = "Allow sending files in Workspace → Devices";
+        else if (!outgoing && !p.their_perms?.files_receive) outgoing = `Allow receiving files on ${name}`;
+        if (!incoming && !p.my_perms?.files_receive) incoming = "Allow receiving files in Workspace → Devices";
+        else if (!incoming && !p.their_perms?.files_send) incoming = `Allow sending files on ${name}`;
+      }
+      info.append(text("span", {}, `Send · ${outgoing || "Allowed"}`),
+        text("span", {}, `Receive · ${incoming || "Allowed"}`));
+      if (!access.text) info.appendChild(text("span", {}, "Text sharing unavailable. Files require separate permissions."));
+      else if (!access.mesh) info.appendChild(text("span", {}, "Automatic text sharing may require an update on this device."));
+    }
+    const why = state.clipboard?.paused ? "Sharing paused" : !state.clipboard ? "Checking status" : outgoing;
+    if (fixes.children.length) info.appendChild(fixes);
+    const sendClip = btn(`Send to ${name}`, async () => {
+      if (dead || sig !== sigs.clip || sendingClip || pausing) return;
+      if (why) {
+        clipMsg = `Could not send the clipboard to ${name}. ${why}.`;
+        shout(clipLive, clipMsg);
+        return;
+      }
+      sendingClip = true;
+      clipMsg = "";
+      render();
+      try {
+        await ctx.ipc.invoke("clipboard_send", { peer: p.id });
+      } catch (e) {
+        if (!dead) clipMsg = `Could not send to ${name}. ${errText(e)}`;
+      } finally {
+        sendingClip = false;
+        render();
+      }
+    }, { "data-fk": `c|send|${p.id}`, "aria-disabled": why || pausing || sendingClip ? "true" : null,
+      ...(why ? { title: why, "aria-label": `Send to ${name}, ${why}` } : {}) });
+    return h("div", { class: "clipboard-peer", "data-clip-peer": p.id }, info, sendClip);
+  }
+
+  function drawClipboard() {
+    const cb = state.clipboard;
+    const summary = clipboardSummary(state);
+    const operation = !cb || cb.paused ? "" : ({
+      idle: "",
+      sending: "Sending clipboard contents…",
+      unconfirmed: "Receipt not confirmed. Check the destination clipboard before sending again.",
+      receiving: "Preparing files. You can still use your local clipboard.",
+      applied: "Ready to paste",
+      too_large: "Clipboard contents are too large to send",
+      failed: "Clipboard sharing failed. Check permissions and compatibility on both devices.",
+    })[cb.status] ?? "Unknown sharing status";
+    setText(clipScope, operation ? summary : "");
+    clipScope.hidden = !operation;
+    setText(clipStatus, operation || summary);
+    const o = routeName(cb?.origin, cb?.recipient), r = routeName(cb?.recipient, cb?.origin);
     setText(clipRoute, `${o ? `From: ${o}` : ""}${o && r ? ". " : ""}${r ? `Recipient: ${r}` : ""}`);
-    clipRoute.hidden = !(o || r);
-    setText(clipLive, clipMsg);
-    const sig = JSON.stringify([cb.paused, !!state?.me?.controller,
-      (state?.peers ?? []).map((p) => [p.id, nameOf(p.id), p.online, p.my_perms?.clip_read, p.their_perms?.clip_write])]);
+    clipRoute.hidden = !operation || !(o || r);
+    setText(clipLive, pausing ? "Waiting for clipboard status…" : clipMsg);
+    clipAuto.hidden = !cb || cb.paused || !state.peers?.some(p => {
+      const access = clipboardAccess(p);
+      return access.connected && access.text && access.outgoing;
+    });
+    setText(pause, cb?.paused ? "Resume sharing" : "Pause sharing");
+    if (!cb || pausing) pause.setAttribute("aria-disabled", "true");
+    else pause.removeAttribute("aria-disabled");
+    const sig = JSON.stringify([cb?.paused, !!pausing, sendingClip, nameOf(state.me?.id),
+      (state.peers ?? []).map(p => [p.id, nameOf(p.id), p.online, p.pending_pair, p.caps,
+        p.my_perms, p.their_perms])]);
     if (sig === sigs.clip) return;
     sigs.clip = sig;
-    const kids = [btn(cb.paused ? "Resume sync" : "Pause sync", async () => {
-      try { await ctx.ipc.invoke("clipboard_pause", { on: !cb.paused }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
-      if (clipMsg) shout(clipLive, clipMsg);
-      render();
-    }, { "aria-pressed": cb.paused ? "true" : "false", "data-fk": "c|pause" })];
-    // Clipboard tanpa hub: perangkat mana pun boleh mengirim ke peer berizin.
-    for (const p of state.peers ?? []) {
-      // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
-      // mengizinkan clipboard-nya ditulis.
-      const why = cb.paused ? "sync is paused" : !p.online ? "device disconnected" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "clipboard access requires permission" : null;
-      const name = nameOf(p.id);
-      kids.push(btn(`Send to ${name}`, async () => {
-        if (dead || sig !== sigs.clip) return; // The device or its permissions changed before activation.
-        if (why) { clipMsg = `Could not send the clipboard to ${name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
-        try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
-        shout(clipLive, clipMsg);
-        render();
-      }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Send to ${name}, ${why}` } : {}) }));
-    }
-    clipBox.replaceChildren(...kids);
+    clipBox.replaceChildren(...(state.peers ?? []).map(p => clipboardRow(p, sig)));
   }
 
   // ---------------------------------------------------------------- render
@@ -797,6 +904,18 @@ export function mount(root, ctx) {
   render();
 
   return {
+    toggleClipboard,
+    clipboardPending: () => !!pausing,
+    showPicker() {
+      if (dead || root.hidden || !state) return;
+      if (files.length) return review.focus?.();
+      if (picking || sending) return;
+      selected = null;
+      dropMsg = "";
+      render();
+      pick.focus?.();
+      return pickFiles();
+    },
     update(snapshot) {
       if (snapshot) {
         // Snapshot penuh: transfer dengan ID tersembunyi tetapi isi berbeda = transfer baru.
@@ -820,6 +939,7 @@ export function mount(root, ctx) {
     unmount() {
       dead = true;
       clearTimeout(stallTimer);
+      clearTimeout(pausing?.timer);
       for (const held of resolving.values()) clearTimeout(held.timer);
       resolving.clear();
       if (typeof stopDrop === "function") stopDrop();
