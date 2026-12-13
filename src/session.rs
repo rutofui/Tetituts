@@ -5,15 +5,15 @@
 //! Satu sesi = satu koneksi kendali yang sudah menjadi `Mux`. Berkas ini TIDAK
 //! memiliki state engine; ia hanya:
 //!
-//! 1. [`SessionCore`]: mesin status murni (tanpa thread, tanpa I/O, waktu
+//! 1. `SessionCore`: mesin status murni (tanpa thread, tanpa I/O, waktu
 //!    disuntik) untuk satu sesi: `Hello` pertama dari kedua sisi, versi,
 //!    jawaban `Ping`/`Pong` aplikasi, `Bye`, dan KLASIFIKASI tiap `Inbound`
-//!    menjadi [`Action`] (kirim, laporkan ke aktor, teruskan ke thread router
+//!    menjadi `Action` (kirim, laporkan ke aktor, teruskan ke thread router
 //!    pengendali, teruskan ke thread tujuan, tutup).
-//! 2. [`spawn_pump`]: thread "tetituts-sess" yang menguras `Receiver<Inbound>`
+//! 2. `spawn_pump`: thread "tetituts-sess" yang menguras `Receiver<Inbound>`
 //!    milik mux (WAJIB dikuras terus, lihat `link.rs` "Saluran masuk berbatas"),
-//!    menjalankan `SessionCore`, dan menerapkan `Action` lewat [`SessionHost`].
-//! 3. [`duplicate_verdict`]: aturan satu koneksi kendali per pasangan,
+//!    menjalankan `SessionCore`, dan menerapkan `Action` lewat `SessionHost`.
+//! 3. `duplicate_verdict`: aturan satu koneksi kendali per pasangan,
 //!    fungsi murni yang dipanggil aktor (`mod.rs`) saat koneksi tiba.
 //!
 //! # Yang BUKAN urusan berkas ini
@@ -30,8 +30,8 @@
 //! # Klasifikasi pesan (saat `Ready`)
 //! | Masukan | Tujuan |
 //! |---|---|
-//! | `Frame::Grant`, `Frame::Challenge` | thread router pengendali ([`Action::Controller`]) |
-//! | `Frame::Response`, `Frame::Input` | thread tujuan ([`Action::Target`]) |
+//! | `Frame::Grant`, `Frame::Challenge` | thread router pengendali (`Action::Controller`) |
+//! | `Frame::Response`, `Frame::Input` | thread tujuan (`Action::Target`) |
 //! | `Frame::End` | KEDUANYA (id disaring pemiliknya) |
 //! | `Msg(LeaseDenied)`, `Msg(LeaseEnded)`, `Msg(Holder)` | thread router pengendali |
 //! | `Msg(LeaseRequest)` | aktor (`Upward::LeaseRequest`; kebijakan grant ada di aktor) |
@@ -41,7 +41,7 @@
 //! | pesan lain (`MonitorsChanged`, `PermsChanged`, `Roster`, `Identify`, `Clip*`, `Transfer*`, `Drag*`) | aktor (`Upward::Msg`) |
 //!
 //! Frame lease/`Msg` apa pun SEBELUM `Hello` = pelanggaran protokol. `Hello`
-//! tidak datang dalam [`HELLO_TIMEOUT`] = `Close(HelloTimeout)`. Versi `Hello`
+//! tidak datang dalam `HELLO_TIMEOUT` = `Close(HelloTimeout)`. Versi `Hello`
 //! != `PROTO_VERSION` = `Send(Bye { VersionMismatch })` + `Close(VersionMismatch)`.
 //!
 //! # Urutan dan kausalitas
@@ -386,7 +386,7 @@ pub(crate) struct PumpParams {
     pub host: Arc<dyn SessionHost>,
 }
 
-/// Mulai thread "tetituts-sess-<hex8 peer>". Mengembalikan handle thread (aktor
+/// Mulai thread `tetituts-sess-<hex8 peer>`. Mengembalikan handle thread (aktor
 /// menyimpannya agar dapat `join` saat `Shutdown`; thread berhenti sendiri
 /// setelah `Close` atau saat `Receiver` putus). Gagal hanya bila thread tak
 /// dapat dibuat.

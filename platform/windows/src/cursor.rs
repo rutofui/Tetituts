@@ -145,7 +145,7 @@ impl CursorGuard {
         // Kursor transparan ukuran sistem: AND = 1 (pertahankan latar), XOR = 0.
         let cw = unsafe { GetSystemMetrics(SM_CXCURSOR) }.clamp(16, 256) as usize;
         let ch = unsafe { GetSystemMetrics(SM_CYCURSOR) }.clamp(16, 256) as usize;
-        let stride = ((cw + 15) / 16) * 2;
+        let stride = cw.div_ceil(16) * 2;
         let and = vec![0xff_u8; stride * ch];
         let xor = vec![0_u8; stride * ch];
         let hinst = unsafe { GetModuleHandleW(std::ptr::null()) };

@@ -17,9 +17,9 @@
 //!   (`tailscale_direct == Some(true)`), karena relay tidak terdeteksi dari alamat (konservatif).
 //!
 //! Penyimpanan: `PeerRecord.addresses` (`Vec<String>`) memakai bentuk kanonis [`RouteTarget`]
-//! `Display`/`FromStr` ("1.2.3.4:24832", "[::1]:24832", "[fe80::1%4]:24832", "host:port",
-//! "ble://<id>"), ditambah paling banyak satu alamat ingatan berawalan [`REMEMBERED_PREFIX`]
-//! ("last:<kanonis>"); lihat [`RouteBook::persisted_addresses`].
+//! `Display`/`FromStr` (`1.2.3.4:24832`, `[::1]:24832`, `[fe80::1%4]:24832`, `host:port`,
+//! `ble://<id>`), ditambah paling banyak satu alamat ingatan berawalan [`REMEMBERED_PREFIX`]
+//! (`last:<kanonis>`); lihat [`RouteBook::persisted_addresses`].
 //!
 //! Satu tata bahasa alamat: masukan pengguna lewat [`RouteTarget::parse_input`] (toleran:
 //! boleh tanpa port, IPv6 tanpa kurung, titik akhir FQDN, huruf besar); bentuk simpanan lewat
@@ -59,7 +59,7 @@ pub const MAX_BLE_TARGETS: usize = 2;
 /// Jumlah semua batas sumber (batas keras entri per peer).
 pub const MAX_TARGETS_PER_PEER: usize =
     MAX_LAN_TARGETS + MAX_MANUAL_TARGETS + MAX_TAILSCALE_TARGETS + MAX_BLE_TARGETS;
-/// Awalan alamat ingatan di `PeerRecord.addresses`: "last:<kanonis>" = alamat terakhir yang
+/// Awalan alamat ingatan di `PeerRecord.addresses`: `last:<kanonis>` = alamat terakhir yang
 /// berhasil, BUKAN niat pengguna (lihat [`RouteBook::persisted_addresses`]).
 pub const REMEMBERED_PREFIX: &str = "last:";
 /// Awalan bentuk kanonis target BLE.
@@ -221,7 +221,8 @@ fn nonzero_port(port: u16) -> Result<u16, RouteParseError> {
     }
 }
 
-fn ble_id_ok(id: &str) -> bool {
+/// Pengenal dari kandidat BLE atau argumen IPC, tanpa awalan `ble://`.
+pub fn valid_ble_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= MAX_BLE_ID_BYTES
         && id.chars().all(|c| !c.is_whitespace() && !c.is_control())
@@ -279,7 +280,7 @@ impl FromStr for RouteTarget {
             return Err(RouteParseError::Empty);
         }
         if let Some(id) = s.strip_prefix(BLE_PREFIX) {
-            return if ble_id_ok(id) {
+            return if valid_ble_id(id) {
                 Ok(RouteTarget::Ble(id.to_string()))
             } else {
                 Err(RouteParseError::BadBleId)
@@ -784,59 +785,15 @@ impl RouteBook {
     }
 }
 
-/// Tabel kasus tata bahasa masukan alamat: (masukan, default_port, kanonis atau `None` = ditolak).
-/// Dipakai bersama oleh tes `routes` dan tes `discovery::ManualEndpoint`.
+/// Kasus bersama routes, discovery, IPC desktop dan UI. Nilai terakhir adalah
+/// alamat kanonis atau `None` bila masukan harus ditolak.
 #[cfg(test)]
 pub(crate) fn input_grammar_cases() -> &'static [(&'static str, u16, Option<&'static str>)] {
-    &[
-        (
-            "mac.tail1.ts.net.:24832",
-            24832,
-            Some("mac.tail1.ts.net:24832"),
-        ),
-        ("fe80::1", 24832, Some("[fe80::1]:24832")),
-        ("Mac.local", 24832, Some("mac.local:24832")),
-        ("-bad:80", 24832, None),
-        ("a_b.local:80", 24832, None),
-        ("ble:80", 24832, Some("ble:80")),
-        ("[fe80::1%4]:1234", 24832, Some("[fe80::1%4]:1234")),
-        ("[fe80::1%4]", 24832, Some("[fe80::1%4]:24832")),
-        ("[fe80::1%0]:1234", 24832, None),
-        ("[fe80::1%eth0]:1234", 24832, None),
-        (" 10.0.0.2 ", 24832, Some("10.0.0.2:24832")),
-        ("10.0.0.2:0", 24832, None),
-        ("10.0.0.2:99999", 24832, None),
-        ("10.0.0.2:8080", 24832, Some("10.0.0.2:8080")),
-        ("1.2.3", 24832, None),
-        ("host:abc", 24832, None),
-        ("host:+80", 24832, None),
-        ("[::1]", 24832, Some("[::1]:24832")),
-        ("[::1]:99", 24832, Some("[::1]:99")),
-        ("[::1", 24832, None),
-        ("[::1]x", 24832, None),
-        ("[host]:80", 24832, None),
-        ("::1", 24832, Some("[::1]:24832")),
-        ("host", 0, None),
-        ("host:80", 0, Some("host:80")),
-        ("10.0.0.2", 0, None),
-        ("", 24832, None),
-        ("   ", 24832, None),
-        ("a..b", 24832, None),
-        ("a-.b:80", 24832, None),
-        ("localhost", 24832, Some("localhost:24832")),
-        ("HOST.Example:9", 24832, Some("host.example:9")),
-        (
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:80",
-            24832,
-            None,
-        ),
-        (
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:80",
-            24832,
-            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:80"),
-        ),
-        ("ble://x", 24832, None),
-    ]
+    type Case = (&'static str, u16, Option<&'static str>);
+    static CASES: std::sync::LazyLock<Vec<Case>> = std::sync::LazyLock::new(|| {
+        serde_json::from_str(include_str!("../fixtures/net/manual.json")).unwrap()
+    });
+    &CASES
 }
 
 #[cfg(test)]
@@ -1506,6 +1463,20 @@ mod tests {
         assert_eq!(t.to_string().parse::<RouteTarget>().unwrap(), t);
         let d = RouteTarget::parse_input("[fe80::1%4]", 24832).unwrap();
         assert_eq!(d.to_string(), "[fe80::1%4]:24832");
+    }
+
+    #[test]
+    fn ble_ids_match_route_parser() {
+        let cases: Vec<(String, bool)> =
+            serde_json::from_str(include_str!("../fixtures/net/ble_ids.json")).unwrap();
+        for (id, valid) in cases {
+            assert_eq!(valid_ble_id(&id), valid, "{id:?}");
+            assert_eq!(
+                format!("ble://{id}").parse::<RouteTarget>().is_ok(),
+                valid,
+                "{id:?}"
+            );
+        }
     }
 
     #[test]

@@ -149,7 +149,7 @@ test("cadangan state.settings bila settings_get gagal", async () => {
   assert.equal(field(m, "name").value, "Dari State");
 });
 
-test("simpan mengirim objek lengkap dengan perubahan", async () => {
+test("simpan mengirim hanya suntingan beserta nilai asalnya", async () => {
   const m = await linuxWithWayland();
   edit(m, "name", "  Laptop Baru ");
   edit(m, "port", "30000");
@@ -162,13 +162,12 @@ test("simpan mengirim objek lengkap dengan perubahan", async () => {
   const calls = setCalls(m);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].args, {
-    settings: {
-      ...rawSettings(),
-      name: "Laptop Baru",
-      port: 30000,
-      auto_accept_files: true,
-      chord: { ctrl: true, alt: true, shift: true, meta: true, key: "KeyQ" },
-      experimental: { drag_native: false, ble: true, wayland: true },
+    patch: {
+      name: { before: rawSettings().name, after: "Laptop Baru" },
+      port: { before: rawSettings().port, after: 30000 },
+      auto_accept_files: { before: false, after: true },
+      chord: { before: rawSettings().chord, after: { ctrl: true, alt: true, shift: true, meta: true, key: "KeyQ" } },
+      exp_wayland: { before: false, after: true },
     },
   });
   assert.match(q(m, '[data-role="saved"]').textContent, /Settings saved/);
@@ -232,7 +231,7 @@ test("pick_receive_dir sukses mengubah folder, batal tidak berubah", async () =>
   assert.match(field(m2, "receive_dir").textContent, /Accept.*\/tmp\/terima/);
   q(m2, '[data-action="save"]').click();
   await tick();
-  assert.equal(setCalls(m2)[0].args.settings.receive_dir, "/tmp/terima");
+  assert.equal(setCalls(m2)[0].args.patch.receive_dir.after, "/tmp/terima");
   // batal
   reply = null;
   q(m2, '[data-action="pick-dir"]').click();
@@ -308,12 +307,32 @@ test("W-1: simpan memakai state terbaru, bukan salinan saat mount", async () => 
   edit(m, "name", "Nama Baru");
   q(m, '[data-action="save"]').click();
   await tick();
-  const sent = setCalls(m)[0].args.settings;
-  assert.equal(sent.name, "Nama Baru");
-  assert.equal(sent.controller, false);
-  assert.equal(sent.clipboard_paused, true);
-  assert.equal(sent.listening, false);
-  assert.equal(sent.version, rawSettings().version);
+  assert.deepEqual(setCalls(m)[0].args, {
+    patch: { name: { before: rawSettings().name, after: "Nama Baru" } },
+  });
+});
+
+test("konflik mempertahankan draf dan percobaan ulang memakai nilai terbaru", async () => {
+  const m = await open();
+  let attempts = 0;
+  const current = { ...changed(), name: "External" };
+  m.ipc.useFake({ state: m.raw.state, handlers: { ...m.fake.handlers, settings_set: () => {
+    if (++attempts === 1) throw { code: "settings_conflict", message: "Review edits." };
+    return { settings_rev: 4, settings: { ...current, name: "Draft", listening: true } };
+  } } });
+  edit(m, "name", "Draft");
+  m.panel.update({ ...m.raw.state, settings: current, settings_rev: 3 });
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.match(err(m, "form"), /Review edits/);
+  assert.equal(field(m, "name").value, "Draft");
+  assert.deepEqual(setCalls(m)[0].args.patch.name, { before: rawSettings().name, after: "Draft" });
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.deepEqual(setCalls(m)[1].args.patch.name, { before: "External", after: "Draft" });
+  m.panel.update({ ...m.raw.state, settings: current, settings_rev: 3 });
+  assert.equal(field(m, "name").value, "Draft");
+  assert.equal(field(m, "listening").checked, true);
 });
 
 test("W-1: formulir yang belum disunting mengikuti update", async () => {
@@ -332,9 +351,9 @@ test("W-1: bidang yang disunting tidak tertimpa, bidang lain mengikuti", async (
   assert.equal(field(m, "controller").checked, false);
   q(m, '[data-action="save"]').click();
   await tick();
-  const sent = setCalls(m)[0].args.settings;
-  assert.equal(sent.name, "Suntingan");
-  assert.equal(sent.controller, false);
+  assert.deepEqual(setCalls(m)[0].args, {
+    patch: { name: { before: rawSettings().name, after: "Suntingan" } },
+  });
   // setelah simpan, formulir mengikuti state lagi
   m.panel.update({ ...m.raw.state, settings: { ...changed(), name: "Dari Backend 2" } });
   assert.equal(field(m, "name").value, "Dari Backend 2");
@@ -353,7 +372,7 @@ test("pointer bersama: mati bila bidang tak ada, berlabel dan berketerangan, ter
   edit(m, "shared_pointer", true);
   q(m, '[data-action="save"]').click();
   await tick();
-  assert.deepEqual(setCalls(m)[0].args, { settings: { ...rawSettings(), shared_pointer: true } });
+  assert.deepEqual(setCalls(m)[0].args, { patch: { shared_pointer: { before: false, after: true } } });
   // Snapshot yang memuat bidang itu mengisi sakelar pada panel yang belum disunting.
   const other = await open();
   other.panel.update({ ...other.raw.state, settings: { ...rawSettings(), shared_pointer: true } });
@@ -399,7 +418,7 @@ test("W-3: tiap kontrol [data-field] punya nama aksesibel dan id unik", async ()
 function holdSave(m) {
   let release;
   const gate = new Promise((r) => { release = r; });
-  m.ipc.useFake({ state: m.raw.state, handlers: { ...m.fake.handlers, settings_set: (a) => { m.sent.push(a.settings); return gate; } } });
+  m.ipc.useFake({ state: m.raw.state, handlers: { ...m.fake.handlers, settings_set: (a) => { m.sent.push(a.patch); return gate; } } });
   m.sent = [];
   return () => release(null);
 }
@@ -417,8 +436,7 @@ test("R-1: update(state) selama settings_set berjalan tidak ditimpa salinan simp
   q(m, '[data-action="save"]').click();
   await tick();
   assert.equal(m.sent.length, 2);
-  assert.equal(m.sent[1].clipboard_paused, true);
-  assert.equal(m.sent[1].autostart, true);
+  assert.deepEqual(m.sent[1], { autostart: { before: false, after: true } });
 });
 
 test("R-2: suntingan selama settings_set berjalan tidak hilang", async () => {
@@ -436,8 +454,10 @@ test("R-2: suntingan selama settings_set berjalan tidak hilang", async () => {
   assert.match(q(m, '[data-role="saved"]').textContent, /still have unsaved changes/);
   q(m, '[data-action="save"]').click();
   await tick();
-  assert.equal(m.sent[1].autostart, true);
-  assert.equal(m.sent[1].name, "Y");
+  assert.deepEqual(m.sent[1], {
+    autostart: { before: false, after: true },
+    name: { before: "X", after: "Y" },
+  });
 });
 
 test("R-3: ketikan (hanya event input) tidak ditimpa update(state)", async () => {
@@ -458,7 +478,7 @@ test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang;
   edit(m, "exp_ble", false);
   q(m, '[data-action="save"]').click();
   await tick();
-  assert.deepEqual(setCalls(m)[0].args.settings.experimental, { drag_native: false, ble: false, wayland: true });
+  assert.deepEqual(setCalls(m)[0].args.patch, { exp_ble: { before: true, after: false }, exp_wayland: { before: false, after: true } });
 });
 
 // C-4 (review akhir): sakelar tanpa efek dinonaktifkan.
@@ -520,7 +540,7 @@ test("validasi menolak karakter kontrol dan Enter mengirim settings_set", async 
   field(m, "name").dispatch("keydown", { key: "Enter", preventDefault() {} });
   await tick();
   assert.equal(setCalls(m).length, 1);
-  assert.equal(setCalls(m)[0].args.settings.name, "Nama Enter");
+  assert.equal(setCalls(m)[0].args.patch.name.after, "Nama Enter");
 });
 
 // ---- audit UI/UX 2 ----
@@ -567,7 +587,7 @@ test("memilih kembali folder tersimpan tidak menimpa folder baru dari luar", asy
   q(m, '[data-action="save"]').click();
   await tick();
   const sent = setCalls(m).at(-1);
-  assert.equal(sent.args.settings.receive_dir, "/review/new");
+  assert.equal(sent.args.patch.receive_dir, undefined);
 });
 
 test("memilih kembali folder tersimpan selama Simpan berjalan tidak menimpa folder baru", async () => {
@@ -588,7 +608,7 @@ test("memilih kembali folder tersimpan selama Simpan berjalan tidak menimpa fold
   edit(m, "name", "Nama lain");
   q(m, '[data-action="save"]').click();
   await tick();
-  assert.equal(setCalls(m).at(-1).args.settings.receive_dir, "/review/new");
+  assert.equal(setCalls(m).at(-1).args.patch.receive_dir, undefined);
 });
 
 test("pilihan folder terakhir selama Simpan tidak hilang oleh snapshot di tengah IPC", async () => {
@@ -787,7 +807,7 @@ test("spasi yang sedang diketik di nama tidak dihapus oleh snapshot lain", async
   edit(m, "name", `${base} Utama`);
   q(m, '[data-action="save"]').click();
   await tick();
-  assert.equal(setCalls(m).at(-1).args.settings.name, `${base} Utama`);
+  assert.equal(setCalls(m).at(-1).args.patch.name.after, `${base} Utama`);
 });
 
 // ---- audit UI/UX 3 ----
@@ -866,7 +886,7 @@ test("Unavailable backends stay disabled and preserve saved preferences", async 
     edit(m, "name", "Test desktop");
     q(m, '[data-action="save"]').click();
     await tick();
-    assert.deepEqual(setCalls(m)[0].args.settings.experimental, rawSettings().experimental);
+    assert.deepEqual(Object.keys(setCalls(m)[0].args.patch), ["name"]);
   }
 });
 

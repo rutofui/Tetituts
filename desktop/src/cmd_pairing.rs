@@ -4,14 +4,16 @@
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
-//! - `endpoint`: `Endpoint` (`{type:"ip"|"ble", value}`, value tidak kosong, <= 255 karakter); `attempt`: `u64` (penghitung, angka JSON); `perms`: `Perms`.
+//! - `endpoint`: `Endpoint` (`{type:"ip"|"ble", value}`, IP atau ID BLE sesuai `routes`); `attempt`: `u64` (penghitung, angka JSON); `perms`: `Perms`.
 //! - Hasil `pair_with`: `Reply::Attempt` -> `{ attempt }`.
 
 use crate::app_rt::Rt;
+use crate::cmd_net::validate_ip_endpoint;
 use crate::cmd_state::{done, invalid, unexpected};
 use serde_json::{json, Value};
 use tetituts::engine::api::{Endpoint, EngineCommand, EngineError, Reply};
 use tetituts::proto::Perms;
+use tetituts::routes::{valid_ble_id, RouteParseError};
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn pairing_open(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
@@ -25,9 +27,12 @@ pub fn pairing_close(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn pair_with(rt: tauri::State<'_, Rt>, endpoint: Endpoint) -> Result<Value, EngineError> {
-    let (Endpoint::Ip(v) | Endpoint::Ble(v)) = &endpoint;
-    if v.trim().is_empty() || v.len() > 255 {
-        return Err(invalid("The endpoint must contain 1 to 255 characters."));
+    match &endpoint {
+        Endpoint::Ip(input) => validate_ip_endpoint(input)?,
+        Endpoint::Ble(id) if !valid_ble_id(id) => {
+            return Err(invalid(RouteParseError::BadBleId.to_string()));
+        }
+        Endpoint::Ble(_) => {}
     }
     match rt.call(EngineCommand::PairWith { endpoint })? {
         Reply::Attempt { attempt } => Ok(json!({ "attempt": attempt })),
@@ -94,19 +99,26 @@ mod tests {
     }
 
     #[test]
-    fn pair_with_rejects_bad_endpoint_without_calling_engine() {
+    fn pair_with_only_forwards_valid_ble_identifiers() {
         let h = Harness::with_reply(|_| Ok(Reply::Attempt { attempt: 1 }));
-        for ep in [
-            Endpoint::Ip(String::new()),
-            Endpoint::Ble("  ".into()),
-            Endpoint::Ip("a".repeat(256)),
-        ] {
-            assert_eq!(
-                pair_with(h.rt(), ep).unwrap_err().code,
-                "argumen_tidak_valid"
-            );
+        let cases: Vec<(String, bool)> =
+            serde_json::from_str(include_str!("../../fixtures/net/ble_ids.json")).unwrap();
+        let mut expected = Vec::new();
+        for (id, valid) in cases {
+            let endpoint = Endpoint::Ble(id);
+            let result = pair_with(h.rt(), endpoint.clone());
+            if valid {
+                result.unwrap();
+                expected.push(EngineCommand::PairWith { endpoint });
+            } else {
+                assert_eq!(
+                    result.unwrap_err().code,
+                    "argumen_tidak_valid",
+                    "{endpoint:?}"
+                );
+            }
         }
-        assert!(h.sent().is_empty());
+        assert_eq!(h.sent(), expected);
     }
 
     #[test]

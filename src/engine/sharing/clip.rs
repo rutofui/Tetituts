@@ -1117,6 +1117,9 @@ mod tests {
             Ok(read)
         }
         fn write_text(&mut self, text: &str, expect: u64) -> Result<u64, ClipWriteError> {
+            if self.write_busy {
+                return Err(ClipWriteError::Io(io::ErrorKind::WouldBlock.into()));
+            }
             self.inner.write_text(text, expect)
         }
         fn write_files(&mut self, paths: &[PathBuf], expect: u64) -> Result<u64, ClipWriteError> {
@@ -2216,6 +2219,32 @@ mod tests {
     }
 
     #[test]
+    fn k2_new_text_supersedes_busy_text() {
+        let mut r = rig(true, FocusView::Local);
+        r.host.clip.write_busy = true;
+        r.msg(HUB, offer_text(1, true, "lama"));
+        r.msg(HUB, offer_text(2, true, "baru"));
+        r.host.clip.write_busy = false;
+        for ms in [300, 600] {
+            let now = r.at(ms);
+            r.part.tick_k2(cx!(r), now);
+        }
+        assert_eq!(r.h.content(), ClipContent::Text("baru".into()));
+        let results: Vec<_> = r
+            .host
+            .sent
+            .iter()
+            .filter_map(|(peer, m)| match m {
+                Message::ClipResult { version, applied } if *peer == HUB => {
+                    Some((*version, *applied))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results, [(1, false), (2, true)]);
+    }
+
+    #[test]
     fn k2_new_text_supersedes_busy_file_before_late_cancel() {
         let mut r = rig(true, FocusView::Local);
         let offer = [7; 16];
@@ -2229,6 +2258,7 @@ mod tests {
             1,
             Ok(vec!["/verified".into()]),
         );
+        r.host.clip.write_busy = false;
         r.msg(HUB, offer_text(2, true, "baru"));
         assert!(!r.part.publication_pending(offer));
         let token = r.h.token();

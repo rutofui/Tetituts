@@ -123,12 +123,12 @@ test("state.start ulang: snapshot start() lama dibuang", async () => {
   state.reset();
 });
 
-test("harness membaca semua 16 berkas fixtures/ipc", () => {
+test("harness membaca semua berkas fixtures/ipc", () => {
   const files = fs.readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json"));
-  assert.equal(files.length, 16);
+  assert.equal(files.length, 17);
   const raw = readRawFixtures();
   assert.ok(raw.state);
-  assert.equal(Object.keys(raw.events).length, 15);
+  assert.equal(Object.keys(raw.events).length, files.length - 1);
   for (const f of files) if (f !== "app_state.json") assert.ok(f.slice(0, -5) in raw.events);
 });
 

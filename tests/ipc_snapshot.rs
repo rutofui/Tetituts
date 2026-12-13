@@ -453,24 +453,9 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
             EngineEvent::Diagnosis {
                 endpoint: "192.168.1.20:24832".into(),
                 steps: vec![
-                    DiagStep {
-                        name: "tcp".into(),
-                        status: DiagStatus::Ok,
-                        detail: "connected".into(),
-                        elapsed_ms: 3,
-                    },
-                    DiagStep {
-                        name: "tls".into(),
-                        status: DiagStatus::Failed,
-                        detail: "unknown certificate".into(),
-                        elapsed_ms: 41,
-                    },
-                    DiagStep {
-                        name: "trust".into(),
-                        status: DiagStatus::Skipped,
-                        detail: String::new(),
-                        elapsed_ms: 0,
-                    },
+                    DiagStep::new("tcp", DiagStatus::Ok, "connected", 3),
+                    DiagStep::new("tls", DiagStatus::Failed, "unknown certificate", 41),
+                    DiagStep::new("trust", DiagStatus::Skipped, "", 0),
                 ],
             },
         ),
@@ -605,6 +590,30 @@ fn snapshot_every_event_variant() {
         check_snapshot(&format!("event_{name}.json"), &render(ev));
     }
     assert_eq!(evs.len(), 7, "satu snapshot per varian EngineEvent");
+}
+
+#[test]
+fn snapshot_diagnosis_failure_and_legacy_steps() {
+    use tetituts::netdiag::{classify, Step};
+
+    let error = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+    let failure = classify(Step::Tcp, &error, Some("192.168.1.20".parse().unwrap())).into_step(
+        "tcp",
+        "Could not connect: 192.168.1.20:24832: failed (The target machine actively refused it. (os error 10061))".into(),
+        7,
+    );
+    check_snapshot("diagnosis_failed.json", &render(&failure));
+    assert_eq!(failure.code, Some(DiagCode::Refused));
+    let back: DiagStep = serde_json::from_value(to_json(&failure)).unwrap();
+    assert_eq!(back, failure);
+
+    let old: Value =
+        serde_json::from_str(include_str!("../fixtures/ipc/event_diagnosis.json")).unwrap();
+    for value in old["steps"].as_array().unwrap() {
+        let step: DiagStep = serde_json::from_value(value.clone()).unwrap();
+        assert!(step.code.is_none() && step.message.is_none() && step.advice.is_none());
+        assert_eq!(to_json(&step), *value);
+    }
 }
 
 #[test]

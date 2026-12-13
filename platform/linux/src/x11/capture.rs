@@ -39,16 +39,16 @@
 //! bekerja lewat event mentah).
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{SyncSender, TrySendError};
+use std::sync::mpsc::SyncSender;
 use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tetituts::lease::{Control as Ctl, Input};
 use tetituts::ports::{
-    Barrier, CaptureControl, CaptureMode, Captured, Chord, ChordAction, ChordMods, ForceReason,
-    InputSource, SourceCaps,
+    Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, Captured, Chord, ChordAction,
+    ChordMods, ForceReason, InputSource, SourceCaps,
 };
 
 #[cfg(target_os = "linux")]
@@ -420,179 +420,6 @@ pub(crate) fn valuator(mask: &[u32], values: &[f64], axis: usize) -> Option<f64>
     values.get(idx).copied()
 }
 
-// ------------------------------------------------------------ pompa antrean (murni)
-
-/// Menyerahkan `Captured` ke antrean engine tanpa pernah memblokir.
-pub(crate) struct Pump {
-    tx: SyncSender<Captured>,
-    backlog: VecDeque<Captured>,
-    motion: (i32, i32),
-    scroll: (i32, i32),
-    pointer: Option<(i32, i32)>,
-    at: Instant,
-    pub(crate) gone: bool,
-    /// Sejak kapan antrean engine penuh tanpa kemajuan (untuk `Overflow`).
-    stalled_since: Option<Instant>,
-    /// Jumlah event esensial yang dibuang oleh batas keras (hanya bila tak dikuras sama sekali).
-    pub(crate) dropped: u64,
-}
-
-impl Pump {
-    pub(crate) fn new(tx: SyncSender<Captured>) -> Self {
-        Pump {
-            tx,
-            backlog: VecDeque::new(),
-            motion: (0, 0),
-            scroll: (0, 0),
-            pointer: None,
-            at: Instant::now(),
-            gone: false,
-            stalled_since: None,
-            dropped: 0,
-        }
-    }
-
-    pub(crate) fn pending(&self) -> bool {
-        !self.backlog.is_empty()
-            || self.motion != (0, 0)
-            || self.scroll != (0, 0)
-            || self.pointer.is_some()
-    }
-
-    pub(crate) fn backlog_len(&self) -> usize {
-        self.backlog.len()
-    }
-
-    pub(crate) fn stalled_for(&self, now: Instant) -> Option<Duration> {
-        self.stalled_since
-            .map(|since| now.saturating_duration_since(since))
-    }
-
-    /// Serahkan keluaran dekoder: gerak/scroll digabung, sisanya esensial.
-    pub(crate) fn out(&mut self, o: Out, now: Instant) {
-        match o {
-            Out::Input(Input::Motion { dx, dy }) => self.motion(dx, dy, now),
-            Out::Input(Input::Scroll { dx, dy }) => self.scroll(dx, dy, now),
-            Out::Input(input) => self.essential(Captured::Input { input, at: now }, now),
-            Out::Chord => self.essential(Captured::Chord(ChordAction::ReturnLocal), now),
-        }
-    }
-
-    pub(crate) fn motion(&mut self, dx: i32, dy: i32, now: Instant) {
-        self.motion = (
-            self.motion.0.saturating_add(dx),
-            self.motion.1.saturating_add(dy),
-        );
-        self.at = now;
-        self.flush(now);
-    }
-
-    pub(crate) fn scroll(&mut self, dx: i32, dy: i32, now: Instant) {
-        self.scroll = (
-            self.scroll.0.saturating_add(dx),
-            self.scroll.1.saturating_add(dy),
-        );
-        self.at = now;
-        self.flush(now);
-    }
-
-    pub(crate) fn pointer(&mut self, x: i32, y: i32, now: Instant) {
-        self.pointer = Some((x, y));
-        self.at = now;
-        self.flush(now);
-    }
-
-    /// `Down`/`Up`/`Chord`/`ForceLocal`/`Stopped`: tidak boleh dibuang (kecuali batas keras).
-    /// Gabungan yang tertunda dipindah dulu ke backlog agar urutan terjaga.
-    pub(crate) fn essential(&mut self, c: Captured, now: Instant) {
-        self.spill();
-        if self.backlog.len() >= BACKLOG_HARD {
-            self.dropped += 1;
-        } else {
-            self.backlog.push_back(c);
-        }
-        self.flush(now);
-    }
-
-    fn spill(&mut self) {
-        let at = self.at;
-        if self.motion != (0, 0) {
-            let (dx, dy) = std::mem::take(&mut self.motion);
-            self.backlog.push_back(Captured::Input {
-                input: Input::Motion { dx, dy },
-                at,
-            });
-        }
-        if self.scroll != (0, 0) {
-            let (dx, dy) = std::mem::take(&mut self.scroll);
-            self.backlog.push_back(Captured::Input {
-                input: Input::Scroll { dx, dy },
-                at,
-            });
-        }
-        if let Some((x, y)) = self.pointer.take() {
-            self.backlog.push_back(Captured::Pointer { x, y, at });
-        }
-    }
-
-    fn send(&mut self, c: Captured) -> bool {
-        match self.tx.try_send(c) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => false,
-            Err(TrySendError::Disconnected(_)) => {
-                self.gone = true;
-                false
-            }
-        }
-    }
-
-    /// Coba kirim semuanya; catat sejak kapan macet.
-    pub(crate) fn flush(&mut self, now: Instant) {
-        self.drain();
-        if self.pending() && !self.gone {
-            self.stalled_since.get_or_insert(now);
-        } else {
-            self.stalled_since = None;
-        }
-    }
-
-    fn drain(&mut self) {
-        while let Some(front) = self.backlog.front().copied() {
-            if !self.send(front) {
-                return;
-            }
-            self.backlog.pop_front();
-        }
-        let at = self.at;
-        if self.motion != (0, 0) {
-            let (dx, dy) = self.motion;
-            if !self.send(Captured::Input {
-                input: Input::Motion { dx, dy },
-                at,
-            }) {
-                return;
-            }
-            self.motion = (0, 0);
-        }
-        if self.scroll != (0, 0) {
-            let (dx, dy) = self.scroll;
-            if !self.send(Captured::Input {
-                input: Input::Scroll { dx, dy },
-                at,
-            }) {
-                return;
-            }
-            self.scroll = (0, 0);
-        }
-        if let Some((x, y)) = self.pointer {
-            if !self.send(Captured::Pointer { x, y, at }) {
-                return;
-            }
-            self.pointer = None;
-        }
-    }
-}
-
 // ------------------------------------------------------------ keadaan bersama
 
 /// Seluruh keadaan capture di bawah SATU kunci. Panggilan X yang memblokir (roundtrip) tidak
@@ -621,7 +448,7 @@ impl Core {
             ctl: ControlState::new(),
             machine: Machine::new(),
             decoder: Decoder::default(),
-            pump: Pump::new(tx),
+            pump: Pump::new(tx, Instant::now()).with_backlog_limit(BACKLOG_HARD),
             kb_held: false,
             ptr_held: false,
             first_grab_sequence: 0,
@@ -630,6 +457,21 @@ impl Core {
             #[cfg(target_os = "linux")]
             cursor: None,
         }
+    }
+
+    fn enter_suppress(&mut self, first: u64, now: Instant) {
+        self.decoder = Decoder::default();
+        self.pump.mode_boundary();
+        self.first_grab_sequence = first;
+        self.machine.set_suppress(now);
+    }
+
+    fn enter_observe(&mut self) {
+        if self.suppress() {
+            self.pump.mode_boundary();
+        }
+        self.machine.set_observe();
+        self.decoder.reset_rem();
     }
 
     pub(crate) fn suppress(&self) -> bool {
@@ -663,7 +505,7 @@ impl Core {
         } = self;
         let moved = decoder.decode(ctl.chord(), suppress, raw, now, &mut |o| match o {
             Out::Chord => chord = true,
-            o => pump.out(o, now),
+            Out::Input(input) => pump.input(input, now),
         });
         if !chord {
             return (None, moved);
@@ -671,7 +513,8 @@ impl Core {
         if suppress {
             (Some(Demote::Chord), moved)
         } else {
-            self.pump.out(Out::Chord, now);
+            self.pump
+                .push(Captured::Chord(ChordAction::ReturnLocal), now);
             (None, moved)
         }
     }
@@ -700,11 +543,13 @@ impl Core {
     /// Mulai turun (`Observe`); `Some(laporan)` bila memang turun. Pemanggil melepas grab LALU
     /// memanggil [`Core::report`] (input lokal pulih sebelum engine tahu).
     pub(crate) fn begin_demote(&mut self, why: Demote) -> Option<Captured> {
-        self.machine.demote(why)
+        let event = self.machine.demote(why)?;
+        self.pump.mode_boundary();
+        Some(event)
     }
 
     pub(crate) fn report(&mut self, c: Captured, now: Instant) {
-        self.pump.essential(c, now);
+        self.pump.push(c, now);
     }
 
     /// Keputusan berkala untuk `Suppress`.
@@ -798,7 +643,7 @@ impl Shared {
         if !self.stop.load(std::sync::atomic::Ordering::SeqCst) {
             return false;
         }
-        if !g.lost || g.pump.gone || !g.pump.pending() {
+        if !g.lost || g.pump.is_disconnected() || !g.pump.pending() {
             return true;
         }
         now >= *drain_until.get_or_insert(now + LOST_DRAIN)
@@ -1327,7 +1172,7 @@ mod xcap {
                     // Up tuts chord / batas ekor: lepas grab keyboard yang tak diperlukan lagi.
                     release_excess(&mut g, conn);
                 }
-                if g.pump.gone {
+                if g.pump.is_disconnected() {
                     halt(sh, &mut g, conn, wake);
                     return;
                 }
@@ -1366,7 +1211,7 @@ mod xcap {
                 release_excess(&mut g, conn);
             }
             g.pump.flush(now);
-            if g.pump.gone {
+            if g.pump.is_disconnected() {
                 halt(sh, &mut g, conn, wake);
                 return;
             }
@@ -1434,8 +1279,7 @@ mod xcap {
             match mode {
                 CaptureMode::Observe => {
                     let mut g = sh.lock();
-                    g.machine.set_observe();
-                    g.decoder.reset_rem();
+                    g.enter_observe();
                     release_excess(&mut g, &self.conn);
                     drop(g);
                     sh.cv.notify_all();
@@ -1522,10 +1366,7 @@ mod xcap {
             g.kb_held = true;
             g.ptr_held = true;
             g.cursor = Some(cursor);
-            g.decoder = Decoder::default();
-            g.pump.spill();
-            g.first_grab_sequence = first;
-            g.machine.set_suppress(Instant::now());
+            g.enter_suppress(first, Instant::now());
             drop(g);
             sh.cv.notify_all();
             Ok(())
@@ -2175,7 +2016,10 @@ mod tests {
 
     fn pump(cap: usize) -> (Pump, Receiver<Captured>) {
         let (tx, rx) = sync_channel(cap);
-        (Pump::new(tx), rx)
+        (
+            Pump::new(tx, Instant::now()).with_backlog_limit(BACKLOG_HARD),
+            rx,
+        )
     }
 
     fn inputs(rx: &Receiver<Captured>) -> Vec<Input> {
@@ -2191,11 +2035,11 @@ mod tests {
     fn pump_coalesces_motion_and_keeps_essential_in_order() {
         let (mut p, rx) = pump(1);
         let t = Instant::now();
-        p.out(Out::Input(Input::Down(Ctl::Key(A))), t); // mengisi antrean (kapasitas 1)
-        p.out(Out::Input(Input::Motion { dx: 1, dy: 1 }), t);
-        p.out(Out::Input(Input::Motion { dx: 2, dy: 3 }), t); // digabung
-        p.out(Out::Input(Input::Up(Ctl::Key(A))), t); // motion tergulir dulu ke backlog
-        p.out(Out::Input(Input::Motion { dx: 5, dy: 5 }), t);
+        p.input(Input::Down(Ctl::Key(A)), t); // mengisi antrean (kapasitas 1)
+        p.input(Input::Motion { dx: 1, dy: 1 }, t);
+        p.input(Input::Motion { dx: 2, dy: 3 }, t); // digabung
+        p.input(Input::Up(Ctl::Key(A)), t); // motion tergulir dulu ke backlog
+        p.input(Input::Motion { dx: 5, dy: 5 }, t);
         assert!(p.pending());
         let mut got = Vec::new();
         for _ in 0..10 {
@@ -2221,10 +2065,10 @@ mod tests {
     fn pump_spill_rebuilds_scroll_and_pointer_in_order() {
         let (mut p, rx) = pump(1);
         let t = Instant::now();
-        p.out(Out::Input(Input::Down(Ctl::Key(A))), t);
-        p.scroll(1, 2, t);
+        p.input(Input::Down(Ctl::Key(A)), t);
+        p.input(Input::Scroll { dx: 1, dy: 2 }, t);
         p.pointer(3, 4, t);
-        p.out(Out::Input(Input::Up(Ctl::Key(A))), t);
+        p.input(Input::Up(Ctl::Key(A)), t);
         let mut got = Vec::new();
         for _ in 0..10 {
             got.extend(rx.try_iter());
@@ -2248,10 +2092,10 @@ mod tests {
         let (mut p, rx) = pump(1);
         let t = Instant::now();
         for i in 0..500u16 {
-            p.out(Out::Input(Input::Down(Ctl::Key(i))), t);
+            p.input(Input::Down(Ctl::Key(i)), t);
         }
         assert_eq!(p.backlog_len(), 499);
-        assert_eq!(p.dropped, 0);
+        assert_eq!(p.dropped(), 0);
         let mut n = 0;
         for _ in 0..600 {
             n += inputs(&rx).len();
@@ -2264,17 +2108,17 @@ mod tests {
     fn pump_detects_gone_consumer() {
         let (mut p, rx) = pump(1);
         drop(rx);
-        p.out(Out::Input(Input::Down(Ctl::Key(A))), Instant::now());
-        assert!(p.gone);
+        p.input(Input::Down(Ctl::Key(A)), Instant::now());
+        assert!(p.is_disconnected());
     }
 
     #[test]
     fn stall_is_measured_from_first_blocked_flush() {
         let (mut p, _rx) = pump(1);
         let t0 = Instant::now();
-        p.out(Out::Input(Input::Down(Ctl::Key(1))), t0);
+        p.input(Input::Down(Ctl::Key(1)), t0);
         assert!(p.stalled_for(t0).is_none(), "terkirim: tidak macet");
-        p.out(Out::Input(Input::Down(Ctl::Key(2))), t0);
+        p.input(Input::Down(Ctl::Key(2)), t0);
         let later = t0 + Duration::from_millis(300);
         assert_eq!(p.stalled_for(later), Some(Duration::from_millis(300)));
         p.flush(later); // masih macet: awal tidak digeser
@@ -2359,6 +2203,31 @@ mod tests {
 
     fn drain(rx: &Receiver<Captured>) -> Vec<Captured> {
         rx.try_iter().collect()
+    }
+
+    #[test]
+    fn queued_motion_stays_in_its_capture_mode() {
+        let (mut c, rx) = core(1);
+        let t = Instant::now();
+        let remote = t + Duration::from_millis(1);
+        let local = remote + Duration::from_millis(1);
+        c.pump.input(Input::Motion { dx: 1, dy: 0 }, t); // memenuhi kanal
+        c.pump.input(Input::Motion { dx: 2, dy: 0 }, t);
+        c.enter_suppress(1, remote);
+        c.pump.input(Input::Motion { dx: 3, dy: 0 }, remote);
+        c.enter_observe();
+        c.pump.input(Input::Motion { dx: 4, dy: 0 }, local);
+        for (dx, at) in [(1, t), (2, t), (3, remote), (4, local)] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Captured::Input {
+                    input: Input::Motion { dx, dy: 0 },
+                    at
+                }
+            );
+            c.pump.flush(local);
+        }
+        assert!(!c.pump.pending());
     }
 
     #[test]

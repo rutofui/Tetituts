@@ -426,23 +426,32 @@ pub(crate) struct StageIdentity {
     stage: [u64; 3],
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use unix::Receiver;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod receiver;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+pub use receiver::Receiver;
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+fn input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use unix::Stage;
+#[cfg(windows)]
+use win::Stage;
+
+#[cfg(windows)]
+pub use win::move_durable;
 #[cfg(all(windows, feature = "net"))]
 pub(crate) use win::remove_recorded_stage;
-#[cfg(windows)]
-pub use win::{move_durable, Receiver};
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub use unsupported::Receiver;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unix {
-    use super::{PublishAction, PublishOutcome, ReceivePosition, MAX_CHUNK_BYTES};
-    use crate::transfer_manifest::{
-        validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
-    };
+    use super::input;
     use rustix::{
         fd::OwnedFd,
         fs::{
@@ -452,11 +461,9 @@ mod unix {
         io::Errno,
         process::geteuid,
     };
-    use sha2::{Digest, Sha256};
     use std::{
-        collections::{BTreeMap, BTreeSet, HashMap},
         fs::File,
-        io::{self, ErrorKind, Write},
+        io::{self, ErrorKind},
         path::{Component, Path},
     };
 
@@ -524,8 +531,8 @@ mod unix {
     pub(super) struct Stage {
         destination: OwnedFd,
         directory: OwnedFd,
-        name: String,
-        published: bool,
+        pub(super) name: String,
+        pub(super) published: bool,
         cleaned: bool,
     }
 
@@ -538,7 +545,7 @@ mod unix {
         renameat_with(from, name, to, target, RenameFlags::NOREPLACE)
     }
 
-    fn rename_error(error: Errno) -> io::Error {
+    pub(super) fn rename_error(error: Errno) -> io::Error {
         if matches!(error, Errno::INVAL | Errno::NOSYS)
             || error == Errno::NOTSUP
             || error == Errno::OPNOTSUPP
@@ -553,7 +560,48 @@ mod unix {
     }
 
     impl Stage {
-        fn identity(&self) -> io::Result<super::StageIdentity> {
+        pub(super) fn create_dir(&self, path: &str) -> io::Result<()> {
+            with_parent(&self.directory, path, |parent, name| {
+                mkdirat(parent, name, Mode::RWXU)?;
+                Ok(())
+            })
+        }
+
+        pub(super) fn create_file(&self, path: &str) -> io::Result<()> {
+            open_file(
+                &self.directory,
+                path,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
+            )
+            .map(drop)
+        }
+
+        pub(super) fn open_for_write(&self, path: &str) -> io::Result<File> {
+            let file = open_file(&self.directory, path, OFlags::WRONLY)?;
+            #[cfg(target_os = "macos")]
+            quarantine(&file);
+            Ok(file)
+        }
+
+        pub(super) fn remove_entry(&self, name: &str) -> io::Result<()> {
+            remove_entry(&self.directory, name)
+        }
+
+        pub(super) fn entry_mover() -> impl FnMut(&Self, &str, &str) -> io::Result<()> {
+            |stage, name, target| {
+                rename_exclusively(&stage.directory, name, &stage.destination, target)
+                    .map_err(rename_error)
+            }
+        }
+
+        pub(super) fn keeps_staged(error: &io::Error) -> bool {
+            matches!(
+                error.kind(),
+                ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+            )
+        }
+
+        pub(super) fn identity(&self) -> io::Result<super::StageIdentity> {
             Ok(super::StageIdentity {
                 parent: file_id(&self.destination)?,
                 stage: file_id(&self.directory)?,
@@ -579,7 +627,7 @@ mod unix {
             })
         }
 
-        fn clean(&mut self) -> io::Result<()> {
+        pub(super) fn clean(&mut self) -> io::Result<()> {
             if self.cleaned {
                 return Ok(());
             }
@@ -590,7 +638,7 @@ mod unix {
             Ok(())
         }
 
-        fn check_name(&self) -> io::Result<Stat> {
+        pub(super) fn check_name(&self) -> io::Result<Stat> {
             let opened = fstat(&self.directory)?;
             let named = statat(
                 &self.destination,
@@ -603,7 +651,7 @@ mod unix {
             Ok(opened)
         }
 
-        fn publish(&mut self, name: &str) -> io::Result<()> {
+        pub(super) fn publish(&mut self, name: &str) -> io::Result<()> {
             // An existing entry can be an alias of the staging name itself.
             // Reject this no-op explicitly. Exclusive rename handles all conflicts.
             let staging = self.check_name()?;
@@ -681,7 +729,7 @@ mod unix {
     /// Gatekeeper memeriksa pembukaan pertamanya seperti berkas unduhan. Format
     /// `flag;waktu-hex;agen;`. Gagal diabaikan (sistem berkas tanpa xattr).
     #[cfg(target_os = "macos")]
-    pub(super) fn quarantine(file: &File) {
+    fn quarantine(file: &File) {
         let secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -716,399 +764,6 @@ mod unix {
         let subdirectory = openat(directory, name, DIRECTORY_FLAGS, Mode::empty())?;
         clear_directory(&subdirectory)?;
         unlinkat(directory, name, AtFlags::REMOVEDIR)?;
-        Ok(())
-    }
-
-    /// Entri tingkat atas manifest: (indeks, nama) urut indeks. Indeks = entri
-    /// satu-komponen bila ada, selain itu entri pertama di bawah direktori implisit.
-    fn top_level_entries(entries: &[ManifestEntry]) -> Vec<(u32, String)> {
-        let mut by_name: HashMap<&str, u32> = HashMap::new();
-        for (index, entry) in entries.iter().enumerate() {
-            let (first, rest) = match entry.path.split_once('/') {
-                Some((first, _)) => (first, false),
-                None => (entry.path.as_str(), true),
-            };
-            let slot = by_name.entry(first).or_insert(index as u32);
-            if rest {
-                *slot = index as u32;
-            }
-        }
-        let mut tops: Vec<(u32, String)> = by_name
-            .into_iter()
-            .map(|(name, index)| (index, name.to_owned()))
-            .collect();
-        tops.sort();
-        tops
-    }
-
-    fn input(message: &'static str) -> io::Error {
-        io::Error::new(ErrorKind::InvalidInput, message)
-    }
-
-    struct ActiveFile {
-        file: File,
-        offset: u64,
-        digest: Sha256,
-    }
-
-    /// One receiving transaction, with at most one active file at a time.
-    pub struct Receiver {
-        manifest: ValidatedManifest,
-        hashes: Vec<[u8; 32]>,
-        file_index: usize,
-        hash_index: usize,
-        stage: Stage,
-        active: Option<ActiveFile>,
-        failed: bool,
-        tops: Vec<(u32, String)>,
-        done: BTreeMap<u32, PublishOutcome>,
-        conflicts: BTreeSet<u32>,
-        entries_started: bool,
-    }
-
-    impl Receiver {
-        /// Expected SHA-256 digests follow the order of file entries in the manifest.
-        /// Includes a digest for each empty file.
-        pub fn begin(
-            destination: &Path,
-            manifest: ValidatedManifest,
-            hashes: Vec<[u8; 32]>,
-            byte_limit: u64,
-        ) -> io::Result<Self> {
-            Self::begin_recorded(destination, manifest, hashes, byte_limit, |_, _| Ok(()))
-        }
-
-        pub(crate) fn begin_recorded(
-            destination: &Path,
-            manifest: ValidatedManifest,
-            hashes: Vec<[u8; 32]>,
-            byte_limit: u64,
-            record: impl FnOnce(&str, &dyn Fn() -> io::Result<super::StageIdentity>) -> io::Result<()>,
-        ) -> io::Result<Self> {
-            if manifest.total_file_bytes() > byte_limit {
-                return Err(input("manifest exceeds the receive byte limit"));
-            }
-            let file_count = manifest
-                .entries()
-                .iter()
-                .filter(|entry| entry.kind == EntryKind::File)
-                .count();
-            if file_count != hashes.len() {
-                return Err(input("expected one digest per file"));
-            }
-
-            let mut directories = BTreeSet::new();
-            for entry in manifest.entries() {
-                if entry.kind == EntryKind::Directory {
-                    directories.insert(entry.path.as_str());
-                }
-                directories.extend(
-                    entry
-                        .path
-                        .match_indices('/')
-                        .map(|(index, _)| &entry.path[..index]),
-                );
-                if directories.len() > MAX_ENTRIES - file_count {
-                    return Err(input("manifest exceeds the filesystem object limit"));
-                }
-            }
-            let stage = Stage::create(destination, super::new_stage_name()?)?;
-            record(&stage.name, &|| stage.identity())?;
-            // Parents sort before children. Create each distinct manifest spelling
-            // exclusively so case/Unicode aliases supplied by the volume collide.
-            for path in directories {
-                with_parent(&stage.directory, path, |parent, name| {
-                    mkdirat(parent, name, Mode::RWXU)?;
-                    Ok(())
-                })?;
-            }
-            for entry in manifest
-                .entries()
-                .iter()
-                .filter(|entry| entry.kind == EntryKind::File)
-            {
-                open_file(
-                    &stage.directory,
-                    &entry.path,
-                    OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY,
-                )?;
-            }
-            let tops = top_level_entries(manifest.entries());
-            let mut receiver = Self {
-                tops,
-                done: BTreeMap::new(),
-                conflicts: BTreeSet::new(),
-                entries_started: false,
-                stage,
-                manifest,
-                hashes,
-                file_index: 0,
-                hash_index: 0,
-                active: None,
-                failed: false,
-            };
-            receiver.advance()?;
-            Ok(receiver)
-        }
-
-        fn advance(&mut self) -> io::Result<()> {
-            while let Some(entry) = self.manifest.entries().get(self.file_index) {
-                if entry.kind == EntryKind::File {
-                    let file = open_file(&self.stage.directory, &entry.path, OFlags::WRONLY)?;
-                    #[cfg(target_os = "macos")]
-                    quarantine(&file);
-                    let digest = Sha256::new();
-                    if entry.size != 0 {
-                        self.active = Some(ActiveFile {
-                            file,
-                            offset: 0,
-                            digest,
-                        });
-                        return Ok(());
-                    }
-                    check_digest(digest, &self.hashes[self.hash_index])?;
-                    file.sync_all()?;
-                    self.hash_index += 1;
-                }
-                self.file_index += 1;
-            }
-            Ok(())
-        }
-
-        /// The accepted prefix in the current in-memory transaction.
-        pub fn position(&self) -> Option<ReceivePosition> {
-            self.active.as_ref().map(|file| ReceivePosition {
-                file_index: self.file_index,
-                offset: file.offset,
-            })
-        }
-
-        pub fn is_complete(&self) -> bool {
-            !self.failed && !self.stage.published && self.active.is_none()
-        }
-
-        /// Accept exactly the next range of bytes. Invalid ranges are retryable.
-        /// Disk and integrity failures invalidate the transaction.
-        pub fn write_chunk(&mut self, position: ReceivePosition, bytes: &[u8]) -> io::Result<()> {
-            if bytes.is_empty()
-                || bytes.len() > MAX_CHUNK_BYTES
-                || self.position() != Some(position)
-            {
-                return Err(input("unexpected transfer position or chunk length"));
-            }
-            let size = self.manifest.entries()[position.file_index].size;
-            if bytes.len() as u64 > size - position.offset {
-                return Err(input("chunk exceeds the declared file size"));
-            }
-            let result = self.write_validated(bytes, size);
-            if result.is_err() {
-                self.failed = true;
-                self.active = None;
-                let _ = self.stage.clean();
-            }
-            result
-        }
-
-        fn write_validated(&mut self, bytes: &[u8], size: u64) -> io::Result<()> {
-            let active = self
-                .active
-                .as_mut()
-                .expect("range validation requires an active file");
-            active.file.write_all(bytes)?;
-            active.digest.update(bytes);
-            active.offset += bytes.len() as u64;
-            if active.offset == size {
-                let active = self.active.take().expect("completed file is active");
-                check_digest(active.digest, &self.hashes[self.hash_index])?;
-                active.file.sync_all()?;
-                self.file_index += 1;
-                self.hash_index += 1;
-                self.advance()?;
-            }
-            Ok(())
-        }
-
-        /// Atomically publish the complete transfer without replacing any existing entry.
-        /// An occupied name leaves the verified transfer available for another name.
-        pub fn publish(&mut self, name: &str) -> io::Result<()> {
-            if self.failed || self.stage.published || self.active.is_some() || self.entries_started
-            {
-                return Err(input("transfer is not ready to publish"));
-            }
-            if name.contains('/') {
-                return Err(input("publication requires a single folder name"));
-            }
-            validate(vec![ManifestEntry {
-                path: name.to_owned(),
-                kind: EntryKind::Directory,
-                size: 0,
-            }])
-            .map_err(|_| input("invalid publication folder name"))?;
-            self.stage.publish(name)
-        }
-
-        /// Entri tingkat atas manifest: (indeks, nama), urut manifest.
-        pub fn top_level(&self) -> Vec<(u32, String)> {
-            self.tops.clone()
-        }
-
-        /// Indeks entri tingkat atas yang masih di staging (belum berstatus akhir).
-        pub fn pending(&self) -> Vec<u32> {
-            self.tops
-                .iter()
-                .map(|&(index, _)| index)
-                .filter(|index| !self.done.contains_key(index))
-                .collect()
-        }
-
-        /// Semua hasil akhir (terbit, dilewati, gagal) sejauh ini, urut indeks.
-        pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
-            self.done
-                .iter()
-                .map(|(&index, outcome)| (index, outcome.clone()))
-                .collect()
-        }
-
-        /// Terbitkan per entri tingkat atas dengan rename tanpa-menimpa. Hanya bila
-        /// transfer lengkap, tidak gagal, dan `publish` belum dipakai (selain itu
-        /// `InvalidInput`). Indeks tak dikenal atau nama `Rename` tidak sah ditolak
-        /// (`InvalidInput`) sebelum menyentuh apa pun; aksi untuk entri yang sudah
-        /// berstatus akhir diabaikan. Hanya entri baru yang memakai `Keep` secara
-        /// default. Konflik memerlukan aksi eksplisit pada percobaan berikutnya.
-        /// `authorize` dipanggil sebelum tiap rename/hapus; `Err` menghentikan
-        /// panggilan (yang sudah terbit tetap terbit dan tercatat di `outcomes`).
-        /// `Conflict` (nama terpakai atau nama cadangan `.tetituts-`) bukan status
-        /// akhir: entri tetap di staging. Volume tanpa rename eksklusif mengembalikan
-        /// `Unsupported`, dan entri tetap pending. Galat I/O lain = `Failed` (pohon staging
-        /// entri dihapus). Setelah semua entri berstatus akhir staging dihapus.
-        /// Kembalian: hasil entri yang disentuh panggilan ini, urut manifest.
-        pub fn publish_entries(
-            &mut self,
-            actions: &[(u32, PublishAction)],
-            authorize: impl FnMut() -> io::Result<()>,
-        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
-            self.publish_entries_with(actions, authorize, rename_exclusively)
-        }
-
-        pub(super) fn publish_entries_with(
-            &mut self,
-            actions: &[(u32, PublishAction)],
-            mut authorize: impl FnMut() -> io::Result<()>,
-            rename: impl Fn(&OwnedFd, &str, &OwnedFd, &str) -> rustix::io::Result<()>,
-        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
-            if self.failed || self.stage.published || self.active.is_some() {
-                return Err(input("transfer is not ready to publish"));
-            }
-            let mut chosen: HashMap<u32, &PublishAction> = HashMap::new();
-            for (index, action) in actions {
-                if self
-                    .tops
-                    .binary_search_by_key(index, |&(top, _)| top)
-                    .is_err()
-                {
-                    return Err(input("unknown top-level entry index"));
-                }
-                if let PublishAction::Rename(name) = action {
-                    super::validate_publish_name(name)?;
-                }
-                chosen.insert(*index, action);
-            }
-            if self.done.len() == self.tops.len() {
-                return Ok(Vec::new());
-            }
-            self.entries_started = true;
-            self.stage.check_name()?;
-
-            let mut results = Vec::new();
-            for (index, name) in &self.tops {
-                if self.done.contains_key(index) {
-                    continue;
-                }
-                // A conflict stays staged until the owner explicitly chooses an
-                // action, even if the original name is now free.
-                let action = match chosen.get(index) {
-                    Some(action) => *action,
-                    None if self.conflicts.contains(index) => continue,
-                    None => &PublishAction::Keep,
-                };
-                let outcome = match action {
-                    PublishAction::Skip => {
-                        authorize()?;
-                        match remove_entry(&self.stage.directory, name) {
-                            Ok(()) => PublishOutcome::Skipped,
-                            Err(_) => PublishOutcome::Failed,
-                        }
-                    }
-                    PublishAction::Keep | PublishAction::Rename(_) => {
-                        let (target, renamed) = match action {
-                            PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
-                            _ => (name.as_str(), None),
-                        };
-                        if renamed.is_none()
-                            && target
-                                .get(..10)
-                                .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
-                        {
-                            PublishOutcome::Conflict
-                        } else {
-                            authorize()?;
-                            match rename(
-                                &self.stage.directory,
-                                name,
-                                &self.stage.destination,
-                                target,
-                            )
-                            .map_err(rename_error)
-                            {
-                                Ok(()) => PublishOutcome::Published { renamed },
-                                Err(e)
-                                    if e.kind() == ErrorKind::AlreadyExists
-                                        || e.kind() == ErrorKind::DirectoryNotEmpty =>
-                                {
-                                    PublishOutcome::Conflict
-                                }
-                                // No atomic no-replace move is available on this volume.
-                                // Keep this verified entry pending for its owner's cleanup or retry.
-                                Err(e) if e.kind() == ErrorKind::Unsupported => return Err(e),
-                                Err(_) => {
-                                    let _ = remove_entry(&self.stage.directory, name);
-                                    PublishOutcome::Failed
-                                }
-                            }
-                        }
-                    }
-                };
-                if outcome == PublishOutcome::Conflict {
-                    self.conflicts.insert(*index);
-                } else {
-                    self.conflicts.remove(index);
-                    self.done.insert(*index, outcome.clone());
-                }
-                results.push((*index, outcome));
-            }
-            if self.done.len() == self.tops.len() {
-                let _ = self.stage.clean();
-            }
-            Ok(results)
-        }
-
-        /// Remove staged files and report a cleanup error to the caller.
-        pub fn cancel(mut self) -> io::Result<()> {
-            self.active = None;
-            if self.stage.published {
-                return Ok(());
-            }
-            self.stage.clean()
-        }
-    }
-
-    fn check_digest(digest: Sha256, expected: &[u8; 32]) -> io::Result<()> {
-        if digest.finalize().as_slice() != expected {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "file SHA-256 mismatch",
-            ));
-        }
         Ok(())
     }
 }
@@ -1192,19 +847,14 @@ mod winpure {
 
 #[cfg(windows)]
 mod win {
+    use super::input;
     use super::winpure::{
         is_transient_code, join_manifest, keeps_staged_code, take_retry_delay, wide_path,
         MOVE_RETRY_BUDGET_MS,
     };
-    use super::{PublishAction, PublishOutcome, ReceivePosition, MAX_CHUNK_BYTES};
-    use crate::transfer_manifest::{
-        validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
-    };
-    use sha2::{Digest, Sha256};
     use std::{
-        collections::{BTreeMap, BTreeSet, HashMap},
         fs::{self, File, OpenOptions},
-        io::{self, ErrorKind, Write},
+        io::{self, ErrorKind},
         os::windows::{
             ffi::OsStrExt,
             fs::{MetadataExt, OpenOptionsExt},
@@ -1227,16 +877,6 @@ mod win {
     // - ACL tujuan tidak diperiksa/diperketat (lihat `private::ensure_private_dir`).
     // - Yang ditolak hanya symlink/junction (`file_type().is_symlink()`: reparse
     //   point name-surrogate); placeholder OneDrive/dedup diterima.
-
-    fn input(message: &'static str) -> io::Error {
-        io::Error::new(ErrorKind::InvalidInput, message)
-    }
-
-    /// Galat yang membiarkan entri tetap di staging (dapat dicoba lagi), bukan dihapus.
-    fn keeps_staged(error: &io::Error) -> bool {
-        error.kind() == ErrorKind::AlreadyExists
-            || error.raw_os_error().is_some_and(keeps_staged_code)
-    }
 
     /// `move_no_replace` dengan percobaan ulang bertahap untuk galat sesaat, memakai anggaran
     /// jeda bersama `budget` (ms) milik pemanggil.
@@ -1428,8 +1068,8 @@ mod win {
         _destination_pin: File,
         dir: PathBuf,
         pin: Option<File>,
-        name: String,
-        published: bool,
+        pub(super) name: String,
+        pub(super) published: bool,
         cleaned: bool,
     }
 
@@ -1451,7 +1091,44 @@ mod win {
     }
 
     impl Stage {
-        fn identity(&self) -> io::Result<super::StageIdentity> {
+        pub(super) fn create_dir(&self, path: &str) -> io::Result<()> {
+            fs::create_dir(join_manifest(&self.dir, path))
+        }
+
+        pub(super) fn create_file(&self, path: &str) -> io::Result<()> {
+            open_file(&join_manifest(&self.dir, path), true).map(drop)
+        }
+
+        pub(super) fn open_for_write(&self, path: &str) -> io::Result<File> {
+            open_file(&join_manifest(&self.dir, path), false)
+        }
+
+        pub(super) fn remove_entry(&self, name: &str) -> io::Result<()> {
+            remove_entry(&self.dir.join(name))
+        }
+
+        pub(super) fn entry_mover() -> impl FnMut(&Self, &str, &str) -> io::Result<()> {
+            // All entries in one publish call share a single retry budget.
+            let mut retry_budget = MOVE_RETRY_BUDGET_MS;
+            move |stage, name, target| {
+                let source = stage.dir.join(name);
+                if fs::symlink_metadata(&source)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(true)
+                {
+                    return Err(io::Error::other("missing or linked staging entry"));
+                }
+                move_with_retry(&source, &stage.destination.join(target), &mut retry_budget)
+            }
+        }
+
+        // A persistent sharing violation or access denial is also retryable (GF-WIN.9).
+        pub(super) fn keeps_staged(error: &io::Error) -> bool {
+            error.kind() == ErrorKind::AlreadyExists
+                || error.raw_os_error().is_some_and(keeps_staged_code)
+        }
+
+        pub(super) fn identity(&self) -> io::Result<super::StageIdentity> {
             Ok(super::StageIdentity {
                 parent: file_id(&self._destination_pin)?,
                 stage: file_id(self.pin.as_ref().ok_or(io::ErrorKind::NotFound)?)?,
@@ -1486,7 +1163,7 @@ mod win {
             })
         }
 
-        fn clean(&mut self) -> io::Result<()> {
+        pub(super) fn clean(&mut self) -> io::Result<()> {
             if self.cleaned {
                 return Ok(());
             }
@@ -1496,14 +1173,14 @@ mod win {
             Ok(())
         }
 
-        fn check_name(&self) -> io::Result<()> {
+        pub(super) fn check_name(&self) -> io::Result<()> {
             if self.pin.is_none() {
                 return Err(io::Error::other("staging directory is no longer pinned"));
             }
             Ok(())
         }
 
-        fn publish(&mut self, name: &str) -> io::Result<()> {
+        pub(super) fn publish(&mut self, name: &str) -> io::Result<()> {
             self.check_name()?;
             if name.eq_ignore_ascii_case(&self.name) {
                 return Err(ErrorKind::AlreadyExists.into());
@@ -1552,368 +1229,6 @@ mod win {
             ));
         }
         Ok(file)
-    }
-
-    /// Entri tingkat atas manifest: (indeks, nama) urut indeks (sama dengan Unix).
-    fn top_level_entries(entries: &[ManifestEntry]) -> Vec<(u32, String)> {
-        let mut by_name: HashMap<&str, u32> = HashMap::new();
-        for (index, entry) in entries.iter().enumerate() {
-            let (first, rest) = match entry.path.split_once('/') {
-                Some((first, _)) => (first, false),
-                None => (entry.path.as_str(), true),
-            };
-            let slot = by_name.entry(first).or_insert(index as u32);
-            if rest {
-                *slot = index as u32;
-            }
-        }
-        let mut tops: Vec<(u32, String)> = by_name
-            .into_iter()
-            .map(|(name, index)| (index, name.to_owned()))
-            .collect();
-        tops.sort();
-        tops
-    }
-
-    struct ActiveFile {
-        file: File,
-        offset: u64,
-        digest: Sha256,
-    }
-
-    /// One receiving transaction, with at most one active file at a time.
-    pub struct Receiver {
-        manifest: ValidatedManifest,
-        hashes: Vec<[u8; 32]>,
-        file_index: usize,
-        hash_index: usize,
-        stage: Stage,
-        active: Option<ActiveFile>,
-        failed: bool,
-        tops: Vec<(u32, String)>,
-        done: BTreeMap<u32, PublishOutcome>,
-        conflicts: BTreeSet<u32>,
-        entries_started: bool,
-    }
-
-    impl Receiver {
-        /// Expected SHA-256 digests follow the order of file entries in the manifest.
-        /// Includes a digest for each empty file.
-        pub fn begin(
-            destination: &Path,
-            manifest: ValidatedManifest,
-            hashes: Vec<[u8; 32]>,
-            byte_limit: u64,
-        ) -> io::Result<Self> {
-            Self::begin_recorded(destination, manifest, hashes, byte_limit, |_, _| Ok(()))
-        }
-
-        pub(crate) fn begin_recorded(
-            destination: &Path,
-            manifest: ValidatedManifest,
-            hashes: Vec<[u8; 32]>,
-            byte_limit: u64,
-            record: impl FnOnce(&str, &dyn Fn() -> io::Result<super::StageIdentity>) -> io::Result<()>,
-        ) -> io::Result<Self> {
-            if manifest.total_file_bytes() > byte_limit {
-                return Err(input("manifest exceeds the receive byte limit"));
-            }
-            let file_count = manifest
-                .entries()
-                .iter()
-                .filter(|entry| entry.kind == EntryKind::File)
-                .count();
-            if file_count != hashes.len() {
-                return Err(input("expected one digest per file"));
-            }
-
-            let mut directories = BTreeSet::new();
-            for entry in manifest.entries() {
-                if entry.kind == EntryKind::Directory {
-                    directories.insert(entry.path.as_str());
-                }
-                directories.extend(
-                    entry
-                        .path
-                        .match_indices('/')
-                        .map(|(index, _)| &entry.path[..index]),
-                );
-                if directories.len() > MAX_ENTRIES - file_count {
-                    return Err(input("manifest exceeds the filesystem object limit"));
-                }
-            }
-            let stage = Stage::create(destination, super::new_stage_name()?)?;
-            record(&stage.name, &|| stage.identity())?;
-            // Parents sort before children. `create_dir` fails when the name exists,
-            // so case-insensitive aliases on the volume collide.
-            for path in directories {
-                fs::create_dir(join_manifest(&stage.dir, path))?;
-            }
-            for entry in manifest
-                .entries()
-                .iter()
-                .filter(|entry| entry.kind == EntryKind::File)
-            {
-                open_file(&join_manifest(&stage.dir, &entry.path), true)?;
-            }
-            let tops = top_level_entries(manifest.entries());
-            let mut receiver = Self {
-                tops,
-                done: BTreeMap::new(),
-                conflicts: BTreeSet::new(),
-                entries_started: false,
-                stage,
-                manifest,
-                hashes,
-                file_index: 0,
-                hash_index: 0,
-                active: None,
-                failed: false,
-            };
-            receiver.advance()?;
-            Ok(receiver)
-        }
-
-        fn advance(&mut self) -> io::Result<()> {
-            while let Some(entry) = self.manifest.entries().get(self.file_index) {
-                if entry.kind == EntryKind::File {
-                    let file = open_file(&join_manifest(&self.stage.dir, &entry.path), false)?;
-                    let digest = Sha256::new();
-                    if entry.size != 0 {
-                        self.active = Some(ActiveFile {
-                            file,
-                            offset: 0,
-                            digest,
-                        });
-                        return Ok(());
-                    }
-                    check_digest(digest, &self.hashes[self.hash_index])?;
-                    file.sync_all()?;
-                    self.hash_index += 1;
-                }
-                self.file_index += 1;
-            }
-            Ok(())
-        }
-
-        /// The accepted prefix in the current in-memory transaction.
-        pub fn position(&self) -> Option<ReceivePosition> {
-            self.active.as_ref().map(|file| ReceivePosition {
-                file_index: self.file_index,
-                offset: file.offset,
-            })
-        }
-
-        pub fn is_complete(&self) -> bool {
-            !self.failed && !self.stage.published && self.active.is_none()
-        }
-
-        /// Accept exactly the next range of bytes. Invalid ranges are retryable.
-        /// Disk and integrity failures invalidate the transaction.
-        pub fn write_chunk(&mut self, position: ReceivePosition, bytes: &[u8]) -> io::Result<()> {
-            if bytes.is_empty()
-                || bytes.len() > MAX_CHUNK_BYTES
-                || self.position() != Some(position)
-            {
-                return Err(input("unexpected transfer position or chunk length"));
-            }
-            let size = self.manifest.entries()[position.file_index].size;
-            if bytes.len() as u64 > size - position.offset {
-                return Err(input("chunk exceeds the declared file size"));
-            }
-            let result = self.write_validated(bytes, size);
-            if result.is_err() {
-                self.failed = true;
-                self.active = None;
-                let _ = self.stage.clean();
-            }
-            result
-        }
-
-        fn write_validated(&mut self, bytes: &[u8], size: u64) -> io::Result<()> {
-            let active = self
-                .active
-                .as_mut()
-                .expect("range validation requires an active file");
-            active.file.write_all(bytes)?;
-            active.digest.update(bytes);
-            active.offset += bytes.len() as u64;
-            if active.offset == size {
-                let active = self.active.take().expect("completed file is active");
-                check_digest(active.digest, &self.hashes[self.hash_index])?;
-                active.file.sync_all()?;
-                self.file_index += 1;
-                self.hash_index += 1;
-                self.advance()?;
-            }
-            Ok(())
-        }
-
-        /// Atomically publish the complete transfer without replacing any existing entry.
-        /// An occupied name leaves the verified transfer available for another name.
-        pub fn publish(&mut self, name: &str) -> io::Result<()> {
-            if self.failed || self.stage.published || self.active.is_some() || self.entries_started
-            {
-                return Err(input("transfer is not ready to publish"));
-            }
-            if name.contains('/') {
-                return Err(input("publication requires a single folder name"));
-            }
-            validate(vec![ManifestEntry {
-                path: name.to_owned(),
-                kind: EntryKind::Directory,
-                size: 0,
-            }])
-            .map_err(|_| input("invalid publication folder name"))?;
-            self.stage.publish(name)
-        }
-
-        /// Entri tingkat atas manifest: (indeks, nama), urut manifest.
-        pub fn top_level(&self) -> Vec<(u32, String)> {
-            self.tops.clone()
-        }
-
-        /// Indeks entri tingkat atas yang masih di staging (belum berstatus akhir).
-        pub fn pending(&self) -> Vec<u32> {
-            self.tops
-                .iter()
-                .map(|&(index, _)| index)
-                .filter(|index| !self.done.contains_key(index))
-                .collect()
-        }
-
-        /// Semua hasil akhir (terbit, dilewati, gagal) sejauh ini, urut indeks.
-        pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
-            self.done
-                .iter()
-                .map(|(&index, outcome)| (index, outcome.clone()))
-                .collect()
-        }
-
-        /// Kontrak sama dengan Unix: terbitkan per entri tingkat atas dengan pindah
-        /// tanpa-menimpa; `Conflict` (nama terpakai atau awalan cadangan
-        /// `.tetituts-`) tetap di staging; galat lain = `Failed` (pohon entri dihapus).
-        /// Tambahan Windows: entri yang menjadi reparse point di staging tidak
-        /// diterbitkan (dihapus sebagai link, `Failed`).
-        pub fn publish_entries(
-            &mut self,
-            actions: &[(u32, PublishAction)],
-            mut authorize: impl FnMut() -> io::Result<()>,
-        ) -> io::Result<Vec<(u32, PublishOutcome)>> {
-            if self.failed || self.stage.published || self.active.is_some() {
-                return Err(input("transfer is not ready to publish"));
-            }
-            let mut chosen: HashMap<u32, &PublishAction> = HashMap::new();
-            for (index, action) in actions {
-                if self
-                    .tops
-                    .binary_search_by_key(index, |&(top, _)| top)
-                    .is_err()
-                {
-                    return Err(input("unknown top-level entry index"));
-                }
-                if let PublishAction::Rename(name) = action {
-                    super::validate_publish_name(name)?;
-                }
-                chosen.insert(*index, action);
-            }
-            if self.done.len() == self.tops.len() {
-                return Ok(Vec::new());
-            }
-            self.entries_started = true;
-            self.stage.check_name()?;
-
-            let mut results = Vec::new();
-            let mut retry_budget = MOVE_RETRY_BUDGET_MS;
-            for (index, name) in &self.tops {
-                if self.done.contains_key(index) {
-                    continue;
-                }
-                // A conflict stays staged until the owner explicitly chooses an
-                // action, even if the original name is now free.
-                let action = match chosen.get(index) {
-                    Some(action) => *action,
-                    None if self.conflicts.contains(index) => continue,
-                    None => &PublishAction::Keep,
-                };
-                let source = self.stage.dir.join(name);
-                let outcome = match action {
-                    PublishAction::Skip => {
-                        authorize()?;
-                        match remove_entry(&source) {
-                            Ok(()) => PublishOutcome::Skipped,
-                            Err(_) => PublishOutcome::Failed,
-                        }
-                    }
-                    PublishAction::Keep | PublishAction::Rename(_) => {
-                        let (target, renamed) = match action {
-                            PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
-                            _ => (name.as_str(), None),
-                        };
-                        if renamed.is_none()
-                            && target
-                                .get(..10)
-                                .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
-                        {
-                            PublishOutcome::Conflict
-                        } else {
-                            authorize()?;
-                            let linked = fs::symlink_metadata(&source)
-                                .map(|metadata| metadata.file_type().is_symlink())
-                                .unwrap_or(true);
-                            if linked {
-                                let _ = remove_entry(&source);
-                                PublishOutcome::Failed
-                            } else {
-                                let to = self.stage.destination.join(target);
-                                match move_with_retry(&source, &to, &mut retry_budget) {
-                                    Ok(()) => PublishOutcome::Published { renamed },
-                                    // Ada atau galat sesaat yang menetap: tetap di staging.
-                                    // `Conflict` di sini juga bisa berarti berkas sibuk/izin
-                                    // (ERROR_ACCESS_DENIED/SHARING_VIOLATION), bukan hanya
-                                    // bentrok nama (GF-WIN.9; KEWAJIBAN ke WS-80).
-                                    Err(error) if keeps_staged(&error) => PublishOutcome::Conflict,
-                                    Err(_) => {
-                                        let _ = remove_entry(&source);
-                                        PublishOutcome::Failed
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                if outcome == PublishOutcome::Conflict {
-                    self.conflicts.insert(*index);
-                } else {
-                    self.conflicts.remove(index);
-                    self.done.insert(*index, outcome.clone());
-                }
-                results.push((*index, outcome));
-            }
-            if self.done.len() == self.tops.len() {
-                let _ = self.stage.clean();
-            }
-            Ok(results)
-        }
-
-        /// Remove staged files and report a cleanup error to the caller.
-        pub fn cancel(mut self) -> io::Result<()> {
-            self.active = None;
-            if self.stage.published {
-                return Ok(());
-            }
-            self.stage.clean()
-        }
-    }
-
-    fn check_digest(digest: Sha256, expected: &[u8; 32]) -> io::Result<()> {
-        if digest.finalize().as_slice() != expected {
-            return Err(io::Error::new(
-                ErrorKind::InvalidData,
-                "file SHA-256 mismatch",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -2092,10 +1407,6 @@ mod unsupported {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 #[test]
 fn forced_staging_collision_preserves_existing_directory_and_contents() {
-    #[cfg(not(windows))]
-    use unix::Stage;
-    #[cfg(windows)]
-    use win::Stage;
     let tmp = tempfile::tempdir().unwrap();
     let root = prepare_receive_dir(tmp.path()).unwrap();
     let name = new_stage_name().unwrap();
@@ -2110,14 +1421,16 @@ fn forced_staging_collision_preserves_existing_directory_and_contents() {
     assert_eq!(std::fs::read(stage.join("sentinel")).unwrap(), b"original");
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
 mod tests {
     use super::*;
     use crate::transfer_manifest::{
         validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_DEPTH, MAX_ENTRIES,
     };
     use sha2::{Digest, Sha256};
-    use std::{fs, io::ErrorKind, os::unix::fs::symlink, path::PathBuf};
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    use std::{fs, io::ErrorKind, path::PathBuf};
     use tempfile::TempDir;
 
     fn destination() -> (TempDir, PathBuf) {
@@ -2183,10 +1496,13 @@ mod tests {
         receiver.publish("chosen-folder").unwrap();
         let published = path.join("chosen-folder");
         assert_eq!(
-            fs::read(published.join("日本語/deeper/content")).unwrap(),
+            fs::read(published.join("日本語").join("deeper").join("content")).unwrap(),
             b"abcdef"
         );
-        assert_eq!(fs::read(published.join("日本語/empty")).unwrap(), b"");
+        assert_eq!(
+            fs::read(published.join("日本語").join("empty")).unwrap(),
+            b""
+        );
         assert!(published.join("empty-dir").is_dir());
         assert_eq!(fs::read_dir(path).unwrap().count(), 3);
     }
@@ -2214,6 +1530,61 @@ mod tests {
                 "{f}: {v}"
             );
         }
+    }
+
+    #[test]
+    fn invalid_chunks_preserve_the_accepted_prefix_for_retry() {
+        let (_temporary, path) = destination();
+        let bytes = vec![42; MAX_CHUNK_BYTES + 1];
+        let size = bytes.len() as u64;
+        let offer = manifest(&[
+            ("folder", EntryKind::Directory, 0),
+            ("empty", EntryKind::File, 0),
+            ("folder/file", EntryKind::File, size),
+        ]);
+        let mut receiver =
+            Receiver::begin(&path, offer, vec![hash(b""), hash(&bytes)], size).unwrap();
+        let start = ReceivePosition {
+            file_index: 2,
+            offset: 0,
+        };
+        assert_eq!(receiver.position(), Some(start));
+        for invalid in [&[][..], &bytes[..]] {
+            assert_eq!(
+                receiver.write_chunk(start, invalid).unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(receiver.position(), Some(start));
+        }
+        receiver
+            .write_chunk(start, &bytes[..MAX_CHUNK_BYTES])
+            .unwrap();
+        let tail = ReceivePosition {
+            offset: MAX_CHUNK_BYTES as u64,
+            ..start
+        };
+        assert_eq!(receiver.position(), Some(tail));
+        assert!(receiver.write_chunk(start, &bytes[..1]).is_err());
+        assert_eq!(receiver.position(), Some(tail));
+        receiver
+            .write_chunk(tail, &bytes[MAX_CHUNK_BYTES..])
+            .unwrap();
+        assert!(receiver.is_complete());
+        receiver.publish_entries(&[], ok).unwrap();
+        assert_eq!(fs::read(path.join("folder").join("file")).unwrap(), bytes);
+        assert_no_staging(&path);
+    }
+
+    #[test]
+    fn dropping_a_partial_receive_releases_the_file_before_cleanup() {
+        let (_temporary, path) = destination();
+        let offer = manifest(&[("folder/file", EntryKind::File, 4)]);
+        let mut receiver = Receiver::begin(&path, offer, vec![hash(b"data")], 4).unwrap();
+        receiver
+            .write_chunk(receiver.position().unwrap(), b"da")
+            .unwrap();
+        drop(receiver);
+        assert!(names(&path).is_empty());
     }
 
     #[test]
@@ -2279,6 +1650,7 @@ mod tests {
         assert_eq!(result.err().unwrap().kind(), ErrorKind::InvalidInput);
     }
 
+    #[cfg(unix)]
     #[test]
     fn rejects_links_and_stays_with_the_selected_directory_handle() {
         let (_temporary, path) = destination();
@@ -2355,6 +1727,7 @@ mod tests {
         assert!(receiver.is_complete());
     }
 
+    #[cfg(unix)]
     #[test]
     fn unsupported_exclusive_rename_preserves_staged_payload_and_destination() {
         use rustix::io::Errno;
@@ -2369,7 +1742,7 @@ mod tests {
         for errno in [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS] {
             for actions in [vec![], vec![(0, PublishAction::Rename("sentinel".into()))]] {
                 let err = receiver
-                    .publish_entries_with(&actions, ok, |_, _, _, _| Err(errno))
+                    .publish_entries_with(&actions, ok, |_, _, _| Err(unix::rename_error(errno)))
                     .unwrap_err();
                 assert_eq!(err.kind(), ErrorKind::Unsupported);
                 assert_eq!(fs::read(stage.join("payload")).unwrap(), b"new");
@@ -2418,8 +1791,14 @@ mod tests {
         assert!(receiver.pending().is_empty());
         assert_eq!(receiver.outcomes(), results);
         assert_eq!(fs::read(path.join("kosong")).unwrap(), b"");
-        assert_eq!(fs::read(path.join("日本語/dalam/isi")).unwrap(), b"abc");
-        assert_eq!(fs::read(path.join("日本語/dalam/kosong")).unwrap(), b"");
+        assert_eq!(
+            fs::read(path.join("日本語").join("dalam").join("isi")).unwrap(),
+            b"abc"
+        );
+        assert_eq!(
+            fs::read(path.join("日本語").join("dalam").join("kosong")).unwrap(),
+            b""
+        );
         assert!(path.join("folder-kosong").is_dir());
         assert_eq!(names(&path).len(), 3);
         // Panggilan ulang tidak menyentuh apa pun; publish lama tidak lagi boleh.
@@ -2445,7 +1824,7 @@ mod tests {
             vec![(0, "d".to_owned()), (1, "z".to_owned())]
         );
         receiver.publish_entries(&[], ok).unwrap();
-        assert!(path.join("d/e").is_dir());
+        assert!(path.join("d").join("e").is_dir());
         assert_eq!(fs::read(path.join("z")).unwrap(), b"");
         assert_no_staging(&path);
 
@@ -2471,6 +1850,26 @@ mod tests {
         assert_eq!(fs::read(path.join("one")).unwrap(), b"uno");
         assert_eq!(fs::read(path.join("two")).unwrap(), b"existing");
         receiver
+    }
+
+    #[test]
+    fn conflict_needs_an_explicit_retry_even_when_the_name_becomes_free() {
+        let (_temporary, path) = destination();
+        let mut receiver = conflict_receiver(&path);
+        fs::remove_file(path.join("two")).unwrap();
+        let results = receiver
+            .publish_entries(&[], || panic!("no pending action"))
+            .unwrap();
+        assert!(results.is_empty());
+        assert_eq!(receiver.pending(), [1]);
+        assert!(!path.join("two").exists());
+
+        let results = receiver
+            .publish_entries(&[(1, PublishAction::Keep)], ok)
+            .unwrap();
+        assert_eq!(results, [(1, PublishOutcome::Published { renamed: None })]);
+        assert_eq!(fs::read(path.join("two")).unwrap(), b"dos");
+        assert_no_staging(&path);
     }
 
     #[test]
@@ -2711,6 +2110,7 @@ mod tests {
         assert_no_staging(&path);
     }
 
+    #[cfg(unix)]
     #[test]
     fn prepares_receive_directories() {
         use std::os::unix::fs::PermissionsExt;
@@ -2765,6 +2165,7 @@ mod tests {
         [n; 16]
     }
 
+    #[cfg(unix)]
     #[test]
     fn cache_open_clears_leftovers_and_is_private() {
         use std::os::unix::fs::PermissionsExt;
@@ -2797,12 +2198,14 @@ mod tests {
 
     #[test]
     fn cache_reserve_directory_works_as_receive_destination() {
+        #[cfg(unix)]
         use std::os::unix::fs::PermissionsExt;
         let (_temporary, path) = destination();
         let mut cache = Cache::open(&path.join("cache"), 100).unwrap();
         let now = Instant::now();
         let dir = cache.reserve(key(1), 10, now).unwrap();
         assert_eq!(dir, cache.path(key(1)).unwrap());
+        #[cfg(unix)]
         assert_eq!(
             fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
             0o700
@@ -2817,6 +2220,7 @@ mod tests {
         receiver.publish_entries(&[], ok).unwrap();
         assert_eq!(fs::read(dir.join("clip.txt")).unwrap(), b"hi");
         assert_no_staging(&dir);
+        drop(receiver);
         cache.revoke(key(1)).unwrap();
         assert!(!dir.exists());
     }

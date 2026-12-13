@@ -286,3 +286,21 @@ The desktop and engine ship together. These changes extend K-4 and K-5. The K-2 
 - `answer_in_ms` also applies to conflicts. The receiver's 300-second deadline starts at the first conflict. An unsuccessful retry keeps that deadline. An unanswered conflict expires with `conflict_timeout`. The sender's wait after verification allows 600 seconds for two publication attempts of up to 120 seconds, the decision window and 60 seconds of slack.
 - A Broadcast attempt can finish before its first grant. The controller signals completion by attempt ID. Late lease acknowledgements retire the matching request without evicting a participant of a newer attempt.
 - The desktop marks BLE cells as `not-in-build` when BLE is omitted. Non-BLE `linux_wayland` cells use that same status when the Linux Wayland backend is omitted. This is a local build decision. Physical validation remains tracked in the support matrix.
+
+## Connection diagnostics and manual addresses, 2026-12-13
+
+Failed K-4 diagnosis steps include an optional snake_case `code`, a technical `message` and user-facing `advice`. The complete `detail` remains available to older clients. Successful and skipped steps omit the new fields. The desktop displays `detail` intact when it receives a legacy result. The K-5 fixtures `event_diagnosis.json` and `diagnosis_failed.json` cover both formats.
+
+Desktop `diagnose` and IP `pair_with` validate addresses with `RouteTarget::parse_input` and preserve the submitted spelling for matching responses. The 253-byte hostname limit excludes the optional trailing dot and port. BLE pairing accepts identifiers of 1–64 UTF-8 bytes without whitespace or control characters. Rust and JavaScript tests share the examples in `fixtures/net/`.
+
+## Saving settings across concurrent changes, 2026-12-13
+
+The desktop command `settings_set` accepts either the existing `settings` object or a `patch`. The panel sends only changed fields, each with its `before` and `after` values. The shortcut is one `chord` edit. Experimental switches use separate `exp_ble`, `exp_wayland` and `exp_drag_native` edits. The actor merges these edits with the current settings. If a field differs from both supplied values, the entire operation fails with `settings_conflict`. Repeating an applied edit is safe.
+
+A successful patch returns `settings_rev` and the effective `settings` together. The legacy full-object response remains unchanged. A patch cannot set `version` or `clipboard_paused`. A legacy full-object save that would resume a paused clipboard returns `settings_conflict`. Use `clipboard_pause` to resume sharing explicitly. The persisted settings schema and peer wire protocol are unchanged.
+
+## Shared pointer shutdown and clipboard retries, 2026-12-13
+
+During a handoff, `EndShared` still requires that no classic incoming lease is active. When the user disables shared pointer, the controller queues `DisableShared` after previously granted requests. The target ends all shared leases, retries any pending key releases and emits each shared `LeaseEnded` after cleanup. The classic lease can continue and the actor stays responsive.
+
+The local clipboard keeps at most one retry after an OS busy result. A newly accepted offer supersedes that retry and prevents late busy results from older writes from scheduling work. A rejected offer leaves the existing retry intact. Each retry rechecks clipboard ownership, the session, permissions and focus.

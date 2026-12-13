@@ -10,6 +10,9 @@
 //! `WouldBlock` = sementara tidak bisa, coba lagi (grab X sibuk, clipboard
 //! Windows sibuk); `InvalidInput` = argumen salah; selain itu `Other`.
 
+mod capture_queue;
+pub use capture_queue::CaptureQueue;
+
 use crate::lease::Input;
 use crate::proto::{ClipKind, MonitorInfo};
 use serde::{Deserialize, Serialize};

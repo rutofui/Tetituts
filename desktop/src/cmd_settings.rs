@@ -4,7 +4,8 @@
 //! `tauri::State<'_, Rt>`; perintah engine memakai `#[tauri::command(async)]`.
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
-//! - `settings`: `Settings`. Divalidasi di batas IPC: `name` 1..=64 karakter tanpa karakter kontrol,
+//! - `settings_set` menerima tepat satu dari `patch` (panel) atau `settings` (klien lama).
+//!   Validasi nilai baru di batas IPC: `name` 1..=63 byte tanpa karakter kontrol,
 //!   `port` 1..=65535, `receive_dir` jalur absolut tanpa `..`, `chord` sah (`Chord::is_valid`:
 //!   memakai Ctrl, Alt, atau Meta; Shift saja akan memakan ketikan huruf besar di perangkat tujuan).
 //! - `settings_get` -> `state.settings` (snapshot terakhir; `belum_tersedia` bila belum ada).
@@ -16,7 +17,9 @@ use crate::cmd_state::{check_abs_path, invalid, to_json, unexpected};
 use serde_json::{json, Value};
 use std::path::Path;
 use tauri_plugin_dialog::DialogExt;
-use tetituts::engine::api::{codes, EngineCommand, EngineError, Reply, Settings};
+use tetituts::engine::api::{
+    codes, Chord, EngineCommand, EngineError, Reply, Settings, SettingsPatch,
+};
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn settings_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
@@ -29,28 +32,31 @@ pub fn settings_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     to_json(&state.settings)
 }
 
-fn validate_for(s: &Settings, allow_empty_receive_dir: bool) -> Result<(), EngineError> {
-    let name = s.name.trim();
-    if name.is_empty()
-        || name.len() > tetituts::proto::MAX_NAME_BYTES
-        || s.name.len() > tetituts::proto::MAX_NAME_BYTES
-        || s.name.chars().any(char::is_control)
-    {
+fn validate_for(
+    name: Option<&str>,
+    port: Option<u16>,
+    receive_dir: Option<&Path>,
+    chord: Option<&Chord>,
+) -> Result<(), EngineError> {
+    if name.is_some_and(|name| {
+        name.trim().is_empty()
+            || name.len() > tetituts::proto::MAX_NAME_BYTES
+            || name.chars().any(char::is_control)
+    }) {
         return Err(invalid(
             "The device name must contain 1 to 63 bytes and no control characters.",
         ));
     }
-    if s.port == 0 {
+    if port == Some(0) {
         return Err(invalid("The port must be between 1 and 65535."));
     }
-    let dir = s
-        .receive_dir
-        .to_str()
-        .ok_or_else(|| invalid("The receive folder path must be valid UTF-8."))?;
-    if !(allow_empty_receive_dir && dir.is_empty()) {
+    if let Some(dir) = receive_dir {
+        let dir = dir
+            .to_str()
+            .ok_or_else(|| invalid("The receive folder path must be valid UTF-8."))?;
         check_abs_path("receive_dir", dir)?;
     }
-    if !s.chord.is_valid() {
+    if chord.is_some_and(|c| !c.is_valid()) {
         return Err(invalid(
             "Use a recognized key and at least one of Ctrl, Alt, or Meta.",
         ));
@@ -58,19 +64,52 @@ fn validate_for(s: &Settings, allow_empty_receive_dir: bool) -> Result<(), Engin
     Ok(())
 }
 
-/// Hasil: `{ settings_rev }` (revisi efektif dari engine) atau `null` untuk engine yang
-/// hanya menjawab `Done`.
+/// Balasan patch membawa snapshot efektif dari aktor. Klien lama tetap
+/// menerima `{ settings_rev }` atau `null` untuk engine yang menjawab `Done`.
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn settings_set(rt: tauri::State<'_, Rt>, settings: Settings) -> Result<Value, EngineError> {
-    let allow_empty_receive_dir = rt
-        .state()
-        .is_some_and(|st| st.settings.receive_dir.as_os_str().is_empty());
-    validate_for(&settings, allow_empty_receive_dir)?;
-    let saved = settings.clone();
-    let rev = match rt.call(EngineCommand::UpdateSettings(settings))? {
-        Reply::Done => None,
-        Reply::Settings { settings_rev } => Some(settings_rev),
-        _ => return Err(unexpected()),
+pub fn settings_set(
+    rt: tauri::State<'_, Rt>,
+    settings: Option<Settings>,
+    patch: Option<SettingsPatch>,
+) -> Result<Value, EngineError> {
+    let (saved, rev, reply) = match (settings, patch) {
+        (None, Some(p)) => {
+            validate_for(
+                p.name.as_ref().map(|e| e.after.as_str()),
+                p.port.as_ref().map(|e| e.after),
+                p.receive_dir.as_ref().map(|e| e.after.as_path()),
+                p.chord.as_ref().map(|e| &e.after),
+            )?;
+            let Reply::SettingsPatched {
+                settings_rev,
+                settings,
+            } = rt.call(EngineCommand::PatchSettings(Box::new(p)))?
+            else {
+                return Err(unexpected());
+            };
+            let reply = json!({ "settings_rev": settings_rev, "settings": settings });
+            (settings, Some(settings_rev), reply)
+        }
+        (Some(s), None) => {
+            let unchanged_empty = s.receive_dir.as_os_str().is_empty()
+                && rt
+                    .state()
+                    .is_some_and(|st| st.settings.receive_dir.as_os_str().is_empty());
+            validate_for(
+                Some(&s.name),
+                Some(s.port),
+                (!unchanged_empty).then_some(s.receive_dir.as_path()),
+                Some(&s.chord),
+            )?;
+            let rev = match rt.call(EngineCommand::UpdateSettings(s.clone()))? {
+                Reply::Done => None,
+                Reply::Settings { settings_rev } => Some(settings_rev),
+                _ => return Err(unexpected()),
+            };
+            let reply = rev.map_or(Value::Null, |r| json!({ "settings_rev": r }));
+            (s, rev, reply)
+        }
+        _ => return Err(invalid("Provide either a settings patch or full settings.")),
     };
     // Snapshot tersimpan langsung memuat hasil Simpan (tanpa dipancarkan): snapshot yang
     // dipancarkan ulang sebelum engine menerbitkan yang baru (mis. saat izin OS berubah)
@@ -78,6 +117,7 @@ pub fn settings_set(rt: tauri::State<'_, Rt>, settings: Settings) -> Result<Valu
     // berevisi sama/lebih tinggi (lebih baru dari Simpan ini) tidak ditimpa.
     rt.patch_state(|st| {
         if rev.is_none_or(|r| st.settings_rev < r) {
+            st.clipboard.paused = saved.clipboard_paused;
             st.settings = saved;
             if let Some(r) = rev {
                 st.settings_rev = r;
@@ -85,7 +125,7 @@ pub fn settings_set(rt: tauri::State<'_, Rt>, settings: Settings) -> Result<Valu
         }
         false
     });
-    Ok(rev.map_or(Value::Null, |r| json!({ "settings_rev": r })))
+    Ok(reply)
 }
 
 /// `{ path, label }` untuk jalur terpilih; `null` bila batal.
@@ -150,7 +190,7 @@ mod tests {
         h.set_state();
         let mut s = good();
         s.name = "Baru".into();
-        settings_set(h.rt(), s.clone()).unwrap();
+        settings_set(h.rt(), Some(s.clone()), None).unwrap();
         assert_eq!(h.rt().state().unwrap().settings, s);
         assert!(h.events.lock().unwrap().is_empty(), "tidak dipancarkan");
     }
@@ -164,7 +204,7 @@ mod tests {
         let mut s = good();
         s.name = "Baru".into();
         assert_eq!(
-            settings_set(h.rt(), s.clone()).unwrap(),
+            settings_set(h.rt(), Some(s.clone()), None).unwrap(),
             json!({ "settings_rev": 7 })
         );
         let st = h.rt().state().unwrap();
@@ -172,7 +212,7 @@ mod tests {
         // Snapshot tersimpan sudah lebih baru (revisi 8): tidak ditimpa hasil Simpan revisi 7.
         cached.settings_rev = 8;
         *h.rt().last_state.lock().unwrap() = Some(cached.clone());
-        settings_set(h.rt(), s).unwrap();
+        settings_set(h.rt(), Some(s), None).unwrap();
         let st = h.rt().state().unwrap();
         assert_eq!((st.settings, st.settings_rev), (cached.settings, 8));
     }
@@ -180,7 +220,7 @@ mod tests {
     #[test]
     fn settings_set_forwards_valid_settings() {
         let h = Harness::new();
-        settings_set(h.rt(), good()).unwrap();
+        settings_set(h.rt(), Some(good()), None).unwrap();
         assert_eq!(h.sent(), vec![EngineCommand::UpdateSettings(good())]);
     }
 
@@ -226,7 +266,9 @@ mod tests {
         cases.push(c);
         for s in cases {
             assert_eq!(
-                settings_set(h.rt(), s.clone()).unwrap_err().code,
+                settings_set(h.rt(), Some(s.clone()), None)
+                    .unwrap_err()
+                    .code,
                 "argumen_tidak_valid",
                 "{s:?}"
             );
@@ -235,11 +277,12 @@ mod tests {
         // batas atas yang sah
         settings_set(
             h.rt(),
-            Settings {
+            Some(Settings {
                 port: 65535,
                 name: "x".repeat(tetituts::proto::MAX_NAME_BYTES),
                 ..good()
-            },
+            }),
+            None,
         )
         .unwrap();
         // receive_dir kosong diizinkan bila state tersimpan memang sudah kosong
@@ -248,12 +291,36 @@ mod tests {
         h.rt().publish_state(st);
         settings_set(
             h.rt(),
-            Settings {
+            Some(Settings {
                 receive_dir: "".into(),
                 ..good()
-            },
+            }),
+            None,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn patch_validates_before_dispatch_and_cannot_override_pause() {
+        let h = Harness::new();
+        for value in [
+            json!({"name":{"before":"Meja","after":" "}}),
+            json!({"port":{"before":24832,"after":0}}),
+            json!({"receive_dir":{"before":"/old","after":"relative"}}),
+        ] {
+            let patch = serde_json::from_value(value).unwrap();
+            assert_eq!(
+                settings_set(h.rt(), None, Some(patch)).unwrap_err().code,
+                codes::INVALID_ARGUMENT
+            );
+        }
+        assert!(serde_json::from_value::<SettingsPatch>(
+            json!({"clipboard_paused":{"before":true,"after":false}})
+        )
+        .is_err());
+        assert!(settings_set(h.rt(), None, None).is_err());
+        assert!(settings_set(h.rt(), Some(good()), Some(SettingsPatch::default())).is_err());
+        assert!(h.sent().is_empty());
     }
 
     #[test]

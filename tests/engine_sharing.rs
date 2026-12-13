@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use tetituts::broadcast::Mode;
 use tetituts::engine::api::{
     ClipboardStatus, EngineCommand as Cmd, EngineEvent, EntryAction, EntryOutcomeView, EntryResult,
-    FocusMode, FocusTarget, FocusView, HookCtx, LayoutDoc, Reply, Settings, TransferDirection,
-    TransferState, TransferView,
+    FocusMode, FocusTarget, FocusView, HookCtx, LayoutDoc, Reply, SettingEdit, Settings,
+    SettingsPatch, TransferDirection, TransferState, TransferView,
 };
 use tetituts::identity::Identity;
 use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
@@ -451,6 +451,80 @@ fn clipboard_text_target_to_target_through_hub_shows_origin_and_recipient() {
         r.b.clipboard.writes().is_empty(),
         "sumber tidak ditulis ulang"
     );
+}
+
+#[test]
+fn saving_a_stale_name_draft_cannot_resume_clipboard_sharing() {
+    let r = Rig::new();
+    let mut old = r.a.state().settings;
+    let rename = Cmd::PatchSettings(Box::new(SettingsPatch {
+        name: Some(SettingEdit {
+            before: old.name.clone(),
+            after: "Renamed".into(),
+        }),
+        ..Default::default()
+    }));
+    r.a.call_ok(Cmd::ClipboardPause(true));
+    old.name = "Renamed".into();
+    assert_eq!(
+        r.a.call(Cmd::UpdateSettings(old)).unwrap_err().code,
+        "settings_conflict"
+    );
+    let paused = r.a.store.persisted().settings.unwrap();
+    assert!(paused.clipboard_paused);
+    r.a.store.fail_next_settings_save();
+    assert!(r.a.call(rename.clone()).is_err());
+    assert_eq!(r.a.store.persisted().settings.as_ref(), Some(&paused));
+
+    let committed = r.a.call_ok(rename.clone());
+    let Reply::SettingsPatched {
+        settings,
+        settings_rev,
+    } = &committed
+    else {
+        panic!()
+    };
+    assert_eq!(settings.name, "Renamed");
+    assert!(settings.clipboard_paused);
+    assert_eq!(r.a.store.persisted().settings.as_ref(), Some(settings));
+    assert_eq!(r.a.call_ok(rename), committed, "idempotent retry");
+    let state = r.a.expect_state("renamed while paused", |s| {
+        s.settings_rev == *settings_rev && s.clipboard.paused
+    });
+    assert_eq!(&state.settings, settings);
+    r.a.clipboard.external_set_text("must stay local");
+    assert!(never(QUIET, || [&r.b, &r.c]
+        .iter()
+        .any(|p| p.clipboard.content() == text("must stay local"))));
+    r.a.call_ok(Cmd::ClipboardPause(false));
+    r.a.clipboard.external_set_text("after explicit resume");
+    wait_clip(&r.b, text("after explicit resume"));
+}
+
+#[test]
+fn conflicting_edit_rejects_the_whole_patch() {
+    let r = Rig::new();
+    let before = r.a.state().settings;
+    let patch = SettingsPatch {
+        name: Some(SettingEdit {
+            before: before.name.clone(),
+            after: "Rejected".into(),
+        }),
+        port: Some(SettingEdit {
+            before: 1,
+            after: 2,
+        }),
+        ..Default::default()
+    };
+    let persisted = r.a.store.persisted().settings;
+    assert_eq!(
+        r.a.call(Cmd::PatchSettings(Box::new(patch)))
+            .unwrap_err()
+            .code,
+        "settings_conflict"
+    );
+    assert_eq!(r.a.store.persisted().settings, persisted);
+    assert_eq!(r.a.state().settings, before);
 }
 
 #[test]

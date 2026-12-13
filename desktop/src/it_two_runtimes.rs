@@ -345,6 +345,26 @@ fn settings_and_layout_commits_via_ipc_reach_profile_files() {
         saved["settings_rev"].as_u64().unwrap()
     );
 
+    let patch = json!({"name": {"before": settings.name, "after": "Patched name"}});
+    let reply = node
+        .invoke("settings_set", json!({ "patch": patch }))
+        .unwrap();
+    settings.name = "Patched name".into();
+    assert_eq!(reply["settings"], json!(settings));
+    assert_eq!(reply["settings_rev"], initial.settings_rev + 2);
+    assert_eq!(node.state().settings, settings);
+    assert!(node.state().clipboard.paused);
+    let conflict = node
+        .invoke(
+            "settings_set",
+            json!({
+                "patch": {"name":{"before":"New device name","after":"Stale name"}}
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(conflict["code"], "settings_conflict");
+    assert_eq!(store.load().unwrap().settings, Some(settings));
+
     let layout = node.invoke("layout_get", json!({})).unwrap();
     let base = &layout["doc"];
     let stale_detection = node

@@ -1,0 +1,1473 @@
+use super::*;
+
+#[test]
+fn backoff_doubles_up_to_max_and_resets() {
+    let cfg = BackoffCfg {
+        min: Duration::from_millis(100),
+        max: Duration::from_millis(350),
+    };
+    let mut b = Backoff::new(cfg);
+    let t0 = Instant::now();
+    assert!(b.due(t0));
+    assert_eq!(b.on_failure(t0), t0 + Duration::from_millis(100));
+    assert!(!b.due(t0));
+    assert_eq!(b.on_failure(t0), t0 + Duration::from_millis(200));
+    assert_eq!(b.on_failure(t0), t0 + Duration::from_millis(350));
+    assert_eq!(b.on_failure(t0), t0 + Duration::from_millis(350));
+    assert_eq!(b.failures(), 4);
+    b.reset();
+    assert!(b.due(t0));
+    assert_eq!(b.failures(), 0);
+    assert_eq!(b.next_at(), None);
+}
+
+#[test]
+fn backoff_does_not_overflow_after_many_failures() {
+    let mut b = Backoff::new(BackoffCfg::default());
+    let t0 = Instant::now();
+    for _ in 0..200 {
+        b.on_failure(t0);
+    }
+    assert_eq!(b.next_at(), Some(t0 + Duration::from_secs(60)));
+}
+
+#[test]
+fn inbound_route_kind_from_remote_address() {
+    let lo = classify_inbound("127.0.0.1:5000".parse().unwrap());
+    assert_eq!(lo.kind, RouteKind::Loopback);
+    assert_eq!(lo.class, RouteClass::Fast);
+    let lan = classify_inbound("192.168.1.5:5000".parse().unwrap());
+    assert_eq!(lan.kind, RouteKind::Lan);
+    assert_eq!(lan.class, RouteClass::Fast);
+    let ts = classify_inbound("100.101.102.103:5000".parse().unwrap());
+    assert_eq!(ts.kind, RouteKind::Tailscale);
+    assert_eq!(ts.class, RouteClass::Slow);
+}
+
+#[test]
+fn pairing_close_reasons_map_per_papan() {
+    use PairingClosedReason as P;
+    assert_eq!(closed_reason(CloseReason::Expired), P::Expired);
+    assert_eq!(
+        closed_reason(CloseReason::AttemptsExhausted),
+        P::AttemptsExhausted
+    );
+    assert_eq!(closed_reason(CloseReason::Paired), P::Paired);
+    for r in [
+        CloseReason::Cancelled,
+        CloseReason::Rejected,
+        CloseReason::Failed,
+    ] {
+        assert_eq!(closed_reason(r), P::Closed);
+    }
+}
+
+// ------------------------------------------------------------ tes WS-30 sub-tugas 2 dan 3
+
+use crate::discovery::DiscoveredPeer;
+use crate::engine::Ev;
+use crate::proto::{MAX_PART_BYTES, MAX_PART_BYTES_SLOW};
+use crate::trust::TrustedPeer;
+use std::io::Read;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn loopback() -> NetTuning {
+    NetTuning {
+        bind: BindMode::Loopback,
+        advertise: false,
+        tailscale_auto: None,
+        ..NetTuning::default()
+    }
+}
+
+struct Side {
+    id: Arc<Identity>,
+    trust: TrustStore,
+    gate: PairAcceptGate,
+    net: Net,
+    rx: Receiver<Ev>,
+}
+
+impl Side {
+    fn new(tuning: NetTuning) -> Side {
+        let id = Arc::new(Identity::generate().expect("identitas uji"));
+        let trust = TrustStore::new();
+        let gate = PairAcceptGate::default();
+        let (ev, rx) = EvTx::channel();
+        let net = Net::new(NetInit {
+            identity: id.clone(),
+            trust: trust.clone(),
+            gate: gate.clone(),
+            advert_name: "uji".into(),
+            own_id8: "00000000".into(),
+            tuning,
+            ev,
+        });
+        Side {
+            id,
+            trust,
+            gate,
+            net,
+            rx,
+        }
+    }
+
+    fn device(&self) -> DeviceId {
+        self.id.fingerprint()
+    }
+
+    fn trusts(&self, other: &Side) {
+        let peer = TrustedPeer::new(other.id.certificate().clone(), "peer", Perms::default())
+            .expect("sertifikat uji");
+        self.trust.insert(peer);
+    }
+
+    fn listen(&mut self) -> SocketAddr {
+        let port = self.net.set_listening(true, 0).expect("mendengar");
+        SocketAddr::from(([127, 0, 0, 1], port))
+    }
+}
+
+fn next_net(rx: &Receiver<Ev>, wait: Duration) -> Option<NetEvent> {
+    let end = Instant::now() + wait;
+    loop {
+        let left = end.checked_duration_since(Instant::now())?;
+        match rx.recv_timeout(left) {
+            Ok(Ev::Net(event)) => return Some(event),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+fn dial_trusted(from: &Side, to: &Side, addr: SocketAddr, channel: Channel) -> Connection {
+    let stream = TcpStream::connect(addr).expect("tcp");
+    connect_trusted(
+        stream,
+        &from.id,
+        &from.trust,
+        to.device(),
+        channel,
+        Duration::from_secs(2),
+    )
+    .expect("jabat tangan")
+}
+
+#[test]
+fn rate_limiter_caps_burst_per_address_and_resets_after_window() {
+    let mut limiter = RateLimiter::new(3, Duration::from_secs(10));
+    let t0 = Instant::now();
+    let a: IpAddr = "192.168.1.5".parse().unwrap();
+    let b: IpAddr = "192.168.1.6".parse().unwrap();
+    for _ in 0..3 {
+        assert!(limiter.allow(a, t0));
+    }
+    assert!(!limiter.allow(a, t0), "koneksi ke-4 dalam jendela ditolak");
+    assert!(limiter.allow(b, t0), "alamat lain tidak terpengaruh");
+    assert!(!limiter.allow(a, t0 + Duration::from_secs(9)));
+    assert!(
+        limiter.allow(a, t0 + Duration::from_secs(10)),
+        "jendela baru"
+    );
+    let mut one = RateLimiter::new(1, Duration::from_secs(10));
+    assert!(one.allow("10.0.0.1".parse().unwrap(), t0));
+    assert!(
+        !one.allow("::ffff:10.0.0.1".parse().unwrap(), t0),
+        "v4-mapped = alamat v4 yang sama"
+    );
+}
+
+#[test]
+fn handshake_slots_cap_at_eight_and_release() {
+    let slots = Slots::new(8);
+    let mut held: Vec<_> = (0..8).map(|_| slots.try_acquire().expect("slot")).collect();
+    assert!(slots.try_acquire().is_none(), "ke-9 ditolak");
+    held.pop();
+    let again = slots.try_acquire();
+    assert!(again.is_some(), "slot yang dilepas bisa dipakai lagi");
+    assert!(slots.try_acquire().is_none());
+}
+
+#[test]
+fn bind_on_shares_one_port_and_marks_v6_only() {
+    let (listeners, port) = bind_on(Ipv4Addr::LOCALHOST, Some(Ipv6Addr::LOCALHOST), 0).unwrap();
+    assert_ne!(port, 0);
+    assert_eq!(listeners[0].local_addr().unwrap().port(), port);
+    match listeners.get(1) {
+        Some(v6) => {
+            assert_eq!(v6.local_addr().unwrap().port(), port);
+            assert!(socket2::SockRef::from(v6).only_v6().unwrap());
+        }
+        None => eprintln!("IPv6 loopback tidak tersedia: jatuh ke IPv4 saja (sah)"),
+    }
+    let (only4, _) = bind_on(Ipv4Addr::LOCALHOST, None, 0).unwrap();
+    assert_eq!(only4.len(), 1);
+}
+
+#[test]
+fn listening_is_idempotent_and_off_refuses_new_connections() {
+    let mut s = Side::new(loopback());
+    let port = s.net.set_listening(true, 0).unwrap();
+    assert_ne!(port, 0);
+    assert_eq!(s.net.listening_port(), Some(port));
+    assert_eq!(s.net.set_listening(true, 0).unwrap(), port);
+    assert_eq!(s.net.set_listening(true, port).unwrap(), port);
+    TcpStream::connect(("127.0.0.1", port)).expect("menerima");
+    s.net.set_listening(false, 0).unwrap();
+    assert_eq!(s.net.listening_port(), None);
+    assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
+    let again = s.net.set_listening(true, 0).unwrap();
+    assert_ne!(again, 0);
+    s.net.shutdown();
+    s.net.shutdown();
+    assert!(s.net.set_listening(true, 0).is_err(), "setelah shutdown");
+}
+
+#[test]
+fn silent_peers_hold_at_most_eight_slots_and_hit_the_deadline() {
+    let mut s = Side::new(NetTuning {
+        handshake_timeout: Duration::from_millis(600),
+        ..loopback()
+    });
+    let addr = s.listen();
+    let started = Instant::now();
+    let mut conns: Vec<TcpStream> = (0..9)
+        .map(|_| TcpStream::connect(addr).expect("tcp"))
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    let mut byte = [0u8; 1];
+    // Ke-9 dijatuhkan segera (kuota 8); 8 pertama masih ditahan (lawan diam).
+    conns[8]
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    match conns[8].read(&mut byte) {
+        Ok(0) => {}
+        Err(e)
+            if !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        other => panic!("sambungan ke-9 harus ditutup, dapat {other:?}"),
+    }
+    conns[0]
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let held = conns[0].read(&mut byte);
+    assert!(
+        matches!(&held, Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+        "sambungan pertama masih ditahan: {held:?}"
+    );
+    // Tenggat jabat tangan menutup lawan diam.
+    for conn in conns.iter_mut().take(8) {
+        conn.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        loop {
+            match conn.read(&mut byte) {
+                Ok(_) => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    assert!(
+                        started.elapsed() < Duration::from_millis(2500),
+                        "tenggat tidak ditegakkan"
+                    );
+                }
+                Err(_) => break,
+            }
+        }
+    }
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "ditutup sebelum tenggat"
+    );
+    // Utas pekerja melepas SlotGuard sesaat setelah menutup soket; beri waktu singkat agar deterministik di Windows.
+    let deadline = Instant::now() + Duration::from_millis(500);
+    while s.net.slots.used.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 0, "slot dilepas");
+    assert!(next_net(&s.rx, Duration::from_millis(50)).is_none());
+}
+
+#[test]
+fn data_opener_is_read_within_deadline_and_sorted_by_channel() {
+    let mut s = Side::new(NetTuning {
+        handshake_timeout: Duration::from_millis(600),
+        ..loopback()
+    });
+    let c = Side::new(loopback());
+    s.trusts(&c);
+    c.trusts(&s);
+    let addr = s.listen();
+
+    let _control = dial_trusted(&c, &s, addr, Channel::Control);
+    match next_net(&s.rx, WAIT) {
+        Some(NetEvent::Incoming { peer, remote, .. }) => {
+            assert_eq!(peer, c.device());
+            assert!(remote.ip().is_loopback());
+        }
+        _ => panic!("harus Incoming"),
+    }
+
+    let mut data = dial_trusted(&c, &s, addr, Channel::Data);
+    data.send_data_offer([7; 16]).unwrap();
+    match next_net(&s.rx, WAIT) {
+        Some(NetEvent::DataConn { peer, offer, .. }) => {
+            assert_eq!(peer, c.device(), "peer dari koneksi itu sendiri (K30-01)");
+            assert_eq!(offer, [7; 16]);
+        }
+        _ => panic!("harus DataConn"),
+    }
+
+    // Tanpa pembuka sah dalam tenggat: tidak ada event, koneksi dibuang.
+    let _silent = dial_trusted(&c, &s, addr, Channel::Data);
+    assert!(next_net(&s.rx, Duration::from_millis(1200)).is_none());
+
+    // Klien tak dikenal server: tidak pernah menjadi event.
+    let stranger = Side::new(loopback());
+    stranger.trusts(&s);
+    let mut intruder = dial_trusted(&stranger, &s, addr, Channel::Data);
+    let _ = intruder.send_data_offer([1; 16]);
+    assert!(next_net(&s.rx, Duration::from_millis(900)).is_none());
+}
+
+fn first_ping(conn: &mut Connection) {
+    let payload = msg_frame(&Message::Ping { n: 7 }).unwrap();
+    conn.write_frame(&payload).unwrap();
+}
+
+#[test]
+fn control_dial_returns_first_message_and_remote() {
+    let mut a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    a.trusts(&b);
+    b.trusts(&a);
+    let addr = a.listen();
+    b.net.restore_addresses(a.device(), &[addr.to_string()]);
+    b.net.dial_control(a.device());
+    let Some(NetEvent::Incoming { mut conn, peer, .. }) = next_net(&a.rx, WAIT) else {
+        panic!("harus Incoming");
+    };
+    assert_eq!(peer, b.device());
+    first_ping(&mut conn);
+    match next_net(&b.rx, WAIT) {
+        Some(NetEvent::Dialed {
+            peer,
+            target,
+            first,
+            remote,
+            ..
+        }) => {
+            assert_eq!(peer, a.device());
+            assert_eq!(target, RouteTarget::Ip(addr));
+            assert_eq!(remote, Some(addr));
+            assert_eq!(first, Message::Ping { n: 7 });
+        }
+        _ => panic!("harus Dialed"),
+    }
+}
+
+#[test]
+fn rejected_certificate_surfaces_unknown_ca() {
+    let mut a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    b.trusts(&a); // a TIDAK mempercayai b
+    let addr = a.listen();
+    b.net.restore_addresses(a.device(), &[addr.to_string()]);
+    b.net.dial_control(a.device());
+    match next_net(&b.rx, WAIT) {
+        Some(NetEvent::DialFailed { peer, errors }) => {
+            assert_eq!(peer, a.device());
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].1.unknown_ca, "{:?}", errors[0].1);
+            b.net.note_dial_failed(peer, &errors);
+        }
+        _ => panic!("harus DialFailed"),
+    }
+    // Tanpa alamat sama sekali: gagal tanpa galat per alamat.
+    b.net.dial_control([9; 32]);
+    match next_net(&b.rx, WAIT) {
+        Some(NetEvent::DialFailed { errors, .. }) => assert!(errors.is_empty()),
+        _ => panic!("harus DialFailed"),
+    }
+}
+
+/// alert `unknown_ca` polos sebelum server terverifikasi (penyerang di rute)
+/// tidak boleh ditandai `unknown_ca` (yang akan menghapus entri `pending`).
+#[test]
+fn plaintext_unknown_ca_before_server_auth_is_not_trusted() {
+    use std::io::{Read, Write};
+    let a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    b.trusts(&a);
+    let fake = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = fake.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut s, _) = fake.accept().unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s.read(&mut buf); // ClientHello
+        s.write_all(&[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x30])
+            .unwrap();
+        thread::sleep(Duration::from_millis(200));
+    });
+    b.net.restore_addresses(a.device(), &[addr.to_string()]);
+    b.net.dial_control(a.device());
+    match next_net(&b.rx, WAIT) {
+        Some(NetEvent::DialFailed { peer, errors }) => {
+            assert_eq!(peer, a.device());
+            assert_eq!(errors.len(), 1);
+            assert!(!errors[0].1.unknown_ca, "{:?}", errors[0].1);
+        }
+        _ => panic!("harus DialFailed"),
+    }
+    server.join().unwrap();
+}
+
+fn ts_status(nodes: &[(&str, &str, bool)]) -> TailscaleStatus {
+    let peers: Vec<String> = nodes
+        .iter()
+        .enumerate()
+        .map(|(i, (name, ip, online))| {
+            format!(r#""n{i}":{{"HostName":"{name}","TailscaleIPs":["{ip}"],"Online":{online}}}"#)
+        })
+        .collect();
+    let json = format!(
+        r#"{{"BackendState":"Running","Self":{{"HostName":"saya","TailscaleIPs":["100.64.0.1"],"Online":true}},"Peer":{{{}}}}}"#,
+        peers.join(",")
+    );
+    tailscale::parse_status(json.as_bytes()).expect("status tiruan")
+}
+
+fn ts_targets(net: &Net, peer: DeviceId) -> Vec<RouteTarget> {
+    net.routes
+        .attempt_order(peer)
+        .into_iter()
+        .filter(|(_, s)| *s == RouteSource::Tailscale)
+        .map(|(t, _)| t)
+        .collect()
+}
+
+/// peer dipasangkan lewat LAN/manual; alamat itu gagal; probe Tailscale
+/// (tiruan) memberi node tailnet -> dial berikutnya berhasil lewat tailnet, dengan
+/// sertifikat ter-pin, lalu node itu terikat ke peer (rute tunggal + `paired_hint`).
+#[test]
+fn lan_fails_then_dial_succeeds_via_tailnet_and_binds_the_node() {
+    let mut a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    a.trusts(&b);
+    b.trusts(&a);
+    let live = a.listen();
+    // Alamat "LAN" lama yang kini mati (port yang sama, IP lain tidak menjawab).
+    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead.local_addr().unwrap();
+    drop(dead);
+    b.net
+        .restore_addresses(a.device(), &[dead_addr.to_string()]);
+    let ts_ip: IpAddr = "100.101.102.103".parse().unwrap();
+    test_remap::set(SocketAddr::new(ts_ip, dead_addr.port()), live);
+    // Node lain yang juga menjalankan Tetituts (sertifikat berbeda) dicoba lebih dulu:
+    // pin sertifikat menolaknya, dial lanjut ke node berikutnya.
+    let mut c = Side::new(loopback());
+    let impostor = c.listen();
+    let other: IpAddr = "100.101.102.104".parse().unwrap();
+    test_remap::set(SocketAddr::new(other, dead_addr.port()), impostor);
+    b.net.apply_tailscale(ts_status(&[
+        ("aaa-lain", "100.101.102.104", true),
+        ("alfa", "100.101.102.103", true),
+        ("mati", "100.101.102.105", false),
+    ]));
+    let order = b.net.routes.attempt_order(a.device());
+    assert_eq!(order[0], (RouteTarget::Ip(dead_addr), RouteSource::Manual));
+    let ts = ts_targets(&b.net, a.device());
+    assert_eq!(
+        ts,
+        vec![
+            RouteTarget::Ip(SocketAddr::new(other, dead_addr.port())),
+            RouteTarget::Ip(SocketAddr::new(ts_ip, dead_addr.port())),
+        ],
+        "hanya node online; urutan setelah manual"
+    );
+    b.net.dial_control(a.device());
+    let Some(NetEvent::Incoming { mut conn, peer, .. }) = next_net(&a.rx, WAIT) else {
+        panic!("harus Incoming");
+    };
+    assert_eq!(peer, b.device());
+    first_ping(&mut conn);
+    let target = match next_net(&b.rx, WAIT) {
+        Some(NetEvent::Dialed { peer, target, .. }) => {
+            assert_eq!(peer, a.device());
+            target
+        }
+        _ => panic!("harus Dialed lewat tailnet"),
+    };
+    assert_eq!(
+        target,
+        RouteTarget::Ip(SocketAddr::new(ts_ip, dead_addr.port()))
+    );
+    b.net.note_connected(a.device(), Some(&target), None);
+    // Probe berikutnya: node terikat = satu-satunya target Tailscale peer itu.
+    b.net.apply_tailscale(ts_status(&[
+        ("aaa-lain", "100.101.102.104", true),
+        ("alfa", "100.101.102.103", true),
+    ]));
+    assert_eq!(ts_targets(&b.net, a.device()), vec![target.clone()]);
+    let cands = b.net.candidates(&BTreeMap::new());
+    let hint = |ip: &str| {
+        cands
+            .iter()
+            .find(|c| c.addresses.first().map(String::as_str) == Some(ip))
+            .map(|c| c.paired_hint)
+    };
+    assert_eq!(hint("100.101.102.103"), Some(true));
+    assert_eq!(hint("100.101.102.104"), Some(false));
+    // Tailscale tidak berjalan: rute tidak diubah.
+    let mut stopped = ts_status(&[]);
+    stopped.state = TailscaleState::Stopped;
+    b.net.apply_tailscale(stopped);
+    assert_eq!(ts_targets(&b.net, a.device()), vec![target]);
+}
+
+/// node yang terikat ke peer lain tidak ditawarkan ke peer belum terikat; node
+/// bernama sama dengan peer didahulukan.
+#[test]
+fn unbound_peers_skip_nodes_bound_to_other_peers_and_prefer_matching_names() {
+    let mut b = Side::new(loopback());
+    let a = Side::new(loopback());
+    let c = Side::new(loopback());
+    b.trusts(&a);
+    b.trusts(&c);
+    let a_ts: SocketAddr = "100.70.0.1:24832".parse().unwrap();
+    b.net
+        .restore_addresses(a.device(), &[format!("last:{a_ts}")]);
+    let c_name = b.trust.get(&c.device()).unwrap().name.to_lowercase();
+    b.net.apply_tailscale(ts_status(&[
+        ("x1", "100.70.0.9", true),
+        ("x2", "100.70.0.1", true),
+        (c_name.as_str(), "100.70.0.5", true),
+    ]));
+    assert_eq!(ts_targets(&b.net, a.device()), vec![RouteTarget::Ip(a_ts)]);
+    let for_c = ts_targets(&b.net, c.device());
+    assert_eq!(
+        for_c,
+        vec![
+            RouteTarget::Ip("100.70.0.5:24832".parse().unwrap()),
+            RouteTarget::Ip("100.70.0.9:24832".parse().unwrap()),
+        ]
+    );
+}
+
+#[test]
+fn magicdns_bound_peer_updates_tailscale_direct_and_paired_hint() {
+    let mut b = Side::new(loopback());
+    let a = Side::new(loopback());
+    b.trusts(&a);
+    let magic = RouteTarget::Host {
+        host: "hype-r.tailnet.ts.net".into(),
+        port: DEFAULT_PORT,
+    };
+    b.net.add_manual(a.device(), magic.clone());
+    b.net.note_connected(a.device(), Some(&magic), None);
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Slow));
+
+    let status = tailscale::TailscaleStatus {
+        state: TailscaleState::Running,
+        self_node: None,
+        peers: vec![tailscale::TsNode {
+            host_name: "hype-r".into(),
+            dns_name: "hype-r.tailnet.ts.net".into(),
+            ips: vec!["100.70.0.42".parse().unwrap()],
+            online: true,
+            os: "windows".into(),
+            direct: Some(true),
+        }],
+        detail: None,
+    };
+    b.net.apply_tailscale(status);
+    assert_eq!(b.net.route_class(a.device()), Some(RouteClass::Fast));
+    let cands = b.net.candidates(&BTreeMap::new());
+    assert_eq!(cands.len(), 1);
+    assert!(cands[0].paired_hint);
+}
+
+#[test]
+fn reject_incoming_delivers_bye_as_first_message() {
+    let mut a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    a.trusts(&b);
+    b.trusts(&a);
+    let addr = a.listen();
+    b.net.restore_addresses(a.device(), &[addr.to_string()]);
+    b.net.dial_control(a.device());
+    let Some(NetEvent::Incoming { conn, .. }) = next_net(&a.rx, WAIT) else {
+        panic!("harus Incoming");
+    };
+    a.net.reject_incoming(conn, ByeReason::Duplicate);
+    match next_net(&b.rx, WAIT) {
+        Some(NetEvent::Dialed { first, .. }) => {
+            assert_eq!(
+                first,
+                Message::Bye {
+                    why: ByeReason::Duplicate
+                }
+            );
+        }
+        _ => panic!("harus Dialed dengan Bye"),
+    }
+}
+
+#[test]
+fn data_dialer_picks_route_at_open_and_binds_to_the_control_session() {
+    let mut a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    a.trusts(&b);
+    b.trusts(&a);
+    let addr = a.listen();
+    b.net.restore_addresses(a.device(), &[addr.to_string()]);
+    b.net.dial_control(a.device());
+    let Some(NetEvent::Incoming { mut conn, .. }) = next_net(&a.rx, WAIT) else {
+        panic!("harus Incoming");
+    };
+    first_ping(&mut conn);
+    let Some(NetEvent::Dialed {
+        conn: dialed,
+        target,
+        ..
+    }) = next_net(&b.rx, WAIT)
+    else {
+        panic!("harus Dialed");
+    };
+    let nb_a = conn.into_nonblocking().unwrap();
+    let nb_b = dialed.into_nonblocking().unwrap();
+    let dialer = b
+        .net
+        .data_dialer(a.device(), nb_b.binding.clone(), RouteClass::Fast)
+        .expect("dialer dibuat tanpa memeriksa rute");
+    // Belum ada rute aktif: open gagal (BUKAN dialer None) dan tanpa dial.
+    assert_eq!(
+        dialer.open([5; 16]).err().map(|e| e.kind()),
+        Some(io::ErrorKind::NotConnected)
+    );
+    b.net.note_connected(a.device(), Some(&target), None);
+    let opener = thread::spawn(move || dialer.open([5; 16]));
+    let Some(NetEvent::DataConn {
+        peer,
+        offer,
+        conn: mut data_a,
+    }) = next_net(&a.rx, WAIT)
+    else {
+        panic!("harus DataConn");
+    };
+    assert_eq!((peer, offer), (b.device(), [5; 16]));
+    data_a.bind_data_with(&nb_a.binding, offer).unwrap();
+    let mut data_b = opener.join().unwrap().expect("open berhasil");
+    data_b.write_frame(b"halo").unwrap();
+    assert_eq!(data_a.read_frame().unwrap(), b"halo");
+    // Koneksi kendali putus: rute dilupakan, open berikutnya gagal.
+    b.net.note_disconnected(a.device(), None);
+    let again = b
+        .net
+        .data_dialer(a.device(), nb_b.binding.clone(), RouteClass::Fast)
+        .unwrap();
+    assert!(again.open([6; 16]).is_err());
+}
+
+#[test]
+fn route_class_and_mux_config_follow_the_active_route() {
+    let s = &mut Side::new(loopback());
+    let peer = [9; 32];
+    assert_eq!(s.net.mux_config(peer).part_bytes, MAX_PART_BYTES);
+    let ts: SocketAddr = "100.101.102.103:5000".parse().unwrap();
+    s.net.note_connected(peer, None, Some(ts));
+    assert_eq!(
+        s.net.active_route(peer),
+        Some(PeerRoute {
+            kind: RouteKind::Tailscale,
+            class: RouteClass::Slow
+        })
+    );
+    assert_eq!(s.net.route_class(peer), Some(RouteClass::Slow));
+    let slow = s.net.mux_config(peer);
+    assert_eq!(slow.part_bytes, MAX_PART_BYTES_SLOW);
+    assert_eq!(
+        slow.send_buffer_bytes,
+        MuxConfig::for_route(RouteClass::Slow).send_buffer_bytes
+    );
+    assert_ne!(slow.part_bytes, MuxConfig::default().part_bytes);
+    for remote in [
+        "127.0.0.1:1",
+        "192.168.1.5:1",
+        "100.64.0.9:1",
+        "[fd7a:115c:a1e0::5]:1",
+    ] {
+        let remote: SocketAddr = remote.parse().unwrap();
+        s.net.note_connected(peer, None, Some(remote));
+        assert_eq!(s.net.active_route(peer), Some(classify_inbound(remote)));
+    }
+    s.net.note_disconnected(peer, None);
+    assert_eq!(s.net.active_route(peer), None);
+    assert_eq!(s.net.mux_config(peer).part_bytes, MAX_PART_BYTES);
+}
+
+#[test]
+fn addresses_persist_in_canonical_forms_per_device() {
+    let mut s = Side::new(loopback());
+    let (peer, other) = ([1; 32], [2; 32]);
+    s.net.restore_addresses(
+        peer,
+        &[
+            "10.0.0.5:24832".to_owned(),
+            "last:192.168.1.9:24832".to_owned(),
+            "bukan alamat".to_owned(),
+        ],
+    );
+    let mut saved = s.net.persisted_addresses(peer);
+    saved.sort();
+    assert_eq!(saved, ["10.0.0.5:24832", "last:192.168.1.9:24832"]);
+    let mut again = Side::new(loopback());
+    again.net.restore_addresses(peer, &saved);
+    let mut round = again.net.persisted_addresses(peer);
+    round.sort();
+    assert_eq!(round, saved, "simpan-muat tidak menumpuk");
+    // BLE: bentuk kanonis ble://<id> (hanya last_ok yang diingat).
+    let ble = RouteTarget::Ble("abc".into());
+    s.net.add_manual(other, ble.clone());
+    s.net.note_connected(other, Some(&ble), None);
+    assert_eq!(s.net.persisted_addresses(other), ["last:ble://abc"]);
+    s.net.forget(other);
+    assert!(s.net.persisted_addresses(other).is_empty());
+    assert!(
+        s.net.persisted_addresses(peer).len() == 2,
+        "peer lain tak terpengaruh"
+    );
+}
+
+fn found(fullname: &str, addr: &str, id8: Option<&str>) -> DiscoveredPeer {
+    DiscoveredPeer {
+        fullname: fullname.into(),
+        name: fullname.split('.').next().unwrap().into(),
+        addresses: vec![addr.parse().unwrap()],
+        id8: id8.map(str::to_owned),
+    }
+}
+
+#[test]
+fn lan_changes_skip_own_advert_and_unify_addresses_per_device() {
+    let mut s = Side::new(loopback());
+    let peer = [4; 32];
+    let trusted: BTreeMap<String, DeviceId> = [("aabbccdd".to_owned(), peer)].into();
+    let upsert = |p| DiscoveryChange::Upsert(p);
+    // Tanpa BrowseLan, perubahan terlambat diabaikan.
+    assert!(!s.net.apply_lan_change(
+        upsert(found("a._t.", "192.168.1.9:24832", Some("aabbccdd"))),
+        &trusted
+    ));
+    s.net.browse = Some(Arc::new(AtomicBool::new(false)));
+    // Iklan milik sendiri (own_id8 = 00000000) dibuang.
+    assert!(!s.net.apply_lan_change(
+        upsert(found("self._t.", "192.168.1.2:24832", Some("00000000"))),
+        &trusted
+    ));
+    assert!(s.net.candidates(&trusted).is_empty());
+    // Dua iklan satu id8 -> dua alamat pada DeviceId yang sama.
+    assert!(s.net.apply_lan_change(
+        upsert(found("a._t.", "192.168.1.9:24832", Some("aabbccdd"))),
+        &trusted
+    ));
+    assert!(s.net.apply_lan_change(
+        upsert(found("b._t.", "10.1.1.1:24832", Some("aabbccdd"))),
+        &trusted
+    ));
+    let order: Vec<RouteTarget> = s
+        .net
+        .routes
+        .attempt_order(peer)
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect();
+    assert_eq!(order.len(), 2);
+    assert!(order.contains(&RouteTarget::Ip("192.168.1.9:24832".parse().unwrap())));
+    assert!(order.contains(&RouteTarget::Ip("10.1.1.1:24832".parse().unwrap())));
+    // id8 yang tak dikenal tidak menyentuh RouteBook.
+    assert!(s.net.apply_lan_change(
+        upsert(found("c._t.", "10.9.9.9:24832", Some("11111111"))),
+        &trusted
+    ));
+    assert!(s.net.routes.attempt_order([5; 32]).is_empty());
+    let cands = s.net.candidates(&trusted);
+    assert_eq!(cands.len(), 3);
+    assert_eq!(cands.iter().filter(|c| c.paired_hint).count(), 2);
+    assert!(cands.iter().all(|c| c.source == CandidateSource::Lan));
+    assert!(s
+        .net
+        .apply_lan_change(DiscoveryChange::Removed("c._t.".into()), &trusted));
+    s.net.browse_lan(false).unwrap();
+    assert!(
+        s.net.candidates(&trusted).is_empty(),
+        "berhenti membuang kandidat"
+    );
+}
+
+#[test]
+fn ninth_manual_address_is_refused_without_evicting() {
+    let mut s = Side::new(loopback());
+    let peer = [3; 32];
+    let addr = |i: u8| RouteTarget::Ip(format!("10.0.0.{i}:24832").parse().unwrap());
+    for i in 0..8 {
+        s.net.try_add_manual(peer, addr(i)).unwrap();
+    }
+    let err = s.net.try_add_manual(peer, addr(99)).unwrap_err();
+    assert_eq!(err.code, "alamat_manual_penuh");
+    assert_eq!(err.code, ERR_MANUAL_FULL);
+    s.net
+        .try_add_manual(peer, addr(0))
+        .expect("alamat yang sudah ada tetap sah");
+    s.net.add_manual(peer, addr(99));
+    let saved = s.net.persisted_addresses(peer);
+    assert_eq!(saved.len(), 8);
+    assert!(
+        saved.contains(&"10.0.0.0:24832".to_owned()),
+        "tertua tidak diusir"
+    );
+    assert!(!saved.contains(&"10.0.0.99:24832".to_owned()));
+    s.net
+        .try_add_manual([8; 32], addr(99))
+        .expect("peer lain punya kuota sendiri");
+}
+
+#[test]
+fn ble_and_malformed_endpoints_are_refused_early() {
+    let mut s = Side::new(loopback());
+    let ble = s
+        .net
+        .start_pair_outbound(&Endpoint::Ble("x".into()), 1)
+        .unwrap_err();
+    assert_eq!(ble.code, codes::NOT_AVAILABLE);
+    let bad = s
+        .net
+        .start_pair_outbound(&Endpoint::Ip("bukan host!!".into()), 2)
+        .unwrap_err();
+    assert_eq!(bad.code, codes::INVALID_ARGUMENT);
+    assert_eq!(
+        s.net.browse_ble(true).unwrap_err().code,
+        codes::NOT_AVAILABLE
+    );
+    assert_eq!(s.net.tailscale_view().state, TailscaleState::Unknown);
+}
+
+#[test]
+fn ble_remote_marker_is_never_a_real_remote() {
+    assert_eq!(ble_remote_id(ble_remote(7)), Some(7));
+    for real in ["127.0.0.1:5", "192.168.1.5:7", "[::1]:7"] {
+        assert_eq!(ble_remote_id(real.parse().unwrap()), None, "{real}");
+    }
+}
+
+#[test]
+fn ble_inbound_session_records_a_slow_ble_route_without_any_address() {
+    let mut s = Side::new(loopback());
+    let fake = crate::testkit::FakeBle::new();
+    s.net.attach_ble(fake.transport("sisi"));
+    let peer = [9; 32];
+    s.net.note_connected(peer, None, Some(ble_remote(3)));
+    let route = s.net.active_route(peer).expect("rute aktif");
+    assert_eq!(
+        (route.kind, route.class),
+        (RouteKind::Ble, RouteClass::Slow)
+    );
+    assert!(s.net.persisted_addresses(peer).is_empty());
+    s.net.note_disconnected(peer, None);
+    assert_eq!(s.net.active_route(peer), None);
+}
+
+#[test]
+fn ble_dials_last_when_ip_targets_exist() {
+    let t = |s: &str| RouteTarget::Ble(s.into());
+    let ip = |s: &str| RouteTarget::Ip(s.parse().unwrap());
+    let mut order = vec![
+        (t("x"), RouteSource::Ble),
+        (ip("10.0.0.2:1"), RouteSource::Lan),
+        (t("y"), RouteSource::Ble),
+        (ip("10.0.0.3:1"), RouteSource::Manual),
+    ];
+    ble_last(&mut order);
+    let got: Vec<_> = order.into_iter().map(|(t, _)| t).collect();
+    assert_eq!(got, [ip("10.0.0.2:1"), ip("10.0.0.3:1"), t("x"), t("y")]);
+    // Hanya BLE: urutan tak berubah.
+    let mut only = vec![(t("b"), RouteSource::Ble), (t("a"), RouteSource::Ble)];
+    ble_last(&mut only);
+    assert_eq!(only[0].0, t("b"));
+}
+
+/// review-WS-74-ulang-1 N-2: pemanggil `ble_last` di `dial_control`. Rute `last_ok` BLE yang
+/// HIDUP (tujuan mengiklankan) tetap dicoba sesudah alamat IP.
+#[test]
+fn dial_control_tries_ip_before_a_remembered_ble_route() {
+    let fake = crate::testkit::FakeBle::new();
+    let mut a = Side::new(loopback());
+    let mut b = Side::new(loopback());
+    a.net.attach_ble(fake.transport("a")); // kandidat "fake-ble-0"
+    b.net.attach_ble(fake.transport("b"));
+    a.trusts(&b);
+    b.trusts(&a);
+    let addr = a.listen(); // juga mengiklankan BLE
+    thread::sleep(Duration::from_millis(200));
+    let ble = RouteTarget::Ble("fake-ble-0".into());
+    b.net.try_add_manual(a.device(), ble.clone()).unwrap();
+    b.net.add_manual(a.device(), RouteTarget::Ip(addr));
+    assert_eq!(
+        b.net.routes.attempt_order(a.device())[0].0,
+        ble,
+        "prasyarat: last_ok BLE di depan"
+    );
+    b.net.dial_control(a.device());
+    let mut conn = loop {
+        match next_net(&a.rx, WAIT) {
+            Some(NetEvent::Incoming { conn, .. }) => break conn,
+            Some(_) => {}
+            None => panic!("harus Incoming"),
+        }
+    };
+    first_ping(&mut conn);
+    let target = loop {
+        match next_net(&b.rx, WAIT) {
+            Some(NetEvent::Dialed { target, .. }) => break target,
+            Some(_) => {}
+            None => panic!("harus Dialed"),
+        }
+    };
+    assert_eq!(target, RouteTarget::Ip(addr), "BLE didial lebih dulu");
+}
+
+#[test]
+fn silent_ble_pipes_never_take_ip_handshake_slots() {
+    let mut s = Side::new(NetTuning {
+        ble_handshake_timeout: Duration::from_secs(3),
+        ..loopback()
+    });
+    let fake = crate::testkit::FakeBle::new();
+    let other = fake.transport("lain");
+    s.net.attach_ble(fake.transport("sisi"));
+    let addr = s.listen();
+    // `set_listening` mem-post `advertise(true)` secara asinkron; beri waktu singkat agar siap.
+    let mut pipes = Vec::new();
+    for _ in 0..(BLE_HANDSHAKE_SLOTS + 6) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let pipe = loop {
+            match other.connect("fake-ble-1") {
+                Ok(p) => break p,
+                Err(e)
+                    if e.kind() == io::ErrorKind::ConnectionRefused
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("pipa BLE diam: {e:?}"),
+            }
+        };
+        pipes.push(pipe);
+    }
+    thread::sleep(Duration::from_millis(300));
+    let ble_used = s
+        .net
+        .ble
+        .as_ref()
+        .unwrap()
+        .slots
+        .used
+        .load(Ordering::SeqCst);
+    assert_eq!(
+        ble_used, BLE_HANDSHAKE_SLOTS,
+        "BLE dibatasi slotnya sendiri"
+    );
+    assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 0, "slot IP utuh");
+    // Delapan sambungan TCP diam semuanya diterima (kuota IP penuh tersedia).
+    let mut conns: Vec<TcpStream> = (0..8)
+        .map(|_| TcpStream::connect(addr).expect("tcp"))
+        .collect();
+    thread::sleep(Duration::from_millis(200));
+    let mut byte = [0u8; 1];
+    let last = &mut conns[7];
+    last.set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    assert!(
+        matches!(last.read(&mut byte), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
+        "TCP ke-8 harus ditahan (diterima), bukan ditutup"
+    );
+    assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 8);
+    drop(pipes);
+}
+
+#[test]
+fn ble_browse_lists_advertisers_and_stops_cleanly() {
+    let mut s = Side::new(loopback());
+    let fake = crate::testkit::FakeBle::new();
+    let other = fake.transport("lain");
+    s.net.attach_ble(fake.transport("sisi"));
+    let (tx, _rx) = mpsc::channel();
+    other.advertise(true, tx).expect("iklan lawan");
+    s.net.browse_ble(true).expect("browse");
+    let found = loop {
+        match next_net(&s.rx, WAIT) {
+            Some(NetEvent::BleFound(c)) => break c,
+            Some(_) => {}
+            None => panic!("kandidat BLE tidak datang"),
+        }
+    };
+    assert!(s.net.apply_ble_found(found.clone()));
+    assert!(
+        !s.net.apply_ble_found(found.clone()),
+        "kandidat sama = tak berubah"
+    );
+    let cands = s.net.candidates(&BTreeMap::new());
+    assert_eq!(cands.len(), 1);
+    assert_eq!(cands[0].source, CandidateSource::Ble);
+    assert_eq!(cands[0].ble_id.as_deref(), Some(found.id.as_str()));
+    assert!(cands[0].addresses.is_empty());
+    s.net.browse_ble(false).expect("berhenti");
+    assert!(s.net.candidates(&BTreeMap::new()).is_empty());
+    // Id yang bukan `ble://<id>` sah dibuang (spasi).
+    s.net.browse_ble(true).expect("browse lagi");
+    let bad = BleCandidate {
+        id: "ada spasi".into(),
+        name: "x".into(),
+        rssi: None,
+    };
+    assert!(!s.net.apply_ble_found(bad));
+}
+
+#[test]
+fn pair_frames_over_the_cap_are_rejected_before_decode() {
+    let mut s = Side::new(loopback());
+    let c = Side::new(loopback());
+    let addr = s.listen();
+    s.gate.open_until(Instant::now() + Duration::from_secs(10));
+    let (mut conn, _cert) = connect_pairing(
+        TcpStream::connect(addr).unwrap(),
+        &c.id,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let Some(NetEvent::Pair(PairNetEvent::Inbound { link, .. })) = next_net(&s.rx, WAIT) else {
+        panic!("harus Pair::Inbound");
+    };
+    link.read(Duration::from_secs(2));
+    conn.write_frame(&encode_pair(&PairMsg::Confirm).unwrap())
+        .unwrap();
+    match next_net(&s.rx, WAIT) {
+        Some(NetEvent::Pair(PairNetEvent::Io {
+            io: PairIo::Msg(PairMsg::Confirm),
+            ..
+        })) => {}
+        _ => panic!("pesan sah harus lolos"),
+    }
+    link.read(Duration::from_secs(2));
+    conn.write_frame(&vec![0u8; MAX_PAIR_MSG_BYTES + 1])
+        .unwrap();
+    match next_net(&s.rx, WAIT) {
+        Some(NetEvent::Pair(PairNetEvent::Io {
+            io: PairIo::Failed(kind),
+            ..
+        })) => assert_eq!(kind, io::ErrorKind::InvalidData),
+        _ => panic!("frame terlalu besar harus gagal"),
+    }
+}
+
+// ---- alur pairing ujung ke ujung (dua `Net` + dua `PairingFlow`, tanpa aktor engine)
+
+#[derive(Default)]
+struct Log {
+    codes: Vec<String>,
+    /// (attempt, initiator) tiap prompt, untuk keputusan yang ditunda.
+    prompts: Vec<(u64, bool)>,
+    paired: Vec<PairedPeer>,
+    results: Vec<(bool, Option<String>)>,
+    closed: Vec<CloseReason>,
+}
+
+/// `decide`: `Some(accept)` = jawab prompt segera; `None` = biarkan menunggu.
+fn absorb(flow: &mut PairingFlow, outs: Vec<PairingOut>, decide: Option<bool>, log: &mut Log) {
+    let mut queue: VecDeque<PairingOut> = outs.into();
+    while let Some(out) = queue.pop_front() {
+        match out {
+            PairingOut::Prompt {
+                attempt,
+                code,
+                initiator,
+                ..
+            } => {
+                log.codes.push(code);
+                log.prompts.push((attempt, initiator));
+                if let Some(accept) = decide {
+                    let more = flow
+                        .confirm(attempt, accept, Perms::default(), initiator, Instant::now())
+                        .expect("confirm");
+                    queue.extend(more);
+                }
+            }
+            PairingOut::Paired(p) => log.paired.push(p),
+            PairingOut::Result { ok, why, .. } => log.results.push((ok, why)),
+            PairingOut::WindowClosed(reason) => log.closed.push(reason),
+            PairingOut::Dirty => {}
+        }
+    }
+}
+
+struct Pair {
+    a: Side,
+    b: Side,
+    fa: PairingFlow,
+    fb: PairingFlow,
+    la: Log,
+    lb: Log,
+    addr: SocketAddr,
+}
+
+impl Pair {
+    /// `a` menjawab (jendela terbuka), `b` memulai `PairWith`.
+    fn start(tuning: NetTuning) -> Pair {
+        Self::start_with(tuning, true)
+    }
+
+    fn start_with(tuning: NetTuning, open: bool) -> Pair {
+        let mut a = Side::new(tuning.clone());
+        let b = Side::new(tuning.clone());
+        let addr = a.listen();
+        let mut fa = PairingFlow::new(&a.id, "Alfa".into(), a.gate.clone());
+        let mut fb = PairingFlow::new(&b.id, "Beta".into(), b.gate.clone());
+        fa.set_tuning(&tuning);
+        fb.set_tuning(&tuning);
+        let mut p = Pair {
+            a,
+            b,
+            fa,
+            fb,
+            la: Log::default(),
+            lb: Log::default(),
+            addr,
+        };
+        let now = Instant::now();
+        if open {
+            p.fa.open(now).expect("buka jendela");
+            assert!(p.a.gate.is_open(), "gerbang dibuka bersama jendela");
+        }
+        let attempt = p.fb.next_attempt();
+        assert_eq!(attempt, 1);
+        p.fb.expect_outbound(attempt, now).unwrap();
+        assert_eq!(
+            p.fb.expect_outbound(2, now).unwrap_err().code,
+            ERR_BUSY,
+            "satu pairing keluar sekaligus"
+        );
+        p.b.net
+            .start_pair_outbound(&Endpoint::Ip(addr.to_string()), attempt)
+            .unwrap();
+        p
+    }
+
+    /// Pompa event sampai `done` benar atau 10 detik habis.
+    fn run(&mut self, da: Option<bool>, db: Option<bool>, done: impl Fn(&Pair) -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(Instant::now() < end, "pairing tidak selesai");
+            let now = Instant::now();
+            if self.fa.next_deadline().is_some_and(|d| d <= now) {
+                let outs = self.fa.tick(now);
+                absorb(&mut self.fa, outs, da, &mut self.la);
+            }
+            if self.fb.next_deadline().is_some_and(|d| d <= now) {
+                let outs = self.fb.tick(now);
+                absorb(&mut self.fb, outs, db, &mut self.lb);
+            }
+            while let Ok(ev) = self.a.rx.try_recv() {
+                if let Ev::Net(NetEvent::Pair(pe)) = ev {
+                    let outs = self.fa.on_net(pe, Instant::now());
+                    absorb(&mut self.fa, outs, da, &mut self.la);
+                }
+            }
+            while let Ok(ev) = self.b.rx.try_recv() {
+                if let Ev::Net(NetEvent::Pair(pe)) = ev {
+                    let outs = self.fb.on_net(pe, Instant::now());
+                    absorb(&mut self.fb, outs, db, &mut self.lb);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+#[test]
+fn pairing_flow_pairs_two_devices_end_to_end() {
+    let mut p = Pair::start(loopback());
+    p.run(Some(true), Some(true), |p| {
+        !p.la.paired.is_empty() && !p.lb.paired.is_empty()
+    });
+    assert_eq!(p.la.codes.len(), 1);
+    assert_eq!(
+        p.la.codes, p.lb.codes,
+        "kedua sisi melihat kode SAS yang sama"
+    );
+    let (pa, pb) = (&p.la.paired[0], &p.lb.paired[0]);
+    assert_eq!(pa.paired.fingerprint, p.b.device());
+    assert_eq!(pb.paired.fingerprint, p.a.device());
+    assert!(!pa.paired.pending && !pb.paired.pending);
+    assert!(!pa.initiator && pb.initiator);
+    assert!(pb.make_controller && !pa.make_controller);
+    assert_eq!(pb.dialed, Some(RouteTarget::Ip(p.addr)));
+    assert_eq!(pa.dialed, None);
+    assert!(p.la.results.contains(&(true, None)));
+    assert!(p.lb.results.contains(&(true, None)));
+    // Berpasangan menutup jendela dan gerbang transport (K30-16).
+    assert!(!p.a.gate.is_open());
+    let view = p.fa.view(Instant::now(), 1_000);
+    assert_eq!(view.closed_reason, Some(PairingClosedReason::Paired));
+    assert_eq!(view.open_until, None);
+    // Sesi dan link dibersihkan; pairing keluar baru boleh dimulai.
+    assert!(!p.fa.has_inbound());
+    p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+    p.fa.shutdown();
+    p.fb.shutdown();
+}
+
+#[test]
+fn pairing_flow_reports_rejection_by_the_responder() {
+    let mut p = Pair::start(loopback());
+    p.run(Some(false), Some(true), |p| {
+        !p.la.results.is_empty() && !p.lb.results.is_empty()
+    });
+    assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+    assert_eq!(
+        p.la.results.last(),
+        Some(&(false, Some("rejected".to_owned())))
+    );
+    assert_eq!(
+        p.lb.results.last(),
+        Some(&(false, Some("rejected".to_owned())))
+    );
+    assert!(!p.a.gate.is_open(), "penolakan menutup jendela (D-08)");
+    p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+}
+
+/// jendela pemasangan tujuan belum dibuka -> pemrakarsa mendapat alasan
+/// khusus, bukan "failed".
+#[test]
+fn pairing_to_a_closed_window_reports_target_window_closed() {
+    let mut p = Pair::start_with(loopback(), false);
+    p.run(None, Some(true), |p| !p.lb.results.is_empty());
+    assert!(p.lb.paired.is_empty() && p.lb.codes.is_empty());
+    assert_eq!(
+        p.lb.results.last(),
+        Some(&(false, Some("target_window_closed".to_owned())))
+    );
+    assert!(p.la.results.is_empty(), "tujuan tidak melihat apa pun");
+    p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+}
+
+#[test]
+fn pairing_flow_gives_up_when_nobody_decides() {
+    let mut p = Pair::start(NetTuning {
+        pair_dialog_timeout: Duration::from_secs(5),
+        ..loopback()
+    });
+    p.run(None, None, prompts_shown);
+    // Kedua aktor melihat tenggat dialog sebelum menerima EOF dari lawan.
+    let now = Instant::now() + Duration::from_secs(5);
+    let a = p.fa.tick(now);
+    absorb(&mut p.fa, a, None, &mut p.la);
+    let b = p.fb.tick(now);
+    absorb(&mut p.fb, b, None, &mut p.lb);
+    assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+    assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
+    assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
+    assert!(!p.fa.has_inbound(), "sesi masuk dibebaskan");
+    p.fb.expect_outbound(2, Instant::now())
+        .expect("koneksi keluar ditutup sendiri");
+}
+
+#[test]
+fn pairing_window_expiry_reports_the_reason_to_both_dialogs() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let now = Instant::now() + pairing::PAIRING_WINDOW;
+    let a = p.fa.tick(now);
+    absorb(&mut p.fa, a, None, &mut p.la);
+    p.run(None, None, |p| !p.lb.results.is_empty());
+    assert!(p.la.closed.contains(&CloseReason::Expired));
+    assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
+    assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
+    assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+}
+
+/// K30-P10: dialog lawan harus tertutup segera, jauh sebelum tenggat dialog
+/// (bawaan 120 s) bila satu sisi menolak atau koneksinya hilang.
+const P10_BUDGET: Duration = Duration::from_secs(4);
+
+fn prompts_shown(p: &Pair) -> bool {
+    !p.la.prompts.is_empty() && !p.lb.prompts.is_empty()
+}
+
+#[test]
+fn rejection_by_the_initiator_closes_the_responder_dialog_at_once() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let t0 = Instant::now();
+    let (attempt, _) = p.lb.prompts[0];
+    let outs =
+        p.fb.confirm(attempt, false, Perms::default(), false, Instant::now())
+            .unwrap();
+    absorb(&mut p.fb, outs, None, &mut p.lb);
+    p.run(None, None, |p| !p.la.results.is_empty());
+    assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+    assert_eq!(
+        p.la.results.last(),
+        Some(&(false, Some("rejected".to_owned())))
+    );
+    assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+    assert!(!p.fa.has_inbound(), "sesi masuk dibebaskan");
+}
+
+#[test]
+fn rejection_by_the_responder_closes_the_initiator_dialog_at_once() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let t0 = Instant::now();
+    let (attempt, _) = p.la.prompts[0];
+    let outs =
+        p.fa.confirm(attempt, false, Perms::default(), false, Instant::now())
+            .unwrap();
+    absorb(&mut p.fa, outs, None, &mut p.la);
+    p.run(None, None, |p| !p.lb.results.is_empty());
+    assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+    assert_eq!(
+        p.lb.results.last(),
+        Some(&(false, Some("rejected".to_owned())))
+    );
+    assert!(p.lb.paired.is_empty() && p.la.paired.is_empty());
+    p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+}
+
+#[test]
+fn peer_connection_loss_closes_the_responder_dialog() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let t0 = Instant::now();
+    p.fb.shutdown();
+    p.run(None, None, |p| !p.la.results.is_empty());
+    assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+    assert_eq!(
+        p.la.results.last(),
+        Some(&(false, Some("failed".to_owned())))
+    );
+    assert!(p.la.paired.is_empty());
+    assert!(!p.fa.has_inbound(), "sesi masuk dibebaskan");
+}
+
+#[test]
+fn peer_connection_loss_closes_the_initiator_dialog() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let t0 = Instant::now();
+    p.fa.shutdown();
+    p.run(None, None, |p| !p.lb.results.is_empty());
+    assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+    assert_eq!(
+        p.lb.results.last(),
+        Some(&(false, Some("failed".to_owned())))
+    );
+    assert!(p.lb.paired.is_empty());
+    p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+}
+
+#[test]
+fn early_peer_confirm_is_kept_until_the_local_decision() {
+    // B menyetujui lebih dulu (Confirm terkirim); A masih membuka dialog dan
+    // mengamati koneksi. Confirm itu tidak boleh hilang saat A menyetujui.
+    let mut p = Pair::start(loopback());
+    p.run(None, Some(true), prompts_shown);
+    // Beri kesempatan pengamat A menerima Confirm (benar dengan ataupun tanpa
+    // pengamatan dini; ini hanya menajamkan jalur "tertahan").
+    let settle = Instant::now() + Duration::from_millis(250);
+    p.run(None, Some(true), |_| Instant::now() >= settle);
+    assert!(
+        p.la.results.is_empty() && p.la.paired.is_empty(),
+        "A masih menunggu"
+    );
+    let (attempt, _) = p.la.prompts[0];
+    let outs =
+        p.fa.confirm(attempt, true, Perms::default(), false, Instant::now())
+            .unwrap();
+    absorb(&mut p.fa, outs, None, &mut p.la);
+    p.run(None, Some(true), |p| {
+        !p.la.results.is_empty() && !p.lb.results.is_empty()
+    });
+    assert!(p.la.results.contains(&(true, None)), "{:?}", p.la.results);
+    assert!(p.lb.results.contains(&(true, None)), "{:?}", p.lb.results);
+    assert_eq!(p.la.paired.len(), 1);
+    assert_eq!(p.lb.paired.len(), 1);
+    assert!(!p.la.paired[0].paired.pending && !p.lb.paired[0].paired.pending);
+}
+
+#[test]
+fn peer_loss_after_early_confirm_closes_the_dialog_at_once() {
+    // N-1: B menyetujui (Confirm tertahan di A) lalu koneksi B putus; dialog
+    // A harus tertutup segera, bukan menunggu tenggat 120 s.
+    let mut p = Pair::start(loopback());
+    p.run(None, Some(true), prompts_shown);
+    let settle = Instant::now() + Duration::from_millis(250);
+    p.run(None, Some(true), |_| Instant::now() >= settle);
+    assert!(p.la.results.is_empty(), "A masih menunggu");
+    let t0 = Instant::now();
+    p.fb.shutdown();
+    p.run(None, None, |p| !p.la.results.is_empty());
+    assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+    assert_eq!(
+        p.la.results.last(),
+        Some(&(false, Some("failed".to_owned())))
+    );
+    assert!(p.la.paired.is_empty());
+    assert!(!p.fa.has_inbound(), "sesi masuk dibebaskan");
+}
+
+#[test]
+fn flood_of_pair_frames_during_the_dialog_fails_the_session() {
+    // E-2: peer belum dipercaya membanjiri frame non-Abort selama dialog SAS;
+    // frame ke-(PAIR_HELD_MAX+1) harus menggagalkan sesi, bukan antre tanpa batas.
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let t0 = Instant::now();
+    let link = p.fb.outbound_link().unwrap();
+    // Sengaja literal: 9 = PAIR_HELD_MAX (8) + 1, agar mutasi batas ikut terdeteksi.
+    assert!(link.send(vec![PairMsg::Confirm; 9]));
+    p.run(None, None, |p| !p.la.results.is_empty());
+    assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
+    assert_eq!(p.la.results, [(false, Some("failed".to_owned()))]);
+    assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+    assert!(!p.fa.has_inbound(), "sesi masuk dibebaskan");
+}
+
+#[test]
+fn pairing_window_closing_blocks_new_pair_connections() {
+    let mut a = Side::new(loopback());
+    let c = Side::new(loopback());
+    let addr = a.listen();
+    let mut flow = PairingFlow::new(&a.id, "Alfa".into(), a.gate.clone());
+    let now = Instant::now();
+    flow.open(now).unwrap();
+    assert!(a.gate.is_open());
+    let outs = flow.close(now);
+    assert!(!a.gate.is_open());
+    assert!(outs
+        .iter()
+        .any(|o| matches!(o, PairingOut::WindowClosed(CloseReason::Cancelled))));
+    let refused = connect_pairing(
+        TcpStream::connect(addr).unwrap(),
+        &c.id,
+        Duration::from_secs(2),
+    );
+    // TLS 1.3: penolakan tampil di bacaan pertama, tetapi server tidak mengirim event.
+    drop(refused);
+    assert!(next_net(&a.rx, Duration::from_millis(500)).is_none());
+}

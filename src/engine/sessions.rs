@@ -1,0 +1,639 @@
+//! Siklus sesi dari pemilihan koneksi sampai Hello, pesan, penutupan dan dial ulang.
+
+use super::*;
+
+impl Engine {
+    /// Putusan duplikat untuk koneksi baru. `true` = koneksi baru dipertahankan
+    /// (yang lama sudah ditutup); `false` = koneksi baru harus ditolak.
+    fn resolve_duplicate(&mut self, peer: DeviceId, new_dialer_is_local: bool) -> bool {
+        let Some(existing) = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .map(|l| l.dialer_is_local)
+        else {
+            return true;
+        };
+        let verdict = duplicate_verdict(
+            self.core.id,
+            peer,
+            ConnInfo {
+                dialer_is_local: existing,
+            },
+            ConnInfo {
+                dialer_is_local: new_dialer_is_local,
+            },
+        );
+        match verdict {
+            DuplicateVerdict::KeepExisting => false,
+            DuplicateVerdict::KeepNew => {
+                self.end_session(peer, Some(ByeReason::Duplicate), CloseWhy::Local);
+                true
+            }
+            DuplicateVerdict::ReplaceStale => {
+                self.end_session(peer, None, CloseWhy::Local);
+                true
+            }
+        }
+    }
+
+    pub(super) fn on_incoming(&mut self, conn: Connection, peer: DeviceId, remote: SocketAddr) {
+        if !self.core.trust.contains(&peer) {
+            self.core.net.reject_incoming(conn, ByeReason::Revoked);
+            return;
+        }
+        if self.entry_mut(peer).dial.hold {
+            self.core.net.reject_incoming(conn, ByeReason::Shutdown);
+            return;
+        }
+        if !self.resolve_duplicate(peer, false) {
+            self.core.net.reject_incoming(conn, ByeReason::Duplicate);
+            return;
+        }
+        self.setup_session(peer, conn, false, None, Some(remote), None);
+    }
+
+    pub(super) fn on_dialed(
+        &mut self,
+        peer: DeviceId,
+        target: RouteTarget,
+        conn: Connection,
+        first: Message,
+        remote: Option<SocketAddr>,
+    ) {
+        if !self.core.trust.contains(&peer) {
+            return; // dicabut selama dial: `conn` dijatuhkan.
+        }
+        let now = self.now();
+        let e = self.entry_mut(peer);
+        e.dial.inflight = false;
+        e.dial.forced = false;
+        if e.dial.hold {
+            self.core.net.reject_incoming(conn, ByeReason::Shutdown);
+            return;
+        }
+        if let Message::Bye { why } = first {
+            let note = match why {
+                ByeReason::VersionMismatch => {
+                    self.notice(
+                        notice::VERSION_MISMATCH,
+                        "The other device uses a different protocol version.",
+                    );
+                    Some("protocol versions differ".to_string())
+                }
+                ByeReason::Revoked => Some("the other device revoked trust".to_string()),
+                ByeReason::Shutdown => Some("the other device shut down".to_string()),
+                ByeReason::Duplicate => None,
+            };
+            let e = self.entry_mut(peer);
+            e.last_error = note;
+            e.dial.backoff.on_failure(now);
+            self.dirty();
+            return;
+        }
+        if !self.resolve_duplicate(peer, true) {
+            self.core.net.reject_incoming(conn, ByeReason::Duplicate);
+            return;
+        }
+        self.setup_session(peer, conn, true, Some(target), remote, Some(first));
+    }
+
+    pub(super) fn on_dial_failed(&mut self, peer: DeviceId, errors: Vec<(RouteTarget, DialError)>) {
+        let now = self.now();
+        let Some(e) = self.core.peers.get_mut(&peer) else {
+            return;
+        };
+        e.dial.inflight = false;
+        e.dial.forced = false;
+        if e.dial.hold || e.live.is_some() {
+            // `PeerView.connecting` ikut berubah walau tidak ada galat baru.
+            self.dirty();
+            return;
+        }
+        self.core.net.note_dial_failed(peer, &errors);
+        if errors.iter().any(|(_, e)| e.unknown_ca) {
+            // Lawan tidak mengenal sertifikat kita: entri `pending` dihapus (K30-15).
+            let pending = self.core.trust.get(&peer).is_some_and(|t| t.pending);
+            if pending {
+                self.remove_pending(
+                    peer,
+                    "The other device rejected the pairing because it did not recognize the certificate. The pairing entry was removed.",
+                );
+                return;
+            }
+            self.entry_mut(peer).last_error =
+                Some("rejected by the other device (unknown certificate)".into());
+        } else if errors.iter().all(|(_, e)| e.duplicate) && !errors.is_empty() {
+            self.entry_mut(peer).last_error = None;
+        } else {
+            let text = errors
+                .last()
+                .map(|(_, e)| e.detail.clone())
+                .unwrap_or_else(|| "no reachable addresses".to_string());
+            self.entry_mut(peer).last_error = Some(text);
+        }
+        self.entry_mut(peer).dial.backoff.on_failure(now);
+        self.dirty();
+    }
+
+    /// Koneksi data masuk (K30-04): sesi kendali terbuka, kita BUKAN pendialnya,
+    /// pemilik sertifikat = peer, kepercayaan masih ada. Selain itu koneksi ditutup.
+    pub(super) fn on_data_conn(&mut self, peer: DeviceId, offer: OfferId, conn: Connection) {
+        let session_ok = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .is_some_and(|l| l.exposed && !l.dialer_is_local && l.mux.binding().is_alive());
+        let cert_ok = conn.peer_device().is_ok_and(|d| d == peer);
+        if !(session_ok && cert_ok && self.core.trust.contains(&peer)) {
+            return;
+        }
+        self.call_hooks(|h, cx| h.on_data_connection(cx, peer, offer, conn));
+    }
+
+    /// Dari koneksi kendali yang sudah ada menjadi sesi: `Mux` + pump. Sesi BELUM
+    /// terbuka (`exposed = false`) sampai `Hello` lawan sah.
+    fn setup_session(
+        &mut self,
+        peer: DeviceId,
+        conn: Connection,
+        dialer_is_local: bool,
+        dialed: Option<RouteTarget>,
+        remote: Option<SocketAddr>,
+        preread: Option<Message>,
+    ) {
+        let now = self.now();
+        self.core.net.note_connected(
+            peer,
+            dialed.as_ref(),
+            if dialed.is_none() { remote } else { None },
+        );
+        let class = self.core.net.route_class(peer).unwrap_or(RouteClass::Fast);
+        // Generasi `ControlBinding` berasal dari penghitung global monoton di
+        // `into_nonblocking`, jadi tiap sesi baru per peer otomatis lebih tinggi (K30-06).
+        let spawned = conn.into_nonblocking().and_then(|nb| {
+            let gen = nb.binding.generation();
+            Mux::spawn(nb, MuxConfig::for_route(class)).map(|(mux, inbound)| (gen, mux, inbound))
+        });
+        let (gen, mux, inbound) = match spawned {
+            Ok(t) => t,
+            Err(e) => {
+                self.session_setup_failed(peer, dialed.as_ref(), e.kind());
+                return;
+            }
+        };
+        let hello = self.hello_info(peer);
+        let sent_caps = hello.caps;
+        let sent_monitors = hello.monitors.clone();
+        let sent_controller = hello.controller;
+        let host = Arc::new(Wiring {
+            ev: self.core.ev.clone(),
+            ctl: self.core.ctl.handle(),
+        });
+        let pump = spawn_pump(PumpParams {
+            peer,
+            gen,
+            mux: mux.clone(),
+            inbound,
+            hello,
+            preread,
+            host,
+        });
+        let pump = match pump {
+            Ok(h) => h,
+            Err(e) => {
+                mux.close();
+                self.session_setup_failed(peer, dialed.as_ref(), e.kind());
+                return;
+            }
+        };
+        self.entry_mut(peer).live = Some(LiveSession {
+            gen,
+            mux,
+            dialer_is_local,
+            dialed,
+            remote,
+            class,
+            started: now,
+            exposed: false,
+            pump: Some(pump),
+            sent_caps,
+            sent_monitors,
+            sent_controller,
+            layout_sent: None,
+        });
+        self.update_power_guard();
+        self.dirty();
+    }
+
+    fn session_setup_failed(
+        &mut self,
+        peer: DeviceId,
+        dialed: Option<&RouteTarget>,
+        kind: io::ErrorKind,
+    ) {
+        let now = self.now();
+        self.core.net.note_disconnected(peer, dialed);
+        let e = self.entry_mut(peer);
+        e.last_error = Some(format!("could not establish the session ({kind:?})"));
+        e.dial.backoff.on_failure(now);
+        self.dirty();
+    }
+
+    /// Akhiri sesi hidup `peer` (bila ada): `Bye` opsional, tutup mux, beri tahu
+    /// thread kendali/tujuan dan kait (hanya bila sudah terbuka), catat rute dan galat,
+    /// jadwalkan sambung ulang. Mengembalikan thread pump agar pemanggil dapat join.
+    pub(super) fn end_session(
+        &mut self,
+        peer: DeviceId,
+        bye: Option<ByeReason>,
+        why: CloseWhy,
+    ) -> Option<JoinHandle<()>> {
+        let now = self.now();
+        let live = self.core.peers.get_mut(&peer)?.live.take()?;
+        if let Some(b) = bye {
+            let _ = live.mux.send_msg(Message::Bye { why: b });
+        }
+        live.mux.close();
+        if live.exposed {
+            self.ctl_cmd(CtlCmd::PeerDown {
+                peer,
+                gen: live.gen,
+            });
+            self.tgt_cmd(TgtCmd::PeerDown {
+                peer,
+                gen: live.gen,
+            });
+            if self
+                .core
+                .incoming
+                .is_some_and(|(p, g, _)| p == peer && g == live.gen)
+            {
+                self.core.incoming = None;
+                self.core.controlled_by = None;
+                self.call_hooks(|h, cx| h.on_target_lease_changed(cx, None));
+            }
+            self.end_shared_incoming(peer, live.gen);
+            if self
+                .core
+                .outgoing
+                .get(&peer)
+                .is_some_and(|(gen, _)| *gen == live.gen)
+            {
+                self.core.outgoing.remove(&peer);
+            }
+            self.call_hooks(|h, cx| h.on_peer_gone(cx, peer));
+        }
+        let graceful = matches!(
+            why,
+            CloseWhy::Local | CloseWhy::PeerBye(ByeReason::Shutdown | ByeReason::Duplicate)
+        );
+        let failed = live.dialed.as_ref().filter(|_| !graceful);
+        self.core.net.note_disconnected(peer, failed);
+        if matches!(
+            why,
+            CloseWhy::VersionMismatch(_) | CloseWhy::PeerBye(ByeReason::VersionMismatch)
+        ) {
+            self.notice(
+                notice::VERSION_MISMATCH,
+                "The other device uses a different protocol version.",
+            );
+        }
+        let lived = now.saturating_duration_since(live.started);
+        if let Some(e) = self.core.peers.get_mut(&peer) {
+            e.last_error = close_error(&why);
+            // Sambung ulang segera bila sesi sempat stabil; selain itu backoff
+            // (cegah putaran sambung-putus dengan lawan yang menolak terus).
+            if lived >= Duration::from_secs(10) {
+                e.dial.backoff.reset();
+            } else {
+                e.dial.backoff.on_failure(now);
+            }
+            e.roster_sent = None;
+        }
+        self.maybe_clear_target_roster();
+        self.core.peers_dirty = true;
+        self.update_power_guard();
+        self.push_layout();
+        self.dirty();
+        live.pump
+    }
+
+    /// `Hello` (ekspos sesi), `Msg` (engine + kait), `LeaseRequest` (kebijakan grant),
+    /// `Closed` (teardown). Laporan dengan `gen` bukan sesi hidup peer dibuang.
+    pub(super) fn handle_session(&mut self, up: SessionUp) {
+        let SessionUp { peer, gen, what } = up;
+        let current = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .map(|l| l.gen);
+        if current != Some(gen) {
+            return;
+        }
+        match what {
+            Upward::Hello(_) | Upward::Msg(_) if self.fenced => {
+                self.end_session(peer, Some(ByeReason::Shutdown), CloseWhy::Local);
+            }
+            Upward::Hello(info) => self.on_hello(peer, gen, info),
+            Upward::Msg(msg) => self.on_peer_msg(peer, msg),
+            Upward::LeaseRequest(purpose) => self.on_lease_request(peer, gen, purpose),
+            Upward::Closed(why) => {
+                self.end_session(peer, None, why);
+            }
+        }
+    }
+
+    fn on_hello(&mut self, peer: DeviceId, gen: u64, mut info: HelloInfo) {
+        if !self.core.trust.contains(&peer) {
+            self.end_session(peer, Some(ByeReason::Revoked), CloseWhy::Local);
+            return;
+        }
+        clamp_monitor_ids(&mut info.monitors);
+        let peer_os = info.os;
+        let (mux, class, remote) = {
+            let Some(e) = self.core.peers.get_mut(&peer) else {
+                return;
+            };
+            let Some(live) = e.live.as_mut() else {
+                return;
+            };
+            if live.exposed {
+                return;
+            }
+            live.exposed = true;
+            // Monitor berubah antara `Hello` terkirim dan sesi terbuka: `handle_os`
+            // melewatkan sesi ini, jadi susulkan daftar terbaru sekarang.
+            if live.sent_monitors != self.core.local_monitors {
+                live.sent_monitors = self.core.local_monitors.clone();
+                let _ = live.mux.send_msg(Message::MonitorsChanged {
+                    monitors: live.sent_monitors.clone(),
+                });
+            }
+            e.last_hello = Some(info);
+            e.last_error = None;
+            e.dial.backoff.reset();
+            (live.mux.clone(), live.class, live.remote)
+        };
+        // Koneksi kendali berhasil = pairing terkonfirmasi.
+        let mut changed = false;
+        if self.core.trust.get(&peer).is_some_and(|t| t.pending) {
+            let _ = self.core.trust.update(&peer, |p| p.pending = false);
+            if let Some(e) = self.core.peers.get_mut(&peer) {
+                e.pending_since = None;
+            }
+            changed = true;
+        }
+        let addrs = self.core.net.persisted_addresses(peer);
+        if self.core.trust.get(&peer).map(|p| p.addresses) != Some(addrs) {
+            changed = true;
+        }
+        // Entri BARU: bawaan `swap_ctrl_cmd` baru bisa dihitung sekarang (OS lawan
+        // ada di `Hello`). Entri lama dan pilihan pengguna tidak pernah disentuh.
+        if self.core.swap_default.remove(&peer) && swap_default(self.core.os, peer_os) {
+            let _ = self
+                .core
+                .trust
+                .update(&peer, |p| p.options.swap_ctrl_cmd = true);
+            changed = true;
+        }
+        if changed && self.commit_peers(None, None).is_err() {
+            self.notice(notice::STORE_FAILED, "Could not save the device list.");
+        }
+        let route_kind = self.core.net.active_route(peer).map(|r| r.kind);
+        let timing = session_lease_timing(&self.core.cfg, route_kind, class, remote);
+        let up = self.core.peers.get(&peer).and_then(|e| {
+            let h = e.last_hello.as_ref()?;
+            let tp = self.core.trust.get(&peer)?;
+            Some(control::PeerUp {
+                peer,
+                gen,
+                mux: mux.clone(),
+                class,
+                timing,
+                pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
+                swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
+                broadcast_approved: h.perms.broadcast && h.perms.control,
+                monitors: h.monitors.clone(),
+                shared: self.is_shared_peer(peer),
+            })
+        });
+        if let Some(up) = up {
+            self.ctl_cmd(CtlCmd::PeerUp(up));
+            self.tgt_cmd(TgtCmd::PeerUp { peer, gen, mux });
+        }
+        // T3: kait melihat Hello lawan (nama, caps, peran pengendali).
+        if let Some(msg) = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.last_hello.as_ref())
+            .map(HelloInfo::to_message)
+        {
+            self.call_hooks(|h, cx| h.on_message(cx, peer, &msg));
+        }
+        self.core.peers_dirty = true;
+        if !self.reconcile_layout(true) {
+            self.push_layout();
+            self.send_layout_sync_to(peer);
+        }
+        self.update_power_guard();
+        self.dirty();
+    }
+
+    fn on_peer_msg(&mut self, peer: DeviceId, msg: Message) {
+        match msg {
+            Message::MonitorsChanged { monitors } => {
+                if let Some(h) = self
+                    .core
+                    .peers
+                    .get_mut(&peer)
+                    .and_then(|e| e.last_hello.as_mut())
+                {
+                    h.monitors = monitors;
+                }
+                self.push_peer_params(peer);
+                if self.is_layout_sync_peer(peer) {
+                    // Rekan mendukung LAYOUT_SYNC dan segera mengirim LayoutSync hasil pemulihan
+                    // sendiri; hindari balapan revisi ganda, cukup perbarui router lokal dulu.
+                    self.push_layout();
+                } else if !self.reconcile_layout(true) {
+                    self.push_layout();
+                }
+                self.core.peers_dirty = true;
+                self.dirty();
+            }
+            Message::PermsChanged { perms } => {
+                if let Some(h) = self
+                    .core
+                    .peers
+                    .get_mut(&peer)
+                    .and_then(|e| e.last_hello.as_mut())
+                {
+                    h.perms = perms;
+                }
+                self.push_peer_params(peer);
+                if perms.control && !self.reconcile_layout(true) {
+                    self.send_layout_sync_to(peer);
+                }
+                self.maybe_clear_target_roster();
+                self.core.peers_dirty = true;
+                self.dirty();
+            }
+            Message::Roster { peers } => {
+                let from_hub = self
+                    .core
+                    .peers
+                    .get(&peer)
+                    .and_then(|e| e.last_hello.as_ref())
+                    .is_some_and(|h| h.controller)
+                    && self.core.trust.get(&peer).is_some_and(|t| t.perms.control);
+                if from_hub {
+                    self.core.roster = peers
+                        .into_iter()
+                        .map(|r| RosterView {
+                            id: r.id,
+                            name: r.name,
+                            files_receive: r.files_receive,
+                            receive_label: r.receive_label,
+                        })
+                        .collect();
+                    self.dirty();
+                }
+            }
+            Message::Identify { secs, labels } => {
+                if self.core.trust.get(&peer).is_some_and(|t| t.perms.control) {
+                    self.notice(notice::IDENTIFY, identify_text(secs, &labels));
+                }
+            }
+            msg @ Message::LayoutSync { .. } => {
+                if !self.is_layout_sync_peer(peer) {
+                    return;
+                }
+                let Some(incoming) = layout_sync::from_wire(&msg, self.core.id) else {
+                    return;
+                };
+                let local_rank = layout_sync::layout_rank(&self.core.layout, self.core.id);
+                let in_rank = layout_sync::layout_rank(&incoming, self.core.id);
+                if in_rank > local_rank {
+                    let (online, detected) = self.layout_inputs();
+                    let merged = layout_sync::smart_merge_incoming(
+                        &self.core.layout,
+                        &incoming,
+                        self.core.id,
+                        &online,
+                        &detected,
+                    );
+                    let new_rank = layout_sync::layout_rank(&merged, self.core.id);
+                    if self.core.store.save_layout(&merged).is_err() {
+                        self.notice(notice::STORE_FAILED, "Could not save the layout.");
+                    }
+                    self.core.layout = merged;
+                    if new_rank == in_rank {
+                        if let Some(live) =
+                            self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut())
+                        {
+                            live.layout_sent = Some(new_rank);
+                        }
+                    }
+                    self.push_layout();
+                    self.broadcast_layout_sync(if new_rank == in_rank {
+                        Some(peer)
+                    } else {
+                        None
+                    });
+                    self.dirty();
+                } else if in_rank < local_rank {
+                    self.send_layout_sync_to(peer);
+                } else if let Some(live) =
+                    self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut())
+                {
+                    live.layout_sent = Some(local_rank);
+                }
+            }
+            other => {
+                self.call_hooks(|h, cx| h.on_message(cx, peer, &other));
+            }
+        }
+    }
+
+    fn on_lease_request(&mut self, peer: DeviceId, gen: u64, purpose: LeasePurpose) {
+        let now = self.now();
+        // Peer bersama meminta `Focus`/`Follow`: aktor hanya menilai kebijakan
+        // statis; "host ini sedang Local?" diputuskan thread pengendali, pemilik
+        // router (bendera `controlling` berpacu), dan ia selalu menjawab.
+        let shared =
+            !matches!(purpose, LeasePurpose::Broadcast { .. }) && self.is_shared_peer(peer);
+        let perms = self.core.trust.get(&peer).map(|t| t.perms);
+        let sink = self.core.ctl.sink_caps();
+        let ctx = GrantCtx {
+            session_ready: self
+                .core
+                .peers
+                .get(&peer)
+                .and_then(|e| e.live.as_ref())
+                .is_some_and(|l| l.exposed && l.gen == gen),
+            allow_control: perms.is_some_and(|p| p.control),
+            allow_broadcast: perms.is_some_and(|p| p.broadcast),
+            purpose,
+            sink_usable: sink_usable(sink),
+            local_monitor_count: self.core.local_monitors.len(),
+            locked: self.core.session_blocks.blocked(),
+            takeover_pause: self.core.takeover_until.is_some_and(|t| now < t),
+            controlling_others: self.core.ctl.handle().is_controlling(),
+            shared,
+        };
+        match if self.fenced {
+            Err(crate::proto::DenyReason::Busy)
+        } else {
+            grant_policy(&ctx)
+        } {
+            Ok(()) if shared => self.ctl_cmd(CtlCmd::SharedGrant { peer, gen, purpose }),
+            Ok(()) => self.tgt_cmd(TgtCmd::Grant {
+                peer,
+                gen,
+                purpose,
+                shared: false,
+            }),
+            Err(why) => {
+                if let Some(live) = self.core.peers.get(&peer).and_then(|e| e.live.as_ref()) {
+                    let _ = live.mux.send_msg(Message::LeaseDenied { why });
+                }
+            }
+        }
+    }
+
+    /// Sambungkan peer tepercaya yang memiliki rute, tanpa bergantung pada peran input.
+    pub(super) fn maybe_dial(&mut self, now: Instant) {
+        if self.core.shutting_down {
+            return;
+        }
+        let due: Vec<DeviceId> = self
+            .core
+            .peers
+            .values()
+            .filter(|e| self.dial_candidate(e) && (e.dial.forced || e.dial.backoff.due(now)))
+            .map(|e| e.id)
+            .collect();
+        for id in due {
+            if !self.core.trust.contains(&id) {
+                continue;
+            }
+            if let Some(e) = self.core.peers.get_mut(&id) {
+                e.dial.forced = false;
+            }
+            if self.core.net.dial_control(id) {
+                if let Some(e) = self.core.peers.get_mut(&id) {
+                    e.dial.inflight = true;
+                }
+            } else if let Some(e) = self.core.peers.get_mut(&id) {
+                e.dial.inflight = false;
+                e.dial.backoff.on_failure(now);
+                self.core.snapshot.mark(); // `PeerView.connecting` dapat berubah
+            }
+        }
+    }
+}

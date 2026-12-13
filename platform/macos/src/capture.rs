@@ -50,18 +50,18 @@
 use crate::cursor::{self, CursorGuard};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tetituts::lease::{Control as Ctl, Input};
 use tetituts::ports::{
-    Barrier, CaptureControl, CaptureMode, Captured, Chord, ChordAction, ChordMods, ForceReason,
-    InputSource, SourceCaps, StopReason,
+    Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, Captured, Chord, ChordAction,
+    ChordMods, ForceReason, InputSource, SourceCaps, StopReason,
 };
 
 type Ref = *mut c_void;
@@ -616,167 +616,6 @@ impl Decoder {
     }
 }
 
-// ------------------------------------------------------------ pompa antrean (murni)
-
-/// Menyerahkan `Captured` ke antrean engine tanpa pernah memblokir.
-struct Pump {
-    tx: SyncSender<Captured>,
-    backlog: VecDeque<Captured>,
-    motion: (i32, i32),
-    scroll: (i32, i32),
-    pointer: Option<(i32, i32)>,
-    at: Instant,
-    gone: bool,
-    /// Sejak kapan antrean engine penuh tanpa kemajuan (untuk `Overflow`).
-    stalled_since: Option<Instant>,
-}
-
-impl Pump {
-    fn new(tx: SyncSender<Captured>) -> Self {
-        Pump {
-            tx,
-            backlog: VecDeque::new(),
-            motion: (0, 0),
-            scroll: (0, 0),
-            pointer: None,
-            at: Instant::now(),
-            gone: false,
-            stalled_since: None,
-        }
-    }
-
-    fn pending(&self) -> bool {
-        !self.backlog.is_empty()
-            || self.motion != (0, 0)
-            || self.scroll != (0, 0)
-            || self.pointer.is_some()
-    }
-
-    fn stalled_for(&self, now: Instant) -> Option<Duration> {
-        self.stalled_since
-            .map(|since| now.saturating_duration_since(since))
-    }
-
-    fn motion(&mut self, dx: i32, dy: i32, at: Instant) {
-        self.motion = (
-            self.motion.0.saturating_add(dx),
-            self.motion.1.saturating_add(dy),
-        );
-        self.at = at;
-        self.flush();
-    }
-
-    fn scroll(&mut self, dx: i32, dy: i32, at: Instant) {
-        self.scroll = (
-            self.scroll.0.saturating_add(dx),
-            self.scroll.1.saturating_add(dy),
-        );
-        self.at = at;
-        self.flush();
-    }
-
-    fn pointer(&mut self, x: i32, y: i32, at: Instant) {
-        self.pointer = Some((x, y));
-        self.at = at;
-        self.flush();
-    }
-
-    /// `Down`/`Up`/`Chord`/`ForceLocal`/`Stopped`: tidak boleh dibuang. Gabungan yang
-    /// tertunda dipindah dulu ke backlog agar urutan terjaga.
-    fn essential(&mut self, c: Captured) {
-        self.spill();
-        self.backlog.push_back(c);
-        self.flush();
-    }
-
-    fn spill(&mut self) {
-        let at = self.at;
-        if self.motion != (0, 0) {
-            let (dx, dy) = std::mem::take(&mut self.motion);
-            self.backlog.push_back(Captured::Input {
-                input: Input::Motion { dx, dy },
-                at,
-            });
-        }
-        if self.scroll != (0, 0) {
-            let (dx, dy) = std::mem::take(&mut self.scroll);
-            self.backlog.push_back(Captured::Input {
-                input: Input::Scroll { dx, dy },
-                at,
-            });
-        }
-        if let Some((x, y)) = self.pointer.take() {
-            self.backlog.push_back(Captured::Pointer { x, y, at });
-        }
-    }
-
-    /// Satu `try_send`; `true` bila terkirim. `Full` -> `false` (coba lagi nanti).
-    fn send(&mut self, c: Captured) -> bool {
-        match self.tx.try_send(c) {
-            Ok(()) => true,
-            Err(TrySendError::Full(_)) => false,
-            Err(TrySendError::Disconnected(_)) => {
-                self.gone = true;
-                false
-            }
-        }
-    }
-
-    fn flush(&mut self) {
-        self.drain();
-        if self.pending() && !self.gone {
-            self.stalled_since.get_or_insert_with(Instant::now);
-        } else {
-            self.stalled_since = None;
-        }
-    }
-
-    fn drain(&mut self) {
-        while let Some(front) = self.backlog.front().copied() {
-            if !self.send(front) {
-                return;
-            }
-            self.backlog.pop_front();
-        }
-        let at = self.at;
-        if self.motion != (0, 0) {
-            let (dx, dy) = self.motion;
-            if !self.send(Captured::Input {
-                input: Input::Motion { dx, dy },
-                at,
-            }) {
-                return;
-            }
-            self.motion = (0, 0);
-        }
-        if self.scroll != (0, 0) {
-            let (dx, dy) = self.scroll;
-            if !self.send(Captured::Input {
-                input: Input::Scroll { dx, dy },
-                at,
-            }) {
-                return;
-            }
-            self.scroll = (0, 0);
-        }
-        if let Some((x, y)) = self.pointer {
-            if !self.send(Captured::Pointer { x, y, at }) {
-                return;
-            }
-            self.pointer = None;
-        }
-    }
-
-    fn out(&mut self, o: Out, at: Instant) {
-        match o {
-            Out::Input(Input::Motion { dx, dy }) => self.motion(dx, dy, at),
-            Out::Input(Input::Scroll { dx, dy }) => self.scroll(dx, dy, at),
-            Out::Pointer(x, y) => self.pointer(x, y, at),
-            o => self.essential(captured_of(o, at)),
-        }
-    }
-}
-
 // ------------------------------------------------------------ tap
 
 struct Shared {
@@ -1082,7 +921,7 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
                     cb.pending.get_or_insert(Demote::Chord);
                     unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
                 }
-                o => cb.pump.out(o, at),
+                o => cb.pump.push(captured_of(o, at), at),
             }
         });
     if remote {
@@ -1214,7 +1053,8 @@ impl Engine {
         self.tap = Some(new); // tap lama dilepas di sini
     }
 
-    fn sync_mode(&self) {
+    fn sync_mode(&mut self) {
+        self.cb().pump.mode_boundary();
         *lock(&self.shared.suppress_since) = self.machine.since;
     }
 
@@ -1366,11 +1206,12 @@ impl Engine {
         };
         let restored = self.restore_observe();
         self.sync_mode();
-        self.cb().pump.essential(event);
+        self.cb().pump.push(event, Instant::now());
         if restored.is_err() {
-            self.cb()
-                .pump
-                .essential(Captured::Stopped(StopReason::PermissionLost));
+            self.cb().pump.push(
+                Captured::Stopped(StopReason::PermissionLost),
+                Instant::now(),
+            );
             return false;
         }
         true
@@ -1384,9 +1225,10 @@ impl Engine {
             self.machine.set_observe();
             let _ = self.restore_local();
             self.sync_mode();
-            self.cb()
-                .pump
-                .essential(Captured::Stopped(StopReason::PermissionLost));
+            self.cb().pump.push(
+                Captured::Stopped(StopReason::PermissionLost),
+                Instant::now(),
+            );
             return false;
         }
         if mode == CaptureMode::Observe {
@@ -1406,7 +1248,7 @@ impl Engine {
         loop {
             unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false) };
             let now = Instant::now();
-            if self.shared.cancel.load(Ordering::Acquire) || self.cb().pump.gone {
+            if self.shared.cancel.load(Ordering::Acquire) || self.cb().pump.is_disconnected() {
                 return Outcome::Done;
             }
             if let Some(why) = self.cb().pending.take() {
@@ -1417,9 +1259,10 @@ impl Engine {
             if self.tail && self.cb().owners.remote.is_empty() {
                 // Semua Up remote diterima: kembali ke listen-only.
                 if self.restore_observe().is_err() {
-                    self.cb()
-                        .pump
-                        .essential(Captured::Stopped(StopReason::PermissionLost));
+                    self.cb().pump.push(
+                        Captured::Stopped(StopReason::PermissionLost),
+                        Instant::now(),
+                    );
                     return Outcome::Lost;
                 }
             }
@@ -1439,7 +1282,7 @@ impl Engine {
                         if fatal {
                             self.cb()
                                 .pump
-                                .essential(Captured::Stopped(StopReason::Fatal));
+                                .push(Captured::Stopped(StopReason::Fatal), Instant::now());
                             return Outcome::Lost;
                         }
                         continue;
@@ -1469,13 +1312,14 @@ impl Engine {
                     return Outcome::Lost;
                 }
                 if fatal {
-                    self.cb()
-                        .pump
-                        .essential(Captured::Stopped(StopReason::PermissionLost));
+                    self.cb().pump.push(
+                        Captured::Stopped(StopReason::PermissionLost),
+                        Instant::now(),
+                    );
                     return Outcome::Lost;
                 }
             }
-            self.cb().pump.flush();
+            self.cb().pump.flush(Instant::now());
             let watchdog = lock(&self.shared.state).watchdog;
             let suppressing = self.machine.mode() == CaptureMode::Suppress;
             let secure = suppressing && secure_input_enabled();
@@ -1550,7 +1394,7 @@ fn run(
 ) {
     let cb: *mut Cb = Box::into_raw(Box::new(Cb {
         shared: Arc::clone(&shared),
-        pump: Pump::new(tx),
+        pump: Pump::new(tx, Instant::now()),
         decoder: Decoder::default(),
         owners: Owners::default(),
         anchor: None,
@@ -1583,8 +1427,8 @@ fn run(
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if matches!(outcome, Outcome::Lost) {
         for _ in 0..20 {
-            engine.cb().pump.flush();
-            if !engine.cb().pump.pending() || engine.cb().pump.gone {
+            engine.cb().pump.flush(Instant::now());
+            if !engine.cb().pump.pending() || engine.cb().pump.is_disconnected() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1826,7 +1670,7 @@ pub(crate) fn simulate(mode: CaptureMode, chord: &Chord, events: &[FakeEvent]) -
     let mut dec = Decoder::default();
     let mut owners = Owners::default();
     let (tx, rx) = mpsc::sync_channel(1024);
-    let mut pump = Pump::new(tx);
+    let mut pump = Pump::new(tx, Instant::now());
     let at = Instant::now();
     for ev in events {
         if !kinds.contains(&ev.kind) {
@@ -1842,12 +1686,11 @@ pub(crate) fn simulate(mode: CaptureMode, chord: &Chord, events: &[FakeEvent]) -
         let Some(raw) = raw_from(ev.kind, field, (0.0, 0.0), ev.flags, ev.x, ev.y) else {
             continue;
         };
-        owners.route(&raw, &mut dec, chord, suppress, |o| match o {
-            Out::Chord => pump.essential(Demote::Chord.captured()),
-            o => pump.out(o, at),
+        owners.route(&raw, &mut dec, chord, suppress, |o| {
+            pump.push(captured_of(o, at), at);
         });
     }
-    pump.flush();
+    pump.flush(Instant::now());
     rx.try_iter().collect()
 }
 
@@ -2288,20 +2131,20 @@ mod input_tests {
     #[test]
     fn input_full_queue_merges_motion_but_never_drops_essentials() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut pump = Pump::new(tx);
+        let mut pump = Pump::new(tx, Instant::now());
         let t = Instant::now();
-        pump.out(Out::Input(Input::Down(Ctl::Key(0x04))), t); // mengisi antrean (kapasitas 1)
-        pump.out(Out::Input(Input::Motion { dx: 1, dy: 2 }), t);
-        pump.out(Out::Input(Input::Motion { dx: 3, dy: 4 }), t);
-        pump.out(Out::Chord, t);
-        pump.out(Out::Input(Input::Up(Ctl::Key(0x04))), t);
+        pump.input(Input::Down(Ctl::Key(0x04)), t); // mengisi antrean (kapasitas 1)
+        pump.input(Input::Motion { dx: 1, dy: 2 }, t);
+        pump.input(Input::Motion { dx: 3, dy: 4 }, t);
+        pump.push(Demote::Chord.captured(), t);
+        pump.input(Input::Up(Ctl::Key(0x04)), t);
         assert!(pump.pending());
         let mut got = Vec::new();
         for _ in 0..10 {
             while let Ok(c) = rx.try_recv() {
                 got.push(c);
             }
-            pump.flush();
+            pump.flush(Instant::now());
         }
         assert!(!pump.pending());
         let kinds: Vec<_> = got
@@ -2331,16 +2174,16 @@ mod input_tests {
     #[test]
     fn input_spill_rebuilds_scroll_and_pointer_in_order() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut pump = Pump::new(tx);
+        let mut pump = Pump::new(tx, Instant::now());
         let t = Instant::now();
-        pump.out(Out::Input(Input::Down(Ctl::Key(0x04))), t); // mengisi antrean
-        pump.scroll(1, 2, t); // tertahan
+        pump.input(Input::Down(Ctl::Key(0x04)), t); // mengisi antrean
+        pump.input(Input::Scroll { dx: 1, dy: 2 }, t); // tertahan
         pump.pointer(3, 4, t); // tertahan
-        pump.out(Out::Input(Input::Up(Ctl::Key(0x04))), t); // spill -> backlog
+        pump.input(Input::Up(Ctl::Key(0x04)), t); // spill -> backlog
         let mut got = Vec::new();
         for _ in 0..10 {
             got.extend(rx.try_iter());
-            pump.flush();
+            pump.flush(Instant::now());
         }
         got.extend(rx.try_iter());
         assert!(!pump.pending());
@@ -2365,19 +2208,19 @@ mod input_tests {
     #[test]
     fn input_pump_tracks_stall_and_clears_when_drained() {
         let (tx, rx) = mpsc::sync_channel(1);
-        let mut pump = Pump::new(tx);
+        let mut pump = Pump::new(tx, Instant::now());
         let t = Instant::now();
         assert_eq!(pump.stalled_for(t), None);
-        pump.out(Out::Input(Input::Down(Ctl::Key(0x04))), t); // terkirim
+        pump.input(Input::Down(Ctl::Key(0x04)), t); // terkirim
         assert_eq!(pump.stalled_for(Instant::now()), None);
-        pump.out(Out::Input(Input::Up(Ctl::Key(0x04))), t); // penuh: tertahan
+        pump.input(Input::Up(Ctl::Key(0x04)), t); // penuh: tertahan
         assert!(pump
             .stalled_for(Instant::now() + Duration::from_secs(1))
             .is_some());
         while rx.try_recv().is_ok() {}
-        pump.flush();
+        pump.flush(Instant::now());
         while rx.try_recv().is_ok() {}
-        pump.flush();
+        pump.flush(Instant::now());
         assert!(!pump.pending());
         assert_eq!(pump.stalled_for(Instant::now()), None);
     }
@@ -2386,9 +2229,9 @@ mod input_tests {
     fn input_disconnected_consumer_marks_pump_gone_without_blocking() {
         let (tx, rx) = mpsc::sync_channel(1);
         drop(rx);
-        let mut pump = Pump::new(tx);
-        pump.out(Out::Chord, Instant::now());
-        assert!(pump.gone);
+        let mut pump = Pump::new(tx, Instant::now());
+        pump.push(Demote::Chord.captured(), Instant::now());
+        assert!(pump.is_disconnected());
         assert_eq!(pump.stalled_for(Instant::now()), None);
     }
 
@@ -2489,7 +2332,7 @@ mod input_tests {
         let (tx, _rx) = mpsc::sync_channel(1);
         let cb = Box::into_raw(Box::new(Cb {
             shared: Arc::clone(shared),
-            pump: Pump::new(tx),
+            pump: Pump::new(tx, Instant::now()),
             decoder: Decoder::default(),
             owners: Owners::default(),
             anchor: None,
@@ -2506,6 +2349,35 @@ mod input_tests {
             machine: Machine::new(),
             tail: false,
         }
+    }
+
+    #[test]
+    fn queued_motion_stays_in_its_capture_mode() {
+        let mut e = bare_engine(&Control::detached().shared);
+        let (tx, rx) = mpsc::sync_channel(1);
+        e.cb().pump = Pump::new(tx, Instant::now());
+        let t = Instant::now();
+        let remote = t + Duration::from_millis(1);
+        let local = remote + Duration::from_millis(1);
+        e.cb().pump.input(Input::Motion { dx: 1, dy: 0 }, t); // memenuhi kanal
+        e.cb().pump.input(Input::Motion { dx: 2, dy: 0 }, t);
+        e.machine.set_suppress(remote);
+        e.sync_mode();
+        e.cb().pump.input(Input::Motion { dx: 3, dy: 0 }, remote);
+        e.machine.set_observe();
+        e.sync_mode();
+        e.cb().pump.input(Input::Motion { dx: 4, dy: 0 }, local);
+        for (dx, at) in [(1, t), (2, t), (3, remote), (4, local)] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                Captured::Input {
+                    input: Input::Motion { dx, dy: 0 },
+                    at
+                }
+            );
+            e.cb().pump.flush(Instant::now());
+        }
+        assert!(!e.cb().pump.pending());
     }
 
     #[test]

@@ -1,0 +1,9 @@
+{
+  "name": "tcp",
+  "status": "failed",
+  "detail": "Could not connect: 192.168.1.20:24832: failed (The target machine actively refused it. (os error 10061)). The destination refused the connection. Tetituts may be stopped or the port may be closed. Make sure Tetituts is running and listening on the destination device, the firewall allows the app's port, and the address and port are correct. Try using the IP address directly.",
+  "elapsed_ms": 7,
+  "code": "refused",
+  "message": "Could not connect: 192.168.1.20:24832: failed (The target machine actively refused it. (os error 10061))",
+  "advice": "The destination refused the connection. Tetituts may be stopped or the port may be closed. Make sure Tetituts is running and listening on the destination device, the firewall allows the app's port, and the address and port are correct. Try using the IP address directly."
+}

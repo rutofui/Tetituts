@@ -31,6 +31,14 @@ export function validHost(host) {
   return host.split(".").every((l) => /^[A-Za-z0-9-]{1,63}$/.test(l) && !l.startsWith("-") && !l.endsWith("-"));
 }
 
+const utf8 = new TextEncoder();
+
+/** ID kandidat BLE mengikuti routes::valid_ble_id. Batas dihitung dalam byte UTF-8. */
+function validBleId(id) {
+  return typeof id === "string" && id.length > 0 && utf8.encode(id).length <= 64 &&
+    !/[\p{White_Space}\p{Cc}]/u.test(id);
+}
+
 function parseV4(s) {
   const parts = s.split(".");
   if (parts.length !== 4) return null;
@@ -184,38 +192,6 @@ export function parseManual(input, defaultPort = DEFAULT_PORT) {
   if (!validHost(host)) return bad("BadHost");
   host = (host.endsWith(".") ? host.slice(0, -1) : host).toLowerCase();
   return done(host, port, `${host}:${port}`);
-}
-
-// Teks saran persis netdiag::advice_for (src/netdiag.rs); tes menjaga kesamaannya dengan Rust.
-const ADV_TS = "Make sure Tailscale is running on both devices and check the destination firewall and tailnet ACL for the app's port.";
-const ADV_LAN = "Make sure Tetituts is running and listening on the destination device, the firewall allows the app's port, and the address and port are correct. Try using the IP address directly.";
-const withTail = (head) => [`${head} ${ADV_LAN}`, `${head} ${ADV_TS}`];
-export const NETDIAG_ADVICE = [
-  "Invalid address. Enter an IP address or hostname, with a port if needed (for example, 192.168.1.10:24832).",
-  "The name could not be resolved. Check the spelling, make sure MagicDNS is enabled for Tailscale names, or use the IP address.",
-  "The name resolved to no addresses. Check the DNS records or use the IP address.",
-  ...withTail("The connection timed out. The destination did not respond."),
-  ...withTail("The destination refused the connection. Tetituts may be stopped or the port may be closed."),
-  ...withTail("There is no route to the destination."),
-  ...withTail("The destination reset the connection."),
-  "A local policy or firewall blocked the connection. Check the app's network permissions and the firewall on this device.",
-  "The secure handshake failed. Make sure a compatible version of Tetituts is listening on this port.",
-  "The destination device's identity is unrecognized. Pair it, or pair it again if its identity changed.",
-  ...withTail("Unknown error."),
-];
-
-/** Pisah detail langkah gagal "<ringkasan>. <saran>" (netdiag::failed). Ringkasan bisa memuat ". "
- *  (galat OS Windows "...refused it. (os error 10061)"), jadi saran dicari sebagai akhiran dari daftar
- *  NETDIAG_ADVICE (yang terpanjang menang); ". " pertama hanya bila tidak ada yang cocok. */
-export function splitDetail(detail) {
-  const s = String(detail ?? "");
-  let best = null;
-  for (const a of NETDIAG_ADVICE) {
-    if (s.endsWith(`. ${a}`) && (best === null || a.length > best.length)) best = a;
-  }
-  if (best !== null) return { message: s.slice(0, s.length - best.length - 2), advice: best };
-  const i = s.indexOf(". ");
-  return i < 0 ? { message: s, advice: "" } : { message: s.slice(0, i), advice: s.slice(i + 2) };
 }
 
 // ---- Galat invoke ----
@@ -708,9 +684,10 @@ export function mount(root, ctx) {
         h("span", { "data-role": "result" }, ` ${STATUS_TEXT[s.status] ?? s.status}`),
       );
       if (s.status === "failed") {
-        const { message, advice } = splitDetail(s.detail);
-        row.append(h("p", { "data-role": "message" }, message));
-        if (advice) row.append(h("p", { "data-role": "advice" }, advice));
+        if (s.code) row.setAttribute("data-code", s.code);
+        // Hasil lama hanya memiliki detail. Tampilkan utuh karena pesan OS dapat memuat beberapa kalimat.
+        row.append(h("p", { "data-role": "message" }, s.message ?? s.detail ?? ""));
+        if (s.advice) row.append(h("p", { "data-role": "advice" }, s.advice));
       } else if (s.detail && s.status !== "skipped") { // detail langkah dilewati hanya mengulang "Skipped"
         row.append(h("span", { "data-role": "detail" }, ` ${s.detail}`));
       }
@@ -720,7 +697,7 @@ export function mount(root, ctx) {
     const failed = steps.find((s) => s.status === "failed");
     const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : "ok" },
       failed ? `Could not reach ${endpoint}.` : `${endpoint} is reachable. You can pair.`)];
-    const advice = failed ? splitDetail(failed.detail).advice : "";
+    const advice = failed?.advice ?? failed?.message ?? failed?.detail;
     if (advice) kids.push(h("p", { "data-role": "verdict-advice" }, advice));
     const tech = h("details");
     tech.append(h("summary", {}, "Technical details"), ...rows);
@@ -810,7 +787,7 @@ export function mount(root, ctx) {
       tsSig = nextTsSig;
       keepFocus(tsList, () => tsList.replaceChildren(...tsCandidates.map((c) => candidateRow(c, true))));
     }
-    const bleCandidates = cands.filter((c) => c.source === "ble" && c.ble_id);
+    const bleCandidates = cands.filter((c) => c.source === "ble" && validBleId(c.ble_id));
     const nextBleSig = JSON.stringify(bleCandidates);
     if (nextBleSig !== bleSig) {
       bleSig = nextBleSig;

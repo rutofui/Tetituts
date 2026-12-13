@@ -506,7 +506,7 @@ fn read_limited<R: Read + Send + 'static>(
 ///
 /// Catatan batas waktu: hanya proses anak langsung yang di-kill. Bila anak memiliki cucu yang
 /// mewarisi pipa stdout/stderr, utas pembaca dapat bertahan sampai pipa itu tertutup (tanpa
-/// memblokir pemanggil), dan stdout yang belum terbaca dalam [`READER_GRACE`] dianggap kosong
+/// memblokir pemanggil), dan stdout yang belum terbaca dalam `READER_GRACE` dianggap kosong
 /// (hasil `Unknown`). Kelompok proses tidak dibuat/dibunuh karena tidak ada dependensi `libc`.
 pub fn status_with(cli: &Path, timeout: Duration) -> TailscaleStatus {
     let mut cmd = Command::new(cli);

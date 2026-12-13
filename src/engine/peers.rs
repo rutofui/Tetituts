@@ -1,0 +1,253 @@
+//! Keputusan kepercayaan, izin dan opsi koneksi per perangkat.
+
+use super::*;
+
+/// Muat entri kepercayaan satu per satu (K30-21): entri rusak atau id ganda
+/// DIBUANG (bukan gagal total); jumlah yang dibuang dikembalikan untuk `Notice`.
+pub(crate) fn load_trust(records: &[api::PeerRecord]) -> (TrustStore, usize) {
+    let trust = TrustStore::new();
+    let mut dropped = 0;
+    for r in records {
+        match TrustedPeer::from_record(r) {
+            Ok(p) if !trust.contains(&p.id) => {
+                trust.insert(p);
+            }
+            _ => dropped += 1,
+        }
+    }
+    (trust, dropped)
+}
+
+impl Engine {
+    pub(super) fn require_peer(&self, peer: &DeviceId) -> Result<TrustedPeer, EngineError> {
+        self.core.trust.get(peer).ok_or_else(|| {
+            engine_err(
+                api::codes::UNKNOWN_PEER,
+                "This device is unknown or has been forgotten.",
+            )
+        })
+    }
+
+    pub(super) fn require_live(&self, peer: &DeviceId) -> Result<(), EngineError> {
+        self.require_peer(peer)?;
+        let up = self
+            .core
+            .peers
+            .get(peer)
+            .and_then(|e| e.live.as_ref())
+            .is_some_and(|l| l.exposed);
+        if up {
+            Ok(())
+        } else {
+            Err(engine_err(err::OFFLINE, "The device is not connected."))
+        }
+    }
+
+    /// Hanya aktor yang mengubah trust. Pekerja jabat tangan tetap bisa membacanya
+    /// selama I/O, jadi keputusan pengguna dan alamat baru diterapkan setelah simpan.
+    pub(super) fn commit_peers(
+        &mut self,
+        mut candidate: Option<TrustedPeer>,
+        settings: Option<&Settings>,
+    ) -> io::Result<()> {
+        let mut records = self.core.trust.to_records();
+        if let Some(peer) = candidate.as_mut() {
+            peer.addresses = self.core.net.persisted_addresses(peer.id);
+            match records.binary_search_by_key(&peer.id, |r| r.id) {
+                Ok(i) => records[i] = peer.to_record(),
+                Err(i) => records.insert(i, peer.to_record()),
+            }
+        }
+        let mut changed_addresses = Vec::new();
+        for record in &mut records {
+            if candidate.as_ref().is_some_and(|p| p.id == record.id) {
+                continue;
+            }
+            let addresses = self.core.net.persisted_addresses(record.id);
+            if addresses != record.addresses {
+                record.addresses = addresses.clone();
+                changed_addresses.push((record.id, addresses));
+            }
+        }
+        match settings {
+            Some(settings) => self.core.store.save_pairing(&records, settings)?,
+            None => self.core.store.save_peers(&records)?,
+        }
+        if let Some(peer) = candidate {
+            self.core.trust.insert(peer);
+        }
+        for (id, addresses) in changed_addresses {
+            let _ = self.core.trust.update(&id, |p| p.addresses = addresses);
+        }
+        Ok(())
+    }
+
+    pub(super) fn trusted_id8(&self) -> BTreeMap<String, DeviceId> {
+        self.core
+            .trust
+            .snapshot()
+            .keys()
+            .map(|id| (crate::discovery::id8_of(id), *id))
+            .collect()
+    }
+
+    pub(super) fn entry_mut(&mut self, peer: DeviceId) -> &mut PeerEntry {
+        let cfg = self.core.backoff_cfg;
+        self.core
+            .peers
+            .entry(peer)
+            .or_insert_with(|| new_entry(peer, cfg))
+    }
+
+    pub(super) fn push_peer_params(&mut self, peer: DeviceId) {
+        let Some(e) = self.core.peers.get(&peer) else {
+            return;
+        };
+        let (Some(live), Some(h)) = (e.live.as_ref().filter(|l| l.exposed), e.last_hello.as_ref())
+        else {
+            return;
+        };
+        let Some(tp) = self.core.trust.get(&peer) else {
+            return;
+        };
+        let cmd = CtlCmd::PeerParams {
+            peer,
+            gen: live.gen,
+            pointer_absolute: h.caps.contains(Caps::POINTER_ABSOLUTE),
+            swap_ctrl_cmd: tp.options.swap_ctrl_cmd,
+            broadcast_approved: h.perms.broadcast && h.perms.control,
+            monitors: h.monitors.clone(),
+            shared: self.is_shared_peer(peer),
+        };
+        self.ctl_cmd(cmd);
+    }
+
+    pub(super) fn cmd_connect(&mut self, peer: DeviceId) -> Result<Reply, EngineError> {
+        self.require_peer(&peer)?;
+        let e = self.entry_mut(peer);
+        if e.live.is_none() {
+            e.dial.hold = false;
+            e.dial.forced = true;
+            e.dial.backoff.reset();
+        }
+        self.dirty();
+        Ok(Reply::Done)
+    }
+
+    pub(super) fn cmd_disconnect(&mut self, peer: DeviceId) -> Result<Reply, EngineError> {
+        self.require_peer(&peer)?;
+        let e = self.entry_mut(peer);
+        e.dial.hold = true;
+        e.dial.forced = false;
+        self.end_session(peer, Some(ByeReason::Shutdown), CloseWhy::Local);
+        self.dirty();
+        Ok(Reply::Done)
+    }
+
+    pub(super) fn cmd_forget(&mut self, peer: DeviceId) -> Result<Reply, EngineError> {
+        self.require_peer(&peer)?;
+        let remaining: Vec<api::PeerRecord> = self
+            .core
+            .trust
+            .to_records()
+            .into_iter()
+            .filter(|r| r.id != peer)
+            .collect();
+        self.core
+            .store
+            .save_peers(&remaining)
+            .map_err(|e| storage_err(&e))?;
+        // T5: kait membatalkan transfer + melepas clipboard sebelum keadaan peer dibuang.
+        self.forward_to_hooks(&Cmd::Forget { peer });
+        self.core.trust.remove(&peer);
+        self.remove_peer_state(peer, ByeReason::Revoked);
+        Ok(Reply::Done)
+    }
+
+    /// Cabut seluruh state hidup peer yang kepercayaannya sudah dihapus: lease
+    /// berakhir `Revoked`, sesi ditutup dengan `Bye`, rute dan entri dibuang.
+    pub(super) fn remove_peer_state(&mut self, peer: DeviceId, bye: ByeReason) {
+        self.tgt_cmd(TgtCmd::EndPeer {
+            peer,
+            why: EndReason::Revoked,
+        });
+        self.end_session(peer, Some(bye), CloseWhy::Local);
+        self.core.net.forget(peer);
+        self.core.swap_default.remove(&peer);
+        self.core.peers.remove(&peer);
+        self.core.outgoing.remove(&peer);
+        self.maybe_clear_target_roster();
+        self.core.peers_dirty = true;
+        self.push_layout();
+        self.dirty();
+    }
+
+    pub(super) fn cmd_set_perms(
+        &mut self,
+        peer: DeviceId,
+        perms: crate::proto::Perms,
+    ) -> Result<Reply, EngineError> {
+        let mut candidate = self.require_peer(&peer)?;
+        let old = candidate.perms;
+        candidate.perms = perms;
+        self.commit_peers(Some(candidate), None)
+            .map_err(|e| storage_err(&e))?;
+        if let Some(live) = self
+            .core
+            .peers
+            .get(&peer)
+            .and_then(|e| e.live.as_ref())
+            .filter(|l| l.exposed)
+        {
+            let _ = live.mux.send_msg(Message::PermsChanged { perms });
+        }
+        let broadcast_lease = matches!(
+            self.core.incoming,
+            Some((p, _, LeasePurpose::Broadcast { .. })) if p == peer
+        );
+        if (old.control && !perms.control) || (old.broadcast && !perms.broadcast && broadcast_lease)
+        {
+            self.tgt_cmd(TgtCmd::EndPeer {
+                peer,
+                why: EndReason::Revoked,
+            });
+        }
+        // `perms.control` saya ikut menentukan `shared` peer ini.
+        self.push_peer_params(peer);
+        // T5: kait membaca ulang izin (peer tersambung maupun terputus).
+        self.forward_to_hooks(&Cmd::SetPerms { peer, perms });
+        if !old.control && perms.control && !self.reconcile_layout(true) {
+            self.send_layout_sync_to(peer);
+        }
+        // Roster tujuan memuat `files_receive` hub dari izin ini.
+        self.core.peers_dirty = true;
+        self.dirty();
+        Ok(Reply::Done)
+    }
+
+    pub(super) fn cmd_set_peer_options(
+        &mut self,
+        peer: DeviceId,
+        auto_connect: bool,
+        swap_ctrl_cmd: bool,
+    ) -> Result<Reply, EngineError> {
+        let mut candidate = self.require_peer(&peer)?;
+        let old = candidate.options;
+        candidate.options = PeerOptions {
+            auto_connect,
+            swap_ctrl_cmd,
+        };
+        self.commit_peers(Some(candidate), None)
+            .map_err(|e| storage_err(&e))?;
+        // Only a saved user choice overrides the first Hello default.
+        self.core.swap_default.remove(&peer);
+        if auto_connect && !old.auto_connect {
+            let e = self.entry_mut(peer);
+            e.dial.hold = false;
+            e.dial.backoff.reset();
+        }
+        self.push_peer_params(peer);
+        self.dirty();
+        Ok(Reply::Done)
+    }
+}

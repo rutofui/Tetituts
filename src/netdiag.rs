@@ -1,9 +1,9 @@
 //! Diagnostik rute (K-4 `EngineCommand::Diagnose`): urai nama -> sambung TCP -> jabat tangan,
-//! dengan klasifikasi galat ([`DiagCode`]) dan saran tindakan berbahasa Indonesia.
+//! dengan klasifikasi galat ([`DiagCode`]) dan saran tindakan.
 //!
 //! Alur: [`diagnose`] menghasilkan `Vec<DiagStep>` dengan langkah `resolve`, `tcp`, `tls`
 //! (selalu tiga, berurutan). Setelah satu langkah gagal, langkah berikutnya `Skipped`.
-//! [`diagnose_detailed`] sama, tetapi menyertakan `DiagCode` per langkah gagal untuk UI.
+//! Langkah gagal memuat kode, pesan dan saran, beserta `detail` lengkap untuk UI lama.
 //!
 //! Jabat tangan TLS disediakan pemanggil (engine) lewat closure; modul ini tidak
 //! membuat kredensial. Pemakai UI: kode `Some(..)` hanya pada langkah `Failed`.
@@ -18,41 +18,13 @@
 //!   karena galat TLS/rustls dibungkus sebagai `io::ErrorKind::Other`.
 
 use crate::discovery::ManualEndpoint;
+pub use crate::engine::api::DiagCode;
 use crate::engine::api::{DiagStatus, DiagStep};
 use crate::routes::is_tailscale_addr;
-use serde::{Deserialize, Serialize};
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
-
-/// Kategori galat untuk UI dan saran.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DiagCode {
-    /// Tulisan endpoint tidak sah (format, port).
-    InvalidEndpoint,
-    /// Nama gagal diurai.
-    NameNotResolved,
-    /// Nama diurai tetapi tanpa alamat.
-    NoAddresses,
-    /// Habis waktu (urai nama, sambung, atau jabat tangan).
-    Timeout,
-    /// Koneksi ditolak: layanan tujuan belum aktif atau port tertutup.
-    Refused,
-    /// Tidak ada rute/jaringan ke tujuan.
-    Unreachable,
-    /// Koneksi diputus lawan.
-    Reset,
-    /// Diblokir kebijakan lokal/firewall.
-    PermissionDenied,
-    /// Jabat tangan gagal (bukan Tetituts, ALPN, atau TLS).
-    HandshakeFailed,
-    /// Identitas lawan tidak cocok atau belum dipasangkan.
-    UntrustedPeer,
-    /// Lainnya.
-    Other,
-}
 
 /// Langkah tempat galat terjadi.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,47 +145,23 @@ fn elapsed_ms(start: Instant) -> u64 {
     u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-fn step(
-    name: &str,
-    status: DiagStatus,
-    detail: String,
-    start: Instant,
-    code: Option<DiagCode>,
-) -> (DiagStep, Option<DiagCode>) {
-    (
+fn skipped(name: &str, why: &str) -> DiagStep {
+    DiagStep::new(name, DiagStatus::Skipped, why, 0)
+}
+
+impl Diagnosis {
+    /// Satu sumber untuk bidang terstruktur dan teks gabungan yang dibaca klien lama.
+    pub fn into_step(self, name: &str, message: String, elapsed_ms: u64) -> DiagStep {
         DiagStep {
-            name: name.to_string(),
-            status,
-            detail,
-            elapsed_ms: elapsed_ms(start),
-        },
-        code,
-    )
-}
-
-fn skipped(name: &str, why: &str) -> (DiagStep, Option<DiagCode>) {
-    step(
-        name,
-        DiagStatus::Skipped,
-        why.to_string(),
-        Instant::now(),
-        None,
-    )
-}
-
-fn failed(
-    name: &str,
-    summary: &str,
-    d: &Diagnosis,
-    start: Instant,
-) -> (DiagStep, Option<DiagCode>) {
-    step(
-        name,
-        DiagStatus::Failed,
-        format!("{summary}. {}", d.advice),
-        start,
-        Some(d.code),
-    )
+            name: name.to_owned(),
+            status: DiagStatus::Failed,
+            detail: format!("{message}. {}", self.advice),
+            elapsed_ms,
+            code: Some(self.code),
+            message: Some(message),
+            advice: Some(self.advice),
+        }
+    }
 }
 
 type TcpOutcome = (
@@ -272,13 +220,13 @@ fn resolve_with_timeout(
     }
 }
 
-/// Seperti [`diagnose`], tetapi menyertakan `DiagCode` untuk langkah yang gagal.
-pub fn diagnose_detailed(
+/// Menjalankan diagnostik dengan tiga langkah berurutan, `resolve`, `tcp` dan `tls`.
+pub fn diagnose(
     endpoint: &str,
     default_port: u16,
     opts: &DiagOptions,
     handshake: &mut dyn FnMut(TcpStream, SocketAddr) -> io::Result<()>,
-) -> Vec<(DiagStep, Option<DiagCode>)> {
+) -> Vec<DiagStep> {
     let mut out = Vec::with_capacity(3);
 
     // resolve
@@ -290,22 +238,20 @@ pub fn diagnose_detailed(
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ");
-            out.push(step(
+            out.push(DiagStep::new(
                 "resolve",
                 DiagStatus::Ok,
                 format!("Addresses: {list}"),
-                t,
-                None,
+                elapsed_ms(t),
             ));
             a
         }
         Err(e) => {
             let d = classify(Step::Resolve, &e, None);
-            out.push(failed(
+            out.push(d.into_step(
                 "resolve",
-                &format!("Could not resolve the address ({e})"),
-                &d,
-                t,
+                format!("Could not resolve the address ({e})"),
+                elapsed_ms(t),
             ));
             out.push(skipped("tcp", "Skipped because address lookup failed"));
             out.push(skipped("tls", "Skipped because address lookup failed"));
@@ -326,50 +272,55 @@ pub fn diagnose_detailed(
             )
         });
         let d = classify(Step::Tcp, &e, Some(a.ip()));
-        out.push(failed(
+        out.push(d.into_step(
             "tcp",
-            &format!("Could not connect: {}", log.join("; ")),
-            &d,
-            t,
+            format!("Could not connect: {}", log.join("; ")),
+            elapsed_ms(t),
         ));
         out.push(skipped("tls", "Skipped because the TCP connection failed"));
         return out;
     };
-    out.push(step("tcp", DiagStatus::Ok, log.join("; "), t, None));
+    out.push(DiagStep::new(
+        "tcp",
+        DiagStatus::Ok,
+        log.join("; "),
+        elapsed_ms(t),
+    ));
 
     // tls
     let t = Instant::now();
     match handshake(stream, addr) {
-        Ok(()) => out.push(step(
+        Ok(()) => out.push(DiagStep::new(
             "tls",
             DiagStatus::Ok,
             format!("Secure handshake completed with {addr}"),
-            t,
-            None,
+            elapsed_ms(t),
         )),
         Err(e) => {
             let d = classify(Step::Tls, &e, Some(addr.ip()));
-            out.push(failed(
+            out.push(d.into_step(
                 "tls",
-                &format!("Secure handshake failed ({e})"),
-                &d,
-                t,
+                format!("Secure handshake failed ({e})"),
+                elapsed_ms(t),
             ));
         }
     }
     out
 }
 
-/// Menjalankan diagnostik; hasilnya selalu tiga langkah: `resolve`, `tcp`, `tls`.
-pub fn diagnose(
+/// Bentuk lama untuk pemanggil yang membaca kode terpisah dari langkah.
+pub fn diagnose_detailed(
     endpoint: &str,
     default_port: u16,
     opts: &DiagOptions,
     handshake: &mut dyn FnMut(TcpStream, SocketAddr) -> io::Result<()>,
-) -> Vec<DiagStep> {
-    diagnose_detailed(endpoint, default_port, opts, handshake)
+) -> Vec<(DiagStep, Option<DiagCode>)> {
+    diagnose(endpoint, default_port, opts, handshake)
         .into_iter()
-        .map(|(s, _)| s)
+        .map(|step| {
+            let code = step.code;
+            (step, code)
+        })
         .collect()
 }
 
@@ -478,8 +429,18 @@ mod tests {
                 ("tls", DiagStatus::Skipped)
             ]
         );
-        assert_eq!(r[0].1, Some(DiagCode::InvalidEndpoint));
-        assert_eq!(r[1].1, None);
+        let (failure, code) = &r[0];
+        assert_eq!(*code, Some(DiagCode::InvalidEndpoint));
+        assert_eq!(failure.code, *code);
+        let message = failure.message.as_deref().unwrap();
+        let advice = failure.advice.as_deref().unwrap();
+        assert_eq!(failure.detail, format!("{message}. {advice}"));
+        for (skipped, code) in &r[1..] {
+            assert_eq!(*code, None);
+            assert!(
+                skipped.code.is_none() && skipped.message.is_none() && skipped.advice.is_none()
+            );
+        }
     }
 
     #[test]
@@ -530,6 +491,9 @@ mod tests {
             "{steps:?}"
         );
         assert!(steps[0].detail.contains("127.0.0.1"));
+        assert!(steps
+            .iter()
+            .all(|s| s.code.is_none() && s.message.is_none() && s.advice.is_none()));
     }
 
     #[test]

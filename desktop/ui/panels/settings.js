@@ -321,6 +321,39 @@ export function mount(root, ctx) {
     formErr.textContent = "";
   };
 
+  // Nilai awal disimpan sejak suntingan pertama, termasuk saat snapshot baru
+  // tiba sebelum Simpan. Seluruh chord harus divalidasi sebagai satu kesatuan.
+  const originals = new Map();
+  const patchKey = (f) => f.startsWith("chord_") ? "chord" : f;
+  const patchValue = (key, src) => {
+    if (key === "chord") return src.chord;
+    if (key === "port") return src.port;
+    return savedValue(key, src);
+  };
+  function markEdited(f) {
+    const key = patchKey(f);
+    if (!saving && latest && draftValue(f) === baseValue(f)) {
+      touched.delete(f);
+      if (![...touched].some((other) => patchKey(other) === key)) originals.delete(key);
+    } else {
+      touched.add(f);
+      if (latest && !originals.has(key)) originals.set(key, patchValue(key, effective()));
+    }
+    syncDirty();
+  }
+
+  function changes(draft) {
+    const base = effective();
+    const patch = {};
+    for (const f of touched) {
+      if (same(f) || (f.startsWith("exp_") && controls[f].hasAttribute("disabled"))) continue;
+      const key = patchKey(f);
+      const before = originals.get(key) ?? patchValue(key, base);
+      patch[key] = { before, after: patchValue(key, draft) };
+    }
+    return patch;
+  }
+
   // ---- aksi ----
   async function doSave() {
     if (saving || installing) return;
@@ -345,11 +378,16 @@ export function mount(root, ctx) {
     showListener();
     save.setAttribute("disabled", "");
     try {
-      const res = await ctx.ipc.invoke("settings_set", { settings: s });
+      const res = await ctx.ipc.invoke("settings_set", { patch: changes(s) });
       if (!alive) return;
       const appliedRev = Number.isFinite(res?.settings_rev) ? res.settings_rev : null;
       const observed = appliedRev !== null && latestRev !== null && latestRev >= appliedRev;
       if (observed) {
+        pinned.clear();
+      } else if (res?.settings && appliedRev !== null) {
+        // Revisi yang dikonfirmasi aktor sudah mencakup perubahan dari luar panel.
+        latest = res.settings;
+        latestRev = appliedRev;
         pinned.clear();
       } else {
         if (latest === base) latest = s;
@@ -360,13 +398,21 @@ export function mount(root, ctx) {
       // Lepas suntingan yang sudah tersimpan dan pertahankan perubahan selama IPC.
       for (const field of touched) {
         const draft = draftValue(field);
-        const submitted = observed && sentFields.has(field) && draft === savedValue(field, s);
+        const submitted = sentFields.has(field) && norm(field, draft) === savedValue(field, s);
         if (draft === baseValue(field) || submitted) touched.delete(field);
+      }
+      // Bila pengguna meneruskan suntingannya saat IPC, perubahan berikutnya
+      // harus dibandingkan dengan nilai yang barusan dikirim.
+      for (const field of sentFields) {
+        const key = patchKey(field);
+        if ([...touched].some((f) => patchKey(f) === key)) originals.set(key, patchValue(key, s));
+        else originals.delete(key);
       }
       syncDirty();
       fill();
       saved.textContent = `Settings saved${appliedRev === null ? "" : ` (revision ${appliedRev})`}.${hasChanges() ? " You still have unsaved changes." : ""}`;
     } catch (e) {
+      if (e?.code === "settings_conflict") originals.clear();
       if (alive) formErr.textContent = `Could not save settings. ${errText(e)}`;
     } finally {
       saving = false;
@@ -393,9 +439,7 @@ export function mount(root, ctx) {
     draftDirLabel = r.label ?? "";
     showDir();
     // Sama dengan kontrol lain: memilih kembali folder tersimpan bukan suntingan.
-    touched.add("receive_dir");
-    if (!saving && latest && same("receive_dir")) touched.delete("receive_dir");
-    syncDirty();
+    markEdited("receive_dir");
   }
 
   let availableVersion = null;
@@ -507,11 +551,7 @@ export function mount(root, ctx) {
     // Dilepas hanya bila teks mentahnya persis sama: nilai yang dipangkas (indikator dan
     // payload) tidak boleh membuat fill() menulis ulang kontrol saat pengguna masih mengetik
     // (mis. spasi di antara kata).
-    const mark = () => {
-      touched.add(f);
-      if (!saving && latest && draftValue(f) === baseValue(f)) touched.delete(f);
-      syncDirty();
-    };
+    const mark = () => markEdited(f);
     on(c, "input", mark);
     on(c, "change", mark);
   }

@@ -1,0 +1,451 @@
+//! Manifest, receive, publication and cleanup workers.
+
+use super::jobs::Job;
+use super::recovery::sweep_batch;
+use super::{nfc, Bridge, Start, XferPart};
+use crate::engine::api::HookCtx;
+use crate::proto::{DeviceId, EntryKindWire, EntryWire, OfferId, Purpose, RouteClass};
+use crate::transfer_channel;
+use crate::transfer_manifest::{
+    self, EntryKind, ManifestEntry, SourceSet, ValidatedManifest, MAX_TOTAL_BYTES,
+};
+use crate::transfer_mgr::{JobFlags, SetupError};
+use crate::transfer_storage::{prepare_receive_dir, Cache, PublishAction, Receiver};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// `build_manifest` + normalisasi NFC nama entri (sisi PENGIRIM, WS-21 TIKET).
+/// Urutan entri tetap, jadi `SourceSet` (indeks -> jalur asli) dan `hashes` tetap
+/// cocok; manifest divalidasi ulang (tabrakan setelah NFC = `InvalidInput`).
+#[cfg(test)]
+pub(super) fn build_nfc(
+    paths: &[PathBuf],
+) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
+    build_nfc_checked(paths, &mut |_, _| Ok(()))
+}
+
+fn build_nfc_checked(
+    paths: &[PathBuf],
+    check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
+    let (manifest, hashes, source) = transfer_manifest::build_manifest_checked(paths, check)?;
+    if manifest.entries().iter().all(|e| e.path.is_ascii()) {
+        return Ok((manifest, hashes, source));
+    }
+    let entries = manifest
+        .entries()
+        .iter()
+        .map(|e| ManifestEntry {
+            path: nfc(&e.path),
+            kind: e.kind,
+            size: e.size,
+        })
+        .collect();
+    let manifest = transfer_manifest::validate(entries)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))?;
+    Ok((manifest, hashes, source))
+}
+
+// ------------------------------------------------------------------ pembantu
+
+/// `EntryWire` -> manifest tervalidasi.
+pub(super) fn manifest_of(entries: &[EntryWire]) -> io::Result<ValidatedManifest> {
+    transfer_manifest::validate(
+        entries
+            .iter()
+            .map(|e| ManifestEntry {
+                path: e.path.clone(),
+                kind: match e.kind {
+                    EntryKindWire::File => EntryKind::File,
+                    EntryKindWire::Directory => EntryKind::Directory,
+                },
+                size: e.size,
+            })
+            .collect(),
+    )
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))
+}
+
+pub(super) fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "Transfer canceled")
+}
+
+/// Tolak lebih awal (`no_space`) bila ruang bebas folder penerimaan < ukuran tawaran.
+pub(super) fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(s) = rustix::fs::statvfs(dir) {
+        if s.f_bavail.saturating_mul(s.f_frsize) < need {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "Not enough disk space",
+            ));
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut wide: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        wide.push(0);
+        let mut free_avail = 0_u64;
+        // SAFETY: `wide` berakhiran NUL; `free_avail` menunjuk u64 yang dapat ditulis.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut free_avail,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && free_avail < need {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "Not enough disk space",
+            ));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (dir, need);
+    Ok(())
+}
+
+impl XferPart {
+    pub(super) fn start_manifest(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        paths: Vec<PathBuf>,
+        cancel: Arc<AtomicBool>,
+    ) {
+        let Some(m) = self.meta.get(&offer) else {
+            self.ev("manifest_no_meta");
+            return;
+        };
+        let gen = m.gen[0];
+        self.run.entry(offer).or_default().cancel0 = Some(cancel.clone());
+        if self.workers.len() >= self.limits.max_concurrent_transfers as usize {
+            self.manifest_queue.push_back((offer, paths, cancel));
+            return;
+        }
+        let counters = Arc::new(Mutex::new((0u32, 0u64)));
+        self.workers.insert(offer, counters.clone());
+        let clipboard = m.purpose == Purpose::Clipboard;
+        let quota = self.cache_quota.min(MAX_TOTAL_BYTES);
+        cx.spawn(
+            "xfer-manifest",
+            Box::new(move |tx| {
+                let res = build_nfc_checked(&paths, &mut |entries, bytes| {
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(cancelled());
+                    }
+                    if clipboard && (entries != 0 || bytes != 0) {
+                        let mut p = counters.lock().unwrap_or_else(|e| e.into_inner());
+                        p.0 += entries;
+                        p.1 += bytes;
+                        if p.0 as usize > transfer_manifest::MAX_ENTRIES || p.1 > quota {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "manifest limit",
+                            ));
+                        }
+                    }
+                    Ok(())
+                });
+                tx.send(Box::new(Job::Manifest { offer, gen, res }));
+            }),
+        );
+    }
+
+    /// `StartSend` (kaki `peer`) atau `StartRelay` (kaki `peer`/`to`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_attempt(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        to: Option<DeviceId>,
+        resume: Option<(u32, u64)>,
+        flags: JobFlags,
+        route: RouteClass,
+    ) {
+        let Some(b) = cx.binding(peer) else {
+            self.ev("start_no_session");
+            return;
+        };
+        let b2 = match to {
+            Some(t) => match cx.binding(t) {
+                Some(b) => Some(b),
+                None => {
+                    self.ev("start_no_session");
+                    return;
+                }
+            },
+            None => None,
+        };
+        let Some(m) = self.meta.get_mut(&offer) else {
+            self.ev("start_no_meta");
+            return;
+        };
+        let gen = [b.generation(), b2.as_ref().map_or(0, |b| b.generation())];
+        m.gen = gen;
+        let run = self.run.entry(offer).or_default();
+        run.reset_attempt();
+        run.worker = false;
+        run.answered = true;
+        run.start = Some(Start {
+            attempt: flags.attempt,
+            flags,
+            resume,
+            route,
+            at: cx.now(),
+            gen,
+        });
+        self.drive(cx, offer);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn start_receive(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        entries: Vec<EntryWire>,
+        hashes: Vec<[u8; 32]>,
+        resume: bool,
+        flags: JobFlags,
+        route: RouteClass,
+    ) {
+        let Some(b) = cx.binding(peer) else {
+            self.ev("start_no_session");
+            let eff = self.mgr.receiver_ready(
+                cx.now(),
+                offer,
+                flags.attempt,
+                Err(SetupError::Failed("peer_gone".into())),
+            );
+            self.run(cx, eff);
+            return;
+        };
+        let gen = b.generation();
+        let (purpose, ok) = match self.meta.get_mut(&offer) {
+            Some(m) => {
+                m.gen[0] = gen;
+                (m.purpose, true)
+            }
+            None => (Purpose::Drop, false),
+        };
+        if !ok {
+            self.ev("start_no_meta");
+            return;
+        }
+        let attempt = flags.attempt;
+        let run = self.run.entry(offer).or_default();
+        run.reset_attempt();
+        // Manifest penerima (untuk kursor progres); validasi murni tanpa I/O.
+        if run.manifest.is_none() {
+            run.manifest = manifest_of(&entries).ok().map(Arc::new);
+        }
+        run.start = Some(Start {
+            attempt,
+            flags: flags.clone(),
+            resume: None,
+            route,
+            at: cx.now(),
+            gen: [gen, 0],
+        });
+        if resume {
+            // Pekerja lama mungkin masih memegang `Receiver`: ia dihentikan
+            // (`reset_attempt`), lalu hasilnya mengembalikan penerima.
+            if run.receiver.is_some() && !run.worker {
+                self.receiver_ready(cx, offer, attempt);
+            } else if run.worker || run.receiver.is_none() {
+                run.resume_pending = true;
+                if !run.worker {
+                    run.resume_pending = false;
+                    let eff = self.mgr.receiver_ready(
+                        cx.now(),
+                        offer,
+                        attempt,
+                        Err(SetupError::Failed("io".into())),
+                    );
+                    self.run(cx, eff);
+                }
+            }
+            return;
+        }
+        let (cache, cache_dir, quota) =
+            (self.cache.clone(), self.cache_dir.clone(), self.cache_quota);
+        let dir = self.receive_dir.clone();
+        let ledger = self.ledger.clone();
+        let me = self.me.id;
+        cx.spawn(
+            "xfer-receiver",
+            Box::new(move |tx| {
+                let res = (|| -> io::Result<(Receiver, Option<PathBuf>, Option<PathBuf>)> {
+                    if flags.is_cancelled() {
+                        return Err(cancelled());
+                    }
+                    let manifest = manifest_of(&entries)?;
+                    if purpose == Purpose::Clipboard {
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                        if guard.is_none() {
+                            *guard = Some(Cache::open(&cache_dir, quota)?);
+                        }
+                        let c = guard.as_mut().expect("dibuka di atas");
+                        let dest = c.reserve(offer, manifest.total_file_bytes(), Instant::now())?;
+                        match Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES) {
+                            Ok(r) => Ok((r, Some(dest), None)),
+                            Err(e) => {
+                                let _ = c.revoke(offer);
+                                Err(e)
+                            }
+                        }
+                    } else {
+                        let (dir, batches) = ledger.activate(&dir, me)?;
+                        for batch in batches {
+                            let _ = sweep_batch(&dir, &batch);
+                        }
+                        let dest = prepare_receive_dir(&dir)?;
+                        check_free_space(&dest, manifest.total_file_bytes())?;
+                        let r = Receiver::begin_recorded(
+                            &dest,
+                            manifest,
+                            hashes,
+                            MAX_TOTAL_BYTES,
+                            |name, id| ledger.note(&dir, me, &dest, name, id()?),
+                        )?;
+                        Ok((r, None, Some(dest)))
+                    }
+                })();
+                tx.send(Box::new(Job::ReceiverReady {
+                    offer,
+                    peer,
+                    gen,
+                    attempt,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    /// Penerima siap: laporkan posisi ke mgr (yang mengirim `TransferAnswer`).
+    pub(super) fn receiver_ready(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, attempt: u64) {
+        let Some(run) = self.run.get_mut(&offer) else {
+            return;
+        };
+        let Some(pos) = run.receiver.as_ref().map(|r| r.position()) else {
+            return;
+        };
+        run.answered = true;
+        let wire = transfer_channel::resume_to_wire(pos);
+        let eff = self.mgr.receiver_ready(cx.now(), offer, attempt, Ok(wire));
+        self.run(cx, eff);
+        self.drive(cx, offer);
+    }
+
+    pub(super) fn start_publish(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        actions: Vec<(u32, PublishAction)>,
+    ) {
+        let Some(run) = self.run.get_mut(&offer) else {
+            let eff = self.mgr.publish_failed(cx.now(), offer, "io".into());
+            self.run(cx, eff);
+            return;
+        };
+        let Some(mut receiver) = run.receiver.take() else {
+            let eff = self.mgr.publish_failed(cx.now(), offer, "io".into());
+            self.run(cx, eff);
+            return;
+        };
+        let generation = self.meta[&offer].gen[0];
+        let attempt = run.start.as_ref().map_or(0, |s| s.attempt);
+        run.tops = receiver.top_level();
+        let cancel = run
+            .start
+            .as_ref()
+            .map(|s| s.flags.cancel.clone())
+            .unwrap_or_default();
+        cx.spawn(
+            "xfer-publish",
+            Box::new(move |tx| {
+                let res = receiver.publish_entries(&actions, || {
+                    if cancel.load(Ordering::SeqCst) {
+                        Err(cancelled())
+                    } else {
+                        Ok(())
+                    }
+                });
+                tx.send(Box::new(Job::Published {
+                    cancel,
+                    generation,
+                    attempt,
+                    offer,
+                    peer,
+                    receiver,
+                    res,
+                }));
+            }),
+        );
+    }
+
+    pub(super) fn cleanup(
+        &mut self,
+        cx: &mut HookCtx<'_>,
+        offer: OfferId,
+        peer: DeviceId,
+        reason: crate::transfer_mgr::CleanupReason,
+    ) {
+        use crate::transfer_mgr::CleanupReason::Completed;
+        self.parked.retain(|p| p.offer != offer);
+        // Manifest relay tidak dibutuhkan lagi; Meta tetap hidup selama tampilan (prune).
+        if let Some(m) = self.meta.get_mut(&offer) {
+            m.entries = None;
+        }
+        let purpose = self.meta.get(&offer).map(|m| m.purpose);
+        if let Some(mut run) = self.run.remove(&offer) {
+            for h in run.handles.drain(..) {
+                let _ = h.shutdown();
+            }
+            if let Some(r) = run.receiver.take() {
+                if reason == Completed {
+                    drop(r);
+                } else {
+                    self.dispose(cx, offer, r);
+                }
+            }
+        }
+        self.manifest_queue.retain(|(id, _, _)| *id != offer);
+        if purpose == Some(Purpose::Clipboard) && reason == Completed {
+            self.bridges.push(Bridge::Done(offer));
+        }
+        if purpose == Some(Purpose::Clipboard) && reason != Completed {
+            self.bridges.push(Bridge::Failed { from: peer, offer });
+        }
+    }
+
+    /// Hapus staging `Receiver` yatim di pekerja (disk) dan cabut entri cache.
+    pub(super) fn dispose(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, receiver: Receiver) {
+        let cache = self.cache.clone();
+        let clip = self
+            .meta
+            .get(&offer)
+            .is_some_and(|m| m.purpose == Purpose::Clipboard);
+        cx.spawn(
+            "xfer-cleanup",
+            Box::new(move |_tx| {
+                let _ = receiver.cancel();
+                if clip {
+                    if let Some(c) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        let _ = c.revoke(offer);
+                    }
+                }
+            }),
+        );
+    }
+}

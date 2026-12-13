@@ -5,14 +5,15 @@
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `on`: `bool`.
-//! - `endpoint` (`diagnose`): `String` berisi host, IP, atau `host:port` (tidak kosong, <= 255 karakter), sama dengan
+//! - `endpoint` (`diagnose`): `String` berisi host, IP, atau `host:port`, sama dengan
 //!   `EngineCommand::Diagnose { endpoint: String }` dan `fixtures/ipc/event_diagnosis.json`
 //!   (diagnostik bertahap nama -> TCP -> TLS butuh teks alamat, bukan `Endpoint`).
 //!   Objek `{type, value}` ditolak deserialisasi (lihat tes di `main.rs`).
 
 use crate::app_rt::Rt;
 use crate::cmd_state::{done, invalid};
-use tetituts::engine::api::{EngineCommand, EngineError};
+use tetituts::engine::api::{EngineCommand, EngineError, DEFAULT_PORT};
+use tetituts::routes::RouteTarget;
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn lan_browse(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
@@ -56,11 +57,17 @@ pub fn tailscale_probe(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
     done(&rt, EngineCommand::ProbeTailscale)
 }
 
+/// Batas nama host berlaku sebelum penambahan port. Teruskan ejaan asli
+/// karena UI mencocokkan endpoint dengan event hasil diagnosis.
+pub(crate) fn validate_ip_endpoint(endpoint: &str) -> Result<(), EngineError> {
+    RouteTarget::parse_input(endpoint, DEFAULT_PORT)
+        .map(|_| ())
+        .map_err(|e| invalid(e.to_string()))
+}
+
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn diagnose(rt: tauri::State<'_, Rt>, endpoint: String) -> Result<(), EngineError> {
-    if endpoint.trim().is_empty() || endpoint.len() > 255 {
-        return Err(invalid("The endpoint must contain 1 to 255 characters."));
-    }
+    validate_ip_endpoint(&endpoint)?;
     done(&rt, EngineCommand::Diagnose { endpoint })
 }
 
@@ -90,16 +97,37 @@ mod tests {
     }
 
     #[test]
-    fn diagnose_rejects_empty_or_long_endpoint_without_calling_engine() {
-        let h = Harness::new();
-        for bad in [String::new(), "  ".into(), "a".repeat(256)] {
-            assert_eq!(
-                diagnose(h.rt(), bad).unwrap_err().code,
-                "argumen_tidak_valid"
-            );
+    fn diagnose_and_pair_follow_the_manual_address_grammar() {
+        use crate::cmd_pairing::pair_with;
+        use tetituts::engine::api::{Endpoint, Reply};
+
+        let h = Harness::with_reply(|cmd| match cmd {
+            EngineCommand::PairWith { .. } => Ok(Reply::Attempt { attempt: 7 }),
+            _ => Ok(Reply::Done),
+        });
+        let mut expected = Vec::new();
+        let cases: Vec<(&str, u16, Option<&str>)> =
+            serde_json::from_str(include_str!("../../fixtures/net/manual.json")).unwrap();
+        for (input, port, canonical) in cases {
+            if port != DEFAULT_PORT {
+                continue;
+            }
+            let endpoint = Endpoint::Ip(input.into());
+            let check = diagnose(h.rt(), input.into());
+            let pair = pair_with(h.rt(), endpoint.clone());
+            if canonical.is_some() {
+                check.unwrap();
+                pair.unwrap();
+                expected.push(EngineCommand::Diagnose {
+                    endpoint: input.into(),
+                });
+                expected.push(EngineCommand::PairWith { endpoint });
+            } else {
+                assert_eq!(check.unwrap_err().code, "argumen_tidak_valid", "{input:?}");
+                assert_eq!(pair.unwrap_err().code, "argumen_tidak_valid", "{input:?}");
+            }
         }
-        assert!(h.sent().is_empty());
-        diagnose(h.rt(), "a".repeat(255)).unwrap();
+        assert_eq!(h.sent(), expected);
     }
 
     #[cfg(feature = "dev-hooks")]

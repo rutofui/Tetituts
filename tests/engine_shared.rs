@@ -1041,6 +1041,42 @@ fn holder_shutdown_frees_the_followers_within_two_seconds() {
     m.clean();
 }
 
+/// Mematikan pointer bersama saat pemegang A juga dikendalikan C secara
+/// klasik melepas B tanpa menunggu penyambungan ulang karena perubahan cap.
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn disabling_shared_releases_the_follower_during_classic_control() {
+    let m = build(&[SHARED, SHARED, (false, true)], &[(A, B), (A, C), (B, C)]);
+    let (a, b, c) = (&m.p[A], &m.p[B], &m.p[C]);
+    motion(a, 10, 0);
+    m.expect_roles(A, &[B]);
+    c.call_ok(Cmd::Focus(FocusTarget::Peer(a.id)));
+    c.expect_state("C mengendalikan A", |s| is_remote(s, a.id));
+    a.expect_state("lease klasik aktif", |s| {
+        s.controlled_by.is_some_and(|v| v.peer == c.id)
+    });
+    assert!(suppressed(b));
+    type_on(b, key(7));
+    assert!(wait_got(&a.sink, key(7)));
+
+    set_shared(a, false);
+    assert!(
+        poll_until(Duration::from_secs(1), || {
+            visible(b) && got(&a.sink).contains(&key_up(7))
+        }),
+        "pengikut atau tutsnya belum dilepas:{}",
+        m.describe()
+    );
+    type_on(b, key_up(7));
+    type_on(b, key(9));
+    type_on(b, key_up(9));
+    type_on(c, key(8));
+    type_on(c, key_up(8));
+    assert!(wait_got(&a.sink, key_up(8)), "kendali klasik terputus");
+    assert!(never(QUIET, || got(&a.sink).contains(&key(9))));
+    m.clean();
+}
+
 /// Skenario 9: setelan dimatikan di `off` (pengikut atau pemegang): keduanya lokal, cap
 /// hilang setelah sesi tersambung ulang, dan sesudahnya perilaku klasik.
 #[cfg(not(target_os = "linux"))]

@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { UI_DIR, Element, createDocument, lib, mountPanel, setupFake } from "./harness.mjs";
 
 const connect = await import(pathToFileURL(path.join(UI_DIR, "panels", "connect.js")).href);
-const { parseManual, splitDetail, NETDIAG_ADVICE, LIMIT_MESSAGE } = connect;
+const { parseManual, LIMIT_MESSAGE } = connect;
 const { LABEL_UNVERIFIED, LABEL_NOT_BUILT, LABEL_NOT_DONE, supportFor } = await lib("support");
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
@@ -24,44 +24,9 @@ async function mountWith(handlers, ctx = { os: "macos" }) {
   return { ...env, root, panel };
 }
 
-// ---- parseManual: vektor dari routes.rs (input_grammar_cases + tabel kode galat) ----
-const GRAMMAR = [
-  ["mac.tail1.ts.net.:24832", 24832, "mac.tail1.ts.net:24832"],
-  ["fe80::1", 24832, "[fe80::1]:24832"],
-  ["Mac.local", 24832, "mac.local:24832"],
-  ["-bad:80", 24832, null],
-  ["a_b.local:80", 24832, null],
-  ["ble:80", 24832, "ble:80"],
-  ["[fe80::1%4]:1234", 24832, "[fe80::1%4]:1234"],
-  ["[fe80::1%4]", 24832, "[fe80::1%4]:24832"],
-  ["[fe80::1%0]:1234", 24832, null],
-  ["[fe80::1%eth0]:1234", 24832, null],
-  [" 10.0.0.2 ", 24832, "10.0.0.2:24832"],
-  ["10.0.0.2:0", 24832, null],
-  ["10.0.0.2:99999", 24832, null],
-  ["10.0.0.2:8080", 24832, "10.0.0.2:8080"],
-  ["1.2.3", 24832, null],
-  ["host:abc", 24832, null],
-  ["host:+80", 24832, null],
-  ["[::1]", 24832, "[::1]:24832"],
-  ["[::1]:99", 24832, "[::1]:99"],
-  ["[::1", 24832, null],
-  ["[::1]x", 24832, null],
-  ["[host]:80", 24832, null],
-  ["::1", 24832, "[::1]:24832"],
-  ["host", 0, null],
-  ["host:80", 0, "host:80"],
-  ["10.0.0.2", 0, null],
-  ["", 24832, null],
-  ["   ", 24832, null],
-  ["a..b", 24832, null],
-  ["a-.b:80", 24832, null],
-  ["localhost", 24832, "localhost:24832"],
-  ["HOST.Example:9", 24832, "host.example:9"],
-  ["a".repeat(64) + ":80", 24832, null],
-  ["a".repeat(63) + ":80", 24832, `${"a".repeat(63)}:80`],
-  ["ble://x", 24832, null],
-];
+// Kasus bersama parser Rust, IPC desktop dan UI.
+const netFixture = (name) => JSON.parse(fs.readFileSync(new URL(`../../fixtures/net/${name}.json`, import.meta.url), "utf8"));
+const GRAMMAR = netFixture("manual");
 
 test("parseManual: tabel tata bahasa routes.rs", () => {
   for (const [input, port, want] of GRAMMAR) {
@@ -178,6 +143,19 @@ test("manual: port bawaan 24832; Periksa koneksi mengirim STRING; Pasangkan meng
   assert.equal(cmds(m, "pair_with")[1].args.endpoint.value, "10.0.0.2:8080");
 });
 
+test("manual: nama host 253 byte tetap utuh saat kedua perintah menambahkan port", async () => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const man = sec(m, "manual");
+  const host = "a.".repeat(126) + "b";
+  man.querySelector('[data-field="host"]').value = host;
+  for (const action of ["check", "pair"]) {
+    man.querySelector(`[data-action="${action}"]`).click();
+    await tick();
+  }
+  assert.equal(cmds(m, "diagnose")[0].args.endpoint, `${host}:24832`);
+  assert.deepEqual(cmds(m, "pair_with")[0].args.endpoint, { type: "ip", value: `${host}:24832` });
+});
+
 // ---- galat invoke ----
 test("galat invoke: peta code, tidak melempar", async () => {
   const m = await mountWith({ diagnose: () => { throw { code: "belum_tersedia", message: "x" }; }, pair_with: () => { throw { code: "lain", message: "pesan engine" }; } });
@@ -193,71 +171,34 @@ test("galat invoke: peta code, tidak melempar", async () => {
 });
 
 // ---- diagnosis bertahap ----
-// [kelas, langkah, ringkasan, saran]; saran dari NETDIAG_ADVICE (dijaga sama dengan Rust oleh tes di bawah)
-const A = (prefix, tail) => NETDIAG_ADVICE.find((x) => x.startsWith(prefix) && (tail === undefined || x.endsWith(tail === "ts" ? "app's port." : "using the IP address directly.")));
-const DIAG = [
-  ["InvalidEndpoint", "resolve", "Gagal mengurai alamat (alamat kosong)", A("Invalid address")],
-  ["NameNotResolved", "resolve", "Gagal mengurai alamat (nama tidak ditemukan)", A("The name could not be resolved")],
-  ["NoAddresses", "resolve", "Gagal mengurai alamat (tanpa alamat)", A("The name resolved to no addresses")],
-  ["Timeout", "tcp", "Gagal tersambung: 192.168.1.20:24832: timed out", A("The connection timed out", "lan")],
-  ["Timeout/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: timed out", A("The connection timed out", "ts")],
-  ["Refused", "tcp", "Gagal tersambung: 192.168.1.20:24832: connection refused", A("The destination refused the connection", "lan")],
-  ["Refused/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: connection refused", A("The destination refused the connection", "ts")],
-  ["Unreachable", "tcp", "Gagal tersambung: 192.168.1.20:24832: no route to host", A("There is no route", "lan")],
-  ["Unreachable/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: no route to host", A("There is no route", "ts")],
-  ["Reset", "tls", "Jabat tangan gagal (connection reset)", A("The destination reset the connection", "lan")],
-  ["Reset/ts", "tls", "Jabat tangan gagal (connection reset)", A("The destination reset the connection", "ts")],
-  ["PermissionDenied", "tcp", "Gagal tersambung: 192.168.1.20:24832: permission denied", A("A local policy or firewall blocked the connection")],
-  ["HandshakeFailed", "tls", "Jabat tangan gagal (alert)", A("The secure handshake failed")],
-  ["UntrustedPeer", "trust", "Identitas tidak dikenal", A("The destination device's identity")],
-  ["Other", "tcp", "Gagal tersambung: 192.168.1.20:24832: aneh", A("Unknown error", "lan")],
-  ["Other/ts", "tcp", "Gagal tersambung: 100.64.0.9:24832: aneh", A("Unknown error", "ts")],
-];
-
-test("NETDIAG_ADVICE sama persis dengan literal saran di advice_for (src/netdiag.rs)", () => {
-  // Checkout Windows (core.autocrlf) memberi CRLF; penanda akhir fungsi di bawah mengandaikan LF.
-  const src = fs.readFileSync(new URL("../../src/netdiag.rs", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-  const start = src.indexOf("fn advice_for");
-  assert.ok(start >= 0, "advice_for tidak ditemukan");
-  const end = src.indexOf("\n}\n", start);
-  const body = src.slice(start, end);
-  const lit = (text) => [...text.matchAll(/"((?:[^"\\]|\\[\s\S])*)"/g)].map((m) => m[1].replace(/\\\r?\n\s*/g, ""));
-  const cst = (name) => lit(body.slice(body.indexOf(`const ${name}: &str`)))[0];
-  const TS = cst("TS");
-  const LAN = cst("LAN");
-  const rest = body.slice(body.indexOf("match code"));
-  const want = new Set();
-  for (const l of lit(rest)) {
-    assert.ok(!l.includes("\\"), `escape tak terduga: ${l}`);
-    if (l.includes("{tail}")) { want.add(l.replace("{tail}", LAN)); want.add(l.replace("{tail}", TS)); }
-    else want.add(l);
+test("diagnosis: UI memakai kode, pesan, dan saran terstruktur dari IPC", async () => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  await diagStart(m);
+  const failure = m.raw.events.diagnosis_failed;
+  for (const step of [
+    failure,
+    { ...failure, code: "future_code", message: "Gagal. Coba lagi.", advice: "Periksa koneksi. Buka jaringan." },
+  ]) {
+    m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [step] });
+    const row = m.root.querySelector(`[data-step="${step.name}"]`);
+    assert.equal(row.getAttribute("data-status"), "failed");
+    assert.equal(row.getAttribute("data-code"), step.code);
+    assert.equal(txt(row.querySelector('[data-role="message"]')), step.message);
+    assert.equal(txt(row.querySelector('[data-role="advice"]')), step.advice);
+    assert.equal(txt(role(m, "verdict-advice")), step.advice);
   }
-  assert.equal(want.size, 16);
-  assert.deepEqual([...new Set(NETDIAG_ADVICE)].sort(), [...want].sort());
-  assert.equal(NETDIAG_ADVICE.length, 16);
 });
 
-test("diagnosis: setiap kelas DiagCode (LAN dan Tailscale) -> pesan dan saran benar", async () => {
-  const m = await mountWith({ diagnose: () => ({}) }); // diagnose berhasil dimulai; hasil lewat event
-  const man = sec(m, "manual");
-  man.querySelector('[data-field="host"]').value = "192.168.1.20";
-  man.querySelector('[data-action="check"]').click();
-  await tick();
-  const ep = "192.168.1.20:24832";
-  assert.equal(m.root.querySelector('[data-role="diagnosis"]').hidden, false);
-  // kelas unik: 11 kode
-  assert.equal(new Set(DIAG.map((d) => d[0].split("/")[0])).size, 11);
-  for (const [cls, step, summary, advice] of DIAG) {
-    m.ipc.emit(m.ipc.EVENTS.diagnosis, {
-      type: "diagnosis", endpoint: ep,
-      steps: [{ name: step, status: "failed", detail: `${summary}. ${advice}`, elapsed_ms: 7 }],
-    });
-    const row = m.root.querySelector(`[data-step="${step}"]`);
-    assert.ok(row, cls);
-    assert.equal(row.getAttribute("data-status"), "failed");
-    assert.equal(txt(row.querySelector('[data-role="message"]')), summary, cls);
-    assert.equal(txt(row.querySelector('[data-role="advice"]')), advice, `${cls}: saran`);
-  }
+test("diagnosis: detail lama dengan beberapa kalimat tetap utuh", async () => {
+  const m = await mountWith({ diagnose: () => ({}) });
+  await diagStart(m);
+  const { name, status, detail, elapsed_ms } = m.raw.events.diagnosis_failed;
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, {
+    type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [{ name, status, detail, elapsed_ms }],
+  });
+  assert.equal(txt(role(m, "message")), detail);
+  assert.equal(txt(role(m, "verdict-advice")), detail);
+  assert.equal(role(m, "advice"), null);
 });
 
 test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain diabaikan", async () => {
@@ -276,31 +217,12 @@ test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain
   assert.equal(txt(m.root.querySelector('[data-step="tcp"]').querySelector('[data-role="detail"]')).trim(), "connected");
   const tls = m.root.querySelector('[data-step="tls"]');
   assert.equal(txt(tls.querySelector('[data-role="message"]')), "unknown certificate");
-  assert.equal(tls.querySelector('[data-role="advice"]'), null); // tanpa ". " -> tanpa saran
+  assert.equal(tls.querySelector('[data-role="advice"]'), null); // fixture lama tanpa saran terpisah
   assert.equal(m.root.querySelector('[data-step="trust"]').getAttribute("data-status"), "skipped");
   // nama langkah tak dikenal tetap tampil
   m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "192.168.1.20:24832", steps: [{ name: "baru", status: "ok", detail: "", elapsed_ms: 0 }] });
   assert.equal(txt(m.root.querySelector('[data-step="baru"]').querySelector('[data-role="label"]')), "baru");
   assert.equal(m.root.querySelector('[data-step="tcp"]'), null); // diganti hasil terbaru
-});
-
-test("splitDetail: tanpa saran dikenal -> pisah pada '. ' PERTAMA", () => {
-  assert.deepEqual(splitDetail("a. b. c"), { message: "a", advice: "b. c" });
-  assert.deepEqual(splitDetail("tanpa saran"), { message: "tanpa saran", advice: "" });
-});
-
-test("splitDetail: galat OS Windows memuat '. ' di ringkasan; saran dipotong sebagai akhiran", () => {
-  const refusedLan = A("The destination refused the connection", "lan");
-  const msg = "Gagal tersambung: 192.168.1.20:24832: gagal (No connection could be made because the target machine actively refused it. (os error 10061))";
-  assert.deepEqual(splitDetail(`${msg}. ${refusedLan}`), { message: msg, advice: refusedLan });
-  // ringkasan resolve dengan contoh "mis. [::1]:24832" sebelum saran
-  const resolveMsg = "Gagal mengurai alamat (Enter a valid hostname (IPv6 harus dalam kurung siku, mis. [::1]:24832))";
-  const adv = A("Invalid address");
-  assert.deepEqual(splitDetail(`${resolveMsg}. ${adv}`), { message: resolveMsg, advice: adv });
-  // saran yang sendiri memuat ". " tetap utuh
-  assert.deepEqual(splitDetail(`x. ${adv}`), { message: "x", advice: adv });
-  // setiap saran, dengan ringkasan memuat ". "
-  for (const a of NETDIAG_ADVICE) assert.deepEqual(splitDetail(`a. (b). ${a}`), { message: "a. (b)", advice: a });
 });
 
 // ---- label status ----
@@ -635,6 +557,20 @@ async function mountVis(handlers = {}, { hidden = false, ble = true } = {}) {
 const bleSec = (m) => sec(m, "ble");
 const bleOnOff = (m) => cmds(m, "ble_browse").map((c) => c.args.on);
 
+test("BLE: daftar kandidat hanya menawarkan ID yang diterima parser rute", async () => {
+  const m = await mountVis();
+  const cases = netFixture("ble_ids");
+  const s = structuredClone(m.s);
+  s.candidates = cases.map(([ble_id], i) => ({
+    name: `Phone${i}`, addresses: [], source: "ble", paired_hint: false, ble_id,
+  }));
+  m.panel.update(s);
+  for (const [i, [id, valid]] of cases.entries()) {
+    const candidate = bleSec(m).querySelector(`[data-candidate="Phone${i}"]`);
+    assert.equal(!!candidate, valid, JSON.stringify(id));
+  }
+});
+
 test("BLE: tersembunyi saat experimental.ble mati, terlihat dan berlabel Eksperimental saat hidup", async () => {
   const off = await mountVis({}, { ble: false });
   assert.equal(bleSec(off).hidden, true);
@@ -932,10 +868,10 @@ test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa 
   const m = await mountWith({ diagnose: () => ({}) });
   await diagStart(m);
   const ep = "192.168.1.20:24832";
-  const advice = A("The destination refused the connection", "lan");
+  const { advice } = m.raw.events.diagnosis_failed;
   m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: ep, steps: [
     { name: "resolve", status: "ok", detail: "1 address", elapsed_ms: 1 },
-    { name: "tcp", status: "failed", detail: `Gagal tersambung. ${advice}`, elapsed_ms: 2 },
+    m.raw.events.diagnosis_failed,
     { name: "tls", status: "skipped", detail: "Skipped because the TCP connection failed", elapsed_ms: 0 },
   ] });
   const diag = role(m, "diagnosis");

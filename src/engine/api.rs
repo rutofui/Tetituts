@@ -171,6 +171,9 @@ impl EngineConfig {
 
 // ---------------------------------------------------------------- persistensi
 
+mod settings_patch;
+pub use settings_patch::{SettingEdit, SettingsPatch};
+
 /// Fitur eksperimental. Semua mati secara bawaan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -296,6 +299,7 @@ pub mod codes {
     pub const UNKNOWN_PEER: &str = "peer_tidak_dikenal";
     pub const NOT_PERMITTED: &str = "tidak_diizinkan";
     pub const INVALID_ARGUMENT: &str = "argumen_tidak_valid";
+    pub const SETTINGS_CONFLICT: &str = "settings_conflict";
     pub const TIMEOUT: &str = "waktu_habis";
     pub const STORAGE: &str = "gagal_simpan";
     /// Alamat Manual ke-9 untuk satu peer ditolak (batas G2→G3, ERATA WS-53).
@@ -351,6 +355,11 @@ pub enum Reply {
     /// diterapkan (sama dengan `AppState.settings_rev` snapshot yang memuatnya). Aditif.
     Settings {
         settings_rev: u64,
+    },
+    /// Panel menerima hasil penggabungan yang benar-benar tersimpan.
+    SettingsPatched {
+        settings_rev: u64,
+        settings: Settings,
     },
     /// `pair_with -> { attempt }`.
     Attempt {
@@ -560,6 +569,7 @@ pub enum EngineCommand {
         endpoint: String,
     },
     UpdateSettings(Settings),
+    PatchSettings(Box<SettingsPatch>),
     Shutdown,
 }
 
@@ -633,6 +643,34 @@ pub enum TransferDirection {
 
 // ---------------------------------------------------------------- diagnosis
 
+/// Kategori galat untuk UI dan saran.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagCode {
+    /// Tulisan endpoint tidak sah (format, port).
+    InvalidEndpoint,
+    /// Nama gagal diurai.
+    NameNotResolved,
+    /// Nama diurai tetapi tanpa alamat.
+    NoAddresses,
+    /// Habis waktu (urai nama, sambung, atau jabat tangan).
+    Timeout,
+    /// Koneksi ditolak: layanan tujuan belum aktif atau port tertutup.
+    Refused,
+    /// Tidak ada rute/jaringan ke tujuan.
+    Unreachable,
+    /// Koneksi diputus lawan.
+    Reset,
+    /// Diblokir kebijakan lokal/firewall.
+    PermissionDenied,
+    /// Jabat tangan gagal (bukan Tetituts, ALPN, atau TLS).
+    HandshakeFailed,
+    /// Identitas lawan tidak cocok atau belum dipasangkan.
+    UntrustedPeer,
+    /// Lainnya.
+    Other,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagStatus {
@@ -646,8 +684,35 @@ pub struct DiagStep {
     /// Nama langkah: `resolve`, `tcp`, `tls`, `trust`, ...
     pub name: String,
     pub status: DiagStatus,
+    /// Teks lengkap untuk klien lama, termasuk saran bila langkah gagal.
     pub detail: String,
     pub elapsed_ms: u64,
+    /// Hanya untuk kegagalan. Hasil lama tetap dapat dibaca melalui `detail`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<DiagCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advice: Option<String>,
+}
+
+impl DiagStep {
+    pub fn new(
+        name: impl Into<String>,
+        status: DiagStatus,
+        detail: impl Into<String>,
+        elapsed_ms: u64,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            status,
+            detail: detail.into(),
+            elapsed_ms,
+            code: None,
+            message: None,
+            advice: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------- AppState
