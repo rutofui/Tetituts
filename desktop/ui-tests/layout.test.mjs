@@ -308,6 +308,41 @@ test("receiver follows session updates without moving selection or replacing the
   m.panel.unmount();
 });
 
+test("compact monitors retain exact crossing edges and full device labels independent of selection", async () => {
+  const reply = twoDevs();
+  const [local, remote] = reply.doc.devices;
+  remote.monitors.push({ id: "portrait", x: 100, y: 0, w: 40, h: 120 });
+  reply.detected = [local, remote].map(({ device, monitors }) => ({ device, monitors }));
+  const m = await boot({ reply });
+  Object.assign(m.root.querySelector("[data-map]"), { clientWidth: 196, clientHeight: 106 });
+  const name = "Office PC with two displays";
+  const state = { me: { id: "local", name: "Laptop" }, peers: [{ id: B, name, online: true }],
+    focus: { mode: "remote", peer: B }, layout: reply };
+  m.panel.update(state);
+  const first = card(m.root, "self", "a"), second = card(m.root, B, "b");
+  const portrait = card(m.root, B, "portrait");
+  assert.equal(portrait.hasAttribute("data-narrow"), true);
+  assert.equal(portrait.style.width, "20px");
+  assert.equal(portrait.style.height, "60px");
+  assert.equal(second.getAttribute("data-tone"), portrait.getAttribute("data-tone"));
+  const edge = parseFloat(first.style.left) + parseFloat(first.style.width);
+  assert.equal(parseFloat(second.style.left), edge);
+  const route = m.root.querySelector("[data-route]");
+  assert.equal(parseFloat(route.style.left) + parseFloat(route.style.width) / 2, edge);
+  assert.equal(route.style.height, first.style.height);
+  const row = id => m.root.querySelector(`[data-legend-device="${id}"]`);
+  first.click();
+  assert.equal(row("self").hasAttribute("data-selected"), true);
+  assert.equal(row(B).hasAttribute("data-selected"), false);
+  assert.equal(row(B).querySelector("strong").textContent, `2, 3 · ${name}`);
+  assert.equal(row(B).querySelector('[data-badge="receiver"]').textContent, "Receiving input");
+  m.panel.update({ ...state, focus: { mode: "local" }, peers: [{ id: B, name, online: false }] });
+  assert.equal(row("self").hasAttribute("data-selected"), true);
+  assert.equal(row(B).querySelector("span").textContent, "Offline");
+  assert.equal(row(B).querySelector('[data-badge="receiver"]'), null);
+  m.panel.unmount();
+});
+
 test("move buttons adjust one selected group by 1, 10 or 100 px without saving or transferring control", async () => {
   const reply = twoDevs();
   reply.doc.devices[1].monitors.push({ id: "b2", x: 100, y: 0, w: 100, h: 100 });

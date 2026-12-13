@@ -49,6 +49,164 @@ test("memuat dari settings_get", async () => {
   assert.ok(m.ipc.calls().some((c) => c.cmd === "settings_get"));
 });
 
+test("settings groups and field descriptions stay associated with the right controls", async () => {
+  const m = await open();
+  m.panel.update(m.raw.state);
+  const byId = id => q(m, `[id="${id}"]`);
+  for (const [key, title] of [
+    ["name", "This computer"], ["controller", "Mouse and keyboard"],
+    ["receive_dir", "Incoming files"], ["exp_ble", "Experimental features"],
+  ]) {
+    const group = field(m, key).closest("section");
+    const heading = byId(group.getAttribute("aria-labelledby"));
+    assert.ok(group.contains(heading));
+    assert.equal(heading.textContent, title);
+  }
+  for (const key of ["listening", "autostart", "controller", "shared_pointer", "exp_ble", "auto_accept_files"]) {
+    const control = field(m, key);
+    const descriptions = control.getAttribute("aria-describedby").split(" ").map(byId);
+    for (const note of descriptions) assert.ok(note && control.parent.contains(note), key);
+    if (key === "auto_accept_files") assert.ok(descriptions.includes(q(m, '[data-role="accept-warning"]')));
+  }
+  for (const [key, error] of [["name", "name"], ["port", "port"], ["chord_key", "chord"]]) {
+    assert.equal(byId(field(m, key).getAttribute("aria-errormessage")), q(m, `[data-error="${error}"]`));
+  }
+});
+
+test("pointer help is expandable and shortcut keycaps follow edits, validation and discard", async () => {
+  const m = await open({ ctx: { os: "windows" } });
+  const help = q(m, '[data-role="shared-pointer-note"]').closest("details");
+  assert.equal(help.querySelector("summary").textContent, "Learn more");
+  assert.match(help.querySelector("summary").getAttribute("aria-label"), /sharing one pointer/);
+  assert.ok(field(m, "shared_pointer").classList.contains("ui-switch"));
+  assert.ok(!field(m, "chord_ctrl").classList.contains("ui-switch"));
+  const shortcut = field(m, "chord_key").closest("details");
+  const keys = () => shortcut.querySelectorAll("kbd").map(k => k.textContent);
+  assert.deepEqual(keys(), ["Ctrl", "Alt", "Shift", "Esc"]);
+  edit(m, "chord_key", "KeyX");
+  edit(m, "chord_meta", true);
+  assert.deepEqual(keys(), ["Ctrl", "Alt", "Shift", "Win", "X"]);
+  assert.match(shortcut.querySelector("summary").getAttribute("aria-label"), /Shift \+ Win \+ X/);
+  for (const mod of ["ctrl", "alt", "meta"]) edit(m, "chord_" + mod, false);
+  shortcut.open = false;
+  q(m, '[data-action="save"]').click();
+  assert.equal(shortcut.open, true, "the invalid shortcut is visible before focus moves");
+  assert.equal(field(m, "chord_key").getAttribute("aria-invalid"), "true");
+  q(m, '[data-action="discard"]').click();
+  assert.deepEqual(keys(), ["Ctrl", "Alt", "Shift", "Esc"]);
+  assert.equal(err(m, "chord"), "");
+  assert.ok(!field(m, "chord_key").hasAttribute("aria-invalid"));
+  assert.equal(setCalls(m).length, 0);
+});
+
+test("Windows paths are shortened only for display and the exact selection survives saving", async () => {
+  const m = await open({ ctx: { os: "windows" } });
+  const device = String.raw`\\?\Volume{ABC}\Folder`;
+  const drive = String.raw`\\?\C:\Users\Alex\Downloads\Inbox`;
+  const unc = String.raw`\\?\UNC\desktop\shared\Inbox`;
+  const folder = field(m, "receive_dir");
+  const load = receive_dir => m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), receive_dir } });
+  load(device);
+  assert.equal(folder.textContent, device);
+  load(drive);
+  assert.equal(folder.textContent, String.raw`C:\Users\Alex\Downloads\Inbox`);
+  assert.equal(folder.getAttribute("data-tooltip"), drive);
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    ...m.fake.handlers, pick_receive_dir: () => ({ path: unc, label: "Inbox" }),
+  } });
+  q(m, '[data-action="pick-dir"]').click();
+  await tick();
+  assert.equal(folder.textContent, String.raw`\\desktop\shared\Inbox`);
+  assert.equal(folder.getAttribute("data-tooltip"), unc);
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.deepEqual(setCalls(m)[0].args.patch.receive_dir, { before: drive, after: unc });
+});
+
+test("only unavailable experiments collapse and a support refresh preserves the disclosure", async () => {
+  const m = await linuxWithWayland();
+  const details = field(m, "exp_drag_native").closest("details");
+  const restart = q(m, '[data-role="experimental_restart"]');
+  assert.ok(details && !details.open && !restart.hidden);
+  assert.equal(field(m, "exp_ble").closest("details"), null);
+  assert.equal(field(m, "exp_wayland").closest("details"), null);
+  details.open = true;
+  m.panel.update({ ...m.raw.state, support: [
+    { os: "linux", route: "ble", status: "not-in-build" }, waylandCell("not-in-build"),
+  ] });
+  assert.ok(details.open && restart.hidden);
+  assert.equal(details.querySelector("summary").textContent, "Unavailable features (3)");
+  for (const key of ["ble", "wayland", "drag_native"]) {
+    assert.ok(details.contains(field(m, "exp_" + key)));
+    assert.ok(field(m, "exp_" + key).hasAttribute("disabled"));
+    assert.ok(details.querySelector(`[data-support="${key}"]`).textContent);
+  }
+  m.panel.update({ ...m.raw.state, support: [waylandCell("passed")] });
+  assert.ok(!details.contains(field(m, "exp_wayland")) && !restart.hidden);
+  assert.equal(m.root.querySelectorAll('[data-field="exp_wayland"]').length, 1);
+});
+
+test("discard restores the newest snapshot and clears errors, folder changes and stale confirmations", async () => {
+  let message;
+  const m = await open({ ctx: { os: "macos", toast: text => {
+    message = text;
+    return () => { message = ""; };
+  } } });
+  const discard = q(m, '[data-action="discard"]');
+  const save = q(m, '[data-action="save"]');
+  assert.ok(discard.hidden);
+  m.ipc.useFake({ state: m.raw.state, handlers: {
+    ...m.fake.handlers, pick_receive_dir: () => ({ path: "/tmp/other" }),
+  } });
+  q(m, '[data-action="pick-dir"]').click();
+  await tick();
+  edit(m, "name", "Draft");
+  edit(m, "port", "0");
+  save.click();
+  assert.match(err(m, "port"), /1 to 65535/);
+  m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), name: "New", receive_dir: "/tmp/new" } });
+  m.doc.activeElement = discard;
+  save.focus = () => { m.doc.activeElement = save; };
+  discard.click();
+  assert.equal(message, "Changes discarded.");
+  assert.equal(m.doc.activeElement, save);
+  assert.equal(field(m, "name").value, "New");
+  assert.equal(field(m, "receive_dir").textContent, "/tmp/new");
+  assert.equal(err(m, "port"), "");
+  assert.ok(discard.hidden && q(m, '[data-role="port-note"]').hidden);
+  assert.equal(setCalls(m).length, 0);
+  edit(m, "name", "Final");
+  assert.equal(message, "");
+  save.click();
+  await tick();
+  assert.equal(message, "Settings saved.");
+  assert.deepEqual(setCalls(m)[0].args.patch, { name: { before: "New", after: "Final" } });
+  edit(m, "name", "Later");
+  assert.equal(message, "");
+});
+
+test("discard cannot race a pending save and restores its confirmed result before the snapshot", async () => {
+  const m = await open();
+  const release = holdSave(m);
+  const save = q(m, '[data-action="save"]');
+  const discard = q(m, '[data-action="discard"]');
+  edit(m, "name", "Committed");
+  save.click();
+  save.click();
+  assert.equal(save.getAttribute("aria-busy"), "true");
+  assert.ok(discard.disabled);
+  edit(m, "name", "Next");
+  discard.click();
+  assert.equal(field(m, "name").value, "Next");
+  release();
+  await tick();
+  assert.equal(m.sent.length, 1);
+  assert.ok(!save.hasAttribute("aria-busy") && !discard.disabled);
+  discard.click();
+  assert.equal(field(m, "name").value, "Committed");
+  assert.ok(discard.hidden);
+});
+
 test("pemeriksaan saat aplikasi dibuka membutuhkan klik untuk memasang dan kembali ke periksa saat versi berubah", async () => {
   const attempts = [];
   const m = await open({ ctx: { os: "macos", ipc: { async invoke(cmd, args) {
@@ -673,6 +831,18 @@ async function clickInstall(m) {
   b.click();
   await tick();
 }
+
+test("discard clears the stale update warning without triggering installation", async () => {
+  const installs = [];
+  const m = await open({ ctx: { os: "macos", ipc: updateIpc(installs) } });
+  const status = q(m, '[data-role="app-update-status"]');
+  edit(m, "name", "Draft");
+  await clickInstall(m);
+  assert.match(status.textContent, /Save or discard/);
+  q(m, '[data-action="discard"]').click();
+  assert.match(status.textContent, /Version 0\.1\.5 is available/);
+  assert.deepEqual(installs, []);
+});
 
 test("suntingan selama Simpan tetap perubahan sampai dan sesudah snapshot hasil Simpan; pemasangan ditahan", async () => {
   const installs = [];

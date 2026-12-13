@@ -5,12 +5,14 @@ import { availableBackends, localOs } from "./lib/support.js";
 import { controlRequests } from "./lib/control.js";
 import { mountNavigation, parentMenu } from "./lib/navigation.js";
 import { deviceLabel } from "./lib/device-label.js";
+import { mountFeedback } from "./lib/feedback.js";
 
 export { MENUS } from "./lib/navigation.js";
 export const PANELS = ["home", "devices", "onboarding", "layout", "transfer", "broadcast", "connect", "settings"];
 
 export async function start(doc = globalThis.document) {
-  const drops = new Set();
+  const drops = new Map();
+  const feedback = mountFeedback(doc);
   const sections = {};
   for (const s of doc.querySelectorAll("[data-panel]")) sections[s.getAttribute("data-panel")] = s;
   const noticeEl = doc.querySelector("[data-notice]");
@@ -57,6 +59,7 @@ export async function start(doc = globalThis.document) {
   async function connectState() {
     if (retrying) return;
     retrying = true;
+    main?.setAttribute("aria-busy", "true");
     if (retryState) retryState.disabled = true;
     try {
       await state.start(() => {
@@ -65,6 +68,7 @@ export async function start(doc = globalThis.document) {
       });
     } finally {
       retrying = false;
+      main?.removeAttribute("aria-busy");
       if (retryState) retryState.disabled = false;
     }
   }
@@ -79,6 +83,7 @@ export async function start(doc = globalThis.document) {
       return ipc.invoke(cmd, args);
     } },
     state,
+    toast: feedback.toast,
     show(name, opts) { return show(name, true, opts); },
     back() {
       const previous = history.at(-1);
@@ -98,8 +103,8 @@ export async function start(doc = globalThis.document) {
     toggleClipboard() { return mounted.transfer?.toggleClipboard(); },
     clipboardPending() { return !!mounted.transfer?.clipboardPending(); },
     refreshClipboard() { mounted.home?.refreshClipboard(); },
-    on_file_drop(fn) {
-      drops.add(fn);
+    on_file_drop(fn, onDrag) {
+      drops.set(fn, onDrag);
       return () => drops.delete(fn);
     },
     // Kembalikan identitas pemberitahuan; dismiss_notice(id) hanya menutupnya bila masih tampil.
@@ -142,6 +147,7 @@ export async function start(doc = globalThis.document) {
       x.setAttribute("type", "button");
       x.setAttribute("data-action", "notice-dismiss");
       x.setAttribute("aria-label", "Dismiss notification");
+      x.setAttribute("data-tooltip", "Dismiss notification");
       x.textContent = "×";
       x.addEventListener("click", clearNotice);
       noticeEl.append(x);
@@ -185,6 +191,7 @@ export async function start(doc = globalThis.document) {
         element: doc.activeElement, key: doc.activeElement?.getAttribute?.("data-fk"),
       });
     }
+    if (currentPanel !== name) feedback.hide();
     currentPanel = name;
     if (name === noticePanel) clearNotice();
     const changed = sections[name].hidden;
@@ -193,6 +200,8 @@ export async function start(doc = globalThis.document) {
       else el.setAttribute("hidden", "");
     }
     navigation.select(name, !!history.length);
+    // The window may have been resized while the map was hidden.
+    if (changed && name === "home") mounted.home?.resize();
     if (main && changed) main.scrollTop = 0;
     if (focus) {
       sections[name].setAttribute("tabindex", "-1");
@@ -209,6 +218,8 @@ export async function start(doc = globalThis.document) {
         dest = mounted.devices?.showClipboardPermission(opts.clipboardFor, opts.direction) ?? dest;
       } else if (name === "devices" && opts.filesFor) {
         dest = mounted.devices?.showFilePermission(opts.filesFor) ?? dest;
+      } else if (name === "transfer" && opts.clipboard) {
+        dest = dest.querySelector("[data-clipboard-title]") ?? dest;
       } else if (name === "transfer") {
         const review = opts.review && dest.querySelector("[data-send-review]");
         if (!opts.offer && review && !review.hidden) {
@@ -231,7 +242,7 @@ export async function start(doc = globalThis.document) {
         if (updates && !updates.hidden) dest = updates;
       }
       dest.focus?.();
-      if (dest !== sections[name]) dest.scrollIntoView?.({ block: "nearest" });
+      if (dest !== sections[name]) dest.scrollIntoView?.({ block: opts.clipboard ? "start" : "nearest" });
     }
     return true;
   }
@@ -303,7 +314,9 @@ export async function start(doc = globalThis.document) {
   };
   const stopState = state.subscribe(push);
   const stopDrop = ipc.onFileDrop((paths) => {
-    for (const fn of [...drops]) fn(paths);
+    for (const fn of [...drops.keys()]) fn(paths);
+  }, (active) => {
+    for (const onDrag of [...drops.values()]) onDrag?.(active);
   });
 
   // Dialog baru bisa menerima fokus setelah panelnya terlihat.
@@ -348,6 +361,8 @@ export async function start(doc = globalThis.document) {
       clearTimeout(noticeTimer);
       noticeTimer = null;
       retryState?.removeEventListener("click", connectState);
+      feedback.stop();
+      navigation.stop();
       requests.stop();
       stopState();
       state.reset();

@@ -222,6 +222,107 @@ async function boot(panels, { noTransfers = false } = {}) {
   return { env, shell, doc, visible: (p) => !doc.querySelector(`[data-panel="${p}"]`).hidden };
 }
 
+test("Keyboard navigation skips hidden views and moves focus without activating a destination", async t => {
+  const { shell, doc, visible } = await boot(undefined, { noTransfers: true });
+  t.after(() => shell.stop());
+  for (const b of [...doc.querySelectorAll("[data-nav]"), ...doc.querySelectorAll("[data-view]")]) {
+    b.focus = () => { doc.activeElement = b; };
+  }
+  const nav = name => doc.querySelector(`[data-nav="${name}"]`);
+  const view = name => doc.querySelector(`[data-view="${name}"]`);
+  const move = (key, extra = {}) => {
+    let handled = false;
+    doc.activeElement.dispatch("keydown", { key, preventDefault() { handled = true; }, ...extra });
+    return handled;
+  };
+  nav("home").focus();
+  assert.ok(move("ArrowUp"));
+  assert.equal(doc.activeElement, nav("settings"));
+  assert.ok(visible("home"));
+  assert.ok(!move("ArrowRight", { altKey: true }));
+  assert.ok(!move("Tab"));
+  doc.activeElement.click();
+  assert.ok(visible("settings"));
+  view("settings").focus();
+  view("onboarding").hidden = true;
+  move("ArrowRight");
+  assert.equal(doc.activeElement, view("connect"));
+  move("Home");
+  assert.equal(doc.activeElement, view("settings"));
+  move("End");
+  assert.equal(doc.activeElement, view("connect"));
+  assert.ok(visible("settings"));
+});
+
+test("Success messages expire independently without clearing a pending transfer notice", async t => {
+  const { shell, doc } = await boot(undefined, { noTransfers: true });
+  t.after(() => shell.stop());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const notice = doc.querySelector("[data-notice]");
+  const toast = doc.querySelector("[data-toast]");
+  shell.ctx.notify("Review a file", { panel: "transfer", label: "Review" });
+  const first = shell.ctx.toast("Saved.");
+  t.mock.timers.tick(1000);
+  shell.ctx.toast("Copied.");
+  first();
+  t.mock.timers.tick(2300);
+  assert.equal(toast.textContent, "Copied.");
+  t.mock.timers.tick(1000);
+  assert.equal(toast.textContent, "");
+  assert.equal(notice.textContent, "Review a file");
+  assert.ok(notice.querySelector('[data-action="notice-open"]'));
+});
+
+test("Tooltip fits the viewport, preserves descriptions and dismisses on Escape or scrolling", async t => {
+  const { mountFeedback } = await lib("feedback");
+  const doc = createDocument();
+  doc.defaultView = { innerWidth: 260, innerHeight: 280 };
+  const feedback = mountFeedback(doc);
+  t.after(() => feedback.stop());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = doc.querySelector("[data-nav]");
+  target.setAttribute("data-tooltip", "Details");
+  target.setAttribute("aria-describedby", "warning");
+  target.getClientRects = () => [{}];
+  target.getBoundingClientRect = () => ({ left: 222, top: 3, bottom: 37, width: 36 });
+  target.matches = () => true;
+  const tip = doc.querySelector('[role="tooltip"]');
+  tip.offsetWidth = 105;
+  tip.offsetHeight = 35;
+  doc.dispatch("focusin", { target });
+  t.mock.timers.tick(150);
+  assert.equal(tip.textContent, "Details");
+  assert.equal(tip.style.left, "147px");
+  assert.equal(tip.style.top, "44px");
+  assert.equal(target.getAttribute("aria-describedby"), "warning shell-tooltip");
+  doc.dispatch("keydown", { key: "Escape" });
+  assert.ok(tip.hidden);
+  assert.equal(target.getAttribute("aria-describedby"), "warning");
+  doc.dispatch("pointerover", { target });
+  t.mock.timers.tick(460);
+  assert.ok(!tip.hidden);
+  doc.dispatch("scroll");
+  assert.ok(tip.hidden);
+  doc.dispatch("pointerover", { target, pointerType: "touch" });
+  t.mock.timers.tick(460);
+  assert.ok(tip.hidden);
+});
+
+test("Native drag state reaches Sharing subscribers only while subscribed", async t => {
+  const { env, shell } = await boot(undefined, { noTransfers: true });
+  t.after(() => shell.stop());
+  const events = [];
+  const off = shell.ctx.on_file_drop(paths => events.push(paths), active => events.push(active));
+  env.ipc.emit("tauri://drag-enter", {});
+  env.ipc.emit("tauri://drag-over", {});
+  env.ipc.emit("tauri://drag-leave", {});
+  env.ipc.emit("tauri://drag-over", {});
+  env.ipc.emit("tauri://drag-drop", { paths: ["/example.txt"] });
+  off();
+  env.ipc.emit("tauri://drag-enter", {});
+  assert.deepEqual(events, [true, false, true, false, ["/example.txt"]]);
+});
+
 test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan dialog", async () => {
   const focused = [];
   Element.prototype.focus = function () { focused.push(this); };

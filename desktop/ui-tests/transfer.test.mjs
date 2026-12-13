@@ -72,11 +72,9 @@ for (const [st, re] of variants) {
 }
 
 test("arah, peer koneksi (lewat), nama, progres, laju, laju macet, tombol batal", async () => {
-  const realNow = Date.now;
   let t = 1000;
-  Date.now = () => t;
+  const m = await open(undefined, {}, { now: () => t });
   try {
-    const m = await open();
     const li = m.root.querySelector(`[data-transfer="${OFFER}"]`);
     const body = txt(li);
     assert.match(body, /Sending via Office PC/);
@@ -87,7 +85,7 @@ test("arah, peer koneksi (lewat), nama, progres, laju, laju macet, tombol batal"
     const s2 = structuredClone(m.s);
     s2.transfers[0].done += 2 * 1024 * 1024;
     m.panel.update(s2);
-    assert.match(txt(m.root.querySelector(`[data-transfer="${OFFER}"]`)), /1\.0 MB\/s/);
+    assert.match(txt(m.root.querySelector(`[data-transfer="${OFFER}"]`)), /1\.0 MB\/s · About 1m 38s left/);
     // macet > 3 dtk tanpa kemajuan: laju lama tidak ditampilkan lagi
     t = 7000;
     m.panel.update(structuredClone(s2));
@@ -98,13 +96,42 @@ test("arah, peer koneksi (lewat), nama, progres, laju, laju macet, tombol batal"
     one(li, /^Cancel transfer$/).click();
     await tick();
     assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "transfer_cancel"), [{ cmd: "transfer_cancel", args: { offer: OFFER } }]);
-  } finally { Date.now = realNow; }
+  } finally { m.panel.unmount(); }
 });
 
 test("event tetituts://transfer memperbarui progres", async () => {
   const m = await open();
   m.ipc.emit("tetituts://transfer", { type: "transfer", offer: OFFER, done: 157286400, total: 157286400, state: { type: "verified" } });
   assert.match(txt(m.root.querySelector(`[data-transfer="${OFFER}"]`)), /Verified/);
+});
+
+test("speed and ETA ignore duplicate bursts, pauses, unknown totals and completed bytes", async () => {
+  let now = 0;
+  const m = await open(withTransfer({ type: "running" }, { done: 0, total: 2048 }), {}, { now: () => now });
+  const estimate = () => m.root.querySelector("[data-estimate]").textContent;
+  const event = (done, total = 2048, type = "running") =>
+    m.ipc.emit("tetituts://transfer", { offer: OFFER, done, total, state: { type } });
+  now = 10;
+  event(64);
+  assert.equal(estimate(), "");
+  now = 1000;
+  event(1024);
+  assert.equal(estimate(), "1.0 KB/s · About 1s left");
+  event(1024, 2048, "suspended");
+  assert.equal(estimate(), "");
+  now = 3000;
+  event(1024);
+  assert.equal(estimate(), "");
+  now = 4000;
+  event(1536, 0);
+  assert.equal(estimate(), "512 B/s");
+  assert.ok(!m.root.querySelector("progress").hasAttribute("value"));
+  now = 5000;
+  event(2048);
+  assert.equal(estimate(), "");
+  assert.match(txt(m.root), /100%/);
+  assert.doesNotMatch(txt(m.root), /Saved/);
+  m.panel.unmount();
 });
 
 test("pembatalan tanpa status palsu sampai backend berubah", async () => {
@@ -120,7 +147,7 @@ test("pembatalan tanpa status palsu sampai backend berubah", async () => {
   assert.match(txt(m.root), /Canceled/);
 });
 
-test("tawaran masuk: Terima/Tolak memanggil transfer_answer; asal tidak ditebak", async () => {
+test("an offer accepts only one answer until the engine confirms it, without guessing its origin", async () => {
   const m = await open((s) => { s.transfers = [{ ...s.transfers[1], state: { type: "offered" } }]; });
   assert.match(txt(m.root), /Receiving via Mac Mini.*Accept this transfer\?/);
   assert.ok(!/from Mac Mini|Mac Mini offered/.test(txt(m.root)), txt(m.root));
@@ -128,10 +155,78 @@ test("tawaran masuk: Terima/Tolak memanggil transfer_answer; asal tidak ditebak"
   one(m.root, /^Accept$/).click();
   one(m.root, /^Decline$/).click();
   await tick();
+  const accepting = one(m.root, /^Accepting…$/);
+  assert.equal(accepting.getAttribute("aria-busy"), "true");
+  assert.equal(accepting.getAttribute("aria-disabled"), "true");
+  assert.equal(one(m.root, /^Decline$/).getAttribute("aria-disabled"), "true");
+  m.panel.update(structuredClone(m.s));
+  accepting.click();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "transfer_answer").map((c) => c.args), [
-    { offer: RECV, accept: true }, { offer: RECV, accept: false },
+    { offer: RECV, accept: true },
   ]);
+  m.ipc.emit("tetituts://transfer", { offer: RECV, state: { type: "accepted" } });
+  assert.doesNotMatch(txt(m.root), /Accepting…|Decline/);
   assert.ok(/^[0-9a-f]{32}$/.test(RECV));
+  m.panel.unmount();
+});
+
+test("pending answers are independent, preserve focus, and ignore stale errors after a reply", async () => {
+  await withFocus(async () => {
+    const responses = [];
+    const m = await open(s => {
+      const item = { ...s.transfers[1], state: { type: "offered" } };
+      s.transfers = [item, { ...item, offer: OFFER }];
+    }, { transfer_answer: args => new Promise((resolve, reject) => responses.push({ args, reject })) });
+    const decline = fkEl(m, `t:${RECV}|decline`);
+    decline.focus();
+    decline.click();
+    decline.click();
+    assert.equal(m.doc.activeElement, fkEl(m, `t:${RECV}|decline`));
+    assert.equal(m.doc.activeElement.textContent, "Declining…");
+    fkEl(m, `t:${OFFER}|accept`).click();
+    assert.deepEqual(responses.map(x => x.args), [{ offer: RECV, accept: false }, { offer: OFFER, accept: true }]);
+    m.ipc.emit("tetituts://transfer", { offer: RECV, state: { type: "cancelled" } });
+    responses[0].reject(Error("old failure"));
+    responses[1].reject(Error("try later"));
+    await tick();
+    assert.doesNotMatch(txt(m.root), /old failure/);
+    assert.match(txt(m.root), /try later/);
+    const retry = fkEl(m, `t:${OFFER}|accept`);
+    assert.ok(!retry.hasAttribute("aria-disabled"));
+    retry.click();
+    assert.equal(responses.length, 3);
+    m.panel.unmount();
+    responses[2].reject(Error("late"));
+    await tick();
+    assert.equal(m.root.children.length, 0);
+  });
+});
+
+test("an unanswered command times out without guessing the outcome or unlocking a retry", async () => {
+  const m = await open(withTransfer({ type: "offered" }, { direction: "receive" }));
+  const realST = globalThis.setTimeout;
+  const timeouts = [];
+  try {
+    globalThis.setTimeout = (fn, ms, ...args) => {
+      if (ms > 0) { timeouts.push(fn); return { unref() {} }; }
+      return realST(fn, ms, ...args);
+    };
+    one(m.root, /^Decline$/).click();
+    await tick();
+    assert.equal(timeouts.length, 1);
+    timeouts[0]();
+    assert.match(txt(m.root), /No confirmation yet/);
+    one(m.root, /^Accept$/).click();
+    timeouts[0]();
+    assert.equal(one(m.root, /^Accepting…$/).getAttribute("aria-busy"), "true");
+    m.s.transfers[0].label = "new offer";
+    m.panel.update(m.s);
+    timeouts[1]();
+    assert.doesNotMatch(txt(m.root), /No confirmation yet|Accepting/);
+  } finally {
+    globalThis.setTimeout = realST;
+    m.panel.unmount();
+  }
 });
 
 test("tawaran baru mengabari panel lain sekali dan mendahului konflik serta kontrol kirim", async () => {
@@ -300,6 +395,82 @@ test("drop menampilkan nama berkas dan penerima, konfirmasi mengirim satu kali",
   assert.doesNotMatch(txt(m.root), /Offered 2 items/);
 });
 
+test("native file drag highlights only until leave/drop, previews replacement, and unregisters", async () => {
+  const ipc = await lib("ipc");
+  const toggles = [];
+  const m = await open(undefined, {}, {
+    on_file_drop: (drop, drag) => ipc.onFileDrop(drop, active => { toggles.push(active); drag(active); }),
+  });
+  const payload = { paths: ["/tmp/test.txt"] };
+  const review = m.root.querySelector("[data-send-review]");
+  ipc.emit("tauri://drag-enter", payload);
+  ipc.emit("tauri://drag-over", { position: { x: 12, y: 10 } });
+  assert.match(txt(m.root.querySelector("[data-dragging]")), /Release to review/);
+  assert.ok(review.hidden);
+  ipc.emit("tauri://drag-leave");
+  assert.equal(m.root.querySelector("[data-dragging]"), null);
+  ipc.emit("tauri://drag-over", {});
+  ipc.emit("tauri://drag-drop", payload);
+  assert.equal(m.root.querySelector("[data-dragging]"), null);
+  assert.match(txt(review), /test\.txt/);
+  ipc.emit("tauri://drag-enter", payload);
+  assert.match(txt(m.root.querySelector("[data-dragging]")), /Release to replace/);
+  ipc.emit("tauri://drag-drop", { paths: [] });
+  assert.equal(m.root.querySelector("[data-dragging]"), null);
+  assert.match(txt(review), /test\.txt/);
+  assert.equal(ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+  m.panel.unmount();
+  ipc.emit("tauri://drag-enter", payload);
+  assert.deepEqual(toggles, [true, false, true, false, true, false]);
+});
+
+test("remove a single matching name, keep the chosen peer and freeze the batch while sending", async () => {
+  await withFocus(async () => {
+    let sent, finish;
+    const m = await open(undefined, {
+      files_send: args => new Promise(resolve => { sent = args; finish = resolve; }),
+    });
+    const paths = ["/a/test.txt", "/b/test.txt", "C:\\test\\log.txt"];
+    await m.drops[0](paths);
+    fkEl(m, `z:${PC}|pick`).click();
+    const remove = () => m.root.querySelectorAll('[data-action="remove-file"]');
+    const first = remove()[0];
+    assert.match(first.getAttribute("aria-label"), /Remove \/a\/test\.txt.*1 of 3/);
+    assert.match(remove()[1].getAttribute("aria-label"), /Remove \/b\/test\.txt.*2 of 3/);
+    first.focus();
+    first.click();
+    first.click();
+    assert.equal(remove().length, 2);
+    assert.equal(m.doc.activeElement, remove()[0]);
+    assert.equal(m.root.querySelector("bdi").getAttribute("data-tooltip"), "/b/test.txt");
+    assert.equal(remove()[1].getAttribute("aria-label"), "Remove log.txt from selection, item 2 of 2");
+    fkEl(m, "send|confirm").click();
+    assert.deepEqual(sent, { peer: PC, paths: paths.slice(1) });
+    assert.equal(remove()[0].getAttribute("aria-disabled"), "true");
+    remove()[0].click();
+    assert.equal(remove().length, 2);
+    finish();
+    await tick();
+    assert.equal(remove().length, 0);
+    m.panel.unmount();
+  });
+});
+
+test("removing the final file returns focus to the picker and clears the recipient", async () => {
+  await withFocus(async () => {
+    const m = await open();
+    await m.drops[0](["/a/old"]);
+    fkEl(m, `z:${PC}|pick`).click();
+    fkEl(m, "send|remove|0").click();
+    assert.equal(m.doc.activeElement, fkEl(m, "send|pick"));
+    assert.ok(m.root.querySelector("[data-send-review]").hidden);
+    await m.drops[0](["/new"]);
+    fkEl(m, "send|confirm").click();
+    assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+    m.panel.unmount();
+  });
+});
+
 test("zona drop menolak bila izin file mati (pengendali)", async () => {
   const m = await open((s) => { s.peers[1].online = true; });
   one(m.root.querySelector(`[data-zone="${MAC}"]`), /^Select$/).click();
@@ -407,6 +578,22 @@ test("pemilih berkas, pembatalan pemilih, dan kegagalan kirim mempertahankan dra
   assert.deepEqual(sent, { peer: PC, paths: ["C:\\Dokumen\\tugas.txt"] });
   assert.match(txt(m.root), /Could not send files to Office PC.*Koneksi terputus/);
   assert.equal(review.hidden, false);
+});
+
+test("the picker describes review and warns that new files replace the draft", async () => {
+  const m = await open(s => { s.peers = []; s.roster = []; });
+  const picker = fkEl(m, "send|pick");
+  const hint = m.root.querySelector(`[id="${picker.getAttribute("aria-describedby")}"]`);
+  assert.match(hint.textContent, /Review before sending/);
+  assert.match(txt(m.root.querySelector("[data-zones]")), /Pair or connect/);
+  await m.drops[0](["/example/notes.txt"]);
+  assert.equal(picker.textContent, "Replace files…");
+  assert.match(hint.textContent, /replace this selection/);
+  assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
+  fkEl(m, "send|cancel").click();
+  assert.equal(picker.textContent, "Choose files…");
+  assert.match(hint.textContent, /Review before sending/);
+  m.panel.unmount();
 });
 
 test("pemilih yang selesai saat panel lain aktif menyimpan draf tanpa memindah halaman", async () => {
@@ -730,13 +917,12 @@ test("N-4c: klik batal ganda sebelum backend menjawab hanya mengirim satu transf
 });
 
 test("N-5: laju macet hilang lewat timer tanpa snapshot kedua", async () => {
-  const realNow = Date.now, realST = globalThis.setTimeout, realCT = globalThis.clearTimeout;
+  const realST = globalThis.setTimeout, realCT = globalThis.clearTimeout;
   let t = 1000;
-  Date.now = () => t;
   const timers = new Map();
   let id = 0;
   try {
-    const m = await open(withTransfer({ type: "running" }));
+    const m = await open(withTransfer({ type: "running" }), {}, { now: () => t });
     globalThis.setTimeout = (fn, ms) => { timers.set(++id, { fn, ms }); return id; };
     globalThis.clearTimeout = (i) => { timers.delete(i); };
     t = 2000;
@@ -751,10 +937,10 @@ test("N-5: laju macet hilang lewat timer tanpa snapshot kedua", async () => {
     t += ms;
     timers.clear();
     fn(); // hanya timer; tidak ada update
-    assert.ok(!/\/s/.test(card()), card());
+    assert.doesNotMatch(card(), /\/s|About .* left/);
     assert.equal(timers.size, 0, "tanpa laju tampil tidak ada timer lagi");
     m.panel.unmount();
-  } finally { Date.now = realNow; globalThis.setTimeout = realST; globalThis.clearTimeout = realCT; }
+  } finally { globalThis.setTimeout = realST; globalThis.clearTimeout = realCT; }
 });
 
 test("N-6: asal dibandingkan lewat device, bukan nama", async () => {
@@ -885,13 +1071,12 @@ test("R2-2d: their_perms.clip_write / online berubah -> aria-disabled tombol cli
 });
 
 test("R2-2f: unmount saat laju tampil -> timer dibersihkan, root tetap kosong", async () => {
-  const realNow = Date.now, realST = globalThis.setTimeout, realCT = globalThis.clearTimeout;
+  const realST = globalThis.setTimeout, realCT = globalThis.clearTimeout;
   let t = 1000;
-  Date.now = () => t;
   const timers = new Map();
   let id = 0;
   try {
-    const m = await open(withTransfer({ type: "running" }));
+    const m = await open(withTransfer({ type: "running" }), {}, { now: () => t });
     globalThis.setTimeout = (fn, ms) => { timers.set(++id, { fn, ms }); return id; };
     globalThis.clearTimeout = (i) => { timers.delete(i); };
     t = 2000;
@@ -905,7 +1090,7 @@ test("R2-2f: unmount saat laju tampil -> timer dibersihkan, root tetap kosong", 
     for (const { fn } of left) fn();
     assert.equal(left.length, 0, "timer tersisa setelah unmount");
     assert.equal(m.root.children.length, 0, "panel muncul lagi setelah unmount");
-  } finally { Date.now = realNow; globalThis.setTimeout = realST; globalThis.clearTimeout = realCT; }
+  } finally { globalThis.setTimeout = realST; globalThis.clearTimeout = realCT; }
 });
 
 test("R2-3: klik ganda 'Apply choices' sebelum backend menjawab hanya mengirim satu transfer_resolve", async () => {
@@ -1563,6 +1748,22 @@ test("idle clipboard identifies the local and remote fixes for both directions",
   assert.match(txt(row()), /Finish pairing/);
   fkEl(m, `c|send|${PC}`).click();
   assert.equal(m.ipc.calls().filter(c => c.cmd === "clipboard_send").length, 0);
+});
+
+test("clipboard navigation keeps its target while per-direction access changes", async () => {
+  const m = await open();
+  const title = m.root.querySelector("[data-clipboard-title]");
+  assert.equal(title.getAttribute("tabindex"), "-1");
+  assert.equal(m.root.querySelector("[data-clipboard]").getAttribute("aria-labelledby"), title.getAttribute("id"));
+  const allowed = () => m.root.querySelector(`[data-clip-peer="${PC}"]`).querySelectorAll("[data-allowed]").map(el => el.textContent);
+  assert.deepEqual(allowed(), ["Send · Allowed", "Receive · Allowed"]);
+  m.s.peers[0].my_perms.clip_read = false;
+  m.panel.update(m.s);
+  assert.deepEqual(allowed(), ["Receive · Allowed"]);
+  m.s.peers = [];
+  m.panel.update(m.s);
+  assert.equal(m.root.querySelector("[data-clipboard-title]"), title);
+  m.panel.unmount();
 });
 
 test("Home and Sharing share one pause action and wait for an actual clipboard state", async () => {

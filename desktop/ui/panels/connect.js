@@ -209,7 +209,7 @@ export function lanDiscovery(ctx) {
   return ctx.lanDiscovery ??= new EventTarget();
 }
 
-export function localAddressList(doc, notify) {
+export function localAddressList(doc, notify, toast = notify) {
   const root = doc.createElement("div");
   root.setAttribute("class", "local-addresses");
   const title = doc.createElement("strong");
@@ -245,14 +245,14 @@ export function localAddressList(doc, notify) {
           input.select();
           try {
             if (doc.execCommand?.("copy")) {
-              notify?.("This computer’s address was copied.");
+              toast?.("This computer’s address was copied.");
               return;
             }
           } catch { /* WebView membatasi akses papan klip; alamat tetap terpilih. */ }
           notify?.("Address selected. Use the Copy shortcut to copy it.");
           return;
         }
-        notify?.("This computer’s address was copied.");
+        toast?.("This computer’s address was copied.");
       });
       row.append(input, copy);
       root.append(row);
@@ -322,16 +322,16 @@ export function mount(root, ctx) {
   errorEl.hidden = true;
   statusEl.hidden = true;
 
-  function section(name, title) {
-    const s = h("section", { "data-section": name });
+  function section(name, title, icon) {
+    const s = h("section", { class: "panel-group", "data-section": name });
     const support = h("p", { "data-role": "support" });
     support.hidden = true;
-    s.append(h("h3", { tabindex: "-1" }, title), support);
+    s.append(h("h3", { class: "group-title", "data-icon": icon, tabindex: "-1" }, title), support);
     return { s, support };
   }
-  const lan = section("lan", "Computers on this network");
+  const lan = section("lan", "Computers on this network", "network");
   const discovery = lanDiscovery(ctx);
-  const addresses = localAddressList(doc, ctx.notify);
+  const addresses = localAddressList(doc, ctx.notify, ctx.toast);
   const lanError = h("p", { "data-role": "lan-error", role: "alert" });
   lanError.hidden = true;
   const lanRetry = button("lan-retry", "Try again", () => startLan());
@@ -347,13 +347,13 @@ export function mount(root, ctx) {
   lan.s.append(lanErrBox, lanEmpty, lanManual, lanList);
 
   // Peer terpasang yang sedang luring: sambungkan lagi tanpa memasangkan ulang.
-  const paired = h("section", { "data-section": "paired" });
+  const paired = h("section", { class: "panel-group", "data-section": "paired" });
   const pairedList = h("ul", { "data-role": "paired-list" });
-  paired.append(h("h3", { tabindex: "-1" }, "Paired computers"), pairedList);
+  paired.append(h("h3", { class: "group-title", "data-icon": "devices", tabindex: "-1" }, "Paired computers"), pairedList);
   paired.hidden = true;
 
   // Komputer ini: tanpa label dukungan, tidak ikut logika label bersama.
-  const me = h("section", { "data-section": "me" });
+  const me = h("section", { class: "panel-group", "data-section": "me" });
   const meName = h("p", { "data-role": "me-name" });
   const meHint = h("p", { "data-role": "pairing-hint" }, "To add this computer from another one, select Allow pairing here first.");
   const meOpen = h("p", { "data-role": "pairing-open", role: "status" });
@@ -363,10 +363,10 @@ export function mount(root, ctx) {
   const settingsBtn = button("settings", "Open Settings", () => ctx.show("settings"));
   const meActions = h("div", { class: "connect-actions" });
   meActions.append(allowBtn, stopBtn, settingsBtn);
-  me.append(h("h3", {}, "This computer"), meName, meHint, meOpen, meOff, meActions, addresses.root);
+  me.append(h("h3", { class: "group-title", "data-icon": "computer" }, "This computer"), meName, meHint, meOpen, meOff, meActions, addresses.root);
 
   // Alamat manual: tanpa <h3>; <summary> menjadi judulnya.
-  const manual = { s: h("section", { "data-section": "manual" }), support: h("p", { "data-role": "support" }) };
+  const manual = { s: h("section", { class: "panel-group", "data-section": "manual" }), support: h("p", { "data-role": "support" }) };
   manual.support.hidden = true;
   const manualBox = h("details");
   const showManual = () => manualBox.setAttribute("open", "");
@@ -390,7 +390,7 @@ export function mount(root, ctx) {
   manualBox.append(h("summary", {}, "Not listed? Connect by address"), fields, hostHint, actions);
   manual.s.append(manual.support, manualBox);
 
-  const ts = section("tailscale", "Tailscale");
+  const ts = section("tailscale", "Tailscale", "network");
   const tsStatus = h("p", { "data-role": "ts-status" });
   const tsDetail = h("p", { "data-role": "ts-detail" });
   const tsDetails = h("details");
@@ -408,7 +408,7 @@ export function mount(root, ctx) {
     tsList,
   );
 
-  const ble = section("ble", "Bluetooth");
+  const ble = section("ble", "Bluetooth", "broadcast");
   const bleStatus = h("p", { "data-role": "ble-status", role: "status", "aria-live": "polite" });
   const bleError = h("p", { "data-role": "ble-error", role: "alert" });
   const bleList = h("ul", { "data-role": "ble-list" });
@@ -421,7 +421,7 @@ export function mount(root, ctx) {
   );
   ble.s.hidden = true;
 
-  const diagEl = h("div", { "data-role": "diagnosis", "aria-live": "polite" });
+  const diagEl = h("div", { class: "panel-group", "data-role": "diagnosis", "aria-live": "polite" });
   diagEl.hidden = true;
 
   const head = h("div", { class: "connect-head" });

@@ -78,6 +78,122 @@ test("Selecting a monitor never routes input. Only confirmed state moves the rin
   assert.equal(screen.getAttribute("data-receiving"), "false");
 });
 
+test("Pointer and keyboard previews link every display to its computer without selecting or routing", async t => {
+  const { peer, s, home, select, calls } = await boot(t);
+  const pc = select(peer.id);
+  const screens = home.querySelectorAll(`[data-station="${peer.id}"]`);
+  const local = select(s.me.id);
+  const previewed = el => el.hasAttribute("data-preview");
+  assert.equal(screens.length, 2);
+  screens[1].dispatch("pointerenter", { pointerType: "mouse" });
+  assert.ok(previewed(pc) && screens.every(previewed));
+  assert.ok(!previewed(local));
+  screens[1].dispatch("pointerleave");
+  assert.equal(home.querySelector("[data-preview]"), null);
+  pc.dispatch("pointerenter");
+  assert.ok(screens.every(previewed));
+  pc.dispatch("pointercancel");
+  assert.equal(home.querySelector("[data-preview]"), null);
+  pc.dispatch("pointerenter", { pointerType: "touch" });
+  assert.equal(home.querySelector("[data-preview]"), null);
+  pc.dispatch("focus");
+  assert.ok(screens.every(previewed));
+  local.dispatch("pointerenter");
+  assert.ok(previewed(local) && !previewed(pc));
+  local.dispatch("pointerleave");
+  assert.ok(screens.every(previewed));
+  pc.dispatch("blur");
+  assert.equal(home.querySelector("[data-preview]"), null);
+  assert.equal(local.getAttribute("data-receiving"), "true");
+  assert.equal(pc.getAttribute("aria-expanded"), "false");
+  assert.equal(calls("focus_set").length, 0);
+});
+
+test("Keyboard navigation previews devices. Plain Escape closes only the active details and restores focus", async t => {
+  const { peer, s, doc, home, select, button, calls, emit } = await boot(t);
+  const work = home.querySelector('[class="home-work"]');
+  const details = home.querySelector('[id="home-details"]');
+  const keys = home.querySelectorAll("[data-select]");
+  const visits = [];
+  for (const key of keys) key.focus = () => { visits.push(key); doc.activeElement = key; };
+  function press(target, key, extra = {}) {
+    let handled = false;
+    const event = { target, key, preventDefault() { handled = true; }, ...extra };
+    target.dispatch("keydown", event);
+    if (!handled) work.dispatch("keydown", event);
+    return handled;
+  }
+  const local = select(s.me.id), pc = select(peer.id);
+  assert.ok(press(local, "ArrowRight"));
+  assert.equal(doc.activeElement, pc);
+  assert.ok(press(pc, "End"));
+  assert.equal(doc.activeElement, keys.at(-1));
+  assert.ok(press(keys.at(-1), "Home"));
+  assert.equal(doc.activeElement, local);
+  assert.ok(press(local, "ArrowUp"));
+  assert.equal(doc.activeElement, keys.at(-1));
+  assert.ok(details.hidden);
+  pc.click();
+  assert.equal(pc.getAttribute("aria-controls"), details.getAttribute("id"));
+  assert.equal(pc.getAttribute("aria-expanded"), "true");
+  const action = button("device-details");
+  for (const options of [{ ctrlKey: true, altKey: true, shiftKey: true }, { isComposing: true }, { defaultPrevented: true }]) {
+    assert.equal(press(action, "Escape", options), false);
+  }
+  assert.equal(press(button("choose-files"), "Escape"), false);
+  assert.ok(!details.hidden);
+  visits.length = 0;
+  doc.activeElement = action;
+  assert.equal(press(action, "Escape"), true);
+  assert.ok(details.hidden);
+  assert.equal(visits.length, 1);
+  assert.equal(doc.activeElement, pc);
+  assert.equal(press(pc, "Escape"), false);
+  assert.equal(pc.getAttribute("aria-expanded"), "false");
+  assert.equal(calls("focus_set").length, 0);
+  emit({ layout: { ...s.layout, routes: [] } });
+  assert.notEqual(pc, select(peer.id));
+  assert.equal(press(pc, "ArrowRight"), false);
+  const rebuilt = select(peer.id);
+  emit({ peers: [] });
+  assert.equal(press(rebuilt, "ArrowRight"), false);
+});
+
+test("Connection labels follow live transport, ignore stale routes and preserve selection", async t => {
+  const { peer, s, emit, home, select, button } = await boot(t);
+  const pc = select(peer.id);
+  const screen = home.querySelector(`[data-station="${peer.id}"]`);
+  const status = pc.querySelector("span");
+  pc.click();
+  assert.equal(status.textContent, "Connected · LAN");
+  const update = changes => emit({ peers: [{ ...peer, ...changes }, s.peers[1]] });
+  update({ online: false });
+  assert.equal(status.textContent, "Offline");
+  assert.equal(screen.getAttribute("data-live"), "false");
+  assert.ok(button("control-peer").hidden);
+  update({ online: false, connecting: true });
+  assert.equal(status.textContent, "Connecting…");
+  update({ pending_pair: true });
+  assert.equal(status.textContent, "Pairing…");
+  update({ route: { kind: "tailscale" } });
+  assert.equal(status.textContent, "Connected · Tailscale");
+  assert.equal(screen.getAttribute("data-live"), "true");
+  assert.equal(pc.getAttribute("aria-expanded"), "true");
+  assert.equal(pc, select(peer.id));
+  update({ route: null });
+  assert.equal(status.textContent, "Connected");
+});
+
+test("Losing the last paired device while inspecting brings focus to Add device", async t => {
+  const { doc, peer, emit, select, button } = await boot(t);
+  select(peer.id).click();
+  const add = button("add-first");
+  add.focus = () => { doc.activeElement = add; };
+  doc.activeElement = button("device-details");
+  emit({ peers: [] });
+  assert.equal(doc.activeElement, add);
+});
+
 test("Incoming, shared and Broadcast sessions never offer a conflicting direct switch", async t => {
   const { shell, peer, s, emit, select, el, button, calls } = await boot(t);
   shell.ctx.os = "macos";
@@ -202,6 +318,60 @@ test("Home shows sharing scope and never invents receipt or silently sends files
   button("choose-files").click();
   assert.ok(!el('[data-panel="transfer"]').hidden);
   assert.equal(calls("files_send").length, 0);
+});
+
+test("Clipboard sync distinguishes its switch from send and receive access", async t => {
+  const { peer, s, el, doc, button, emit, calls } = await boot(t);
+  const clip = button("toggle-clipboard");
+  const status = el("[data-clip-switch-state]");
+  const scope = el("[data-home-clipboard]");
+  const review = button("review-clipboard");
+  assert.equal(clip.getAttribute("aria-describedby"), scope.getAttribute("id"));
+  assert.ok(review.hidden);
+  const recipient = { ...peer, my_perms: { ...peer.my_perms, clip_read: false } };
+  emit({ peers: [recipient] });
+  assert.equal(status.textContent, "On");
+  assert.equal(clip.getAttribute("aria-checked"), "true");
+  assert.match(scope.textContent, /receive-only/);
+  assert.ok(!review.hidden);
+  recipient.my_perms.clip_write = false;
+  emit({ peers: [recipient] });
+  assert.equal(scope.textContent, "No text recipients.");
+
+  const title = el("[data-clipboard-title]");
+  const transfer = el('[data-panel="transfer"]');
+  assert.ok(transfer.contains(title));
+  title.focus = () => { doc.activeElement = title; };
+  let position;
+  title.scrollIntoView = options => { position = options.block; };
+  doc.activeElement = review;
+  review.click();
+  assert.equal(transfer.hidden, false);
+  assert.equal(doc.activeElement, title);
+  assert.equal(position, "start");
+  el("[data-back]").click();
+  assert.ok(!el('[data-panel="home"]').hidden);
+  assert.equal(calls("clipboard_pause").length, 0);
+  assert.equal(calls("clipboard_send").length, 0);
+
+  doc.activeElement = review;
+  clip.focus = () => { doc.activeElement = clip; };
+  emit({ peers: [peer] });
+  assert.equal(doc.activeElement, clip);
+  assert.ok(review.hidden);
+  assert.match(scope.textContent, /Office PC/);
+  emit({ peers: [recipient], clipboard: { ...s.clipboard, paused: true } });
+  assert.equal(status.textContent, "Paused");
+  assert.equal(clip.getAttribute("aria-checked"), "false");
+  assert.ok(review.hidden);
+  for (const changes of [{ online: false }, { pending_pair: true }, { caps: ["clip_files"] }]) {
+    emit({ peers: [{ ...recipient, ...changes }] });
+    assert.ok(review.hidden);
+    assert.doesNotMatch(scope.textContent, /No text recipients|receive-only/);
+  }
+  emit({ clipboard: null });
+  assert.equal(status.textContent, "");
+  assert.ok(clip.disabled && review.hidden);
 });
 
 test("A shortcut conflict survives unrelated state updates and a status recheck respects newer events", async t => {

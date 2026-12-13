@@ -44,7 +44,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const discovery = lanDiscovery(ctx);
-  const addresses = localAddressList(doc, ctx.notify);
+  const addresses = localAddressList(doc, ctx.notify, ctx.toast);
   let state = null;
   let dead = false;
   let timer = null;
@@ -103,12 +103,12 @@ export function mount(root, ctx) {
     } else showAddDevice()?.focus?.();
   }, { "aria-controls": "dev-add" });
   head.append(heading, addDevice);
-  const peersEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
-  const candEl = el("section", { class: "dev-section", id: "dev-nearby", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
+  const peersEl = el("section", { class: "dev-section panel-group", "aria-labelledby": "dev-h-peers", "data-section": "peers" });
+  const candEl = el("section", { class: "dev-section panel-group", id: "dev-nearby", "aria-labelledby": "dev-h-cand", "data-section": "candidates" });
   const add = el("div", { class: "dev-add", id: "dev-add" });
   const next = el("div", { class: "dev-next", "data-section": "after-pairing" });
   next.hidden = true;
-  const winEl = el("section", { class: "dev-section", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
+  const winEl = el("section", { class: "dev-section panel-group", "aria-labelledby": "dev-h-win", "data-section": "pairing-window" });
   const winControls = el("div", { class: "dev-window-actions" });
   const localDetails = el("details", { class: "dev-details" });
   const localSummary = el("summary", { "data-field": "local-code" });
@@ -289,8 +289,8 @@ export function mount(root, ctx) {
       pendingOpts.set(p.id, v);
       change("peer_set_options", { peer: p.id, ...v }, "Options updated.", drop(pendingOpts, p.id, v));
     };
-    os.append(check("Connect automatically", o.auto_connect, sendOpt, { "data-option": "auto_connect" }));
-    os.append(check("Swap Ctrl and Cmd", o.swap_ctrl_cmd, sendOpt, { "data-option": "swap_ctrl_cmd" }));
+    os.append(check("Connect automatically", o.auto_connect, sendOpt, { "data-option": "auto_connect", class: "ui-switch", role: "switch" }));
+    os.append(check("Swap Ctrl and Cmd", o.swap_ctrl_cmd, sendOpt, { "data-option": "swap_ctrl_cmd", class: "ui-switch", role: "switch" }));
     details.append(os, manage);
     row.append(details);
     for (const action of row.querySelectorAll("[data-action]")) {
@@ -390,7 +390,7 @@ export function mount(root, ctx) {
   function renderWindow() {
     const pv = state?.pairing;
     const info = el("div");
-    info.append(el("h3", { id: "dev-h-win" }, "Incoming pairing"));
+    info.append(el("h3", { id: "dev-h-win", class: "group-title", "data-icon": "computer" }, "Incoming pairing"));
     const kids = [info];
     if (winOpen()) {
       info.append(el("p", { "data-field": "countdown" }, countdownText()));
@@ -405,7 +405,7 @@ export function mount(root, ctx) {
       if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
       if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
       kids.push(btn("pairing-open", "Allow pairing on this computer", () => run("pairing_open", undefined, "Accepting pairing requests."),
-        listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", title: "Turn on “Accept incoming connections” in Settings" }));
+        listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", "data-tooltip": "Turn on “Accept incoming connections” in Settings" }));
     }
     addresses.update(state?.me);
     const id = state?.me?.id;
@@ -846,7 +846,7 @@ export function mount(root, ctx) {
     if (nextCandSig !== candSig) {
       candSig = nextCandSig;
       const nearby = el("div", { class: "dev-list-heading" });
-      nearby.append(el("h3", { id: "dev-h-cand", tabindex: "-1" }, "Nearby devices"),
+      nearby.append(el("h3", { id: "dev-h-cand", class: "group-title", "data-icon": "devices", tabindex: "-1" }, "Nearby devices"),
         btn("connect-address", "Connect by address", () => ctx.show("connect", { manual: true })));
       const cl = el("ul", { class: "dev-list" });
       cl.append(...cands.map(candRow));

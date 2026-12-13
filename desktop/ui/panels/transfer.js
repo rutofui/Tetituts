@@ -36,6 +36,8 @@ const WHY = {
 const whyText = (w) => (typeof w === "string" && Object.hasOwn(WHY, w) ? WHY[w] : "unknown reason");
 
 const STALL_MS = 3000; // tanpa kemajuan selama ini: laju tidak ditampilkan
+const SAMPLE_MS = 500; // average multiple engine ticks, not bursts of duplicate IPC events
+const ANSWER_HOLD_MS = 8000;
 const TERMINAL = new Set(["done", "failed", "cancelled"]);
 const RESOLVE_HOLD_MS = 5000; // batas kunci pilihan konflik bila engine tidak mengubah apa pun
 const needsAnswer = (t) => t.direction === "receive" && t.state?.type === "offered";
@@ -48,6 +50,15 @@ function fmtBytes(n) {
   let v = n;
   while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
   return `${i === 0 ? v : v.toFixed(1)} ${u[i]}`;
+}
+
+function remainingTime(seconds) {
+  const secs = Math.ceil(seconds);
+  if (secs < 60) return `${secs}s`;
+  if (secs < 3600) return `${Math.floor(secs / 60)}m${secs % 60 ? ` ${secs % 60}s` : ""}`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes >= 24 * 60) return `${Math.ceil(minutes / 1440)}d`;
+  return `${Math.floor(minutes / 60)}h${minutes % 60 ? ` ${minutes % 60}m` : ""}`;
 }
 
 function errText(e) {
@@ -70,8 +81,10 @@ export function mount(root, ctx) {
   let files = [];
   let sending = false;
   let picking = false;
+  let dragging = false;
   let dropMsg = "";
   const rates = new Map(); // offer -> { done, t, rate }
+  const answers = new Map(); // offer -> pending answer or retry message, scoped to that offer
   const cancelling = new Set(); // offer yang permintaan batalnya sudah dikirim
   // offer -> tanda tangan konflik saat transfer_resolve dikirim. Balasan IPC hanya berarti
   // perintah diterima; hasilnya tiba lewat snapshot/event. Kunci dilepas saat konflik itu
@@ -99,7 +112,7 @@ export function mount(root, ctx) {
   // dipancarkan ulang (mis. saat izin OS berubah) masih memuat catatan lama dan tidak melepasnya.
   const reusedIds = new Map();
   const cards = new Map(); // offer -> { li, sig, prog, line }: kartu dipakai ulang selama tanda tangannya sama
-  const sigs = { zones: null, clip: null };
+  const sigs = { zones: null, clip: null, files: null, sending: false };
   let stallTimer = null;
   let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang panel/timer lagi
   let clipMsg = "";
@@ -133,9 +146,10 @@ export function mount(root, ctx) {
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
-  const zoneBox = h("div", {});
+  const title = (id, icon, label, attrs) => text("h3", { id, class: "group-title", "data-icon": icon, ...attrs }, label);
+  const zoneBox = h("div", { role: "group", "aria-labelledby": "tr-recipient" });
   const heading = text("h2", {}, "Sharing");
-  const dropHint = text("p", { class: "drop-hint" }, "Select a device and choose or drop files here. Review the recipient before sending.");
+  const dropHint = text("span", { id: "tr-drop-hint" }, "");
   const dropLive = text("p", { "aria-live": "polite", "data-drop-msg": "" }, "");
   const fileNames = h("ul", { class: "send-files", "aria-label": "Files to send" });
   const send = btn("Send files", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
@@ -150,20 +164,22 @@ export function mount(root, ctx) {
   const reviewTitle = text("h4", { id: "tr-tinjau-judul" }, "");
   const review = h("div", { "data-send-review": "", "data-fk": "send|review", tabindex: "-1", "aria-labelledby": "tr-tinjau-judul", role: "group" },
     reviewTitle, fileNames, send, cancel);
-  const pick = btn("Choose files…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick" });
-  const secZones = h("section", { "aria-labelledby": "tr-zona-judul", "data-zones": "" },
-    text("h3", { id: "tr-zona-judul" }, "Send files"),
-    dropHint, zoneBox, pick, review, dropLive);
+  const pick = btn("Choose files…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick", "aria-describedby": "tr-drop-hint" });
+  const dropTitle = text("strong", {}, "Drop files here");
+  const dropArea = h("div", { class: "file-drop" }, h("div", {}, dropTitle, dropHint), pick);
+  const secZones = h("section", { class: "panel-group", "aria-labelledby": "tr-zona-judul", "data-zones": "" },
+    title("tr-zona-judul", "files", "Send files"), dropArea,
+    text("h4", { id: "tr-recipient" }, "Recipient"), zoneBox, review, dropLive);
   const listBox = h("div", {});
-  const listHeading = text("h3", { id: "tr-daftar-judul", tabindex: "-1" }, "Transfers");
+  const listHeading = title("tr-daftar-judul", "history", "Transfers", { tabindex: "-1" });
   const clearDone = btn("Clear history", () => {
     hide((state?.transfers ?? []).filter((t) => TERMINAL.has(t.state?.type) && !dismissed.has(t.offer)).map((t) => t.offer));
   }, { "data-fk": "t|clear" });
   const announce = text("p", { "aria-live": "polite", "data-announce": "" }, "");
   const actionList = h("ul", {});
-  const secActions = h("section", { "aria-labelledby": "tr-action-title", "data-transfers": "pending" },
-    text("h3", { id: "tr-action-title" }, "Needs your attention"), actionList);
-  const secTransfers = h("section", { "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
+  const secActions = h("section", { class: "panel-group", "aria-labelledby": "tr-action-title", "data-transfers": "pending" },
+    title("tr-action-title", "files", "Needs your attention"), actionList);
+  const secTransfers = h("section", { class: "panel-group", "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
     h("div", { class: "transfer-head" }, listHeading, clearDone), listBox, announce);
   const clipScope = text("p", { "data-clip-scope": "" }, "");
   const clipStatus = text("p", { "aria-live": "polite", "data-clip-status": "" }, "");
@@ -171,20 +187,35 @@ export function mount(root, ctx) {
   const clipBox = h("div", {});
   const pause = btn("Pause sharing", toggleClipboard, { "data-fk": "c|pause" });
   const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
-  const clipAuto = text("p", { class: "clip-auto" }, "New text may be shared automatically with multiple devices, wherever your pointer is.");
+  const clipAuto = text("p", { class: "clip-auto" }, "New text may sync automatically to multiple devices, wherever your pointer is.");
   const clipHelp = h("details", { class: "clip-help" },
     text("summary", {}, "How sharing works"),
     text("p", {}, "“Send to” requests a single transfer. It cannot recall earlier copies."),
     text("p", {}, "Text already on the clipboard at launch or copied while paused requires an explicit send. Files need separate file permissions and may follow the controlled device."));
-  const secClip = h("section", { "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
-    h("div", { class: "transfer-head" }, text("h3", { id: "tr-clip-judul" }, "Clipboard"), pause),
-    clipScope, clipStatus, clipRoute, clipLive, clipAuto, clipHelp, clipBox);
+  const secClip = h("section", { class: "panel-group", "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
+    h("div", { class: "transfer-head" }, title("tr-clip-judul", "clipboard", "Clipboard", { tabindex: "-1", "data-clipboard-title": "" }), pause),
+    h("div", { class: "clip-summary" }, clipStatus, clipRoute, clipScope, clipLive, clipAuto),
+    clipHelp, clipBox);
   const grid = h("div", { class: "transfer-grid" }, secActions, secZones, secClip, secTransfers);
 
   const nameOf = (id, origin) => deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`, [origin]);
   const routeName = (p, other) => p?.name && deviceLabel(state, p.device, p.name, [p, other]);
 
   // ---------------------------------------------------------------- data
+  function sampleRate(t, now) {
+    const prev = rates.get(t.offer);
+    if (t.state?.type !== "running" || !Number.isFinite(t.done) || t.done < 0 || (t.total > 0 && t.done >= t.total)) {
+      rates.delete(t.offer);
+    } else if (!prev || t.done < prev.done || now - prev.t > STALL_MS) {
+      rates.set(t.offer, { done: t.done, t: now, rate: null });
+    } else if (t.done > prev.done && now - prev.t >= SAMPLE_MS) {
+      const sample = 1000 * (t.done - prev.done) / (now - prev.t);
+      prev.rate = prev.rate === null ? sample : .6 * prev.rate + .4 * sample;
+      prev.done = t.done;
+      prev.t = now;
+    }
+  }
+
   function ingest(next) {
     state = next;
     if (pausing && state?.clipboard?.paused === pausing.on) {
@@ -192,18 +223,13 @@ export function mount(root, ctx) {
       pausing = null;
       ctx.refreshClipboard?.();
     }
-    const now = Date.now();
+    const now = mono();
     const live = new Set();
     for (const t of state?.transfers ?? []) {
       live.add(t.offer);
-      const prev = rates.get(t.offer);
-      if (!prev) rates.set(t.offer, { done: t.done, t: now, rate: null });
-      else if (t.done !== prev.done) {
-        const dt = (now - prev.t) / 1000;
-        prev.rate = dt > 0 && t.done > prev.done ? (t.done - prev.done) / dt : null;
-        prev.done = t.done;
-        prev.t = now;
-      }
+      sampleRate(t, now);
+      const answer = answers.get(t.offer);
+      if (answer && (!needsAnswer(t) || answer.sig !== endSig(t))) clearAnswer(t.offer);
       if (t.state?.type !== "conflict") { choices.delete(t.offer); drafts.delete(t.offer); }
       if (!needsAction(t) || answerAt.get(t.offer)?.phase !== t.state.type) answerAt.delete(t.offer);
       // ID tawaran bisa dipakai ulang setelah catatan berakhir kedaluwarsa: tawaran aktif baru
@@ -215,6 +241,7 @@ export function mount(root, ctx) {
     }
     for (const m of [rates, choices, drafts, notes, seenStatus, cards, answerAt]) for (const k of [...m.keys()]) if (!live.has(k)) m.delete(k);
     for (const k of [...dismissed.keys()]) if (!live.has(k)) dismissed.delete(k);
+    for (const k of answers.keys()) if (!live.has(k)) clearAnswer(k);
     for (const [k, held] of [...resolving]) if (!live.has(k)) { clearTimeout(held.timer); resolving.delete(k); }
     for (const k of [...latestResolve.keys()]) if (!live.has(k)) latestResolve.delete(k);
     for (const k of [...cancelling]) if (!live.has(k)) cancelling.delete(k);
@@ -278,7 +305,7 @@ export function mount(root, ctx) {
       let why = null;
       if (p.pending_pair) why = "finish pairing first";
       else if (!p.online) why = "device disconnected";
-      else if (fix) why = `In Workspace → Devices, allow this computer to send files to ${name}.`;
+      else if (fix) why = `Please allow this computer to send files to ${name}.`;
       else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
         why = "this device is not accepting files";
       }
@@ -302,12 +329,46 @@ export function mount(root, ctx) {
     render();
   }
 
+  function showDrag(active) {
+    dragging = active;
+    const ready = dragging && !sending;
+    if (ready) dropArea.setAttribute("data-dragging", "");
+    else dropArea.removeAttribute("data-dragging");
+    const instruction = files.length ? "Release to replace" : "Release to review";
+    setText(dropTitle, ready ? instruction : "Drop files here");
+  }
+
+  function drawFiles() {
+    // Stale controls (including a second click) cannot remove a file from another batch.
+    if (sigs.files === files && sigs.sending === sending) return;
+    sigs.files = files;
+    sigs.sending = sending;
+    const batch = files;
+    const names = batch.map(path => path.replace(/^.*[\\/]/, "") || path);
+    const counts = new Map();
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    fileNames.replaceChildren(...batch.map((path, index) => {
+      const name = names[index];
+      const display = counts.get(name) > 1 ? path : name;
+      const remove = btn("×", () => {
+        if (dead || sending || files !== batch) return;
+        files = batch.filter((_, i) => i !== index);
+        if (!files.length) selected = null;
+        dropMsg = files.length ? `Removed ${name} from the selection. ${files.length} remaining.` : "Selection cleared.";
+        render();
+        const next = fileNames.children[Math.min(index, files.length - 1)]?.querySelector("button");
+        (next ?? pick).focus?.();
+      }, { "data-fk": `send|remove|${index}`, "data-action": "remove-file", "data-tooltip": "Remove from selection",
+        "aria-label": `Remove ${display} from selection, item ${index + 1} of ${batch.length}`, "aria-disabled": sending ? "true" : null });
+      return h("li", {}, text("bdi", { "data-tooltip": display === path ? null : path }, display), remove);
+    }));
+  }
+
   function stage(paths, navigate) {
     if (dead || !Array.isArray(paths) || !paths.length) return;
     if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
     if (files.length || (navigate && root.hidden)) selected = null;
     files = [...paths];
-    fileNames.replaceChildren(...files.map((path) => text("li", { title: path }, path.replace(/^.*[\\/]/, "") || path)));
     const z = zones().find((x) => x.id === selected);
     dropMsg = z && !z.why ? "" : "Select a target device to continue.";
     if (navigate && root.hidden) ctx.show?.("transfer");
@@ -325,6 +386,7 @@ export function mount(root, ctx) {
     if (dead || picking || sending) return;
     picking = true;
     pick.setAttribute("aria-disabled", "true");
+    pick.setAttribute("aria-busy", "true");
     const previous = files;
     try {
       const paths = await ctx.ipc.invoke("pick_send_files");
@@ -333,6 +395,7 @@ export function mount(root, ctx) {
       if (!dead) say(`Could not choose files. ${errText(e)}`);
     } finally {
       picking = false;
+      pick.removeAttribute("aria-busy");
       render();
     }
   }
@@ -365,10 +428,16 @@ export function mount(root, ctx) {
   function drawZones() {
     const zs = zones();
     const z = zs.find((x) => x.id === selected);
+    drawFiles();
+    showDrag(dragging);
     review.hidden = !files.length;
+    setText(pick, files.length ? "Replace files…" : "Choose files…");
+    setText(dropHint, files.length ? "New files replace this selection." : "Review before sending.");
     const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via controller" : ""}` : " selected";
     setText(reviewTitle, `${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
     setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
+    if (sending) send.setAttribute("aria-busy", "true");
+    else send.removeAttribute("aria-busy");
     for (const [button, off] of [[pick, picking || sending], [send, sending || !z || !!z.why], [cancel, sending]]) {
       if (off) button.setAttribute("aria-disabled", "true");
       else button.removeAttribute("aria-disabled");
@@ -378,7 +447,6 @@ export function mount(root, ctx) {
     if (sig === sigs.zones) return;
     sigs.zones = sig;
     const kids = [];
-    dropHint.hidden = !zs.length;
     if (!zs.length) kids.push(text("p", {}, "Pair or connect a device to send files."),
       btn("Open Devices", () => ctx.show?.("devices"), { "data-fk": "z|devices" }));
     for (const z of zs) {
@@ -405,6 +473,35 @@ export function mount(root, ctx) {
   }
 
   // ---------------------------------------------------------------- daftar transfer
+  function clearAnswer(offer) {
+    clearTimeout(answers.get(offer)?.timer);
+    answers.delete(offer);
+  }
+
+  async function answerOffer(t, li, action) {
+    const { offer } = t;
+    if (dead || cards.get(offer)?.li !== li || answers.get(offer)?.action) return;
+    const request = { action, sig: endSig(t) };
+    const retry = (error) => {
+      if (dead || answers.get(offer) !== request) return;
+      clearAnswer(offer);
+      answers.set(offer, { error, sig: request.sig });
+      render();
+      shout(announce, `${t.label}. ${error}`);
+    };
+    answers.set(offer, request);
+    // The IPC acknowledgement is not a state change. Wait for this offer's event
+    // or snapshot, and never infer acceptance from a successful command alone.
+    request.timer = setTimeout(() => retry("No confirmation yet. Check the transfer before trying again."), ANSWER_HOLD_MS);
+    request.timer?.unref?.();
+    render();
+    try {
+      await ctx.ipc.invoke("transfer_answer", { offer, accept: action === "accept" });
+    } catch (e) {
+      retry(`Failed: ${errText(e)} Try again.`);
+    }
+  }
+
   // Kembalikan true bila engine menerima perintah. `isCurrent` (opsional): jawaban untuk
   // permintaan yang sudah digantikan tidak boleh menimpa pesan permintaan yang lebih baru.
   async function call(offer, cmd, args, okMsg, isCurrent) {
@@ -486,7 +583,7 @@ export function mount(root, ctx) {
       row.appendChild(btn("Rename", doRename, lock({ "data-fk": fk("rename", entry), ...on("rename") })));
       row.appendChild(btn("Skip", () => pick({ type: "skip" }), lock({ "data-fk": fk("skip", entry), ...on("skip") })));
       row.appendChild(btn("Retry save", () => pick({ type: "retry" }), lock({
-        "data-fk": fk("retry", entry), ...on("retry"), title: "Try saving with the same name after moving the existing file",
+        "data-fk": fk("retry", entry), ...on("retry"), "data-tooltip": "Try saving with the same name after moving the existing file",
       })));
       const summary = text("span", { "data-choice": "", "aria-live": "polite" }, c
         ? `Choice: ${c.type === "rename" ? `rename to ${c.name}` : c.type === "skip" ? "skip" : "retry with the same name"}`
@@ -576,15 +673,19 @@ export function mount(root, ctx) {
     const dir = t.direction === "receive"
       ? (direct ? `Receiving from ${via}` : `Receiving via ${via}${from}`)
       : `Sending via ${via}`;
-    li.appendChild(text("strong", {}, `${dir}: ${t.label}`));
+    const summary = needsAnswer(t) ? li.appendChild(h("div", { class: "offer-summary" })) : li;
+    summary.appendChild(text("strong", {}, `${dir}: ${t.label}`));
     const st = t.state ?? {};
+    const answer = answers.get(t.offer);
     let status = "";
     let cancelable = !needsAnswer(t);
     const partial = t.direction === "receive" && ["conflict", "cancelled", "failed"].includes(st.type) ? t.partial : null;
     switch (st.type) {
       case "queued": status = "Queued. Waiting for a transfer slot."; break;
       case "preparing": status = "Preparing files to send…"; break;
-      case "offered": status = t.direction === "receive" ? "Accept this transfer?" : "Waiting for the recipient"; break;
+      case "offered":
+        status = answer?.action ? "Waiting for confirmation" : t.direction === "receive" ? "Accept this transfer?" : "Waiting for the recipient";
+        break;
       case "accepted": status = "Offer accepted. Preparing transfer…"; break;
       case "running": status = "In progress"; break;
       case "suspended": status = "Disconnected. The transfer will resume."; break;
@@ -614,7 +715,7 @@ export function mount(root, ctx) {
       else if (st.why === "conflict_timeout") status = `Time expired before ${remaining} could be saved.`;
       status = `Saved ${saved} of ${partial.total} item${partial.total === 1 ? "" : "s"}. ${status}`;
     }
-    li.appendChild(text("p", { "data-status": "" }, status));
+    summary.appendChild(text("p", { "data-status": "" }, status));
     const prev = seenStatus.get(t.offer);
     if (needsAction(t)) li.setAttribute("data-awaiting", "");
     if (prev !== status && (prev !== undefined || needsAction(t))) changes.push(`${dir}: ${t.label}. ${status}.`);
@@ -625,19 +726,24 @@ export function mount(root, ctx) {
     }
     seenStatus.set(t.offer, status);
 
-    let prog = null, line = null, deadline = null;
-    if (needsAnswer(t)) {
-      if (Number.isFinite(t.total) && t.total >= 0) li.appendChild(text("p", { "data-size": "" }, `Size: ${fmtBytes(t.total)}`));
+    let prog = null, line = null, estimate = null, deadline = null;
+    if (needsAnswer(t) && Number.isFinite(t.total) && t.total >= 0) {
+      summary.appendChild(text("p", { "data-size": "" }, `Size: ${fmtBytes(t.total)}`));
     }
-    if (needsAction(t)) deadline = li.appendChild(text("p", { "data-deadline": "" }, ""));
+    if (needsAction(t)) deadline = summary.appendChild(text("p", { "data-deadline": "" }, ""));
     if (["running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {
       prog = li.appendChild(h("progress", { "aria-label": `Progress for ${t.label}` }));
-      line = li.appendChild(text("p", { "data-progress": "" }, ""));
+      line = text("span", { "data-progress": "" }, "");
+      estimate = text("span", { "data-estimate": "" }, "");
+      li.appendChild(h("p", { class: "transfer-metrics" }, line, estimate));
     }
 
-    if (st.type === "offered" && t.direction === "receive") {
-      for (const [action, label] of [["accept", "Accept"], ["decline", "Decline"]]) {
-        li.appendChild(btn(label, () => call(t.offer, "transfer_answer", { offer: t.offer, accept: action === "accept" }), {
+    if (needsAnswer(t)) {
+      const actions = li.appendChild(h("div", { class: "offer-actions" }));
+      for (const [action, idle, busy] of [["accept", "Accept", "Accepting…"], ["decline", "Decline", "Declining…"]]) {
+        const label = answer?.action === action ? busy : idle;
+        actions.appendChild(btn(label, () => answerOffer(t, li, action), {
+          "aria-disabled": answer?.action ? "true" : null, "aria-busy": answer?.action === action ? "true" : null,
           "data-fk": `t:${t.offer}|${action}`, "aria-label": `${label} ${t.label}. ${dir}`,
         }));
       }
@@ -660,9 +766,9 @@ export function mount(root, ctx) {
     if (TERMINAL.has(st.type)) {
       li.appendChild(btn("Hide", () => hide([t.offer]), { "data-fk": `t:${t.offer}|hide`, "aria-label": `Hide ${t.label} from the list` }));
     }
-    const n = notes.get(t.offer);
+    const n = answer?.error ?? notes.get(t.offer);
     if (n) li.appendChild(text("p", { "data-note": "" }, n));
-    return { li, prog, line, deadline };
+    return { li, prog, line, estimate, deadline };
   }
 
   // Sisa waktu menjawab tawaran masuk, diperbarui di tempat; kembalikan ms sampai detik berikutnya.
@@ -690,32 +796,49 @@ export function mount(root, ctx) {
     render();
     const lost = !doc.activeElement || (!listBox.contains(doc.activeElement) && doc.activeElement !== clearDone) || clearDone.hidden;
     if (hadFocus && lost) (listBox.querySelector("[data-transfer]") ?? listHeading).focus?.();
-    shout(announce, offers.length > 1 ? `${offers.length} transfers hidden.` : "Transfer hidden.");
+    const message = offers.length > 1 ? `${offers.length} transfers hidden.` : "Transfer hidden.";
+    if (ctx.toast) ctx.toast(message);
+    else shout(announce, message);
   }
 
   // Semua yang memengaruhi isi kartu selain `done` (progres diperbarui di tempat).
   function cardSig(t) {
     const { done, answer_in_ms, ...rest } = t; // eslint-disable-line no-unused-vars
-    return JSON.stringify([rest, nameOf(t.peer, t.origin), routeName(t.origin), notes.get(t.offer) ?? null, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
+    const answer = answers.get(t.offer);
+    return JSON.stringify([rest, nameOf(t.peer, t.origin), routeName(t.origin), notes.get(t.offer) ?? null,
+      answer?.action, answer?.error, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
   }
 
   // Progres + laju di tempat. Laju lebih tua dari STALL_MS tidak ditampilkan; kembalikan sisa waktu
   // sampai laju yang tampil kedaluwarsa (untuk timer), atau Infinity.
   function fillProgress(c, t, now) {
     if (!c.prog) return Infinity;
-    c.prog.setAttribute("value", String(t.done));
-    c.prog.setAttribute("max", String(t.total || 1));
-    const pct = t.total > 0 ? Math.min(100, Math.floor((t.done / t.total) * 100)) : null;
-    let line = `${fmtBytes(t.done)} of ${fmtBytes(t.total)}${pct === null ? "" : ` (${pct}%)`}`;
+    const measured = Number.isFinite(t.done) && t.done >= 0;
+    const known = Number.isFinite(t.total) && t.total > 0;
+    let line = measured ? fmtBytes(t.done) : "";
+    if (known && measured) {
+      c.prog.setAttribute("max", String(t.total));
+      c.prog.setAttribute("value", String(Math.min(t.done, t.total)));
+      const pct = Math.min(100, Math.floor((t.done / t.total) * 100));
+      line += ` of ${fmtBytes(t.total)} (${pct}%)`;
+    } else {
+      c.prog.removeAttribute("value");
+      c.prog.removeAttribute("max");
+    }
     const r = rates.get(t.offer);
     const left = r?.rate ? r.t + STALL_MS - now : -1;
-    if (t.state?.type === "running" && left >= 0) line += `, ${fmtBytes(r.rate)}/s`;
+    let estimate = "";
+    if (left >= 0) {
+      estimate = `${r.rate < 1 ? "<1 B" : fmtBytes(Math.round(r.rate))}/s`;
+      if (known) estimate += ` · About ${remainingTime((t.total - t.done) / r.rate)} left`;
+    }
     setText(c.line, line);
-    return t.state?.type === "running" && left >= 0 ? left : Infinity;
+    setText(c.estimate, estimate);
+    return left >= 0 ? left : Infinity;
   }
 
   const listUl = h("ul", {});
-  const listEmpty = text("p", {}, "No transfers yet.");
+  const listEmpty = text("p", { class: "transfer-empty" }, "No transfers yet.");
   function drawTransfers() {
     const deadline = (t) => answerAt.get(t.offer)?.at ?? Infinity;
     const list = [...(state?.transfers ?? [])].filter((t) => !dismissed.has(t.offer)).sort((a, b) =>
@@ -724,7 +847,7 @@ export function mount(root, ctx) {
       || Number(needsAnswer(b)) - Number(needsAnswer(a))
       || Number(TERMINAL.has(a.state?.type)) - Number(TERMINAL.has(b.state?.type)));
     const changes = [];
-    const now = Date.now();
+    const now = mono();
     let wake = Infinity;
     const lis = list.map((t) => {
       const sig = cardSig(t);
@@ -746,6 +869,7 @@ export function mount(root, ctx) {
     // Transfer macet tidak memicu snapshot; timer ini yang menghapus laju basi.
     clearTimeout(stallTimer);
     stallTimer = wake === Infinity ? null : setTimeout(render, wake + 1);
+    stallTimer?.unref?.();
   }
 
   // ---------------------------------------------------------------- clipboard
@@ -782,7 +906,7 @@ export function mount(root, ctx) {
     const local = nameOf(state.me?.id);
     const unavailable = p.pending_pair ? "Finish pairing first" : !p.online ? "Device disconnected"
       : !access.text && !access.files ? "Clipboard sharing is unavailable on this device" : "";
-    const info = h("div", {}, text("strong", {}, name));
+    const info = h("div", { class: "clip-info" });
     const fixes = h("div", { class: "clip-fixes" });
     const fix = (direction, label) => fixes.appendChild(btn(label, () => {
       if (!dead && sig === sigs.clip) ctx.show?.("devices", { clipboardFor: p.id, direction });
@@ -808,8 +932,9 @@ export function mount(root, ctx) {
         if (!incoming && !p.my_perms?.files_receive) incoming = "Allow receiving files in Workspace → Devices";
         else if (!incoming && !p.their_perms?.files_send) incoming = `Allow sending files on ${name}`;
       }
-      info.append(text("span", {}, `Send · ${outgoing || "Allowed"}`),
-        text("span", {}, `Receive · ${incoming || "Allowed"}`));
+      info.appendChild(h("div", { class: "clip-access" },
+        text("span", { "data-allowed": !outgoing }, `Send · ${outgoing || "Allowed"}`),
+        text("span", { "data-allowed": !incoming }, `Receive · ${incoming || "Allowed"}`)));
       if (!access.text) info.appendChild(text("span", {}, "Text sharing unavailable. Files require separate permissions."));
       else if (!access.mesh) info.appendChild(text("span", {}, "Automatic text sharing may require an update on this device."));
     }
@@ -834,8 +959,9 @@ export function mount(root, ctx) {
         render();
       }
     }, { "data-fk": `c|send|${p.id}`, "aria-disabled": why || pausing || sendingClip ? "true" : null,
-      ...(why ? { title: why, "aria-label": `Send to ${name}, ${why}` } : {}) });
-    return h("div", { class: "clipboard-peer", "data-clip-peer": p.id }, info, sendClip);
+      ...(why ? { "data-tooltip": why, "aria-label": `Send to ${name}, ${why}` } : {}) });
+    return h("div", { class: "clipboard-peer", "data-clip-peer": p.id },
+      h("div", { class: "transfer-head" }, text("strong", {}, name), sendClip), info);
   }
 
   function drawClipboard() {
@@ -862,6 +988,8 @@ export function mount(root, ctx) {
       return access.connected && access.text && access.outgoing;
     });
     setText(pause, cb?.paused ? "Resume sharing" : "Pause sharing");
+    if (pausing) pause.setAttribute("aria-busy", "true");
+    else pause.removeAttribute("aria-busy");
     if (!cb || pausing) pause.setAttribute("aria-disabled", "true");
     else pause.removeAttribute("aria-disabled");
     const sig = JSON.stringify([cb?.paused, !!pausing, sendingClip, nameOf(state.me?.id),
@@ -897,7 +1025,7 @@ export function mount(root, ctx) {
     if (caret && b.getAttribute("data-fk") === key) b.setSelectionRange?.(...caret);
   }
 
-  const stopDrop = ctx.on_file_drop?.((paths) => stage(paths, true));
+  const stopDrop = ctx.on_file_drop?.((paths) => stage(paths, true), showDrag);
   const stopEvent = ctx.ipc.listen(TRANSFER_EVENT, onTransferEvent);
   const first = ctx.state?.get?.();
   if (first) { stamp(first); ingest(first); }
@@ -940,6 +1068,7 @@ export function mount(root, ctx) {
       dead = true;
       clearTimeout(stallTimer);
       clearTimeout(pausing?.timer);
+      for (const offer of answers.keys()) clearAnswer(offer);
       for (const held of resolving.values()) clearTimeout(held.timer);
       resolving.clear();
       if (typeof stopDrop === "function") stopDrop();

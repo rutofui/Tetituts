@@ -174,7 +174,7 @@ export function mount(root, ctx) {
     return why ? ["unavailable", why] : ["ready", active() ? "Not receiving broadcast" : ""];
   }
 
-  function row(p, member) {
+  function row(p, member, index) {
     const [status, note] = memberStatus(p, member);
     const ready = status === "ready";
     const li = el("li", undefined, { "data-peer": p.id, "data-status": status });
@@ -190,7 +190,15 @@ export function mount(root, ctx) {
     });
     label.append(box, el("strong", p.name));
     li.append(label);
-    if (note) li.append(el("span", note, { class: "member-status" }));
+    // Keep the available screen count visible before a computer is selected.
+    // Its monitor picker becomes actionable only after selection.
+    const n = p.monitors?.length;
+    const detail = note || (!box.checked && n ? `${n} monitor${n === 1 ? "" : "s"}` : "");
+    if (detail) {
+      const id = `bc-status-${index}`;
+      li.append(el("span", detail, { id, class: "member-status" }));
+      box.setAttribute("aria-describedby", id);
+    }
     if (member && !Number.isInteger(member.monitor)) return li;
 
     const sel = el("select", undefined, { "aria-label": `Monitor for ${p.name}`, "data-fk": `b:${p.id}|monitor` });
@@ -254,10 +262,13 @@ export function mount(root, ctx) {
     const currentMode = active() ? state.focus.broadcast_mode : mode;
     const inputName = MODES.find(([v]) => v === currentMode)?.[1];
     const status = count ? `Broadcasting to ${count} device${count === 1 ? "" : "s"}` : "Starting Broadcast";
+    // The shell already announces confirmed receivers and mode. Keep the
+    // panel summary when it also explains an outstanding request count.
+    stateLive.hidden = active() && sessionReturn()?.hidden === false && (!started.size || started.size === count);
     setText(stateLive, active()
       ? [status, inputName, started.size ? `${started.size} requested` : ""].filter(Boolean).join(" · ")
       : waiting ? "Waiting for the devices to join Broadcast…"
-      : "Choose which computers should receive the same input at once.");
+      : "Send keyboard or mouse input to multiple computers at once.");
     ctrlHint.hidden = state?.me?.controller !== false;
     setText(msgLive, message);
     // Snapshot yang tidak mengubah isi tidak membangun ulang kontrol (dropdown terbuka, klik, fokus aman).
@@ -276,9 +287,9 @@ export function mount(root, ctx) {
       list.append(empty);
     }
     const confirmed = new Map(members().filter(m => receivers.has(m.peer)).map(m => [m.peer, m]));
-    for (const p of ps) list.append(row(p, confirmed.get(p.id)));
-    const targetsCard = el("div", undefined, { class: "broadcast-card" });
-    targetsCard.append(el("h3", "Target devices", { id: "bc-targets" }), list);
+    ps.forEach((p, index) => list.append(row(p, confirmed.get(p.id), index)));
+    const targetsCard = el("section", undefined, { class: "panel-group", "aria-labelledby": "bc-targets" });
+    targetsCard.append(el("h3", "Target devices", { id: "bc-targets", class: "group-title", "data-icon": "devices" }), list);
 
     const modeSel = el("select", undefined, { id: "bc-mode", "data-fk": "mode" });
     for (const [v, t] of MODES) {
@@ -296,11 +307,12 @@ export function mount(root, ctx) {
     // aria-disabled, bukan disabled: tombol tetap bisa difokus sehingga fokus keyboard tidak jatuh ke body.
     const off = (b) => b.getAttribute("aria-disabled") === "true";
     const targets = selectedTargets();
-    const startLabel = canStart(targets)
+    const startLabel = canStart(targets) || (busy && !active() && !waiting)
       ? `Start ${inputName.toLowerCase()} broadcast to ${targets.length} device${targets.length === 1 ? "" : "s"}`
       : "Start broadcast";
     const go = el("button", startLabel, { type: "button", "data-action": "start", "data-fk": "start" });
     go.hidden = active() || !!waiting;
+    if (busy && !go.hidden) go.setAttribute("aria-busy", "true");
     if (!canStart(targets)) go.setAttribute("aria-disabled", "true");
     // Alasan tombol Mulai nonaktif; pengendali mati sudah dijelaskan petunjuk di atas.
     const lostSel = peers().filter((p) => p.online && chosen.get(p.id) === null);
@@ -311,7 +323,7 @@ export function mount(root, ctx) {
       : unavailable.length ? `Deselect unavailable devices to continue. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
       : targets.length ? ""
       : !peers().length ? "Pair a device first, then select it here."
-      : peers().every(unavailableReason) ? "No device can receive a broadcast yet. See the reason next to each device."
+      : peers().every(unavailableReason) ? "No device is ready yet. Check each device for details."
       : "Select at least one available target device.";
     const whyEl = el("p", why, { class: "broadcast-hint", id: "bc-start-why", "data-role": "start-why" });
     whyEl.hidden = !why;
@@ -319,14 +331,15 @@ export function mount(root, ctx) {
     go.addEventListener("click", () => { if (sig === lastSig && !off(go)) start(); });
     const no = el("button", waiting ? "Cancel Broadcast" : "Stop Broadcast", { type: "button", "data-action": "stop", "data-fk": "stop" });
     no.hidden = !active() && !waiting;
+    if (busy && !no.hidden) no.setAttribute("aria-busy", "true");
     if (no.hidden || busy) no.setAttribute("aria-disabled", "true");
     no.addEventListener("click", () => { if (sig === lastSig && !off(no)) stop(); });
     const actions = el("div", undefined, { class: "broadcast-actions" });
     actions.append(go);
     // The shell's return button is still hidden before the first snapshot.
     if (waiting || !sessionReturn()) actions.append(no);
-    const controlsCard = el("div", undefined, { class: "broadcast-card" });
-    const review = el("ul", undefined, { "data-broadcast-review": "" });
+    const controlsCard = el("section", undefined, { class: "panel-group", "aria-labelledby": "bc-review" });
+    const review = el("ul", undefined, { "data-broadcast-review": "", "aria-labelledby": "bc-review" });
     const destinations = active() ? [...confirmed.values()] : targets.filter(m => m.monitor >= 0);
     for (const target of destinations) {
       const name = ps.find(p => p.id === target.peer)?.name ?? "Unknown device";
@@ -335,7 +348,7 @@ export function mount(root, ctx) {
     }
     review.hidden = !destinations.length;
     const title = active() ? `Receiving input (${count})` : `Review selection (${chosen.size})`;
-    controlsCard.append(el("h3", title), modeField, review);
+    controlsCard.append(el("h3", title, { id: "bc-review", class: "group-title", "data-icon": "broadcast" }), modeField, review);
     if (destinations.length && currentMode !== "pointer") {
       controlsCard.append(el("p", "Avoid typing passwords while broadcasting.", { class: "broadcast-caution" }));
     }

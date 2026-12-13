@@ -169,6 +169,16 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
             if (header.scrollHeight > header.clientHeight + 2 || header.scrollWidth > header.clientWidth + 2)
               problems.push("recovery or navigation outside toolbar");
             other?.click();
+            // At normal zoom, the minimum window must fit Home's everyday
+            // actions without scrolling, including during a remote session.
+            if (innerWidth === 520 && innerHeight === 560) {
+              const viewport = main.getBoundingClientRect();
+              for (const action of ["toggle-clipboard", "choose-files"]) {
+                const rect = main.querySelector('[data-action="' + action + '"]')?.getBoundingClientRect();
+                if (!rect?.height || rect.top < viewport.top - 1 || rect.bottom > viewport.bottom + 1)
+                  problems.push(action + " is outside the visible workspace");
+              }
+            }
             const recovery = document.querySelector("[data-session-return]");
             recovery.focus();
             window.showLocal();

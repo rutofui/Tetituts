@@ -2,11 +2,14 @@ import { element } from "../lib/dom.js";
 import { controlReason, crossing, hasDisplay, needsInputPermission, showControl } from "../lib/control.js";
 import { deviceLabel } from "../lib/device-label.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
+import { navigateGroup } from "../lib/navigation.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
-import { clipboardSummary } from "../lib/sharing.js";
+import { clipboardScope } from "../lib/sharing.js";
 
 const idOf = (s, id) => id === "self" ? s.me.id : id;
 const set = (node, text) => { if (node.textContent !== text) node.textContent = text; };
+const routes = { lan: "LAN", tailscale: "Tailscale", ble: "Bluetooth" };
+const connectionLabels = { pairing: "Pairing…", online: "Connected", connecting: "Connecting…", offline: "Offline" };
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
@@ -25,10 +28,11 @@ export function mount(root, ctx) {
   };
   const first = make("div", { class: "home-welcome" });
   const add = () => ctx.show("devices", { add: true });
+  const addFirst = button("add-first", "Add device", add);
   first.append(make("span", { class: "home-illustration", "aria-hidden": "true" }),
     make("h2", {}, "Add your first device"),
     make("p", {}, "Connect a second computer to share a mouse and keyboard, copy text or send files. You choose which access to allow."),
-    button("add-first", "Add device", add),
+    addFirst,
     button("manual-first", "Connect by address", () => ctx.show("connect", { manual: true })));
   const pairing = button("pairing-active", "Pairing is open · Review or close", add);
   const work = make("div", { class: "home-work" });
@@ -39,9 +43,9 @@ export function mount(root, ctx) {
   const note = make("p", { class: "home-hint" }, "Select a computer to see controls and permissions.");
   desk.append(art, names, note, placement);
 
-  let s, picked, signature, monitors = [], stations = [];
-  const inspect = make("div", { class: "home-inspect" });
-  const info = make("div"), name = make("strong"), detail = make("p");
+  let s, picked, signature, stopDeviceKeys, monitors = [], stations = [];
+  const inspect = make("div", { class: "home-inspect", id: "home-details", role: "region", "aria-labelledby": "home-details-name" });
+  const info = make("div"), name = make("strong", { id: "home-details-name" }), detail = make("p");
   info.append(name, detail);
   const take = button("control-peer", "", () => { if (!take.hidden && !ctx.pendingControl?.()) ctx.controlPeer(picked); });
   const repair = button("fix-control", "", () => {
@@ -51,30 +55,58 @@ export function mount(root, ctx) {
   });
   const more = button("device-details", "Device details", () =>
     picked === s.me.id ? ctx.show("settings") : ctx.show("devices", { device: picked }));
-  const close = button("close-details", "×", () => {
+  function closeDetails() {
     const prev = stations.find(x => x.id === picked);
     select(null);
     prev?.key.focus?.();
-  });
+  }
+  const close = button("close-details", "×", closeDetails);
   close.setAttribute("aria-label", "Close device details");
+  close.setAttribute("aria-keyshortcuts", "Escape");
+  close.setAttribute("data-tooltip", "Close device details (Esc)");
   inspect.append(info, take, repair, more, close);
+  work.addEventListener("keydown", e => {
+    // Leave the configured return shortcut and any open dialogs alone.
+    if (e.key !== "Escape" || !picked || root.hidden || work.hidden || e.defaultPrevented ||
+        e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+    if (!desk.contains(e.target) && !inspect.contains(e.target)) return;
+    e.preventDefault();
+    closeDetails();
+  });
   const share = make("div", { class: "home-sharing" });
   const heading = make("div", { class: "home-sharing-title" });
-  heading.append(make("h2", {}, "Sharing"), button("manage-sharing", "Manage", () => ctx.show("transfer")));
-  const clipHint = make("p", { "data-home-clipboard": "", "aria-live": "polite" });
+  const manage = button("manage-sharing", "Manage", () => ctx.show("transfer"));
+  heading.append(make("h2", {}, "Sharing"), manage);
+  const clipDetails = make("div", { class: "home-clip-details" });
+  const clipHint = make("p", { id: "home-clip-scope", "data-home-clipboard": "", "aria-live": "polite" });
+  const review = button("review-clipboard", "Review permissions", () => ctx.show("transfer", { clipboard: true }));
+  clipDetails.append(clipHint, review);
+  const clipControl = make("div", { class: "home-clip-control" });
+  const clipState = make("span", { "data-clip-switch-state": "", "aria-hidden": "true" });
   const clip = button("toggle-clipboard", "", () => {
     if (!clip.disabled) ctx.toggleClipboard();
   });
+  clipControl.append(clipState, clip);
   function refreshClipboard() {
     const waiting = ctx.clipboardPending?.();
-    set(clipHint, waiting ? "Waiting for clipboard status…" : clipboardSummary(s));
+    const scope = clipboardScope(s);
+    const blocked = !waiting && scope.kind === "blocked";
+    const enabled = !!s?.clipboard && !s.clipboard.paused;
+    let hint = scope.summary;
+    if (waiting) hint = "Waiting for clipboard status…";
+    else if (blocked) hint = scope.canReceive ? "Text access is receive-only." : "No text recipients.";
+    set(clipHint, hint);
+    set(clipState, waiting || !s?.clipboard ? "" : enabled ? "On" : "Paused");
     clip.disabled = !!waiting || !s?.clipboard;
-    clip.setAttribute("aria-checked", String(!!s?.clipboard && !s.clipboard.paused));
+    clip.setAttribute("aria-checked", String(enabled));
+    if (!blocked && doc.activeElement === review) (clip.disabled ? manage : clip).focus?.();
+    review.hidden = !blocked;
   }
   clip.setAttribute("role", "switch");
   clip.setAttribute("aria-label", "Clipboard sync");
+  clip.setAttribute("aria-describedby", "home-clip-scope");
   const pending = button("pending-transfers", "", () => ctx.show("transfer"));
-  share.append(heading, pending, row("Clipboard sync", clipHint, clip, "clipboard"),
+  share.append(heading, pending, row("Clipboard sync", clipDetails, clipControl, "clipboard"),
     row("Send files", make("p", {}, "Review the file and recipient before sending."), button("choose-files", "Choose files…", () => ctx.chooseFiles()), "files"));
   work.append(desk, inspect, share);
   first.hidden = work.hidden = pairing.hidden = true;
@@ -87,7 +119,7 @@ export function mount(root, ctx) {
   function size() {
     const w = art.clientWidth, h = art.clientHeight;
     if (!w || !h) return;
-    const view = fitView(monitors.map(m => m.rect), { w, h }, Math.min(w * .04, 22));
+    const view = fitView(monitors.map(m => m.rect), { w, h }, Math.min(w * .04, h * .08, 22));
     for (const { rect, screen } of monitors) {
       const r = toView(rect, view);
       // A very small screen would be a misleading hit target. Its computer
@@ -100,10 +132,22 @@ export function mount(root, ctx) {
   observer?.observe(art);
 
   function buildMap(rects, peers) {
+    stopDeviceKeys?.();
     const focused = doc.activeElement;
     const prior = stations.find(x => x.key === focused);
     monitors = [];
     const ids = [...new Set([...rects.map(r => idOf(s, r.device)), s.me.id, ...peers.map(p => p.id)])];
+    // Keep the preview independent of the selected details and the actual input receiver.
+    let hovered, keyboard;
+    const groups = new Map();
+    function preview() {
+      for (const [id, nodes] of groups) {
+        for (const node of nodes) {
+          if (id === (hovered ?? keyboard)) node.setAttribute("data-preview", "");
+          else node.removeAttribute("data-preview");
+        }
+      }
+    }
     // Use the same numbering as "Show monitor numbers" in the editor.
     const numbers = new Map();
     for (const d of s.layout?.detected ?? []) {
@@ -112,13 +156,24 @@ export function mount(root, ctx) {
     stations = ids.map((id, i) => {
       const key = button("select-device", "", () => select(id));
       key.setAttribute("data-select", id);
+      key.setAttribute("aria-controls", "home-details");
+      key.addEventListener("focus", () => {
+        if (key.matches?.(":focus-visible") === false) return;
+        hovered = null;
+        keyboard = id;
+        preview();
+      });
+      key.addEventListener("blur", () => { keyboard = null; preview(); });
       const title = make("strong"), status = make("span");
       key.append(title, status);
+      const nodes = [key];
+      groups.set(id, nodes);
       const displays = rects.filter(r => idOf(s, r.device) === id);
       for (const rect of displays) {
         // The named button below is the accessible and keyboard target for
         // the same selection. Exact positions and route spans stay in logical units.
         const screen = make("span", { class: "home-screen", "data-display": rect.id, "data-station": id });
+        nodes.push(screen);
         const glass = make("span", { class: "home-glass", "data-tone": i % 3 });
         const n = numbers.get(`${id}:${rect.id}`);
         if (n) glass.append(make("b", {}, String(n)));
@@ -137,6 +192,16 @@ export function mount(root, ctx) {
         }
         monitors.push({ id, rect, screen, edges });
       }
+      const leave = () => {
+        if (hovered === id) { hovered = null; preview(); }
+      };
+      for (const node of nodes) {
+        node.addEventListener("pointerenter", e => {
+          if (e.pointerType !== "touch") { hovered = id; preview(); }
+        });
+        node.addEventListener("pointerleave", leave);
+        node.addEventListener("pointercancel", leave);
+      }
       const labels = displays.map(r => numbers.get(`${id}:${r.id}`)).filter(Boolean).join(", ");
       return { id, key, title, status, labels, placed: displays.length > 0 };
     });
@@ -145,6 +210,7 @@ export function mount(root, ctx) {
     art.replaceChildren(...monitors.map(m => m.screen));
     art.hidden = !monitors.length;
     names.replaceChildren(...stations.map(x => x.key));
+    stopDeviceKeys = navigateGroup(stations.map(({ key }) => ({ button: key })));
     if (prior) (stations.find(x => x.id === prior.id) ?? stations[0])?.key.focus?.({ preventScroll: true });
     size();
   }
@@ -156,7 +222,10 @@ export function mount(root, ctx) {
     const local = s.me.id;
     const connections = new Map(peers.map(p => [p.id, p]));
     const selected = connections.get(picked);
-    if (picked !== local && !selected) picked = null;
+    if (picked && picked !== local && !selected) {
+      picked = null;
+      if (inspect.contains(doc.activeElement)) stations.find(x => x.id === local)?.key.focus?.();
+    }
     const classify = (node, id) => {
       node.setAttribute("data-receiving", String(view.receivers.has(id)));
       node.setAttribute("data-live", String(id === local || !!connections.get(id)?.online));
@@ -168,13 +237,18 @@ export function mount(root, ctx) {
     }
     stations.forEach(({ id, key, title, status, placed, labels }) => {
       const p = connections.get(id), here = id === local;
+      const connection = here ? "local" : p?.pending_pair ? "pairing" : p?.online ? "online" : p?.connecting ? "connecting" : "offline";
       const parts = [];
       if (here) parts.push("This computer");
       if (view.receivers.has(id)) parts.push(sessionReceiverLabel(s, view));
-      else if (!here) parts.push(p?.pending_pair ? "Pairing…" : p?.online ? "Connected" : p?.connecting ? "Connecting…" : "Offline");
+      else if (!here) parts.push(connectionLabels[connection]);
+      const route = connection === "online" && routes[p?.route?.kind];
+      if (route) parts.push(route);
       if (!placed) parts.push("Unplaced");
       classify(key, id);
+      key.setAttribute("data-connection", connection);
       key.setAttribute("aria-pressed", String(picked === id));
+      key.setAttribute("aria-expanded", String(picked === id));
       key.setAttribute("data-local-device", String(here));
       set(title, (labels ? labels + " · " : "") + deviceLabel(s, id));
       set(status, parts.join(" · "));
@@ -190,13 +264,13 @@ export function mount(root, ctx) {
     const needsPermission = needsInputPermission(s, ctx.os);
     const placed = selected && hasDisplay(s, selected);
     const route = needsPermission ? "onboarding" : !s.me.controller ? "settings" : "layout";
-    const wasFocused = doc.activeElement === take;
+    const focused = doc.activeElement;
     take.hidden = !canAsk || !!reason;
-    if (wasFocused && take.hidden) stations.find(x => x.id === picked)?.key.focus?.();
     if (ctx.pendingControl?.()) take.setAttribute("aria-disabled", "true");
     else take.removeAttribute("aria-disabled");
     set(take, `Control ${label}`);
     repair.hidden = !canAsk || (!needsPermission && s.me.controller && placed);
+    if ((focused === take || focused === repair) && focused.hidden) stations.find(x => x.id === picked)?.key.focus?.();
     repair.setAttribute("data-route", route);
     set(repair, route === "onboarding" ? "System permissions" : route === "settings" ? "Open Settings" : "Arrange displays");
     const hint = picked === local ? "This computer" : !selected?.online ? reason :
@@ -207,13 +281,18 @@ export function mount(root, ctx) {
 
   return {
     refreshClipboard,
+    resize: size,
     update(next) {
       s = next;
       const peers = s?.peers ?? [];
+      const hadFocus = work.contains(doc.activeElement);
       first.hidden = !s?.me || !!peers.length;
       work.hidden = !s?.me || !peers.length;
       pairing.hidden = !(s?.pairing?.open_until > Date.now());
       if (work.hidden) {
+        if (hadFocus && !first.hidden) addFirst.focus?.();
+        stopDeviceKeys?.();
+        stopDeviceKeys = null;
         picked = null;
         signature = null;
         monitors = [];
@@ -237,6 +316,6 @@ export function mount(root, ctx) {
       refreshClipboard();
       refresh();
     },
-    unmount() { observer?.disconnect(); root.replaceChildren(); },
+    unmount() { stopDeviceKeys?.(); observer?.disconnect(); root.replaceChildren(); },
   };
 }

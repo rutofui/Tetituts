@@ -42,6 +42,13 @@ export function validateSettings(s) {
 const errText = (e) => e?.message ?? String(e);
 const AUTO_UPDATE_KEY = "tetituts.autoUpdate";
 
+// Keep the canonical path for IPC. Only ordinary Windows drives and UNC shares
+// have a shorter equivalent. Other device namespaces must stay intact.
+function displayFolder(path, os) {
+  if (os !== "windows") return path;
+  return path.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "").replace(/^\\\\\?\\UNC\\/i, "\\\\");
+}
+
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const el = element.bind(null, doc);
@@ -61,10 +68,11 @@ export function mount(root, ctx) {
 
   // ---- DOM ----
   const form = el("div", { class: "settings-form" });
-  const group = (title) => {
-    const section = el("section");
-    section.append(el("h3", {}, title));
-    form.append(section);
+  const group = (icon, title, parent = form) => {
+    const id = `settings-group-${icon}`;
+    const section = el("section", { class: "panel-group", "aria-labelledby": id });
+    section.append(el("h3", { id, class: "group-title", "data-icon": icon }, title));
+    parent.append(section);
     return section;
   };
   const errs = {};
@@ -72,46 +80,71 @@ export function mount(root, ctx) {
   const supports = {};
   const row = (section, key, label, control, withSupport, forId) => {
     const r = el("div", { class: "settings-row" });
-    const l = el("label", forId ? { for: forId } : {}, label);
+    const l = forId ? el("label", { for: forId }, label) : el("span", { class: "settings-label" }, label);
     r.append(l, control);
-    if (withSupport) { supports[key] = el("span", { class: "settings-support", "data-support": key }); r.append(supports[key]); }
-    errs[key] = el("span", { class: "settings-error", "data-error": key, role: "alert" });
+    if (withSupport) {
+      const id = `settings-support-${key}`;
+      supports[key] = el("span", { id, class: "settings-support", "data-support": key });
+      control.setAttribute("aria-describedby", id);
+      r.append(supports[key]);
+    }
+    errs[key] = el("span", { id: `settings-error-${key}`, class: "settings-error", "data-error": key, role: "alert" });
     r.append(errs[key]);
     section.append(r);
+    return r;
   };
-  const input = (field, type, id = `settings-${field}`) => (controls[field] = el("input", { type, "data-field": field, id }));
+  const input = (field, type, id = `settings-${field}`) => {
+    const c = el("input", { type, "data-field": field, id });
+    if (type === "checkbox") {
+      c.classList.add("ui-switch");
+      c.setAttribute("role", "switch");
+    }
+    return (controls[field] = c);
+  };
   const checkbox = (field, id) => input(field, "checkbox", id);
   const line = (section, key, label, type, withSupport) => row(section, key, label, input(key, type), withSupport, `settings-${key}`);
 
-  const device = group("This computer");
+  const os = ctx.os ?? localOs();
+  const device = group("computer", "This computer");
   line(device, "name", "Device name", "text");
-  line(device, "port", "Connection port", "number");
+  const port = line(device, "port", "Connection port", "number");
   const portNote = el("p", { class: "settings-hint", "data-role": "port-note", id: "settings-port-note" },
     "After you change the port, other devices must reconnect using the new port.");
   portNote.hidden = true;
-  device.append(portNote);
+  port.append(portNote);
   controls.port.setAttribute("min", "1");
   controls.port.setAttribute("max", "65535");
-  line(device, "listening", "Accept incoming connections", "checkbox");
-  const listener = el("p", { "data-role": "listener", role: "status" });
+  const incoming = line(device, "listening", "Accept incoming connections", "checkbox");
+  const listener = el("p", { id: "settings-listener", class: "settings-hint", "data-role": "listener", role: "status" });
+  controls.listening.setAttribute("aria-describedby", "settings-listener");
   const retry = el("button", { type: "button", "data-action": "retry-listener" }, "Retry listening");
   retry.hidden = true;
-  device.append(listener, retry);
-  line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
-  device.append(el("p", { class: "settings-hint" },
-    "Closing the window keeps Tetituts running. Reopen it or choose Quit from the menu bar or tray."));
+  incoming.append(listener, retry);
+  const startup = line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
+  startup.append(el("p", { class: "settings-hint", id: "settings-startup-note" },
+    `Closing the window keeps Tetituts in the ${os === "macos" ? "menu bar" : "system tray"}.`));
+  controls.autostart.setAttribute("aria-describedby", "settings-startup-note");
 
-  const control = group("Mouse and keyboard");
+  const control = group("input", "Mouse and keyboard");
   line(control, "controller", "Control other devices", "checkbox", true);
-  line(control, "shared_pointer", "Share one pointer across devices", "checkbox");
-  const os = ctx.os ?? localOs();
+  const pointer = line(control, "shared_pointer", "Share one pointer across devices", "checkbox");
   // Linux belum mengiklankan cap pointer bersama (engine mengabaikan setelannya di sana).
   const sharedOff = os === "linux";
-  control.append(el("p", { class: "settings-hint", "data-role": "shared-pointer-note", id: "settings-shared_pointer-note" },
+  const pointerNote = el("p", { class: "settings-hint", "data-role": "shared-pointer-note", id: "settings-shared_pointer-note" },
     sharedOff ? "Not supported on Linux yet."
-      : "Only one cursor stays visible, and any connected mouse or keyboard controls it. Turn this on for every device, pair every device with every other, and allow control in both directions."));
+      : "Only one cursor stays visible. Any connected mouse or keyboard can control it. Turn this on for every device, pair every device with every other, and allow control in both directions.");
+  if (sharedOff) pointer.append(pointerNote);
+  else {
+    const help = el("details", { class: "settings-learn" });
+    help.append(el("summary", { "aria-label": "Learn more about sharing one pointer" }, "Learn more"), pointerNote);
+    pointer.append(help);
+  }
   controls.shared_pointer.setAttribute("aria-describedby", "settings-shared_pointer-note");
   const modLabels = modifierLabels(os);
+  const shortcut = el("details", { class: "settings-shortcut" });
+  const shortcutSummary = el("summary");
+  const keycaps = el("span", { class: "settings-keycaps", "aria-hidden": "true" });
+  shortcutSummary.append(keycaps, el("span", { class: "settings-edit-key" }, "Edit"));
   const chordBox = el("span", { class: "settings-chord", role: "group", "aria-label": "Shortcut to return to this computer" });
   for (const m of MODS) {
     const lab = el("label");
@@ -122,32 +155,45 @@ export function mount(root, ctx) {
   controls.chord_key = el("select", { "data-field": "chord_key", id: "settings-chord_key", "aria-label": "Main key for the return shortcut" });
   for (const [value, label] of KEY_LABELS) controls.chord_key.append(el("option", { value }, label));
   chordBox.append(controls.chord_key);
-  row(control, "chord", "Shortcut to return to this computer", chordBox, false, "settings-chord_key");
+  shortcut.append(shortcutSummary, chordBox);
+  row(control, "chord", "Shortcut to return to this computer", shortcut);
+  function showShortcut() {
+    const keys = MODS.filter(m => controls["chord_" + m].checked).map(m => modLabels[m]);
+    keys.push(KEY_LABELS.get(controls.chord_key.value) ?? "Choose a key");
+    const label = "Edit return shortcut, " + keys.join(" + ");
+    if (shortcutSummary.getAttribute("aria-label") === label) return;
+    shortcutSummary.setAttribute("aria-label", label);
+    keycaps.replaceChildren(...keys.map(key => el("kbd", {}, key)));
+  }
+  on(shortcut, "keydown", e => {
+    if (e.key !== "Escape" || !shortcut.open) return;
+    e.stopPropagation();
+    shortcut.open = false;
+    shortcutSummary.focus();
+  });
 
-  const files = group("Incoming files");
-  const dirVal = el("output", { class: "settings-dir", "data-field": "receive_dir", id: "settings-receive_dir" });
+  const files = group("folder", "Incoming files");
+  const dirVal = el("output", { class: "settings-dir", "data-field": "receive_dir", id: "settings-receive_dir", tabindex: "0", dir: "ltr" });
   const pick = el("button", { type: "button", "data-action": "pick-dir" }, "Choose folder");
   const dirBox = el("span", { class: "settings-folder" });
   dirBox.append(dirVal, pick);
   row(files, "receive_dir", "Destination folder", dirBox, false, "settings-receive_dir");
-  line(files, "auto_accept_files", "Accept files automatically", "checkbox", true);
-  files.append(el("p", { class: "settings-hint", id: "accept-risk", "data-role": "accept-warning" },
-    "When enabled, paired devices with permission can save files here without asking you first."));
-  controls.auto_accept_files.setAttribute("aria-describedby", "accept-risk");
+  const accept = line(files, "auto_accept_files", "Accept files automatically", "checkbox", true);
+  accept.append(el("p", { class: "settings-hint", id: "accept-risk", "data-role": "accept-warning" },
+    "Paired devices with permission can save files here without asking first."));
+  controls.auto_accept_files.setAttribute("aria-describedby", "accept-risk settings-support-auto_accept_files");
 
-  const experiments = group("Experimental features");
-  experiments.append(el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Save and restart the app to apply these changes."));
-  for (const [k, label] of EXPERIMENTAL) row(experiments, k, label, checkbox(`exp_${k}`, `settings-experimental-${k}`), true, `settings-experimental-${k}`);
-
-  const updates = group("App updates");
+  const extras = el("div", { class: "settings-extras" });
+  form.append(extras);
+  const updates = group("update", "App updates", extras);
   updates.setAttribute("data-app-updates", "");
   updates.setAttribute("tabindex", "-1");
-  updates.setAttribute("aria-label", "App updates");
   updates.hidden = true;
   const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
-  const autoUpdate = el("input", { type: "checkbox", id: "settings-auto-update", disabled: "" });
+  const autoUpdate = el("input", { type: "checkbox", role: "switch", class: "ui-switch", id: "settings-auto-update", disabled: "", "aria-describedby": "settings-auto-update-help" });
   const autoUpdateRow = el("div", { class: "settings-row" });
-  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Install updates automatically on launch"), autoUpdate);
+  autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Install updates automatically on launch"), autoUpdate,
+    el("p", { class: "settings-hint", id: "settings-auto-update-help" }, "This preference saves immediately."));
   autoUpdateRow.hidden = os === "macos";
   const updateButton = el("button", { type: "button", "data-action": "app-update" }, "Check for updates");
   const updateStatus = el("p", { class: "settings-update-status", "data-role": "app-update-status", role: "status" });
@@ -158,15 +204,47 @@ export function mount(root, ctx) {
   updateProgress.append(progress, percent);
   updates.append(appVersion, autoUpdateRow, updateButton, updateStatus, updateProgress);
 
+  const experiments = group("experiment", "Experimental features", extras);
+  const restart = el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Save and restart the app to apply these changes.");
+  const availableRows = el("div", { class: "settings-experimental" });
+  const unavailable = el("details", { class: "settings-unavailable" });
+  const unavailableSummary = el("summary");
+  const unavailableRows = el("div");
+  unavailable.append(unavailableSummary, unavailableRows);
+  experiments.append(restart, availableRows, unavailable);
+  const expRows = new Map();
+  for (const [k, label] of EXPERIMENTAL) {
+    const id = "settings-experimental-" + k;
+    expRows.set(k, row(availableRows, k, label, checkbox("exp_" + k, id), true, id));
+  }
+
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const dirtyNote = el("span", { class: "settings-hint", "data-role": "dirty-note", id: "settings-dirty-note" }, "You have unsaved changes.");
   dirtyNote.hidden = true;
   const save = el("button", { type: "button", "data-action": "save" }, "Save");
+  const discard = el("button", { type: "button", "data-action": "discard", "data-tooltip": "Restore the last saved settings" }, "Discard changes");
+  discard.hidden = true;
   const footer = el("div", { class: "settings-footer" });
   const saved = el("span", { role: "status", "data-role": "saved" });
-  footer.append(formErr, saved, dirtyNote, save);
+  footer.append(formErr, saved, dirtyNote, discard, save);
   form.append(footer);
   root.replaceChildren(el("h2", {}, "Settings"), form);
+
+  let dismissSuccess;
+  function clearSuccess() {
+    dismissSuccess?.();
+    dismissSuccess = null;
+    saved.textContent = "";
+  }
+  function success(message, detail = message) {
+    clearSuccess();
+    if (ctx.toast) dismissSuccess = ctx.toast(message);
+    else {
+      saved.textContent = detail;
+      const timer = doc.defaultView?.setTimeout?.(clearSuccess, 3600);
+      dismissSuccess = () => doc.defaultView?.clearTimeout?.(timer);
+    }
+  }
 
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
@@ -224,6 +302,12 @@ export function mount(root, ctx) {
       save.removeAttribute("aria-describedby");
     }
     dirtyNote.hidden = !dirty;
+    if (!dirty && doc.activeElement === discard) save.focus?.({ preventScroll: true });
+    discard.hidden = !dirty;
+    discard.disabled = !latest || saving || picking || installing;
+    if (saving || picking) save.setAttribute("aria-disabled", "true");
+    else save.removeAttribute("aria-disabled");
+    if (waitingForEdits) showUpdateBlock();
     const general = doc.querySelector('[data-view="settings"]');
     if (dirty) {
       general?.setAttribute("data-draft", "");
@@ -243,7 +327,9 @@ export function mount(root, ctx) {
     const s = effective();
     const mismatch = s.listening && (!actual.listening || actual.port !== s.port);
     const endpoint = actual.listening ? `Listening on port ${actual.port}.` : "Not listening.";
-    listener.textContent = mismatch ? `${endpoint} Saved port ${s.port} is unavailable. ${bindError}`.trim() : endpoint;
+    const status = mismatch ? `${endpoint} Saved port ${s.port} is unavailable. ${bindError}`.trim() : endpoint;
+    if (listener.textContent !== status) listener.textContent = status;
+    listener.setAttribute("data-state", mismatch ? "error" : actual.listening ? "listening" : "off");
     retry.hidden = !mismatch;
     retry.disabled = retrying || saving || hasChanges();
   }
@@ -266,18 +352,26 @@ export function mount(root, ctx) {
     if (mine("controller")) controls.controller.checked = !!s.controller;
     if (mine("shared_pointer")) controls.shared_pointer.checked = !!s.shared_pointer;
     // Setelan yang sudah menyala (mis. berkas dari OS lain) tetap bisa dimatikan.
-    const lock = sharedOff && !controls.shared_pointer.checked;
+    const lock = installing || (sharedOff && !controls.shared_pointer.checked);
     controls.shared_pointer.disabled = lock;
     if (lock) controls.shared_pointer.setAttribute("disabled", "");
     else controls.shared_pointer.removeAttribute("disabled");
     if (mine("receive_dir")) { draftDir = s.receive_dir ?? ""; draftDirLabel = ""; showDir(); }
     for (const m of MODS) if (mine(`chord_${m}`)) controls[`chord_${m}`].checked = !!s.chord?.[m];
     if (mine("chord_key")) controls.chord_key.value = s.chord?.key ?? "";
+    showShortcut();
     if (mine("auto_accept_files")) controls.auto_accept_files.checked = !!s.auto_accept_files;
     if (mine("autostart")) controls.autostart.checked = !!s.autostart;
     for (const [k] of EXPERIMENTAL) if (mine(`exp_${k}`)) controls[`exp_${k}`].checked = !!s.experimental?.[k];
   }
-  function showDir() { dirVal.textContent = draftDirLabel ? `${draftDirLabel} (${draftDir})` : draftDir; }
+  function showDir() {
+    const path = displayFolder(draftDir, os);
+    const showLabel = draftDirLabel && draftDirLabel !== draftDir && !path.endsWith((os === "windows" ? "\\" : "/") + draftDirLabel);
+    const text = showLabel ? `${draftDirLabel} (${path})` : path;
+    if (dirVal.textContent !== text) dirVal.textContent = text;
+    if (!draftDir) dirVal.removeAttribute("data-tooltip");
+    else if (dirVal.getAttribute("data-tooltip") !== draftDir) dirVal.setAttribute("data-tooltip", draftDir);
+  }
 
   function draftValue(field) {
     if (field === "receive_dir") return draftDir;
@@ -298,6 +392,7 @@ export function mount(root, ctx) {
     return out;
   }
 
+  let lastUnavailable;
   function showSupport() {
     const available = availableBackends(support, os);
     const labels = {
@@ -320,6 +415,19 @@ export function mount(root, ctx) {
       ble: !available.ble,
       wayland: !available.wayland,
     };
+    const unavailableKeys = Object.keys(inert).filter(k => inert[k]);
+    if (lastUnavailable !== unavailableKeys.join(",")) {
+      lastUnavailable = unavailableKeys.join(",");
+      const focus = doc.activeElement;
+      const wasEditing = focus && availableRows.contains(focus);
+      const active = [...expRows].filter(([k]) => !inert[k]).map(([, row]) => row);
+      availableRows.replaceChildren(...active);
+      unavailableRows.replaceChildren(...unavailableKeys.map(k => expRows.get(k)));
+      availableRows.hidden = restart.hidden = !active.length;
+      unavailable.hidden = !unavailableKeys.length;
+      unavailableSummary.textContent = `Unavailable features (${unavailableKeys.length})`;
+      if (wasEditing) (availableRows.contains(focus) ? focus : unavailableSummary).focus?.({ preventScroll: true });
+    }
     for (const [k, off] of Object.entries(inert)) {
       const c = controls[`exp_${k}`];
       if (off) { c.setAttribute("disabled", ""); c.setAttribute("aria-disabled", "true"); }
@@ -328,6 +436,7 @@ export function mount(root, ctx) {
   }
 
   const invalid = { name: () => controls.name, port: () => controls.port, chord: () => controls.chord_key };
+  for (const [key, field] of Object.entries(invalid)) field().setAttribute("aria-errormessage", errs[key].getAttribute("id"));
   const clearErrors = () => {
     for (const n of Object.values(errs)) n.textContent = "";
     for (const c of Object.values(invalid)) c()?.removeAttribute("aria-invalid");
@@ -344,7 +453,13 @@ export function mount(root, ctx) {
     return savedValue(key, src);
   };
   function markEdited(f) {
+    clearSuccess();
     const key = patchKey(f);
+    if (key === "chord") showShortcut();
+    if (invalid[key] && errs[key].textContent) {
+      errs[key].textContent = "";
+      invalid[key]().removeAttribute("aria-invalid");
+    }
     if (!saving && latest && draftValue(f) === baseValue(f)) {
       touched.delete(f);
       if (![...touched].some((other) => patchKey(other) === key)) originals.delete(key);
@@ -368,8 +483,19 @@ export function mount(root, ctx) {
   }
 
   // ---- aksi ----
+  on(discard, "click", () => {
+    if (discard.hidden || discard.disabled) return;
+    touched.clear();
+    originals.clear();
+    clearErrors();
+    fill();
+    syncDirty();
+    success("Changes discarded.");
+  });
+
   async function doSave() {
-    if (saving || installing) return;
+    if (saving || picking || installing) return;
+    clearSuccess();
     clearErrors();
     if (!latest) { formErr.textContent = "Wait for settings to load."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
@@ -382,14 +508,16 @@ export function mount(root, ctx) {
       // Bawa pengguna ke kolom yang salah: di jendela kecil pesannya bisa berada di luar layar.
       const bad = Object.keys(invalid).filter((k) => v.errors[k]);
       for (const k of bad) invalid[k]()?.setAttribute("aria-invalid", "true");
+      if (v.errors.chord) shortcut.open = true;
       invalid[bad[0]]?.()?.focus?.();
       errs[bad[0]]?.scrollIntoView?.({ block: "center" }); // keluar dari bawah bilah Save yang menempel
       return;
     }
     s.port = Number(String(s.port).trim());
     saving = true;
-    showListener();
-    save.setAttribute("disabled", "");
+    syncDirty();
+    save.setAttribute("aria-busy", "true");
+    save.textContent = "Saving…";
     try {
       const res = await ctx.ipc.invoke("settings_set", { patch: changes(s) });
       if (!alive) return;
@@ -423,20 +551,25 @@ export function mount(root, ctx) {
       }
       syncDirty();
       fill();
-      saved.textContent = `Settings saved${appliedRev === null ? "" : ` (revision ${appliedRev})`}.${hasChanges() ? " You still have unsaved changes." : ""}`;
+      const pending = hasChanges() ? " You still have unsaved changes." : "";
+      success("Settings saved." + pending, `Settings saved${appliedRev === null ? "" : ` (revision ${appliedRev})`}.${pending}`);
     } catch (e) {
       if (e?.code === "settings_conflict") originals.clear();
       if (alive) formErr.textContent = `Could not save settings. ${errText(e)}`;
     } finally {
       saving = false;
-      showListener();
-      save.removeAttribute("disabled");
+      save.removeAttribute("aria-busy");
+      save.textContent = "Save";
+      if (alive) syncDirty();
     }
   }
 
   async function doPick() {
     if (picking || installing) return;
     picking = true;
+    syncDirty();
+    pick.setAttribute("aria-disabled", "true");
+    pick.setAttribute("aria-busy", "true");
     clearErrors();
     let r;
     try {
@@ -446,6 +579,9 @@ export function mount(root, ctx) {
       return;
     } finally {
       picking = false;
+      pick.removeAttribute("aria-disabled");
+      pick.removeAttribute("aria-busy");
+      if (alive) syncDirty();
     }
     if (!alive || !r || typeof r.path !== "string" || !r.path) return; // batal = tidak berubah
     draftDir = r.path;
@@ -458,6 +594,16 @@ export function mount(root, ctx) {
   let availableVersion = null;
   let checkingOrInstalling = false;
   let updateNotice = 0;
+  let waitingForEdits = false;
+  const versionReady = () => `Version ${availableVersion} is available. Tetituts will restart after installation.`;
+  function showUpdateBlock() {
+    waitingForEdits = picking || saving || hasChanges();
+    const text = picking ? "Finish choosing a folder before installing the update."
+      : saving ? "Wait for your settings to finish saving."
+      : waitingForEdits ? "Save or discard your changes before installing the update."
+      : versionReady();
+    if (updateStatus.textContent !== text) updateStatus.textContent = text;
+  }
   const announceUpdate = (message) => {
     if (root.hidden) {
       updateNotice = ctx.notify?.(message, {
@@ -493,14 +639,13 @@ export function mount(root, ctx) {
     let restarting = false;
     let locked = [];
     updateButton.setAttribute("aria-disabled", "true");
+    updateButton.setAttribute("aria-busy", "true");
     try {
       if (!availableVersion) {
         updateStatus.textContent = "Checking for updates…";
         availableVersion = await ctx.ipc.invoke("app_update_check");
         if (!alive) return;
-        updateStatus.textContent = availableVersion
-          ? `Version ${availableVersion} is available. Tetituts will restart after installation.`
-          : "Tetituts is up to date.";
+        updateStatus.textContent = availableVersion ? versionReady() : "Tetituts is up to date.";
         ctx.update_available?.(availableVersion);
         if (!availableVersion || !onLaunch || os === "macos" || !autoUpdate.checked) {
           if (availableVersion && onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
@@ -508,9 +653,7 @@ export function mount(root, ctx) {
         }
       }
       if (picking || saving || hasChanges()) {
-        updateStatus.textContent = picking
-          ? "Finish choosing a folder before installing the update."
-          : "Save your settings changes before installing the update.";
+        showUpdateBlock();
         if (onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
         return;
       }
@@ -554,6 +697,7 @@ export function mount(root, ctx) {
         for (const node of locked) node.removeAttribute("disabled");
         if (locked.length) showSupport();
         updateButton.removeAttribute("aria-disabled");
+        updateButton.removeAttribute("aria-busy");
       }
     }
   }
@@ -589,6 +733,7 @@ export function mount(root, ctx) {
     appVersion.textContent = `Installed version ${info.version}`;
     updateButton.hidden = !info.enabled;
     if (!info.enabled) {
+      autoUpdateRow.hidden = true;
       updateStatus.textContent = info.reason || "Updates are unavailable for this build.";
       return;
     }
@@ -635,6 +780,7 @@ export function mount(root, ctx) {
     },
     unmount() {
       alive = false;
+      clearSuccess();
       for (const fn of cleanups.splice(0)) fn();
       root.replaceChildren();
     },

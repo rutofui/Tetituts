@@ -36,6 +36,7 @@ export function mount(root, ctx) {
   let lastPresentation = null;
   let selected = "";
   let groupOptions = "";
+  let legendSignature = "";
   let view = { scale: 1, ox: 0, oy: 0, bx: 0, by: 0 };
   let cardNodes = new Map();
   let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
@@ -55,9 +56,10 @@ export function mount(root, ctx) {
   const bIdentify = btn("identify", "Show monitor numbers");
   const monitors = h("div", { class: "layout-monitors" });
   const overlay = h("div", { class: "layout-routes", "aria-hidden": "true" });
+  const crossingKey = h("span", { class: "layout-crossing-key", text: "Cursor crossing", hidden: true });
   const emptyMap = h("p", { class: "layout-empty", text: "No monitors in this layout yet." });
   const noRoute = h("p", { class: "layout-route-warning", "data-no-route": true, role: "status", hidden: true });
-  const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Monitor layout map" }, emptyMap, monitors, overlay);
+  const map = h("div", { class: "layout-map", "data-map": true, role: "group", "aria-label": "Monitor layout map" }, emptyMap, crossingKey, monitors, overlay);
   const legend = h("ul", { class: "layout-legend", "aria-label": "Monitor numbers by device", hidden: true });
   const devList = h("ul", { "data-devices": true, "aria-label": "Devices" });
   const routeList = h("ul", { "data-route-list": true, "aria-label": "Active routes" });
@@ -66,7 +68,7 @@ export function mount(root, ctx) {
   const unplaced = h("section", {}, h("h3", { text: "Unplaced" }), tray);
   const routesHeading = h("h3", { text: "Cursor crossing edges" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Layout details" }), devList, routesHeading, routeList);
-  const hint = h("p", { class: "layout-hint", text: "Drag screens until their edges meet, or select a device and use the arrows. Screens on the same device move together." });
+  const hint = h("p", { class: "layout-hint", text: "Drag screens together until the edges touch, or use the arrows. Screens on one computer move together." });
   const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge);
   const group = h("select", { "aria-label": "Device to move", "data-move-device": true });
   const size = h("select", { "aria-label": "Move by", "data-move-step": true },
@@ -75,6 +77,7 @@ export function mount(root, ctx) {
   const arrows = [["Left", "←"], ["Up", "↑"], ["Down", "↓"], ["Right", "→"]].map(([dir, symbol]) => {
     const b = btn(`move-${dir.toLowerCase()}`, symbol);
     b.setAttribute("aria-label", `Move selected device ${dir.toLowerCase()}`);
+    b.setAttribute("data-tooltip", b.getAttribute("aria-label"));
     b.addEventListener("click", () => move(selected, KEYS[`Arrow${dir}`], Number(size.value)));
     return b;
   });
@@ -115,6 +118,10 @@ export function mount(root, ctx) {
       const pressed = String(card.getAttribute("data-device") === selected);
       if (card.getAttribute("aria-pressed") !== pressed) card.setAttribute("aria-pressed", pressed);
     }
+    for (const row of legend.children) {
+      if (row.getAttribute("data-legend-device") === selected) row.setAttribute("data-selected", "");
+      else row.removeAttribute("data-selected");
+    }
     for (const b of arrows) b.setAttribute("aria-disabled", String(!selected || busy || !!drag));
   }
   function updateGroups(rects) {
@@ -128,6 +135,27 @@ export function mount(root, ctx) {
         ...options.map(([value, text]) => h("option", { value, text })));
     }
     selectGroup(ids.includes(selected) ? selected : "");
+  }
+  // Keep full names and session labels outside the projected rectangles, even
+  // for a portrait screen or a group too small to hold anything but a number.
+  function updateLegend(devices, receiver) {
+    const rows = devices.map(({ device, monitors }) => {
+      const numbers = monitors.map(m => screenNumbers.get(`${deviceKey(device)}:${m.id}`) ?? m.id);
+      const local = deviceKey(device) === "self";
+      const receiving = receiver(device);
+      const status = local ? "This computer" : isOffline(device) ? "Offline" :
+        !receiving && peer(device)?.online ? "Connected" : "";
+      return { device, numbers: numbers.join(", "), name: nameOf(device), status, receiving };
+    });
+    const signature = JSON.stringify(rows);
+    if (signature === legendSignature) return;
+    legendSignature = signature;
+    legend.hidden = !rows.length;
+    legend.replaceChildren(...rows.map(({ device, numbers, name, status, receiving }) =>
+      h("li", { "data-legend-device": device },
+        h("strong", { text: `${numbers} · ${name}` }),
+        h("span", { "data-connected": status === "Connected", text: status }),
+        ...(receiving ? [h("span", { "data-badge": "receiver", text: receiving })] : []))));
   }
   function computeView(rects) {
     const b = bounds(rects);
@@ -200,7 +228,11 @@ export function mount(root, ctx) {
     const cards = {};
     const nextNodes = new Map();
     const nextCards = [];
-    let needLegend = false;
+    // Follow the on-screen order like Home, without reshuffling during a drag.
+    const screens = drag ? globalRects(drag.start) : [...rects];
+    const order = [...new Set(screens.sort((a, b) => a.x - b.x || a.y - b.y).map(r => r.device))];
+    const devices = draft.devices.filter(d => d.monitors.length)
+      .sort((a, b) => order.indexOf(a.device) - order.indexOf(b.device));
     for (const r of rects) {
       const key = `${r.device}:${r.id}`;
       const v = toView(r, view);
@@ -215,28 +247,25 @@ export function mount(root, ctx) {
       if (!entry) {
         const card = h("button", { type: "button", tabindex: "0", "data-device": r.device, "data-monitor": r.id });
         const title = h("strong");
-        const sub = h("small", { text: dName });
         const bRecv = h("span", { "data-badge": "receiver" });
         const bOff = h("span", { "data-badge": "offline", text: "Offline" });
         const bCol = h("span", { "data-badge": "bentrok", text: "Overlap" });
         card.addEventListener("pointerdown", (ev) => startDrag(ev, r.device, r.id));
         card.addEventListener("keydown", (ev) => nudge(ev, r.device, key));
         card.addEventListener("click", () => { if (!dead && !busy && !drag) selectGroup(r.device); });
-        entry = { card, title, sub, bRecv, bOff, bCol, sig: "" };
+        entry = { card, title, bRecv, bOff, bCol, sig: "" };
       }
       const cls = `layout-card${offline ? " offline" : ""}${colliding ? " collision" : ""}${dragging ? " dragging" : ""}`;
       if (entry.card.getAttribute("class") !== cls) entry.card.setAttribute("class", cls);
       const label = screenLabel(r.device, r.id);
       if (entry.title.textContent !== label) entry.title.textContent = label;
-      // Kartu sempit hanya menampilkan nomornya (CSS), bukan "Moni…".
+      entry.card.setAttribute("data-tone", String(order.indexOf(r.device) % 3));
+      entry.card.setAttribute("data-tooltip", `${label} · ${dName}`);
       entry.title.setAttribute("data-n", label.replace(/^Monitor /, ""));
-      if (v.w < 90) entry.card.setAttribute("data-narrow", "");
+      if (v.w < 56 || v.h < 48) entry.card.setAttribute("data-narrow", "");
       else entry.card.removeAttribute("data-narrow");
-      if (v.w < 112 || v.h < 64) {
-        needLegend = true;
-        entry.card.setAttribute("data-compact", "");
-      } else entry.card.removeAttribute("data-compact");
-      if (entry.sub.textContent !== dName) entry.sub.textContent = dName;
+      if (v.w < 176 || v.h < 106) entry.card.setAttribute("data-compact", "");
+      else entry.card.removeAttribute("data-compact");
       entry.card.setAttribute("data-x", String(r.x));
       entry.card.setAttribute("data-y", String(r.y));
       entry.card.setAttribute("data-w", String(r.w));
@@ -245,7 +274,7 @@ export function mount(root, ctx) {
       const bSig = `${receiving}:${offline ? 1 : 0}${colliding ? 1 : 0}`;
       if (entry.sig !== bSig) {
         entry.sig = bSig;
-        const kids = [entry.title, entry.sub];
+        const kids = [entry.title];
         if (receiving) {
           entry.card.setAttribute("data-receiving", "");
           entry.bRecv.textContent = receiving;
@@ -265,20 +294,9 @@ export function mount(root, ctx) {
       monitors.replaceChildren(...nextCards);
     }
     if (explicitFocus && cards[focusKey]) selected = cards[focusKey].getAttribute("data-device");
+    updateLegend(devices, receiver);
     updateGroups(rects);
     if (cards[focusKey] !== dom.activeElement) cards[focusKey]?.focus?.();
-
-    // A small monitor cannot contain a readable name and status. Always keep
-    // both visible next to the matching physical display numbers in that case.
-    legend.hidden = !needLegend;
-    if (needLegend) legend.replaceChildren(...draft.devices.filter(d => d.monitors.length).map(d => {
-      const numbers = d.monitors.map(m => screenNumbers.get(`${deviceKey(d.device)}:${m.id}`) ?? m.id);
-      const label = [numbers.join(", "), nameOf(d.device)];
-      if (deviceKey(d.device) === "self" && st?.me?.name) label.push("This computer");
-      if (isOffline(d.device)) label.push("Offline");
-      return h("li", {}, h("span", { text: label.join(" · ") }),
-        ...(receiver(d.device) ? [h("strong", { "data-badge": "receiver", text: " · " + receiver(d.device) })] : []));
-    }));
 
     devList.replaceChildren(
       ...draft.devices.map((d) =>
@@ -291,6 +309,7 @@ export function mount(root, ctx) {
         )),
     );
 
+    crossingKey.hidden = !shown.routes.length;
     overlay.replaceChildren(...shown.routes.map((rt) => routeBar(rt, rects)));
     routeList.replaceChildren(
       ...shown.routes.map((rt) => h("li", { text: `${monName(rt.from)} → ${monName(rt.to)}, ${rt.side} edge` })),
@@ -305,13 +324,16 @@ export function mount(root, ctx) {
     );
     // Baris yang terfokus hilang: jatuh ke tombol baki pertama, atau Terapkan bila baki kosong.
     if (trayKey !== null) (trayBtns[trayKey] ?? Object.values(trayBtns)[0] ?? bApply).focus?.();
-    const syncMeta = dirty() ? null : active.doc?.sync;
+    const isDraft = dirty();
+    if (isDraft) syncBadge.setAttribute("data-draft", "");
+    else syncBadge.removeAttribute("data-draft");
+    const syncMeta = isDraft ? null : active.doc?.sync;
     if (syncMeta && typeof syncMeta === "object") {
       syncBadge.textContent = syncMeta.auto
         ? "Automatically arranged and saved on this computer"
         : "Saved on this computer";
       syncBadge.hidden = false;
-    } else if (loaded && dirty()) {
+    } else if (loaded && isDraft) {
       syncBadge.textContent = "Local draft. Select Apply to save.";
       syncBadge.hidden = false;
     } else {
@@ -327,7 +349,7 @@ export function mount(root, ctx) {
     bOverride.textContent = confirmBase ? "Confirm replacement" : "Replace latest with my draft";
     bCancel.textContent = incoming ? "Reload latest layout" : "Cancel";
     bOverride.disabled = busy;
-    const idle = busy || (!dirty() && !incoming);
+    const idle = busy || (!isDraft && !incoming);
     for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", idle ? "true" : "false");
   }
 
@@ -643,6 +665,8 @@ export function mount(root, ctx) {
     if (drag || collisions(rectsNow())) return say("Finish moving the monitor without overlaps before applying changes.", true);
     if (!incoming && !dirty()) return say("No changes to apply.");
     busy = true;
+    const pending = replacing ? bOverride : bApply;
+    pending.setAttribute("aria-busy", "true");
     const atSubmit = lastStateLayout;
     invalidatePreviews();
     render();
@@ -665,7 +689,10 @@ export function mount(root, ctx) {
       if (dead) return;
       const newer = lastStateLayout !== atSubmit && incoming && JSON.stringify(incoming.doc) !== JSON.stringify(base);
       load(newer ? incoming : { ...res, detected: res.detected ?? detected });
-      say("Layout applied on this computer.");
+      if (ctx.toast) {
+        say("");
+        ctx.toast("Layout applied on this computer.");
+      } else say("Layout applied on this computer.");
     } catch (e) {
       fail(e);
       if (e?.code === "layout_conflict") {
@@ -678,6 +705,7 @@ export function mount(root, ctx) {
     } finally {
       if (!dead) {
         busy = false;
+        pending.removeAttribute("aria-busy");
         render();
       }
     }

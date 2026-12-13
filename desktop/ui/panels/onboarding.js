@@ -48,9 +48,9 @@ export function mount(root, ctx) {
   const heading = el("h2", {}, "System permissions");
   const summary = el("p", { "data-role": "summary", "aria-live": "polite" });
   const message = el("p", { role: "status", "aria-live": "polite", "data-role": "message" });
-  const guide = el("section", { class: "onb-macos-guide", "data-macos-guide": true, hidden: true });
-  const network = el("section", { class: "onb-network", "aria-labelledby": "onb-network-title", hidden: true });
-  const networkTitle = el("h3", { id: "onb-network-title" });
+  const guide = el("section", { class: "onb-macos-guide panel-group", "data-macos-guide": true, hidden: true });
+  const network = el("section", { class: "onb-network panel-group", "aria-labelledby": "onb-network-title", hidden: true });
+  const networkTitle = el("h3", { id: "onb-network-title", class: "group-title", "data-icon": "network" });
   const networkDesc = el("p", { "data-role": "network-instruction" });
   const networkSettings = el("button", { type: "button", "data-action": "network-settings" }, "Open Local Network settings");
   const networkDevices = el("button", { type: "button", "data-action": "network-devices" }, "View devices in Network");
@@ -204,7 +204,7 @@ export function mount(root, ctx) {
     help.append(helpActions);
     guide.replaceChildren();
     inputActions.children[0]?.setAttribute("data-primary", ""); // izin input yang hilang adalah langkah berikutnya
-    if (accMissing || listenMissing) guide.append(el("h3", {}, "Enable mouse and keyboard permissions"), inputActions);
+    if (accMissing || listenMissing) guide.append(el("h3", { class: "group-title", "data-icon": "input" }, "Enable mouse and keyboard permissions"), inputActions);
     guide.append(help);
   }
 
@@ -276,7 +276,7 @@ export function mount(root, ctx) {
       if (!portal && isMissing(s)) need++;
       if (s === "unknown") unknown++;
       if (s === "granted") granted++;
-      const li = el("li", { class: "onb-row", "data-perm": k });
+      const li = el("li", { class: "onb-row panel-group", "data-perm": k });
       const info = el("div");
       info.append(
         el("strong", { "data-role": "name" }, name),

@@ -56,6 +56,30 @@ test("render dari fixture: anggota, monitor, mode, tombol", async () => {
   assert.equal(btn(m.root, "start").textContent, "Start broadcast");
 });
 
+test("target descriptions follow availability and the review describes the current selection", async () => {
+  const { m, raw } = await idle();
+  const byId = id => m.root.querySelector(`[id="${id}"]`);
+  const description = id => {
+    const target = row(m.root, id);
+    const note = byId(target.querySelector("input").getAttribute("aria-describedby"));
+    assert.ok(note && target.contains(note));
+    return note.textContent;
+  };
+  const title = () => byId(m.root.querySelector("[data-broadcast-review]").getAttribute("aria-labelledby")).textContent;
+  assert.equal(description(A), "2 monitors");
+  assert.equal(description(B), "Disconnected");
+  assert.equal(description(C), "1 monitor");
+  assert.equal(title(), "Review selection (0)");
+  pick(m, A);
+  assert.equal(row(m.root, A).querySelector("input").getAttribute("aria-describedby"), null);
+  assert.equal(title(), "Review selection (1)");
+  raw.state.peers.reverse();
+  m.panel.update(setActive(raw.state, [{ peer: A, monitor: 0 }]));
+  assert.equal(description(A), "Receiving broadcast");
+  assert.equal(description(B), "Disconnected");
+  assert.equal(title(), "Receiving input (1)");
+});
+
 test("mulai: anggota + monitor + mode -> broadcast_start berbentuk K-5", async () => {
   const { m } = await idle();
   pick(m, A);
@@ -632,6 +656,12 @@ test("the shell owns Stop Broadcast and receives keyboard focus after starting",
     assert.doesNotMatch(text(m.root), /Broadcasting to 0/);
     assert.equal(btn(m.root, "stop"), undefined);
     assert.equal(m.doc.activeElement, globalStop);
+    const summary = m.root.querySelector('[data-role="state"]');
+    assert.equal(summary.hidden, false, "the requested count differs from the confirmed count");
+    m.panel.update(setActive(structuredClone(raw.state), [{ peer: A, monitor: 0 }]));
+    assert.equal(summary.hidden, true, "the shell already shows the confirmed session");
+    m.panel.update(raw.state);
+    assert.equal(summary.hidden, false);
     m.panel.unmount();
   });
 });

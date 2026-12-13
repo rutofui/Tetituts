@@ -7,10 +7,37 @@ export const MENUS = { home: "Workspace", transfer: "Sharing", broadcast: "Broad
 const parents = { devices: "home", layout: "home", connect: "settings", onboarding: "settings" };
 export const parentMenu = name => parents[name] ?? name;
 
+// Arrows move focus within a group. Enter/Space activates the focused button.
+// Tab keeps its native behaviour and can always leave either navigation group.
+export function navigateGroup(items) {
+  const handlers = items.map(({ button }) => {
+    function move(e) {
+      if (e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.isComposing) return;
+      const visible = items.map(item => item.button).filter(b => !b.hidden && !b.disabled);
+      const i = visible.indexOf(button);
+      if (i < 0) return;
+      let next;
+      switch (e.key) {
+        case "Home": next = visible[0]; break;
+        case "End": next = visible.at(-1); break;
+        case "ArrowLeft": case "ArrowUp": next = visible.at(i - 1); break;
+        case "ArrowRight": case "ArrowDown": next = visible[(i + 1) % visible.length]; break;
+        default: return;
+      }
+      e.preventDefault();
+      next.focus();
+    }
+    button.addEventListener("keydown", move);
+    return () => button.removeEventListener("keydown", move);
+  });
+  return () => handlers.forEach(remove => remove());
+}
+
 // Keep the compact selector and the four destinations in sync. Changing a
 // native select must not move focus while the user is still using arrow keys.
 export function mountNavigation(doc, show, ctx) {
   const sidebar = doc.querySelector("[data-sidebar]");
+  const menu = sidebar?.querySelector("nav");
   const toolbar = doc.querySelector("[data-toolbar]") ?? sidebar;
   const el = (tag, attrs, text) => element(doc, tag, attrs, text);
   const compact = el("div", { class: "shell-compact" });
@@ -22,11 +49,20 @@ export function mountNavigation(doc, show, ctx) {
   const options = [...doc.querySelectorAll("[data-nav]")].map(button => {
     const name = button.getAttribute("data-nav");
     const option = el("option", { value: name }, button.textContent);
-    button.addEventListener("click", () => show(name));
+    const choose = () => show(name);
+    button.addEventListener("click", choose);
     picker.append(option);
-    return { button, option, name };
+    return { button, option, name, choose };
   });
   let selected;
+  function placeMark() {
+    const active = options.find(item => item.name === selected)?.button;
+    if (!menu || !active?.offsetWidth) return;
+    menu.style.setProperty("--mark-x", active.offsetLeft + active.offsetWidth / 2 + "px");
+    menu.style.setProperty("--mark-y", active.offsetTop + active.offsetHeight / 2 + "px");
+  }
+  const resize = menu && globalThis.ResizeObserver && new ResizeObserver(placeMark);
+  resize?.observe(menu);
   function sync() {
     for (const { button, option } of options) {
       const label = button.getAttribute("aria-label") || button.textContent;
@@ -41,7 +77,7 @@ export function mountNavigation(doc, show, ctx) {
 
   const head = el("div", { class: "shell-heading" });
   const title = el("h1");
-  const back = el("button", { type: "button", "aria-label": "Back", "data-back": "" }, "Back");
+  const back = el("button", { type: "button", "aria-label": "Back", "data-back": "", "data-tooltip": "Back to previous view" }, "Back");
   back.hidden = true;
   back.addEventListener("click", () => ctx.back());
   const views = el("nav", { class: "shell-views" });
@@ -55,6 +91,8 @@ export function mountNavigation(doc, show, ctx) {
     return { button, name };
   });
   head.append(back, title, views);
+  const stopMainKeys = navigateGroup(options);
+  const stopViewKeys = navigateGroup(sub);
   const session = el("div", { class: "shell-session", "data-session": "" });
   const status = el("strong", { role: "status" });
   const shortcut = el("span", { "data-session-shortcut": "" });
@@ -109,7 +147,15 @@ export function mountNavigation(doc, show, ctx) {
       title.textContent = MENUS[selected];
       views.hidden = !["home", "settings"].includes(selected);
       views.setAttribute("aria-label", MENUS[selected] + " views");
+      placeMark();
       sync();
+    },
+    stop() {
+      resize?.disconnect();
+      stopMainKeys();
+      stopViewKeys();
+      for (const { button, choose } of options) button.removeEventListener("click", choose);
+      for (const part of [compact, head, session]) part.remove?.();
     },
     sync,
     updateSession,
