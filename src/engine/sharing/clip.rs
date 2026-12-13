@@ -83,6 +83,8 @@ pub(crate) struct ClipSession {
     pub peer_is_controller: bool,
     /// `cx.binding(peer).generation()`.
     pub generation: u64,
+    /// Peer mengiklankan `Caps::CLIP_MESH`.
+    pub mesh: bool,
 }
 
 struct PeerRec {
@@ -115,6 +117,8 @@ pub(crate) struct ClipPart {
     local_token: Option<u64>,
     /// Token hasil tulisan terakhir kita.
     write_token: Option<u64>,
+    /// Token yang kegagalan bacanya sudah diberitahukan (satu Notice per salinan).
+    read_fail_token: Option<u64>,
     written_offer: Option<OfferId>,
     quiet_until: Option<Instant>,
     status: ClipboardStatus,
@@ -150,6 +154,7 @@ impl ClipPart {
             pending_requests: BTreeMap::new(),
             pending_local: BTreeMap::new(),
             write_token: None,
+            read_fail_token: None,
             written_offer: None,
             quiet_until: None,
             status: ClipboardStatus::Idle,
@@ -224,6 +229,10 @@ impl ClipPart {
 
     /// Baca ulang izin peer; teruskan perubahan ke `ClipSync`.
     fn refresh_perms(&mut self, cx: &mut HookCtx<'_>) -> Vec<ClipReqK2> {
+        // Dipanggil di awal setiap pintu masuk: peran pengendali ikut disegarkan.
+        self.ensure(cx);
+        let controller = cx.is_controller();
+        self.sync().set_controller(controller);
         let mut changed = Vec::new();
         for (p, rec) in self.peers.iter_mut() {
             if let Some((m, t)) = cx.perms(*p) {
@@ -311,7 +320,22 @@ impl ClipPart {
                             }
                             self.sync().on_local_read(version, read, env)
                         }
-                        _ => self.sync().on_local_read_failed(version, env),
+                        Ok(_) => self.sync().on_local_read_failed(version, env),
+                        Err(e) => {
+                            // Beberapa peer bisa meminta salinan yang sama.
+                            if self.read_fail_token.replace(env.token) != Some(env.token) {
+                                cx.emit(EngineEvent::Notice {
+                                    code: codes::NOT_AVAILABLE,
+                                    message: if e.kind() == io::ErrorKind::PermissionDenied {
+                                        "The operating system denied read access to the clipboard."
+                                    } else {
+                                        "Could not read the local clipboard."
+                                    }
+                                    .to_owned(),
+                                });
+                            }
+                            self.sync().on_local_read_failed(version, env)
+                        }
                     };
                     q.extend(outs);
                 }
@@ -330,7 +354,13 @@ impl ClipPart {
                             self.files.remove(offer);
                         }
                     }
-                    if self.is_hub() {
+                    // Isi dari pengendali bisa berupa terusan; asalnya sudah dicatat dari
+                    // tawarannya. Selain itu asalnya adalah peer sumber itu sendiri.
+                    if self
+                        .peers
+                        .get(&p.source)
+                        .is_some_and(|r| r.role != Role::Controller)
+                    {
                         self.origin = Some(self.peer_name(p.source));
                         self.recipient = Some(self.me_name());
                     }
@@ -589,7 +619,11 @@ impl ClipPart {
             session: s.generation,
             mine,
             theirs,
-            caps: sync_caps(),
+            caps: if s.mesh {
+                sync_caps() | Caps::CLIP_MESH
+            } else {
+                sync_caps()
+            },
         };
         self.drive(cx, |c, env| c.peer_up(peer, info, env))
     }
@@ -649,16 +683,25 @@ impl ClipPart {
         {
             cx.emit(EngineEvent::Notice {
                 code: codes::NOT_AVAILABLE,
-                message: "The other device could not update its clipboard. Check its permissions in Devices."
+                message: "The other device did not accept the clipboard. In Devices, check its clipboard permissions and that it allows this computer to control it. Only this computer should have Control other devices turned on."
                     .into(),
             });
         }
         reqs.extend(self.run(cx, outs));
         if let Message::ClipOffer { origin, .. } = msg {
             if accepted {
-                self.origin = Some(PeerName {
-                    device: origin.id,
-                    name: origin.name.clone(),
+                // Hanya pengendali yang boleh menyebut asal lain (terusan hub).
+                let relayed = self
+                    .peers
+                    .get(&peer)
+                    .is_some_and(|r| r.role == Role::Controller);
+                self.origin = Some(if relayed {
+                    PeerName {
+                        device: origin.id,
+                        name: origin.name.clone(),
+                    }
+                } else {
+                    self.peer_name(peer)
                 });
                 self.recipient = Some(self.me_name());
             }
@@ -720,11 +763,19 @@ impl ClipPart {
     }
 
     fn set_paused(&mut self, cx: &mut HookCtx<'_>, on: bool) -> Vec<ClipReqK2> {
+        let resumed = self.paused && !on;
         self.paused = on;
         if on {
             self.announced.clear();
         }
-        self.drive(cx, |s, env| s.set_paused(on, env))
+        let reqs = self.drive(cx, |s, env| s.set_paused(on, env));
+        if resumed {
+            // Seperti isi saat aplikasi mulai: isi yang ada saat jeda berakhir tidak dibagikan
+            // otomatis, tetapi boleh diambil lewat perintah Kirim.
+            self.initial_token = Some(cx.clipboard().change_token());
+            self.seen_token = None;
+        }
+        reqs
     }
 
     pub fn on_focus_changed_k2(&mut self, cx: &mut HookCtx<'_>, new: FocusView) -> Vec<ClipReqK2> {
@@ -790,8 +841,9 @@ impl ClipPart {
         observation: ClipboardObservation,
     ) -> io::Result<Vec<ClipReqK2>> {
         let mut meta = cx.clipboard().peek()?;
+        let held = self.initial_token == Some(meta.token);
         if self.seen_token == Some(meta.token)
-            || (self.initial_token == Some(meta.token)
+            || (held
                 && (observation != ClipboardObservation::Send
                     || meta.ours
                     || self.sync().has_latest()))
@@ -823,7 +875,8 @@ impl ClipPart {
             token: meta.token,
         };
         let focus_env = (observation == ClipboardObservation::Poll).then_some(env);
-        let outs = self.sync().record_local_change(meta, focus_env);
+        // Isi tertahan (awal/jeda) yang diminta lewat Kirim tidak disebar ke peer mesh.
+        let outs = self.sync().record_local_change(meta, focus_env, !held);
         Ok(self.run(cx, outs))
     }
 
@@ -987,7 +1040,7 @@ fn send_notice(e: SendError) -> EngineEvent {
     let (code, message) = match e {
         SendError::NotController => (
             codes::NOT_CONTROLLER,
-            "Only the controller can send clipboard content.",
+            "The other device cannot receive the clipboard from this computer. Update Tetituts on it.",
         ),
         SendError::UnknownPeer => (codes::UNKNOWN_PEER, "The destination device is unknown."),
         SendError::Permission => (
@@ -1085,6 +1138,7 @@ mod tests {
         perms: BTreeMap<DeviceId, (Perms, Perms)>,
         focus: FocusView,
         t0: Instant,
+        controller: bool,
     }
 
     fn all() -> Perms {
@@ -1128,7 +1182,7 @@ mod tests {
             self.focus.clone()
         }
         fn is_controller(&self) -> bool {
-            false
+            self.controller
         }
         fn lease_active(&self, _: DeviceId) -> bool {
             false
@@ -1188,6 +1242,7 @@ mod tests {
                 perms,
                 focus,
                 t0: Instant::now(),
+                controller: !hub_peer,
             },
             h,
             part: ClipPart::new(ME, "saya".into(), false),
@@ -1196,6 +1251,7 @@ mod tests {
             name: "lawan".into(),
             peer_is_controller: hub_peer,
             generation: 1,
+            mesh: false,
         };
         r.part.session_up_k2(cx!(r), peer, s);
         r
@@ -1336,6 +1392,18 @@ mod tests {
     }
 
     #[test]
+    fn explicit_offer_from_ordinary_peer_applies_and_cannot_forge_origin() {
+        // T1 bukan pengendali perangkat ini. Tawaran otomatisnya ditolak, tawaran
+        // eksplisitnya diterima, dan asal yang ditampilkan selalu T1 sendiri.
+        let mut r = rig(false, FocusView::Local);
+        r.msg(T1, offer_text(1, false, "tolak"));
+        assert!(r.h.writes().is_empty());
+        r.msg(T1, offer_text(2, true, "terima"));
+        assert_eq!(r.h.content(), ClipContent::Text("terima".into()));
+        assert_eq!(r.part.view().origin.unwrap().device, T1);
+    }
+
+    #[test]
     fn pause_blocks_triggers_and_updates_view() {
         let mut r = rig(true, FocusView::Local);
         r.part
@@ -1350,6 +1418,27 @@ mod tests {
         r.h.external_set_text("y");
         r.tick(600);
         assert!(matches!(r.sent_kinds()[..], [Message::ClipAnnounce { .. }]));
+    }
+
+    #[test]
+    fn copy_made_while_paused_is_only_sent_when_requested() {
+        let mut r = rig(false, FocusView::Local);
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(true));
+        r.h.external_set_text("jeda");
+        r.tick(300);
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(false));
+        r.part.on_focus_changed_k2(cx!(r), FocusView::Peer(T1));
+        r.tick(600);
+        assert!(r.host.sent.is_empty());
+
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        assert!(matches!(
+            r.sent_kinds().as_slice(),
+            [Message::ClipOffer { explicit: true, payload: ClipPayload::Text(text), .. }] if text == "jeda"
+        ));
     }
 
     #[test]
@@ -1526,6 +1615,7 @@ mod tests {
                 name: "lawan".into(),
                 peer_is_controller: false,
                 generation: 2,
+                mesh: false,
             },
         );
         r.h.external_set_text("new");
@@ -1618,6 +1708,7 @@ mod tests {
                 name: "tujuan kedua".into(),
                 peer_is_controller: false,
                 generation: 1,
+                mesh: false,
             },
         );
         r.msg(

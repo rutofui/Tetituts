@@ -31,3 +31,17 @@ Finish or cancel transfers, return control locally and quit every Tetituts proce
 Install the intended build from the project, reopen it, and check the displayed peers, their permissions, screen layout and receive folder. Check reconnection before reenabling startup. Use a test host or isolated user account for side-by-side testing with a legacy build. A legacy executable may still write the same profile.
 
 If an upgrade fails, record the version, source of the package and error. Use a signed corrective release when available. For a pilot downgrade, use a known compatible installer only after all instances have quit and the profile format is confirmed compatible. If the profile contains `pairing-undo-v1.json`, close other instances, make sure the profile is writable, and open the same or a newer version that supports pairing recovery. Check the original peer fingerprint, sharing permissions and settings before a pilot downgrade. If recovery reports an error, keep the file and contact private support. Preserve the OS keyring and current trust records. Leave unfamiliar temporary receive directories in place if their ownership is uncertain. [Distribution testing](gerbang/GF-DIST.md) · [Report an ordinary bug](https://github.com/rutofui/Tetituts/issues/new/choose) · [Report a security concern privately](../SECURITY.md)
+
+## Clipboard sharing
+
+Both computers need the same Tetituts version and both clipboard permissions for each other in **Devices**. A controller is not required.
+
+- **What is shared.** Plain text up to 1 MiB, and files or folders. Images and rich formatting are not shared.
+- **Text.** A new copy is offered to every connected, permitted computer at once. The latest copy wins on all of them.
+- **Files.** Files are sent only when you choose **Files → Clipboard → Send to …**, or when the pointer of a controller moves to the destination. Wait for **Ready to paste**. Relayed Tailscale and Bluetooth routes limit each file to 5 MiB.
+- **Content copied before Tetituts started, or while sync was paused,** is not shared automatically. Use **Send to …** or copy it again.
+- **Concealed content** from password managers is never shared.
+- **Copying on two computers at the same moment** can leave them holding each other’s text. Copy again on either one.
+- **“The other device cannot receive the clipboard from this computer.”** The other computer runs an older version that accepts clipboard content only from its controller. Update it.
+- **“The operating system denied read access to the clipboard.”** On macOS, allow Tetituts under **System Settings → Privacy & Security → Paste from Other Apps**.
+- **Two computers that are not paired with each other** share the clipboard only through a controller paired with both, when its pointer moves to the destination.

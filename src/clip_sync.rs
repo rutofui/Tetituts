@@ -24,6 +24,17 @@
 //!   engine menulis ke OS dengan `expect_token` dan melapor lewat `publish_result`.
 //!   Salinan lokal baru di tengah jalan tidak pernah ditimpa.
 //!
+//! # Tanpa hub (`Caps::CLIP_MESH`)
+//! Antarpeer yang sama-sama mengiklankan `CLIP_MESH`, peran tidak membatasi teks:
+//! salinan teks diumumkan ke semua peer mesh berizin (`clip_read` saya, `clip_write`
+//! mereka), dan penerimanya langsung mengambil lalu menerapkannya tanpa menunggu
+//! fokus. `ClipOffer` eksplisit diterima dari peer berizin mana pun; tawaran otomatis
+//! tetap hanya dari pengendali pemegang lease `Focus`, dan hanya pengendali yang
+//! mengirimnya. Berkas tidak disebar: tetap target -> hub atau Kirim eksplisit.
+//! Isi tertahan (`announce = false`) tidak diumumkan dan tidak dilayani `ClipFetch`.
+//! ponytail: dua salinan di dua perangkat dalam selang satu RTT bisa berakhir
+//! tertukar sampai salinan berikutnya; pemutus seri butuh jam/urutan bersama.
+//!
 //! # Alur pesan (teks)
 //! `S: ClipAnnounce` -> hub `latest` -> (pemicu fokus) `ClipFetch` -> `S: ClipData`
 //! -> hub `ClipOffer` -> `D: Publish` -> `ClipResult` ke hub. Berkas memakai
@@ -249,6 +260,8 @@ struct PendingResult {
 struct Announced {
     version: u64,
     token: u64,
+    /// false: isi tertahan hanya boleh dikirim ke tujuan yang dipilih secara eksplisit.
+    shared: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -482,6 +495,11 @@ pub struct ClipSync {
     next_job: u64,
     visible_file_job: Option<u64>,
     handled: Option<Handled>,
+    /// (sumber, sesi, versi) teks peer mesh yang sudah diterapkan di sini.
+    mesh_handled: Option<(DeviceId, u64, u64)>,
+    /// Perangkat ini pengendali (`Settings.controller`). Tawaran otomatis yang
+    /// mengikuti fokus hanya milik pengendali.
+    controller: bool,
     pub(crate) permission_issue: Option<PermissionIssue>,
     outstanding: Vec<Outstanding>,
     /// Jalur yang ditampilkan di UI. Hanya jawaban tawaran ini boleh mengubah status kirim.
@@ -552,6 +570,8 @@ impl ClipSync {
             next_job: 0,
             visible_file_job: None,
             handled: None,
+            mesh_handled: None,
+            controller: false,
             permission_issue: None,
             outstanding: Vec::new(),
             pending_result: None,
@@ -582,6 +602,10 @@ impl ClipSync {
     #[cfg(feature = "net")]
     pub(crate) fn has_latest(&self) -> bool {
         self.latest.is_some()
+    }
+
+    pub fn set_controller(&mut self, on: bool) {
+        self.controller = on;
     }
 
     /// `Settings.name` berubah (berlaku untuk pengumuman/tawaran keluar berikutnya).
@@ -698,7 +722,9 @@ impl ClipSync {
             if let Some(l) = self.latest {
                 if role == Role::Controller
                     && l.source == Endpoint::Local
-                    && self.announced.is_some_and(|a| a.token == env.token)
+                    && self
+                        .announced
+                        .is_some_and(|a| a.shared && a.token == env.token)
                     && (!old_perms.0.clip_read
                         || (matches!(l.kind, ClipKind::Files { .. }) && !old_perms.0.files_send))
                 {
@@ -779,6 +805,9 @@ impl ClipSync {
             self.announced = None;
             self.cancel_outstanding(|_| true, &mut out);
             self.withdraw_inflight(None, &mut out);
+        } else {
+            // Isi yang disalin selama jeda boleh dicatat ulang oleh Kirim eksplisit.
+            self.last_token = None;
         }
         self.drain(&mut out);
         out
@@ -787,7 +816,7 @@ impl ClipSync {
     // ------------------------------------------------------------ sumber
 
     pub fn on_local_change(&mut self, meta: ClipMeta, env: Env) -> Vec<Output> {
-        self.record_local_change(meta, Some(env))
+        self.record_local_change(meta, Some(env), true)
     }
 
     /// Tanpa `focus_env`, pemanggil memilih tujuan setelah salinan tercatat.
@@ -795,6 +824,7 @@ impl ClipSync {
         &mut self,
         meta: ClipMeta,
         focus_env: Option<Env>,
+        announce: bool,
     ) -> Vec<Output> {
         let mut out = Vec::new();
         if self.last_token == Some(meta.token) {
@@ -835,16 +865,32 @@ impl ClipSync {
                 return out;
             }
         }
-        self.local_version += 1;
+        // Satu deret versi untuk pengumuman dan tawaran: penerima mesh memakai satu
+        // batas basi per (sumber, sesi) untuk keduanya.
+        self.out_version += 1;
+        self.local_version = self.out_version;
         let version = self.local_version;
         self.announced = Some(Announced {
             version,
             token: meta.token,
+            shared: announce,
         });
+        // Pengendali menerima semua jenis. Peer mesh lain hanya teks, dan hanya bila
+        // izin kedua arah sudah ada.
+        // ponytail: berkas tidak disebar ke semua peer (bisa ber-GiB per salinan);
+        // berkas mengikuti fokus hub atau Kirim eksplisit.
+        let text = matches!(kind, ClipKind::Text { .. });
         let controllers: Vec<_> = self
             .peers
             .iter()
-            .filter(|(_, p)| p.info.role == Role::Controller)
+            .filter(|(_, p)| {
+                announce
+                    && (p.info.role == Role::Controller
+                        || (text
+                            && p.info.caps.contains(Caps::CLIP_MESH)
+                            && p.info.mine.clip_read
+                            && p.info.theirs.clip_write))
+            })
             .map(|(&id, _)| id)
             .collect();
         for peer in controllers {
@@ -928,10 +974,10 @@ impl ClipSync {
         for w in waiters {
             match w {
                 Waiter::Peer(p) => {
-                    let ok = self
-                        .peers
-                        .get(&p)
-                        .is_some_and(|s| s.info.role == Role::Controller && s.info.mine.clip_read);
+                    let ok = self.peers.get(&p).is_some_and(|s| {
+                        (s.info.role == Role::Controller || s.info.caps.contains(Caps::CLIP_MESH))
+                            && s.info.mine.clip_read
+                    });
                     if ok {
                         self.send(
                             &mut out,
@@ -941,7 +987,8 @@ impl ClipSync {
                                 text: text.clone(),
                             },
                         );
-                        sent = true;
+                        // Peer mesh menerapkan sendiri dan tidak membalas ClipResult.
+                        sent |= !self.peers[&p].info.caps.contains(Caps::CLIP_MESH);
                     }
                 }
                 Waiter::Hub => self.accept_fetched(Endpoint::Local, 0, version, text.clone()),
@@ -978,14 +1025,19 @@ impl ClipSync {
             return out;
         };
         let role = ps.info.role;
+        // Peer mesh setara: boleh menjadi sumber maupun tujuan apa pun perannya.
+        let mesh = ps.info.caps.contains(Caps::CLIP_MESH);
         match msg {
-            Message::ClipAnnounce { version, kind } if role == Role::Target => {
+            // Berkas hanya diumumkan target ke hubnya; mesh hanya menyebar teks.
+            Message::ClipAnnounce { version, kind }
+                if role == Role::Target || (mesh && matches!(kind, ClipKind::Text { .. })) =>
+            {
                 self.handle_announce(peer, *version, *kind, env, &mut out);
             }
-            Message::ClipFetch { version } if role == Role::Controller => {
+            Message::ClipFetch { version } if role == Role::Controller || mesh => {
                 self.handle_fetch(peer, *version, &mut out);
             }
-            Message::ClipData { version, text } if role == Role::Target => {
+            Message::ClipData { version, text } if role == Role::Target || mesh => {
                 self.handle_data(peer, *version, text, env, &mut out);
             }
             Message::ClipOffer {
@@ -994,7 +1046,7 @@ impl ClipSync {
                 payload,
                 ..
             } => self.handle_offer(peer, *version, *explicit, payload, env, &mut out),
-            Message::ClipResult { version, applied } if role == Role::Target => {
+            Message::ClipResult { version, applied } if role == Role::Target || mesh => {
                 self.expire_text_result(env.now, &mut out);
                 self.handle_result(peer, *version, *applied, &mut out);
             }
@@ -1059,7 +1111,10 @@ impl ClipSync {
         if self.paused || !ps.info.mine.clip_read {
             return;
         }
-        if self.announced.map(|a| a.version) != Some(version) {
+        if !self
+            .announced
+            .is_some_and(|a| a.shared && a.version == version)
+        {
             return;
         }
         // Selalu baca ulang: bila baca sebelumnya gagal tanpa laporan, penanti lama
@@ -1140,7 +1195,9 @@ impl ClipSync {
             ClipPayload::Files { .. } => self.caps.files,
         };
         let lease_ok = matches!(self.lease, Some((p, LeasePurpose::Focus)) if p == peer);
-        if role != Role::Controller || !supported || (!explicit && !lease_ok) {
+        // Eksplisit: dari peer berizin mana pun. Otomatis: hanya dari pengendali
+        // yang memegang lease Focus.
+        if !supported || (!explicit && (role != Role::Controller || !lease_ok)) {
             self.reject_offer(peer, version, payload, out);
             return;
         }
@@ -1179,6 +1236,12 @@ impl ClipSync {
             }
         };
         self.drain(out);
+        // Clipboard lokal akan berisi tawaran ini: isi peer yang tercatat sebagai
+        // `latest` bukan lagi isi clipboard, jadi tidak boleh dikirim ulang.
+        if self.latest.is_some_and(|l| l.source != Endpoint::Local) {
+            self.cancel_outstanding(|_| true, out);
+            self.clear_latest();
+        }
         match payload {
             ClipPayload::Text(_) => {
                 self.apply_prepared(prepared, Some(peer), version, None, out);
@@ -1343,7 +1406,10 @@ impl ClipSync {
     pub fn send_to(&mut self, peer: DeviceId, env: Env) -> Result<Vec<Output>, SendError> {
         self.supersede_send_status();
         let ps = self.peers.get(&peer).ok_or(SendError::UnknownPeer)?;
-        if ps.info.role != Role::Target {
+        // Peer versi lama hanya menerima dari pengendalinya.
+        if !ps.info.caps.contains(Caps::CLIP_MESH)
+            && !(self.controller && ps.info.role == Role::Target)
+        {
             return Err(SendError::NotController);
         }
         if self.paused {
@@ -1645,6 +1711,12 @@ impl ClipSync {
                     }
                     Err(_) => {
                         self.drain(&mut out);
+                        // Ditolak (mis. basi karena isinya sudah diterapkan): jangan
+                        // biarkan status "menyiapkan berkas" menggantung.
+                        if self.visible_file_job == Some(file.id) {
+                            self.visible_file_job = None;
+                            out.push(Output::Status(ClipboardStatus::Idle));
+                        }
                         out.push(Output::CancelFiles {
                             peer: Endpoint::Peer(s),
                             offer,
@@ -1850,6 +1922,7 @@ impl ClipSync {
                         .retain(|(wv, w)| !(*wv == v && *w == Waiter::Hub));
                 }
                 self.jobs.retain(|j| j.stage != Stage::WaitText);
+                self.mesh_handled = None;
                 out.push(Output::Status(ClipboardStatus::Failed));
             }
         }
@@ -1937,15 +2010,19 @@ impl ClipSync {
 
     fn source_leg_ok(&self, s: DeviceId) -> bool {
         self.peers.get(&s).is_some_and(|p| {
-            p.info.role == Role::Target && p.info.mine.clip_write && p.info.theirs.clip_read
+            (p.info.role == Role::Target || p.info.caps.contains(Caps::CLIP_MESH))
+                && p.info.mine.clip_write
+                && p.info.theirs.clip_read
         })
     }
 
     fn dest_leg_ok(&self, d: Endpoint) -> bool {
         match d {
-            Endpoint::Local => self.is_hub(),
+            Endpoint::Local => true,
             Endpoint::Peer(p) => self.peers.get(&p).is_some_and(|p| {
-                p.info.role == Role::Target && p.info.mine.clip_read && p.info.theirs.clip_write
+                (p.info.role == Role::Target || p.info.caps.contains(Caps::CLIP_MESH))
+                    && p.info.mine.clip_read
+                    && p.info.theirs.clip_write
             }),
         }
     }
@@ -1981,6 +2058,7 @@ impl ClipSync {
         self.fetch = None;
         self.jobs.clear();
         self.handled = None;
+        self.mesh_handled = None;
     }
 
     fn clear_latest(&mut self) {
@@ -1989,6 +2067,7 @@ impl ClipSync {
         self.fetch = None;
         self.jobs.clear();
         self.handled = None;
+        self.mesh_handled = None;
     }
 
     fn cache_matches(&self, l: &Latest) -> bool {
@@ -2005,10 +2084,38 @@ impl ClipSync {
         if self.paused {
             return;
         }
+        // Mesh: teks dari peer mesh langsung diterapkan di sini, tanpa menunggu fokus.
+        // Eksplisit secara internal supaya tidak terikat fokus/lease.
+        let mesh_text = match l.source {
+            Endpoint::Peer(s) if matches!(l.kind, ClipKind::Text { .. }) => self
+                .peers
+                .get(&s)
+                .is_some_and(|p| p.info.caps.contains(Caps::CLIP_MESH))
+                .then_some((s, l.session, l.version)),
+            _ => None,
+        };
+        if mesh_text.is_some() && self.mesh_handled != mesh_text {
+            self.mesh_handled = mesh_text;
+            let _ = self.start_job(Endpoint::Local, true, env, out);
+        }
         let Some(dest) = self.focus_dest() else {
             return;
         };
         if dest == l.source {
+            return;
+        }
+        // Tawaran otomatis mengikuti fokus hanya dari hub ke targetnya.
+        let auto_ok = match dest {
+            Endpoint::Local => mesh_text.is_none() && self.is_hub(),
+            Endpoint::Peer(p) => {
+                self.controller
+                    && self
+                        .peers
+                        .get(&p)
+                        .is_some_and(|p| p.info.role == Role::Target)
+            }
+        };
+        if !auto_ok {
             return;
         }
         let key = (dest, l.source, l.session, l.version);
@@ -2059,7 +2166,11 @@ impl ClipSync {
         let Some(l) = self.latest else {
             return Err(SendError::NothingToSend);
         };
-        if l.source == Endpoint::Local && self.announced.is_none_or(|a| a.token != env.token) {
+        if l.source == Endpoint::Local
+            && self
+                .announced
+                .is_none_or(|a| a.token != env.token || (!explicit && !a.shared))
+        {
             return Err(SendError::NothingToSend);
         }
         if l.source == dest {
@@ -2820,12 +2931,26 @@ mod tests {
     // ---------------------------------------------------------------- 8
 
     #[test]
-    fn ordinary_peer_cannot_forge_origin_or_explicit() {
-        for (explicit, files) in [(false, false), (true, false), (true, true)] {
-            let (mut s, h, t) = star(1);
-            let a = t[0];
-            // Target (bukan Controller bagi hub) mengirim ClipOffer ke hub: ditolak,
-            // eksplisit atau tidak, karena hanya `Role::Controller` boleh menawarkan.
+    fn ordinary_peer_offer_needs_explicit_and_write_permission() {
+        // Peer biasa (bukan pengendali): tawaran otomatis selalu ditolak; tawaran
+        // eksplisit hanya diterima bila perangkat ini memberinya izin tulis.
+        for (explicit, files, write) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, false),
+        ] {
+            let mut s = Sim::new();
+            let h = s.add("hub");
+            let a = s.add("a");
+            s.link_with(
+                h,
+                a,
+                Perms {
+                    clip_write: write,
+                    ..full_perms()
+                },
+                full_perms(),
+            );
             let offer_id = [9u8; 16];
             let payload = if files {
                 ClipPayload::Files { offer: offer_id }
@@ -2855,6 +2980,251 @@ mod tests {
                     .contains(&(Endpoint::Peer(s.id(a)), offer_id)));
             }
         }
+    }
+
+    // ---------------------------------------------------------------- mesh
+
+    fn mesh(n: usize) -> (Sim, Vec<NodeId>) {
+        let mut s = Sim::new();
+        let nodes: Vec<NodeId> = (0..n).map(|i| s.add(&format!("m{i}"))).collect();
+        for i in 0..n {
+            for j in i + 1..n {
+                s.link_mesh(nodes[i], nodes[j]);
+            }
+        }
+        (s, nodes)
+    }
+
+    #[test]
+    fn mesh_copy_reaches_every_peer_without_controller_or_focus() {
+        let (mut s, m) = mesh(3);
+        s.copy_text(m[1], "dari-b");
+        s.run();
+        for n in [m[0], m[2]] {
+            assert_eq!(s.text(n).as_deref(), Some("dari-b"));
+            assert_eq!(publishes(&s, n), 1);
+        }
+        // Penerima tidak mengumumkan ulang isi yang diterimanya.
+        assert_eq!(s.count_all(is_announce), 2);
+        assert_eq!(s.count_all(is_offer), 0);
+        // Salinan berikutnya, dari perangkat lain, menang di semua perangkat.
+        s.copy_text(m[2], "dari-c");
+        s.run();
+        for n in [m[0], m[1]] {
+            assert_eq!(s.text(n).as_deref(), Some("dari-c"));
+        }
+    }
+
+    #[test]
+    fn mesh_respects_permissions_pause_and_sensitive_content() {
+        let (mut s, m) = mesh(3);
+        // m0 tidak mengizinkan m1 menulis clipboard-nya.
+        s.set_perms(
+            m[0],
+            m[1],
+            Perms {
+                clip_write: false,
+                ..full_perms()
+            },
+            full_perms(),
+        );
+        s.pause(m[2], true);
+        s.copy_text(m[1], "x");
+        s.run();
+        assert_eq!(s.text(m[0]), None);
+        assert_eq!(s.text(m[2]), None);
+        assert_eq!(s.count_sent(m[1], m[0], is_announce), 0);
+        assert!(!s.nodes[m[1]].statuses.contains(&ClipboardStatus::Failed));
+    }
+
+    #[test]
+    fn mesh_files_are_not_pushed_but_explicit_send_works_from_any_device() {
+        let (mut s, m) = mesh(2);
+        let files = Perms {
+            files_send: true,
+            files_receive: true,
+            ..full_perms()
+        };
+        s.set_perms(m[0], m[1], files, files);
+        s.copy_files(m[1], vec!["/tmp/ws14-mesh".into()]);
+        s.run();
+        assert_eq!(s.count_all(is_announce), 0);
+        assert_eq!(s.count_all(is_offer), 0);
+        s.send_to(m[1], m[0]).unwrap();
+        s.run();
+        assert_eq!(s.count_sent(m[0], m[1], |x| is_result(x, true)), 1);
+
+        s.copy_text(m[0], "teks");
+        s.run();
+        assert_eq!(s.text(m[1]).as_deref(), Some("teks"));
+    }
+
+    #[test]
+    fn mesh_send_after_receiving_an_offer_does_not_send_stale_text() {
+        let (mut s, m) = mesh(4);
+        let (a, b, c, d) = (m[0], m[1], m[2], m[3]);
+        let files = Perms {
+            files_send: true,
+            files_receive: true,
+            ..full_perms()
+        };
+        s.set_perms(a, b, files, files);
+        s.copy_text(d, "foo");
+        s.run();
+        assert_eq!(s.text(a).as_deref(), Some("foo"));
+        // B mengirim berkas eksplisit ke A: clipboard A bukan lagi "foo".
+        s.copy_files(b, vec!["/tmp/ws14-mesh".into()]);
+        s.run();
+        s.send_to(b, a).unwrap();
+        s.run();
+        assert_eq!(s.count_sent(a, b, |x| is_result(x, true)), 1);
+        assert_eq!(s.send_to(a, c), Err(SendError::NothingToSend));
+        assert_eq!(s.count_sent(a, c, is_offer), 0);
+    }
+
+    #[test]
+    fn mesh_source_stays_idle_and_failed_fetch_is_retried() {
+        let (mut s, m) = mesh(2);
+        s.copy_text(m[0], "x");
+        s.run();
+        // Peer mesh menerapkan sendiri tanpa ClipResult: sumber tidak "Sending".
+        assert!(!s.nodes[m[0]].statuses.contains(&ClipboardStatus::Sending));
+        // Fetch yang tak terjawab boleh diulang pada pemicu berikutnya.
+        s.copy_text(m[0], "y");
+        s.step_where(|e| matches!(e, Event::Msg { msg, .. } if is_announce(msg)));
+        s.drop_where(|e| matches!(e, Event::Msg { msg, .. } if is_fetch(msg)));
+        s.run();
+        s.advance(FETCH_TIMEOUT);
+        s.tick(m[1]);
+        s.focus(m[1], FocusView::Peer(s.id(m[0])));
+        s.focus(m[1], FocusView::Local);
+        s.run();
+        assert_eq!(s.text(m[1]).as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn held_content_sent_explicitly_is_not_announced_or_served() {
+        // T: target hub H (mesh) dan setara dengan B (mesh).
+        let mut s = Sim::new();
+        s.mesh = true;
+        let (h, t, b) = (s.add("hub"), s.add("t"), s.add("b"));
+        s.link(h, t);
+        s.link_mesh(t, b);
+        s.nodes[t].handle.external_set_text("tertahan");
+        let meta = s.nodes[t].clip.peek().unwrap();
+        let o = s.nodes[t].sync.record_local_change(meta, None, false);
+        s.emit(t, o);
+        s.send_to(t, b).unwrap();
+        s.run();
+        assert_eq!(s.text(b).as_deref(), Some("tertahan"));
+        assert_eq!(s.count_sent(t, h, |_| true), 0);
+        let no_read = Perms {
+            clip_read: false,
+            ..full_perms()
+        };
+        s.set_perms(h, t, full_perms(), no_read);
+        s.set_perms(h, t, full_perms(), full_perms());
+        s.run();
+        assert_eq!(s.count_sent(t, h, is_announce), 0);
+        // Peer berizin baca yang menebak versinya tidak dilayani.
+        let v = s.nodes[t].sync.local_version;
+        let (hid, env) = (
+            s.id(h),
+            Env {
+                now: s.now,
+                token: s.nodes[t].clip.change_token(),
+            },
+        );
+        let o = s.nodes[t]
+            .sync
+            .on_message(hid, &Message::ClipFetch { version: v }, env);
+        assert!(o.is_empty());
+    }
+
+    #[test]
+    fn held_content_sent_by_controller_does_not_follow_focus() {
+        let mut s = Sim::new();
+        s.mesh = true;
+        let (h, b, c) = (s.add("hub"), s.add("b"), s.add("c"));
+        s.link(h, b);
+        s.link(h, c);
+        s.nodes[h].handle.external_set_text("tertahan");
+        let meta = s.nodes[h].clip.peek().unwrap();
+        let o = s.nodes[h].sync.record_local_change(meta, None, false);
+        s.emit(h, o);
+        s.send_to(h, b).unwrap();
+        s.run();
+        assert_eq!(s.text(b).as_deref(), Some("tertahan"));
+        focus_on(&mut s, h, c);
+        s.run();
+        assert_eq!(s.count_sent(h, c, is_offer), 0);
+        assert_eq!(s.text(c), None);
+        s.copy_text(h, "baru");
+        s.run();
+        assert_eq!(s.text(c).as_deref(), Some("baru"));
+    }
+
+    #[test]
+    fn no_controller_focus_change_sends_no_automatic_offer() {
+        // Pointer bersama tanpa pengendali: fokus bisa pindah ke peer, tetapi tawaran
+        // otomatis hanya milik pengendali.
+        let (mut s, m) = mesh(2);
+        s.copy_text(m[0], "x");
+        s.run();
+        s.focus(m[0], FocusView::Peer(s.id(m[1])));
+        s.focus(m[1], FocusView::Peer(s.id(m[0])));
+        s.run();
+        assert_eq!(s.count_all(is_offer), 0);
+        assert!(!s.nodes[m[0]].statuses.contains(&ClipboardStatus::Failed));
+    }
+
+    #[test]
+    fn mesh_explicit_offer_after_announce_is_not_stale() {
+        let (mut s, m) = mesh(2);
+        s.copy_text(m[0], "satu");
+        s.run();
+        s.copy_text(m[0], "dua");
+        s.run();
+        // Kirim eksplisit memakai deret versi yang sama dengan pengumuman.
+        s.send_to(m[0], m[1]).unwrap();
+        s.run();
+        assert_eq!(s.count_sent(m[1], m[0], |x| is_result(x, false)), 0);
+        assert_eq!(s.count_sent(m[1], m[0], |x| is_result(x, true)), 1);
+        assert_eq!(s.text(m[1]).as_deref(), Some("dua"));
+    }
+
+    #[test]
+    fn mesh_hub_gets_target_copy_at_once_and_still_relays_on_focus() {
+        let mut s = Sim::new();
+        s.mesh = true;
+        let h = s.add("hub");
+        let b = s.add("b");
+        let c = s.add("c");
+        s.link(h, b);
+        s.link(h, c);
+        // Pointer hub sedang di B saat B menyalin: hub langsung menerimanya.
+        focus_on(&mut s, h, b);
+        s.copy_text(b, "dari-b");
+        s.run();
+        assert_eq!(s.text(h).as_deref(), Some("dari-b"));
+        // B dan C tidak berpasangan: C menerimanya lewat hub saat fokus pindah.
+        focus_on(&mut s, h, c);
+        s.run();
+        assert_eq!(s.text(c).as_deref(), Some("dari-b"));
+        assert_eq!(publishes(&s, b), 0);
+    }
+
+    #[test]
+    fn mesh_is_not_used_with_peers_that_do_not_advertise_it() {
+        // Peer versi lama (tanpa CLIP_MESH): perilaku hub lama tetap berlaku.
+        let mut s = Sim::new();
+        let (x, y) = (s.add("x"), s.add("y"));
+        s.link(x, y);
+        s.copy_text(x, "lama");
+        s.run();
+        assert_eq!(s.text(y), None);
+        assert_eq!(s.count_all(is_announce), 0);
+        assert_eq!(s.send_to(y, x), Err(SendError::NotController));
     }
 
     // ---------------------------------------------------------------- 9, 10

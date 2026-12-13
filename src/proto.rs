@@ -86,6 +86,9 @@ bitflags::bitflags! {
         const CLIP_PREPARE_PROGRESS = 1 << 11;
         /// Mode pointer bersama: satu kursor terlihat di seluruh perangkat.
         const SHARED_POINTER   = 1 << 12;
+        /// Clipboard tanpa hub: menerima pengumuman teks dan kiriman eksplisit dari
+        /// peer berizin mana pun, bukan hanya dari pengendali.
+        const CLIP_MESH        = 1 << 13;
     }
 }
 
