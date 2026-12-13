@@ -260,7 +260,7 @@ struct PendingResult {
 struct Announced {
     version: u64,
     token: u64,
-    /// false: isi tertahan yang hanya dikirim lewat Kirim; tidak dilayani `ClipFetch`.
+    /// false: isi tertahan hanya boleh dikirim ke tujuan yang dipilih secara eksplisit.
     shared: bool,
 }
 
@@ -722,7 +722,9 @@ impl ClipSync {
             if let Some(l) = self.latest {
                 if role == Role::Controller
                     && l.source == Endpoint::Local
-                    && self.announced.is_some_and(|a| a.token == env.token)
+                    && self
+                        .announced
+                        .is_some_and(|a| a.shared && a.token == env.token)
                     && (!old_perms.0.clip_read
                         || (matches!(l.kind, ClipKind::Files { .. }) && !old_perms.0.files_send))
                 {
@@ -2164,7 +2166,11 @@ impl ClipSync {
         let Some(l) = self.latest else {
             return Err(SendError::NothingToSend);
         };
-        if l.source == Endpoint::Local && self.announced.is_none_or(|a| a.token != env.token) {
+        if l.source == Endpoint::Local
+            && self
+                .announced
+                .is_none_or(|a| a.token != env.token || (!explicit && !a.shared))
+        {
             return Err(SendError::NothingToSend);
         }
         if l.source == dest {
@@ -3112,6 +3118,14 @@ mod tests {
         s.run();
         assert_eq!(s.text(b).as_deref(), Some("tertahan"));
         assert_eq!(s.count_sent(t, h, |_| true), 0);
+        let no_read = Perms {
+            clip_read: false,
+            ..full_perms()
+        };
+        s.set_perms(h, t, full_perms(), no_read);
+        s.set_perms(h, t, full_perms(), full_perms());
+        s.run();
+        assert_eq!(s.count_sent(t, h, is_announce), 0);
         // Peer berizin baca yang menebak versinya tidak dilayani.
         let v = s.nodes[t].sync.local_version;
         let (hid, env) = (
@@ -3125,6 +3139,29 @@ mod tests {
             .sync
             .on_message(hid, &Message::ClipFetch { version: v }, env);
         assert!(o.is_empty());
+    }
+
+    #[test]
+    fn held_content_sent_by_controller_does_not_follow_focus() {
+        let mut s = Sim::new();
+        s.mesh = true;
+        let (h, b, c) = (s.add("hub"), s.add("b"), s.add("c"));
+        s.link(h, b);
+        s.link(h, c);
+        s.nodes[h].handle.external_set_text("tertahan");
+        let meta = s.nodes[h].clip.peek().unwrap();
+        let o = s.nodes[h].sync.record_local_change(meta, None, false);
+        s.emit(h, o);
+        s.send_to(h, b).unwrap();
+        s.run();
+        assert_eq!(s.text(b).as_deref(), Some("tertahan"));
+        focus_on(&mut s, h, c);
+        s.run();
+        assert_eq!(s.count_sent(h, c, is_offer), 0);
+        assert_eq!(s.text(c), None);
+        s.copy_text(h, "baru");
+        s.run();
+        assert_eq!(s.text(c).as_deref(), Some("baru"));
     }
 
     #[test]
