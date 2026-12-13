@@ -64,7 +64,12 @@ export function mountNavigation(doc, show, ctx) {
   session.hidden = check.hidden = progress.hidden = true;
   session.append(status, progress, shortcut, action, check);
   toolbar?.append(head, session);
-  let view, failedChord, current;
+  let view, shortcutFailure, current;
+  const shortcutKey = state => JSON.stringify([state?.controlled_by?.peer, state?.settings?.chord]);
+  function clearShortcutFailure() {
+    if (shortcutFailure) ctx.dismiss_notice(shortcutFailure.notice);
+    shortcutFailure = null;
+  }
   action.addEventListener("click", () => ctx.recover());
   check.addEventListener("click", () => ctx.recheck());
   function updateSession() {
@@ -78,7 +83,7 @@ export function mountNavigation(doc, show, ctx) {
     else action.removeAttribute("aria-disabled");
     const chord = current?.settings?.chord;
     shortcut.hidden = !view.command || !chord;
-    const hint = failedChord !== undefined && failedChord === JSON.stringify(chord) ? "Shortcut unavailable · Use the tray" : formatChord(chord, ctx.os ?? localOs());
+    const hint = shortcutFailure ? "Shortcut unavailable · Use the tray" : formatChord(chord, ctx.os ?? localOs());
     if (shortcut.textContent !== hint) shortcut.textContent = hint;
     check.hidden = view.kind !== "unknown" && !busy?.expired;
     progress.hidden = !busy;
@@ -108,8 +113,15 @@ export function mountNavigation(doc, show, ctx) {
     },
     sync,
     updateSession,
-    shortcutFailed() { failedChord = JSON.stringify(current?.settings?.chord); updateSession(); },
+    shortcutFailed(message) {
+      // Global shortcut registration belongs only to the incoming session.
+      if (view?.kind !== "incoming") return;
+      shortcutFailure = { key: shortcutKey(current), notice: ctx.notify(message) };
+      updateSession();
+    },
+    shortcutRestored() { clearShortcutFailure(); updateSession(); },
     update(state, count) {
+      if (shortcutFailure && shortcutFailure.key !== shortcutKey(state)) clearShortcutFailure();
       current = state;
       view = sessionView(state, ctx.os);
       pending.hidden = count === 0;

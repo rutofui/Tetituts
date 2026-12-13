@@ -185,7 +185,7 @@ pub(crate) enum CtlCmd {
         local_monitors: Vec<MonitorInfo>,
         peer_monitors: BTreeMap<DeviceId, Vec<MonitorInfo>>,
     },
-    Focus(FocusTarget),
+    Focus(FocusTarget, Option<u64>),
     BroadcastStart {
         members: Vec<(DeviceId, u16)>,
         mode: Mode,
@@ -308,6 +308,11 @@ pub(crate) enum LinkFault {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TargetEvent {
+    /// Local focus rights have ended, but the sink still owes key releases.
+    SharedFocusEnded {
+        peer: DeviceId,
+        gen: u64,
+    },
     /// `shared`: lease pointer bersama (bisa beberapa serentak, satu per peer).
     LeaseStarted {
         peer: DeviceId,
@@ -337,6 +342,8 @@ pub(crate) enum CtlEvent {
     /// Fokus router berubah (`RouterOut::FocusChanged`). Aktor memanggil
     /// `SharingHooks::on_focus_changed(old, new)` dan menyegarkan `AppState.focus`.
     Focus(FocusView),
+    /// A tagged desktop request settled, even if the visible focus never changed.
+    FocusRequestFinished(u64),
     /// Hasil lease pengendali (untuk `last_error`/Notice/UI; router sudah diberi tahu).
     /// `quiet`: hasil pointer bersama (lease `Follow`, atau lease ke peer bersama
     /// yang sudah berjalan); dicoba ulang diam-diam, tanpa Notice.

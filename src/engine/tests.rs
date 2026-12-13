@@ -280,6 +280,11 @@ fn focus_state_maps_router_view() {
         mode: Mode::Both,
         evicted: Vec::new(),
     };
+    let pending = focus_state(&FocusView::Local, Some(&bc));
+    assert_eq!(focus_state(&FocusView::Peer([3; 32]), Some(&bc)), pending);
+    assert_eq!(pending.mode, FocusMode::Broadcast);
+    assert_eq!(pending.members, Some(vec![]));
+    assert_eq!(pending.broadcast_mode, Some(api::BroadcastModeView::Both));
     // Anggota yang sudah dikeluarkan router tidak tampil; monitor dari parameter.
     let s = focus_state(
         &FocusView::Broadcast {
@@ -464,6 +469,39 @@ fn paired(peer: &Identity, dialed: &str) -> PairedPeer {
         initiator: true,
         dialed: Some(dialed.parse().unwrap()),
     }
+}
+
+#[test]
+fn later_snapshots_keep_the_latest_requested_focus_result() {
+    let (mut eng, _) = pairing_engine();
+    eng.core.pending_focus_request = Some(3);
+    eng.handle_ctl(CtlEvent::FocusRequestFinished(1));
+    assert_eq!(eng.core.focus_request_finished, None);
+    eng.handle_ctl(CtlEvent::FocusRequestFinished(3));
+    eng.handle_ctl(CtlEvent::FocusRequestFinished(2));
+    assert_eq!(eng.core.focus_request_finished, Some(3));
+}
+
+#[test]
+fn shared_focus_expiry_preserves_cleanup_and_ignores_stale_generations() {
+    let (mut eng, _) = pairing_engine();
+    let peer = [1; 32];
+    eng.core.shared_incoming.insert(peer, 2);
+    eng.core.shared_focus = Some((peer, 2));
+    eng.on_target_event(TargetEvent::SharedFocusEnded { peer, gen: 1 });
+    assert_eq!(eng.core.shared_focus, Some((peer, 2)));
+    eng.on_target_event(TargetEvent::SharedFocusEnded { peer, gen: 2 });
+    assert_eq!(eng.core.shared_focus, None);
+    assert_eq!(eng.core.shared_incoming.get(&peer), Some(&2));
+    eng.core.shared_focus = Some(([2; 32], 1));
+    eng.on_target_event(TargetEvent::LeaseEnded {
+        peer,
+        gen: 2,
+        why: EndReason::Expired,
+        shared: true,
+    });
+    assert!(eng.core.shared_incoming.is_empty());
+    assert_eq!(eng.core.shared_focus, Some(([2; 32], 1)));
 }
 
 #[test]

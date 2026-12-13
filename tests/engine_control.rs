@@ -364,6 +364,38 @@ fn revoking_control_permission_ends_the_active_lease() {
     assert!(never_controlled(&f, 0, QUIET));
 }
 
+#[test]
+fn pairing_again_updates_online_permissions_and_ends_revoked_control() {
+    let f = fleet(1);
+    let (controller, target) = (&f.controller, &f.targets[0]);
+    focus_and_hold(&f, 4);
+    wait_controlled(&f, 0);
+
+    let pair_again = |perms| {
+        pair(target, controller, perms, false);
+        target.expect_state("saved permissions", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == controller.id && p.online && p.my_perms == perms)
+        });
+        controller.expect_state("updated permissions on the live session", |s| {
+            s.peers
+                .iter()
+                .any(|p| p.id == target.id && p.online && p.their_perms == perms)
+        });
+    };
+    pair_again(Perms::default());
+    expect_lease_gone(&f, 4);
+    assert_input_stops(&f, 9);
+    release(controller, &[4, 9]);
+
+    pair_again(control());
+    assert!(is_local(&controller.state()));
+    focus_and_hold(&f, 10);
+    release(controller, &[10]);
+    assert!(wait_got(&target.sink, WAIT, key_up(10)));
+}
+
 /// Kebijakan grant di SISI TUJUAN (pengendali tidak boleh jadi satu-satunya penjaga):
 /// izin dicabut, pengendali tidak mendengar `PermsChanged` (tautan ke pengendali tertahan).
 #[test]

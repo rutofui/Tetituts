@@ -1,6 +1,7 @@
 //! Keputusan kepercayaan, izin dan opsi koneksi per perangkat.
 
 use super::*;
+use crate::proto::Perms;
 
 /// Muat entri kepercayaan satu per satu (K30-21): entri rusak atau id ganda
 /// DIBUANG (bukan gagal total); jumlah yang dibuang dikembalikan untuk `Notice`.
@@ -185,22 +186,19 @@ impl Engine {
     pub(super) fn cmd_set_perms(
         &mut self,
         peer: DeviceId,
-        perms: crate::proto::Perms,
+        perms: Perms,
     ) -> Result<Reply, EngineError> {
         let mut candidate = self.require_peer(&peer)?;
         let old = candidate.perms;
         candidate.perms = perms;
         self.commit_peers(Some(candidate), None)
             .map_err(|e| storage_err(&e))?;
-        if let Some(live) = self
-            .core
-            .peers
-            .get(&peer)
-            .and_then(|e| e.live.as_ref())
-            .filter(|l| l.exposed)
-        {
-            let _ = live.mux.send_msg(Message::PermsChanged { perms });
-        }
+        self.apply_committed_perms(peer, old, perms);
+        Ok(Reply::Done)
+    }
+
+    /// SetPerms dan pairing ulang hanya boleh mengubah sesi setelah izin tersimpan.
+    pub(super) fn apply_committed_perms(&mut self, peer: DeviceId, old: Perms, perms: Perms) {
         let broadcast_lease = matches!(
             self.core.incoming,
             Some((p, _, LeasePurpose::Broadcast { .. })) if p == peer
@@ -211,6 +209,16 @@ impl Engine {
                 peer,
                 why: EndReason::Revoked,
             });
+            self.maybe_clear_target_roster();
+        }
+        if let Some(live) = self.core.peers.get(&peer).and_then(|e| e.live.as_ref()) {
+            // Hello sudah dibuat ketika sesi dimulai. Bila izin baru tidak bisa
+            // dikirim berurutan sesudahnya, sesi baru akan membawa izin terkini.
+            if old != perms
+                && (!live.exposed || live.mux.send_msg(Message::PermsChanged { perms }).is_err())
+            {
+                self.end_session(peer, None, CloseWhy::Local);
+            }
         }
         // `perms.control` saya ikut menentukan `shared` peer ini.
         self.push_peer_params(peer);
@@ -222,7 +230,6 @@ impl Engine {
         // Roster tujuan memuat `files_receive` hub dari izin ini.
         self.core.peers_dirty = true;
         self.dirty();
-        Ok(Reply::Done)
     }
 
     pub(super) fn cmd_set_peer_options(

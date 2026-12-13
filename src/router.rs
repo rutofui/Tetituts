@@ -677,6 +677,13 @@ impl Router {
         }
     }
 
+    pub(crate) fn switching_focus(&self) -> Option<DeviceId> {
+        match self.state {
+            State::Switching(_) => self.heading(),
+            _ => None,
+        }
+    }
+
     /// Mode capture yang diminta router terakhir (syarat H5 di engine).
     pub fn capture_mode(&self) -> CaptureMode {
         self.capture
@@ -756,14 +763,19 @@ impl Router {
             RouterIn::BroadcastStart { members, mode } => {
                 self.on_broadcast_start(members, mode, now, held, &mut out)
             }
-            RouterIn::BroadcastStop => self.go_local(
-                Leave {
-                    lease_alive: true,
-                    source_alive: true,
-                    at: None,
-                },
-                &mut out,
-            ),
+            RouterIn::BroadcastStop => {
+                // A delayed Cancel after a rejected start cannot end unrelated control.
+                if self.broadcasting() {
+                    self.go_local(
+                        Leave {
+                            lease_alive: true,
+                            source_alive: true,
+                            at: None,
+                        },
+                        &mut out,
+                    );
+                }
+            }
             RouterIn::Follow { peer } => self.on_follow(peer, now, held, &mut out),
             RouterIn::Injected { x, y, dx, dy } => {
                 // Hanya pemegang yang diam (`Local` + `Observe`) yang menilai tepi.

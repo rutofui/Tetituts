@@ -1546,6 +1546,14 @@ impl ClipSync {
     }
 
     #[cfg(feature = "net")]
+    pub(crate) fn has_pending_receive(&self) -> bool {
+        !self.staging.is_empty()
+            || !self.jobs.is_empty()
+            || !self.inflight.is_empty()
+            || self.retry.is_some()
+    }
+
+    #[cfg(feature = "net")]
     pub(crate) fn preparing_route(&self) -> Option<(Endpoint, Endpoint)> {
         Some((self.latest?.source, self.jobs.last()?.dest))
     }

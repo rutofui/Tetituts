@@ -568,6 +568,55 @@ test("review names each monitor and input, and only confirmed receivers count af
   m.panel.unmount();
 });
 
+test("a local snapshot before the first grant keeps Broadcast cancellable", async () => {
+  await withFocus(async () => {
+    const { m, raw } = await idle({ ok: true });
+    const hiddenReturn = m.doc.createElement("button");
+    hiddenReturn.setAttribute("data-session-return", "");
+    hiddenReturn.hidden = true;
+    m.doc.querySelector("[data-sidebar]").append(hiddenReturn);
+    pick(m, A);
+    btn(m.root, "start").focus();
+    btn(m.root, "start").click();
+    await tick();
+    m.panel.update(raw.state);
+    const cancel = btn(m.root, "stop");
+    assert.equal(cancel.hidden, false);
+    assert.equal(isOff(cancel), false);
+    assert.equal(m.doc.activeElement, cancel);
+    assert.doesNotMatch(text(m.root), /Receiving broadcast/);
+    cancel.click();
+    cancel.click();
+    await tick();
+    assert.equal(calls(m, "broadcast_stop").length, 1);
+    assert.doesNotMatch(text(m.root), /Waiting for the devices/);
+    assert.equal(btn(m.root, "start").hidden, false);
+    assert.equal(m.doc.activeElement, btn(m.root, "start"));
+    m.panel.update({ ...raw.state, broadcast_finished: 1 });
+    assert.match(text(m.root), /Broadcast cancelled/);
+    assert.doesNotMatch(text(m.root), /Stop requested/);
+    m.panel.unmount();
+  });
+});
+
+test("a Broadcast rejection ends the wait even when the first snapshot arrives before the IPC reply", async () => {
+  for (const beforeReply of [false, true]) {
+    const { m, raw } = await idle({ ok: true });
+    const remote = { ...raw.state, focus: {mode:"remote", peer:C}, broadcast_finished:7 };
+    m.panel.update(remote);
+    pick(m, A);
+    btn(m.root, "start").click();
+    if (!beforeReply) await tick();
+    m.panel.update({ ...remote, broadcast_finished:8 });
+    await tick();
+    assert.equal(isOff(btn(m.root, "start")), false);
+    assert.equal(btn(m.root, "stop").hidden, true);
+    assert.doesNotMatch(text(m.root), /Waiting for the devices/);
+    assert.equal(calls(m, "broadcast_stop").length, 0);
+    m.panel.unmount();
+  }
+});
+
 test("the shell owns Stop Broadcast and receives keyboard focus after starting", async () => {
   await withFocus(async () => {
     const { m, raw } = await idle({ ok: true });

@@ -212,6 +212,7 @@ pub(super) struct Ctl {
     pub(super) members: BTreeMap<DeviceId, (u64, TargetInput)>,
     last_broadcast: u64,
     pub(super) broadcast_attempt: Option<u64>,
+    pending_focus: Option<(DeviceId, u64)>,
     /// Lease `Focus` yang sudah `Granted` tetapi router belum `Remote`
     /// (menunggu tuts dilepas): bila router membatalkannya karena tenggat,
     /// aktor/UI diberi `Unavailable` (K30-42).
@@ -264,6 +265,7 @@ impl Ctl {
             members: BTreeMap::new(),
             last_broadcast: 0,
             broadcast_attempt: None,
+            pending_focus: None,
             granted_wait: None,
             #[cfg(feature = "dev-hooks")]
             routing_capture: 0,
@@ -444,19 +446,27 @@ impl Ctl {
                 local_monitors,
                 peer_monitors,
             }),
-            CtlCmd::Focus(target) => {
-                if matches!(target, FocusTarget::Peer(_))
-                    && (self.capture.is_none() || self.control_blocked())
-                {
+            CtlCmd::Focus(target, request_id) => {
+                // A second tagged request cannot inherit or replace a switch
+                // already in progress, even when it names the same peer.
+                let busy = self.control_blocked()
+                    || (request_id.is_some() && self.router.switching_focus().is_some());
+                if matches!(target, FocusTarget::Peer(_)) && (self.capture.is_none() || busy) {
                     self.ev.ctl(CtlEvent::Unavailable {
                         action: UnavailableAction::Focus(target),
-                        reason: if self.control_blocked() {
+                        reason: if busy {
                             UnavailableReason::Busy
                         } else {
                             UnavailableReason::NoSource
                         },
                     });
+                    if let Some(id) = request_id {
+                        self.ev.ctl(CtlEvent::FocusRequestFinished(id));
+                    }
                 } else {
+                    if let (FocusTarget::Peer(peer), Some(id)) = (target, request_id) {
+                        self.pending_focus = Some((peer, id));
+                    }
                     // C3: pengguna menarik pointer ke sini selagi mengikuti.
                     self.claim_after |=
                         matches!(target, FocusTarget::Local) && self.belief.following().is_some();
@@ -465,6 +475,8 @@ impl Ctl {
             }
             CtlCmd::BroadcastStart { members, mode } => {
                 if !members.is_empty() && (self.capture.is_none() || self.control_blocked()) {
+                    self.last_broadcast += 1;
+                    self.ev.ctl(CtlEvent::BroadcastEnded(self.last_broadcast));
                     self.ev.ctl(CtlEvent::Unavailable {
                         action: UnavailableAction::Broadcast,
                         reason: if self.control_blocked() {
@@ -1096,6 +1108,12 @@ impl Ctl {
             }
         }
         // The last request can fail without ever changing the visible focus.
+        if let Some((peer, id)) = self.pending_focus {
+            if self.router.switching_focus() != Some(peer) {
+                self.pending_focus = None;
+                self.ev.ctl(CtlEvent::FocusRequestFinished(id));
+            }
+        }
         if !self.router.broadcasting() {
             if let Some(attempt) = self.broadcast_attempt.take() {
                 self.ev.ctl(CtlEvent::BroadcastEnded(attempt));

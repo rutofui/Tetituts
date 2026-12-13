@@ -250,11 +250,12 @@ impl Engine {
         e.dial.hold = false;
         e.dial.forced = p.initiator && e.live.is_none();
         e.dial.backoff.reset();
-        // Pairing ulang peer yang sedang tersambung mengganti izin saya: `shared`
-        // (dan parameter lain) di thread pengendali harus ikut.
-        self.push_peer_params(id);
-        self.core.peers_dirty = true;
-        self.dirty();
+        if let Some(previous) = old {
+            self.apply_committed_perms(id, previous.perms, p.perms);
+        } else {
+            self.core.peers_dirty = true;
+            self.dirty();
+        }
         Ok(())
     }
 

@@ -57,6 +57,9 @@ export function mount(root, ctx) {
   const sessionReturn = () => state?.controlled_by?.peer || state?.pointer_on ? null : doc.querySelector("[data-session-return]");
   let wasActive = active();
   let waiting = null;
+  let previousEnd = 0;
+  let cancelling = false;
+  const finished = () => (state?.broadcast_finished ?? 0) > previousEnd;
   let attempt = 0;
 
   // Anggota yang bisa dikirim: dipilih DAN masih tersedia.
@@ -75,6 +78,7 @@ export function mount(root, ctx) {
   }
   function forget() {
     ++attempt;
+    cancelling = false;
     clearTimeout(waiting);
     waiting = null;
     started.clear();
@@ -119,6 +123,7 @@ export function mount(root, ctx) {
     const targets = selectedTargets();
     if (dead || !canStart(targets)) return;
     forget();
+    previousEnd = state?.broadcast_finished ?? 0;
     const token = attempt;
     void call("broadcast_start", { members: targets, mode }).then((ok) => {
       if (dead || !ok) return;
@@ -128,6 +133,11 @@ export function mount(root, ctx) {
       // The command only acknowledges the request. Until focus arrives, do
       // not offer a second start or label anyone as receiving input.
       if (!active()) {
+        if (finished()) {
+          forget();
+          message = "No active Broadcast.";
+          return render();
+        }
         waiting = setTimeout(() => {
           if (dead || token !== attempt) return;
           forget();
@@ -141,11 +151,13 @@ export function mount(root, ctx) {
 
   function stop() {
     if (dead || busy) return;
-    // Berhasil = Broadcast ini berakhir: lupakan penanda walau snapshot non-aktif tergabung (≤ 10 Hz).
+    const token = attempt;
     void call("broadcast_stop").then((ok) => {
       if (dead || !ok) return;
+      if (token !== attempt) return render();
       forget();
-      message = active() ? "Stop requested." : "Broadcast ended.";
+      cancelling = !active();
+      message = "Stop requested.";
       render();
     });
   }
@@ -230,7 +242,7 @@ export function mount(root, ctx) {
     const all = [...root.querySelectorAll("[data-fk]")];
     let b = all.find((e) => e.getAttribute("data-fk") === key);
     if (!b || b.hidden || b.hasAttribute("disabled")) {
-      b = (active() && sessionReturn()) || all.find((e) => e.getAttribute("data-fk") === (active() ? "stop" : "start"));
+      b = (active() && sessionReturn()) || all.find((e) => e.getAttribute("data-fk") === (active() || waiting ? "stop" : "start"));
     }
     if (b && doc.activeElement !== b) b.focus?.({ preventScroll: true });
   }
@@ -288,7 +300,7 @@ export function mount(root, ctx) {
       ? `Start ${inputName.toLowerCase()} broadcast to ${targets.length} device${targets.length === 1 ? "" : "s"}`
       : "Start broadcast";
     const go = el("button", startLabel, { type: "button", "data-action": "start", "data-fk": "start" });
-    go.hidden = active();
+    go.hidden = active() || !!waiting;
     if (!canStart(targets)) go.setAttribute("aria-disabled", "true");
     // Alasan tombol Mulai nonaktif; pengendali mati sudah dijelaskan petunjuk di atas.
     const lostSel = peers().filter((p) => p.online && chosen.get(p.id) === null);
@@ -305,13 +317,14 @@ export function mount(root, ctx) {
     whyEl.hidden = !why;
     if (why) go.setAttribute("aria-describedby", "bc-start-why");
     go.addEventListener("click", () => { if (sig === lastSig && !off(go)) start(); });
-    const no = el("button", "Stop Broadcast", { type: "button", "data-action": "stop", "data-fk": "stop" });
-    no.hidden = !active();
-    if (!active() || busy) no.setAttribute("aria-disabled", "true");
+    const no = el("button", waiting ? "Cancel Broadcast" : "Stop Broadcast", { type: "button", "data-action": "stop", "data-fk": "stop" });
+    no.hidden = !active() && !waiting;
+    if (no.hidden || busy) no.setAttribute("aria-disabled", "true");
     no.addEventListener("click", () => { if (sig === lastSig && !off(no)) stop(); });
     const actions = el("div", undefined, { class: "broadcast-actions" });
     actions.append(go);
-    if (!sessionReturn()) actions.append(no);
+    // The shell's return button is still hidden before the first snapshot.
+    if (waiting || !sessionReturn()) actions.append(no);
     const controlsCard = el("div", undefined, { class: "broadcast-card" });
     const review = el("ul", undefined, { "data-broadcast-review": "" });
     const destinations = active() ? [...confirmed.values()] : targets.filter(m => m.monitor >= 0);
@@ -360,6 +373,10 @@ export function mount(root, ctx) {
         forget();
         chosen.clear();
         message = "Broadcast ended.";
+      } else if ((waiting || cancelling) && finished()) {
+        // A quick denial can start and end between two engine snapshots.
+        message = cancelling ? "Broadcast cancelled." : "No active Broadcast.";
+        forget();
       }
       wasActive = active();
       render();

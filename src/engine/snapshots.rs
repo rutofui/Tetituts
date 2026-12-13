@@ -7,12 +7,13 @@ impl Engine {
     /// sendiri hanya selagi fokus lokal dan ada peer bersama tersambung; peer
     /// hanya selagi perangkat ini mengikutinya (gagal-terbuka ke lokal = `None`).
     fn pointer_on(&self) -> Option<DeviceId> {
+        if self.core.broadcast.is_some() {
+            return None;
+        }
         let h = self.core.holder?;
         let ok = match &self.core.focus {
             FocusView::Local => {
-                h == self.core.id
-                    && self.core.broadcast.is_none()
-                    && self.core.peers.keys().any(|p| self.is_shared_peer(*p))
+                h == self.core.id && self.core.peers.keys().any(|p| self.is_shared_peer(*p))
             }
             FocusView::Peer(p) => *p == h && self.is_shared_peer(*p),
             FocusView::Broadcast { .. } => false,
@@ -74,6 +75,8 @@ impl Engine {
         st.roster = self.core.roster.clone();
         st.candidates = candidates;
         st.focus = focus_state(&self.core.focus, self.core.broadcast.as_ref());
+        st.focus_request_finished = self.core.focus_request_finished;
+        st.broadcast_finished = self.core.broadcast_finished;
         st.controlled_by = self.core.controlled_by;
         st.pointer_on = self.pointer_on();
         // T2: `transfers` dan `clipboard` dari kait WS-31; `paused` tetap dari settings.

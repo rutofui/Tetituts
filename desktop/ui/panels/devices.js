@@ -50,7 +50,7 @@ export function mount(root, ctx) {
   let timer = null;
   let dlg = null;
   let pendingAnswer = null;
-  let pendingGoal = "";
+  let pendingGoal = null;
   let followup = null;
   let adding = false;
   let forgetAsk = null;
@@ -268,6 +268,10 @@ export function mount(root, ctx) {
       fs.append(check(label(name), mine[k], () => {
         const perms = Object.fromEntries(PERMS.map(([pk]) => [pk, !!fs.querySelector(`[data-perm="${pk}"]`)?.checked]));
         pendingPerms.set(p.id, perms);
+        if (followup?.id === p.id) {
+          followup.previousPerms = null;
+          renderNext();
+        }
         change("peer_set_perms", { peer: p.id, perms }, "Permissions updated.", drop(pendingPerms, p.id, perms));
       }, { "data-perm": k }));
     }
@@ -544,12 +548,15 @@ export function mount(root, ctx) {
       : rejectArgs(d.attempt);
     // Menolak adalah keputusan lokal: dialog selalu menutup, pengiriman best-effort.
     pendingAnswer = args;
-    pendingGoal = accept ? d.goal : "";
+    pendingGoal = accept ? {
+      outgoing: d.initiator && (d.goal === "control" || d.make),
+      shared: d.goal === "shared",
+    } : null;
     if (accept) { d.error.textContent = ""; d.sent = args; renderActs(d); } else closeDialog();
     const ok = await run("pairing_confirm", args, accept ? "Waiting for the other device to confirm…" : "Pairing declined.");
     if (!ok && accept && !dead && dlg === d) {
       pendingAnswer = d.sent = null;
-      pendingGoal = "";
+      pendingGoal = null;
       renderActs(d);
       d.box.focus?.();
     }
@@ -588,7 +595,7 @@ export function mount(root, ctx) {
     if (ev.type === "pairing_prompt") {
       if (pendingAnswer?.attempt === ev.attempt) return;
       pendingAnswer = null;
-      pendingGoal = "";
+      pendingGoal = null;
       // Tolak permintaan lama sebelum menampilkan kode pengganti.
       const old = dlg;
       if (old && old.attempt === ev.attempt && old.initiator === !!ev.initiator &&
@@ -621,12 +628,16 @@ export function mount(root, ctx) {
       const approved = pendingAnswer?.accept && pendingAnswer.attempt === ev.attempt;
       if (approved && ev.ok && ev.peer) {
         pendingPerms.delete(ev.peer);
-        followup = { id: ev.peer, goal: pendingGoal, perms: pendingAnswer.perms, make: pendingAnswer.make_controller };
+        // A re-pair may still have the previous session's permissions in state.
+        const current = state?.peers?.find(p => p.id === ev.peer)?.my_perms;
+        const previous = current && allPerms(current);
+        followup = { id: ev.peer, ...pendingGoal,
+          previousPerms: previous && !same(previous, pendingAnswer.perms) ? previous : null };
         adding = false;
         renderNext();
       }
       pendingAnswer = null;
-      pendingGoal = "";
+      pendingGoal = null;
       if (dlg?.attempt === ev.attempt) closeDialog();
       if (ev.ok) say("Pairing succeeded");
       else sayError(ev.why === "expired" ? PAIR_EXPIRED : `Pairing failed: ${WHY[ev.why] ?? ev.why ?? "unknown reason"}`, { panel: "devices" });
@@ -641,8 +652,10 @@ export function mount(root, ctx) {
       next.replaceChildren();
       return;
     }
-    const { id, perms, goal, make } = followup;
+    const { id, outgoing, shared } = followup;
     const peer = state?.peers?.find(p => p.id === id);
+    const perms = allPerms(peer?.my_perms);
+    if (peer?.my_perms && !same(perms, followup.previousPerms)) followup.previousPerms = null;
     const name = deviceLabel(state, id, "the paired computer");
     const controls = el("div", { class: "dev-actions" });
     const jump = (label, panel) => controls.append(btn(`next-${panel}`, label, () => ctx.show(panel)));
@@ -651,36 +664,39 @@ export function mount(root, ctx) {
       renderNext();
       heading.focus?.();
     }));
-    const wantsInput = make || goal === "control" || perms.control || perms.broadcast;
+    const wantsInput = outgoing || perms.control || perms.broadcast;
     let message;
     if (!peer || peer.pending_pair) message = "Waiting for this device to finish pairing.";
+    else if (followup.previousPerms || pendingPerms.has(id) || !peer.my_perms) message = `Checking permissions for ${name}…`;
     else if (!peer.online) {
       message = `${name} is paired but not connected.`;
       controls.append(btn("next-connect", "Review connection", () => showDevice(id)?.focus?.()));
+    } else if (state.controlled_by?.peer === id && (!perms.control || (state.controlled_by.broadcast && !perms.broadcast))) {
+      message = `Waiting for the previous control session with ${name} to end.`;
     } else if (!wantsInput) {
       message = `Connected to ${name}.`;
       if (perms.files_send || perms.files_receive || perms.clip_read || perms.clip_write) {
         message += " Review the destination and permissions in Sharing.";
         jump("Open Sharing", "transfer");
       } else {
-        message += " No access granted.";
+        message += ` No access granted to ${name}.`;
         controls.append(btn("next-permissions", "Review permissions", () => showDevice(id)?.focus?.()));
       }
     } else if ((ctx.os ?? localOs()) === "macos" && ["accessibility", "listen_events", "post_events"]
       .some(k => ["denied", "not_determined"].includes(state.os_permissions?.[k]))) {
       message = "Check this Mac’s input permissions to use the mouse and keyboard.";
       jump("Review permissions", "onboarding");
-    } else if (goal === "shared" && !state.settings?.shared_pointer) {
+    } else if (shared && !state.settings?.shared_pointer) {
       message = "Turn on “Share one pointer across devices” on both computers.";
       jump("Open Settings", "settings");
-    } else if (goal !== "shared" && !make && perms.control) {
+    } else if (!shared && !outgoing && perms.control) {
       message = `To try controlling this computer, use the mouse and keyboard on ${name}. You can take back control from the tray.`;
     } else {
       const guidance = crossing(state, id);
-      const reason = goal === "shared"
+      const reason = shared
         ? (!peer.their_perms?.control || !peer.my_perms?.control ? "Allow control on both computers." :
           !peer.caps?.includes("shared_pointer") || !state.pointer_on ? "Check shared pointer settings on both computers." : "")
-        : controlReason(state, peer);
+        : controlReason(state, peer, ctx.os);
       if (reason || !guidance || followup.help) {
         message = reason || `Check the display positions and the edge connecting this computer to ${name}.`;
         jump("Arrange displays", "layout");

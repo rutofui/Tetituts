@@ -58,7 +58,9 @@ test("Selecting a monitor never routes input. Only confirmed state moves the rin
   assert.equal(screen, home.querySelector(`[data-station="${peer.id}"]`));
   button("control-peer").click();
   assert.equal(calls("focus_set").length, 1);
-  assert.deepEqual(calls("focus_set")[0].args, { target: {type:"peer", peer: peer.id} });
+  const { target, request_id } = calls("focus_set")[0].args;
+  assert.deepEqual(target, { type:"peer", peer: peer.id });
+  assert.ok(Number.isSafeInteger(request_id) && request_id > 0);
   assert.equal(screen.getAttribute("data-receiving"), "false");
   emit({focus: {mode: "remote", peer: peer.id}});
   assert.equal(screen.getAttribute("data-receiving"), "true");
@@ -70,6 +72,8 @@ test("Selecting a monitor never routes input. Only confirmed state moves the rin
   el("[data-session-return]").click();
   el("[data-session-return]").click();
   assert.equal(calls("focus_set").length, 2);
+  emit({focus: {mode:"remote", peer: peer.id}, focus_request_finished:request_id});
+  assert.equal(el("[data-session-return]").getAttribute("aria-disabled"), "true");
   emit({ focus:{mode:"local"} });
   assert.equal(screen.getAttribute("data-receiving"), "false");
 });
@@ -113,6 +117,52 @@ test("A rejected switch leaves control here. An overdue reply cannot override a 
   assert.equal(await next, false);
   assert.equal(el("[data-session-return]").textContent, "Take back control");
   assert.doesNotMatch(el("[data-notice]").textContent, /stale failure/);
+});
+
+test("an asynchronous denial unlocks the matching request without a focus change", async t => {
+  const { shell, select, peer, button, calls, ipc, emit, el } = await boot(t);
+  select(peer.id).click();
+  const control = button("control-peer");
+  const deviceControl = () => el('[data-action="focus"]');
+  const denial = () => ipc.emit(ipc.EVENTS.notice, { code:"fokus_tidak_tersedia", message:"Control denied." });
+  assert.equal(await shell.ctx.controlPeer(peer.id), true);
+  const first = calls("focus_set")[0].args.request_id;
+  denial();
+  emit({ focus_request_finished: first + 1 });
+  assert.equal(control.getAttribute("aria-disabled"), "true");
+  assert.equal(deviceControl().getAttribute("aria-disabled"), "true");
+  emit({ focus_request_finished: first });
+  assert.equal(control.hasAttribute("aria-disabled"), false);
+  assert.equal(deviceControl().hasAttribute("aria-disabled"), false);
+  assert.equal(el("[data-session]").hidden, true);
+  assert.match(el("[data-notice]").textContent, /Control denied/);
+  assert.equal(await shell.ctx.controlPeer(peer.id), true);
+  const second = calls("focus_set")[1].args.request_id;
+  assert.notEqual(first, second);
+  denial();
+  emit({ focus_request_finished: first });
+  assert.equal(control.getAttribute("aria-disabled"), "true");
+  emit({ focus_request_finished: second });
+  assert.equal(control.hasAttribute("aria-disabled"), false);
+  assert.equal(calls("focus_set").length, 2);
+});
+
+test("completion before an IPC reply cannot release a later request", async t => {
+  const replies = [];
+  const { shell, peer, calls, emit, el } = await boot(t, {
+    focus_set: () => new Promise((resolve, reject) => replies.push({resolve, reject})),
+  });
+  const first = shell.ctx.controlPeer(peer.id);
+  emit({focus_request_finished:calls("focus_set")[0].args.request_id});
+  const second = shell.ctx.controlPeer(peer.id);
+  replies[0].reject(new Error("Stale dispatch"));
+  assert.equal(await first, false);
+  assert.doesNotMatch(el("[data-notice]").textContent, /Stale dispatch/);
+  assert.equal(shell.ctx.pendingControl().id, calls("focus_set")[1].args.request_id);
+  replies[1].resolve();
+  assert.equal(await second, true);
+  emit({focus:{mode:"remote",peer:peer.id}});
+  assert.equal(shell.ctx.pendingControl(), null);
 });
 
 test("Manual control and a valid direct edge are independent", async t => {
@@ -171,4 +221,40 @@ test("A shortcut conflict survives unrelated state updates and a status recheck 
   done(s);
   await refresh;
   assert.equal(el("[data-session-return]").textContent, "Bring pointer here");
+  assert.doesNotMatch(el("[data-session-shortcut]").textContent, /unavailable/);
+  assert.doesNotMatch(el("[data-notice]").textContent, /Shortcut unavailable/);
+});
+
+test("global shortcut failures expire with the incoming session, chord or successful retry", async t => {
+  const { shell, s, emit, ipc, el, peer } = await boot(t);
+  const incoming = { controlled_by: { peer: peer.id } };
+  const fail = () => ipc.emit(ipc.EVENTS.notice, {code:"shortcut_failed", message:"Shortcut unavailable"});
+  const hint = () => el("[data-session-shortcut]").textContent;
+  emit(incoming);
+  const chord = hint();
+  assert.ok(chord);
+  fail();
+  assert.match(hint(), /unavailable/);
+  ipc.emit(ipc.EVENTS.notice, {code:"shortcut_restored"});
+  assert.equal(hint(), chord);
+  assert.equal(el("[data-notice]").textContent, "");
+  fail();
+  emit({ ...incoming, settings: { ...s.settings, chord: { ...s.settings.chord, key: "KeyT" } } });
+  assert.match(hint(), /T$/);
+  emit(incoming);
+  assert.equal(hint(), chord);
+  fail();
+  emit({controlled_by:{peer:s.peers[1].id}});
+  assert.equal(hint(), chord);
+  fail();
+  shell.ctx.notify("An unrelated notification");
+  emit({});
+  emit({ focus:{mode:"remote", peer:peer.id} });
+  fail(); // Late global registration failure, no longer receiving input.
+  assert.equal(hint(), chord);
+  assert.equal(el("[data-notice]").textContent, "An unrelated notification");
+  emit({focus:{mode:"broadcast", members:[peer.id]}});
+  assert.equal(hint(), chord);
+  emit(incoming);
+  assert.equal(hint(), chord);
 });

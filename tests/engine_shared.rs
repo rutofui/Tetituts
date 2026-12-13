@@ -1056,8 +1056,16 @@ fn disabling_shared_releases_the_follower_during_classic_control() {
         s.controlled_by.is_some_and(|v| v.peer == c.id)
     });
     assert!(suppressed(b));
+    // B dan C menahan Shift yang sama. Tuts sesudahnya menandai bahwa
+    // masing-masing Down sudah diproses sebelum pengaturan diubah.
+    let shift = 0xE1;
+    type_on(b, key(shift));
     type_on(b, key(7));
     assert!(wait_got(&a.sink, key(7)));
+    type_on(c, key(shift));
+    type_on(c, key(5));
+    type_on(c, key_up(5));
+    assert!(wait_got(&a.sink, key_up(5)));
 
     set_shared(a, false);
     assert!(
@@ -1068,11 +1076,20 @@ fn disabling_shared_releases_the_follower_during_classic_control() {
         m.describe()
     );
     type_on(b, key_up(7));
+    type_on(b, key_up(shift));
     type_on(b, key(9));
     type_on(b, key_up(9));
     type_on(c, key(8));
     type_on(c, key_up(8));
     assert!(wait_got(&a.sink, key_up(8)), "kendali klasik terputus");
+    assert!(!got(&a.sink).contains(&key_up(shift)));
+    type_on(c, key_up(shift));
+    assert!(wait_got(&a.sink, key_up(shift)));
+    let shifts: Vec<_> = got(&a.sink)
+        .into_iter()
+        .filter(|i| *i == key(shift) || *i == key_up(shift))
+        .collect();
+    assert_eq!(shifts, [key(shift), key_up(shift)]);
     assert!(never(QUIET, || got(&a.sink).contains(&key(9))));
     m.clean();
 }

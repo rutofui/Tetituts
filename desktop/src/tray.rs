@@ -378,7 +378,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
     if let Some(sync) = app.try_state::<AppSyncState>() {
         apply_autostart(app, &sync, state.settings.autostart);
-        apply_shortcut(app, &sync, desired_shortcut(state));
+        apply_shortcut(app, &sync, state);
     }
     let Some(ctl) = app.try_state::<TrayCtl<R>>() else {
         return;
@@ -464,6 +464,7 @@ fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: bo
 
 #[derive(Default)]
 struct ShortcutRegistration {
+    owner: Option<DeviceId>,
     desired: Option<String>,
     active: Option<String>,
     pending: bool,
@@ -473,8 +474,11 @@ struct ShortcutRegistration {
 }
 
 impl ShortcutRegistration {
-    fn request(&mut self, want: Option<String>) -> Option<u64> {
-        if self.desired != want {
+    fn request(&mut self, want: Option<String>, owner: Option<DeviceId>) -> Option<u64> {
+        // Snapshots can coalesce two incoming sessions without a local
+        // snapshot in between. A new owner gets its own registration retries.
+        if self.desired != want || self.owner != owner {
+            self.owner = owner;
             self.desired = want;
             self.generation += 1;
             self.pending = false;
@@ -530,12 +534,15 @@ fn shortcut_failed<R: Runtime>(app: &AppHandle<R>, generation: u64) {
     }
 }
 
-fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Option<String>) {
+fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, state: &AppState) {
     let Some(generation) = sync
         .shortcut
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .request(want)
+        .request(
+            desired_shortcut(state),
+            state.controlled_by.map(|by| by.peer),
+        )
     else {
         return;
     };
@@ -577,6 +584,14 @@ fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: Opt
             if !installed {
                 drop(reg);
                 shortcut_failed(&handle, generation);
+            } else if reg.attempts > 1 && reg.desired.is_some() {
+                drop(reg);
+                if let Some(rt) = handle.try_state::<Rt>() {
+                    rt.notice(
+                        "shortcut_restored",
+                        "The return shortcut is available again.",
+                    );
+                }
             }
         })
         .is_err()
@@ -1060,18 +1075,19 @@ mod tests {
     fn shortcut_registration_retries_until_confirmed_or_exhausted() {
         let mut reg = ShortcutRegistration::default();
         let chord = Some("Control+Escape".to_owned());
-        let first = reg.request(chord.clone()).unwrap();
+        let owner = Some([1; 32]);
+        let first = reg.request(chord.clone(), owner).unwrap();
         assert_eq!(reg.active, None);
-        assert_eq!(reg.request(chord.clone()), None);
+        assert_eq!(reg.request(chord.clone(), owner), None);
         assert!(!reg.install(first, |_| panic!("nothing to unregister"), |_| false));
         reg.pending = false;
         assert_eq!(reg.active, None);
-        assert_eq!(reg.request(chord.clone()), Some(first));
+        assert_eq!(reg.request(chord.clone(), owner), Some(first));
         assert!(reg.install(first, |_| panic!("nothing to unregister"), |_| true));
         assert_eq!(reg.active, chord);
-        assert_eq!(reg.request(chord.clone()), None);
+        assert_eq!(reg.request(chord.clone(), owner), None);
         let other = Some("Shift+Escape".to_owned());
-        let next = reg.request(other.clone()).unwrap();
+        let next = reg.request(other.clone(), owner).unwrap();
         assert_ne!(first, next);
         assert!(reg.install(
             first,
@@ -1085,9 +1101,28 @@ mod tests {
             |new| Some(new) == other.as_deref()
         ));
         assert_eq!(reg.active, other);
-        let stop = reg.request(None).unwrap();
+        let stop = reg.request(None, None).unwrap();
         assert!(reg.install(stop, |_| true, |_| panic!("nothing to register")));
         assert_eq!(reg.active, None);
+    }
+
+    #[test]
+    fn shortcut_failures_do_not_exhaust_a_new_controllers_retries() {
+        let mut reg = ShortcutRegistration::default();
+        let chord = Some("Control+Escape".to_owned());
+        let owner = Some([1; 32]);
+        let first = reg.request(chord.clone(), owner).unwrap();
+        for _ in 0..2 {
+            assert!(!reg.install(first, |_| unreachable!(), |_| false));
+            reg.pending = false;
+            reg.request(chord.clone(), owner);
+        }
+        assert_eq!(reg.request(chord.clone(), owner), None);
+        let next = reg.request(chord.clone(), Some([2; 32])).unwrap();
+        assert_ne!(first, next);
+        assert!(reg.install(first, |_| unreachable!(), |_| unreachable!()));
+        assert!(reg.install(next, |_| unreachable!(), |_| true));
+        assert_eq!(reg.active, chord);
     }
 
     #[test]

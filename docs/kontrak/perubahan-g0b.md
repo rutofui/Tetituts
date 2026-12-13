@@ -304,3 +304,13 @@ A successful patch returns `settings_rev` and the effective `settings` together.
 During a handoff, `EndShared` still requires that no classic incoming lease is active. When the user disables shared pointer, the controller queues `DisableShared` after previously granted requests. The target ends all shared leases, retries any pending key releases and emits each shared `LeaseEnded` after cleanup. The classic lease can continue and the actor stays responsive.
 
 The local clipboard keeps at most one retry after an OS busy result. A newly accepted offer supersedes that retry and prevents late busy results from older writes from scheduling work. A rejected offer leaves the existing retry intact. Each retry rechecks clipboard ownership, the session, permissions and focus.
+
+## Permission changes and desktop session feedback, 2026-12-13
+
+Re-pairing a connected device applies its saved permissions to the live session through the same path as `peer_set_perms`. Revoking control ends the affected lease. A failed save leaves the existing permissions in effect. The desktop reads the post-pairing summary from the paired device’s confirmed permissions.
+
+The target tracks each key and mouse button across classic and shared leases. Only the first press and the final release reach the OS. When a shared Focus lease expires, automatic clipboard access ends immediately and pending implicit file staging is cancelled. The target keeps retrying failed releases before acknowledging `LeaseEnded`. A local clipboard retry takes ownership of the visible status, so a late result or timeout from a forwarded copy cannot replace that status.
+
+While waiting for the first Broadcast grant, the desktop snapshot reports `focus.mode = "broadcast"` and an empty `members` list. No device receives Broadcast input yet. The shell and tray can stop the attempt, and the panel can cancel it before the first snapshot arrives. The `broadcast_finished` counter records completed attempts, even when a rejection arrives between two snapshots. A late `broadcast_stop` leaves unrelated remote control intact.
+
+For a peer target, `focus_set` accepts an optional positive JavaScript safe integer `request_id`. When the latest tagged request completes, including denial or cancellation, the snapshot echoes its ID in `focus_request_finished`. An older completion cannot overwrite that result. The current focus identifies the actual recipient. Untagged requests remain supported. Shortcut registration warnings apply to the incoming controller and configured chord. A successful retry emits `shortcut_restored`.

@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::control_session::{Frame, LeaseEvent as LE, Out, Outbound, TargetLease};
+use crate::lease::Control as InputControl;
 use crate::proto::{Message, LEASE_FAST_DEFAULT, LEASE_SLOW_DEFAULT};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeSet;
@@ -12,10 +13,58 @@ pub(super) struct Slot {
     gen: u64,
     lease: TargetLease,
     purpose: LeasePurpose,
-    /// Kontrol yang kini ditahan lease ini (bendera `held` umpan `Injected`).
-    // ponytail: dua pengikut yang menahan tuts yang sama berbagi satu set `held`
-    // di sink (Up pertama melepasnya). Naik kelas: hitung acuan per kontrol.
-    held: BTreeSet<crate::lease::Control>,
+}
+
+/// Satu lease klasik dan satu slot per pengikut. Slot tidak dipakai ulang
+/// sampai semua pelepasan tertunda selesai.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Owner {
+    Classic,
+    Shared(DeviceId),
+}
+
+#[derive(Default)]
+struct HeldControls {
+    by_owner: BTreeMap<Owner, BTreeSet<InputControl>>,
+}
+
+impl HeldControls {
+    /// Sink OS hanya melihat Down pertama dan Up terakhir, termasuk Up
+    /// sintetis saat lease berakhir. Up gagal tetap dimiliki sampai retry.
+    fn dispatch(&mut self, sink: &mut dyn InputSink, owner: Owner, input: Input) -> io::Result<()> {
+        match input {
+            Input::Down(c) => {
+                if !self.by_owner.values().any(|held| held.contains(&c)) {
+                    sink.dispatch(input)?;
+                }
+                self.by_owner.entry(owner).or_default().insert(c);
+            }
+            Input::Up(c) => {
+                // Down yang gagal juga memicu Up pengaman dari TargetLease.
+                if !self
+                    .by_owner
+                    .iter()
+                    .any(|(&other, held)| other != owner && held.contains(&c))
+                {
+                    sink.dispatch(input)?;
+                }
+                if let Entry::Occupied(mut e) = self.by_owner.entry(owner) {
+                    e.get_mut().remove(&c);
+                    if e.get().is_empty() {
+                        e.remove();
+                    }
+                }
+            }
+            _ => sink.dispatch(input)?,
+        }
+        Ok(())
+    }
+
+    fn shared_held(&self) -> bool {
+        self.by_owner
+            .keys()
+            .any(|owner| matches!(owner, Owner::Shared(_)))
+    }
 }
 
 /// Keadaan thread tujuan: `TargetLease` + `InputSink`. Murni terhadap waktu
@@ -23,6 +72,7 @@ pub(super) struct Slot {
 pub(super) struct Tgt {
     pub(super) fence: Option<u64>,
     sink: Box<dyn InputSink>,
+    held: HeldControls,
     /// Lease klasik tunggal (aturan lama tak berubah).
     pub(super) lease: TargetLease,
     /// Lease bersama: satu per pengikut, serentak, waktu lease per slot. Slot
@@ -60,6 +110,7 @@ impl Tgt {
         Tgt {
             fence: None,
             sink,
+            held: HeldControls::default(),
             shared: BTreeMap::new(),
             ctl,
             lease: TargetLease::new(LEASE_FAST_DEFAULT).expect("LEASE_FAST_DEFAULT sah"),
@@ -101,13 +152,14 @@ impl Tgt {
         let seq = self.seq;
         let Tgt {
             sink,
+            held,
             lease,
             latency,
             ..
         } = self;
         let mut apply = |input: Input| -> io::Result<()> {
             let input = resolve_broadcast_input(input, chosen, count)?;
-            let r = sink.dispatch(input);
+            let r = held.dispatch(sink.as_mut(), Owner::Classic, input);
             if r.is_ok() {
                 lat(latency, id, LatencyEvent::Dispatched, seq);
             }
@@ -181,19 +233,19 @@ impl Tgt {
         f: impl FnOnce(&mut TargetLease, &mut dyn FnMut(Input) -> io::Result<()>) -> R,
     ) -> Option<R> {
         let count = self.monitors.len();
-        let Tgt { sink, shared, .. } = self;
-        let Slot { lease, held, .. } = shared.get_mut(&peer)?;
+        let Tgt {
+            sink, shared, held, ..
+        } = self;
+        let Slot { lease, .. } = shared.get_mut(&peer)?;
         let mut moved = None;
         let mut apply = |input: Input| -> io::Result<()> {
             // Lease bersama tidak pernah Broadcast: 0xFFFF tidak sah di sini.
             let input = resolve_broadcast_input(input, None, count)?;
-            sink.dispatch(input)?;
+            held.dispatch(sink.as_mut(), Owner::Shared(peer), input)?;
             match input {
-                Input::Down(c) => drop(held.insert(c)),
-                Input::Up(c) => drop(held.remove(&c)),
                 Input::Motion { dx, dy } => moved = Some((dx, dy)),
                 Input::MoveTo { .. } => moved = Some((0, 0)),
-                Input::Scroll { .. } => {}
+                _ => {}
             }
             Ok(())
         };
@@ -203,7 +255,7 @@ impl Tgt {
                 pos: self.sink.pointer(),
                 dx,
                 dy,
-                held: self.shared.values().any(|s| !s.held.is_empty()),
+                held: self.held.shared_held(),
             });
         }
         Some(r)
@@ -216,6 +268,7 @@ impl Tgt {
             return;
         };
         let (gen, purpose) = (slot.gen, slot.purpose);
+        let pending_release = slot.lease.has_pending_releases();
         self.send_lease(peer, gen, &out.send);
         for e in out.events {
             match e {
@@ -230,6 +283,11 @@ impl Tgt {
                 }
                 LE::Ended { id, why } => {
                     lat(&self.latency, Some(id), LatencyEvent::Ended, gen);
+                    // Clipboard access ends immediately. Keep the slot and the
+                    // wire acknowledgement pending until the OS releases all keys.
+                    if pending_release && purpose == LeasePurpose::Focus {
+                        self.emit(TargetEvent::SharedFocusEnded { peer, gen });
+                    }
                     // Tautan senyap: bagi pengikut itu pemegangnya hilang keras;
                     // pemegang mengumumkan diri lagi supaya ia ikut begitu pulih.
                     if why == EndReason::Expired {
@@ -504,7 +562,6 @@ impl Tgt {
                     gen,
                     lease,
                     purpose,
-                    held: BTreeSet::new(),
                 })
             }),
             _ => None,

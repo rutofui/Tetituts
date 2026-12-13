@@ -148,12 +148,22 @@ fn lock_and_sleep_block_both_modes_and_a_denied_broadcast_releases_lifecycle() {
         wait_local(&f);
         wait_idle(&f);
 
-        f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+        f.controller.call_ok(Cmd::RequestFocus {
+            peer: f.id(0),
+            request_id: 42,
+        });
         expect_locked(&f);
+        f.controller
+            .expect_state("denied focus request completed", |s| {
+                s.focus.mode == FocusMode::Local && s.focus_request_finished == Some(42)
+            });
         start(&f, &[(0, 0)]);
         expect_locked(&f);
         wait_idle(&f);
-        assert_eq!(f.controller.state().focus.mode, FocusMode::Local);
+        f.controller
+            .expect_state("denied Broadcast attempt completed", |s| {
+                s.focus.mode == FocusMode::Local && s.broadcast_finished > 1
+            });
 
         start(&f, &[(0, 0), (1, 0)]);
         expect_locked(&f);
@@ -340,6 +350,58 @@ fn reselecting_members_repeatedly_releases_old_members_and_leaks_nothing() {
             }
         }
     }
+}
+
+#[test]
+fn broadcast_can_be_stopped_before_the_first_grant_arrives() {
+    let f = fleet(2);
+    // Let the target grant control, but keep that reply off the controller.
+    f.freeze(0, Dir::ToClient);
+    start(&f, &[(0, 0)]);
+    wait_controlled(&f, 0);
+    f.controller
+        .expect_state("cancellable Broadcast without recipients", |s| {
+            s.focus.mode == FocusMode::Broadcast && s.focus.members.as_deref() == Some(&[])
+        });
+    f.controller.call_ok(Cmd::BroadcastStop);
+    wait_local(&f);
+    f.thaw(0, Dir::ToClient);
+    wait_free(&f, 0);
+    wait_idle(&f);
+    assert_eq!(members(&f), None);
+
+    // A late grant must not make the cancelled device a recipient.
+    start_and_join(&f, &[(1, 0)]);
+    emit(&f, DOWN);
+    emit(&f, UP);
+    wait_received(&f, 1, UP);
+    assert!(!received(&f, 0, DOWN));
+    f.controller.call_ok(Cmd::BroadcastStop);
+    wait_local(&f);
+}
+
+#[test]
+fn broadcast_from_remote_hides_the_retiring_recipient_and_can_be_cancelled() {
+    let f = fleet(2);
+    f.controller.call_ok(Cmd::Focus(FocusTarget::Peer(f.id(0))));
+    f.controller
+        .expect_state("remote control", |s| s.focus.peer == Some(f.id(0)));
+    f.freeze(1, Dir::ToClient);
+    start(&f, &[(1, 0)]);
+    wait_controlled(&f, 1);
+    f.controller
+        .expect_state("starting Broadcast after remote", |s| {
+            s.focus.mode == FocusMode::Broadcast
+                && s.focus.members.as_deref() == Some(&[])
+                && s.focus.peer.is_none()
+                && s.pointer_on.is_none()
+        });
+    f.controller.call_ok(Cmd::BroadcastStop);
+    wait_local(&f);
+    f.thaw(1, Dir::ToClient);
+    wait_free(&f, 1);
+    wait_idle(&f);
+    assert_eq!(members(&f), None);
 }
 
 #[test]

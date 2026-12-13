@@ -196,6 +196,9 @@ impl ClipSync {
         }
         if let Some(inf) = self.retry.take() {
             if self.inflight_valid(&inf) && inf.publication.expect_token == env.token {
+                // Rute yang tampil kembali ke penerima lokal. Hasil atau tenggat
+                // kiriman ke peer lain tidak boleh mengubah status rute ini.
+                self.pending_result = None;
                 out.push(Output::Publish(inf.publication.clone()));
                 self.inflight.push(inf);
             } else if self.inflight_live(&inf.publication) {

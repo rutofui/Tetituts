@@ -1582,13 +1582,69 @@ test("Files only waits for the matching peer after confirmation and opens Sharin
   assert.match(next.querySelector("p").textContent, /Waiting/);
   m.panel.update({ ...s, peers: [{ ...base().peers[0], id: P2 }] });
   assert.ok(!next.querySelector('[data-action="next-transfer"]'));
-  m.panel.update(localState());
+  const paired = localState();
+  paired.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update(paired);
   assert.ok(!next.querySelector('[data-action="next-onboarding"]'));
   next.querySelector('[data-action="next-transfer"]').click();
   assert.deepEqual(shown, ["transfer"]);
   next.querySelector('[data-action="finish"]').click();
   assert.ok(next.hidden);
   assert.equal(cmds(m, "focus_set").length, 0);
+  m.panel.unmount();
+});
+
+test("post-pair guidance follows confirmed permission edits in both directions", async () => {
+  const s = localState();
+  const m = await open(s, { os: "windows" });
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  q(m, '[data-preset="none"]').click();
+  q(m, '[data-action="pair-accept"]').click();
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const next = q(m, '[data-section="after-pairing"]');
+  const message = () => next.querySelector("p").textContent;
+  assert.match(message(), /Checking permissions/, "the old session still grants control");
+  m.panel.update({ ...s, clipboard: { paused: true } });
+  assert.match(message(), /Checking permissions/, "an unrelated update still carries the previous permissions");
+  s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update({ ...s, controlled_by: { peer: P3, broadcast: false } });
+  assert.match(message(), /Waiting for the previous control session/);
+  m.panel.update(s);
+  assert.match(message(), /No access granted/);
+  next.querySelector('[data-action="next-permissions"]').click();
+  for (const [key, checked, status] of [
+    ["control", true, /try controlling this computer/],
+    ["control", false, /No access granted/],
+    ["files_receive", true, /Review the destination/],
+    ["files_receive", false, /No access granted/],
+  ]) {
+    const input = q(m, `[data-peer="${P3}"] [data-perm="${key}"]`);
+    input.checked = checked;
+    input.dispatch("change");
+    assert.match(message(), /Checking permissions/);
+    m.panel.update(s);
+    assert.match(message(), /Checking permissions/, "unrelated state cannot confirm an edit");
+    s.peers[0].my_perms = cmds(m, "peer_set_perms").at(-1).args.perms;
+    m.panel.update(s);
+    assert.match(message(), status);
+  }
+  m.panel.unmount();
+});
+
+test("revoking a grant from the mouse and keyboard preset ends the incoming trial", async () => {
+  const s = localState();
+  const m = await open(s, { os: "windows" });
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, initiator: false }));
+  q(m, '[data-preset="control"]').click();
+  q(m, '[data-action="pair-accept"]').click();
+  s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update(s);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const message = () => q(m, '[data-section="after-pairing"] p').textContent;
+  assert.match(message(), /try controlling this computer/);
+  s.peers[0].my_perms = { ...s.peers[0].my_perms, control: false };
+  m.panel.update(s);
+  assert.match(message(), /No access granted/);
   m.panel.unmount();
 });
 
@@ -1600,6 +1656,8 @@ test("a first control trial requires a real route and never generates input", as
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
   q(m, '[data-preset="control"]').click();
   q(m, '[data-action="pair-accept"]').click();
+  s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update(s);
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
   const next = q(m, '[data-section="after-pairing"]');
   next.querySelector('[data-action="next-onboarding"]').click();

@@ -15,8 +15,23 @@ use tetituts::proto::FocusTarget;
 const MAX_MEMBERS: usize = 256;
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn focus_set(rt: tauri::State<'_, Rt>, target: FocusTarget) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::Focus(target))
+pub fn focus_set(
+    rt: tauri::State<'_, Rt>,
+    target: FocusTarget,
+    request_id: Option<u64>,
+) -> Result<(), EngineError> {
+    let cmd = match (target, request_id) {
+        (target, None) => EngineCommand::Focus(target),
+        (FocusTarget::Peer(peer), Some(request_id @ 1..=9_007_199_254_740_991)) => {
+            EngineCommand::RequestFocus { peer, request_id }
+        }
+        _ => {
+            return Err(invalid(
+                "A focus request ID must be a positive safe integer for a peer.",
+            ))
+        }
+    };
+    done(&rt, cmd)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -56,8 +71,9 @@ mod tests {
     #[test]
     fn focus_takeover_and_stop_are_forwarded() {
         let h = Harness::new();
-        focus_set(h.rt(), FocusTarget::Local).unwrap();
-        focus_set(h.rt(), FocusTarget::Peer([9; 32])).unwrap();
+        focus_set(h.rt(), FocusTarget::Local, None).unwrap();
+        focus_set(h.rt(), FocusTarget::Peer([9; 32]), None).unwrap();
+        focus_set(h.rt(), FocusTarget::Peer([9; 32]), Some(42)).unwrap();
         take_over(h.rt()).unwrap();
         broadcast_stop(h.rt()).unwrap();
         assert_eq!(
@@ -65,10 +81,24 @@ mod tests {
             vec![
                 EngineCommand::Focus(FocusTarget::Local),
                 EngineCommand::Focus(FocusTarget::Peer([9; 32])),
+                EngineCommand::RequestFocus {
+                    peer: [9; 32],
+                    request_id: 42
+                },
                 EngineCommand::TakeOver,
                 EngineCommand::BroadcastStop
             ]
         );
+    }
+
+    #[test]
+    fn invalid_focus_request_ids_never_reach_the_engine() {
+        let h = Harness::new();
+        for id in [0, 1 << 53] {
+            assert!(focus_set(h.rt(), FocusTarget::Peer([9; 32]), Some(id)).is_err());
+        }
+        assert!(focus_set(h.rt(), FocusTarget::Local, Some(1)).is_err());
+        assert!(h.sent().is_empty());
     }
 
     #[test]

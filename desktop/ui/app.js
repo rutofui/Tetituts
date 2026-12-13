@@ -322,9 +322,10 @@ export async function start(doc = globalThis.document) {
   });
   const stopNotice = ipc.listen(ipc.EVENTS.notice, (ev) => {
     if (typeof ev === "object" && ev?.code === "identify") return;
+    if (ev?.code === "shortcut_restored") return navigation.shortcutRestored();
     const msg = typeof ev === "string" ? ev : ev?.message;
     if (!msg) return;
-    if (ev?.code === "shortcut_failed") navigation.shortcutFailed();
+    if (ev?.code === "shortcut_failed") return navigation.shortcutFailed(msg);
     if (ev?.code === "listen_gagal" && mounted.settings) {
       mounted.settings.listenFailed(msg);
       if (sections.settings.hidden && listenerMismatch(state.get())) {

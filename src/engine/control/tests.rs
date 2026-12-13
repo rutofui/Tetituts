@@ -418,7 +418,7 @@ impl Rig {
     }
 
     fn focus(&mut self, peer: DeviceId) {
-        self.cmd(CtlCmd::Focus(FocusTarget::Peer(peer)));
+        self.cmd(CtlCmd::Focus(FocusTarget::Peer(peer), None));
         self.pump();
     }
 
@@ -834,6 +834,47 @@ fn broadcast_without_a_first_grant_ends_on_stop_or_timeout_and_ignores_late_gran
 }
 
 #[test]
+fn tagged_focus_finishes_on_rejection_grant_or_cancellation_only() {
+    let mut rig = Rig::new(&[B]);
+    let request = |p, id| CtlCmd::Focus(FocusTarget::Peer(p), Some(id));
+    let finished = |r: &Rig| {
+        r.events
+            .iter()
+            .filter_map(|ev| match ev {
+                CtlEvent::FocusRequestFinished(id) => Some(*id),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    rig.cmd(request(C, 1)); // offline
+    rig.pump();
+    assert_eq!(finished(&rig), [1]);
+    rig.node(B).hold = true;
+    rig.cmd(request(B, 2));
+    rig.pump();
+    assert_eq!(finished(&rig), [1]);
+    rig.cmd(request(B, 3)); // Busy, never inherits request 2's grant
+    rig.pump();
+    assert_eq!(finished(&rig), [1, 3]);
+    rig.cmd(request(C, 4)); // Busy for a different peer also preserves request 2
+    rig.pump();
+    assert_eq!(finished(&rig), [1, 3, 4]);
+    rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
+    rig.pump();
+    assert_eq!(finished(&rig), [1, 3, 4, 2]);
+    rig.release_held(B);
+    assert_eq!(rig.focus_now(), FocusView::Local);
+    rig.node(B).hold = false;
+    rig.cmd(request(B, 5));
+    rig.pump();
+    assert_eq!(rig.focus_now(), FocusView::Peer(B));
+    assert_eq!(finished(&rig), [1, 3, 4, 2, 5]);
+    rig.cmd(CtlCmd::BroadcastStop);
+    rig.pump();
+    assert_eq!(rig.focus_now(), FocusView::Peer(B));
+}
+
+#[test]
 fn focus_moves_a_b_c_without_waiting_for_the_lease_lifetime() {
     let mut rig = Rig::new(&[B, C]);
     rig.focus(B);
@@ -855,7 +896,7 @@ fn focus_moves_a_b_c_without_waiting_for_the_lease_lifetime() {
     assert_eq!(got(&rig.node(C).sink), vec![key5]);
     assert_eq!(got(&rig.node(B).sink).len(), 2);
 
-    rig.cmd(CtlCmd::Focus(FocusTarget::Local));
+    rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
     rig.pump();
     assert_eq!(rig.focus_now(), FocusView::Local);
     assert_eq!(got(&rig.node(C).sink), vec![key5, Input::Up(Btn::Key(5))]);
@@ -972,7 +1013,7 @@ fn target_ignores_old_and_foreign_frames_after_the_lease_ended() {
     let mut rig = Rig::new(&[B]);
     rig.focus(B);
     let old = rig.node(B).tgt.lease.active_id().expect("lease aktif");
-    rig.cmd(CtlCmd::Focus(FocusTarget::Local));
+    rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
     rig.pump();
     let n = rig.node(B);
     assert!(n.tgt.lease.active_id().is_none());
@@ -1227,7 +1268,7 @@ fn ws4_local_down_during_handoff_and_remote_up_after_release() {
         assert!(rig.node(B).sink.inputs().is_empty());
         rig.focus(B);
         rig.emit(Input::Down(control));
-        rig.cmd(CtlCmd::Focus(FocusTarget::Local));
+        rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
         rig.emit(Input::Up(control));
         assert_eq!(
             got(&rig.node(B).sink),
@@ -2306,7 +2347,7 @@ fn lock_returns_local_without_claim_and_user_return_claims() {
     m.pump();
     assert_eq!(m.focus(B), FocusView::Peer(HOST));
     // C3: pengguna menarik pointer ke B = klaim; HOST lalu mengikuti B.
-    m.cmd(B, CtlCmd::Focus(FocusTarget::Local));
+    m.cmd(B, CtlCmd::Focus(FocusTarget::Local, None));
     m.pump();
     assert_eq!(m.focus(B), FocusView::Local);
     assert_eq!(m.holders(B), [Some(HOST), Some(B)]);
@@ -2448,6 +2489,47 @@ fn peer_down_ends_the_shared_slot_and_releases_its_keys() {
     // Frame susulan dari sesi itu tidak lagi di-dispatch.
     m.motion(B, 9, 9);
     assert_eq!(m.at(HOST).sink.inputs().len(), 2);
+}
+
+#[test]
+fn shared_holds_end_only_when_the_last_follower_releases() {
+    let mut m = Mesh::settled(3);
+    let down = Input::Down(Btn::Button(1));
+    let up = Input::Up(Btn::Button(1));
+    for peer in [B, C] {
+        m.input(peer, KEY);
+        m.input(peer, KEY); // Duplikat satu lease tidak menambah pemilik.
+        m.input(peer, down);
+    }
+    m.input(B, KEY_UP);
+    m.input(C, up);
+    assert_eq!(m.at(HOST).sink.inputs(), [KEY, down]);
+    m.tgt_cmd(HOST, TgtCmd::PeerDown { peer: C, gen: 1 });
+    assert_eq!(m.at(HOST).sink.inputs(), [KEY, down, KEY_UP]);
+    m.input(B, up);
+    assert_eq!(m.at(HOST).sink.inputs(), [KEY, down, KEY_UP, up]);
+    m.clean();
+}
+
+#[test]
+fn failed_last_release_does_not_lift_a_new_followers_button_on_retry() {
+    let mut m = Mesh::settled(3);
+    let down = Input::Down(Btn::Button(1));
+    let up = Input::Up(Btn::Button(1));
+    m.input(B, down);
+    m.at(HOST).sink.fail_next_dispatch();
+    m.tgt_cmd(HOST, TgtCmd::PeerDown { peer: B, gen: 1 });
+    assert!(matches!(
+        m.target_events(HOST).last(),
+        Some(TargetEvent::ReleaseFailed(_))
+    ));
+    m.input(C, down);
+    m.advance(RELEASE_RETRY);
+    assert_eq!(m.at(HOST).sink.inputs(), [down]);
+    assert!(!lock(&m.at(HOST).tgt).shared.contains_key(&B));
+    m.input(C, up);
+    assert_eq!(m.at(HOST).sink.inputs(), [down, up]);
+    m.clean();
 }
 
 #[test]
@@ -2635,7 +2717,7 @@ fn lifecycle_fence_orders_worker_grants_and_ignores_stale_cancel() {
         Ok((2, true))
     );
     mesh.cmd(HOST, CtlCmd::Unfence(1));
-    mesh.cmd(HOST, CtlCmd::Focus(FocusTarget::Peer(B)));
+    mesh.cmd(HOST, CtlCmd::Focus(FocusTarget::Peer(B), None));
     mesh.tgt_cmd(
         HOST,
         TgtCmd::Grant {
@@ -2715,6 +2797,42 @@ fn lifecycle_rejects_shared_holder_with_follower_and_remote_follower() {
         assert_eq!(reply.recv_timeout(ms(1000)), Ok((1, false)));
         m.cmd(host, CtlCmd::Unfence(1));
     }
+}
+
+#[test]
+fn expired_shared_focus_loses_local_rights_before_key_release_succeeds() {
+    let mut m = Mesh::settled(2);
+    m.motion(B, 3000, 0);
+    if m.focus(HOST) != FocusView::Peer(B) {
+        m.motion(B, 40, 0);
+    }
+    assert_eq!(m.focus(HOST), FocusView::Peer(B));
+    m.input(HOST, KEY);
+    assert_eq!(m.at(B).sink.inputs().last(), Some(&KEY));
+    m.at(B).sink.fail_all_dispatch();
+    m.at(HOST).deaf = true;
+    m.advance(ms(1100));
+    assert!(m.at(B).sink.dispatch_errors() > 0);
+    let events = m.target_events(B);
+    assert!(events.contains(&TargetEvent::SharedFocusEnded { peer: HOST, gen: 1 }));
+    assert!(!events.iter().any(|ev| matches!(
+        ev,
+        TargetEvent::LeaseEnded {
+            peer: HOST,
+            shared: true,
+            ..
+        }
+    )));
+    assert!(lock(&m.at(B).tgt).shared.contains_key(&HOST));
+    m.at(B).sink.clear_failure();
+    m.advance(RELEASE_RETRY);
+    assert_eq!(m.at(B).sink.inputs().last(), Some(&KEY_UP));
+    assert!(m.target_events(B).contains(&TargetEvent::LeaseEnded {
+        peer: HOST,
+        gen: 1,
+        why: EndReason::Expired,
+        shared: true,
+    }));
 }
 
 #[test]

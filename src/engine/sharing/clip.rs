@@ -403,6 +403,15 @@ impl ClipPart {
                 Output::CancelFiles { peer, offer } => {
                     self.files.remove(&offer);
                     reqs.push(ClipReqK2::CancelFiles { peer, offer });
+                    // A cancelled staging operation has no later file result.
+                    // Keep the current route if another operation took over.
+                    if self.status == ClipboardStatus::Receiving
+                        && !self.sync().has_pending_receive()
+                    {
+                        self.status = ClipboardStatus::Idle;
+                        self.origin = None;
+                        self.recipient = None;
+                    }
                 }
                 Output::Release { token } => {
                     if matches!(cx.clipboard().clear_if_token(token), Ok(true)) {
@@ -1719,7 +1728,7 @@ mod tests {
         }
     }
 
-    fn announce_text_from_t2(r: &mut Rig) {
+    fn announce_text_from_t2(r: &mut Rig, mesh: bool) {
         r.host.perms.insert(T2, (all(), all()));
         r.part.session_up_k2(
             cx!(r),
@@ -1728,7 +1737,7 @@ mod tests {
                 name: "tujuan kedua".into(),
                 peer_is_controller: false,
                 generation: 1,
-                mesh: false,
+                mesh,
             },
         );
         r.msg(
@@ -1741,10 +1750,50 @@ mod tests {
     }
 
     #[test]
+    fn busy_mesh_retry_keeps_its_local_status_after_relay_rejection_or_timeout() {
+        for reject in [true, false] {
+            let mut r = rig(false, FocusView::Peer(T1));
+            announce_text_from_t2(&mut r, true);
+            r.host.clip.write_busy = true;
+            r.msg(
+                T2,
+                Message::ClipData {
+                    version: 1,
+                    text: "baru".into(),
+                },
+            );
+            let Some(&(T1, Message::ClipOffer { version, .. })) = r.host.sent.last() else {
+                panic!("expected a relay to T1");
+            };
+            assert_eq!(r.part.view().status, ClipboardStatus::Sending);
+
+            r.host.clip.write_busy = false;
+            r.tick(300);
+            assert_eq!(r.h.content(), ClipContent::Text("baru".into()));
+            let local = r.part.view();
+            assert_eq!(local.origin.as_ref().unwrap().device, T2);
+            assert_eq!(local.recipient.as_ref().unwrap().device, ME);
+            assert_eq!(local.status, ClipboardStatus::Applied);
+            if reject {
+                r.msg(
+                    T1,
+                    Message::ClipResult {
+                        version,
+                        applied: false,
+                    },
+                );
+            }
+            r.tick(61_000);
+            assert_eq!(r.part.view(), local);
+            assert!(r.host.events.is_empty());
+        }
+    }
+
+    #[test]
     fn local_publish_and_forward_waits_for_recipient_ack() {
         for (local_write_fails, applied) in [(false, false), (true, true)] {
             let mut r = rig(false, FocusView::Local);
-            announce_text_from_t2(&mut r);
+            announce_text_from_t2(&mut r, false);
             r.part
                 .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
             r.h.set_fail_io(local_write_fails);
@@ -1787,7 +1836,7 @@ mod tests {
         for applied in [false, true] {
             for after_publish in [false, true] {
                 let (mut r, version) = waiting_for_t1();
-                announce_text_from_t2(&mut r);
+                announce_text_from_t2(&mut r, false);
                 r.part.on_focus_changed_k2(cx!(r), FocusView::Local);
                 if after_publish {
                     r.msg(
@@ -1961,18 +2010,44 @@ mod tests {
     }
 
     #[test]
-    fn lease_end_cancels_implicit_file_offer() {
+    fn lease_end_cancels_implicit_file_offer_and_rejects_later_implicit_text() {
         let mut r = rig(true, FocusView::Local);
         r.part
             .on_target_lease_changed_k2(cx!(r), Some((HUB, LeasePurpose::Focus)));
         let offer = [8; 16];
         r.msg(HUB, offer_files(1, false, offer));
-        assert!(r.part.staging_key(HUB, 1, offer).is_some());
+        let key = r.part.staging_key(HUB, 1, offer).unwrap();
         let reqs = r.part.on_target_lease_changed_k2(cx!(r), None);
-        assert!(reqs
-            .iter()
-            .any(|q| matches!(q, ClipReqK2::CancelFiles { offer: o, .. } if *o == offer)));
+        assert!(matches!(
+            reqs.as_slice(),
+            [ClipReqK2::CancelFiles { peer: Endpoint::Peer(HUB), offer: o }] if *o == offer
+        ));
         assert!(r.part.staging_key(HUB, 1, offer).is_none());
+        assert_eq!(r.part.view().status, ClipboardStatus::Idle);
+
+        r.part.file_terminal(
+            cx!(r),
+            key,
+            Endpoint::Peer(HUB),
+            1,
+            Ok(vec![PathBuf::from("/tmp/late")]),
+        );
+        r.msg(HUB, offer_text(2, false, "terlambat"));
+        assert!(r.h.writes().is_empty());
+        assert_eq!(
+            r.host.sent,
+            [1, 2].map(|version| (
+                HUB,
+                Message::ClipResult {
+                    version,
+                    applied: false
+                }
+            ))
+        );
+
+        // Izin clipboard tetap berlaku untuk kiriman eksplisit dari sesi yang sama.
+        r.msg(HUB, offer_text(3, true, "eksplisit"));
+        assert_eq!(r.h.content(), ClipContent::Text("eksplisit".into()));
     }
 
     #[test]

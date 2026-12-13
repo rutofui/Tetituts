@@ -536,6 +536,11 @@ pub enum EngineCommand {
     },
     Identify,
     Focus(FocusTarget),
+    /// Desktop request tracked through asynchronous grant, denial or cancellation.
+    RequestFocus {
+        peer: DeviceId,
+        request_id: u64,
+    },
     TakeOver,
     /// `members`: (peer, indeks monitor tujuan).
     BroadcastStart {
@@ -1030,6 +1035,12 @@ pub struct AppState {
     pub roster: Vec<RosterView>,
     pub candidates: Vec<CandidateView>,
     pub focus: FocusState,
+    /// Latest tagged focus request to finish. Does not imply a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus_request_finished: Option<u64>,
+    /// Last completed Broadcast attempt, even if no recipient ever joined.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub broadcast_finished: u64,
     pub controlled_by: Option<ControlledBy>,
     pub transfers: Vec<TransferView>,
     pub clipboard: ClipboardView,
@@ -1064,6 +1075,8 @@ impl AppState {
             roster: Vec::new(),
             candidates: Vec::new(),
             focus: FocusState::local(),
+            focus_request_finished: None,
+            broadcast_finished: 0,
             controlled_by: None,
             transfers: Vec::new(),
             clipboard: ClipboardView {

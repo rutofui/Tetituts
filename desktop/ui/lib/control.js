@@ -56,8 +56,17 @@ export function controlReason(state, peer, os) {
   return "";
 }
 
-// A command reply only acknowledges dispatch. Until a *session* change or a
-// manual recheck, unrelated state updates must not release the same request.
+// Keep request IDs distinct across retries and webview reloads. The engine
+// echoes the last finished request in snapshots, even if focus stayed local.
+let lastRequestId = 0;
+function nextRequestId(s) {
+  lastRequestId = Math.max(Date.now(), lastRequestId + 1);
+  if (lastRequestId === s?.focus_request_finished) lastRequestId++;
+  return lastRequestId;
+}
+
+// A command reply only acknowledges dispatch. An unrelated snapshot or
+// a failure notice without a matching request ID must not release a request.
 export function controlRequests(ctx, render) {
   let pending, timer;
   const key = s => JSON.stringify([s?.controlled_by?.peer, s?.pointer_on, s?.focus?.mode, s?.focus?.peer]);
@@ -68,7 +77,7 @@ export function controlRequests(ctx, render) {
   async function request(command, label, recovering) {
     if (!command || (pending && (!recovering || pending.recovering && !pending.expired))) return false;
     clear();
-    const req = pending = { label, recovering, before: key(ctx.state.get()) };
+    const req = pending = { label, recovering, before: key(ctx.state.get()), id: command[1]?.request_id };
     timer = setTimeout(() => { req.expired = true; render(); }, 4500);
     timer.unref?.();
     render();
@@ -90,7 +99,7 @@ export function controlRequests(ctx, render) {
       const s = ctx.state.get();
       const peer = s?.peers?.find(p => p.id === id);
       if (!showControl(s, peer, ctx.os) || controlReason(s, peer, ctx.os)) return Promise.resolve(false);
-      return request(["focus_set", { target: { type: "peer", peer: id } }],
+      return request(["focus_set", { target: { type: "peer", peer: id }, request_id: nextRequestId(s) }],
         `Requesting control of ${deviceLabel(s, id)}…`, false);
     },
     recover() {
@@ -107,7 +116,10 @@ export function controlRequests(ctx, render) {
         }
       } catch (e) { ctx.notify(`Could not check device status. ${e?.message ?? e}`); }
     },
-    reconcile(s) { if (pending && pending.before !== key(s)) clear(); },
+    reconcile(s) {
+      if (!pending) return;
+      if (pending.before !== key(s) || (pending.id && s?.focus_request_finished === pending.id)) clear();
+    },
     stop: clear,
   };
 }

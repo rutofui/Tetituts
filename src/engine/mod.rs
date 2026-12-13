@@ -470,9 +470,13 @@ fn build(
         local_monitors,
         local_addresses: Vec::new(),
         focus: FocusView::Local,
+        pending_focus_request: None,
+        focus_request_finished: None,
         broadcast: None,
+        broadcast_finished: 0,
         incoming: None,
         shared_incoming: BTreeMap::new(),
+        shared_focus: None,
         controlled_by: None,
         session_blocks: SessionBlocks::default(),
         takeover_until: None,
@@ -785,13 +789,19 @@ pub(crate) struct Core {
     pub local_monitors: Vec<crate::proto::MonitorInfo>,
     pub local_addresses: Vec<String>,
     pub focus: FocusView,
+    pending_focus_request: Option<u64>,
+    focus_request_finished: Option<u64>,
     pub broadcast: Option<BroadcastInfo>,
+    broadcast_finished: u64,
     /// Lease masuk aktif di tujuan (peer, generasi, tujuan).
     pub incoming: Option<(DeviceId, u64, LeasePurpose)>,
-    /// Lease masuk pointer bersama (peer -> generasi, tujuan): bisa beberapa
+    /// Lease masuk pointer bersama (peer -> generasi): bisa beberapa
     /// serentak. Tidak mengisi `controlled_by` dan tidak memunculkan Notice;
     /// dihitung untuk power guard dan `lease_active`.
-    pub shared_incoming: BTreeMap<DeviceId, (u64, LeasePurpose)>,
+    pub shared_incoming: BTreeMap<DeviceId, u64>,
+    /// The one shared Focus lease published to sharing hooks. Its rights
+    /// can expire while the target is still retrying physical key releases.
+    shared_focus: Option<(DeviceId, u64)>,
     pub controlled_by: Option<ControlledBy>,
     session_blocks: SessionBlocks,
     /// Grant ditolak (`TakenOver`) sampai waktu ini.
@@ -1071,26 +1081,30 @@ pub(crate) fn pending_expired(since: Instant, now: Instant) -> bool {
 
 /// Tampilan IPC dari fokus router (+ parameter Broadcast bila ada).
 pub(crate) fn focus_state(view: &FocusView, bc: Option<&BroadcastInfo>) -> FocusState {
-    match view {
-        FocusView::Local => FocusState::local(),
-        FocusView::Peer(p) => FocusState::remote(*p),
-        FocusView::Broadcast { members } => FocusState {
-            mode: FocusMode::Broadcast,
-            peer: None,
-            members: Some(
-                members
-                    .iter()
-                    .map(|m| api::BroadcastMember {
-                        peer: *m,
-                        monitor: bc
-                            .and_then(|b| b.members.iter().find(|(p, _)| p == m))
-                            .map_or(0, |(_, mon)| *mon),
-                    })
-                    .collect(),
-            ),
-            broadcast_mode: bc.map(|b| b.mode.into()),
-            evicted: bc.map(|b| b.evicted.clone()).unwrap_or_default(),
-        },
+    // Surface Stop even while the router is retiring a previous remote lease.
+    // Only confirmed grants count as recipients.
+    let members: &[DeviceId] = match view {
+        FocusView::Local | FocusView::Peer(_) if bc.is_some() => &[],
+        FocusView::Local => return FocusState::local(),
+        FocusView::Peer(p) => return FocusState::remote(*p),
+        FocusView::Broadcast { members } => members,
+    };
+    FocusState {
+        mode: FocusMode::Broadcast,
+        peer: None,
+        members: Some(
+            members
+                .iter()
+                .map(|m| api::BroadcastMember {
+                    peer: *m,
+                    monitor: bc
+                        .and_then(|b| b.members.iter().find(|(p, _)| p == m))
+                        .map_or(0, |(_, mon)| *mon),
+                })
+                .collect(),
+        ),
+        broadcast_mode: bc.map(|b| b.mode.into()),
+        evicted: bc.map(|b| b.evicted.clone()).unwrap_or_default(),
     }
 }
 
@@ -1583,7 +1597,10 @@ impl Engine {
                 self.cmd_apply_layout(doc)
             }
             Cmd::Identify => self.cmd_identify(),
-            Cmd::Focus(target) => self.cmd_focus(target),
+            Cmd::Focus(target) => self.cmd_focus(target, None),
+            Cmd::RequestFocus { peer, request_id } => {
+                self.cmd_focus(api::FocusTarget::Peer(peer), Some(request_id))
+            }
             Cmd::TakeOver => self.cmd_take_over(),
             Cmd::BroadcastStart { members, mode } => self.cmd_broadcast_start(members, mode),
             Cmd::BroadcastStop => self.cmd_broadcast_stop(),
@@ -1719,7 +1736,11 @@ impl Engine {
 
     // ---- perintah (satu metode per perintah; urutan rinci di dokumen desain) ----
 
-    fn cmd_focus(&mut self, target: api::FocusTarget) -> Result<Reply, EngineError> {
+    fn cmd_focus(
+        &mut self,
+        target: api::FocusTarget,
+        request_id: Option<u64>,
+    ) -> Result<Reply, EngineError> {
         // Pointer bersama: non-pengendali pun boleh menarik fokus kembali ke lokal.
         if !(shared_mode(&self.core.settings) && matches!(target, api::FocusTarget::Local)) {
             self.require_controller()?;
@@ -1727,7 +1748,10 @@ impl Engine {
         if let api::FocusTarget::Peer(p) = &target {
             self.require_peer(p)?;
         }
-        self.ctl_cmd(CtlCmd::Focus(target));
+        if request_id.is_some() {
+            self.core.pending_focus_request = request_id;
+        }
+        self.ctl_cmd(CtlCmd::Focus(target, request_id));
         Ok(Reply::Done)
     }
 
@@ -1970,6 +1994,7 @@ impl Engine {
                 self.dirty();
             }
             CtlEvent::BroadcastEnded(attempt) => {
+                self.core.broadcast_finished = self.core.broadcast_finished.max(attempt);
                 if self
                     .core
                     .broadcast
@@ -1977,6 +2002,14 @@ impl Engine {
                     .is_some_and(|bc| bc.attempt == attempt)
                 {
                     self.core.broadcast = None;
+                }
+                self.dirty();
+            }
+            CtlEvent::FocusRequestFinished(id) => {
+                // Snapshots can combine a Busy denial with an older lease ending.
+                if self.core.pending_focus_request == Some(id) {
+                    self.core.pending_focus_request = None;
+                    self.core.focus_request_finished = Some(id);
                     self.dirty();
                 }
             }
@@ -2143,16 +2176,15 @@ impl Engine {
 
     /// Lease bersama `peer` pada sesi `gen` berakhir (atau sesinya putus).
     fn end_shared_incoming(&mut self, peer: DeviceId, gen: u64) {
-        if self
-            .core
-            .shared_incoming
-            .get(&peer)
-            .is_none_or(|(g, _)| *g != gen)
-        {
-            return;
+        if self.core.shared_incoming.get(&peer) == Some(&gen) {
+            self.core.shared_incoming.remove(&peer);
+            self.end_shared_focus(peer, gen);
         }
-        let purpose = self.core.shared_incoming.remove(&peer).map(|(_, p)| p);
-        if purpose == Some(LeasePurpose::Focus) && self.core.incoming.is_none() {
+    }
+
+    fn end_shared_focus(&mut self, peer: DeviceId, gen: u64) {
+        if self.core.shared_focus == Some((peer, gen)) {
+            self.core.shared_focus = None;
             self.call_hooks(|h, cx| h.on_target_lease_changed(cx, None));
         }
     }
@@ -2181,8 +2213,9 @@ impl Engine {
                     // (pointer diserahkan ke sini) yang dilaporkan, dan hanya
                     // selagi tidak ada lease klasik; lease `Follow` (N serentak)
                     // tak terlihat kait. Pengikut tetap melihat `on_focus_changed`.
-                    self.core.shared_incoming.insert(peer, (gen, purpose));
+                    self.core.shared_incoming.insert(peer, gen);
                     if purpose == LeasePurpose::Focus && self.core.incoming.is_none() {
+                        self.core.shared_focus = Some((peer, gen));
                         self.call_hooks(|h, cx| {
                             h.on_target_lease_changed(cx, Some((peer, purpose)))
                         });
@@ -2191,6 +2224,7 @@ impl Engine {
                     self.dirty();
                     return;
                 }
+                self.core.shared_focus = None;
                 self.core.incoming = Some((peer, gen, purpose));
                 self.core.controlled_by = Some(ControlledBy {
                     peer,
@@ -2198,6 +2232,7 @@ impl Engine {
                 });
                 self.call_hooks(|h, cx| h.on_target_lease_changed(cx, Some((peer, purpose))));
             }
+            TargetEvent::SharedFocusEnded { peer, gen } => self.end_shared_focus(peer, gen),
             TargetEvent::LeaseEnded {
                 peer, gen, shared, ..
             } if shared => self.end_shared_incoming(peer, gen),
