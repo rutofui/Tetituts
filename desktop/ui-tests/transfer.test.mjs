@@ -395,6 +395,34 @@ test("drop menampilkan nama berkas dan penerima, konfirmasi mengirim satu kali",
   assert.doesNotMatch(txt(m.root), /Offered 2 items/);
 });
 
+test("holding Enter cannot select a recipient and send the draft", async () => {
+  await withDetachFocus(async () => {
+    const m = await open();
+    const enter = (repeat) => {
+      const target = m.doc.activeElement;
+      let prevented = false;
+      target.dispatch("keydown", { key: "Enter", repeat, preventDefault: () => { prevented = true; } });
+      if (!prevented && target.tagName === "BUTTON") target.click();
+    };
+    await m.drops[0](["/example/report.pdf"]);
+    assert.equal(m.doc.activeElement, fkEl(m, `z:${PC}|pick`));
+    enter(false);
+    const review = fkEl(m, "send|review");
+    assert.equal(m.doc.activeElement, review);
+    assert.equal(review.getAttribute("tabindex"), "-1");
+    assert.match(txt(review), /Review 1 item for Office PC.*report\.pdf/);
+    enter(true);
+    fkEl(m, "send|confirm").focus();
+    enter(true);
+    assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+    enter(false);
+    await tick();
+    assert.deepEqual(m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args),
+      [{ peer: PC, paths: ["/example/report.pdf"] }]);
+    m.panel.unmount();
+  });
+});
+
 test("native file drag highlights only until leave/drop, previews replacement, and unregisters", async () => {
   const ipc = await lib("ipc");
   const toggles = [];
@@ -586,6 +614,8 @@ test("the picker describes review and warns that new files replace the draft", a
   const hint = m.root.querySelector(`[id="${picker.getAttribute("aria-describedby")}"]`);
   assert.match(hint.textContent, /Review before sending/);
   assert.match(txt(m.root.querySelector("[data-zones]")), /Pair or connect/);
+  const art = m.root.querySelector('[class="ui-empty-art"]');
+  assert.equal(art.getAttribute("aria-hidden"), "true");
   await m.drops[0](["/example/notes.txt"]);
   assert.equal(picker.textContent, "Replace files…");
   assert.match(hint.textContent, /replace this selection/);
@@ -800,6 +830,49 @@ test("N-4a/N-2: Terima -> accepted, fokus pindah ke kartu transfer; focus() mema
     assert.ok(all(m.root).includes(a), "fokus harus tetap di dalam panel");
     assert.equal(a.getAttribute("data-transfer"), RECV);
     assert.ok(opts.length >= 1 && opts.every((o) => o?.preventScroll === true), JSON.stringify(opts));
+  });
+});
+
+for (const [action, state] of [["accept", "running"], ["decline", "cancelled"]]) {
+  test(`${action} keeps the focused offer visible as it moves to Transfers`, async () => {
+    await withDetachFocus(async () => {
+      const m = await open(withTransfer({ type: "offered" }, { direction: "receive" }));
+      const scrolled = [];
+      Element.prototype.scrollIntoView = function (opts) { scrolled.push([this, opts.block]); };
+      try {
+        const pending = m.root.querySelector("[data-awaiting]");
+        assert.equal(pending.getAttribute("tabindex"), "-1");
+        const button = fkEl(m, `t:${OFFER}|${action}`);
+        button.focus();
+        button.click();
+        assert.equal(m.doc.activeElement.getAttribute("aria-busy"), "true");
+        assert.equal(scrolled.length, 0);
+        m.ipc.emit("tetituts://transfer", { offer: OFFER, state: { type: state } });
+        const moved = fkEl(m, `t:${OFFER}`);
+        assert.equal(m.doc.activeElement, moved);
+        assert.equal(moved.hasAttribute("data-awaiting"), false);
+        assert.equal(scrolled.length, 1);
+        assert.equal(scrolled[0][0], moved);
+        assert.equal(scrolled[0][1], "nearest");
+        m.ipc.emit("tetituts://transfer", { offer: OFFER, done: 500 });
+        assert.equal(scrolled.length, 1);
+      } finally {
+        delete Element.prototype.scrollIntoView;
+        m.panel.unmount();
+      }
+    });
+  });
+}
+
+test("when a pending offer disappears, focus moves to a safe remaining target", async () => {
+  await withDetachFocus(async () => {
+    const m = await open(s => { s.transfers = [extra(OFFER, "receive"), extra(RECV, "receive")]; });
+    fkEl(m, `t:${OFFER}|decline`).focus();
+    m.panel.update({ ...m.s, transfers: [m.s.transfers[1]] });
+    assert.equal(m.doc.activeElement, fkEl(m, `t:${RECV}`));
+    m.panel.update({ ...m.s, transfers: [] });
+    assert.equal(m.doc.activeElement, m.root.querySelector('[id="tr-daftar-judul"]'));
+    m.panel.unmount();
   });
 });
 
@@ -1446,6 +1519,40 @@ test("tujuan tanpa izin kirim berkas menawarkan jalan ke Perangkat", async () =>
   one(zone, /^Manage permissions$/).click();
   assert.deepEqual(shown, ["devices"]);
   assert.equal(buttons(m.root.querySelector(`[data-zone="${PC}"]`), /^Manage permissions$/).length, 0);
+});
+
+test("offline recipients link to the right device without sending or hiding a working relay", async () => {
+  await withDetachFocus(async () => {
+    const shown = [];
+    const m = await open(s => {
+      s.peers = s.peers.filter(p => p.id === MAC);
+      s.me.controller = false;
+      s.roster = [];
+    }, {}, { show: (...args) => shown.push(args) });
+    await m.drops[0](["/example/report.pdf"]);
+    const zone = () => m.root.querySelector(`[data-zone="${MAC}"]`);
+    const openDevice = one(zone(), /^Open Devices$/);
+    assert.equal(m.doc.activeElement, openDevice);
+    assert.match(openDevice.getAttribute("aria-label"), /Open Devices.*Mac Mini/);
+    const prompt = m.root.querySelector("[data-drop-msg]");
+    assert.match(prompt.textContent, /Connect a device/);
+    assert.ok(one(zone(), /^Select$/).hasAttribute("disabled"));
+    openDevice.click();
+    assert.deepEqual(shown, [["devices", { device: MAC }]]);
+    assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
+    m.panel.update({ ...m.s, roster: [{ id: MAC, name: "Mac Mini", files_receive: true }] });
+    assert.equal(m.root.querySelectorAll(`[data-zone="${MAC}"]`).length, 1);
+    assert.match(txt(zone()), /Via controller/);
+    assert.equal(buttons(zone(), /^Open Devices$/).length, 0);
+    assert.equal(one(zone(), /^Select$/).hasAttribute("disabled"), false);
+    assert.equal(m.doc.activeElement, one(zone(), /^Select$/));
+    assert.match(prompt.textContent, /Select a target device/);
+    m.panel.update(m.s);
+    assert.equal(m.doc.activeElement, one(zone(), /^Open Devices$/));
+    assert.match(prompt.textContent, /Connect a device/);
+    assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+    m.panel.unmount();
+  });
 });
 
 test("kunci konflik dilepas setelah batas waktu bila engine tidak mengubah apa pun", async () => {

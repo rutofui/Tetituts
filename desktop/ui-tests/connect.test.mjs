@@ -13,6 +13,9 @@ const tick = () => new Promise((r) => setTimeout(r, 0));
 const sec = (m, name) => m.root.querySelector(`[data-section="${name}"]`);
 const txt = (el) => el?.textContent;
 const cmds = (m, cmd) => m.ipc.calls().filter((c) => c.cmd === cmd);
+const completePair = m => m.ipc.emit(m.ipc.EVENTS.pairing, {
+  type: "pairing_result", attempt: m.raw.events.reply_attempt.attempt, ok: true,
+});
 
 /** Seperti mountPanel tetapi dengan handler invoke tambahan (useFake menyalin handlers). */
 async function mountWith(handlers, ctx = { os: "macos" }) {
@@ -137,6 +140,7 @@ test("manual: port bawaan 24832; Periksa koneksi mengirim STRING; Pasangkan meng
   await tick();
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "[fe80::1]:24832" } } }]);
   assert.match(txt(m.root.querySelector('[data-role="status"]')), /Pairing request sent/);
+  completePair(m);
   man.querySelector('[data-field="host"]').value = "10.0.0.2:8080";
   man.querySelector('[data-action="pair"]').click();
   await tick();
@@ -230,11 +234,14 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   const m = await mountPanel("connect", { ctx: { os: "macos" } });
   m.panel.update(m.raw.state);
   const lbl = (n) => txt(sec(m, n).querySelector('[data-role="support"]'));
-  assert.equal(lbl("lan"), LABEL_UNVERIFIED); // macos/lan menunggu-gerbang
-  assert.equal(lbl("manual"), LABEL_UNVERIFIED);
-  assert.equal(lbl("tailscale"), LABEL_UNVERIFIED); // tanpa sel
+  assert.equal(lbl("lan"), "Experimental"); // macos/lan menunggu-gerbang
+  assert.equal(lbl("manual"), "Experimental");
+  assert.equal(lbl("tailscale"), "Experimental"); // tanpa sel
   const shared = m.root.querySelector('[data-role="common-support"]');
-  assert.ok(!shared.hidden && txt(shared).includes(LABEL_UNVERIFIED));
+  assert.ok(!shared.hidden && txt(shared) === "Experimental");
+  assert.equal(shared.getAttribute("tabindex"), "0");
+  assert.ok(shared.getAttribute("data-tooltip").includes(LABEL_UNVERIFIED));
+  assert.ok(shared.getAttribute("aria-label").includes(LABEL_UNVERIFIED));
   assert.equal(sec(m, "lan").querySelector('[data-role="support"]').hidden, true);
   const s = structuredClone(m.raw.state);
   const cell = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
@@ -244,6 +251,7 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   assert.equal(lbl("manual"), LABEL_NOT_BUILT);
   assert.equal(lbl("tailscale"), LABEL_NOT_DONE);
   assert.equal(shared.hidden, true);
+  assert.equal(shared.hasAttribute("tabindex"), false);
   assert.equal(sec(m, "lan").querySelector('[data-role="support"]').hidden, false);
   assert.equal(sec(m, "ble").querySelector('[data-role="support"]').hidden, true); // lulus: tanpa label
   s.support.push({ ...cell("lan", "not-implemented"), feature: "inject" });
@@ -252,7 +260,7 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
   // OS lain tidak ikut
   const w = await mountPanel("connect", { ctx: { os: "windows" } });
   w.panel.update(s);
-  assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), LABEL_UNVERIFIED);
+  assert.equal(txt(sec(w, "lan").querySelector('[data-role="support"]')), "Experimental");
 });
 
 // sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
@@ -265,7 +273,7 @@ test("matriks nyata: rute IP Windows dan macOS menunggu verifikasi perangkat", a
     : ["adapter-compiled", "not-compiled"].includes(e.code_status) ? e.code_status
     : "pending-validation";
   const support = json.map((e) => ({ os: e.os, role: e.role, feature: e.feature, route: e.route, status: ipc(e) }));
-  for (const [os, want] of [["windows", LABEL_UNVERIFIED], ["linux", LABEL_NOT_BUILT], ["macos", LABEL_UNVERIFIED]]) {
+  for (const [os, want] of [["windows", "Experimental"], ["linux", LABEL_NOT_BUILT], ["macos", "Experimental"]]) {
     const m = await mountPanel("connect", { ctx: { os } });
     const s = structuredClone(m.raw.state);
     s.support = support;
@@ -305,6 +313,7 @@ test("LAN: lan_browse on/off; Pasangkan memakai alamat pertama; unmount melepas 
   row.querySelector('[data-action="pair"]').click();
   await tick();
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "192.168.1.31:24832" } } }]);
+  completePair(m);
   // kandidat tanpa alamat: galat, tanpa invoke
   const s = structuredClone(m.raw.state);
   s.candidates = [{ name: "Kosong", addresses: [], source: "lan", paired_hint: false, ble_id: null }];
@@ -449,6 +458,7 @@ test("Tailscale: Periksa Tailscale, Coba (diagnose) dan Pasangkan (pair_with) sa
   row.querySelector('[data-action="pair"]').click();
   await tick();
   assert.deepEqual(cmds(m, "pair_with"), [{ cmd: "pair_with", args: { endpoint: { type: "ip", value: "100.64.0.9:24832" } } }]);
+  completePair(m);
   // nama MagicDNS tanpa port -> port bawaan me.port
   ts.querySelector('[data-candidate="Server"]').querySelector('[data-action="pair"]').click();
   await tick();
@@ -728,6 +738,7 @@ test("LAN: kandidat beralamat lebih dari satu bisa dipasangkan lewat alamat lain
   assert.deepEqual(sel.children.map((o) => o.getAttribute("value")), ["10.0.0.7", "192.168.1.31", "fe80::2"]);
   row().querySelector('[data-action="pair"]').click();
   await tick();
+  completePair(m);
   sel.value = "192.168.1.31";
   sel.dispatch("change");
   row().querySelector('[data-action="pair"]').click();
@@ -898,7 +909,7 @@ test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa 
 });
 
 test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection mendiagnosis alamat tanpa last:", async () => {
-  const m = await mountWith({ diagnose: () => ({}), peer_connect: () => ({}) });
+  const m = await mountWith({ diagnose: () => ({}), peer_connect: () => ({}), peer_disconnect: () => ({}) });
   const s = structuredClone(m.raw.state); // Office PC daring, Mac Mini luring
   const mini = s.peers.find((p) => !p.online);
   mini.addresses = ["ble://abc", "last:100.64.0.9:24832"];
@@ -907,7 +918,10 @@ test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection 
   assert.equal(section.hidden, false);
   assert.deepEqual(section.querySelectorAll("li").map((r) => r.getAttribute("data-peer")), [mini.id]);
   const row = section.querySelector("li");
-  assert.equal(txt(row.querySelector('[data-role="peer-status"]')), "connection refused");
+  assert.equal(txt(row.querySelector('[data-role="peer-status"]')), "Disconnected");
+  assert.equal(txt(row.querySelector("details").querySelector("p")), "connection refused");
+  assert.equal(txt(row.querySelector('[data-action="connect"]')), "Reconnect");
+  row.querySelector('[data-action="connect"]').click();
   row.querySelector('[data-action="connect"]').click();
   await tick();
   assert.deepEqual(cmds(m, "peer_connect"), [{ cmd: "peer_connect", args: { peer: mini.id } }]);
@@ -921,11 +935,16 @@ test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection 
   Object.assign(s2.peers.find((p) => !p.online), { connecting: true, addresses: [] });
   m.panel.update(s2);
   const row2 = sec(m, "paired").querySelector("li");
-  assert.equal(txt(row2.querySelector('[data-role="peer-status"]')), "Trying to connect…");
+  assert.equal(txt(row2.querySelector('[data-role="peer-status"]')), "Connecting…");
+  assert.equal(row2.querySelector("details"), null);
+  assert.equal(row2.querySelector('[data-action="connect"]'), null);
+  row2.querySelector('[data-action="disconnect"]').click();
+  await tick();
+  assert.deepEqual(cmds(m, "peer_disconnect").map(c => c.args.peer), [mini.id]);
   assert.equal(row2.querySelector('[data-action="try"]'), null);
   Object.assign(s2.peers.find((p) => !p.online), { connecting: false, last_error: null });
   m.panel.update(structuredClone(s2));
-  assert.equal(txt(sec(m, "paired").querySelector('[data-role="peer-status"]')), "Offline");
+  assert.equal(txt(sec(m, "paired").querySelector('[data-role="peer-status"]')), "Disconnected");
   // semua daring: section disembunyikan
   for (const p of s2.peers) p.online = true;
   m.panel.update(structuredClone(s2));
@@ -1042,6 +1061,94 @@ test("terpasang: peer terakhir daring saat fokus di barisnya -> fokus pindah ke 
   } finally {
     delete Element.prototype.focus;
   }
+});
+
+test("Editing an address clears the verdict and ignores delayed results for the old address", async t => {
+  let rejectFirst;
+  const m = await mountWith({ diagnose: ({ endpoint }) => endpoint.startsWith("192.")
+    ? new Promise((_, reject) => { rejectFirst = reject; }) : {} });
+  t.after(() => m.panel.unmount());
+  const result = endpoint => m.ipc.emit(m.ipc.EVENTS.diagnosis, {
+    type: "diagnosis", endpoint, steps: [{ name: "tcp", status: "ok" }],
+  });
+  await diagStart(m);
+  result("192.168.1.20:24832");
+  assert.match(txt(role(m, "verdict")), /reachable/);
+  const host = sec(m, "manual").querySelector('[data-field="host"]');
+  host.value = "10.0.0.2";
+  host.dispatch("input");
+  assert.ok(role(m, "diagnosis").hidden);
+  assert.equal(role(m, "verdict"), null);
+  result("192.168.1.20:24832");
+  assert.ok(role(m, "diagnosis").hidden);
+  await diagStart(m, host.value);
+  rejectFirst({ message: "Old request failed" });
+  await tick();
+  result("10.0.0.2:24832");
+  assert.match(txt(role(m, "verdict")), /10\.0\.0\.2:24832 is reachable/);
+  assert.ok(role(m, "error").hidden);
+  m.panel.update({ ...m.raw.state, me: { ...m.raw.state.me, port: 24999 } });
+  assert.ok(role(m, "diagnosis").hidden);
+});
+
+test("Pairing is guarded until the matching result across manual input, rediscovery and Devices", async t => {
+  const m = await mountPanel("connect", { ctx: { os: "macos" } });
+  const devices = await import("../ui/panels/devices.js");
+  const root = m.doc.createElement("section");
+  const panel = devices.mount(root, m.ctx);
+  t.after(() => { panel.unmount(); m.panel.unmount(); });
+  const state = structuredClone(m.raw.state);
+  m.panel.update(state);
+  panel.update(state);
+  const host = sec(m, "manual").querySelector('[data-field="host"]');
+  host.value = "10.0.0.2";
+  for (const event of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+    host.dispatch("keydown", { key: "Enter", ...event });
+  }
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 0);
+  host.dispatch("keydown", { key: "Enter" });
+  sec(m, "manual").querySelector('[data-action="pair"]').click();
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 999, ok: false });
+  state.candidates[0].name += " updated";
+  m.panel.update(state);
+  panel.update(state);
+  for (const target of [m.root, root]) {
+    const pairs = target.querySelectorAll('[data-action="pair"]');
+    assert.ok(pairs.length);
+    for (const b of pairs) {
+      assert.equal(b.getAttribute("aria-disabled"), "true");
+      b.click();
+    }
+  }
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 1);
+  assert.ok(role(m, "error").hidden);
+  completePair(m);
+  assert.equal(txt(role(m, "status")), "Paired.");
+  assert.ok(role(m, "error").hidden);
+  const candidate = root.querySelector('[data-action="pair"]');
+  assert.ok(!candidate.hasAttribute("aria-disabled"));
+  candidate.click();
+  host.dispatch("keydown", { key: "Enter" });
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 2);
+  assert.equal(cmds(m, "pair_with").at(-1).args.endpoint.value, "192.168.1.31:24832");
+});
+
+test("A delayed result for a different address cannot repopulate the edited manual form", async t => {
+  const m = await mountWith({ pair_with: () => ({ attempt: 3 }) });
+  t.after(() => m.panel.unmount());
+  const host = sec(m, "manual").querySelector('[data-field="host"]');
+  host.value = "10.0.0.1";
+  host.dispatch("keydown", { key: "Enter" });
+  await tick();
+  host.value = "10.0.0.2";
+  host.dispatch("input");
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt: 3, ok: false, why: "failed" });
+  assert.ok(role(m, "error").hidden && role(m, "status").hidden && role(m, "diagnosis").hidden);
+  assert.equal(cmds(m, "diagnose").length, 0);
 });
 
 test("pairing_result yang tiba sebelum jawaban pair_with tetap diproses", async () => {

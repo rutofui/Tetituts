@@ -64,7 +64,55 @@
   padding-inline-start: 27px;
 }
 .broadcast-grid [data-status="ready"]:has(input:checked) .member-status { color: var(--accent); font-weight: 600; }
-.broadcast-grid [data-broadcast-review] li { padding: 9px 0; border-top: 1px solid var(--line); }
+.broadcast-grid [aria-labelledby="bc-targets"] .broadcast-empty {
+  flex-direction: column;
+  gap: 12px;
+  padding: 22px 12px;
+  text-align: center;
+}
+.broadcast-grid [data-broadcast-review] li {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line);
+}
+.broadcast-screen {
+  position: relative;
+  justify-self: center;
+  width: 44px;
+  height: 29px;
+  margin-bottom: 5px;
+  border-radius: 5px;
+  border: 2px solid #24211f;
+  background: linear-gradient(#211d1959, #211d1959), url("dunes.svg") center / cover;
+  color: white;
+  box-shadow: 0 0 0 1px var(--field-line), var(--shadow-1);
+  font-weight: 700;
+  text-shadow: 0 1px 3px #211d19;
+}
+.broadcast-screen[data-portrait] { width: 24px; height: 36px; }
+.broadcast-screen[data-number]::before {
+  content: attr(data-number);
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+.broadcast-screen::after {
+  content: "";
+  position: absolute;
+  width: 16px;
+  height: 5px;
+  bottom: -7px;
+  left: calc(50% - 8px);
+  background: linear-gradient(var(--muted), var(--muted)) center / 4px 100% no-repeat;
+  border-bottom: 2px solid var(--muted);
+}
+.broadcast-grid [data-broadcast-live] { border-color: var(--link); }
+[data-broadcast-live] .group-title { color: var(--link); }
+[data-broadcast-live] .broadcast-screen { box-shadow: 0 0 0 2px var(--link), var(--shadow-1); }
 .broadcast-grid [data-broadcast-review] li:last-child { padding-bottom: 0; }
 .broadcast-mode {
   display: grid;

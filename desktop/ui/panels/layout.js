@@ -1,5 +1,5 @@
 import { bounds, collisions, fitView, globalRects, overlap, snap, toLogical, toView } from "../lib/geometry.js";
-import { deviceLabel } from "../lib/device-label.js";
+import { displayIndex } from "../lib/displays.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
 
 const PREVIEW_DELAY_MS = 100;
@@ -9,7 +9,6 @@ const BIG_STEP = 100; // Shift+panah
 const KEYS = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const emptyDoc = () => ({ version: 2, devices: [], unplaced: [], unplaced_monitors: [] });
-const short = (id) => (id === "self" ? "This computer" : String(id).slice(0, 8));
 
 export function mount(root, ctx) {
   const dom = root.ownerDocument;
@@ -46,7 +45,7 @@ export function mount(root, ctx) {
   let confirmBase = null;
   const lastSig = new Map(); // deviceKey -> monSig terakhir yang tidak kosong
 
-  const status = h("p", { role: "status", "aria-live": "polite", "data-status": true, text: "Loading layout…" });
+  const status = h("p", { role: "status", tabindex: "-1", "aria-live": "polite", "data-status": true, text: "Loading layout…" });
   const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, hidden: true });
   const btn = (action, text) => h("button", { type: "button", "data-action": action, text });
   const bApply = btn("apply", "Apply");
@@ -102,12 +101,15 @@ export function mount(root, ctx) {
   };
 
   const peer = (id) => st?.peers?.find((p) => p.id === id);
-  const nameOf = (id) => deviceLabel(st, id === "self" ? st?.me?.id : id, short(id));
+  let displays = displayIndex(st, active);
+  const nameOf = (id) => displays.name(id);
   const isController = (id) => (id === "self" ? !!st?.me?.controller : st?.controlled_by?.peer === id);
   const isOffline = (id) => id !== "self" && peer(id)?.online === false;
   const deviceKey = (id) => id === st?.me?.id ? "self" : id;
-  let screenNumbers = new Map();
-  const screenLabel = (device, id) => `Monitor ${screenNumbers.get(`${deviceKey(device)}:${id}`) ?? id}`;
+  const screenLabel = (device, id) => {
+    const number = displays.number(device, id);
+    return number ? `Monitor ${number}` : "Saved monitor";
+  };
   const monName = ([device, id]) => `${screenLabel(device, id)} (${nameOf(device)})`;
 
   const rectsNow = () => globalRects(draft);
@@ -140,22 +142,32 @@ export function mount(root, ctx) {
   // for a portrait screen or a group too small to hold anything but a number.
   function updateLegend(devices, receiver) {
     const rows = devices.map(({ device, monitors }) => {
-      const numbers = monitors.map(m => screenNumbers.get(`${deviceKey(device)}:${m.id}`) ?? m.id);
+      const numbers = monitors.map(m => displays.number(device, m.id));
+      const missing = monitors.filter(m => displays.missing(device, m.id)).map(m => m.id);
       const local = deviceKey(device) === "self";
       const receiving = receiver(device);
-      const status = local ? "This computer" : isOffline(device) ? "Offline" :
+      const status = displays.unknown(device) ? "Not detected" : local ? "This computer" :
+        peer(device)?.connecting && !peer(device).online ? "Connecting…" : isOffline(device) ? "Offline" :
         !receiving && peer(device)?.online ? "Connected" : "";
-      return { device, numbers: numbers.join(", "), name: nameOf(device), status, receiving };
+      return { device, numbers: numbers.join(", "), name: nameOf(device), status, receiving, missing };
     });
-    const signature = JSON.stringify(rows);
+    const signature = JSON.stringify([rows, busy, !!incoming]);
     if (signature === legendSignature) return;
     legendSignature = signature;
     legend.hidden = !rows.length;
-    legend.replaceChildren(...rows.map(({ device, numbers, name, status, receiving }) =>
+    legend.replaceChildren(...rows.map(({ device, numbers, name, status, receiving, missing }) =>
       h("li", { "data-legend-device": device },
         h("strong", { text: `${numbers} · ${name}` }),
         h("span", { "data-connected": status === "Connected", text: status }),
-        ...(receiving ? [h("span", { "data-badge": "receiver", text: receiving })] : []))));
+        ...(receiving ? [h("span", { "data-badge": "receiver", text: receiving })] : []),
+        ...missing.map(id => {
+          const remove = btn("remove-display", `Remove ${screenLabel(device, id)}`);
+          remove.setAttribute("aria-label", `Remove undetected ${screenLabel(device, id)} from ${name} in this draft`);
+          remove.setAttribute("data-tooltip", "Remove this undetected display from the draft. Select Apply to save.");
+          remove.disabled = busy || !!incoming;
+          remove.addEventListener("click", () => removeDisplay(device, id));
+          return remove;
+        }))));
   }
   function computeView(rects) {
     const b = bounds(rects);
@@ -197,10 +209,9 @@ export function mount(root, ctx) {
       ...draft.unplaced_monitors.map((m) => deviceKey(m.device)),
     ]);
     // layout_view mengirim urutan identifikasi fisik: lokal, lalu peer menurut ID.
-    screenNumbers = new Map();
+    displays = displayIndex(st, active);
     for (const { device, monitors } of active.detected) {
       const id = deviceKey(device);
-      for (const monitor of monitors) screenNumbers.set(`${id}:${monitor.id}`, screenNumbers.size + 1);
       if (monitors.length && !listedDevices.has(id)) unplacedDevices.add(id);
     }
     hint.hidden = !rects.length;
@@ -236,9 +247,11 @@ export function mount(root, ctx) {
     for (const r of rects) {
       const key = `${r.device}:${r.id}`;
       const v = toView(r, view);
-      const offline = isOffline(r.device);
+      const missing = displays.missing(r.device, r.id);
+      const offline = missing || isOffline(r.device);
+      const availability = missing ? "Not detected" : peer(r.device)?.connecting && offline ? "Connecting…" : offline ? "Offline" : "";
       const controller = isController(r.device);
-      const receiving = receiver(r.device);
+      const receiving = missing ? "" : receiver(r.device);
       const colliding = hit && rects.some((o) => o.device !== r.device && overlap(o, r));
       const dragging = drag?.device === r.device;
       const dName = deviceKey(r.device) === "self" && st?.me?.name
@@ -260,7 +273,7 @@ export function mount(root, ctx) {
       const label = screenLabel(r.device, r.id);
       if (entry.title.textContent !== label) entry.title.textContent = label;
       entry.card.setAttribute("data-tone", String(order.indexOf(r.device) % 3));
-      entry.card.setAttribute("data-tooltip", `${label} · ${dName}`);
+      entry.card.setAttribute("data-tooltip", [label, dName, availability].filter(Boolean).join(" · "));
       entry.title.setAttribute("data-n", label.replace(/^Monitor /, ""));
       if (v.w < 56 || v.h < 48) entry.card.setAttribute("data-narrow", "");
       else entry.card.removeAttribute("data-narrow");
@@ -270,8 +283,8 @@ export function mount(root, ctx) {
       entry.card.setAttribute("data-y", String(r.y));
       entry.card.setAttribute("data-w", String(r.w));
       entry.card.setAttribute("data-h", String(r.h));
-      entry.card.setAttribute("aria-label", `${label}, ${dName}${receiving ? ", " + receiving : ""}${controller ? ", controller" : ""}${offline ? ", offline" : ""}${colliding ? ", overlapping" : ""}. Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.`);
-      const bSig = `${receiving}:${offline ? 1 : 0}${colliding ? 1 : 0}`;
+      entry.card.setAttribute("aria-label", `${label}, ${dName}${receiving ? ", " + receiving : ""}${controller ? ", controller" : ""}${availability ? ", " + availability.toLowerCase() : ""}${colliding ? ", overlapping" : ""}. Use the arrow keys to move the device by ${STEP} pixels, Alt and an arrow key by 1 pixel, or Shift and an arrow key by ${BIG_STEP} pixels.`);
+      const bSig = `${receiving}:${availability}:${colliding ? 1 : 0}`;
       if (entry.sig !== bSig) {
         entry.sig = bSig;
         const kids = [entry.title];
@@ -280,7 +293,10 @@ export function mount(root, ctx) {
           entry.bRecv.textContent = receiving;
           kids.push(entry.bRecv);
         } else entry.card.removeAttribute("data-receiving");
-        if (offline) kids.push(entry.bOff);
+        if (offline) {
+          entry.bOff.textContent = availability;
+          kids.push(entry.bOff);
+        }
         if (colliding) kids.push(entry.bCol);
         entry.card.replaceChildren(...kids);
       }
@@ -305,7 +321,8 @@ export function mount(root, ctx) {
           h("span", { text: ` · ${d.monitors.length} monitor${d.monitors.length === 1 ? "" : "s"}` }),
           ...(receiver(d.device) ? [h("span", { "data-badge": "receiver", text: " · " + receiver(d.device) })] : []),
           ...(isController(d.device) ? [h("span", { "data-badge": "pengendali", text: " · Controller" })] : []),
-          ...(isOffline(d.device) ? [h("span", { "data-badge": "offline", text: " · Offline" })] : []),
+          ...(displays.unknown(d.device) ? [h("span", { text: " · Not detected" })] :
+            isOffline(d.device) ? [h("span", { "data-badge": "offline", text: peer(d.device)?.connecting ? " · Connecting…" : " · Offline" })] : []),
         )),
     );
 
@@ -406,6 +423,19 @@ export function mount(root, ctx) {
     draft = next;
     schedulePreview();
     render(focusKey);
+  }
+  function removeDisplay(device, id) {
+    if (dead || drag || busy || incoming || !displays.missing(device, id)) return;
+    const next = clone(draft);
+    const group = next.devices.find(d => d.device === device);
+    if (!group?.monitors.some(m => m.id === id)) return;
+    group.monitors = group.monitors.filter(m => m.id !== id);
+    if (!group.monitors.length) next.devices = next.devices.filter(d => d !== group);
+    next.unplaced_monitors = next.unplaced_monitors.filter(m => m.device !== device || m.id !== id);
+    const label = screenLabel(device, id);
+    setDraft(next);
+    say(`${label} removed from draft. Apply to save or Cancel to restore.`);
+    status.focus?.();
   }
   // Isi tata letak yang dapat disunting, tanpa metadata `sync` dan tanpa bergantung pada
   // urutan properti/perangkat/monitor: Susun otomatis yang menghasilkan susunan identik
@@ -777,7 +807,7 @@ export function mount(root, ctx) {
       const signature = JSON.stringify([
         st?.me?.id, st?.me?.name, st?.me?.controller, st?.controlled_by, st?.pointer_on,
         st?.settings?.shared_pointer, st?.focus,
-        st?.peers?.map(p => [p.id, p.name, p.online]), st?.roster?.map(p => [p.id, p.name]),
+        st?.peers?.map(p => [p.id, p.name, p.online, p.connecting, p.monitors?.map(m => m.id)]), st?.roster?.map(p => [p.id, p.name]),
       ]);
       const changed = signature !== lastPresentation;
       lastPresentation = signature;

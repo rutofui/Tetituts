@@ -219,7 +219,7 @@ test("pemeriksaan saat aplikasi dibuka membutuhkan klik untuk memasang dan kemba
     }
   } } } });
   const button = q(m, '[data-action="app-update"]');
-  assert.equal(q(m, '[data-role="app-version"]').textContent, "Installed version 0.1.4");
+  assert.equal(q(m, '[data-role="app-version"]').textContent, "Version 0.1.4");
   assert.equal(button.hidden, false);
   assert.equal(button.textContent, "Install version 0.1.5");
   assert.deepEqual(attempts, []);
@@ -232,6 +232,18 @@ test("pemeriksaan saat aplikasi dibuka membutuhkan klik untuk memasang dan kemba
   await tick();
   assert.equal(button.textContent, "Install version 0.1.5");
   assert.deepEqual(attempts, ["0.1.5"]);
+});
+
+test("Local builds show the installed version and why updates are disabled together", async t => {
+  const m = await open({ ctx: { os: "windows", ipc: { async invoke(cmd) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "app_update_info") return { version: "1.0.0-local", enabled: false, reason: "Manual updates only." };
+  } } } });
+  t.after(() => m.panel.unmount());
+  assert.equal(q(m, '[data-role="app-version"]').textContent, "Version 1.0.0-local · Manual updates only.");
+  assert.ok(q(m, '[data-action="app-update"]').hidden);
+  assert.ok(q(m, '[id="settings-auto-update"]').parent.hidden);
+  assert.equal(q(m, '[data-role="app-update-status"]').textContent, "");
 });
 
 test("macOS checks on launch even with a legacy auto-install preference", async () => {
@@ -408,6 +420,7 @@ test("galat settings_set ditampilkan tanpa melempar dan tanpa notifikasi", async
     state: m.raw.state,
     handlers: { ...m.fake.handlers, settings_set: () => { throw { code: "port_dipakai", message: "Port sudah dipakai" }; } },
   });
+  edit(m, "port", "24833");
   q(m, '[data-action="save"]').click();
   await tick();
   assert.match(err(m, "form"), /Port sudah dipakai/);
@@ -426,8 +439,12 @@ test("label status dukungan mengikuti state.support", async () => {
   const m = await open();
   const lbl = (k) => q(m, `[data-support="${k}"]`).textContent;
   // fixture app_state: hanya dua sel -> tidak ada sel cocok = belum terverifikasi
-  assert.equal(lbl("controller"), "Unverified on physical devices");
-  assert.equal(lbl("ble"), "Unverified on physical devices");
+  assert.equal(lbl("controller"), "Experimental");
+  assert.equal(lbl("ble"), "Experimental");
+  const badge = q(m, '[data-support="ble"]');
+  assert.equal(badge.getAttribute("tabindex"), "0");
+  assert.match(badge.getAttribute("aria-label"), /Unverified on physical devices/);
+  assert.match(badge.getAttribute("data-tooltip"), /Unverified on physical devices/);
   const cell = (feature, status, extra = {}) => ({ os: "macos", role: "both", feature, route: "lan", status, ...extra });
   m.panel.update({
     ...m.raw.state,
@@ -439,12 +456,13 @@ test("label status dukungan mengikuti state.support", async () => {
       { os: "linux_wayland", role: "both", feature: "file_transfer", route: "lan", status: "passed" },
     ],
   });
-  assert.equal(lbl("controller"), "Unverified on physical devices");
+  assert.equal(lbl("controller"), "Experimental");
   assert.equal(lbl("auto_accept_files"), "No verified build for this operating system");
   assert.equal(lbl("drag_native"), "Unavailable on this operating system");
   assert.equal(lbl("ble"), ""); // satu-satunya sel route ble lulus
   assert.equal(lbl("wayland"), "Only available on Linux");
   assert.ok(q(m, '[data-support="ble"]').hidden);
+  assert.ok(!badge.hasAttribute("data-tooltip") && !badge.hasAttribute("tabindex"));
 });
 
 test("unmount bersih: tombol tidak lagi bereaksi", async () => {
@@ -662,7 +680,7 @@ test("U-1: tidak-ada-di-build hanya memengaruhi label rute ble", async () => {
   const label = (k) => q(m, `[data-support="${k}"]`).textContent;
   const cap = (route, status) => ({ os: "macos", role: "controller", feature: "capture", route, status });
   m.panel.update({ ...m.raw.state, support: [cap("lan", "pending-validation"), cap("ble", "not-in-build")] });
-  assert.equal(label("controller"), "Unverified on physical devices");
+  assert.equal(label("controller"), "Experimental");
   assert.equal(label("ble"), "Unavailable in this build");
 });
 
@@ -687,6 +705,31 @@ test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Unavailable in th
     }
     assert.equal(q(m, '[data-support="ble"]').textContent, "Unavailable in this build", os);
   }
+});
+
+test("Clean settings, IME confirmation and repeated Enter never save an edit", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  const save = q(m, '[data-action="save"]');
+  assert.equal(save.getAttribute("aria-disabled"), "true");
+  save.click();
+  edit(m, "port", "024832");
+  field(m, "port").dispatch("keydown", { key: "Enter" });
+  edit(m, "name", "New device");
+  assert.ok(!save.hasAttribute("aria-disabled"));
+  for (const k of ["port", "name"]) {
+    for (const event of [{ isComposing: true }, { repeat: true }, { keyCode: 229 }]) {
+      field(m, k).dispatch("keydown", { key: "Enter", ...event, preventDefault() { assert.fail("IME or repeat was intercepted"); } });
+    }
+  }
+  await tick();
+  assert.equal(setCalls(m).length, 0);
+  save.click();
+  await tick();
+  assert.deepEqual(setCalls(m)[0].args.patch, { name: { before: rawSettings().name, after: "New device" } });
+  assert.equal(save.getAttribute("aria-disabled"), "true");
+  save.click();
+  assert.equal(setCalls(m).length, 1);
 });
 
 test("validasi menolak karakter kontrol dan Enter mengirim settings_set", async () => {
@@ -744,8 +787,8 @@ test("memilih kembali folder tersimpan tidak menimpa folder baru dari luar", asy
   m.panel.update({ ...m.raw.state, settings: { ...rawSettings(), receive_dir: "/review/new" } });
   q(m, '[data-action="save"]').click();
   await tick();
-  const sent = setCalls(m).at(-1);
-  assert.equal(sent.args.patch.receive_dir, undefined);
+  assert.equal(setCalls(m).length, 0);
+  assert.equal(field(m, "receive_dir").textContent, "/review/new");
 });
 
 test("memilih kembali folder tersimpan selama Simpan berjalan tidak menimpa folder baru", async () => {

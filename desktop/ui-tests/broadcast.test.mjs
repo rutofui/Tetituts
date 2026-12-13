@@ -95,6 +95,26 @@ test("mulai: anggota + monitor + mode -> broadcast_start berbentuk K-5", async (
   assert.equal(calls(m, "broadcast_stop").length, 0);
 });
 
+test("A new local display renumbers Broadcast without changing the selected peer monitor", async () => {
+  const { m, raw } = await idle();
+  pick(m, A);
+  const sel = () => row(m.root, A).querySelector("select");
+  sel().value = "1";
+  sel().dispatch("change");
+  assert.match(sel().children[1].textContent, /^Monitor 3\b/);
+  const next = structuredClone(raw.state);
+  const local = next.layout.detected[0];
+  local.device = next.me.id;
+  local.monitors.push({ ...local.monitors[0], id: "win-2" });
+  m.panel.update(next);
+  assert.equal(sel().value, "1");
+  assert.match(sel().children[1].textContent, /^Monitor 4\b/);
+  assert.match(text(m.root.querySelector("[data-broadcast-review]")), /Office PC · Monitor 4/);
+  btn(m.root, "start").click();
+  assert.deepEqual(calls(m, "broadcast_start")[0].args.members, [{ peer: A, monitor: 1 }]);
+  m.panel.unmount();
+});
+
 test("tiga mode memakai nilai serde persis", async () => {
   for (const v of ["keyboard", "pointer", "both"]) {
     const { m } = await idle();
@@ -424,7 +444,7 @@ test("R2-2e: jumlah monitor berubah -> opsi <select> ikut berubah", async () => 
   m.panel.update(s2);
   const sel = fk(m, `b:${A}|monitor`);
   assert.equal(sel.children.length, 3);
-  assert.match(sel.children[2].textContent, /Monitor 3 · 800 × 600/);
+  assert.match(sel.children[2].textContent, /Monitor 4 · 800 × 600/);
 });
 
 // ---------------------------------------------------------------- WS-40/S3 (tiket K-19, review-WS-52-ulang-3 N3-1/N3-2)
@@ -569,7 +589,7 @@ test("review names each monitor and input, and only confirmed receivers count af
   monitor.value = "1";
   monitor.dispatch("change");
   const review = () => text(m.root.querySelector("[data-broadcast-review]"));
-  assert.match(review(), /Office PC · Monitor 2.*Laptop Tamu · Monitor 1/);
+  assert.match(review(), /Office PC · Monitor 3.*Laptop Tamu · Monitor 5/);
   assert.equal(btn(m.root, "start").textContent, "Start keyboard broadcast to 2 devices");
   btn(m.root, "start").click();
   await tick();
@@ -582,7 +602,9 @@ test("review names each monitor and input, and only confirmed receivers count af
   next.focus.broadcast_mode = "keyboard";
   m.panel.update(next);
   assert.match(text(m.root), /Broadcasting to 1 device · Keyboard · 2 requested/);
-  assert.match(review(), /Office PC · Monitor 2/);
+  assert.match(review(), /Office PC · Monitor 3/);
+  assert.ok(m.root.querySelector("[data-broadcast-live]"));
+  assert.ok(m.root.querySelector('[data-number="3"]'));
   assert.doesNotMatch(review(), /Laptop Tamu/);
   assert.equal(row(m.root, C).getAttribute("data-status"), "removed");
   m.panel.update(raw.state);

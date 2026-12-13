@@ -209,6 +209,58 @@ test("nomor pada peta mengikuti layar fisik, termasuk layar terdeteksi yang belu
   m.panel.unmount();
 });
 
+test("Saved screens use readable numbers. Only an undetected screen can be removed and only Apply saves it", async t => {
+  const reply = twoDevs();
+  const [local, offline] = reply.doc.devices;
+  const old = { ...clone(offline), device: "c".repeat(64), x: 200 };
+  old.monitors[0].id = "hidden-hardware-identifier";
+  reply.doc.devices.unshift(old);
+  reply.detected = [{ device: "self", monitors: local.monitors }];
+  reply.routes = [];
+  const state = { ...readRawFixtures().state, layout: reply, roster: [],
+    peers: [{ id: offline.device, name: "MacBook Pro", online: false, monitors: [] }] };
+  const m = await boot({ reply, state });
+  t.after(() => m.panel.unmount());
+  const stale = () => card(m.root, old.device, old.monitors[0].id);
+  const remove = () => button(m.root, "remove-display");
+  const offlineCard = card(m.root, offline.device, "b");
+  assert.match(offlineCard.getAttribute("aria-label"), /Monitor 2, MacBook Pro, offline/);
+  assert.match(stale().getAttribute("aria-label"), /Monitor 3, Saved computer, not detected/);
+  assert.doesNotMatch(stale().getAttribute("data-tooltip"), /hardware|cccccccc/);
+  assert.equal(m.root.querySelectorAll('[data-action="remove-display"]').length, 1);
+  remove().click();
+  assert.equal(stale(), undefined);
+  assert.equal(m.applies.length, 0);
+  assert.match(statusText(m.root), /Cancel to restore/);
+  button(m.root, "cancel").click();
+  assert.ok(stale());
+  assert.equal(m.applies.length, 0);
+  remove().click();
+  button(m.root, "apply").click();
+  await tick();
+  assert.equal(m.applies.length, 1);
+  assert.deepEqual(m.applies[0].doc.devices, [local, offline]);
+  assert.deepEqual(m.applies[0].base, reply.doc);
+});
+
+test("A roster entry or a new detection protects a saved computer from cleanup", async t => {
+  const reply = twoDevs();
+  const [local, other] = reply.doc.devices;
+  reply.detected = [{ device: "self", monitors: local.monitors }];
+  const state = { ...readRawFixtures().state, layout: reply, peers: [], roster: [{id: other.device, name: "Studio"}] };
+  const m = await boot({ reply, state });
+  t.after(() => m.panel.unmount());
+  assert.equal(button(m.root, "remove-display"), null);
+  m.panel.update({ ...state, roster: [] });
+  const stale = button(m.root, "remove-display");
+  assert.ok(stale);
+  m.panel.update({ ...state, roster: [], layout: { ...reply, detected: [...reply.detected, other] } });
+  assert.equal(button(m.root, "remove-display"), null);
+  stale.click();
+  assert.equal(cards(m.root).length, 2);
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+});
+
 test("overlay fisik menampilkan nomor global melebihi jumlah maksimum per komputer", () => {
   const script = fs.readFileSync(path.join(UI_DIR, "identify.js"), "utf8");
   const label = { textContent: "", style: {} };

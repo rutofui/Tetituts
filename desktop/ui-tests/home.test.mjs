@@ -43,6 +43,28 @@ test("Home and Devices share Workspace, with nested shortcuts back to the task",
   assert.ok(!home.hidden && el("[data-back]").hidden);
 });
 
+test("Workspace and Arrange displays agree on saved computers, with no routing to an unknown device", async t => {
+  const { s, el, emit, home, select, button, calls } = await boot(t);
+  const layout = structuredClone(s.layout);
+  const unknown = "f".repeat(64);
+  const old = { ...structuredClone(layout.doc.devices[0]), device: unknown, x: -2000 };
+  old.monitors[0].id = "uuid-of-an-unknown-monitor";
+  layout.doc.devices.push(old);
+  emit({ layout });
+  assert.equal(home.querySelectorAll("[data-station]").length, el('[data-panel="layout"]').querySelectorAll("[data-monitor]").length);
+  const key = select(unknown);
+  assert.equal(key.querySelector("span").textContent, "Not detected");
+  assert.equal(key.querySelector("strong").textContent, "5 · Saved computer");
+  assert.equal(el(`[data-legend-device="${unknown}"]`).querySelector("strong").textContent, key.querySelector("strong").textContent);
+  assert.equal(el(`[data-station="${unknown}"]`).getAttribute("data-receiving"), "false");
+  key.click();
+  assert.ok(button("control-peer").hidden);
+  assert.equal(button("device-details").textContent, "Arrange displays");
+  button("place-displays").click();
+  assert.equal(el(`[data-device="${unknown}"]`).getAttribute("aria-pressed"), "true");
+  assert.equal(calls("focus_set").length + calls("layout_apply").length, 0);
+});
+
 test("Selecting a monitor never routes input. Only confirmed state moves the ring", async t => {
   const { peer, s, home, el, button, select, calls, emit } = await boot(t);
   const screen = home.querySelector(`[data-station="${peer.id}"]`);
@@ -306,13 +328,17 @@ test("Home shows sharing scope and never invents receipt or silently sends files
   button("toggle-clipboard").click();
   assert.deepEqual(calls("clipboard_pause").at(-1).args, {on:true});
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(button("toggle-clipboard").disabled, true);
+  assert.equal(button("toggle-clipboard").disabled, false);
+  assert.equal(button("toggle-clipboard").getAttribute("aria-disabled"), "true");
+  assert.equal(button("toggle-clipboard").getAttribute("aria-busy"), "true");
   assert.match(el("[data-home-clipboard]").textContent, /Waiting/);
   button("toggle-clipboard").click();
   assert.equal(calls("clipboard_pause").length, 1);
   assert.equal(button("toggle-clipboard").getAttribute("aria-checked"), "true");
   emit({ clipboard: {...s.clipboard, paused:true} });
   assert.equal(button("toggle-clipboard").disabled, false);
+  assert.equal(button("toggle-clipboard").hasAttribute("aria-disabled"), false);
+  assert.equal(button("toggle-clipboard").hasAttribute("aria-busy"), false);
   assert.equal(button("toggle-clipboard").getAttribute("aria-checked"), "false");
   assert.match(el("[data-home-clipboard]").textContent, /paused/);
   button("choose-files").click();

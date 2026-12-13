@@ -20,6 +20,7 @@
 }
 .settings-form [data-app-updates] .group-title { margin-bottom: 0; }
 .settings-form [data-role="app-version"] { grid-area: 2 / 1; }
+.settings-form [data-app-updates]:has([data-action="app-update"][hidden]) [data-role="app-version"] { grid-column: 1 / -1; }
 .settings-form [data-action="app-update"] { grid-area: 1 / 2 / 3; max-width: 14em; }
 .settings-form [data-app-updates] :is(.settings-row, .settings-update-status, .settings-update-progress) { grid-column: 1 / -1; }
 .settings-update-status:empty { display: none; }
@@ -50,6 +51,7 @@
 .settings-row input[type="number"] { width: 7.5em; }
 .settings-row:has(> input:disabled) > label { color: var(--muted); cursor: default; }
 .settings-row :is(.settings-hint, .settings-support, .settings-error, [data-action="retry-listener"]) { grid-column: 1 / -1; }
+.settings-support[data-tooltip] { justify-self: start; }
 .settings-row [data-action="retry-listener"] { justify-self: start; margin-top: 4px; }
 .settings-row [data-state="listening"] { color: var(--link); }
 .settings-error, .settings-row [data-state="error"] { color: var(--danger); font-size: var(--caption); }

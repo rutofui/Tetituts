@@ -34,6 +34,15 @@
 .transfer-grid .file-drop span { display: block; color: var(--muted); font-size: var(--caption); }
 .transfer-grid [data-action="pick-files"] { background: var(--field); border-color: var(--field-line); }
 .transfer-grid #tr-recipient { margin: 1rem 0 .25rem; font-size: var(--caption); color: var(--muted); }
+.transfer-grid .recipient-empty {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .5rem .85rem;
+  padding-block: .65rem;
+}
+.transfer-grid .recipient-empty > div { flex: 1 1 12rem; }
+.transfer-grid .recipient-empty p { margin: 0; }
 .transfer-grid .clip-summary { background: var(--soft); font-size: var(--caption); }
 .transfer-grid .clip-summary p { margin: 0; }
 .transfer-grid .clip-summary p:not(:first-child):not(:empty) { margin-top: .3rem; }
@@ -84,6 +93,10 @@
 [data-panel="transfer"] .zone span { color: var(--muted); font-size: var(--caption); }
 [data-panel="transfer"] .zone-why::first-letter { text-transform: uppercase; }
 [data-send-review] { margin: .5rem 0; padding: .65rem .75rem; border: 1px solid var(--accent); border-radius: 10px; }
+[data-panel="transfer"] :is([data-send-review], li[data-transfer]):focus {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
 [data-send-review] h4 { margin: 0 0 .35rem; }
 [data-panel="transfer"] .send-files {
   margin-bottom: .45rem;

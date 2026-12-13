@@ -608,6 +608,27 @@ test("indikator kiriman dan pemberitahuan berakhir mengikuti status permintaan",
   } finally { shell.stop(); env.state.reset(); }
 });
 
+test("Pending shortcuts scroll to the card itself even on Sharing, leaving the decision to the user", async t => {
+  const { env, shell, doc, visible } = await boot();
+  t.after(() => shell.stop());
+  const incoming = { ...env.raw.state.transfers[0], direction: "receive", state: {type: "offered"} };
+  env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, transfers: [incoming] });
+  const card = doc.querySelector("[data-awaiting]");
+  const sidebar = doc.querySelector('[data-nav="transfer"]');
+  assert.equal(card.getAttribute("tabindex"), "-1");
+  let scrolls = 0;
+  card.focus = () => { doc.activeElement = card; };
+  card.scrollIntoView = ({block}) => { assert.equal(block, "nearest"); scrolls++; };
+  for (const shortcut of [sidebar, sidebar, doc.querySelector("[data-pending-files]")]) {
+    doc.activeElement = shortcut;
+    shortcut.click();
+    assert.ok(visible("transfer"));
+    assert.equal(doc.activeElement, card);
+  }
+  assert.equal(scrolls, 3);
+  assert.ok(!env.ipc.calls().some(c => c.cmd === "transfer_answer"));
+});
+
 test("pemberitahuan menempatkan fokus pada kiriman yang dimaksud", async () => {
   const focused = [];
   Element.prototype.focus = function () { focused.push(this); };

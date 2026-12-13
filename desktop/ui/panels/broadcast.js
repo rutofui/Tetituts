@@ -1,4 +1,5 @@
 import { deviceLabel } from "../lib/device-label.js";
+import { displayIndex } from "../lib/displays.js";
 import { broadcastReceivers } from "../lib/session.js";
 
 const MODES = [
@@ -174,7 +175,7 @@ export function mount(root, ctx) {
     return why ? ["unavailable", why] : ["ready", active() ? "Not receiving broadcast" : ""];
   }
 
-  function row(p, member, index) {
+  function row(p, member, index, displays) {
     const [status, note] = memberStatus(p, member);
     const ready = status === "ready";
     const li = el("li", undefined, { "data-peer": p.id, "data-status": status });
@@ -206,11 +207,13 @@ export function mount(root, ctx) {
       ? (p.monitors ?? []).findIndex((m) => m.id === chosen.get(p.id)) : 0;
     if (cur < 0) sel.append(el("option", "Select a monitor…", { value: "", disabled: "", selected: "" }));
     (p.monitors ?? []).forEach((m, i) => {
-      const o = el("option", `Monitor ${i + 1}${m.primary ? " (primary)" : ""} · ${m.w} × ${m.h}`, { value: String(i) });
+      // The IPC target is peer-local. The label matches Show monitor numbers.
+      const number = displays.number(p.id, m.id);
+      const o = el("option", `${number ? "Monitor " + number : "Monitor"}${m.primary ? " (primary)" : ""} · ${m.w} × ${m.h}`, { value: String(i) });
       if (i === cur) o.setAttribute("selected", "");
       sel.append(o);
     });
-    if (member && !p.monitors?.[cur]) sel.append(el("option", `Monitor ${cur + 1}`, { value: String(cur) }));
+    if (member && !p.monitors?.[cur]) sel.append(el("option", "Monitor unavailable", { value: String(cur) }));
     sel.value = cur < 0 ? "" : String(cur);
     if (!ready || active() || busy || waiting || !chosen.has(p.id)) sel.setAttribute("disabled", "");
     sel.addEventListener("change", (e) => {
@@ -272,7 +275,9 @@ export function mount(root, ctx) {
     ctrlHint.hidden = state?.me?.controller !== false;
     setText(msgLive, message);
     // Snapshot yang tidak mengubah isi tidak membangun ulang kontrol (dropdown terbuka, klik, fokus aman).
-    const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.pending_pair, p.their_perms?.control, p.their_perms?.broadcast, p.monitors]),
+    const displays = displayIndex(state);
+    const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.pending_pair, p.their_perms?.control, p.their_perms?.broadcast, p.monitors,
+      p.monitors?.map(m => displays.number(p.id, m.id))]),
       state?.me?.controller, state?.controlled_by?.peer, state?.pointer_on, active() ? state.focus : null, [...chosen], mode, busy, !!waiting, [...started], [...seen]]);
     if (sig === lastSig) return;
     lastSig = sig;
@@ -280,16 +285,23 @@ export function mount(root, ctx) {
     const list = el("ul", undefined, { "aria-labelledby": "bc-targets" });
     const ps = peers();
     if (!ps.length) {
-      const empty = el("li", "No paired devices yet.");
+      const empty = el("li", undefined, { class: "broadcast-empty" });
+      empty.append(el("span", undefined, { class: "ui-empty-art", "aria-hidden": "true" }),
+        el("strong", "No paired devices yet."));
       const add = el("button", "Add device", { type: "button" });
       add.addEventListener("click", () => ctx.show("devices", { add: true }));
       empty.append(add);
       list.append(empty);
     }
     const confirmed = new Map(members().filter(m => receivers.has(m.peer)).map(m => [m.peer, m]));
-    ps.forEach((p, index) => list.append(row(p, confirmed.get(p.id), index)));
+    ps.forEach((p, index) => list.append(row(p, confirmed.get(p.id), index, displays)));
     const targetsCard = el("section", undefined, { class: "panel-group", "aria-labelledby": "bc-targets" });
     targetsCard.append(el("h3", "Target devices", { id: "bc-targets", class: "group-title", "data-icon": "devices" }), list);
+    if (ps.length && ps.every(p => !p.online) && !active() && !waiting) {
+      const devices = el("button", "Open Devices", { type: "button", "data-fk": "devices" });
+      devices.addEventListener("click", () => ctx.show("devices"));
+      targetsCard.append(devices);
+    }
 
     const modeSel = el("select", undefined, { id: "bc-mode", "data-fk": "mode" });
     for (const [v, t] of MODES) {
@@ -342,12 +354,20 @@ export function mount(root, ctx) {
     const review = el("ul", undefined, { "data-broadcast-review": "", "aria-labelledby": "bc-review" });
     const destinations = active() ? [...confirmed.values()] : targets.filter(m => m.monitor >= 0);
     for (const target of destinations) {
-      const name = ps.find(p => p.id === target.peer)?.name ?? "Unknown device";
-      const monitor = Number.isInteger(target.monitor) ? ` · Monitor ${target.monitor + 1}` : "";
-      review.append(el("li", name + monitor));
+      const peer = ps.find(p => p.id === target.peer);
+      const screen = Number.isInteger(target.monitor) && peer?.monitors?.[target.monitor];
+      const number = screen && displays.number(target.peer, screen.id);
+      const monitor = number ? ` · Monitor ${number}` : "";
+      const item = el("li");
+      const preview = el("span", undefined, { class: "broadcast-screen", "aria-hidden": "true" });
+      if (screen && screen.h > screen.w) preview.setAttribute("data-portrait", "");
+      if (number) preview.setAttribute("data-number", String(number));
+      item.append(preview, el("strong", (peer?.name ?? "Unknown device") + monitor));
+      review.append(item);
     }
     review.hidden = !destinations.length;
     const title = active() ? `Receiving input (${count})` : `Review selection (${chosen.size})`;
+    if (active() && count) controlsCard.setAttribute("data-broadcast-live", "");
     controlsCard.append(el("h3", title, { id: "bc-review", class: "group-title", "data-icon": "broadcast" }), modeField, review);
     if (destinations.length && currentMode !== "pointer") {
       controlsCard.append(el("p", "Avoid typing passwords while broadcasting.", { class: "broadcast-caution" }));

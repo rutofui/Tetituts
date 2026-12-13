@@ -1,6 +1,6 @@
 import { element } from "../lib/dom.js";
 import { controlReason, crossing, hasDisplay, needsInputPermission, showControl } from "../lib/control.js";
-import { deviceLabel } from "../lib/device-label.js";
+import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
 import { navigateGroup } from "../lib/navigation.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
@@ -39,11 +39,14 @@ export function mount(root, ctx) {
   const desk = make("div", { class: "home-desk" });
   const art = make("div", { class: "home-art", "aria-hidden": "true" });
   const names = make("div", { class: "home-names", role: "group", "aria-label": "Select a computer for details" });
-  const placement = button("place-displays", "", () => ctx.show("layout"));
+  const placement = button("place-displays", "", () => {
+    const missing = monitors.find(({ id, rect }) => displays.missing(id, rect.id));
+    ctx.show("layout", missing ? { device: missing.id } : {});
+  });
   const note = make("p", { class: "home-hint" }, "Select a computer to see controls and permissions.");
   desk.append(art, names, note, placement);
 
-  let s, picked, signature, stopDeviceKeys, monitors = [], stations = [];
+  let s, displays, picked, signature, stopDeviceKeys, monitors = [], stations = [];
   const inspect = make("div", { class: "home-inspect", id: "home-details", role: "region", "aria-labelledby": "home-details-name" });
   const info = make("div"), name = make("strong", { id: "home-details-name" }), detail = make("p");
   info.append(name, detail);
@@ -54,7 +57,8 @@ export function mount(root, ctx) {
     else ctx.show("layout", { device: picked });
   });
   const more = button("device-details", "Device details", () =>
-    picked === s.me.id ? ctx.show("settings") : ctx.show("devices", { device: picked }));
+    picked === s.me.id ? ctx.show("settings") :
+      ctx.show(s.peers.some(p => p.id === picked) ? "devices" : "layout", { device: picked }));
   function closeDetails() {
     const prev = stations.find(x => x.id === picked);
     select(null);
@@ -84,7 +88,7 @@ export function mount(root, ctx) {
   const clipControl = make("div", { class: "home-clip-control" });
   const clipState = make("span", { "data-clip-switch-state": "", "aria-hidden": "true" });
   const clip = button("toggle-clipboard", "", () => {
-    if (!clip.disabled) ctx.toggleClipboard();
+    if (!clip.disabled && !ctx.clipboardPending?.()) ctx.toggleClipboard();
   });
   clipControl.append(clipState, clip);
   function refreshClipboard() {
@@ -97,7 +101,14 @@ export function mount(root, ctx) {
     else if (blocked) hint = scope.canReceive ? "Text access is receive-only." : "No text recipients.";
     set(clipHint, hint);
     set(clipState, waiting || !s?.clipboard ? "" : enabled ? "On" : "Paused");
-    clip.disabled = !!waiting || !s?.clipboard;
+    clip.disabled = !s?.clipboard;
+    if (waiting) {
+      clip.setAttribute("aria-disabled", "true");
+      clip.setAttribute("aria-busy", "true");
+    } else {
+      clip.removeAttribute("aria-disabled");
+      clip.removeAttribute("aria-busy");
+    }
     clip.setAttribute("aria-checked", String(enabled));
     if (!blocked && doc.activeElement === review) (clip.disabled ? manage : clip).focus?.();
     review.hidden = !blocked;
@@ -105,7 +116,7 @@ export function mount(root, ctx) {
   clip.setAttribute("role", "switch");
   clip.setAttribute("aria-label", "Clipboard sync");
   clip.setAttribute("aria-describedby", "home-clip-scope");
-  const pending = button("pending-transfers", "", () => ctx.show("transfer"));
+  const pending = button("pending-transfers", "", () => ctx.show("transfer", { pending: true }));
   share.append(heading, pending, row("Clipboard sync", clipDetails, clipControl, "clipboard"),
     row("Send files", make("p", {}, "Review the file and recipient before sending."), button("choose-files", "Choose files…", () => ctx.chooseFiles()), "files"));
   work.append(desk, inspect, share);
@@ -148,11 +159,6 @@ export function mount(root, ctx) {
         }
       }
     }
-    // Use the same numbering as "Show monitor numbers" in the editor.
-    const numbers = new Map();
-    for (const d of s.layout?.detected ?? []) {
-      for (const m of d.monitors) numbers.set(`${idOf(s, d.device)}:${m.id}`, numbers.size + 1);
-    }
     stations = ids.map((id, i) => {
       const key = button("select-device", "", () => select(id));
       key.setAttribute("data-select", id);
@@ -168,14 +174,14 @@ export function mount(root, ctx) {
       key.append(title, status);
       const nodes = [key];
       groups.set(id, nodes);
-      const displays = rects.filter(r => idOf(s, r.device) === id);
-      for (const rect of displays) {
+      const screens = rects.filter(r => idOf(s, r.device) === id);
+      for (const rect of screens) {
         // The named button below is the accessible and keyboard target for
         // the same selection. Exact positions and route spans stay in logical units.
         const screen = make("span", { class: "home-screen", "data-display": rect.id, "data-station": id });
         nodes.push(screen);
         const glass = make("span", { class: "home-glass", "data-tone": i % 3 });
-        const n = numbers.get(`${id}:${rect.id}`);
+        const n = displays.number(id, rect.id);
         if (n) glass.append(make("b", {}, String(n)));
         screen.append(glass);
         screen.addEventListener("click", () => { select(id); key.focus?.({ preventScroll: true }); });
@@ -202,8 +208,8 @@ export function mount(root, ctx) {
         node.addEventListener("pointerleave", leave);
         node.addEventListener("pointercancel", leave);
       }
-      const labels = displays.map(r => numbers.get(`${id}:${r.id}`)).filter(Boolean).join(", ");
-      return { id, key, title, status, labels, placed: displays.length > 0 };
+      const labels = screens.map(r => displays.number(id, r.id)).filter(Boolean).join(", ");
+      return { id, key, title, status, labels, placed: screens.length > 0 };
     });
     const singleRow = rects.every((r, i) => !i || r.x >= rects[i - 1].x + rects[i - 1].w);
     art.setAttribute("data-horizontal", String(singleRow));
@@ -222,26 +228,29 @@ export function mount(root, ctx) {
     const local = s.me.id;
     const connections = new Map(peers.map(p => [p.id, p]));
     const selected = connections.get(picked);
-    if (picked && picked !== local && !selected) {
+    if (picked && !stations.some(x => x.id === picked)) {
       picked = null;
       if (inspect.contains(doc.activeElement)) stations.find(x => x.id === local)?.key.focus?.();
     }
-    const classify = (node, id) => {
-      node.setAttribute("data-receiving", String(view.receivers.has(id)));
-      node.setAttribute("data-live", String(id === local || !!connections.get(id)?.online));
+    const classify = (node, id, missing = false) => {
+      node.setAttribute("data-receiving", String(!missing && view.receivers.has(id)));
+      node.setAttribute("data-live", String(!missing && (id === local || !!connections.get(id)?.online)));
     };
-    for (const { id, screen, edges } of monitors) {
-      classify(screen, id);
+    for (const { id, rect, screen, edges } of monitors) {
+      const missing = displays.missing(id, rect.id);
+      classify(screen, id, missing);
+      screen.setAttribute("data-missing", String(missing));
+      screen.setAttribute("data-tooltip", `Monitor ${displays.number(id, rect.id)} · ${displays.name(id)}${missing ? " · Not detected" : ""}`);
       screen.setAttribute("data-selected", String(picked === id));
-      for (const { edge, target } of edges) edge.hidden = id !== local || target !== picked || !selected?.online;
+      for (const { edge, target } of edges) edge.hidden = missing || id !== local || target !== picked || !selected?.online;
     }
     stations.forEach(({ id, key, title, status, placed, labels }) => {
       const p = connections.get(id), here = id === local;
-      const connection = here ? "local" : p?.pending_pair ? "pairing" : p?.online ? "online" : p?.connecting ? "connecting" : "offline";
+      const connection = here ? "local" : displays.unknown(id) ? "missing" : p?.pending_pair ? "pairing" : p?.online ? "online" : p?.connecting ? "connecting" : "offline";
       const parts = [];
       if (here) parts.push("This computer");
       if (view.receivers.has(id)) parts.push(sessionReceiverLabel(s, view));
-      else if (!here) parts.push(connectionLabels[connection]);
+      else if (!here) parts.push(connection === "missing" ? "Not detected" : connectionLabels[connection]);
       const route = connection === "online" && routes[p?.route?.kind];
       if (route) parts.push(route);
       if (!placed) parts.push("Unplaced");
@@ -250,15 +259,15 @@ export function mount(root, ctx) {
       key.setAttribute("aria-pressed", String(picked === id));
       key.setAttribute("aria-expanded", String(picked === id));
       key.setAttribute("data-local-device", String(here));
-      set(title, (labels ? labels + " · " : "") + deviceLabel(s, id));
+      set(title, (labels ? labels + " · " : "") + displays.name(id));
       set(status, parts.join(" · "));
     });
     inspect.hidden = !picked;
     note.hidden = !!picked || !placement.hidden;
     if (!picked) return;
-    const label = deviceLabel(s, picked);
+    const label = displays.name(picked);
     set(name, label);
-    set(more, picked === local ? "Settings" : "Device details");
+    set(more, picked === local ? "Settings" : selected ? "Device details" : "Arrange displays");
     const reason = controlReason(s, selected, ctx.os);
     const canAsk = showControl(s, selected, ctx.os);
     const needsPermission = needsInputPermission(s, ctx.os);
@@ -273,7 +282,9 @@ export function mount(root, ctx) {
     if ((focused === take || focused === repair) && focused.hidden) stations.find(x => x.id === picked)?.key.focus?.();
     repair.setAttribute("data-route", route);
     set(repair, route === "onboarding" ? "System permissions" : route === "settings" ? "Open Settings" : "Arrange displays");
-    const hint = picked === local ? "This computer" : !selected?.online ? reason :
+    const hint = picked === local ? "This computer" : !selected ? (displays.unknown(picked)
+      ? "This computer is no longer detected. Review its saved displays before removing them."
+      : "This computer is part of the saved layout.") : !selected.online ? reason :
       !canAsk ? view.message :
       reason || crossing(s, picked) || "No direct crossing from this computer. Use the Control button or arrange displays.";
     set(detail, hint);
@@ -302,14 +313,15 @@ export function mount(root, ctx) {
         return;
       }
       const layout = s.layout ?? {};
-      const rects = layout.doc?.devices ? globalRects(layout.doc).filter(r => r.w > 0 && r.h > 0 &&
-        (idOf(s, r.device) === s.me.id || peers.some(p => p.id === r.device))) : [];
+      displays = displayIndex(s);
+      const rects = layout.doc?.devices ? globalRects(layout.doc).filter(r => r.w > 0 && r.h > 0) : [];
       rects.sort((a,b) => a.x - b.x || a.y - b.y);
-      const nextKey = JSON.stringify([s.me.id, peers.map(p => p.id), rects, layout.routes, layout.detected]);
+      const nextKey = JSON.stringify([s.me.id, peers.map(p => p.id), rects.map(r => [r, displays.number(r.device, r.id)]), layout.routes]);
       if (signature !== nextKey) { signature = nextKey; buildMap(rects, peers); }
       const unplaced = stations.some(d => !d.placed) || layout.doc?.unplaced_monitors?.length > 0;
-      placement.hidden = !unplaced;
-      set(placement, unplaced ? "Some displays are unplaced · Arrange displays" : "");
+      const missing = rects.some(r => displays.missing(r.device, r.id));
+      placement.hidden = !unplaced && !missing;
+      set(placement, missing ? "Review undetected displays" : unplaced ? "Some displays are unplaced · Arrange displays" : "");
       const count = (s.transfers ?? []).filter(t => t.direction === "receive" && ["offered","conflict"].includes(t.state?.type)).length;
       pending.hidden = !count;
       set(pending, `Review ${count} incoming transfer${count === 1 ? "" : "s"}`);

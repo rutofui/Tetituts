@@ -11,6 +11,71 @@ export const PERMS = [
 
 export const allPerms = (v) => Object.fromEntries(PERMS.map(([k]) => [k, !!v?.[k]]));
 
+// Devices and Network use the same outgoing pairing slot. The IPC reply only
+// assigns an attempt number. Keep the slot until that attempt actually ends.
+export function outgoingPairing(ctx, root) {
+  const group = ctx.pairRequests ??= { roots: new Set(), request: null };
+  group.roots.add(root);
+  function refresh() {
+    for (const panel of group.roots) {
+      for (const b of panel.querySelectorAll('[data-action="pair"]')) {
+        if (group.request) {
+          b.setAttribute("aria-disabled", "true");
+          b.setAttribute("data-tooltip", "Finish the current pairing request first.");
+        } else {
+          b.removeAttribute("aria-disabled");
+          b.removeAttribute("data-tooltip");
+        }
+      }
+    }
+  }
+  function finish(ev) {
+    const req = group.request;
+    if (!req || ev?.type !== "pairing_result") return;
+    if (req.attempt == null) { req.early.set(ev.attempt, ev); return; }
+    if (ev.attempt !== req.attempt) return;
+    group.request = null;
+    refresh();
+    if (group.roots.has(req.root)) req.onResult?.(ev);
+  }
+  group.stop ??= ctx.ipc.listen(ctx.ipc.EVENTS.pairing, finish);
+  return {
+    pending: () => !!group.request,
+    ignores: attempt => group.request?.attempt != null && group.request.attempt !== attempt,
+    refresh,
+    async start(endpoint, onSent, onResult) {
+      if (group.request || !group.roots.has(root)) return;
+      const req = group.request = { root, onResult, early: new Map() };
+      refresh();
+      try {
+        await group.stop.ready;
+        if (group.request !== req) return;
+        const reply = await ctx.ipc.invoke("pair_with", { endpoint });
+        if (group.request !== req) return;
+        req.attempt = reply?.attempt;
+        const result = req.early.get(req.attempt);
+        req.early.clear();
+        if (result) finish(result);
+        else if (group.roots.has(root)) onSent?.();
+      } finally {
+        // Command errors and older backends without attempt IDs have no
+        // matching result to wait for.
+        if (req.attempt == null && group.request === req) {
+          group.request = null;
+          refresh();
+        }
+      }
+    },
+    stop() {
+      group.roots.delete(root);
+      if (group.roots.size) return;
+      group.stop();
+      group.request = null;
+      delete ctx.pairRequests;
+    },
+  };
+}
+
 export function pairingChoices(d, sharedPointer) {
   const choices = [
     ["none", "Pair only", {}],

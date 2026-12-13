@@ -1,6 +1,7 @@
 import { element } from "../lib/dom.js";
 import { deviceLabel } from "../lib/device-label.js";
-import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, localOs, supportFor } from "../lib/support.js";
+import { outgoingPairing } from "../lib/pairing.js";
+import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, localOs, renderSupportLabel, supportFor } from "../lib/support.js";
 
 // ---- Validasi alamat: port JS setia dari src/routes.rs (valid_host, RouteTarget::parse_input). ----
 export const DEFAULT_PORT = 24832;
@@ -290,7 +291,9 @@ export function mount(root, ctx) {
   const bound = []; // [el, type, fn] untuk dilepas saat unmount
   let alive = true;
   let current = null; // AppState terakhir
-  let lastEndpoint = null; // endpoint diagnosis terakhir diminta
+  const outgoing = outgoingPairing(ctx, root);
+  let diagnosis = null;
+  let addressRevision = 0;
   let pairedSig = null;
   let lanSig = null;
   let tsSig = null;
@@ -375,8 +378,21 @@ export function mount(root, ctx) {
     "aria-describedby": "connect-host-hint",
   });
   hostInput.value = "";
-  on(hostInput, "keydown", (e) => { if (e.key === "Enter") { e.preventDefault?.(); act(pairManual, manualBox); } });
-  on(hostInput, "input", () => hostInput.removeAttribute("aria-invalid"));
+  on(hostInput, "keydown", (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat || outgoing.pending()) return;
+    e.preventDefault?.();
+    act(pairManual, manualBox);
+  });
+  function addressChanged() {
+    addressRevision++;
+    hostInput.removeAttribute("aria-invalid");
+    clearDiagnosis();
+    if (manualBox.contains(errorEl)) {
+      showError("");
+      setText(statusEl, "");
+    }
+  }
+  on(hostInput, "input", addressChanged);
   const hostLabel = h("label", {}, "Address of the other computer");
   hostLabel.append(hostInput);
   const fields = h("div", { class: "connect-fields" });
@@ -384,7 +400,7 @@ export function mount(root, ctx) {
   const hostHint = h("p", { "data-role": "host-hint", id: "connect-host-hint" });
   const actions = h("div", { class: "connect-actions" });
   actions.append(
-    button("pair", "Pair", () => act(pairManual, manualBox)),
+    button("pair", "Pair", () => { if (!outgoing.pending()) act(pairManual, manualBox); }),
     button("check", "Check connection", () => act(checkManual, manualBox)),
   );
   manualBox.append(h("summary", {}, "Not listed? Connect by address"), fields, hostHint, actions);
@@ -444,13 +460,14 @@ export function mount(root, ctx) {
   // Galat dan status tampil di atas kisi; aksi formulir manual (di dasar kolom) menampilkannya
   // di bawah tombolnya sendiri (`where`).
   async function act(fn, where = messages) {
+    const revision = addressRevision;
     where.append(errorEl, statusEl);
     showError("");
     setText(statusEl, "");
     try {
       await fn();
     } catch (e) {
-      if (alive) showError(errorText(e));
+      if (alive && (where !== manualBox || revision === addressRevision)) showError(errorText(e));
     }
   }
 
@@ -466,58 +483,51 @@ export function mount(root, ctx) {
     return null;
   }
 
-  async function diagnose(canonical) {
-    lastEndpoint = canonical;
+  function clearDiagnosis() {
+    diagnosis = null;
+    diagEl.hidden = true;
+    diagEl.replaceChildren();
+  }
+  async function diagnose(canonical, refocus = false) {
+    const request = diagnosis = { endpoint: canonical, refocus };
     diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Checking ${canonical}…`));
     diagEl.hidden = false;
     showManual();
     try {
       await ipc.invoke("diagnose", { endpoint: canonical }); // string, bukan objek (K-5)
     } catch (e) {
-      lastEndpoint = null; // jangan biarkan "Memeriksa ..." menggantung; act menampilkan galatnya
-      diagEl.hidden = true;
+      if (diagnosis !== request) return;
+      clearDiagnosis();
       throw e;
     }
   }
 
-  // Percobaan pairing terakhir dari panel ini; hasilnya datang lewat event pairing_result.
-  let pairing = null; // { attempt, address (null untuk BLE), statusTarget, errorTarget }
-  let pairWait = 0; // pair_with yang belum dijawab
-  const early = []; // hasil yang tiba sebelum jawaban pair_with membawa nomor percobaannya
-  async function pairEndpoint(endpoint, statusTarget = statusEl, errorTarget = errorEl) {
-    pairWait++;
-    let reply;
-    try {
-      reply = await ipc.invoke("pair_with", { endpoint });
-    } finally {
-      pairWait--;
-    }
-    if (!alive) return;
-    setText(statusTarget, PAIR_SENT);
-    pairing = { attempt: reply?.attempt, address: endpoint.type === "ip" ? endpoint.value : null, statusTarget, errorTarget };
-    const seen = early.find((ev) => ev.attempt === pairing.attempt);
-    if (!pairWait) early.length = 0;
-    if (seen) onPairing(seen);
+  function pairEndpoint(endpoint, statusTarget = statusEl, errorTarget = errorEl) {
+    const address = endpoint.type === "ip" ? endpoint.value : null;
+    const revision = addressRevision;
+    const manual = manualBox.contains(statusTarget);
+    const valid = () => !manual || revision === addressRevision;
+    if (address && diagnosis?.endpoint !== address) clearDiagnosis();
+    setText(statusTarget, "Sending pairing request…");
+    return outgoing.start(endpoint, () => {
+      if (valid()) setText(statusTarget, PAIR_SENT);
+    }, ev => {
+      if (!valid()) return;
+      if (manual) showManual();
+      setText(errorTarget, "");
+      setText(statusTarget, ev.ok ? "Paired." : "");
+      if (ev.ok) return;
+      if (ev.why === "target_window_closed") return setText(errorTarget, PAIR_CLOSED);
+      if (ev.why === "expired") return setText(errorTarget, PAIR_EXPIRED);
+      if (ev.why === "rejected") return setText(errorTarget, "Pairing was declined.");
+      setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");
+      if (address) diagnose(address).catch(() => {});
+    }).catch(e => {
+      if (alive && valid()) setText(statusTarget, "");
+      throw e;
+    });
   }
   const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
-  function onPairing(ev) {
-    if (!alive || ev?.type !== "pairing_result") return;
-    if (pairWait) early.push(ev);
-    if (!pairing || ev.attempt !== pairing.attempt) return;
-    const { address, statusTarget, errorTarget } = pairing;
-    pairing = null;
-    // Hasil untuk formulir manual yang sempat dilipat: buka lagi agar terlihat.
-    if (manualBox.contains(statusTarget)) showManual();
-    if (ev.ok) return setText(statusTarget, "Paired.");
-    setText(statusTarget, "");
-    if (ev.why === "target_window_closed") return setText(errorTarget, PAIR_CLOSED);
-    if (ev.why === "expired") return setText(errorTarget, PAIR_EXPIRED);
-    // Ditolak pengguna: jaringannya baik, diagnosis hanya akan menyesatkan.
-    if (ev.why === "rejected") return setText(errorTarget, "Pairing was declined.");
-    setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");
-    if (address) diagnose(address).catch(() => {});
-  }
-  const offPairing = ipc.listen(ipc.EVENTS.pairing, onPairing);
 
   // ---- BLE: pindai hanya selagi panel terlihat dan experimental.ble hidup ----
   let bleActive = false; // ble_browse(true) sudah diterima engine
@@ -601,7 +611,10 @@ export function mount(root, ctx) {
     const sel = h("select", { "data-field": "candidate-address", "aria-label": `Address for ${c.name}` });
     for (const a of list) { const o = h("option", { value: a }, a); sel.append(o); }
     sel.value = (chosenAddr.get(key) ?? []).find((a) => list.includes(a)) ?? list[0];
-    sel.addEventListener("change", () => chosenAddr.set(key, [...(chosenAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]));
+    sel.addEventListener("change", () => {
+      clearDiagnosis();
+      chosenAddr.set(key, [...(chosenAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]);
+    });
     return sel;
   }
   function candidateAddr(c, sel) {
@@ -619,6 +632,7 @@ export function mount(root, ctx) {
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
+      if (outgoing.pending()) return;
       setText(bleError, "");
       return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus, bleError).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
@@ -655,7 +669,9 @@ export function mount(root, ctx) {
     if (withTry) {
       li.append(rowButton("try", "Check connection", () => act(async () => { const a = addrOf(); if (a) await diagnose(a); })));
     }
-    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => act(async () => { const a = addrOf(); if (a) await pair(a); })));
+    li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
+      if (!outgoing.pending()) act(async () => { const a = addrOf(); if (a) await pair(a); });
+    }));
     return li;
   }
 
@@ -663,19 +679,29 @@ export function mount(root, ctx) {
     const li = h("li", { "data-peer": p.id });
     li.append(
       h("span", { "data-role": "name" }, p.name),
-      h("span", { "data-role": "peer-status" }, p.connecting ? "Trying to connect…" : p.last_error || "Offline"),
+      h("span", { "data-role": "peer-status" }, p.connecting ? "Connecting…" : "Disconnected"),
     );
     // Alamat pertama yang bukan BLE; awalan "last:" (alamat ingatan) dibuang.
     const first = (p.addresses ?? []).map((a) => a.replace(/^last:/, "")).find((a) => !a.startsWith("ble://"));
     const addr = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (addr.ok) li.append(rowButton("try", "Check connection", () => act(() => diagnose(addr.canonical))));
-    li.append(rowButton("connect", "Connect", () => act(() => ipc.invoke("peer_connect", { peer: p.id }))));
-    for (const b of li.querySelectorAll("button")) b.setAttribute("aria-label", `${b.textContent} to ${p.name}`);
+    const action = p.connecting ? "disconnect" : "connect";
+    const reconnect = rowButton(action, p.connecting ? "Cancel connection attempt" : "Reconnect", () => {
+      if (!root.contains(li) || reconnect.hasAttribute("aria-disabled")) return;
+      reconnect.setAttribute("aria-disabled", "true");
+      act(() => ipc.invoke(`peer_${action}`, { peer: p.id })).finally(() => reconnect.removeAttribute("aria-disabled"));
+    });
+    li.append(reconnect);
+    for (const b of li.querySelectorAll("button")) b.setAttribute("aria-label", `${b.textContent} · ${p.name}`);
+    if (p.last_error && !p.connecting) {
+      const details = h("details");
+      details.append(h("summary", {}, "Last connection error"), h("p", {}, p.last_error));
+      li.append(details);
+    }
     return li;
   }
 
   // ---- diagnosis bertahap ----
-  let recheckFocus = false; // "Check again" diklik: kembalikan fokus ke tombol hasil berikutnya
   function renderDiagnosis(steps) {
     steps = steps ?? [];
     const rows = steps.map((s) => {
@@ -694,7 +720,7 @@ export function mount(root, ctx) {
       }
       return row;
     });
-    const endpoint = lastEndpoint;
+    const { endpoint } = diagnosis;
     const failed = steps.find((s) => s.status === "failed");
     const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : "ok" },
       failed ? `Could not reach ${endpoint}.` : `${endpoint} is reachable. You can pair.`)];
@@ -702,25 +728,19 @@ export function mount(root, ctx) {
     if (advice) kids.push(h("p", { "data-role": "verdict-advice" }, advice));
     const tech = h("details");
     tech.append(h("summary", {}, "Technical details"), ...rows);
-    const again = rowButton("recheck", "Check again", () => { recheckFocus = true; return act(() => diagnose(endpoint)); });
+    const again = rowButton("recheck", "Check again", () => act(() => diagnose(endpoint, true)));
     diagEl.replaceChildren(...kids, tech, again);
     diagEl.hidden = false;
-    if (recheckFocus) again.focus?.();
-    recheckFocus = false;
+    if (diagnosis.refocus) again.focus?.();
+    diagnosis.refocus = false;
   }
 
   const offDiag = ipc.listen(ipc.EVENTS.diagnosis, (p) => {
-    if (!alive || lastEndpoint === null || p?.endpoint !== lastEndpoint) return;
+    if (!alive || !diagnosis || p?.endpoint !== diagnosis.endpoint) return;
     renderDiagnosis(p.steps);
   });
 
   // ---- render dari state ----
-  function renderSupport(el, route) {
-    const os = ctx.os ?? localOs();
-    // Tanpa OS dikenal, supportFor mencocokkan semua OS; lebih aman anggap belum terverifikasi.
-    setText(el, os ? supportFor(current?.support, { os, route }) : LABEL_UNVERIFIED);
-  }
-
   // Jendela pairing komputer ini (cermin winOpen di devices.js). Kontrolnya tetap, hanya
   // disembunyikan bergantian, supaya fokus bisa dipindahkan ke tombol penggantinya.
   let openTimer = null;
@@ -753,16 +773,20 @@ export function mount(root, ctx) {
     const s = current;
     addresses.update(s?.me);
     renderMe();
-    renderSupport(lan.support, "lan");
-    renderSupport(manual.support, "lan");
-    renderSupport(ts.support, "tailscale");
-    renderSupport(ble.support, "ble");
+    const os = ctx.os ?? localOs();
+    // Tanpa OS dikenal, supportFor mencocokkan semua OS; lebih aman anggap belum terverifikasi.
+    const labelFor = route => os ? supportFor(s?.support, { os, route }) : LABEL_UNVERIFIED;
     ble.s.hidden = !bleEnabled();
-    const shown = ble.s.hidden ? [lan, manual, ts] : [lan, manual, ts, ble];
-    const label = lan.support.textContent;
-    const shared = label && shown.every((part) => part.support.textContent === label);
-    setText(commonSupport, shared ? label : "");
-    if (shared) for (const part of shown) part.support.hidden = true;
+    const label = labelFor("lan");
+    const tsLabel = labelFor("tailscale");
+    const bleLabel = labelFor("ble");
+    const shared = label && tsLabel === label && (ble.s.hidden || bleLabel === label);
+    renderSupportLabel(commonSupport, shared ? label : null);
+    renderSupportLabel(lan.support, label);
+    renderSupportLabel(manual.support, label);
+    renderSupportLabel(ts.support, tsLabel);
+    renderSupportLabel(ble.support, bleLabel);
+    if (shared) for (const part of [lan, manual, ts, ble]) part.support.hidden = true;
 
     const cands = s?.candidates ?? [];
     const lanCandidates = cands.filter((c) => c.source === "lan");
@@ -773,7 +797,7 @@ export function mount(root, ctx) {
       if (discovery.error && lanCandidates.length) reportLanError("");
     }
     showLanEmpty(s && lanCandidates.length === 0 && lanError.hidden);
-    const offline = (s?.peers ?? []).filter((p) => !p.online).map((p) => ({ ...p, name: deviceLabel(s, p.id) }));
+    const offline = (s?.peers ?? []).filter((p) => !p.online && !p.pending_pair).map((p) => ({ ...p, name: deviceLabel(s, p.id) }));
     const nextPairedSig = JSON.stringify(offline.map((p) => [p.id, p.name, !!p.connecting, p.last_error ?? "", p.addresses ?? [], s?.me?.port ?? 0]));
     if (nextPairedSig !== pairedSig) {
       pairedSig = nextPairedSig;
@@ -794,6 +818,7 @@ export function mount(root, ctx) {
       bleSig = nextBleSig;
       keepFocus(bleList, () => bleList.replaceChildren(...bleCandidates.map(bleRow)));
     }
+    outgoing.refresh();
     syncVisibility();
 
     hostHint.textContent = `Shown under This computer on the other PC. Port ${s?.me?.port || DEFAULT_PORT} is used unless you add :port.`;
@@ -839,6 +864,7 @@ export function mount(root, ctx) {
     },
     update(state) {
       if (!alive) return;
+      if (current?.me?.port !== state?.me?.port && hostInput.value) addressChanged();
       current = state;
       render();
     },
@@ -850,7 +876,7 @@ export function mount(root, ctx) {
       delete discovery.retry;
       stopWatch();
       offDiag();
-      offPairing();
+      outgoing.stop();
       clearTimeout(openTimer);
       for (const [el, type, fn] of bound) el.removeEventListener(type, fn);
       bound.length = 0;

@@ -133,6 +133,14 @@
   align-self: center;
 }
 .layout-legend [data-connected] { color: var(--link); }
+.layout-legend [data-action="remove-display"] {
+  display: block;
+  margin: 4px auto 0;
+  max-width: 100%;
+  padding: 4px 9px;
+  min-height: 30px;
+  color: var(--danger);
+}
 .layout-legend [data-badge="receiver"]::before { content: " ▸ "; }
 .layout-route, .layout-crossing-key::before {
   border-radius: 3px;

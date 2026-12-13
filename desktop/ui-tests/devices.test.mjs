@@ -44,13 +44,21 @@ test("peer dan kandidat fixture dirender", async () => {
   const p3 = q(m, `[data-peer="${P3}"]`), p2 = q(m, `[data-peer="${P2}"]`);
   assert.equal(p3.querySelector('[data-field="name"]').textContent, "Office PC");
   assert.equal(p3.querySelector('[data-field="status"]').textContent, "Connected");
+  assert.equal(p3.querySelector('[data-field="platform"]').textContent, "Windows");
+  assert.equal(p3.querySelector("[data-os]").getAttribute("data-os"), "windows");
+  assert.equal(p2.querySelector("[data-os]").getAttribute("data-os"), "unknown");
+  assert.ok(!p2.querySelector('[data-field="platform"]'));
   assert.match(p3.querySelector('[data-field="route"]').textContent, /LAN.*fast/);
   assert.equal(p2.querySelector('[data-field="status"]').textContent, "Disconnected");
   assert.match(p2.querySelector('[data-field="last_error"]').textContent, /connection refused/);
   assert.match(p3.querySelector('[data-field="caps"]').textContent, /Receives remote input/);
   assert.ok(!p3.querySelector('[data-field="focus"]'), "incoming session has priority over stale broadcast");
   assert.ok(!p3.querySelector('[data-action="focus"]'));
-  assert.match(p2.querySelector('[data-field="controlling"]').textContent, /Controlling this computer/);
+  assert.ok(!p2.querySelector('[data-field="controlling"]'), "an offline peer cannot advertise active control");
+  const active = base();
+  active.peers[1].online = true;
+  m.panel.update(active);
+  assert.match(q(m, `[data-peer="${P2}"] [data-field="controlling"]`).textContent, /Controlling this computer/);
   assert.equal(qa(m, "[data-candidate]").length, 2);
   assert.equal(q(m, '[data-candidate="0"] [data-field="name"]').textContent, "Linux Laptop");
   assert.ok(q(m, '[data-candidate="0"] [data-field="paired"]') === null, "kandidat 0 tanpa lencana");
@@ -60,7 +68,9 @@ test("peer dan kandidat fixture dirender", async () => {
 test("pending_pair tampil", async () => {
   const s = base(); s.peers[0].pending_pair = true;
   const m = await open(s);
-  assert.equal(q(m, `[data-peer="${P3}"] [data-field="pending"]`).textContent, "Waiting for pairing confirmation");
+  const row = q(m, `[data-peer="${P3}"]`);
+  assert.deepEqual(row.querySelectorAll('[data-field="status"]').map(n => n.textContent), ["Waiting for pairing confirmation"]);
+  assert.ok(!row.querySelector('[data-action="focus"]'));
 });
 
 test("pintasan kembali yang terpasang tampil sebelum dan selama kendali", async () => {
@@ -278,12 +288,28 @@ test("aksi peer memakai argumen K-5", async () => {
   assert.match(q(m, `[data-peer="${P3}"] [data-field="their_perms"]`).textContent, /read the clipboard/);
 });
 
-test("Pasangkan kandidat: ip, ble, tanpa alamat disabled", async () => {
+test("Pairing waits for the matching result before admitting another candidate", async () => {
   const s = base();
   s.candidates.push({ name: "Kosong", addresses: [], source: "lan", paired_hint: false, ble_id: null });
   const m = await open(s);
+  let attempt = 0;
+  await remount(m, s, { pair_with: () => ({ attempt: ++attempt }) });
   q(m, '[data-candidate="0"] [data-action="pair"]').click();
   q(m, '[data-candidate="1"] [data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 1);
+  m.panel.update({ ...s, candidates: s.candidates.slice(0, 2) });
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 99, ok: false, why: "closed" });
+  assert.match(q(m, '[role="status"]').textContent, /Pairing with/);
+  assert.equal(q(m, '[data-candidate="1"] [data-action="pair"]').getAttribute("aria-disabled"), "true");
+  q(m, '[data-candidate="1"] [data-action="pair"]').click();
+  await tick();
+  assert.equal(cmds(m, "pair_with").length, 1);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 1, ok: false, why: "closed" });
+  m.panel.update(s);
+  assert.ok(!q(m, '[data-candidate="1"] [data-action="pair"]').hasAttribute("aria-disabled"));
+  q(m, '[data-candidate="1"] [data-action="pair"]').click();
+  await tick();
   assert.deepEqual(cmds(m, "pair_with").map((c) => c.args), [
     { endpoint: { type: "ip", value: "192.168.1.31:24832" } },
     { endpoint: { type: "ble", value: "AA:BB:CC:DD:EE:FF" } },
@@ -773,7 +799,7 @@ test("Pairing uses English terminology in visible and accessible labels", async 
   s.pairing = { open_until: null, attempts_left: 0, closed_reason: "closed" };
   const m = await open(s);
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
-  assert.equal(q(m, '[data-field="pending"]').textContent, "Waiting for pairing confirmation");
+  assert.equal(q(m, '[data-state="pending"]').textContent, "Waiting for pairing confirmation");
   const dialog = q(m, '[role="dialog"]');
   assert.equal(dialog.querySelector('[id="dev-dlg-title"]').textContent, "Compare pairing codes");
   const digits = dialog.querySelector('[data-field="code"]');
@@ -1002,18 +1028,77 @@ test("perangkat offline: tanpa Kendalikan mati; Hentikan percobaan mengikuti sta
   // Sambung otomatis menyala tetapi engine tidak mencoba (mis. ditahan setelah Hentikan): tanpa tombol.
   assert.ok(!row().querySelector('[data-action="focus"]'));
   assert.ok(!row().querySelector('[data-action="disconnect"]'));
-  assert.ok(!row().querySelector('[data-field="connecting"]'));
+  assert.equal(row().querySelector('[data-field="status"]').textContent, "Disconnected");
+  assert.equal(row().querySelector("[data-connection]").textContent, "Reconnect");
+  const diagnostics = () => row().querySelector('[data-pane="diagnostics"]');
+  assert.ok(!diagnostics().hasAttribute("open"));
+  assert.match(diagnostics().querySelector('[data-field="last_error"]').textContent, /connection refused/);
+  diagnostics().setAttribute("open", "");
   const s2 = base();
   s2.peers[1].connecting = true;
   m.panel.update(s2);
-  assert.match(row().querySelector('[data-field="connecting"]').textContent, /Trying to connect/);
+  assert.deepEqual(row().querySelectorAll('[data-field="status"]').map(n => n.textContent), ["Connecting…"]);
+  assert.ok(diagnostics().hasAttribute("open") && !row().querySelector('[data-pane="details"]').hasAttribute("open"));
+  const cancel = row().querySelector("[data-connection]");
+  assert.ok(!cancel.closest("details"));
+  assert.equal(cancel.textContent, "Cancel connection attempt");
+  assert.ok(m.panel.showDevice(P2) === cancel);
   row().querySelector('[data-action="disconnect"]').click();
   await tick();
   assert.deepEqual(cmds(m, "peer_disconnect").at(-1).args, { peer: P2 });
   // Percobaan gagal atau dihentikan: engine melaporkan connecting false, tombol hilang.
   m.panel.update(base());
   assert.ok(!row().querySelector('[data-action="disconnect"]'));
-  assert.ok(!row().querySelector('[data-field="connecting"]'));
+  assert.equal(row().querySelector('[data-field="status"]').textContent, "Disconnected");
+});
+
+test("Reconnect keeps focus through a retry and ignores a late failure or repeated Enter", () => withDom(async focused => {
+  const s = localState();
+  const m = await open(s);
+  let fail;
+  await remount(m, s, { ...NOOPS, peer_connect: () => new Promise((_, reject) => { fail = reject; }) });
+  const link = () => q(m, `[data-peer="${P2}"] [data-connection]`);
+  m.doc.activeElement = link();
+  link().click();
+  link().click();
+  await tick();
+  assert.equal(cmds(m, "peer_connect").length, 1);
+  assert.equal(link().getAttribute("aria-disabled"), "true");
+  m.panel.update(s);
+  link().click();
+  assert.equal(cmds(m, "peer_connect").length, 1);
+  s.peers[1].connecting = true;
+  m.panel.update(s);
+  assert.ok(focused.at(-1) === link());
+  assert.ok(!link().hasAttribute("aria-disabled"));
+  let prevented = false;
+  link().dispatch("keydown", { key: "Enter", repeat: true, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  assert.equal(cmds(m, "peer_disconnect").length, 0);
+  fail({ message: "Old connection failure" });
+  await tick();
+  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(link().textContent, "Cancel connection attempt");
+  m.panel.unmount();
+}));
+
+test("Reconnect does not announce a connection on command acknowledgement alone", async () => {
+  const s = localState(), m = await open(s);
+  const reconnect = q(m, `[data-peer="${P2}"] [data-connection]`);
+  reconnect.click();
+  await tick();
+  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(q(m, `[data-peer="${P2}"] [data-field="status"]`).textContent, "Disconnected");
+  assert.ok(!reconnect.hasAttribute("aria-disabled"));
+  await remount(m, s, { peer_connect() { throw { message: "Could not reconnect" }; } });
+  q(m, `[data-peer="${P2}"] [data-connection]`).click();
+  await tick();
+  assert.equal(q(m, '[role="status"]').textContent, "Could not reconnect");
+  s.peers[1].online = true;
+  m.panel.update(s);
+  assert.equal(q(m, '[role="status"]').textContent, "");
+  assert.equal(q(m, `[data-peer="${P2}"] [data-field="status"]`).textContent, "Connected");
+  m.panel.unmount();
 });
 
 test("tombol Kendalikan yang nonaktif tidak mengirim focus_set", async () => {
@@ -1412,7 +1497,7 @@ test("Devices labels remote control for the exact target and route while retaini
   const m = await open(s);
   const label = () => q(m, `[data-peer="${p.id}"] [data-field="control-support"]`);
   assert.match(label().textContent, /Unverified on physical devices/);
-  assert.ok(q(m, `[data-peer="${p.id}"] [data-field="pending"]`));
+  assert.ok(q(m, `[data-peer="${p.id}"] [data-state="pending"]`));
   s.support[0].status = "passed";
   m.panel.update(s);
   assert.ok(label() === null);
@@ -1470,11 +1555,14 @@ test("Devices resolves peer and both clipboard permission shortcuts by stable id
   s.peers[1].name = s.peers[0].name;
   const m = await open(s);
   const a = q(m, `[data-peer="${P3}"]`), b = q(m, `[data-peer="${P2}"]`);
-  assert.ok(m.panel.showDevice(P2) === b.querySelector("summary"));
-  assert.ok(b.querySelector("details").hasAttribute("open") && !a.querySelector("details").hasAttribute("open"));
+  assert.ok(m.panel.showDevice(P2) === b.querySelector('[data-action="connect"]'));
+  assert.ok(!b.querySelector("details").hasAttribute("open") && !a.querySelector("details").hasAttribute("open"));
   for (const direction of ["read", "write"]) {
     assert.ok(m.panel.showClipboardPermission(P2, direction) === b.querySelector(`[data-perm="clip_${direction}"]`));
+    assert.ok(b.querySelector("details").hasAttribute("open") && !a.querySelector("details").hasAttribute("open"));
   }
+  assert.ok(m.panel.showDevice(P3) === a.querySelector("summary"));
+  assert.ok(a.querySelector("details").hasAttribute("open"));
   assert.ok(m.panel.showDevice("removed") === q(m, '[id="dev-h-peers"]'));
   assert.equal(cmds(m, "peer_set_perms").length + cmds(m, "focus_set").length, 0);
   m.panel.unmount();

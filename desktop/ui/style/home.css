@@ -58,6 +58,8 @@
 }
 .home-art[data-horizontal="true"] { margin-bottom: 10px; }
 .home-art .home-screen[data-live="false"] .home-glass[data-tone]::before { filter: grayscale(1); opacity: .48; }
+.home-screen[data-missing="true"] .home-glass { border-style: dashed; border-color: var(--muted); }
+.home-art .home-screen[data-missing="true"] .home-glass[data-tone]::before { filter: grayscale(1); opacity: .2; }
 .home-screen[data-receiving="true"] .home-glass {
   outline: 3px solid var(--accent);
   outline-offset: 2px;

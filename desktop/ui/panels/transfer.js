@@ -131,6 +131,10 @@ export function mount(root, ctx) {
   function text(tag, attrs, t) { const el = h(tag, attrs); el.textContent = t; return el; }
   function btn(label, onClick, attrs) {
     const b = text("button", { type: "button", ...(attrs ?? {}) }, label);
+    // A single held Enter must not activate the next control after a focus change.
+    b.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" && event.repeat) event.preventDefault();
+    });
     b.addEventListener("click", onClick);
     return b;
   }
@@ -299,7 +303,10 @@ export function mount(root, ctx) {
   // ---------------------------------------------------------------- zona drop
   function zones() {
     if (!state) return [];
-    const direct = (state.peers ?? []).filter((p) => state.me?.controller || p.online).map((p) => {
+    // An offline peer may still have a usable route via the controller.
+    const roster = state.me?.controller ? [] : state.roster ?? [];
+    const relayIds = new Set(roster.map((r) => r.id));
+    const direct = (state.peers ?? []).filter((p) => p.online || !relayIds.has(p.id)).map((p) => {
       const name = nameOf(p.id);
       const fix = p.online && !p.my_perms?.files_send;
       let why = null;
@@ -309,13 +316,13 @@ export function mount(root, ctx) {
       else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
         why = "this device is not accepting files";
       }
-      return { id: p.id, name, label: p.receive_label, why, fix: fix && !p.pending_pair };
+      return { id: p.id, name, label: p.receive_label, why, fix: fix && !p.pending_pair, connect: !p.online || !!p.pending_pair };
     });
     if (state.me?.controller) return direct;
 
     // The engine sends to connected peers directly, even if neither controls input.
     const directIds = new Set(direct.map((p) => p.id));
-    const relayed = (state.roster ?? []).filter((r) => !directIds.has(r.id)).map((r) => ({
+    const relayed = roster.filter((r) => !directIds.has(r.id)).map((r) => ({
       id: r.id, name: nameOf(r.id), label: r.receive_label, relayed: true,
       why: !r.files_receive ? "this device is not accepting files" : null,
     }));
@@ -327,6 +334,11 @@ export function mount(root, ctx) {
     ctx.notify?.(msg);
     shout(dropLive, msg);
     render();
+  }
+
+  function recipientHint(recipients) {
+    return recipients.some((x) => !x.why)
+      ? "Select a target device to continue." : "Connect a device or check file permissions to continue.";
   }
 
   function showDrag(active) {
@@ -369,16 +381,17 @@ export function mount(root, ctx) {
     if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
     if (files.length || (navigate && root.hidden)) selected = null;
     files = [...paths];
-    const z = zones().find((x) => x.id === selected);
-    dropMsg = z && !z.why ? "" : "Select a target device to continue.";
+    const recipients = zones();
+    const z = recipients.find((x) => x.id === selected);
+    dropMsg = "";
     if (navigate && root.hidden) ctx.show?.("transfer");
-    if (dropMsg) shout(dropLive, dropMsg);
+    if (!z || z.why) shout(dropLive, recipientHint(recipients));
     render();
     if (root.hidden) ctx.notify?.("Files are ready for review.", { panel: "transfer", label: "Review files", review: true });
     else if (!z || z.why) {
-      const firstAvailable = [...zoneBox.querySelectorAll("button")]
-        .find((b) => b.getAttribute("data-fk")?.endsWith("|pick") && !b.hasAttribute("disabled"));
-      (firstAvailable ?? review).focus?.();
+      const available = [...zoneBox.querySelectorAll("button")].filter((b) => !b.hasAttribute("disabled"));
+      const firstRecipient = available.find((b) => b.getAttribute("data-fk")?.endsWith("|pick"));
+      (firstRecipient ?? available[0] ?? review).focus?.();
     } else review.focus?.();
   }
 
@@ -434,7 +447,7 @@ export function mount(root, ctx) {
     setText(pick, files.length ? "Replace files…" : "Choose files…");
     setText(dropHint, files.length ? "New files replace this selection." : "Review before sending.");
     const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via controller" : ""}` : " selected";
-    setText(reviewTitle, `${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
+    setText(reviewTitle, `Review ${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
     setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
     if (sending) send.setAttribute("aria-busy", "true");
     else send.removeAttribute("aria-busy");
@@ -442,13 +455,15 @@ export function mount(root, ctx) {
       if (off) button.setAttribute("aria-disabled", "true");
       else button.removeAttribute("aria-disabled");
     }
-    setText(dropLive, dropMsg);
+    setText(dropLive, dropMsg || (files.length && !z ? recipientHint(zs) : ""));
     const sig = JSON.stringify([zs, selected, sending]);
     if (sig === sigs.zones) return;
     sigs.zones = sig;
     const kids = [];
-    if (!zs.length) kids.push(text("p", {}, "Pair or connect a device to send files."),
-      btn("Open Devices", () => ctx.show?.("devices"), { "data-fk": "z|devices" }));
+    if (!zs.length) kids.push(h("div", { class: "recipient-empty" },
+      h("span", { class: "ui-empty-art", "aria-hidden": "true" }),
+      h("div", {}, text("p", {}, "Pair or connect a device to send files."),
+        btn("Open Devices", () => ctx.show?.("devices"), { class: "sharing-link", "data-fk": "z|devices" }))));
     for (const z of zs) {
       const on = selected === z.id;
       const li = h("div", { "data-zone": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
@@ -456,6 +471,8 @@ export function mount(root, ctx) {
       if (z.relayed) details.appendChild(text("span", {}, "Via controller"));
       if (z.label) details.appendChild(text("span", {}, `Destination folder: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
+      if (z.connect) details.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: z.id }),
+        { class: "sharing-link", "data-fk": `z:${z.id}|open`, "aria-label": `Open Devices to connect ${z.name}` }));
       if (z.fix) details.appendChild(btn("Manage permissions", () => ctx.show?.("devices", { filesFor: z.id }),
         { class: "sharing-link", "data-fk": `z:${z.id}|perms`, "aria-label": `Manage permissions for ${z.name}` }));
       li.appendChild(details);
@@ -465,7 +482,8 @@ export function mount(root, ctx) {
         selected = z.id;
         dropMsg = "";
         render();
-        if (files.length) send.focus?.();
+        // Sending requires a separate action after reviewing the destination and files.
+        if (files.length) review.focus?.();
       }, { disabled: !!z.why || sending, "aria-label": `${label}: ${z.name}`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
       kids.push(li);
     }
@@ -1008,6 +1026,7 @@ export function mount(root, ctx) {
     const a = doc.activeElement;
     // N3-2: fokus di luar panel ini bukan urusan panel ini.
     const key = a && root.contains(a) ? a.getAttribute?.("data-fk") ?? null : null;
+    const fromPending = key && actionList.contains(a);
     const caret = key && typeof a.selectionStart === "number" ? [a.selectionStart, a.selectionEnd] : null;
     if (!state) root.replaceChildren(heading, text("p", {}, "Loading transfers…"));
     else {
@@ -1018,10 +1037,23 @@ export function mount(root, ctx) {
     }
     if (!key) return;
     const keyed = [...root.querySelectorAll("[data-fk]")];
-    const b = keyed.find((e) => e.getAttribute("data-fk") === key) ?? keyed.find((e) => e.getAttribute("data-fk") === key.split("|")[0]);
+    let b = keyed.find((e) => e.getAttribute("data-fk") === key)
+      ?? keyed.find((e) => e.getAttribute("data-fk") === key.split("|")[0])
+      ?? (fromPending ? actionList.querySelector("[data-transfer]") ?? listHeading : null);
+    // The same recipient may switch between a connection link and a selection button.
+    if (key.startsWith("z:") && (!b || b.hasAttribute("disabled"))) {
+      const prefix = key.split("|")[0] + "|";
+      b = keyed.find(e => e.getAttribute("data-fk").startsWith(prefix) && !e.hasAttribute("disabled"))
+        ?? (review.hidden ? pick : review);
+    }
     // Bandingkan dengan fokus SEKARANG: node lama yang dipindah (urutan/anggota daftar berubah) kehilangan fokus.
     if (!b || doc.activeElement === b) return;
     b.focus?.({ preventScroll: true });
+    // Resolved offers move below both sharing tools. Reveal the new focus once,
+    // without scrolling for unrelated progress updates or edits to conflict names.
+    if (fromPending && !root.hidden && (b.hasAttribute("data-transfer") || b === listHeading)) {
+      b.scrollIntoView?.({ block: "nearest" });
+    }
     if (caret && b.getAttribute("data-fk") === key) b.setSelectionRange?.(...caret);
   }
 

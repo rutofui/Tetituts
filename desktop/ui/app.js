@@ -19,6 +19,7 @@ export async function start(doc = globalThis.document) {
   const main = doc.querySelector("main");
   const local = doc.querySelector("[data-local]");
   const localName = doc.querySelector("[data-local-name]");
+  const localStatus = doc.querySelector("[data-local-status]");
   let currentPanel;
   const history = [];
   let updateVersion, permissionsNeeded = false;
@@ -230,7 +231,8 @@ export async function start(doc = globalThis.document) {
             : dest.querySelector("[data-awaiting]");
           const offer = item?.getAttribute("data-transfer");
           const accept = item?.querySelector(`[data-fk="t:${offer}|accept"]`);
-          dest = accept || item?.querySelector("input") || item || dest;
+          // Enter on the badge must never carry through to an offer decision.
+          dest = opts.pending ? item || dest : accept || item?.querySelector("input") || item || dest;
           if (currentKnown && opts.offer && !item?.hasAttribute("data-awaiting")) ctx.notify("This offer is no longer pending.");
         }
       } else if (name === "settings" && opts.network) {
@@ -259,6 +261,16 @@ export async function start(doc = globalThis.document) {
     if (local && localName) {
       const name = s?.me?.name ? deviceLabel(s, s.me.id, s.me.name) : "";
       if (localName.textContent !== name) localName.textContent = name;
+      if (localStatus) {
+        const peers = s?.peers ?? [];
+        const online = peers.filter(p => p.online && !p.pending_pair).length;
+        const status = online ? `${online} of ${peers.length} connected` :
+          peers.some(p => p.pending_pair) ? "Pairing…" :
+          peers.some(p => p.connecting) ? "Connecting…" :
+          peers.length ? "No connections" : "Local only";
+        if (localStatus.textContent !== status) localStatus.textContent = status;
+        localStatus.setAttribute("data-online", String(online > 0));
+      }
       local.hidden = !name;
     }
     if (onboardingNav) {

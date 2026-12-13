@@ -41,6 +41,14 @@
   color: var(--muted);
   font-size: var(--caption);
 }
+:is(.settings-support, [data-role="support"], [data-role="common-support"])[data-tooltip] {
+  padding: 2px 9px;
+  border-radius: 999px;
+  color: var(--accent);
+  background: var(--accent-soft);
+  font-weight: 600;
+  cursor: help;
+}
 [data-panel="connect"] :is([data-role="experimental"], [data-role="ts-explain"], [data-role="lan-empty"], [data-role="host-hint"], [data-role="pairing-hint"], [data-role="peer-status"]) {
   color: var(--muted);
   font-size: var(--caption);
@@ -74,6 +82,7 @@
 [data-panel="connect"] [data-role="addr"], [data-panel="connect"] [data-role="paired"],
 [data-panel="connect"] [data-role="rssi"] { font-size: var(--caption); color: var(--muted); }
 [data-panel="connect"] ul li > span { overflow-wrap: anywhere; }
+[data-panel="connect"] [data-peer] details { flex-basis: 100%; color: var(--muted); font-size: var(--caption); }
 [data-panel="connect"] ul li > button:first-of-type { margin-inline-start: auto; }
 [data-panel="connect"] summary { cursor: pointer; width: fit-content; }
 [data-section="manual"] > details > summary { font-weight: 600; }

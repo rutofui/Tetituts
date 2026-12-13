@@ -3,6 +3,24 @@ export const LABEL_UNVERIFIED = "Unverified on physical devices";
 export const LABEL_NOT_BUILT = "No verified build for this operating system";
 export const LABEL_NOT_DONE = "Unavailable on this operating system";
 export const LABEL_NOT_IN_BUILD = "Unavailable in this build";
+
+// The visible badge is short. Its full status is available on focus, hover and
+// through aria-describedby on the corresponding settings switch.
+export function renderSupportLabel(node, label) {
+  const experimental = label === LABEL_UNVERIFIED;
+  const text = experimental ? "Experimental" : label || "";
+  if (node.textContent !== text) node.textContent = text;
+  node.hidden = !label;
+  if (experimental) {
+    const explanation = `Experimental. ${LABEL_UNVERIFIED}.`;
+    node.setAttribute("role", "note");
+    node.setAttribute("tabindex", "0");
+    node.setAttribute("aria-label", explanation);
+    node.setAttribute("data-tooltip", explanation);
+  } else {
+    for (const attr of ["role", "tabindex", "aria-label", "data-tooltip"]) node.removeAttribute(attr);
+  }
+}
 /** Status sel yang ditulis desktop bila fitur Cargo-nya tidak ikut dikompilasi. */
 export const STATUS_NOT_IN_BUILD = "not-in-build";
 const STATUS_LABEL = {

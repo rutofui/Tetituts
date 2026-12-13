@@ -49,7 +49,8 @@ export function mountNavigation(doc, show, ctx) {
   const options = [...doc.querySelectorAll("[data-nav]")].map(button => {
     const name = button.getAttribute("data-nav");
     const option = el("option", { value: name }, button.textContent);
-    const choose = () => show(name);
+    const choose = () => name === "transfer" && button.hasAttribute("data-pending")
+      ? show(name, true, { pending: true }) : show(name);
     button.addEventListener("click", choose);
     picker.append(option);
     return { button, option, name, choose };
@@ -73,7 +74,7 @@ export function mountNavigation(doc, show, ctx) {
   picker.addEventListener("change", () => {
     if (!show(picker.value)) picker.value = selected;
   });
-  pending.addEventListener("click", () => show("transfer", true));
+  pending.addEventListener("click", () => show("transfer", true, { pending: true }));
 
   const head = el("div", { class: "shell-heading" });
   const title = el("h1");

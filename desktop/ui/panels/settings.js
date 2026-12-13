@@ -1,7 +1,7 @@
 import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { EVENTS } from "../lib/ipc.js";
 import { element } from "../lib/dom.js";
-import { supportFor, localOs, availableBackends, LABEL_NOT_IN_BUILD } from "../lib/support.js";
+import { supportFor, localOs, availableBackends, renderSupportLabel, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
 
 const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
 const MODS = ["ctrl", "alt", "shift", "meta"];
@@ -221,7 +221,7 @@ export function mount(root, ctx) {
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
   const dirtyNote = el("span", { class: "settings-hint", "data-role": "dirty-note", id: "settings-dirty-note" }, "You have unsaved changes.");
   dirtyNote.hidden = true;
-  const save = el("button", { type: "button", "data-action": "save" }, "Save");
+  const save = el("button", { type: "button", "data-action": "save", "aria-disabled": "true" }, "Save");
   const discard = el("button", { type: "button", "data-action": "discard", "data-tooltip": "Restore the last saved settings" }, "Discard changes");
   discard.hidden = true;
   const footer = el("div", { class: "settings-footer" });
@@ -289,9 +289,11 @@ export function mount(root, ctx) {
     return field === "port" && /^\d+$/.test(t) ? String(Number(t)) : t;
   };
   const same = (f) => norm(f, draftValue(f)) === norm(f, baseValue(f));
+  const changed = (f) => !same(f) && !(f.startsWith("exp_") && controls[f].hasAttribute("disabled"));
   /** Ada suntingan yang nilainya berbeda dari yang tersimpan (bukan sekadar pernah disentuh).
    *  Sebelum pengaturan termuat, setiap suntingan dianggap perubahan yang tertunda. */
-  const hasChanges = () => (latest ? [...touched].some((f) => !same(f)) : touched.size > 0);
+  const hasChanges = () => (latest ? [...touched].some(changed) : touched.size > 0);
+  const canSave = (dirty = hasChanges()) => !!latest && dirty && !saving && !picking && !installing;
   const syncDirty = () => {
     const dirty = hasChanges();
     if (dirty) {
@@ -305,8 +307,9 @@ export function mount(root, ctx) {
     if (!dirty && doc.activeElement === discard) save.focus?.({ preventScroll: true });
     discard.hidden = !dirty;
     discard.disabled = !latest || saving || picking || installing;
-    if (saving || picking) save.setAttribute("aria-disabled", "true");
-    else save.removeAttribute("aria-disabled");
+    // Keep the footer's focus target when Discard disappears or a save completes.
+    if (canSave(dirty)) save.removeAttribute("aria-disabled");
+    else save.setAttribute("aria-disabled", "true");
     if (waitingForEdits) showUpdateBlock();
     const general = doc.querySelector('[data-view="settings"]');
     if (dirty) {
@@ -398,15 +401,12 @@ export function mount(root, ctx) {
     const labels = {
       controller: supportFor(support, { os, role: "controller", feature: "capture" }),
       auto_accept_files: supportFor(support, { os, feature: "file_transfer" }),
-      drag_native: supportFor(support, { os, feature: "drag_native" }),
-      ble: supportFor(support, { os, route: "ble" }),
+      drag_native: LABEL_NOT_DONE,
+      ble: available.ble ? supportFor(support, { os, route: "ble" }) : LABEL_NOT_IN_BUILD,
       wayland: os !== "linux" ? "Only available on Linux" :
         available.wayland ? supportFor(support, { os: "linux_wayland", route: "lan" }) : LABEL_NOT_IN_BUILD,
     };
-    for (const [k, node] of Object.entries(supports)) {
-      node.textContent = labels[k] ?? "";
-      node.hidden = !labels[k];
-    }
+    for (const [k, node] of Object.entries(supports)) renderSupportLabel(node, labels[k]);
     if (installing) return;
     // sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
     // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
@@ -474,7 +474,7 @@ export function mount(root, ctx) {
     const base = effective();
     const patch = {};
     for (const f of touched) {
-      if (same(f) || (f.startsWith("exp_") && controls[f].hasAttribute("disabled"))) continue;
+      if (!changed(f)) continue;
       const key = patchKey(f);
       const before = originals.get(key) ?? patchValue(key, base);
       patch[key] = { before, after: patchValue(key, draft) };
@@ -494,10 +494,9 @@ export function mount(root, ctx) {
   });
 
   async function doSave() {
-    if (saving || picking || installing) return;
+    if (!canSave()) return;
     clearSuccess();
     clearErrors();
-    if (!latest) { formErr.textContent = "Wait for settings to load."; return; }
     const base = latest; // R-1: update(state) selama invoke lebih baru dari s
     const sentFields = new Set(touched);
     const sendRev = latestRev;
@@ -712,7 +711,11 @@ export function mount(root, ctx) {
     on(c, "input", mark);
     on(c, "change", mark);
   }
-  const onEnter = (e) => { if (e.key === "Enter") { e.preventDefault?.(); void doSave(); } };
+  const onEnter = (e) => {
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat || !canSave()) return;
+    e.preventDefault?.();
+    void doSave();
+  };
   on(controls.name, "keydown", onEnter);
   on(controls.port, "keydown", onEnter);
   on(save, "click", () => { void doSave(); });
@@ -730,11 +733,12 @@ export function mount(root, ctx) {
     if (info.enabled) await stopProgress?.ready;
     if (!alive) return;
     updates.hidden = false;
-    appVersion.textContent = `Installed version ${info.version}`;
+    appVersion.textContent = `Version ${info.version}`;
     updateButton.hidden = !info.enabled;
     if (!info.enabled) {
       autoUpdateRow.hidden = true;
-      updateStatus.textContent = info.reason || "Updates are unavailable for this build.";
+      const reason = info.reason || "Updates are unavailable in this build.";
+      appVersion.textContent += ` · ${reason}`;
       return;
     }
     if (os === "macos") { void doUpdate(true); return; }
