@@ -238,6 +238,7 @@ impl Sharing {
                     name: String::new(),
                     peer_is_controller: Self::controller_of(cx, p, None),
                     generation: gen,
+                    mesh: cx.negotiated_caps(p).contains(Caps::CLIP_MESH),
                 };
                 reqs.extend(self.clip.session_up_k2(cx, p, clip_session.clone()));
                 Sess {
@@ -264,9 +265,14 @@ impl Sharing {
         };
         s.reported_controller = Some(controller);
         let ctrl = Self::controller_of(cx, peer, s.reported_controller);
-        if s.clip_session.name == name && s.clip_session.peer_is_controller == ctrl {
+        let mesh = cx.negotiated_caps(peer).contains(Caps::CLIP_MESH);
+        if s.clip_session.name == name
+            && s.clip_session.peer_is_controller == ctrl
+            && s.clip_session.mesh == mesh
+        {
             return;
         }
+        s.clip_session.mesh = mesh;
         s.clip_session.name = name.to_owned();
         s.clip_session.peer_is_controller = ctrl;
         let clip_session = s.clip_session.clone();
@@ -1653,7 +1659,9 @@ mod tests {
                 &Message::ClipOffer {
                     version: 1,
                     origin: other.clone(),
-                    explicit: true,
+                    // Tawaran otomatis hanya sah dari pengendali; eksplisit kini boleh
+                    // dari peer berizin mana pun (clipboard tanpa hub).
+                    explicit: false,
                     payload: ClipPayload::Text("palsu".into()),
                 },
             );
@@ -1674,7 +1682,11 @@ mod tests {
                 },
             );
         }
-        assert_eq!(handle.content(), ClipContent::Empty, "explicit ditolak");
+        assert_eq!(
+            handle.content(),
+            ClipContent::Empty,
+            "tawaran otomatis ditolak"
+        );
         assert!(h
             .sent
             .iter()

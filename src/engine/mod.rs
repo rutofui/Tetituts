@@ -1075,7 +1075,8 @@ pub(crate) fn compute_caps(
         caps |= Caps::CLIP_FILES;
     }
     if sharing {
-        caps |= Caps::FILE_RECEIVE | Caps::FILE_SEND | Caps::CLIP_PREPARE_PROGRESS;
+        caps |=
+            Caps::FILE_RECEIVE | Caps::FILE_SEND | Caps::CLIP_PREPARE_PROGRESS | Caps::CLIP_MESH;
     }
     if sink_usable(sink) || source.pointer_observe || source.barriers {
         caps |= Caps::LAYOUT_SYNC;
@@ -2461,7 +2462,6 @@ impl Engine {
     fn cmd_sharing(&mut self, cmd: Cmd) -> Result<Reply, EngineError> {
         match &cmd {
             Cmd::ClipboardSend { peer } => {
-                self.require_controller()?;
                 self.require_live(peer)?;
             }
             Cmd::ClipboardPause(on) => {

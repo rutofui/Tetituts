@@ -748,20 +748,19 @@ export function mount(root, ctx) {
       if (clipMsg) shout(clipLive, clipMsg);
       render();
     }, { "aria-pressed": cb.paused ? "true" : "false", "data-fk": "c|pause" })];
-    if (state?.me?.controller) {
-      for (const p of state.peers ?? []) {
-        // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
-        // mengizinkan clipboard-nya ditulis.
-        const why = cb.paused ? "sync is paused" : !p.online ? "device disconnected" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "clipboard access requires permission" : null;
-        const name = nameOf(p.id);
-        kids.push(btn(`Send to ${name}`, async () => {
-          if (dead || sig !== sigs.clip) return; // The device or its permissions changed before activation.
-          if (why) { clipMsg = `Could not send the clipboard to ${name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
-          try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
-          shout(clipLive, clipMsg);
-          render();
-        }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Send to ${name}, ${why}` } : {}) }));
-      }
+    // Clipboard tanpa hub: perangkat mana pun boleh mengirim ke peer berizin.
+    for (const p of state.peers ?? []) {
+      // Sama dengan dest_leg_ok (src/clip_sync.rs): saya boleh membaca clipboard ke peer DAN peer
+      // mengizinkan clipboard-nya ditulis.
+      const why = cb.paused ? "sync is paused" : !p.online ? "device disconnected" : !(p.my_perms?.clip_read && p.their_perms?.clip_write) ? "clipboard access requires permission" : null;
+      const name = nameOf(p.id);
+      kids.push(btn(`Send to ${name}`, async () => {
+        if (dead || sig !== sigs.clip) return; // The device or its permissions changed before activation.
+        if (why) { clipMsg = `Could not send the clipboard to ${name}: ${why}.`; ctx.notify?.(clipMsg); shout(clipLive, clipMsg); render(); return; }
+        try { await ctx.ipc.invoke("clipboard_send", { peer: p.id }); clipMsg = ""; } catch (e) { clipMsg = `Failed: ${errText(e)}`; }
+        shout(clipLive, clipMsg);
+        render();
+      }, { "data-fk": `c|send|${p.id}`, ...(why ? { "aria-disabled": "true", title: why, "aria-label": `Send to ${name}, ${why}` } : {}) }));
     }
     clipBox.replaceChildren(...kids);
   }

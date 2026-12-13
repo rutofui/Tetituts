@@ -554,9 +554,9 @@ test("clipboard: tombol kirim mengikuti izin backend (clip_read saya + clip_writ
   }
 });
 
-test("tujuan: tidak ada tombol kirim clipboard eksplisit", async () => {
+test("bukan pengendali: tombol kirim clipboard eksplisit tetap ada", async () => {
   const m = await open((s) => { s.me.controller = false; });
-  assert.equal(buttons(m.root, /^Send to /).length, 0);
+  assert.ok(buttons(m.root, /^Send to /).length > 0);
   assert.equal(buttons(m.root, /Pause sync/).length, 1);
 });
 

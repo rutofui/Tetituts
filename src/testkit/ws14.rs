@@ -142,6 +142,10 @@ struct Link {
     hub_mine: Perms,
     target_mine: Perms,
     session: u64,
+    /// Kedua sisi mengiklankan `Caps::CLIP_MESH`.
+    mesh: bool,
+    /// Tanpa pengendali: kedua sisi melihat lawannya sebagai `Role::Target`.
+    flat: bool,
 }
 
 pub struct Sim {
@@ -151,6 +155,8 @@ pub struct Sim {
     pub now: Instant,
     /// Bila true, `FilesReady` tidak dijadwalkan otomatis.
     pub hold_files: bool,
+    /// Tautan yang dibuat selagi true mengiklankan `Caps::CLIP_MESH`.
+    pub mesh: bool,
     pub debug_log: Vec<String>,
     links: Vec<Link>,
     next_session: u64,
@@ -171,6 +177,7 @@ impl Sim {
             sent: Vec::new(),
             now: Instant::now(),
             hold_files: false,
+            mesh: false,
             debug_log: Vec::new(),
             links: Vec::new(),
             next_session: 100,
@@ -244,14 +251,44 @@ impl Sim {
             hub_mine,
             target_mine,
             session,
+            mesh: self.mesh,
+            flat: false,
+        });
+        self.peer_up_pair(self.links.len() - 1);
+    }
+
+    /// Dua perangkat setara tanpa pengendali, keduanya mesh, izin penuh.
+    pub fn link_mesh(&mut self, a: NodeId, b: NodeId) {
+        self.next_session += 1;
+        self.links.push(Link {
+            hub: a,
+            target: b,
+            hub_mine: full_perms(),
+            target_mine: full_perms(),
+            session: self.next_session,
+            mesh: true,
+            flat: true,
         });
         self.peer_up_pair(self.links.len() - 1);
     }
 
     fn peer_up_pair(&mut self, idx: usize) {
-        let (hub, target, hm, tm, session) = {
+        let (hub, target, hm, tm, session, mesh, flat) = {
             let l = &self.links[idx];
-            (l.hub, l.target, l.hub_mine, l.target_mine, l.session)
+            (
+                l.hub,
+                l.target,
+                l.hub_mine,
+                l.target_mine,
+                l.session,
+                l.mesh,
+                l.flat,
+            )
+        };
+        let extra = if mesh {
+            crate::proto::Caps::CLIP_MESH
+        } else {
+            crate::proto::Caps::empty()
         };
         let (hid, tid) = (self.id(hub), self.id(target));
         let (hname, tname) = (
@@ -265,16 +302,19 @@ impl Sim {
             session,
             mine: hm,
             theirs: tm,
-            caps: ClipSync::hello_caps(tcaps),
+            caps: ClipSync::hello_caps(tcaps) | extra,
         };
         let info_t = PeerInfo {
             name: hname,
-            role: Role::Controller,
+            role: if flat { Role::Target } else { Role::Controller },
             session,
             mine: tm,
             theirs: hm,
-            caps: ClipSync::hello_caps(hcaps),
+            caps: ClipSync::hello_caps(hcaps) | extra,
         };
+        if !flat {
+            self.nodes[hub].sync.set_controller(true);
+        }
         let env = self.env(hub);
         let o = self.nodes[hub].sync.peer_up(tid, info_h, env);
         self.emit(hub, o);

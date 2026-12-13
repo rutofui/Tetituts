@@ -401,16 +401,16 @@ fn wrote_files(p: &TestPeer) -> bool {
 // ================================================================== clipboard teks
 
 #[test]
-fn clipboard_text_hub_to_target_when_focus_moves() {
+fn clipboard_text_copy_reaches_every_permitted_device_without_moving_focus() {
     let r = Rig::new();
     r.a.clipboard.external_set_text("halo dari A");
     settle(&r.a);
-    r.focus(&r.b);
-    wait_clip(&r.b, text("halo dari A"));
-    r.b.expect_sharing("B menandai terapan", |v| {
-        v.clipboard.status == ClipboardStatus::Applied
-    });
-    assert!(r.c.clipboard.writes().is_empty(), "C bukan tujuan fokus");
+    for p in [&r.b, &r.c] {
+        wait_clip(p, text("halo dari A"));
+        p.expect_sharing("penerima menandai terapan", |v| {
+            v.clipboard.status == ClipboardStatus::Applied
+        });
+    }
 }
 
 #[test]
@@ -454,11 +454,14 @@ fn clipboard_text_target_to_target_through_hub_shows_origin_and_recipient() {
 }
 
 #[test]
-fn explicit_clipboard_send_during_broadcast_reaches_only_the_chosen_peer() {
+fn explicit_send_of_a_copy_made_while_paused_reaches_only_the_chosen_peer() {
     let r = Rig::new();
     r.broadcast_b_and_c();
+    // Salinan selama jeda tidak disebar otomatis; hanya Kirim eksplisit yang membawanya.
+    r.a.call_ok(Cmd::ClipboardPause(true));
     r.a.clipboard.external_set_text("khusus C");
     settle(&r.a);
+    r.a.call_ok(Cmd::ClipboardPause(false));
     r.a.call_ok(Cmd::ClipboardSend { peer: r.c.id });
     wait_clip(&r.c, text("khusus C"));
     assert!(
@@ -495,20 +498,20 @@ fn explicit_clipboard_send_uses_copy_made_before_next_poll() {
 }
 
 #[test]
-fn announcement_from_target_during_broadcast_is_not_offered_automatically() {
+fn copy_on_a_target_during_broadcast_reaches_the_hub_but_is_not_relayed() {
     let r = Rig::new();
     r.broadcast_b_and_c();
     r.b.clipboard.external_set_text("pengumuman B");
     settle(&r.b);
+    // B berpasangan dengan hub, jadi hub langsung menerimanya. B dan C tidak
+    // berpasangan, dan hub tidak meneruskan otomatis selama Broadcast.
+    wait_clip(&r.a, text("pengumuman B"));
     assert!(
-        never(QUIET, || {
-            !r.c.clipboard.writes().is_empty() || !r.a.clipboard.writes().is_empty()
-        }),
-        "tawaran otomatis selama Broadcast: C={:?} A={:?}",
-        r.c.clipboard.writes(),
-        r.a.clipboard.writes()
+        never(QUIET, || !r.c.clipboard.writes().is_empty()),
+        "terusan otomatis selama Broadcast: C={:?}",
+        r.c.clipboard.writes()
     );
-    // Kontrol positif: pengumuman itu tercatat di hub; hanya perintah eksplisit yang mengirim.
+    // Hanya perintah eksplisit yang meneruskan ke C.
     r.a.call_ok(Cmd::ClipboardSend { peer: r.c.id });
     wait_clip(&r.c, text("pengumuman B"));
 }
@@ -1107,6 +1110,54 @@ fn clipboard_file_copied_on_hub_reaches_target_cache_and_becomes_ready_to_paste(
     r.b.expect_sharing("Siap ditempel", |v| {
         v.clipboard.status == ClipboardStatus::Applied
     });
+}
+
+/// Dua perangkat setara: berpasangan dengan izin penuh, tidak ada pengendali.
+fn flat_pair() -> (TestPeer, TestPeer) {
+    let a = TestPeer::start(PeerOpts::new("setara-a").sharing());
+    let b = TestPeer::start(PeerOpts::new("setara-b").sharing());
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            via: None,
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            make_controller: false,
+        },
+    );
+    wait_session(&a, &b);
+    for p in [&a, &b] {
+        p.expect_state("tidak ada pengendali", |s| !s.me.controller);
+        update_settings(p, |s| s.auto_accept_files = true);
+    }
+    (a, b)
+}
+
+#[test]
+fn clipboard_without_controller_spreads_text_and_sends_files_only_on_request() {
+    let (a, b) = flat_pair();
+    b.clipboard.external_set_text("teks setara");
+    settle(&b);
+    wait_clip(&a, text("teks setara"));
+
+    let scratch = TempDir::new("berkas-setara");
+    let src = write_file(scratch.path(), "klip-b.bin", 90_000, 23);
+    b.clipboard.external_set_files(vec![src.clone()]);
+    settle(&b);
+    assert!(
+        never(QUIET, || wrote_files(&a)),
+        "berkas tidak boleh tersebar otomatis"
+    );
+    b.call_ok(Cmd::ClipboardSend { peer: a.id });
+    assert!(
+        poll_until(WAIT, || wrote_files(&a)),
+        "A tidak menerima berkas kiriman B"
+    );
+    let ClipContent::Files(paths) = a.clipboard.content() else {
+        panic!("clipboard A bukan berkas: {:?}", a.clipboard.content());
+    };
+    assert_same_file(&src, &paths[0]);
 }
 
 #[test]

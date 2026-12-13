@@ -216,6 +216,21 @@ The K-2 authorization rules prohibit a non-controller from claiming an `origin` 
 - The frozen `HookCtx` contract (`src/engine/api.rs`) has no operation to close the connection, and WS-80 did not add features. Connection closure requires a new contract, such as `HookCtx::close(peer, why)`, decided by the coordinator outside G-6.
 - A misbehaving trusted peer stays connected and cannot write the clipboard or start a transfer on another peer's behalf. See section 7 of the [final report](../laporan-akhir.md).
 
+### K-2 clipboard without a hub (`Caps::CLIP_MESH`, bit 13)
+
+This change supersedes the `explicit: true` rule in the erratum above for peers that negotiated `Caps::CLIP_MESH`. Peers that do not advertise the bit keep the hub-only behavior.
+
+- A local text copy is announced (`ClipAnnounce`) to every mesh peer where this device grants `clip_read` and the peer grants `clip_write`, not only to controllers. File copies are still announced only by a target to its controller.
+- A device that receives a text announcement from a mesh peer fetches and applies it at once, regardless of focus or lease. `ClipFetch`, `ClipData`, and `ClipResult` are accepted from mesh peers in any role.
+- `ClipOffer { explicit: true }` is accepted from any trusted peer that holds `clip_write` here (plus the file permissions for files). A non-explicit offer still requires `Role::Controller` and an active `Focus` lease.
+- `ClipboardSend` no longer requires the controller role.
+- Announcement and offer versions share one sequence per device, so the per-source stale limit orders both.
+- `origin` remains excluded from trust decisions. Only an offer from `Role::Controller` may display another device as its origin. Any other offer is shown as coming from the connection peer.
+- Content already on the clipboard at startup, or copied while sync was paused, is sent only by `ClipboardSend` to the chosen peer. It is announced to no one, controllers included, and is not served to `ClipFetch`.
+- Focus-following automatic offers are sent only by a device whose controller role is on. Without a controller, text travels by announcement and files by `ClipboardSend`.
+
+See `record_local_change`, `evaluate`, and `handle_offer` in `src/clip_sync.rs`, and the `mesh_*` tests.
+
 ## Control handoff confirmation and file clipboard progress
 
 - **K-3.** `CaptureControl::set_mode(Suppress)` confirms the backend suppressed local input and the pointer. `park_cursor` waits for the backend result when additional anchoring is needed. `suppress_started_at` marks the ownership handoff in the clock domain of `Captured::Input.at`. Implementations that return the default `None` use the actor's acknowledgment time as the boundary. The engine publishes focus and the entry position after confirmation. Failure ends the lease and restores local input.
