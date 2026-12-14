@@ -53,6 +53,10 @@ Pre-release packages are published under [GitHub Releases](https://github.com/ru
 | `x86_64-pc-windows-msvc` | Run the x64 setup EXE. Windows test packages may show an unknown publisher. |
 | `x86_64-unknown-linux-gnu` | Make the AppImage executable and launch it, or install the matching `.deb` with your package manager. Tetituts detects the active session. For Wayland, enable the backend in Settings. |
 
+For a public pre-release, download `SHA256SUMS.txt` from the same release as the installer. Compare the matching line with `Get-FileHash <file> -Algorithm SHA256` in PowerShell, `shasum -a 256 <file>` on macOS or `sha256sum <file>` on Linux. A matching hash verifies the download. These test builds still lack production signing.
+
+Maintainers with GitHub Packages access can also [retrieve the complete installer set from GHCR](desktop/packaging/README.md#desktop-pre-release-mirror).
+
 Download another build to update a test package. On macOS and Windows releases that include the updater, open **Settings → General → App updates**. For a manual Windows update, quit Tetituts and run the approved installer for the new version. On Linux, replace the experimental AppImage or upgrade the `.deb` through your package manager. To stop Tetituts before switching builds, choose **Quit** from its tray or menu-bar icon. [Troubleshooting and upgrade recovery](docs/troubleshooting.md) · [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates)
 
 ## Build from source

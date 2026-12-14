@@ -162,6 +162,19 @@ For manual repair of a pending transaction, use an official installer for the pe
 
 A change to application or packaging code on `main` builds test packages for macOS universal, Windows x64 and Linux x64. Sign in to GitHub, open the successful run for your commit, download the ZIP under **Artifacts** and extract it. A test macOS DMG uses ad hoc signing. An extracted AppImage needs executable permission (`chmod +x Tetituts_*.AppImage`). The test packages have in-app updates disabled. [Desktop test packages](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml)
 
+### Desktop pre-release mirror
+
+[GitHub Releases](https://github.com/rutofui/Tetituts/releases) hosts individual public downloads. Each published `vX.Y.Z-alpha` pre-release also has a private GitHub Packages mirror at `ghcr.io/rutofui/tetituts`. The OCI artifact contains the four installers and `SHA256SUMS.txt`. Use [ORAS](https://oras.land/docs/commands/oras_pull/) to extract the files.
+
+After [authenticating to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with package read access, run the following in an empty directory. Replace the example tag with the release you want.
+
+```sh
+oras pull ghcr.io/rutofui/tetituts:v0.1.32-alpha
+sha256sum --check SHA256SUMS.txt
+```
+
+The [mirror workflow](../../.github/workflows/desktop-packages.yml) checks that the tag points to a commit on `main`, verifies the release assets and compares a fresh pull with the downloads. To copy an earlier pre-release or retry an interrupted upload, run **Mirror desktop pre-releases to GHCR** from `main` with the exact tag. If an existing tag has a different digest, investigate the discrepancy and publish corrections with a new version. The mirror leaves the production updater and `latest` untouched.
+
 ### Create a production candidate
 
 A repository administrator dispatches **Desktop production** on protected `main` in `candidate` mode with the exact main SHA, an explicit version and the CI run ID. Use a new version with three decimal components in the range 0–65535. Check the latest run attempt for all required macOS, Windows and UI jobs. If GitHub failed to allocate a runner, record the run ID and job, then rerun all CI jobs on the same SHA so the latest attempt includes the complete check set. Investigate a test failure before retrying.
