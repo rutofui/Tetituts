@@ -52,7 +52,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
 # Penerima transfer Windows: staging, pindah tanpa-menimpa, penolakan reparse point.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",
     "Win32_System_Threading",
