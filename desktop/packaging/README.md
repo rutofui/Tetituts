@@ -164,14 +164,16 @@ A change to application or packaging code on `main` builds test packages for mac
 
 ### Desktop pre-release mirror
 
-[GitHub Releases](https://github.com/rutofui/Tetituts/releases) hosts individual public downloads. Each published `vX.Y.Z-alpha` pre-release also has a private GitHub Packages mirror at `ghcr.io/rutofui/tetituts`. The OCI artifact contains the four installers and `SHA256SUMS.txt`. Use [ORAS](https://oras.land/docs/commands/oras_pull/) to extract the files.
+[GitHub Releases](https://github.com/rutofui/Tetituts/releases) hosts individual public downloads. The [GitHub Packages mirror](https://github.com/users/rutofui/packages/container/package/tetituts) distributes the four installers and `SHA256SUMS.txt` together as a versioned OCI artifact. Use [ORAS](https://oras.land/docs/commands/oras_pull/) to extract the files.
 
-After [authenticating to GHCR](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry#authenticating-to-the-container-registry) with package read access, run the following in an empty directory. Replace the example tag with the release you want.
+The package is public. No GitHub account, registry login or Docker daemon is required. Run the following in an empty directory. Replace the example tag with a version listed on the package page.
 
 ```sh
 oras pull ghcr.io/rutofui/tetituts:v0.1.32-alpha
 sha256sum --check SHA256SUMS.txt
 ```
+
+On macOS, use `shasum -a 256 -c SHA256SUMS.txt` for the second command. In PowerShell, run `Get-FileHash Tetituts_* -Algorithm SHA256` and compare the four values with `Get-Content SHA256SUMS.txt`.
 
 The [mirror workflow](../../.github/workflows/desktop-packages.yml) checks that the tag points to a commit on `main`, verifies the release assets and compares a fresh pull with the downloads. To copy an earlier pre-release or retry an interrupted upload, run **Mirror desktop pre-releases to GHCR** from `main` with the exact tag. If an existing tag has a different digest, investigate the discrepancy and publish corrections with a new version. The mirror leaves the production updater and `latest` untouched.
 

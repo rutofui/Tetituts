@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 
 ## [Unreleased]
 
+## [0.1.33-alpha] — 2026-12-15
+
+### Changed
+- Updated the desktop file dialog plugin to 2.9.0 and `futures-lite` to 2.7.0. Refreshed the desktop and native adapter lockfiles in [#25](https://github.com/rutofui/Tetituts/pull/25).
+- Added the download source to bug reports so maintainers can identify the exact build.
+
+### Distribution
+- Published a [public GitHub Packages mirror](https://github.com/users/rutofui/packages/container/package/tetituts) for desktop pre-releases, starting with `v0.1.32-alpha`. Each version contains the four installers and their SHA-256 checksums. [Download with ORAS](desktop/packaging/README.md#desktop-pre-release-mirror).
+- Added digest checks before publishing to GHCR and a byte comparison after pulling the artifact back. Automatic updates remain disabled for test packages.
+
 ## [0.1.32-alpha] — 2026-12-14
 
 First public GitHub Pre-release containing unsigned test installers for macOS (universal DMG), Windows x64 (NSIS setup EXE), and experimental Linux x64 (AppImage and Debian package).
