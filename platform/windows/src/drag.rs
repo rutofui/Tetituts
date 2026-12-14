@@ -47,6 +47,28 @@ pub fn shell_path(path: &Path) -> io::Result<String> {
     }
 }
 
+/// Run Shell selection on a dedicated STA, independent of the IPC worker's COM mode.
+pub fn reveal(path: &Path) -> io::Result<()> {
+    let clean = shell_path(path)?;
+    std::thread::Builder::new()
+        .name("tetituts-reveal".into())
+        .spawn(move || {
+            let _ole = Drag::new()?;
+            let name = HSTRING::from(clean);
+            let mut pidl = std::ptr::null_mut();
+            // SAFETY: OleInitialize succeeded. The full PIDL is owned by this thread
+            // until the Shell call returns and is freed on either result.
+            unsafe {
+                SHParseDisplayName(&name, None, &mut pidl, 0, None).map_err(io::Error::other)?;
+                let result = windows::Win32::UI::Shell::SHOpenFolderAndSelectItems(pidl, None, 0);
+                CoTaskMemFree(Some(pidl.cast()));
+                result.map_err(io::Error::other)
+            }
+        })?
+        .join()
+        .map_err(|_| io::Error::other("Shell worker stopped"))?
+}
+
 impl Drag {
     pub fn new() -> io::Result<Drag> {
         // SAFETY: balance every successful initialization, including S_FALSE.

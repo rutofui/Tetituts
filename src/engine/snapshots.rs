@@ -34,9 +34,10 @@ impl Engine {
             peers.push(PeerView {
                 id: *id,
                 // Keep the persisted pairing name as fallback for older peers.
-                name: h
-                    .filter(|h| h.caps.contains(Caps::PEER_METADATA) && !h.name.trim().is_empty())
-                    .map_or_else(|| tp.name.clone(), |h| h.name.clone()),
+                name: crate::tailscale::sanitize_name(
+                    h.filter(|h| h.caps.contains(Caps::PEER_METADATA) && !h.name.trim().is_empty())
+                        .map_or(tp.name.as_str(), |h| h.name.as_str()),
+                ),
                 online: live.is_some(),
                 pending_pair: tp.pending,
                 route: live.and_then(|_| self.core.net.active_route(*id)),
@@ -87,6 +88,16 @@ impl Engine {
         st.focus_request_finished = self.core.focus_request_finished;
         st.broadcast_finished = self.core.broadcast_finished;
         st.controlled_by = self.core.controlled_by;
+        st.session_blocked = self.core.session_blocks.blocked();
+        st.shared_controllers = st
+            .peers
+            .iter()
+            .filter(|p| self.core.shared_incoming.contains_key(&p.id))
+            .map(|p| api::PeerName {
+                device: p.id,
+                name: p.name.clone(),
+            })
+            .collect();
         st.pointer_on = self.pointer_on();
         // T2: `transfers` dan `clipboard` dari kait WS-31; `paused` tetap dari settings.
         if let Some((t, c)) = &self.core.share {

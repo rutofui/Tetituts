@@ -113,7 +113,10 @@ fn info(o: &OutputState) -> Option<MonitorInfo> {
         ),
         (None, None) => return None,
     };
-    let mut scale_milli = (scale * 1000) as u32;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut scale_milli = (scale * 1000).min(8000) as u32;
     if let Some((mw, _)) = mode {
         let lw = i64::from(w);
         let ratio = (i64::from(mw) * 1000 + lw / 2) / lw;
@@ -305,6 +308,17 @@ mod tests {
         let mut o = out(Some("R"), (0, 0), (1080, 1920), (1920, 1080), 1);
         o.rotated = true;
         assert_eq!(assemble(&[o])[0].scale_milli, 1000);
+    }
+
+    #[test]
+    fn invalid_scale_cannot_produce_a_zero_width_monitor() {
+        let o = OutputState {
+            mode: Some((1, 2)),
+            scale: 8,
+            ready: true,
+            ..Default::default()
+        };
+        assert!(assemble(&[o]).is_empty());
     }
 
     #[test]

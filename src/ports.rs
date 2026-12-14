@@ -521,6 +521,11 @@ pub enum SessionEvent {
 }
 
 pub trait SessionWatch: Send {
+    /// Block control until the adapter explicitly reports an unlocked session.
+    fn requires_initial_state(&self) -> bool {
+        false
+    }
+
     /// Dipanggil sekali per adaptor; berhenti saat `send` gagal (penerima di-drop).
     fn watch(&self, events: Sender<SessionEvent>);
 }

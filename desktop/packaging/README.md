@@ -166,18 +166,25 @@ A change to application or packaging code on `main` builds test packages for mac
 
 A repository administrator dispatches **Desktop production** on protected `main` in `candidate` mode with the exact main SHA, an explicit version and the CI run ID. Use a new version with three decimal components in the range 0–65535. Check the latest run attempt for all required macOS, Windows and UI jobs. If GitHub failed to allocate a runner, record the run ID and job, then rerun all CI jobs on the same SHA so the latest attempt includes the complete check set. Investigate a test failure before retrying.
 
-The workflow reserves a draft before building. The candidate contains a Developer ID signed universal DMG, a signed macOS updater archive and a timestamped Authenticode signed Windows x64 installer. Windows delivery defaults to `manual`. Selecting `updater` also signs the final NSIS setup bytes with the version-bound Tauri key and includes them in the updater manifest. Linux packages remain Actions artifacts. A failed or interrupted candidate keeps its draft for investigation. Make corrections in a new candidate with a fresh version. Preserve the build run and its native receipt digests through the pilot.
+The workflow reserves a draft before building. The compile job runs with read-only repository access and no signing environment. It uploads the executable with a receipt for the approved SHA, target triple and SHA-256. A clean signing runner checks that receipt, regenerates the same configuration and uses the locked Tauri CLI to bundle the existing executable. A third runner verifies the signed packages before uploading them to the draft. Candidate promotion checks the original receipts, asset IDs and digests again against the published release response before probing the public downloads.
+
+The unsigned and signed intermediate artifacts expire after seven days. Restrict artifact access to authorized repository users. Use the draft and the sealed receipts for qualification.
+
+The candidate contains a Developer ID signed universal DMG, a signed macOS updater archive and a timestamped Authenticode signed Windows x64 installer. Windows delivery defaults to `manual`. Selecting `updater` also signs the final NSIS setup bytes with the version-bound Tauri key and includes them in the updater manifest. Linux packages remain Actions artifacts. A failed or interrupted candidate keeps its draft for investigation. Make corrections in a new candidate with a fresh version. Preserve the build run and its native receipt digests through the pilot.
 
 Configure the `desktop-production` GitHub Environment to allow deployments only from protected main, require an independent reviewer, prevent self-review and restrict bypass. Protect release tags and workflow changes. The authorization check requires a host-recorded review, administrator dispatch, protected ref and successful CI at the specified SHA. If the built-in read token lacks access to environment protection rules or collaborator permissions, provision a read-only `RELEASE_AUDIT_TOKEN` for those endpoints. Keep the signing secrets exclusively in the protected environment.
 
 | Environment setting | Purpose |
 | --- | --- |
 | Variable `TAURI_UPDATER_PUBLIC_KEY` | Contents of the Tauri updater public key file |
+| Variable `REVIEWED_UPDATER_SHA256` | Lowercase SHA-256 of the base64-decoded public key file, independently verified by the release reviewer |
 | Secrets `TAURI_SIGNING_PRIVATE_KEY`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Sign macOS updater archives and updater-enabled Windows installers |
 | Secrets `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` | Base64 Developer ID Application P12, export password and signing identity |
 | Secrets `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID` | Apple notarization account, app-specific password and team |
 | Secrets `WINDOWS_CERTIFICATE`, `WINDOWS_CERTIFICATE_PASSWORD` | Base64 code-signing PFX and export password |
 | Variables `WINDOWS_CERTIFICATE_THUMBPRINT`, `WINDOWS_TIMESTAMP_URL` | Expected signing identity and trusted HTTPS timestamp service |
+
+Before enabling production, have a reviewer calculate the fingerprint from the approved offline public key. Record it in the protected environment separately from the public key. A missing or mismatched value blocks authorization. During rotation, first ship a transition build using the previous signing identity, verify updates from each supported installed version, then review and update the key and fingerprint together. Regenerate candidate receipts after any rotation.
 
 ### Qualify and promote the same bytes
 

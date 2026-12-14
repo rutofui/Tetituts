@@ -137,6 +137,9 @@ fn decode_uri(line: &str) -> Option<PathBuf> {
             &rest[host.len()..]
         }
     };
+    if path.contains(['?', '#']) {
+        return None;
+    }
     let mut out = Vec::with_capacity(path.len());
     let mut it = path.bytes();
     while let Some(b) = it.next() {

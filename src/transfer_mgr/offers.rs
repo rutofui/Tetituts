@@ -77,6 +77,9 @@ impl TransferMgr {
             return Ok(());
         }
 
+        if !receive_allowed(&sender.perms, purpose) {
+            return Err(RejectReason::NoPermission);
+        }
         // A relay must be able to receive from the first leg and send on the second.
         let mut limit = self.limits.max_file_bytes(sender.route);
         let (role, throttle) = if destination == self.me.id {
@@ -93,10 +96,6 @@ impl TransferMgr {
             limit = limit.min(self.limits.max_file_bytes(recipient.route));
             (Role::Relay, recipient.lease_active)
         };
-        if !receive_allowed(&sender.perms, purpose) {
-            return Err(RejectReason::NoPermission);
-        }
-
         // Replays still require current permission, but do not take another slot.
         if self.handle_known_offer(now, incoming, role, out)? {
             return Ok(());

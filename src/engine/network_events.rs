@@ -51,16 +51,9 @@ impl Engine {
             }
             NetEvent::Lan(change) => {
                 let ids = self.trusted_id8();
-                let peer = match &change {
-                    crate::discovery::DiscoveryChange::Upsert(found) => {
-                        found.id8.as_ref().and_then(|id| ids.get(id)).copied()
-                    }
-                    crate::discovery::DiscoveryChange::Removed(_) => None,
-                };
+                // Discovery is a routing hint only. Keep the authenticated
+                // connection's retry budget across advertisement updates.
                 if self.core.net.apply_lan_change(change, &ids) {
-                    if let Some(e) = peer.and_then(|id| self.core.peers.get_mut(&id)) {
-                        e.dial.backoff.reset();
-                    }
                     self.dirty();
                 }
             }

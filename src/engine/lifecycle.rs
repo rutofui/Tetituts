@@ -82,7 +82,8 @@ impl Engine {
             || c.broadcast.is_some()
         {
             Some("End the device control or broadcast session before continuing.")
-        } else if c.pairing.lifecycle_busy() || c.peers.values().any(|p| p.pending_since.is_some())
+        } else if c.pairing.lifecycle_busy()
+            || c.peers.values().any(|p| p.pending_deadline.is_some())
         {
             Some("Finish pairing or close the pairing window before continuing.")
         } else if self.hooks.lifecycle_busy() || !c.hook_workers.is_empty() {
@@ -160,6 +161,7 @@ impl Engine {
     /// Berhenti rapi: pairing, sesi (`Bye { Shutdown }`), jaringan, thread kendali,
     /// power guard; thread pump di-join dengan batas waktu.
     pub(super) fn finish(&mut self) -> bool {
+        self.hooks.shutdown();
         self.core.pairing.shutdown();
         self.core.gate.close();
         let live: Vec<DeviceId> = self

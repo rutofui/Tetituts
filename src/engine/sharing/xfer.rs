@@ -277,6 +277,7 @@ struct Leg {
 /// Keadaan jalur data satu tawaran; dibuang saat `Cleanup`.
 #[derive(Default)]
 struct Run {
+    reserved: Option<(PathBuf, u64)>,
     start: Option<Start>,
     manifest: Option<Arc<ValidatedManifest>>,
     source: Option<Arc<SourceSet>>,
@@ -349,11 +350,29 @@ pub(crate) struct XferPart {
     manifest_queue: VecDeque<(OfferId, Vec<PathBuf>, Arc<AtomicBool>)>,
     /// Cache terverifikasi yang masih menunggu konfirmasi pelepasan referensi OS.
     published_cache: Vec<OfferId>,
+    cache_owners: HashMap<OfferId, DeviceId>,
+    pending_revocations: std::collections::HashSet<OfferId>,
     /// Catatan keputusan (kode pendek); untuk tes dan diagnosis. Dibatasi 256.
     events: Vec<&'static str>,
 }
 
 impl XferPart {
+    pub(super) fn shutdown(&mut self) {
+        for run in self.run.values_mut() {
+            if let Some(start) = &run.start {
+                start
+                    .flags
+                    .cancel
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some(flag) = &run.cancel0 {
+                flag.store(true, std::sync::atomic::Ordering::Release);
+            }
+            run.reset_attempt();
+        }
+        self.parked.clear();
+    }
+
     pub fn new(me: DeviceId, cfg: &EngineConfig, settings: &Settings) -> Self {
         let receive_dir = if settings.receive_dir.as_os_str().is_empty() {
             cfg.receive_dir.clone()
@@ -401,6 +420,8 @@ impl XferPart {
             workers: HashMap::new(),
             manifest_queue: VecDeque::new(),
             published_cache: Vec::new(),
+            cache_owners: HashMap::new(),
+            pending_revocations: Default::default(),
             events: Vec::new(),
         }
     }
@@ -478,6 +499,9 @@ impl XferPart {
     ) {
         let route = cx.route_class(peer).unwrap_or(RouteClass::Slow);
         let lease = cx.lease_active(peer);
+        if !mine.clip_write || !mine.files_receive {
+            self.revoke_cache(peer);
+        }
         let key = (mine, route, peer_is_controller, lease);
         let known = self.sess.get(&peer).map(|s| (s.gen, s.key));
         if known == Some((gen, key)) {
@@ -516,6 +540,7 @@ impl XferPart {
     /// masih terkirim. `sess` sengaja dibiarkan: tanpa `env` di mgr, sesi yang masih
     /// tersisa tidak dapat membuka tawaran baru.
     fn forget(&mut self, cx: &mut HookCtx<'_>, peer: DeviceId) {
+        self.revoke_cache(peer);
         self.envs.remove(&peer);
         self.reset_peer_attempts(peer);
         let eff = self.mgr.peer_revoked(cx.now(), peer);
@@ -568,6 +593,24 @@ impl XferPart {
                 return;
             }
             let relay = *destination != self.me.id;
+            if relay
+                && (!cx.is_controller()
+                    || !cx.perms(peer).is_some_and(|(ours, _)| ours.files_receive)
+                    || !cx
+                        .perms(*destination)
+                        .is_some_and(|(_, theirs)| theirs.control && theirs.files_receive))
+            {
+                let _ = cx.send(
+                    peer,
+                    Message::TransferAnswer {
+                        offer: *offer,
+                        accept: false,
+                        resume: None,
+                        why: Some(RejectReason::NoPermission),
+                    },
+                );
+                return;
+            }
             if !relay && *purpose == Purpose::Clipboard {
                 if !clip_expects {
                     // Tawaran clipboard-file tak terduga: tolak, jangan tanya pengguna.
@@ -741,6 +784,9 @@ impl XferPart {
             // mgr (Suspended yang izinnya dicabut dibatalkan, staging dibersihkan).
             // Peer tersambung sudah dibaca ulang lewat `reconcile`.
             EngineCommand::SetPerms { peer, perms } if !self.sess.contains_key(peer) => {
+                if !perms.clip_write || !perms.files_receive {
+                    self.revoke_cache(*peer);
+                }
                 let Some(env) = self.envs.get_mut(peer) else {
                     return;
                 };
@@ -749,7 +795,14 @@ impl XferPart {
                 let env = env.clone();
                 self.mgr.set_peer(now, *peer, env)
             }
-            EngineCommand::AnswerTransfer { offer, accept } => {
+            EngineCommand::AnswerTransfer {
+                offer,
+                token,
+                accept,
+            } => {
+                if !self.mgr.review_matches(*offer, token) {
+                    return;
+                }
                 self.mgr.answer(now, *offer, *accept)
             }
             EngineCommand::ResolveTransfer { offer, actions } => {
@@ -1013,6 +1066,34 @@ impl XferPart {
         }
     }
 
+    fn revoke_cache(&mut self, peer: DeviceId) {
+        self.pending_revocations.extend(
+            self.cache_owners
+                .iter()
+                .filter_map(|(&o, &p)| (p == peer).then_some(o)),
+        );
+        self.retry_revocations();
+    }
+
+    fn retry_revocations(&mut self) {
+        if self.pending_revocations.is_empty() {
+            return;
+        }
+        let Ok(mut guard) = self.cache.try_lock() else {
+            return;
+        };
+        if let Some(cache) = guard.as_mut() {
+            self.pending_revocations.retain(|o| {
+                if cache.contains(*o) && cache.revoke(*o).is_err() {
+                    return true;
+                }
+                self.cache_owners.remove(o);
+                self.published_cache.retain(|id| id != o);
+                false
+            });
+        }
+    }
+
     pub(super) fn release_unused_cache(
         &mut self,
         now: Instant,
@@ -1041,6 +1122,12 @@ impl XferPart {
     }
 
     pub fn tick(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
+        self.retry_revocations();
+        if let Ok(guard) = self.cache.try_lock() {
+            if let Some(cache) = guard.as_ref() {
+                self.cache_owners.retain(|o, _| cache.contains(*o));
+            }
+        }
         if let Some((dir, batches)) = self.startup_sweep.take() {
             schedule_sweep(cx, dir, batches);
         }
@@ -1134,10 +1221,11 @@ impl XferPart {
 
     /// Buang info tawaran yang tak lagi tampil, tak aktif, dan sudah lama.
     fn prune(&mut self, now: Instant) {
+        let under_pressure = self.meta.len() >= META_MAX;
         self.meta.retain(|o, m| {
             self.mgr.offer_record(o).is_some()
                 || self.run.contains_key(o)
-                || now.saturating_duration_since(m.at) < META_TTL
+                || (!under_pressure && now.saturating_duration_since(m.at) < META_TTL)
         });
     }
 }

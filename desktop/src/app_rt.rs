@@ -59,9 +59,66 @@ pub struct Rt {
     /// `false` (hanya runtime uji) = keenam perintah berbagi membalas Notice + galat
     /// `belum_tersedia` tanpa memanggil engine (`cmd_sharing`).
     pub sharing: bool,
+    pub selections: Mutex<Selections>,
     /// Notice dari `runtime::start` (mis. folder penerimaan tak dapat dipakai). Dipancarkan
     /// saat webview pertama memanggil `app_state`: event sebelum halaman dimuat hilang.
     pub startup_notices: Mutex<Vec<(&'static str, String)>>,
+}
+
+/// Only the main webview has file IPC permissions. Native grants live in
+/// this runtime, so they cannot cross profiles or survive a restart.
+#[derive(Default)]
+pub struct Selections {
+    files: std::collections::HashMap<PathBuf, std::time::Instant>,
+    destination: Option<(PathBuf, std::time::Instant)>,
+}
+
+impl Selections {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(600);
+    fn local(path: &std::path::Path) -> bool {
+        #[cfg(windows)]
+        if !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        {
+            return false;
+        }
+        path.is_absolute()
+            && !path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+    }
+    pub fn add_files(&mut self, paths: &[PathBuf]) {
+        let now = std::time::Instant::now();
+        self.files.retain(|_, expiry| *expiry > now);
+        if self.files.len().saturating_add(paths.len()) > 10_000 {
+            self.files.clear();
+        }
+        for path in paths.iter().take(10_000).filter(|p| Self::local(p)) {
+            self.files.insert(path.clone(), now + Self::TTL);
+        }
+    }
+    pub fn take_files(&mut self, paths: &[PathBuf]) -> bool {
+        let now = std::time::Instant::now();
+        if paths.is_empty()
+            || !paths
+                .iter()
+                .all(|p| self.files.get(p).is_some_and(|expiry| *expiry > now))
+        {
+            return false;
+        }
+        for p in paths {
+            self.files.remove(p);
+        }
+        true
+    }
+    pub fn choose_dir(&mut self, path: PathBuf) {
+        self.destination =
+            Self::local(&path).then(|| (path, std::time::Instant::now() + Self::TTL));
+    }
+    pub fn permits_dir(&self, path: &std::path::Path) -> bool {
+        self.destination
+            .as_ref()
+            .is_some_and(|(p, expiry)| path == p && *expiry > std::time::Instant::now())
+    }
 }
 
 impl Rt {
@@ -139,5 +196,31 @@ impl Rt {
                 (self.emit)(EV_STATE, payload);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    #[test]
+    fn grants_are_scoped_by_runtime_action_expiry_and_exact_path() {
+        let mut selected = Selections::default();
+        let path = std::env::temp_dir().join("one file.txt");
+        let another = path.with_file_name("different");
+        let paths = std::slice::from_ref(&path);
+        selected.add_files(paths);
+        assert!(!Selections::default().take_files(paths));
+        assert!(!selected.permits_dir(&path));
+        assert!(!selected.take_files(&[path.clone(), another.clone()]));
+        assert!(selected.take_files(paths));
+        assert!(!selected.take_files(paths));
+        selected.choose_dir(path.clone());
+        assert!(selected.permits_dir(&path));
+        assert!(!selected.permits_dir(&another));
+        selected
+            .files
+            .insert(path.clone(), std::time::Instant::now());
+        assert!(!selected.take_files(paths));
     }
 }

@@ -74,9 +74,13 @@ export async function start(doc = globalThis.document) {
     }
   }
   retryState?.addEventListener("click", connectState);
+  let ready;
+  const firstState = new Promise(resolve => { ready = resolve; });
   const ctx = {
+    os: localOs(doc.defaultView?.navigator) ?? localOs(),
+    firstState,
     ipc: { ...ipc, invoke(cmd, args) {
-      if (!currentKnown && (["files_send", "transfer_drag", "clipboard_send", "broadcast_start", "transfer_resolve"].includes(cmd)
+      if (!currentKnown && (["app_update_install", "files_send", "transfer_drag", "clipboard_send", "broadcast_start", "transfer_resolve"].includes(cmd)
         || (cmd === "focus_set" && args?.target?.type !== "local")
         || (cmd === "transfer_answer" && args?.accept))) {
         return Promise.reject(new Error("Current device state is unavailable. Retry the connection before sharing."));
@@ -252,6 +256,7 @@ export async function start(doc = globalThis.document) {
 
   const push = (s) => {
     currentKnown = !!s;
+    if (currentKnown) ready();
     requests.reconcile(s);
     if (recovery) recovery.hidden = currentKnown;
     if (listenNotice && s?.me && s.settings && !listenerMismatch(s)) {

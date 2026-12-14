@@ -88,7 +88,7 @@ fn hex(b: u8) -> Option<u8> {
 }
 
 /// `%XX` -> byte; urutan rusak (`%zz`, `%` di ujung) dibiarkan apa adanya.
-fn percent_decode(s: &[u8]) -> Vec<u8> {
+fn percent_decode(s: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len());
     let mut i = 0;
     while i < s.len() {
@@ -101,11 +101,12 @@ fn percent_decode(s: &[u8]) -> Vec<u8> {
                 i += 3;
                 continue;
             }
+            return None;
         }
         out.push(s[i]);
         i += 1;
     }
-    out
+    Some(out)
 }
 
 /// Satu URI -> path lokal. Hanya `file:` dengan host kosong/`localhost`; selain itu `None`.
@@ -126,7 +127,13 @@ fn uri_to_path(uri: &[u8]) -> Option<PathBuf> {
     } else {
         return None;
     };
-    let decoded = percent_decode(path);
+    if path.contains(&b'?') || path.contains(&b'#') {
+        return None;
+    }
+    let decoded = percent_decode(path)?;
+    if decoded.contains(&0) {
+        return None;
+    }
     if decoded.first() != Some(&b'/') {
         return None;
     }
@@ -409,7 +416,8 @@ mod sys {
                 .map_err(io_err)?;
             self.conn.flush().map_err(io_err)?;
             let win = self.win;
-            let ev = self.wait_event(Instant::now() + CONVERT_TIMEOUT, |e| {
+            let deadline = Instant::now() + CONVERT_TIMEOUT;
+            let ev = self.wait_event(deadline, |e| {
                 matches!(e, Event::SelectionNotify(n) if n.requestor == win && n.target == target)
             })?;
             let Event::SelectionNotify(n) = ev else {
@@ -423,7 +431,7 @@ mod sys {
                 data.clear();
                 let prop = self.a.prop;
                 loop {
-                    self.wait_event(Instant::now() + CONVERT_TIMEOUT, |e| {
+                    self.wait_event(deadline, |e| {
                         matches!(e, Event::PropertyNotify(p)
                             if p.window == win && p.atom == prop && p.state == Property::NEW_VALUE)
                     })?;
@@ -557,6 +565,7 @@ mod sys {
     }
 
     struct Incr {
+        deadline: Instant,
         data: Arc<Vec<u8>>,
         off: usize,
         target: Atom,
@@ -598,6 +607,7 @@ mod sys {
                 return self.notify(&req, NONE);
             };
             let c = &*self.conn;
+            incr.retain(|_, t| t.deadline > Instant::now());
             let ok = if req.target == a.targets {
                 let t = offer.targets(a, marker);
                 c.change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &t)
@@ -616,11 +626,9 @@ mod sys {
                 .data_for(a, req.target)
                 .filter(|_| req.target != a.marker || marker)
             {
-                if data.len() > self.chunk {
-                    // ponytail: tanpa tenggat. Bila peminta sudah hancur sebelum permintaan
-                    // StructureNotify ini diproses server, DestroyNotify tak pernah datang dan
-                    // entri `incr` (beserta `Arc` isinya) tertahan selama `System` hidup. Jarang;
-                    // tambah tenggat di `incr_step`/request berikutnya bila terlihat nyata.
+                if data.len() > self.chunk && incr.len() >= 16 {
+                    false
+                } else if data.len() > self.chunk {
                     let _ = c.change_window_attributes(
                         req.requestor,
                         &xproto::ChangeWindowAttributesAux::new()
@@ -639,6 +647,7 @@ mod sys {
                         incr.insert(
                             (req.requestor, prop),
                             Incr {
+                                deadline: Instant::now() + CONVERT_TIMEOUT,
                                 data,
                                 off: 0,
                                 target: req.target,
@@ -662,6 +671,7 @@ mod sys {
             incr: &mut HashMap<(Window, Atom), Incr>,
         ) {
             let key = (p.window, p.atom);
+            incr.retain(|_, t| t.deadline > Instant::now());
             let Some(t) = incr.get_mut(&key) else { return };
             let end = (t.off + self.chunk).min(t.data.len());
             let _ = self.conn.change_property8(
@@ -1390,10 +1400,16 @@ mod tests {
     }
 
     #[test]
-    fn percent_decode_lenient_on_broken_sequences() {
-        assert_eq!(parse_uri_list(b"file:///a%zzb"), vec![p("/a%zzb")]);
-        assert_eq!(parse_uri_list(b"file:///a%"), vec![p("/a%")]);
-        assert_eq!(parse_uri_list(b"file:///a%4"), vec![p("/a%4")]);
+    fn percent_decode_rejects_broken_sequences() {
+        for bad in [
+            "file:///a%zzb",
+            "file:///a%",
+            "file:///a%4",
+            "file:///a%00b",
+            "file:///a?b",
+        ] {
+            assert!(parse_uri_list(bad.as_bytes()).is_empty());
+        }
         assert_eq!(parse_uri_list(b"file:///a%41%62"), vec![p("/aAb")]);
         assert_eq!(parse_uri_list(b"file:///%25"), vec![p("/%")]);
     }

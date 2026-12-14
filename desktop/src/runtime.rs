@@ -276,6 +276,7 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
         emit,
         profile_dir,
         sharing,
+        selections: Default::default(),
         startup_notices: Default::default(),
     };
     // Salinan untuk thread jembatan (semua bidang berbagi state yang sama).
@@ -286,6 +287,7 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
         emit: rt.emit.clone(),
         profile_dir: rt.profile_dir.clone(),
         sharing,
+        selections: Default::default(),
         startup_notices: Default::default(),
     };
     Ok((
@@ -527,12 +529,12 @@ pub fn start<R: tauri::Runtime>(
         path.download_dir().ok().as_deref(),
         &path.app_cache_dir().map_err(|e| e.to_string())?,
     );
-    std::fs::create_dir_all(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
+    crate::profile::private_directory(&dirs.cache).map_err(|e| format!("cache: {:?}", e.kind()))?;
     let store = FileStore::new(&dirs.config).map_err(|e| format!("Storage: {:?}", e.kind()))?;
+    let identity = crate::store::keyring_identity(&profile.keyring_account(), &store)?;
     let (receive, receive_notice) = receive_from_store(&store, &dirs.receive);
     let saved_settings = store.load().ok().and_then(|p| p.settings);
     let dirs = ProfileDirs { receive, ..dirs };
-    let identity = crate::store::keyring_identity(&profile.keyring_account())?;
     let mut cfg = engine_config(profile, &host_name(), &dirs);
     cfg.desktop = Some(desktop_backend(saved_settings.as_ref()));
     #[cfg(feature = "ble")]
@@ -792,6 +794,7 @@ mod tests {
             emit: Arc::new(move |name, _| rec.lock().unwrap().push(name.to_string())),
             profile_dir: Default::default(),
             sharing: false,
+            selections: Default::default(),
             startup_notices: Default::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();

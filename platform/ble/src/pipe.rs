@@ -6,9 +6,8 @@
 //!   `take_outgoing` mengambil pesan yang harus ditulis ke radio.
 //!
 //! Aturan:
-//! - Antrean MASUK dibatasi BYTE (`tetituts::ble_link::max_inbound_wire_bytes`), bukan jumlah
-//!   pesan: lawan jujur yang mematuhi kredit `ble_link` bisa sah mengirim jauh lebih dari
-//!   `depth` pesan kecil sebelum aplikasi memompa. `deliver` gagal hanya bila byte melebihi batas.
+//! - Antrean MASUK dibatasi jumlah pesan dan BYTE (`tetituts::ble_link::max_inbound_wire_bytes`): lawan jujur yang mematuhi kredit `ble_link` bisa sah mengirim jauh lebih dari
+//!   `depth` pesan kecil sebelum aplikasi memompa. `deliver` menolak pesan kosong dan antrean yang penuh.
 //! - `try_send`: `InvalidInput` bila pesan > mtu, `WouldBlock` bila antrean keluar penuh
 //!   (`depth` pesan), `ConnectionReset` bila pipa sudah ditutup.
 //! - `try_recv`: menguras pesan masuk yang tersisa dulu; setelah itu pipa tertutup memberi
@@ -171,8 +170,12 @@ impl PipeDriver {
     pub(crate) fn deliver(&self, msg: Vec<u8>) -> bool {
         let waker = {
             let mut s = self.shared.lock();
+            // One DATA packet per byte of credit, plus control packets.
+            let max_messages = (s.inbound_limit / 10).saturating_add(64);
             if s.closed
                 || s.end_dropped
+                || msg.is_empty()
+                || s.incoming.len() >= max_messages
                 || s.incoming_bytes.saturating_add(msg.len()) > s.inbound_limit
             {
                 return false;
@@ -435,6 +438,18 @@ mod tests {
         assert!(!drv.deliver(vec![0; 11]), "melebihi sisa");
         assert!(drv.deliver(vec![0; 10]));
         assert!(!drv.deliver(vec![0; 1]));
+    }
+
+    #[test]
+    fn empty_and_excess_messages_do_not_grow_the_queue() {
+        let (mut end, drv) = pipe_with_limit(20, 2, 1000);
+        assert!(!drv.deliver(vec![]));
+        for _ in 0..164 {
+            assert!(drv.deliver(vec![1]));
+        }
+        assert!(!drv.deliver(vec![1]));
+        assert!(end.try_recv().unwrap().is_some());
+        assert!(drv.deliver(vec![1]));
     }
 
     #[test]

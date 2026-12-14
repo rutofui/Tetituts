@@ -31,14 +31,25 @@ fn dial_error_box(e: BoxErr) -> DialError {
     }
 }
 
-fn resolve(target: &RouteTarget) -> io::Result<Vec<SocketAddr>> {
+fn resolve(target: &RouteTarget, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
     match target {
         RouteTarget::Ip(addr) => Ok(vec![*addr]),
         RouteTarget::Host { host, port } => {
-            let addrs: Vec<SocketAddr> = (host.as_str(), *port)
-                .to_socket_addrs()?
-                .take(MAX_ADDRS_PER_TARGET)
-                .collect();
+            static LOOKUPS: std::sync::LazyLock<Slots> = std::sync::LazyLock::new(|| Slots::new(8));
+            let permit = LOOKUPS.try_acquire().ok_or(io::ErrorKind::WouldBlock)?;
+            let query = (host.clone(), *port);
+            let (tx, rx) = mpsc::sync_channel(1);
+            spawn_named("tetituts-resolve", move || {
+                let _permit = permit;
+                let _ = tx.send(
+                    query
+                        .to_socket_addrs()
+                        .map(|it| it.take(MAX_ADDRS_PER_TARGET).collect::<Vec<_>>()),
+                );
+            })?;
+            let addrs = rx
+                .recv_timeout(timeout)
+                .map_err(|_| io::ErrorKind::TimedOut)??;
             if addrs.is_empty() {
                 return Err(io::ErrorKind::AddrNotAvailable.into());
             }
@@ -55,7 +66,12 @@ fn resolve(target: &RouteTarget) -> io::Result<Vec<SocketAddr>> {
 /// ponytail: `TCP_NOTSENT_LOWAT` tidak dipasang (keputusan D2/K30-29); angka akhir GF-PERF.
 fn tcp_connect(target: &RouteTarget, timeout: Duration) -> io::Result<(TcpStream, SocketAddr)> {
     let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
-    for addr in resolve(target)? {
+    let deadline = Instant::now() + timeout;
+    for addr in resolve(target, timeout)? {
+        let timeout = deadline.saturating_duration_since(Instant::now());
+        if timeout.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
         // Tes saja: alamat tailnet 100.x tidak dapat diikat di loopback; dialihkan ke
         // pendengar lokal (verifikasi sertifikat tetap berjalan seperti biasa).
         #[cfg(test)]
@@ -229,7 +245,11 @@ impl Net {
         let cx = self.dial_cx();
         spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
+            let ip_budget = Instant::now() + cx.timeout.saturating_mul(4);
             for (target, _source) in order {
+                if !matches!(target, RouteTarget::Ble(_)) && Instant::now() >= ip_budget {
+                    continue;
+                }
                 match cx.control(peer, &target) {
                     Ok((conn, first, remote)) => {
                         cx.ev.net(NetEvent::Dialed {

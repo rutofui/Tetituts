@@ -310,20 +310,45 @@ struct Identity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
+    #[cfg(windows)]
+    file_id: (u32, u32, u32),
 }
 
 impl Identity {
-    fn of(md: &fs::Metadata) -> Self {
+    fn of(md: &fs::Metadata, _file: &File) -> io::Result<Self> {
+        #[cfg(windows)]
+        let file_id = {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+                FILE_ATTRIBUTE_REPARSE_POINT,
+            };
+            let mut info = BY_HANDLE_FILE_INFORMATION::default();
+            // SAFETY: the borrowed file owns the handle and info is writable.
+            if unsafe { GetFileInformationByHandle(_file.as_raw_handle(), &mut info) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(invalid_input("Cannot send a reparse point".into()));
+            }
+            (
+                info.dwVolumeSerialNumber,
+                info.nFileIndexHigh,
+                info.nFileIndexLow,
+            )
+        };
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        Identity {
+        Ok(Identity {
+            #[cfg(windows)]
+            file_id,
             size: md.len(),
             mtime: md.modified().ok(),
             #[cfg(unix)]
             dev: md.dev(),
             #[cfg(unix)]
             ino: md.ino(),
-        }
+        })
     }
 }
 
@@ -400,6 +425,11 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
         let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
         options.custom_flags(flags.bits() as i32);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
     options.open(path)
 }
 
@@ -424,7 +454,7 @@ fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
         Err(e) => return Err(e),
     };
     let md = file.metadata()?;
-    if !md.is_file() || &Identity::of(&md) != expected {
+    if !md.is_file() || &Identity::of(&md, &file)? != expected {
         return Err(source_changed(path));
     }
     Ok(file)
@@ -493,14 +523,16 @@ impl Walker<'_> {
         (self.check)(u32::from(depth == 1), 0)?;
         let ft = md.file_type();
         if ft.is_file() {
-            self.push(
-                &rel,
-                depth,
-                EntryKind::File,
-                md.len(),
-                abs,
-                Some(Identity::of(&md)),
-            )
+            let file = open_nofollow(&abs)?;
+            let opened = file.metadata()?;
+            if !opened.is_file()
+                || opened.len() != md.len()
+                || opened.modified().ok() != md.modified().ok()
+            {
+                return Err(source_changed(&abs));
+            }
+            let identity = Identity::of(&opened, &file)?;
+            self.push(&rel, depth, EntryKind::File, md.len(), abs, Some(identity))
         } else if ft.is_dir() {
             self.push(&rel, depth, EntryKind::Directory, 0, abs.clone(), None)?;
             let mut names = Vec::new();
@@ -510,6 +542,12 @@ impl Walker<'_> {
                 let Some(child) = children.next() else { break };
                 let child = child?;
                 (self.check)(1, 0)?;
+                if names.len() >= MAX_ENTRIES {
+                    return Err(invalid_input(format!(
+                        "Too many entries in {} (limit: {MAX_ENTRIES})",
+                        abs.display()
+                    )));
+                }
                 names.push(child.file_name());
             }
             names.sort_by_cached_key(|n| os_bytes(n));
@@ -532,6 +570,9 @@ impl Walker<'_> {
             Ok(())
         } else {
             // Tautan simbolis dan berkas khusus (fifo, soket, perangkat).
+            if self.skipped.len() >= MAX_ENTRIES {
+                return Err(invalid_input("Too many skipped files".into()));
+            }
             self.skipped.push(abs);
             Ok(())
         }
@@ -653,7 +694,7 @@ fn hash_source(
     let mut file = open_checked(&item.path, expected)?;
     let digest = hash_blocks(&mut file, expected.size, &item.path, buffer, check)?;
     check(0, 0)?;
-    if &Identity::of(&file.metadata()?) != expected {
+    if &Identity::of(&file.metadata()?, &file)? != expected {
         return Err(source_changed(&item.path));
     }
     Ok(digest)

@@ -47,7 +47,7 @@ fn pace_sleep(wait: Duration, flags: &JobFlags) -> io::Result<()> {
 }
 
 /// Byte berkas yang sudah dilewati menurut `resume` (`None` = semuanya).
-fn bytes_before(m: &ValidatedManifest, resume: Option<(u32, u64)>) -> u64 {
+pub(super) fn bytes_before(m: &ValidatedManifest, resume: Option<(u32, u64)>) -> u64 {
     let Some((idx, off)) = resume else {
         return m.total_file_bytes();
     };
@@ -59,56 +59,6 @@ fn bytes_before(m: &ValidatedManifest, resume: Option<(u32, u64)>) -> u64 {
         .map(|e| e.size)
         .sum();
     before + off
-}
-
-/// Penghitung kemajuan terima: mengikuti pemotongan chunk pengirim persis
-/// (`PAYLOAD_LIMIT`, urutan manifest), satu langkah per frame.
-pub(super) struct Cursor {
-    sizes: Vec<(u64, bool)>,
-    idx: usize,
-    off: u64,
-    done: u64,
-    stepped: u64,
-}
-
-impl Cursor {
-    pub(super) fn new(m: &ValidatedManifest, start: Option<(u32, u64)>) -> Self {
-        let sizes: Vec<(u64, bool)> = m
-            .entries()
-            .iter()
-            .map(|e| (e.size, e.kind == EntryKind::File && e.size > 0))
-            .collect();
-        let (idx, off) = match start {
-            Some((i, o)) => (i as usize, o),
-            None => (sizes.len(), 0),
-        };
-        Cursor {
-            done: bytes_before(m, start),
-            sizes,
-            idx,
-            off,
-            stepped: 0,
-        }
-    }
-
-    pub(super) fn step_to(&mut self, frames: u64) -> u64 {
-        while self.stepped < frames {
-            self.stepped += 1;
-            let Some(&(size, _)) = self.sizes.get(self.idx) else {
-                break;
-            };
-            let n = (size - self.off).min(transfer_channel::PAYLOAD_LIMIT as u64);
-            self.done += n;
-            self.off += n;
-            if self.off >= size {
-                self.off = 0;
-                self.idx = (self.idx + 1..self.sizes.len())
-                    .find(|&i| self.sizes[i].1)
-                    .unwrap_or(self.sizes.len());
-            }
-        }
-        self.done
-    }
 }
 
 impl XferPart {
@@ -304,22 +254,15 @@ impl XferPart {
         let gen = binding.generation();
         let (flags, attempt) = (start.flags.clone(), start.attempt);
         let pos = transfer_channel::resume_to_wire(receiver.position());
-        let cursor = run.manifest.as_ref().map(|m| Cursor::new(m, pos));
-        let mut auth = authorizer(vec![binding], flags);
+        let mut done = run.manifest.as_ref().map_or(0, |m| bytes_before(m, pos));
+        let auth = authorizer(vec![binding], flags);
         cx.spawn(
             "xfer-receive",
             Box::new(move |tx| {
                 let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
-                let (mut calls, mut cursor) = (0u64, cursor);
-                let res = transfer_channel::receive(conn, &mut receiver, || {
-                    // `receive` memanggil authorize dua kali per frame (sebelum baca dan
-                    // sesudah baca): setengahnya = frame yang sudah tiba.
-                    calls += 1;
-                    if let Some(c) = cursor.as_mut() {
-                        let done = c.step_to(calls / 2);
-                        report.at(done);
-                    }
-                    auth()
+                let res = transfer_channel::receive_with_progress(conn, &mut receiver, auth, |n| {
+                    done += n;
+                    report.at(done);
                 });
                 tx.send(Box::new(Job::Received {
                     offer,

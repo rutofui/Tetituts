@@ -45,7 +45,7 @@ class Gates(unittest.TestCase):
                "GITHUB_RUN_ID":"2","GITHUB_TRIGGERING_ACTOR":"owner","GITHUB_RUN_ATTEMPT":"1", "GITHUB_REPOSITORY":gate.REPO}
         with patch.dict(os.environ, env):
             for permission, reviewer, success in (("admin","peer",True), ("write","peer",False), ("admin","owner",False)):
-                responses = [{"permission":permission}, {"protection_rules":[{"type":"required_reviewers",
+                responses = [{"permission":permission}, {"deployment_branch_policy":{"protected_branches":True}, "protection_rules":[{"type":"required_reviewers",
                               "prevent_self_review": True}]}, [{"state":"approved", "user":{"login":reviewer},
                               "environments":[{"name":"desktop-production"}]}]]
                 with patch.object(gate, "api", side_effect=responses):
@@ -53,13 +53,30 @@ class Gates(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError): gate.approval()
 
+    def test_environment_cannot_accept_unrestricted_branches_or_tags(self):
+        context = {"GITHUB_REF":"refs/heads/main", "GITHUB_REF_PROTECTED":"true", "GITHUB_ACTOR":"owner",
+                   "GITHUB_RUN_ID":"2","GITHUB_TRIGGERING_ACTOR":"owner","GITHUB_RUN_ATTEMPT":"1", "GITHUB_REPOSITORY":gate.REPO}
+        with patch.dict(os.environ, context):
+            for policy in (None, {"custom_branch_policies": True}):
+                responses = [{"permission":"admin"}, {"deployment_branch_policy":policy},
+                             {"total_count":1, "branch_policies":[{"type":"tag", "name":"main"}]}]
+                with patch.object(gate, "api", side_effect=responses), self.assertRaises(ValueError):
+                    gate.approval()
+
+    def test_reviewed_key_is_required(self):
+        with patch.dict(os.environ, {"PUBLIC_KEY":"dGVzdA==", "REVIEWED_UPDATER_SHA256":"0"*64}):
+            with self.assertRaises(ValueError):
+                gate.check_updater_pin()
+            os.environ["REVIEWED_UPDATER_SHA256"] = gate.hashlib.sha256(b"test").hexdigest()
+            gate.check_updater_pin()
+
     def test_native_asset_draft_manifest_and_qa(self):
         for delivery in ("manual", "updater"):
             with self.subTest(delivery=delivery):
                 self.check_candidate(delivery)
 
     def check_candidate(self, delivery):
-        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"SHA":SHA, "VERSION":VERSION, "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"1","VERIFIED_PUBLISHER":"test-publisher","VERIFIED_EXE_SHA256":"a"*64,"PUBLIC_KEY":"dGVzdA=="}):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"SHA":SHA, "VERSION":VERSION, "GITHUB_RUN_ID":"12","GITHUB_RUN_ATTEMPT":"1","UNSIGNED_SHA256":"c"*64,"VERIFIED_PUBLISHER":"test-publisher","VERIFIED_EXE_SHA256":"a"*64,"PUBLIC_KEY":"dGVzdA=="}):
             directory = Path(tmp)
             originals = directory / "original"
             names = ["Tetituts.dmg","Tetituts.app.tar.gz","Tetituts-setup.exe"]

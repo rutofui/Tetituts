@@ -192,7 +192,7 @@ pub(super) struct Ctl {
     capture: Option<Box<dyn CaptureControl>>,
     /// Pengguna menyalakan sumber (tetap benar setelah `Stopped`, untuk `RestartSource`).
     want_source: bool,
-    starting: bool,
+    pub(super) starting: bool,
     source_gen: u64,
     captured_pending: Arc<AtomicUsize>,
     bridge_stop: Option<Arc<AtomicBool>>,
@@ -288,6 +288,7 @@ impl Ctl {
     pub(super) fn on_in(&mut self, m: CtlIn, now: Instant) -> bool {
         let mut q = VecDeque::new();
         match m {
+            CtlIn::Network => unreachable!("handled by worker"),
             CtlIn::Cmd(CtlCmd::Shutdown) => {
                 self.shutdown(now);
                 return false;
@@ -504,6 +505,12 @@ impl Ctl {
             }
             CtlCmd::SetShared(on) => self.set_shared(on, now, q),
             CtlCmd::SharedOnly(on) => q.push_back(RouterIn::SharedOnly(on)),
+            CtlCmd::TakeOver => {
+                // Ordered after all previously queued SharedGrant commands.
+                let _ = self.tgt.send(TgtIn::Cmd(TgtCmd::End {
+                    why: EndReason::Takeover,
+                }));
+            }
             CtlCmd::SetLocked(locked) => {
                 self.locked = locked;
                 if locked {
@@ -1704,7 +1711,7 @@ impl Ctl {
     }
 }
 
-pub(super) fn ctl_main(mut c: Ctl, rx: Receiver<CtlIn>) {
+pub(super) fn ctl_main(mut c: Ctl, rx: Receiver<CtlIn>, network: Arc<RemoteQueue<CtlIn>>) {
     loop {
         let now = Instant::now();
         let got = match c.next_deadline() {
@@ -1717,6 +1724,11 @@ pub(super) fn ctl_main(mut c: Ctl, rx: Receiver<CtlIn>) {
         };
         match got {
             Ok(m) => {
+                let m = if matches!(m, CtlIn::Network) {
+                    network.pop()
+                } else {
+                    m
+                };
                 if !c.on_in(m, Instant::now()) {
                     return;
                 }

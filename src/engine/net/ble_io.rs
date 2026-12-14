@@ -112,7 +112,7 @@ pub(super) fn ble_control_io(
 
 pub(super) fn admit_ble(pipe: Box<dyn MessagePipe>, ble: &Arc<BleShared>, cx: &Arc<ListenCx>) {
     // Semua lawan BLE berbagi satu kunci laju: tidak ada alamat per lawan.
-    if !lock(&cx.limiter).allow(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Instant::now()) {
+    if !lock(&ble.limiter).allow(IpAddr::V4(Ipv4Addr::UNSPECIFIED), Instant::now()) {
         return;
     }
     let Some(slot) = ble.slots.try_acquire() else {

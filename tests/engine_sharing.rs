@@ -308,7 +308,15 @@ fn send(from: &TestPeer, to: DeviceId, paths: &[PathBuf]) -> OfferId {
 }
 
 fn answer(p: &TestPeer, offer: OfferId, accept: bool) {
-    p.call_ok(Cmd::AnswerTransfer { offer, accept });
+    let token = wait_transfer(p, offer, "waiting for review", |v| v.review.is_some())
+        .review
+        .unwrap()
+        .token;
+    p.call_ok(Cmd::AnswerTransfer {
+        offer,
+        accept,
+        token,
+    });
 }
 
 /// Tunggu transfer `offer` di `p` memenuhi `pred`; kembalikan tampilannya.

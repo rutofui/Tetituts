@@ -408,7 +408,9 @@ impl TransferMgr {
             return;
         };
         x.phase = Phase::Preparing;
-        x.deadline = x.clipboard_deadline(now);
+        x.deadline = x
+            .clipboard_deadline(now)
+            .or(Some(now + super::ANSWER_TIMEOUT));
         out.push(Effect::StartReceive {
             offer,
             peer: x.peer,

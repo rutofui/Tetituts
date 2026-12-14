@@ -674,7 +674,10 @@ impl RxChar {
                 .clone()
                 .filter(|d| !d.is_closed())
                 .ok_or_else(|| fdo::Error::Failed("TX subscription required".into()))?;
-            if let Some(value) = options.get("device") {
+            {
+                let value = options
+                    .get("device")
+                    .ok_or_else(|| fdo::Error::AccessDenied("Central identity required".into()))?;
                 let path = <&ObjectPath<'_>>::try_from(&**value)
                     .map_err(|_| fdo::Error::InvalidArgs("Invalid central path".into()))?;
                 if st.device.as_deref().is_some_and(|id| id != path.as_str()) {
@@ -998,6 +1001,7 @@ mod tests {
                 ("mtu".into(), ov(188u16)),
             ])
         };
+        assert!(rx.write_value(vec![8], HashMap::new()).is_err());
         rx.write_value(vec![7], options(a)).unwrap();
         assert_eq!(end.mtu(), 185);
         assert!(rx.write_value(vec![8], options(b)).is_err());

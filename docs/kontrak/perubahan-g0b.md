@@ -342,3 +342,11 @@ The desktop snapshot adds an optional `via` object on a roster entry. Its `contr
 The desktop IPC snapshot can include `backends.unsupported_return_keys` and `backends.named_profile`. The active capture session determines the key restrictions. Startup falls back to the default return shortcut and queues a notice when a saved shortcut is unsupported. A save containing an unsupported chord fails validation.
 
 The OS login entry belongs to the default profile. Named desktop profiles ignore legacy autostart values, reject enabling autostart and leave the OS login entry alone. Failed syncs can retry on later state updates following a 30-second delay or when the requested value changes.
+
+## Desktop control and transfer confirmations
+
+- A snapshot can include `session_blocked` and `shared_controllers`. An omitted value means false or an empty list. Each controller is a `PeerName`. The tray and session bar also account for the existing `controlled_by` field. Taking back control ends all incoming leases.
+- A receiving transfer awaiting a manual answer includes `review`. Its `entries` array contains relative paths and byte counts. The opaque `token` identifies that local offer instance. Send it back with `offer` and `accept` in `transfer_answer`. A stale reply has no effect. Wait for the engine to confirm the transition. This changes the desktop command contract and leaves the peer wire format unchanged.
+- The native picker and main-window drop handler record selections in the active runtime. The send command consumes the selected paths as one set. Unselected paths and expired grants fail before dispatch. The destination picker uses a separate grant. Settings can retain the current directory.
+- A peer needs the local control grant to apply a layout. A bidirectional setup needs both grants. Restoring the original layout after a late edit still uses the original revision and detected monitor set. Replacing a newly arrived revision requires a second review.
+- `app_update_info` includes the normalized profile name. The unnamed profile uses `default`. Each profile has its own launch-update preference.

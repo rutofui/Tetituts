@@ -23,6 +23,23 @@ fn ok_ctx() -> GrantCtx {
 }
 
 #[test]
+fn network_queue_bounds_each_peer_and_yields_to_local_commands() {
+    let (tx, rx) = mpsc::channel();
+    let q = RemoteQueue::new(tx.clone(), || 0usize);
+    for n in 0..256 {
+        assert!(q.push([1; 32], n));
+    }
+    assert!(!q.push([1; 32], 256));
+    assert!(q.push([2; 32], 257));
+    tx.send(42).unwrap();
+    assert_eq!(rx.recv().unwrap(), 0);
+    assert_eq!(q.pop(), 0);
+    assert_eq!(rx.recv().unwrap(), 42);
+    assert_eq!(rx.recv().unwrap(), 0);
+    assert_eq!(q.pop(), 1);
+}
+
+#[test]
 fn grant_policy_order_and_reasons() {
     assert_eq!(grant_policy(&ok_ctx()), Ok(()));
     let mut c = ok_ctx();
@@ -49,6 +66,8 @@ fn grant_policy_order_and_reasons() {
     c.shared = true;
     c.controlling_others = true;
     c.takeover_pause = true;
+    assert_eq!(grant_policy(&c), Err(DenyReason::TakenOver));
+    c.takeover_pause = false;
     assert_eq!(grant_policy(&c), Ok(()));
     c.purpose = LeasePurpose::Focus;
     assert_eq!(grant_policy(&c), Ok(()));
@@ -456,23 +475,42 @@ impl Rig {
         }
     }
 
-    /// Alirkan semua frame/pesan sampai senyap (mux nyata, jadi menunggu
-    /// KEADAAN: tiga putaran berturut tanpa kemajuan).
+    /// Ping is a FIFO barrier on the same high-priority lane as lease frames.
+    /// Do not infer completion of a network round from a quiet wall clock.
     fn pump(&mut self) {
         let mut idle = 0;
-        while idle < 3 {
+        while idle < 2 {
             let now = self.clock.now();
             let mut progress = false;
             self.ctl.tick(now);
             for n in &mut self.nodes {
                 n.tgt.tick(now);
             }
+            if self.ctl.starting {
+                let m = self
+                    .rx
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("source acknowledgement");
+                self.ctl.on_in(m, now);
+                progress = true;
+            }
             while let Ok(m) = self.rx.recv_timeout(ms(3)) {
                 self.ctl.on_in(m, now);
                 progress = true;
             }
             for n in &mut self.nodes {
-                while let Ok(inb) = n.crx.recv_timeout(ms(3)) {
+                let marker = Message::Ping { n: 0x1234 };
+                n._tmux
+                    .send_msg(marker.clone())
+                    .expect("send control barrier");
+                loop {
+                    let inb = n
+                        .crx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("receive control barrier");
+                    if matches!(inb, Inbound::Msg(Message::Ping { n: 0x1234 })) {
+                        break;
+                    }
                     progress = true;
                     if n.mute {
                         // Tujuan bisu: tidak ada jawaban yang sampai ke pengendali.
@@ -496,7 +534,15 @@ impl Rig {
                         now,
                     );
                 }
-                while let Ok(inb) = n.trx.recv_timeout(ms(3)) {
+                n.cmux.send_msg(marker).expect("send target barrier");
+                loop {
+                    let inb = n
+                        .trx
+                        .recv_timeout(Duration::from_secs(10))
+                        .expect("receive target barrier");
+                    if matches!(inb, Inbound::Msg(Message::Ping { n: 0x1234 })) {
+                        break;
+                    }
                     progress = true;
                     if n.mute {
                         continue;
@@ -2426,19 +2472,26 @@ fn follow_retries_quietly_after_a_transient_suppress_failure() {
 }
 
 #[test]
-fn shared_slots_are_concurrent_and_end_with_the_right_reasons() {
+fn takeover_ends_all_shared_slots_and_releases_keys() {
     let mut m = Mesh::settled(3);
-    let key5 = Btn::Key(5);
     m.input(B, KEY);
-    m.input(C, Input::Down(key5));
-    assert_eq!(m.at(HOST).sink.inputs(), [KEY, Input::Down(key5)]);
-    // `Takeover` adalah aksi atas lease klasik: lease bersama bertahan.
     m.tgt_cmd(
         HOST,
         TgtCmd::End {
             why: EndReason::Takeover,
         },
     );
+    assert!(lock(&m.at(HOST).tgt).shared.is_empty());
+    assert_eq!(m.at(HOST).sink.inputs().last(), Some(&KEY_UP));
+}
+
+#[test]
+fn shared_slots_are_concurrent_and_end_with_the_right_reasons() {
+    let mut m = Mesh::settled(3);
+    let key5 = Btn::Key(5);
+    m.input(B, KEY);
+    m.input(C, Input::Down(key5));
+    assert_eq!(m.at(HOST).sink.inputs(), [KEY, Input::Down(key5)]);
     assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 2);
     // Izin B dicabut: hanya slot B berakhir, tutsnya dilepas; C tetap jalan.
     m.tgt_cmd(
@@ -2962,7 +3015,7 @@ fn a_classically_controlled_host_refuses_to_stop_being_holder() {
     // Lease klasik berakhir: berhenti menjadi pemegang berjalan lagi.
     let why = EndReason::Takeover;
     m.tgt_cmd(HOST, TgtCmd::End { why });
-    assert_eq!(lock(&m.at(HOST).tgt).shared.len(), 1);
+    assert!(lock(&m.at(HOST).tgt).shared.is_empty());
     assert_eq!(end_shared(&mut m), Ok(true));
     assert!(lock(&m.at(HOST).tgt).shared.is_empty());
 }

@@ -15,8 +15,11 @@ highest=$(jq -r '.[][] | select(.draft == false and .prerelease == false) | .tag
   select(test("^v[0-9]+\\.[0-9]+\\.[0-9]+$")) | .[1:]' <<<"$releases" | sort -V | tail -1)
 latest=false
 if [[ "$(printf '%s\n' "$highest" "$VERSION" | sort -V | tail -1)" == "$VERSION" ]]; then latest=true; fi
-gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false -f "make_latest=$latest" |
-  jq -e --arg sha "$SHA" '.draft == false and .target_commitish == $sha'
+published=$(gh api --method PATCH "repos/$GH_REPO/releases/$RELEASE_ID" -F draft=false -f "make_latest=$latest")
+jq -e --argjson prior "$draft" '
+  def inventory: [.assets[] | {id, name, state, digest}] | sort_by(.id);
+  .draft == false and .id == $prior.id and .tag_name == $prior.tag_name and
+  .target_commitish == $prior.target_commitish and inventory == ($prior | inventory)' <<<"$published"
 # Anonymous client probes the actual public channel after the transition.
 probe=$(mktemp -d)
 trap 'rm -rf "$probe"' EXIT
@@ -25,7 +28,7 @@ while IFS=$'\t' read -r name url; do
   expected=$(jq -r --arg file "$name" '.files[$file]' promotion.json)
   test "$(sha256sum "$probe/file" | cut -d ' ' -f 1)" = "$expected"
   if [[ "$name" == latest.json ]]; then cp "$probe/file" "$probe/manifest"; fi
-done < <(jq -r '.assets[] | [.name,.browser_download_url] | @tsv' <<<"$draft")
+done < <(jq -r '.assets[] | [.name,.browser_download_url] | @tsv' <<<"$published")
 if [[ "$latest" == true ]]; then
   channel="https://github.com/$GH_REPO/releases/latest/download/latest.json"
   matched=false
@@ -44,7 +47,7 @@ if [[ "$latest" == true ]]; then
 fi
 updater_assets=$(jq -er --slurpfile manifest "$probe/manifest" '
   [$manifest[0].platforms[].url] as $urls | .assets[] |
-  select(.url as $url | $urls | index($url)) | [.url,.name] | @tsv' <<<"$draft")
+  select(.url as $url | $urls | index($url)) | [.url,.name] | @tsv' <<<"$published")
 while IFS=$'\t' read -r url name; do
   curl --proto '=https' --proto-redir '=https' --fail --location --silent --show-error -H 'Accept: application/octet-stream' --output "$probe/update" "$url"
   test "$(sha256sum "$probe/update" | cut -d ' ' -f 1)" = "$(jq -r --arg name "$name" '.files[$name]' promotion.json)"

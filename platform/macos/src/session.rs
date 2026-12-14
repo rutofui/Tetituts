@@ -107,6 +107,7 @@ struct Ivars {
     tx: Sender<SessionEvent>,
     tracker: Mutex<Tracker>,
     dead: AtomicBool,
+    detached: AtomicBool,
 }
 
 define_class!(
@@ -144,6 +145,7 @@ impl SessionObserver {
             tx,
             tracker: Mutex::new(Tracker::default()),
             dead: AtomicBool::new(false),
+            detached: AtomicBool::new(false),
         });
         // SAFETY: `init` milik NSObject; objek sudah dialokasikan dengan ivars.
         unsafe { objc2::msg_send![super(this), init] }
@@ -163,10 +165,12 @@ impl SessionObserver {
                 .notificationCenter()
                 .removeObserver(obj);
         }
+        // Only allow the registry to release us after both centers detached.
+        self.ivars().detached.store(true, Ordering::Release);
     }
 
     fn is_dead(&self) -> bool {
-        self.ivars().dead.load(Ordering::Acquire)
+        self.ivars().detached.load(Ordering::Acquire)
     }
 }
 
@@ -201,7 +205,36 @@ impl Watch {
     }
 }
 
+fn current_session() -> Tracker {
+    let Some(session) = objc2_core_graphics::CGSessionCopyCurrentDictionary() else {
+        return Tracker {
+            screen_locked: true,
+            session_inactive: true,
+        };
+    };
+    // SAFETY: CFDictionary is toll-free bridged with NSDictionary. Keep the
+    // retained dictionary alive and check value types before using them.
+    let values = unsafe {
+        &*std::ptr::from_ref(&*session)
+            .cast::<objc2_foundation::NSDictionary<NSString, AnyObject>>()
+    };
+    let flag = |key: &str| {
+        values
+            .objectForKey(&NSString::from_str(key))
+            .and_then(|v| v.downcast::<objc2_foundation::NSNumber>().ok())
+            .map(|n| n.boolValue())
+    };
+    Tracker {
+        screen_locked: flag("CGSSessionScreenIsLocked").unwrap_or(false),
+        session_inactive: !flag("kCGSSessionOnConsoleKey").unwrap_or(false),
+    }
+}
+
 impl SessionWatch for Watch {
+    fn requires_initial_state(&self) -> bool {
+        true
+    }
+
     /// Mendaftarkan pengamat lalu kembali segera; peristiwa dikirim dari thread pengiriman
     /// notifikasi (lihat komentar modul).
     fn watch(&self, events: Sender<SessionEvent>) {
@@ -233,6 +266,20 @@ impl SessionWatch for Watch {
             ] {
                 center.addObserver_selector_name_object(obj, sel, Some(name), None);
             }
+        }
+        {
+            let mut tracker = observer
+                .ivars()
+                .tracker
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *tracker = current_session();
+            let initial = if tracker.locked() {
+                SessionEvent::Locked
+            } else {
+                SessionEvent::Unlocked
+            };
+            let _ = observer.ivars().tx.send(initial);
         }
         let mut reg = registry();
         reg.retain(|r| !r.0.is_dead());
@@ -298,6 +345,10 @@ mod tests {
         let w = Watch::new().unwrap();
         let (tx, rx) = channel();
         w.watch(tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionEvent::Locked | SessionEvent::Unlocked)
+        ));
         let center = NSWorkspace::sharedWorkspace().notificationCenter();
         // SAFETY: konstanta AppKit sah; posting lokal ke pusat notifikasi proses ini.
         let post = || unsafe {

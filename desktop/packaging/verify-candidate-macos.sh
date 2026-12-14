@@ -4,8 +4,7 @@ set -euo pipefail
 work=$(mktemp -d)
 mounted=
 cleanup() {
-  if [[ -n "$mounted" ]]; then hdiutil detach "$mounted"; fi
-  security delete-keychain "$work/signing.keychain-db" 2>/dev/null || true
+  if [[ -n "$mounted" ]]; then hdiutil detach "$mounted" || hdiutil detach -force "$mounted" || return 1; fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -31,17 +30,6 @@ archive=(release/*.app.tar.gz)
 tar -xzf "${archive[0]}" -C "$work"
 verify_app "$work/Tetituts.app"
 dmg=(release/*.dmg)
-keychain="$work/signing.keychain-db"
-pass=$(openssl rand -hex 32)
-security create-keychain -p "$pass" "$keychain"
-security unlock-keychain -p "$pass" "$keychain"
-printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$work/identity.p12"
-security import "$work/identity.p12" -k "$keychain" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
-security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$keychain" >/dev/null
-codesign --force --keychain "$keychain" --sign "$APPLE_SIGNING_IDENTITY" --timestamp "${dmg[0]}"
-xcrun notarytool submit "${dmg[0]}" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait --output-format json > "$work/notary.json"
-jq -e '.status == "Accepted"' "$work/notary.json"
-xcrun stapler staple "${dmg[0]}"
 codesign --verify --strict "${dmg[0]}"
 xcrun stapler validate "${dmg[0]}"
 spctl --assess --type open --context context:primary-signature -vv "${dmg[0]}"

@@ -40,7 +40,7 @@
 //! | `Msg(Hello)` kedua | pelanggaran protokol (`Close`) |
 //! | pesan lain (`MonitorsChanged`, `PermsChanged`, `Roster`, `Identify`, `Clip*`, `Transfer*`, `Drag*`) | aktor (`Upward::Msg`) |
 //!
-//! Frame lease/`Msg` apa pun SEBELUM `Hello` = pelanggaran protokol. `Hello`
+//! Frame lease/`Msg` selain `Bye` SEBELUM `Hello` = pelanggaran protokol. `Hello`
 //! tidak datang dalam `HELLO_TIMEOUT` = `Close(HelloTimeout)`. Versi `Hello`
 //! != `PROTO_VERSION` = `Send(Bye { VersionMismatch })` + `Close(VersionMismatch)`.
 //!
@@ -116,7 +116,7 @@ impl HelloInfo {
             } => Some((
                 *version,
                 HelloInfo {
-                    name: name.clone(),
+                    name: crate::tailscale::sanitize_name(name),
                     os: *os,
                     caps: *caps,
                     controller: *controller,
@@ -202,8 +202,8 @@ pub(crate) enum Action {
 /// yang disengaja ke mux).
 pub(crate) trait SessionHost: Send + Sync {
     fn up(&self, up: SessionUp);
-    fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem);
-    fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem);
+    fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool;
+    fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool;
 }
 
 // ------------------------------------------------------------------ mesin status murni
@@ -259,6 +259,8 @@ impl SessionCore {
                 return self.close(CloseWhy::HelloTimeout);
             }
             return match inbound {
+                // A rejected duplicate never starts a session pump or sends Hello.
+                Inbound::Msg(Message::Bye { why }) => self.close(CloseWhy::PeerBye(why)),
                 Inbound::Msg(msg) => match HelloInfo::from_message(&msg) {
                     Some((version, _)) if version != PROTO_VERSION => {
                         let mut out = vec![Action::Send(Message::Bye {
@@ -426,8 +428,30 @@ fn run_pump(p: PumpParams) {
                     let _ = mux.send_msg(m);
                 }
                 Action::Up(what) => host.up(SessionUp { peer, gen, what }),
-                Action::Controller(item) => host.to_controller(peer, gen, item),
-                Action::Target(item) => host.to_target(peer, gen, item),
+                Action::Controller(item) => {
+                    if !host.to_controller(peer, gen, item) {
+                        *closed = true;
+                        mux.close();
+                        host.up(SessionUp {
+                            peer,
+                            gen,
+                            what: Upward::Closed(CloseWhy::Transport(io::ErrorKind::WouldBlock)),
+                        });
+                        return;
+                    }
+                }
+                Action::Target(item) => {
+                    if !host.to_target(peer, gen, item) {
+                        *closed = true;
+                        mux.close();
+                        host.up(SessionUp {
+                            peer,
+                            gen,
+                            what: Upward::Closed(CloseWhy::Transport(io::ErrorKind::WouldBlock)),
+                        });
+                        return;
+                    }
+                }
                 Action::Close(why) => {
                     if !*closed {
                         *closed = true;
@@ -602,7 +626,25 @@ mod tests {
     }
 
     #[test]
-    fn anything_before_hello_is_protocol_violation() {
+    fn early_bye_closes_once_without_opening_the_session() {
+        let now = Instant::now();
+        for why in [
+            ByeReason::Duplicate,
+            ByeReason::Shutdown,
+            ByeReason::Revoked,
+            ByeReason::VersionMismatch,
+        ] {
+            let mut c = SessionCore::new(now);
+            assert!(
+                matches!(c.on_inbound(msg(Message::Bye {why}), now).as_slice(),
+                [Action::Close(CloseWhy::PeerBye(r))] if *r == why)
+            );
+            assert!(c.on_inbound(msg(info().to_message()), now).is_empty());
+        }
+    }
+
+    #[test]
+    fn data_before_hello_is_protocol_violation() {
         let now = Instant::now();
         for inb in [
             msg(Message::Ping { n: 1 }),
@@ -847,15 +889,17 @@ mod tests {
         fn up(&self, up: SessionUp) {
             let _ = self.0.lock().unwrap().send(Ev::Up(up));
         }
-        fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) {
+        fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool {
             if let LeaseItem::Frame(f) = item {
                 let _ = self.0.lock().unwrap().send(Ev::Ctl(peer, gen, f));
             }
+            true
         }
-        fn to_target(&self, _peer: DeviceId, _gen: u64, item: LeaseItem) {
+        fn to_target(&self, _peer: DeviceId, _gen: u64, item: LeaseItem) -> bool {
             if let LeaseItem::Frame(f) = item {
                 let _ = self.0.lock().unwrap().send(Ev::Tgt(f));
             }
+            true
         }
     }
 

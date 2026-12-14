@@ -48,7 +48,10 @@ pub enum TrayGlyph {
 
 /// Kendali aktif selalu terlihat, termasuk saat hanya papan klip dijeda.
 pub fn glyph(state: &AppState) -> TrayGlyph {
-    if state.focus.mode != FocusMode::Local || state.controlled_by.is_some() {
+    if state.focus.mode != FocusMode::Local
+        || state.controlled_by.is_some()
+        || !state.shared_controllers.is_empty()
+    {
         TrayGlyph::Controlling
     } else if state.clipboard.paused {
         TrayGlyph::Paused
@@ -134,6 +137,22 @@ fn offline(state: &AppState, id: &DeviceId) -> bool {
 }
 
 pub fn status_text(state: &AppState) -> String {
+    if state.session_blocked {
+        return "Remote input paused until the desktop is unlocked".into();
+    }
+    if !state.shared_controllers.is_empty() {
+        let mut names = state
+            .shared_controllers
+            .iter()
+            .map(|p| peer_name(state, &p.device))
+            .collect::<Vec<_>>();
+        if let Some(by) = state.controlled_by {
+            if !state.shared_controllers.iter().any(|p| p.device == by.peer) {
+                names.push(peer_name(state, &by.peer));
+            }
+        }
+        return format!("Receiving input from {}", names.join(", "));
+    }
     if let Some(by) = &state.controlled_by {
         let prefix = if by.broadcast {
             "Receiving a broadcast from"
@@ -221,7 +240,7 @@ impl Recovery {
 }
 
 fn recovery(state: &AppState) -> Option<Recovery> {
-    if state.controlled_by.is_some() {
+    if state.controlled_by.is_some() || !state.shared_controllers.is_empty() {
         return Some(Recovery::TakeBack);
     }
     if let Some(holder) = state.pointer_on {
@@ -282,10 +301,10 @@ pub fn chord_accelerator(chord: &Chord) -> Option<String> {
 /// bila chord pengendali berbeda dari chord tujuan, menekan chord tujuan di keyboard
 /// pengendali ikut diinjeksikan ke tujuan dan memicu Ambil alih di sana.
 pub fn desired_shortcut(state: &AppState) -> Option<String> {
-    state
-        .controlled_by
-        .as_ref()
-        .and_then(|_| chord_accelerator(&state.settings.chord))
+    if state.controlled_by.is_none() && state.shared_controllers.is_empty() {
+        return None;
+    }
+    chord_accelerator(&state.settings.chord)
 }
 
 // ---------------------------------------------------------------- tray
@@ -680,7 +699,10 @@ fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, state: &A
         .unwrap_or_else(|e| e.into_inner())
         .request(
             desired_shortcut(state),
-            state.controlled_by.map(|by| by.peer),
+            state
+                .controlled_by
+                .map(|by| by.peer)
+                .or_else(|| state.shared_controllers.first().map(|p| p.device)),
         )
     else {
         return;

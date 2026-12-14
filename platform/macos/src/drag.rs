@@ -417,11 +417,16 @@ pub struct SourceLog {
 
 pub type SharedSourceLog = Arc<Mutex<SourceLog>>;
 
-pub struct SourceIvars {
+struct PromiseIvars {
     source: PathBuf,
     file_name: String,
     log: SharedSourceLog,
     queue: Retained<NSOperationQueue>,
+}
+
+pub struct SourceIvars {
+    promise: Retained<PromiseDelegate>,
+    log: SharedSourceLog,
     down_at: Cell<Option<NSPoint>>,
     started: Cell<bool>,
 }
@@ -506,14 +511,20 @@ define_class!(
         }
     }
 
-    // SAFETY: metode protokol dengan tanda tangan sesuai.
-    unsafe impl NSFilePromiseProviderDelegate for DragSourceView {
+);
+
+// The operation queue may call the promise delegate away from the main
+// thread. Never access NSView, mouse state or any other main-thread object.
+define_class!(
+    // SAFETY: NSObject has no additional initialization requirements.
+    #[unsafe(super = objc2_foundation::NSObject)]
+    #[name = "TetitutsPromiseDelegate"]
+    #[ivars = PromiseIvars]
+    struct PromiseDelegate;
+    unsafe impl NSObjectProtocol for PromiseDelegate {}
+    unsafe impl NSFilePromiseProviderDelegate for PromiseDelegate {
         #[unsafe(method_id(filePromiseProvider:fileNameForType:))]
-        fn promise_name(
-            &self,
-            _p: &NSFilePromiseProvider,
-            _t: &NSString,
-        ) -> Retained<NSString> {
+        fn promise_name(&self, _p: &NSFilePromiseProvider, _t: &NSString) -> Retained<NSString> {
             NSString::from_str(&self.ivars().file_name)
         }
 
@@ -562,10 +573,7 @@ define_class!(
         }
 
         #[unsafe(method_id(operationQueueForFilePromiseProvider:))]
-        fn promise_queue(
-            &self,
-            _p: &NSFilePromiseProvider,
-        ) -> Retained<NSOperationQueue> {
+        fn promise_queue(&self, _p: &NSFilePromiseProvider) -> Retained<NSOperationQueue> {
             self.ivars().queue.clone()
         }
     }
@@ -581,11 +589,17 @@ impl DragSourceView {
         file_name: String,
         log: SharedSourceLog,
     ) -> Retained<DragSourceView> {
-        let this = Self::alloc(mtm).set_ivars(SourceIvars {
+        let delegate = PromiseDelegate::alloc().set_ivars(PromiseIvars {
             source,
             file_name,
-            log,
+            log: log.clone(),
             queue: NSOperationQueue::new(),
+        });
+        // SAFETY: NSObject designated initializer, ivars initialized above.
+        let promise = unsafe { msg_send![super(delegate), init] };
+        let this = Self::alloc(mtm).set_ivars(SourceIvars {
+            promise,
+            log,
             down_at: Cell::new(None),
             started: Cell::new(false),
         });
@@ -599,7 +613,7 @@ impl DragSourceView {
         let provider = NSFilePromiseProvider::initWithFileType_delegate(
             NSFilePromiseProvider::alloc(),
             &NSString::from_str("public.plain-text"),
-            ProtocolObject::from_ref(self),
+            ProtocolObject::from_ref(&*self.ivars().promise),
         );
         let item = NSDraggingItem::initWithPasteboardWriter(
             NSDraggingItem::alloc(),

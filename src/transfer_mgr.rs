@@ -934,12 +934,24 @@ impl TransferMgr {
 
     // ---------------------------------------------------------- tampilan
 
+    pub(crate) fn review_matches(&self, offer: OfferId, token: &str) -> bool {
+        self.xfers.get(&offer).is_some_and(|x| {
+            x.role == Role::In && x.phase == Phase::AwaitUser && x.seq.to_string() == token
+        })
+    }
+
     /// Snapshot untuk `AppState.transfers`, urut kedatangan.
     pub fn views(&self) -> Vec<TransferView> {
         let mut xs: Vec<&Xfer> = self.xfers.values().collect();
         xs.sort_by_key(|x| x.seq);
         xs.into_iter()
             .map(|x| TransferView {
+                review: (x.role == Role::In && x.phase == Phase::AwaitUser).then(|| {
+                    crate::engine::api::OfferReview {
+                        token: x.seq.to_string(),
+                        entries: x.entries.iter().map(|e| (e.path.clone(), e.size)).collect(),
+                    }
+                }),
                 offer: x.offer,
                 peer: x.peer,
                 direction: if x.role == Role::In {

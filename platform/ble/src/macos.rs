@@ -230,7 +230,9 @@ struct CShared {
 }
 
 fn pkey(p: &CBPeripheral) -> String {
-    unsafe { p.identifier().UUIDString() }.to_string()
+    unsafe { p.identifier().UUIDString() }
+        .to_string()
+        .to_ascii_uppercase()
 }
 
 impl CShared {
@@ -308,6 +310,9 @@ impl CShared {
         let rssi = if r == 127 { None } else { Some(r) };
         let mut st = lock(&self.st);
         if st.scan.is_none() {
+            return;
+        }
+        if st.seen.len() >= 256 && !st.seen.contains_key(&id) {
             return;
         }
         st.seen.entry(id.clone()).or_insert_with(|| p.retain());
@@ -620,7 +625,7 @@ impl Central {
         self.shared.gate.wait_ready(STATE_TIMEOUT)?;
 
         let (rtx, rrx) = channel();
-        let key = id.to_string();
+        let key = id.to_ascii_uppercase();
         let sh = self.shared.clone();
         let mgr = Sendable(self.manager.clone());
         let del = Sendable(self.delegate.clone());
@@ -646,6 +651,9 @@ impl Central {
                 };
                 {
                     let mut st = lock(&sh.st);
+                    if st.conns.len() >= 16 {
+                        return Err(io::Error::from(io::ErrorKind::WouldBlock));
+                    }
                     if st.conns.contains_key(&key) {
                         return Err(io::Error::new(
                             io::ErrorKind::AddrInUse,
@@ -678,7 +686,7 @@ impl Central {
             Ok(r) => r,
             Err(_) => {
                 let sh = self.shared.clone();
-                let key = id.to_string();
+                let key = id.to_ascii_uppercase();
                 self.shared.queue.exec_async(move || {
                     sh.fail(&key, io::Error::from(io::ErrorKind::TimedOut));
                 });
@@ -698,19 +706,27 @@ impl Drop for Central {
             st.scan = None;
             (std::mem::take(&mut st.conns), st.manager.take())
         };
-        unsafe {
-            self.manager.stopScan();
-            for (_, c) in conns {
-                if let Some(d) = c.driver {
-                    d.close();
-                }
-                if let Some(r) = c.ready {
-                    let _ = r.send(Err(reset("transport ditutup")));
-                }
-                self.manager.cancelPeripheralConnection(&c.peripheral);
+        let manager = Sendable(self.manager.clone());
+        let delegate = Sendable(self.delegate.clone());
+        let mut peers = Vec::new();
+        for (_, c) in conns {
+            if let Some(d) = c.driver {
+                d.close();
             }
-            self.manager.setDelegate(None);
+            if let Some(r) = c.ready {
+                let _ = r.send(Err(reset("transport ditutup")));
+            }
+            peers.push(c.peripheral);
         }
+        let peers = Sendable(peers);
+        self.shared.queue.exec_async(move || unsafe {
+            manager.get().stopScan();
+            for peer in peers.get() {
+                manager.get().cancelPeripheralConnection(peer);
+            }
+            manager.get().setDelegate(None);
+            drop(delegate);
+        });
         drop(mgr);
     }
 }
@@ -828,8 +844,15 @@ impl PShared {
             return;
         }
         let id = ckey(central);
-        let Some(incoming) = lock(&self.st).incoming.clone() else {
-            return;
+        let incoming = {
+            let st = lock(&self.st);
+            if st.subs.len() >= 16 && !st.subs.contains_key(&id) {
+                return;
+            }
+            let Some(incoming) = st.incoming.clone() else {
+                return;
+            };
+            incoming
         };
         let mtu = match unsafe { central.maximumUpdateValueLength() } {
             0 => FALLBACK_MTU,
@@ -1193,12 +1216,15 @@ impl Drop for Peripheral {
             st.manager = None;
             st.tx = None;
         }
-        unsafe {
-            self.manager.stopAdvertising();
-            self.manager.removeAllServices();
-            self.manager.setDelegate(None);
-        }
         self.shared.close_all();
+        let manager = Sendable(self.manager.clone());
+        let delegate = Sendable(self._delegate.clone());
+        self.shared.queue.exec_async(move || unsafe {
+            manager.get().stopAdvertising();
+            manager.get().removeAllServices();
+            manager.get().setDelegate(None);
+            drop(delegate);
+        });
     }
 }
 

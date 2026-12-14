@@ -255,8 +255,29 @@ impl Engine {
                 if !self.core.is_current(peer, gen) {
                     return;
                 }
+                let allowed = self.core.trust.get(&peer).is_some_and(|tp| {
+                    tp.perms.control
+                        && (!matches!(purpose, LeasePurpose::Broadcast { .. })
+                            || tp.perms.broadcast)
+                });
+                if !allowed
+                    || self
+                        .core
+                        .takeover_until
+                        .is_some_and(|until| self.now() < until)
+                {
+                    self.tgt_cmd(TgtCmd::EndPeer {
+                        peer,
+                        why: if allowed {
+                            EndReason::Takeover
+                        } else {
+                            EndReason::Revoked
+                        },
+                    });
+                    return;
+                }
                 if shared {
-                    // Pointer bersama: tanpa `controlled_by`, tanpa Notice.
+                    // Shared controllers have a separate list in AppState.
                     // Kait `on_target_lease_changed` berslot tunggal dan berarti
                     // "fokus pengendali P pindah ke saya": hanya lease `Focus`
                     // (pointer diserahkan ke sini) yang dilaporkan, dan hanya

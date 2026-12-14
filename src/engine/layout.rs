@@ -2,6 +2,38 @@
 
 use super::*;
 
+// Leave ample headroom for regular offline edits and skewed wall clocks.
+// The origin is a tie-breaker, not an authorization credential (mesh forwarding).
+const MAX_REVISION_GAP: u64 = 1_000_000;
+const CLOCK_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
+
+pub(super) fn valid_remote_meta(local: &LayoutDoc, incoming: &LayoutDoc, now_ms: u64) -> bool {
+    let prev = local.sync.as_ref().map_or(0, |m| m.revision);
+    incoming.sync.as_ref().is_some_and(|m| {
+        m.revision < u64::MAX - MAX_REVISION_GAP
+            && m.revision.saturating_sub(prev) <= MAX_REVISION_GAP
+            && m.updated_at_ms <= now_ms.saturating_add(CLOCK_SKEW_MS)
+            && m.origin != [0; 32]
+    })
+}
+
+impl LayoutDoc {
+    /// Return true if the stored rank cannot safely be advanced by local edits.
+    pub fn needs_sync_recovery(&self, now_ms: u64) -> bool {
+        self.sync.as_ref().is_some_and(|m| {
+            m.revision >= u64::MAX - MAX_REVISION_GAP
+                || m.updated_at_ms > now_ms.saturating_add(CLOCK_SKEW_MS)
+                || m.origin == [0; 32]
+        })
+    }
+}
+
+pub(super) fn recover_meta(doc: &mut LayoutDoc, now_ms: u64) {
+    if doc.needs_sync_recovery(now_ms) {
+        doc.sync = None;
+    }
+}
+
 impl Engine {
     pub(super) fn layout_inputs(
         &self,
@@ -178,9 +210,8 @@ impl Engine {
 
     pub(super) fn cmd_apply_layout(&mut self, mut doc: LayoutDoc) -> Result<Reply, EngineError> {
         let prev_rev = self.core.layout.sync.as_ref().map_or(0, |s| s.revision);
-        let doc_rev = doc.sync.as_ref().map_or(0, |s| s.revision);
         doc.sync = Some(LayoutSyncMeta {
-            revision: prev_rev.max(doc_rev).saturating_add(1),
+            revision: prev_rev.saturating_add(1),
             updated_at_ms: self.core.clock.unix_ms(),
             origin: self.core.id,
             auto: false,
@@ -226,5 +257,27 @@ impl Engine {
             }
         }
         Ok(Reply::Count { count: total })
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_invalid_remote_rank_and_recovers_persisted_extremes() {
+        let local = LayoutDoc::empty();
+        for (revision, updated_at_ms) in [(u64::MAX, 1), (1, u64::MAX)] {
+            let mut remote = LayoutDoc::empty();
+            remote.sync = Some(LayoutSyncMeta {
+                origin: [1; 32],
+                revision,
+                updated_at_ms,
+                auto: false,
+            });
+            assert!(!valid_remote_meta(&local, &remote, 1));
+            recover_meta(&mut remote, 1);
+            assert!(remote.sync.is_none());
+        }
     }
 }

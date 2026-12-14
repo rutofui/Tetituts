@@ -601,7 +601,8 @@ impl Shared {
     }
 
     fn wake(&self) {
-        if let Some(rl) = *lock(&self.runloop) {
+        let runloop = lock(&self.runloop);
+        if let Some(rl) = *runloop {
             unsafe { CFRunLoopStop(rl as Ref) };
         }
     }
@@ -1380,9 +1381,16 @@ fn run(
         }
     }
     let _ = ready.send(Ok(()));
+    struct PublishedLoop(Arc<Shared>);
+    impl Drop for PublishedLoop {
+        fn drop(&mut self) {
+            *lock(&self.0.runloop) = None;
+        }
+    }
+    let published = PublishedLoop(engine.shared.clone());
     *lock(&engine.shared.runloop) = Some(unsafe { CFRunLoopGetCurrent() } as usize);
     let outcome = engine.serve(&cmds);
-    *lock(&engine.shared.runloop) = None;
+    drop(published);
     let _ = engine.restore_local();
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if matches!(outcome, Outcome::Lost) {

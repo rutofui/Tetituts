@@ -173,6 +173,7 @@ export function mount(root, ctx) {
   updates.setAttribute("tabindex", "-1");
   updates.hidden = true;
   const appVersion = el("p", { class: "settings-hint", "data-role": "app-version" });
+  let autoUpdateKey = AUTO_UPDATE_KEY;
   const autoUpdate = el("input", { type: "checkbox", role: "switch", class: "ui-switch", id: "settings-auto-update", disabled: "", "aria-describedby": "settings-auto-update-help" });
   const autoUpdateRow = el("div", { class: "settings-row" });
   autoUpdateRow.append(el("label", { for: "settings-auto-update" }, "Install updates automatically on launch"), autoUpdate,
@@ -659,14 +660,15 @@ export function mount(root, ctx) {
   on(updateButton, "click", () => { void doUpdate(); });
   on(autoUpdate, "change", () => {
     try {
-      doc.defaultView.localStorage.setItem(AUTO_UPDATE_KEY, String(autoUpdate.checked));
+      doc.defaultView.localStorage.setItem(autoUpdateKey, String(autoUpdate.checked));
     } catch {
       autoUpdate.checked = !autoUpdate.checked;
       ctx.notify("Could not save the automatic update setting.");
     }
   });
   ctx.ipc.invoke("app_update_info").then(async (info) => {
-    if (info.enabled) await stopProgress?.ready;
+    if (info.profile) autoUpdateKey = AUTO_UPDATE_KEY + "." + info.profile;
+    if (info.enabled) await Promise.all([stopProgress?.ready, ctx.firstState]);
     if (!alive) return;
     updates.hidden = false;
     appVersion.textContent = `Version ${info.version}`;
@@ -679,7 +681,7 @@ export function mount(root, ctx) {
     }
     if (os === "macos") { void doUpdate(true); return; }
     try {
-      autoUpdate.checked = doc.defaultView.localStorage.getItem(AUTO_UPDATE_KEY) === "true";
+      autoUpdate.checked = doc.defaultView.localStorage.getItem(autoUpdateKey) === "true";
       autoUpdate.removeAttribute("disabled");
     } catch {
       updateStatus.textContent = "Could not load the automatic update setting.";

@@ -389,7 +389,7 @@ impl Engine {
         if self.core.trust.get(&peer).is_some_and(|t| t.pending) {
             let _ = self.core.trust.update(&peer, |p| p.pending = false);
             if let Some(e) = self.core.peers.get_mut(&peer) {
-                e.pending_since = None;
+                e.pending_deadline = None;
             }
             changed = true;
         }
@@ -467,7 +467,7 @@ impl Engine {
                 {
                     return;
                 }
-                h.name.clone_from(name);
+                h.name = crate::tailscale::sanitize_name(name);
                 h.receive_label.clone_from(receive_label);
                 self.call_hooks(|hooks, cx| hooks.on_message(cx, peer, &msg));
                 self.core.peers_dirty = true;
@@ -533,7 +533,7 @@ impl Engine {
                             .map(|r| RosterView {
                                 via: Some(via.clone()),
                                 id: r.id,
-                                name: r.name,
+                                name: crate::tailscale::sanitize_name(&r.name),
                                 files_receive: r.files_receive,
                                 receive_label: r.receive_label,
                             })
@@ -548,12 +548,25 @@ impl Engine {
                 }
             }
             msg @ Message::LayoutSync { .. } => {
-                if !self.is_layout_sync_peer(peer) {
+                if !self.is_layout_sync_peer(peer)
+                    || !self
+                        .core
+                        .trust
+                        .get(&peer)
+                        .is_some_and(|tp| tp.perms.control)
+                {
                     return;
                 }
                 let Some(incoming) = layout_sync::from_wire(&msg, self.core.id) else {
                     return;
                 };
+                if !layout::valid_remote_meta(
+                    &self.core.layout,
+                    &incoming,
+                    self.core.clock.unix_ms(),
+                ) {
+                    return;
+                }
                 let local_rank = layout_sync::layout_rank(&self.core.layout, self.core.id);
                 let in_rank = layout_sync::layout_rank(&incoming, self.core.id);
                 if in_rank > local_rank {

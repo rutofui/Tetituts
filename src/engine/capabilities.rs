@@ -132,6 +132,7 @@ impl Engine {
                 self.core.session_blocks.update(event);
                 let blocked = self.core.session_blocks.blocked();
                 if before != blocked {
+                    self.dirty();
                     self.ctl_cmd(CtlCmd::SetLocked(blocked));
                     if blocked {
                         let why = if event == SessionEvent::Locked {

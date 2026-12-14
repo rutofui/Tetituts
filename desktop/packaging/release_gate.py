@@ -11,7 +11,7 @@ import sys
 from urllib.parse import quote
 
 REPO = "rutofui/Tetituts"
-CI = {"test (macos)", "test (windows)", "desktop --features dev-hooks (macos)",
+CI = {"test (linux)", "test (macos)", "test (windows)", "desktop --features dev-hooks (macos)",
       "desktop --features ble (macos)", "ui tests + rustfmt"}
 TARGETS = {"darwin": ("darwin-aarch64", "darwin-x86_64", "darwin-aarch64-app", "darwin-x86_64-app"),
            "windows": ("windows-x86_64", "windows-x86_64-nsis")}
@@ -83,7 +83,16 @@ def approval():
             "A fresh dispatch by the original actor is required")
     perm = api("collaborators/" + quote(actor, safe="") + "/permission")
     require(perm["permission"] == "admin", "Release dispatch requires a repository administrator")
-    rules = api("environments/" + env)["protection_rules"]
+    environment = api("environments/" + env)
+    policy = environment.get("deployment_branch_policy") or {}
+    if policy.get("custom_branch_policies"):
+        branches = api(f"environments/{env}/deployment-branch-policies?per_page=100")
+        require(branches["total_count"] == 1 and
+                [(p.get("type"), p["name"]) for p in branches["branch_policies"]] == [("branch", "main")],
+                "Only main may deploy to production")
+    else:
+        require(policy.get("protected_branches") is True, "Unrestricted production environment")
+    rules = environment["protection_rules"]
     require(any(rule["type"] == "required_reviewers" and rule.get("prevent_self_review")
                 for rule in rules), "Independent required environment reviewer missing")
     reviews = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/approvals")
@@ -99,6 +108,13 @@ def read_json(path):
 
 def write_json(path, doc):
     path.write_text(json.dumps(doc, indent=2) + "\n")
+
+
+def check_updater_pin():
+    expected = os.environ.get("REVIEWED_UPDATER_SHA256", "")
+    require(re.fullmatch("[0-9a-f]{64}", expected) and
+            updater_config(True)["key_sha256"] == expected,
+            "Updater key does not match the reviewed production fingerprint")
 
 
 def updater_config(enabled):
@@ -125,6 +141,7 @@ def native(target, directory, windows_delivery):
     receipt = directory / f"native-{target}.json"
     write_json(receipt, {
         "repository": REPO, "sha": os.environ["SHA"], "version": os.environ["VERSION"],
+        "unsigned_sha256": os.environ["UNSIGNED_SHA256"],
         "mode": "production", "run": os.environ["GITHUB_RUN_ID"], "target": target,
         "updater": updater_config(enabled), "installed_exe_sha256": os.environ["VERIFIED_EXE_SHA256"],
         "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"], "publisher": os.environ["VERIFIED_PUBLISHER"],
@@ -152,6 +169,7 @@ def verify_assets(directory, originals, release, sha, version, run_id):
             "repository": REPO, "sha": sha, "version": version, "run": run_id,
             "mode": "production", "target": target, "native_verified": True, "run_attempt": "1"}.items()), "Native receipt mismatch")
         require(isinstance(receipt["publisher"], str) and receipt["publisher"].strip(), "Missing verified publisher")
+        require(re.fullmatch(r"[a-f0-9]{64}", receipt.get("unsigned_sha256", "")), "Missing unsigned executable hash")
         require(re.fullmatch(r"[a-f0-9]{64}", receipt["installed_exe_sha256"]), "Missing native executable hash")
         enabled = receipt["updater"]["enabled"]
         require(type(enabled) is bool and (target != "darwin" or enabled)
@@ -211,6 +229,7 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     sha, version = os.environ["SHA"], os.environ["VERSION"]
     validate_inputs(sha, version)
+    check_updater_pin()
     if mode == "native":
         native(sys.argv[2], Path(sys.argv[3]), os.environ["WINDOWS_DELIVERY"])
     elif mode == "authorize":
@@ -229,7 +248,7 @@ if __name__ == "__main__":
         else:
             reviewer = approval()
             run_jobs(os.environ["CI_RUN"], sha, "ci.yml", CI)
-            run_jobs(run_id, sha, "desktop-production.yml", {"Build darwin", "Build windows", "Seal draft"})
+            run_jobs(run_id, sha, "desktop-production.yml", {"Compile darwin", "Compile windows", "Sign darwin", "Sign windows", "Build darwin", "Build windows", "Seal draft"})
             require(read_json(directory / "latest.json") == manifest, "Updater manifest mismatch")
             hashes["latest.json"] = digest(directory / "latest.json")
             qa_bytes = base64.b64decode(os.environ["QA_RECEIPT_B64"], validate=True)

@@ -5,7 +5,7 @@ const ACTIVE = new Set(["queued", "preparing", "offered", "accepted", "running",
 
 export const isTerminal = (t) => TERMINAL.has(t.state?.type);
 export const isActive = (t) => ACTIVE.has(t.state?.type);
-export const transferSignature = (t) => JSON.stringify([t.direction, t.peer, t.label, t.total, t.state]);
+export const transferSignature = (t) => JSON.stringify([t.direction, t.peer, t.label, t.total, t.state, t.review?.token]);
 export const needsAnswer = (t) => t.direction === "receive" && t.state?.type === "offered";
 export const needsAction = (t) => needsAnswer(t) || t.state?.type === "conflict";
 
@@ -115,7 +115,7 @@ export function createTransferTracker() {
       const changed = patch.state !== undefined && JSON.stringify(patch.state) !== JSON.stringify(current.state);
       if (changed) {
         patch.can_drag = false;
-        if (!("can_reveal" in patch)) patch.can_reveal = false;
+        if (!Object.hasOwn(patch, "can_reveal")) patch.can_reveal = false;
       }
       next = { ...current, ...patch };
     }

@@ -703,9 +703,16 @@ fn run(
         mon_rx,
         last_slow: now,
     };
-    let _ = ready.send(Ok(tid));
     // SAFETY: timer utas (tanpa jendela) menghasilkan `WM_TIMER` di antrean utas ini.
     let timer = unsafe { SetTimer(null_mut(), 0, TICK_MS, None) };
+    if timer == 0 {
+        let error = io::Error::last_os_error();
+        engine.hooks = None;
+        CTX.with(|c| c.borrow_mut().take());
+        let _ = ready.send(Err(error));
+        return;
+    }
+    let _ = ready.send(Ok(tid));
     let mut lost = false;
     loop {
         // SAFETY: `msg` valid; `GetMessageW` juga menjalankan callback hook utas ini.
@@ -739,11 +746,11 @@ fn run(
         // SAFETY: id timer dari `SetTimer` di atas.
         unsafe { windows_sys::Win32::UI::WindowsAndMessaging::KillTimer(null_mut(), timer) };
     }
+    // Never wait for the monitor watcher with input hooks still installed.
+    engine.hooks = None;
+    let _ = engine.enter_observe(None);
     drop(_raw);
     drop(mon_watcher);
-    // Input lokal kembali SEBELUM apa pun: hook dilepas, kursor dipulihkan.
-    let _ = engine.enter_observe(None);
-    engine.hooks = None;
     // `Stopped` tidak boleh hilang: beri antrean sedikit waktu mengosong (maks ~1 s).
     if lost {
         for _ in 0..20 {

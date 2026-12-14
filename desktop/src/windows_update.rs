@@ -409,7 +409,8 @@ pub(crate) fn startup<R: Runtime>(
         };
     }
     let keeper_lock = open_lock(&directory.join(KEEPER_LOCK))?;
-    if let Err(error) = lock_exclusive(&keeper_lock, Duration::from_secs(2), BUSY) {
+    let handoff_wait = Duration::from_secs(if successor { 15 } else { 2 });
+    if let Err(error) = lock_exclusive(&keeper_lock, handoff_wait, BUSY) {
         return if error.kind() == io::ErrorKind::WouldBlock {
             Ok(Startup::Busy)
         } else {
@@ -423,7 +424,7 @@ pub(crate) fn startup<R: Runtime>(
     verify_directories(&transaction, 4)?;
     for name in [KEEPER_ID, INSTALLER_ID] {
         let path = transaction.join(name);
-        if path.try_exists()? && !read_json::<Identity>(&path)?.wait(Duration::from_secs(2))? {
+        if path.try_exists()? && !read_json::<Identity>(&path)?.wait(handoff_wait)? {
             return Ok(Startup::Busy);
         }
     }
@@ -434,7 +435,16 @@ pub(crate) fn startup<R: Runtime>(
     )? || (!transaction.join(INSTALLING).try_exists()?
         && !transaction.join(APPROVED).try_exists()?)
     {
-        fs::remove_dir_all(&transaction)?;
+        for delay in [50, 100, 200, 400, 800, 0] {
+            match fs::remove_dir_all(&transaction) {
+                Ok(()) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) if delay != 0 && matches!(e.raw_os_error(), Some(32 | 33 | 145)) => {
+                    std::thread::sleep(Duration::from_millis(delay))
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         return Ok(Startup::Continue);
     }
     if !available() {
@@ -501,14 +511,14 @@ pub(crate) fn run_helper(transaction: &Path, repair: bool) -> Result<()> {
     let expected = directory.join(DIR);
     verify_directories(&expected, 4)?;
     let current = std::env::current_exe()?.canonicalize()?;
-    let keeper = expected.join(KEEPER).canonicalize()?;
+    let keeper = expected.join(KEEPER);
     let repair_helper = repair
         && expected
             .join(REPAIR)
             .canonicalize()
             .is_ok_and(|path| path == current);
     if transaction.canonicalize()? != expected.canonicalize()?
-        || (current != keeper && !repair_helper)
+        || (!repair_helper && current != keeper.canonicalize()?)
     {
         return Err(invalid("Unrecognized Tetituts update helper.").into());
     }
@@ -565,7 +575,11 @@ fn install<R: Runtime>(
     let mut args = std::ffi::OsString::from("/S /NS /UPDATE /TETITUTS_RECEIPT=\"");
     args.push(&receipt);
     args.push("\"");
+    #[cfg(feature = "windows-update-qa")]
     let fault = std::env::var("TETITUTS_QA_UPDATE_FAULT");
+    #[cfg(not(feature = "windows-update-qa"))]
+    let fault: std::result::Result<String, std::env::VarError> =
+        Err(std::env::VarError::NotPresent);
     let pause = match fault.as_deref() {
         Ok("installing") if qa_host() => Some(" /TETITUTS_QA_PAUSE=\""),
         Ok("precopy") if qa_host() => Some(" /TETITUTS_QA_PRECOPY=\""),

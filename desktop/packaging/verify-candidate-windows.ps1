@@ -22,9 +22,26 @@ if ("$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPar
     throw 'Installed executable product version mismatch'
 }
 "VERIFIED_EXE_SHA256=$((Get-FileHash -Algorithm SHA256 $app).Hash.ToLowerInvariant())" >> $env:GITHUB_ENV
+$binary = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($app))
+# NSIS receives this production switch. It is unrelated to the development environment variables.
+$markers = $binary.Replace('/TETITUTS_RECEIPT=', '')
+foreach ($pattern in Get-Content -LiteralPath (Join-Path $PSScriptRoot 'hook-markers.txt')) {
+    if ($pattern -and !$pattern.StartsWith('#') -and $markers -cmatch $pattern) {
+        throw "Development marker in production executable ($pattern)"
+    }
+}
+$endpoint = "https://github.com/$env:GH_REPO/releases/latest/download/latest.json"
+if ($env:WINDOWS_DELIVERY -eq 'manual' -and $binary.Contains($endpoint)) {
+    throw 'Manual package unexpectedly has an updater endpoint'
+}
+if ($env:WINDOWS_DELIVERY -eq 'updater') {
+    if (!$env:PUBLIC_KEY -or !$binary.Contains($env:PUBLIC_KEY.Trim()) -or !$binary.Contains($endpoint)) {
+        throw 'Missing production updater configuration'
+    }
+}
 Invoke-Checked $app '--self-test ui' 2
 $uninstaller = Join-Path $appDir 'uninstall.exe'
-if ((Get-AuthenticodeSignature $uninstaller).Status -ne 'NotSigned') { Test-Publisher $uninstaller }
+Test-Publisher $uninstaller
 Invoke-Checked $uninstaller '/S' 0
 if (Test-Path $app) { throw 'Application still present after uninstall' }
 "VERIFIED_PUBLISHER=$($env:PUBLISHER_THUMBPRINT)" >> $env:GITHUB_ENV

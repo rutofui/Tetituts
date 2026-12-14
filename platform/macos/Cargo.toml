@@ -105,6 +105,7 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGEventTypes",
     "CGGeometry",
     "CGRemoteOperation",
+    "CGSession",
 ] }
 # Penjaga aktivitas (power::Guard, IOPMAssertion).
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "pwr_mgt"] }

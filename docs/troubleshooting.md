@@ -6,6 +6,10 @@ Use the session action at the top of the window or in the Tetituts menu bar or t
 
 If Tetituts resets a shortcut after you change computers or desktop sessions, use **Ctrl + Alt + Shift + Esc** (**Ctrl + Option + Shift + Esc** on Mac). Choose another supported combination in **Settings → General → Mouse and keyboard**. The list depends on the active desktop session.
 
+If more than one device is sharing the pointer, **Take back control** ends all incoming input sessions. **Bring pointer here** moves the shared pointer. The session bar lists the computers that currently send input.
+
+On Linux and macOS, remote input stays paused while the system reports a locked desktop or while Tetituts is waiting for the initial session status. Unlock the active desktop. On Linux, a missing logind session or an interrupted system bus can keep the pause in effect. Check the desktop session and wait for reconnection.
+
 ## Launch at sign-in
 
 Open Tetituts without the `--profile` argument to manage **Launch Tetituts at sign-in**. The operating system launches the default profile. Opening another profile leaves this setting alone.
@@ -32,6 +36,10 @@ Use **Settings → General → Experimental features**. A switch under **Unavail
 
 ## Recover a file transfer
 
+- Expand the list of items before accepting an offer. A replacement offer needs its own answer, even when the sender reuses the same name.
+- Use the file picker or drop local files on the main window. Selections expire after ten minutes. Select files again after a successful send or profile restart. Choose a new receiving directory with the folder picker.
+- On Windows, choose a local folder that supports private staging and alternate data streams. Tetituts records the Internet zone before saving received files. A volume that cannot store this marker can prevent the transfer from completing.
+
 - **The destination needs to be selected again.** The connection may have changed between direct and relayed delivery, the controller may have reconnected, or the receiving folder may have changed. Check the controller name and the destination folder in **Sharing**, select the device again and confirm. If the receiver runs an older build, reconnect to refresh its folder label.
 
 - **The incoming file banner disappeared.** Open Tetituts from the tray or menu bar and select **Sharing**. While the offer is pending, check the sender and file name, then choose **Accept** or **Decline**. If the offer expired, ask the sender to send it again.
@@ -42,6 +50,10 @@ Use **Settings → General → Experimental features**. A switch under **Unavail
 A crash while the receiver is creating a transfer can leave an empty directory named `.tetituts-s2-<32 hex digits>` in the destination. During upgrade, Tetituts moves old staging records aside into a `staging-ledger.quarantine-…` directory. The upgrade preserves the transfer contents those records referred to. Quit every Tetituts profile using that folder before inspecting it. Remove an individual directory only if you can confirm it belongs to your transfer, it is empty and you want to remove it. Leave older or unrecognized staging directories and their contents in place. Deleting by filename pattern can affect another profile’s transfer.
 
 ## Change builds or recover from an upgrade
+
+If the system credential store no longer contains the profile identity, restore the original credential or start a fresh profile and pair again. Keep the original profile intact while recovering. Automatic updates are configured per profile. Check that preference after upgrading from a version that shared one setting.
+
+If a layout has an unusable revision or timestamp, Tetituts keeps the original in `layout.before-recovery.json` in the profile directory and clears the synchronization metadata. Check the screen positions before editing again.
 
 Finish or cancel transfers, return control locally and quit every Tetituts process using the package or profile. Closing the window leaves the app running. Temporarily disable any login item or launcher that would restart an older copy. Before installing, confirm in Task Manager or Activity Monitor that the old app has exited and another installer is not running.
 

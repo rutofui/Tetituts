@@ -104,7 +104,7 @@ export function mountNavigation(doc, show, ctx) {
   session.append(status, progress, shortcut, action, check);
   toolbar?.append(head, session);
   let view, shortcutFailure, current;
-  const shortcutKey = state => JSON.stringify([state?.controlled_by?.peer, state?.settings?.chord]);
+  const shortcutKey = state => JSON.stringify([state?.controlled_by?.peer, state?.shared_controllers, state?.settings?.chord]);
   function clearShortcutFailure() {
     if (shortcutFailure) ctx.dismiss_notice(shortcutFailure.notice);
     shortcutFailure = null;

@@ -15,7 +15,7 @@
 //!   dipakai. TEMUAN (Xvfb): server membungkam raw event salinan master selama ada grab pada
 //!   master itu, tetapi raw event slave tetap sampai; karena itu gerak tetap mengalir di tepi
 //!   layar dan chord tetap terdeteksi walau grab aktif atau hilang.
-//! - `Observe`: tanpa grab. Tuts/tombol/gerak dilaporkan apa adanya (tidak ditelan) dan posisi
+//! - `Observe`: tanpa grab. Hanya chord, tombol mouse dan gerak dilaporkan (tidak ditelan) dan posisi
 //!   pointer (`QueryPointer`, piksel root = ruang logis `MonitorInfo` X11, skala 1:1) dikirim
 //!   sebagai `Captured::Pointer`. Auto-repeat tuts tidak diteruskan (pengulangan dikelola tujuan).
 //! - `Suppress`: `GrabKeyboard` + `GrabPointer` di root (owner_events=false) + kursor disembunyikan
@@ -453,6 +453,7 @@ impl Core {
         } = self;
         let moved = decoder.decode(ctl.chord(), suppress, raw, now, &mut |o| match o {
             Out::Chord => chord = true,
+            Out::Input(Input::Down(Ctl::Key(_)) | Input::Up(Ctl::Key(_))) if !suppress => {}
             Out::Input(input) => pump.input(input, now),
         });
         if !chord {
@@ -1649,7 +1650,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
 
         g.on_x_raw(42, key(0x14, true), now);
-        assert_eq!(inputs(&rx), [Input::Down(Ctl::Key(0x14))]);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
@@ -2247,8 +2248,8 @@ mod tests {
             c.on_raw(raw, t);
         }
         let got = drain(&rx);
-        // Esc biasa diteruskan; Q = chord
-        assert!(got.iter().any(|e| matches!(
+        // Only the shortcut leaves Observe, never a regular key.
+        assert!(!got.iter().any(|e| matches!(
             e,
             Captured::Input {
                 input: Input::Down(Ctl::Key(ESC)),
@@ -2662,7 +2663,7 @@ mod tests {
 
         #[test]
         #[ignore = "butuh server X: platform/linux/tests/xvfb/jalankan.sh"]
-        fn xvfb_capture_observe_sees_keys_and_buttons_without_swallowing() {
+        fn xvfb_capture_observe_filters_keys_and_reports_buttons() {
             let mut rig = Rig::new(4096);
             rig.key(K_A, true);
             rig.key(K_A, false);
@@ -2678,8 +2679,8 @@ mod tests {
                 )
             });
             let i = Rig::inputs(&got);
-            assert!(i.contains(&Input::Down(Ctl::Key(A))), "{i:?}");
-            assert!(i.contains(&Input::Up(Ctl::Key(A))), "{i:?}");
+            assert!(!i.contains(&Input::Down(Ctl::Key(A))), "{i:?}");
+            assert!(!i.contains(&Input::Up(Ctl::Key(A))), "{i:?}");
             assert!(
                 i.contains(&Input::Down(Ctl::Button(2))),
                 "X kanan -> K-1 2: {i:?}"

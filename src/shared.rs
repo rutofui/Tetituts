@@ -6,7 +6,7 @@
 //! Hanya dua penulis keyakinan: (W1) perangkat mengklaim untuk DIRINYA
 //! ([`Shared::claim`]); (W2) pemegang lama setelah serah-terima tepi selesai
 //! ([`Shared::handed_off`]). Selebihnya hanya mengadopsi yang lebih tinggi.
-//! Keyakinan tidak pernah kembali ke `None` setelah ada klaim.
+//! Mematikan mode bersama menghapus keyakinan lama.
 
 use crate::proto::{DenyReason, DeviceId, EndReason};
 use std::collections::BTreeSet;
@@ -145,6 +145,12 @@ impl Shared {
         if on {
             self.announce_all(&mut acts);
             self.try_follow(now, &mut acts);
+        } else {
+            self.belief = Belief::default();
+            self.following = None;
+            self.hard_lost = false;
+            self.acc = 0;
+            self.last_motion = None;
         }
         self.show(&mut acts);
         acts
@@ -205,6 +211,23 @@ impl Shared {
             return acts;
         }
         if other > self.belief {
+            // A claim comes from its owner. A handoff is announced by the previous
+            // owner after the Focus lease has been granted. Other peers can only
+            // reiterate an existing belief, not nominate a new owner.
+            let handoff = self.belief.holder == Some(from)
+                && other.epoch == self.belief.epoch.saturating_add(1)
+                && other.holder.is_some();
+            // A disconnected spoke can learn who took over, but never follow
+            // an unconnected device. Preserve the epoch for its next local claim.
+            if other.epoch == 0
+                || other.epoch >= u64::MAX - 1
+                || other.epoch.saturating_sub(self.belief.epoch) > 1_000_000
+                || (other.holder != Some(from)
+                    && !handoff
+                    && !(self.belief.epoch == 0 && other.holder == Some(self.me)))
+            {
+                return acts;
+            }
             self.belief = other;
             self.hard_lost = false;
             self.retry_at = None;
@@ -376,11 +399,17 @@ impl Shared {
 
     /// Epoch saya selalu = epoch tertinggi yang pernah terlihat (yang lebih
     /// tinggi pasti diadopsi), jadi `+1` di sini = `max(terlihat) + 1`.
-    /// Di `u64::MAX` tidak ada tulisan lagi; urutan id yang memutuskan.
+    /// Local control takes precedence even if older state exhausted the counter.
     fn write(&mut self, holder: DeviceId, acts: &mut Vec<Act>) {
-        let Some(epoch) = self.belief.epoch.checked_add(1) else {
-            return;
-        };
+        let epoch = self
+            .belief
+            .epoch
+            .checked_add(1)
+            .filter(|n| *n < u64::MAX - 1)
+            .unwrap_or(1);
+        if holder == self.me {
+            self.following = None;
+        }
         self.belief = Belief {
             epoch,
             holder: Some(holder),
@@ -548,8 +577,9 @@ mod tests {
         let mut s = node(A, &[B, C], t);
         s.on_holder_msg(C, b(1, Some(C)), t);
         s.on_following(C, t);
+        assert!(s.on_holder_msg(B, b(2, Some(A)), t).is_empty());
         assert_eq!(
-            s.on_holder_msg(B, b(2, Some(A)), t),
+            s.on_holder_msg(C, b(2, Some(A)), t),
             vec![Act::Local, Act::HolderChanged(Some(A))]
         );
     }
@@ -572,8 +602,13 @@ mod tests {
         // epoch penuh: tidak ada tulisan, tidak panik
         s.on_became_local(t);
         s.on_holder_msg(B, b(u64::MAX, Some(B)), t);
-        assert_eq!(s.claim(), vec![]);
-        assert_eq!(s.belief(), b(u64::MAX, Some(B)));
+        assert_eq!(s.belief(), b(2, Some(B)));
+        s.claim();
+        assert_eq!(s.belief(), b(3, Some(A)));
+        assert!(s.tick(t + RETRY_MAX).is_empty());
+        s.belief = b(u64::MAX, Some(B));
+        s.claim();
+        assert_eq!(s.holder(), Some(A));
     }
 
     #[test]
@@ -787,14 +822,7 @@ mod tests {
         s.on_holder_msg(B, b(1, Some(B)), t);
         assert_eq!(s.set_enabled(false, t), vec![Act::HolderChanged(None)]);
         assert_eq!(s.next_deadline(), None);
-        assert_eq!(
-            s.set_enabled(true, t),
-            vec![
-                ann(B, 1, Some(B)),
-                Act::Follow(B),
-                Act::HolderChanged(Some(B))
-            ]
-        );
+        assert_eq!(s.set_enabled(true, t), vec![ann(B, 0, None)]);
     }
 
     // ------------------------------------------------------------- simulasi

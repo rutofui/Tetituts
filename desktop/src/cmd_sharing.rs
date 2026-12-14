@@ -43,9 +43,10 @@ pub(crate) fn require_sharing(rt: &Rt) -> Result<(), EngineError> {
 #[tauri::command(async)]
 pub fn pick_send_files<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
+    rt: tauri::State<'_, Rt>,
 ) -> Result<Vec<String>, EngineError> {
     use tauri_plugin_dialog::DialogExt;
-    window
+    let files: Vec<String> = window
         .dialog()
         .file()
         .set_parent(&window)
@@ -60,7 +61,12 @@ pub fn pick_send_files<R: tauri::Runtime>(
                 .into_string()
                 .map_err(|_| invalid("The file name must be valid UTF-8."))
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    rt.selections
+        .lock()
+        .unwrap()
+        .add_files(&files.iter().map(PathBuf::from).collect::<Vec<_>>());
+    Ok(files)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -93,7 +99,16 @@ pub fn files_send(
         check_abs_path("paths", p)?;
     }
     let peer = peer.device_id();
-    let paths = paths.into_iter().map(PathBuf::from).collect();
+    let paths: Vec<_> = paths.into_iter().map(PathBuf::from).collect();
+    if via.is_some() && relayed != Some(true) {
+        return Err(invalid("Choose a controller only for relayed transfers."));
+    }
+    if !rt.selections.lock().unwrap().take_files(&paths) {
+        return Err(invalid(
+            "Select these local files again using the file picker or drag and drop.",
+        ));
+    }
+    let paths_for_retry = paths.clone();
     let cmd = match (relayed, via) {
         (Some(true), Some(via)) => EngineCommand::SendFilesVia { peer, paths, via },
         (_, Some(_)) => return Err(invalid("Choose a controller only for relayed transfers.")),
@@ -104,7 +119,12 @@ pub fn files_send(
         },
         (None, None) => EngineCommand::SendFiles { peer, paths },
     };
-    match rt.call(cmd)? {
+    let selected = paths_for_retry;
+    let result = rt.call(cmd);
+    if result.is_err() {
+        rt.selections.lock().unwrap().add_files(&selected);
+    }
+    match result? {
         Reply::Offer { offer } => Ok(json!({ "offer": hexid::encode(&offer) })),
         _ => Err(unexpected()),
     }
@@ -115,9 +135,11 @@ pub fn transfer_answer(
     rt: tauri::State<'_, Rt>,
     offer: OfferArg,
     accept: bool,
+    token: String,
 ) -> Result<(), EngineError> {
     require_sharing(&rt)?;
     rt.done(EngineCommand::AnswerTransfer {
+        token,
         offer: offer.offer_id(),
         accept,
     })
@@ -385,7 +407,7 @@ mod tests {
         let h = Harness::new();
         clipboard_send(h.rt(), P).unwrap();
         clipboard_pause(h.rt(), true).unwrap();
-        transfer_answer(h.rt(), O, false).unwrap();
+        transfer_answer(h.rt(), O, false, "1".into()).unwrap();
         transfer_cancel(h.rt(), O).unwrap();
         assert_eq!(
             h.sent(),
@@ -394,7 +416,8 @@ mod tests {
                 EngineCommand::ClipboardPause(true),
                 EngineCommand::AnswerTransfer {
                     offer: [0x22; 16],
-                    accept: false
+                    accept: false,
+                    token: "1".into()
                 },
                 EngineCommand::CancelTransfer { offer: [0x22; 16] },
             ]
@@ -408,7 +431,7 @@ mod tests {
             clipboard_send(h.rt(), P),
             clipboard_pause(h.rt(), true),
             files_send(h.rt(), P, vec![abs("/tmp/a")], Some(false), None).map(|_| ()),
-            transfer_answer(h.rt(), O, true),
+            transfer_answer(h.rt(), O, true, "1".into()),
             transfer_resolve(h.rt(), O, Vec::new()),
             transfer_cancel(h.rt(), O),
         ];
@@ -430,6 +453,11 @@ mod tests {
     #[test]
     fn files_send_returns_lowercase_hex_offer() {
         let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [0xAB; 16] }));
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .add_files(&[abs("/tmp/a.txt").into(), abs("/tmp/d").into()]);
         let v = files_send(
             h.rt(),
             P,
@@ -455,6 +483,11 @@ mod tests {
     fn reviewed_file_routes_reach_the_engine_unchanged() {
         for relayed in [false, true] {
             let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [1; 16] }));
+            h.rt()
+                .selections
+                .lock()
+                .unwrap()
+                .add_files(&[abs("/tmp/test").into()]);
             files_send(h.rt(), P, vec![abs("/tmp/test")], Some(relayed), None).unwrap();
             assert_eq!(
                 h.sent(),
@@ -474,6 +507,11 @@ mod tests {
             controller: [7; 32],
             session: "123".into(),
         };
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .add_files(&[abs("/tmp/test").into()]);
         let send = |relayed| {
             files_send(
                 h.rt(),
@@ -496,6 +534,7 @@ mod tests {
         let too_many = vec![abs("/a"); MAX_PATHS + 1];
         for paths in [
             Vec::new(),
+            vec![abs("/tmp/not-selected")],
             vec!["relatif/x".to_string()],
             vec![abs("/a/../b")],
             vec![abs("/a"), String::new()],

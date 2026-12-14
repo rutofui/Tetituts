@@ -154,14 +154,15 @@ impl Client {
     }
 
     fn publish(&self, payload: Payload, expect: u64, clear: bool) -> Result<u64, ClipWriteError> {
-        let mut state = self.lock();
+        let state = self.lock();
         let access = state
             .access
-            .as_ref()
+            .clone()
             .ok_or_else(|| ClipWriteError::Io(unsupported()))?;
         if !state.tokens.is(expect) || (clear && state.selection.payload.is_none()) {
             return Err(ClipWriteError::Changed);
         }
+        drop(state);
         let mimes: Vec<_> = payload.iter().map(|(mime, _)| *mime).collect();
         let options = SetSelectionOptions::default().set_mime_types(&mimes);
         zbus::block_on(bounded(
@@ -170,6 +171,15 @@ impl Client {
                 .set_selection(access.session.as_ref(), options),
         ))
         .map_err(ClipWriteError::Io)?;
+        let mut state = self.lock();
+        if !state.tokens.is(expect)
+            || !state
+                .access
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &access))
+        {
+            return Err(ClipWriteError::Changed);
+        }
         state.published(payload);
         Ok(state.tokens.token)
     }

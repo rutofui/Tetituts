@@ -284,7 +284,7 @@ pub fn denormalize(norm: u16, span: u32) -> i32 {
         return 0;
     }
     let last = u64::from(span) - 1;
-    ((u64::from(norm) * last + NORM_MAX / 2) / NORM_MAX) as i32
+    ((u64::from(norm) * last + NORM_MAX / 2) / NORM_MAX).min(i32::MAX as u64) as i32
 }
 
 #[cfg(test)]
@@ -293,6 +293,7 @@ mod tests {
 
     #[test]
     fn normalize_boundaries() {
+        assert_eq!(denormalize(u16::MAX, u32::MAX), i32::MAX);
         for span in [0, 1] {
             for c in [i32::MIN, -1, 0, 1, i32::MAX] {
                 assert_eq!(normalize(c, span), 0);

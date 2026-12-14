@@ -35,12 +35,21 @@ impl ProfileLock {
     }
 }
 
-fn private_directory(path: &Path) -> io::Result<()> {
+pub(crate) fn private_directory(path: &Path) -> io::Result<()> {
     let mut dirs = fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-    dirs.create(path)
+    dirs.create(path)?;
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return Err(io::Error::other("Expected a private profile directory"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
@@ -212,7 +221,7 @@ fn validate_name(name: &str) -> Result<(), String> {
             "The profile name \"{name}\" must not start with '-'."
         ));
     }
-    if name == "." || name == ".." {
+    if name.ends_with('.') {
         return Err(format!("The profile name \"{name}\" is not allowed."));
     }
     let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
@@ -459,6 +468,8 @@ mod tests {
             "a\\b",
             ".",
             "..",
+            "...",
+            "x..",
             "-x",
             "--port",
             "é",
@@ -476,7 +487,7 @@ mod tests {
     #[test]
     fn accepts_the_run_profile_sh_character_set() {
         // run-profile.sh menerima `^[A-Za-z0-9._-]+$`; contoh dari review m-3.
-        for good in ["Uji.1", "uji_b", "Besar", "a.b-c_D", "...", "x.."] {
+        for good in ["Uji.1", "uji_b", "Besar", "a.b-c_D", ".x"] {
             let p = args(&["--profile", good]).unwrap_or_else(|e| panic!("{good}: {e}"));
             assert_eq!(p.name.as_deref(), Some(good.to_ascii_lowercase().as_str()));
         }

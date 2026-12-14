@@ -125,6 +125,11 @@ fn adapters_for(backend: Backend, opts: &AdapterOpts) -> io::Result<Adapters> {
     // Session dan power selalu dari akar (logind/D-Bus), fallback nol.
     if let Ok(session) = session::Watch::new() {
         set.session = Box::new(session);
+    } else {
+        #[cfg(target_os = "linux")]
+        {
+            set.session = Box::new(session::RetryingWatch);
+        }
     }
     if let Ok(power) = power::Guard::new(opts) {
         set.power = Box::new(power);

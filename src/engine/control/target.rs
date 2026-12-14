@@ -368,6 +368,7 @@ impl Tgt {
 
     pub(super) fn on_in(&mut self, m: TgtIn, now: Instant) -> bool {
         match m {
+            TgtIn::Network => unreachable!("handled by worker"),
             TgtIn::Cmd(TgtCmd::Shutdown) => {
                 self.shutdown();
                 return false;
@@ -469,9 +470,7 @@ impl Tgt {
             }
             TgtCmd::End { why } => {
                 self.end_active(why);
-                if why != EndReason::Takeover {
-                    self.end_shared(why);
-                }
+                self.end_shared(why);
             }
             TgtCmd::EndShared { ack } => {
                 // Host yang masih dikendalikan lease klasik tidak boleh menahan
@@ -488,6 +487,13 @@ impl Tgt {
             // Tanpa menunggu di aktor. Slot yang pelepasan tutsnya tertunda
             // diselesaikan oleh retry, lalu dilaporkan lewat LeaseEnded.
             TgtCmd::DisableShared => self.end_shared(EndReason::Released),
+            TgtCmd::EndBroadcast { peer } => {
+                if self.owner.is_some_and(|(p, _)| p == peer)
+                    && matches!(self.purpose, Some(LeasePurpose::Broadcast { .. }))
+                {
+                    self.end_active(EndReason::Revoked);
+                }
+            }
             TgtCmd::EndPeer { peer, why } => {
                 if self.lease.active_conn().is_some() && self.owner.is_some_and(|(p, _)| p == peer)
                 {
@@ -721,7 +727,7 @@ impl Tgt {
     }
 }
 
-pub(super) fn tgt_main(mut t: Tgt, rx: Receiver<TgtIn>) {
+pub(super) fn tgt_main(mut t: Tgt, rx: Receiver<TgtIn>, network: Arc<RemoteQueue<TgtIn>>) {
     loop {
         let now = Instant::now();
         let got = match t.next_deadline() {
@@ -733,6 +739,11 @@ pub(super) fn tgt_main(mut t: Tgt, rx: Receiver<TgtIn>) {
         };
         match got {
             Ok(m) => {
+                let m = if matches!(m, TgtIn::Network) {
+                    network.pop()
+                } else {
+                    m
+                };
                 if !t.on_in(m, Instant::now()) {
                     return;
                 }

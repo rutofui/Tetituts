@@ -128,10 +128,28 @@ fn serve(payload: &Arc<Payload>, mime: &str, fd: OwnedFd) {
     let Some(idx) = payload.iter().position(|(m, _)| *m == mime) else {
         return; // fd ditutup
     };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static WRITERS: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            WRITERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    if WRITERS
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < 8).then_some(n + 1)
+        })
+        .is_err()
+    {
+        return;
+    }
+    let permit = Permit;
     let payload = Arc::clone(payload);
     let _ = std::thread::Builder::new()
         .name("tetituts-wl-clip-send".into())
         .spawn(move || {
+            let _permit = permit;
             let _ = zbus::block_on(super::write_pipe(fd, &payload[idx].1));
         });
 }

@@ -147,6 +147,26 @@ test("pembatalan tanpa status palsu sampai backend berubah", async () => {
   assert.match(txt(m.root), /Canceled/);
 });
 
+test("an answer belongs to the manifest currently in view", async () => {
+  const review = { token: "921", entries: [["docs/<file>.txt", 318]] };
+  const m = await open(s => {
+    s.transfers = [{ ...s.transfers[1], state: { type: "offered" }, review }];
+  });
+  assert.match(txt(m.root), /docs\/<file>\.txt/);
+  one(m.root, /^Accept$/).click();
+  await tick();
+  assert.deepEqual(m.ipc.calls().find(c => c.cmd === "transfer_answer").args,
+    { offer: RECV, accept: true, token: "921" });
+  const next = structuredClone(m.s);
+  next.transfers[0].review = { token: "922", entries: [["replacement.txt", 318]] };
+  m.panel.update(next);
+  assert.match(txt(m.root), /replacement\.txt/);
+  one(m.root, /^Decline$/).click();
+  await tick();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "transfer_answer").at(-1).args.token, "922");
+  m.panel.unmount();
+});
+
 test("an offer accepts only one answer until the engine confirms it, without guessing its origin", async () => {
   const m = await open((s) => { s.transfers = [{ ...s.transfers[1], state: { type: "offered" } }]; });
   assert.match(txt(m.root), /Receiving via Mac Mini.*Accept this transfer\?/);

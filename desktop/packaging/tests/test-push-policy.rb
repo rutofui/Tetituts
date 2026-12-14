@@ -60,7 +60,13 @@ class PushPolicy < Minitest::Test
     assert_equal %w[manual updater], delivery.fetch("options")
     jobs = workflow.fetch("jobs")
     assert_equal "inputs.mode == 'candidate'", jobs.fetch("reserve").fetch("if")
-    assert_equal "reserve", jobs.fetch("build").fetch("needs")
+    assert_equal %w[reserve sign], jobs.fetch("build").fetch("needs")
+    assert_equal "compile", jobs.fetch("sign").fetch("needs")
+    assert_equal %w[authorize reserve], jobs.fetch("compile").fetch("needs")
+    refute_includes jobs.fetch("compile").to_json, "secrets."
+    assert_includes jobs.fetch("compile").to_json, "--no-bundle"
+    refute_includes jobs.fetch("sign").to_json, "tauri.js build"
+    assert_includes jobs.fetch("sign").to_json, "tauri.js bundle"
     assert_equal "inputs.mode == 'promote'", jobs.fetch("verify").fetch("if")
     assert_equal "verify", jobs.fetch("publish").fetch("needs")
     assert_equal "read", workflow.fetch("permissions").fetch("contents")
@@ -69,7 +75,7 @@ class PushPolicy < Minitest::Test
       job.fetch("steps", []).select { |s| s["uses"].to_s.start_with?("actions/upload-artifact@") }
          .map { |s| [id, s.fetch("with").fetch("path")] }
     end
-    assert_equal [["build", "release/native-${{ matrix.target }}.sha256"], ["verify", "promotion.json"]], uploads
+    assert_equal [["compile", "unsigned/"], ["sign", "release/"], ["build", "release/native-${{ matrix.target }}.sha256"], ["verify", "promotion.json"]], uploads
     refute_includes File.read(path), "draft-snapshot"
     steps = jobs.fetch("build").fetch("steps")
     upload = steps.find { |step| step["name"] == "Upload verified packages directly to the reserved draft" }
@@ -77,7 +83,7 @@ class PushPolicy < Minitest::Test
     encoded, status = Open3.capture2e({"name" => "Tetituts test+.exe"}, "bash", "-ec", encode)
     assert status.success?, encoded
     assert_equal "Tetituts%20test%2B.exe", encoded
-    config = steps.find { |s| s["name"] == "Build production bytes" }.fetch("run")
+    config = jobs.fetch("sign").fetch("steps").find { |s| s["name"] == "Bundle and sign compiled bytes" }.fetch("run")
     js = config.match(/node --input-type=module <<'JS'\n(.+?)\nJS/m)[1]
     %w[darwin windows].product(%w[manual updater]).each do |target, delivery|
       Dir.mktmpdir do |dir|

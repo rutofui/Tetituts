@@ -85,7 +85,7 @@ impl CaptureQueue {
     /// Batas darurat X11 untuk menerima event esensial saat engine tidak
     /// menguras antrean sama sekali. Adaptor lain mempertahankan semua event.
     pub fn with_backlog_limit(mut self, max: usize) -> Self {
-        self.backlog_limit = max;
+        self.backlog_limit = max.max(1);
         self
     }
 
@@ -147,9 +147,39 @@ impl CaptureQueue {
                 self.spill();
                 if self.backlog.len() >= self.backlog_limit {
                     self.dropped += 1;
-                } else {
-                    self.backlog.push_back(event);
+                    if let Some(i) = self.backlog.iter().position(|e| {
+                        matches!(
+                            e,
+                            Captured::Pointer { .. }
+                                | Captured::Input {
+                                    input: Input::Motion { .. } | Input::Scroll { .. },
+                                    ..
+                                }
+                        )
+                    }) {
+                        self.backlog.remove(i);
+                    } else if matches!(
+                        event,
+                        Captured::Chord(_) | Captured::ForceLocal(_) | Captured::Stopped(_)
+                    ) {
+                        self.backlog.pop_front();
+                    } else {
+                        // Losing a discrete input makes further forwarding unsafe.
+                        if !self.backlog.iter().any(|e| {
+                            matches!(
+                                e,
+                                Captured::ForceLocal(_) | Captured::Chord(_) | Captured::Stopped(_)
+                            )
+                        }) {
+                            self.backlog.clear();
+                            self.backlog
+                                .push_back(Captured::ForceLocal(super::ForceReason::Overflow));
+                        }
+                        self.flush(now);
+                        return;
+                    }
                 }
+                self.backlog.push_back(event);
             }
         }
         self.flush(now);
@@ -162,7 +192,11 @@ impl CaptureQueue {
 
     fn spill(&mut self) {
         self.samples.drain_to(|event| {
-            self.backlog.push_back(event);
+            if self.backlog.len() < self.backlog_limit {
+                self.backlog.push_back(event);
+            } else {
+                self.dropped += 1;
+            }
             true
         });
     }

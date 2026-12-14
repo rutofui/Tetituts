@@ -246,9 +246,11 @@ fn discovery_change(event: ServiceEvent) -> Option<DiscoveryChange> {
                 || service.port == 0
                 || name.is_empty()
                 || name.chars().any(char::is_control)
+                || crate::tailscale::sanitize_name(&name).is_empty()
             {
                 return Some(DiscoveryChange::Removed(fullname));
             }
+            let name = crate::tailscale::sanitize_name(&name);
             addresses.sort_unstable();
             addresses.dedup();
             let id8 = service
@@ -277,7 +279,13 @@ fn scoped_socket(address: &ScopedIp, port: u16) -> Option<SocketAddr> {
         _ => return None,
     };
     // Tailscale has its own candidate source; keep its addresses out of LAN candidates.
-    if !usable_lan_address(ip) || is_tailscale_addr(ip) {
+    if !usable_lan_address(ip)
+        || is_tailscale_addr(ip)
+        || match ip {
+            IpAddr::V4(v) => !v.is_private() && !v.is_link_local(),
+            IpAddr::V6(v) => !v.is_unique_local() && !v.is_unicast_link_local(),
+        }
+    {
         return None;
     }
     match ip {
@@ -539,7 +547,7 @@ mod tests {
             SERVICE_TYPE,
             "Desk.PC",
             "desk.local.",
-            "192.0.2.8".parse::<IpAddr>().unwrap(),
+            "192.168.2.8".parse::<IpAddr>().unwrap(),
             24832,
             None,
         )
@@ -553,14 +561,14 @@ mod tests {
             Some(DiscoveryChange::Upsert(DiscoveredPeer {
                 fullname: fullname.clone(),
                 name: "Desk.PC".into(),
-                addresses: vec!["192.0.2.8:24832".parse().unwrap()],
+                addresses: vec!["192.168.2.8:24832".parse().unwrap()],
                 id8: None,
             }))
         );
         let mut updated = original;
         updated.addresses.clear();
         for host in [
-            "2001:db8::1",
+            "fd01:db8::1",
             "127.0.0.1",
             "ff02::1",
             "fe80::1",
@@ -568,8 +576,8 @@ mod tests {
             "::ffff:0.0.0.0",
             "::ffff:255.255.255.255",
             "::ffff:224.0.0.1",
-            "::ffff:192.0.2.8",
-            "192.0.2.8",
+            "::ffff:192.168.2.8",
+            "192.168.2.8",
         ] {
             updated
                 .addresses
@@ -581,8 +589,8 @@ mod tests {
                 fullname: fullname.clone(),
                 name: "Desk.PC".into(),
                 addresses: vec![
-                    "192.0.2.8:24832".parse().unwrap(),
-                    "[2001:db8::1]:24832".parse().unwrap(),
+                    "192.168.2.8:24832".parse().unwrap(),
+                    "[fd01:db8::1]:24832".parse().unwrap(),
                 ],
                 id8: None,
             }))
@@ -679,7 +687,7 @@ mod tests {
 
     #[test]
     fn browser_reads_id8_from_txt() {
-        let peer = wildcard_peer("Desk", "0a1b2c3d", "192.0.2.8", 24832);
+        let peer = wildcard_peer("Desk", "0a1b2c3d", "192.168.2.8", 24832);
         assert_eq!(peer.id8.as_deref(), Some("0a1b2c3d"));
         assert_eq!(peer.name, "Desk");
 
@@ -689,7 +697,7 @@ mod tests {
                     SERVICE_TYPE,
                     "Desk",
                     "desk.local.",
-                    "192.0.2.8",
+                    "192.168.2.8",
                     24832,
                     props,
                 )
@@ -720,7 +728,7 @@ mod tests {
         id[4] = 0xff;
         assert_eq!(id8_of(&id), "0a1b2cd3");
         assert_eq!(id8_of(&[0; 32]), "00000000");
-        let peer = wildcard_peer("Desk", "0a1b2c3d", "192.0.2.8", 1);
+        let peer = wildcard_peer("Desk", "0a1b2c3d", "192.168.2.8", 1);
         assert!(peer.is_self("0a1b2c3d"));
         assert!(peer.is_self("0A1B2C3D"));
         assert!(!peer.is_self("0a1b2c3e"));
@@ -733,8 +741,8 @@ mod tests {
         let mut candidates = LanCandidates::new();
         // mdns-sd renames a conflicting instance to "<name> (2)", so the realistic case is
         // equal base name, distinct fullnames, same address and port, different id8.
-        let a = wildcard_peer("Desk", "00000001", "192.0.2.8", 24832);
-        let b = wildcard_peer("Desk (2)", "00000002", "192.0.2.8", 24832);
+        let a = wildcard_peer("Desk", "00000001", "192.168.2.8", 24832);
+        let b = wildcard_peer("Desk (2)", "00000002", "192.168.2.8", 24832);
         assert_ne!(a.fullname, b.fullname);
         assert!(candidates.apply(DiscoveryChange::Upsert(a.clone())));
         assert!(candidates.apply(DiscoveryChange::Upsert(b)));
@@ -744,7 +752,7 @@ mod tests {
         assert!(candidates.iter().any(|p| p.is_self("00000001")));
         assert!(candidates.iter().any(|p| p.is_self("00000002")));
         // Same fullname is one candidate (key is fullname).
-        let same_name = wildcard_peer("Desk", "00000003", "192.0.2.8", 24832);
+        let same_name = wildcard_peer("Desk", "00000003", "192.168.2.8", 24832);
         assert!(candidates.apply(DiscoveryChange::Upsert(same_name)));
         assert_eq!(candidates.len(), 2);
         let first = candidates.iter().next().unwrap().clone();
@@ -760,7 +768,7 @@ mod tests {
         let peer = |n: usize, port: u16| DiscoveredPeer {
             fullname: format!("p{n:03}._tetituts._tcp.local."),
             name: format!("p{n}"),
-            addresses: vec![SocketAddr::new("192.0.2.1".parse().unwrap(), port)],
+            addresses: vec![SocketAddr::new("192.168.2.1".parse().unwrap(), port)],
             id8: None,
         };
         for n in 0..MAX_CANDIDATES {
@@ -779,11 +787,11 @@ mod tests {
     #[test]
     fn advertisable_ip_excludes_loopback_and_tailscale_by_range() {
         for ok in [
-            "192.0.2.8",
+            "192.168.2.8",
             "10.1.2.3",
             "100.63.255.255",
             "100.128.0.1",
-            "2001:db8::1",
+            "fd01:db8::1",
             "fe80::1",
         ] {
             assert!(advertisable_ip(ok.parse().unwrap()), "{ok}");
@@ -820,7 +828,7 @@ mod tests {
                 "{excluded}"
             );
         }
-        for kept in ["192.168.1.5", "10.1.2.3", "fe80::1", "2001:db8::1"] {
+        for kept in ["192.168.1.5", "10.1.2.3", "fe80::1", "fd01:db8::1"] {
             assert!(!excluded_interface_ip(&kept.parse().unwrap()), "{kept}");
         }
     }
@@ -830,7 +838,7 @@ mod tests {
         let mut resolved = wildcard_service_info(24832, "Desk", "0a1b2c3d")
             .unwrap()
             .as_resolved_service();
-        for ip in ["100.101.102.103", "fd7a:115c:a1e0::5", "192.0.2.8"] {
+        for ip in ["100.101.102.103", "fd7a:115c:a1e0::5", "192.168.2.8"] {
             resolved
                 .addresses
                 .insert(ScopedIp::from(ip.parse::<IpAddr>().unwrap()));
@@ -842,11 +850,11 @@ mod tests {
         };
         assert_eq!(
             peer.addresses,
-            vec!["192.0.2.8:24832".parse::<SocketAddr>().unwrap()]
+            vec!["192.168.2.8:24832".parse::<SocketAddr>().unwrap()]
         );
         resolved
             .addresses
-            .retain(|a| a.to_ip_addr() != "192.0.2.8".parse::<IpAddr>().unwrap());
+            .retain(|a| a.to_ip_addr() != "192.168.2.8".parse::<IpAddr>().unwrap());
         assert!(matches!(
             discovery_change(ServiceEvent::ServiceResolved(Box::new(resolved))),
             Some(DiscoveryChange::Removed(_))

@@ -187,6 +187,19 @@ fn rate_limiter_caps_burst_per_address_and_resets_after_window() {
 }
 
 #[test]
+fn separate_prefixes_keep_capacity_when_the_rate_table_is_full() {
+    let now = Instant::now();
+    let mut r = RateLimiter::new(1, Duration::from_secs(10));
+    assert!(r.allow("fd00::1".parse().unwrap(), now));
+    assert!(!r.allow("fd00::2".parse().unwrap(), now));
+    for i in 0..LIMITER_CAP {
+        assert!(r.allow(IpAddr::V4((i as u32).into()), now));
+    }
+    assert!(r.allow("fd01::1".parse().unwrap(), now));
+    assert_eq!(r.seen.len(), LIMITER_CAP);
+}
+
+#[test]
 fn handshake_slots_cap_at_eight_and_release() {
     let slots = Slots::new(8);
     let mut held: Vec<_> = (0..8).map(|_| slots.try_acquire().expect("slot")).collect();
@@ -1005,20 +1018,21 @@ fn silent_ble_pipes_never_take_ip_handshake_slots() {
         "BLE dibatasi slotnya sendiri"
     );
     assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 0, "slot IP utuh");
-    // Delapan sambungan TCP diam semuanya diterima (kuota IP penuh tersedia).
+    // Satu sumber hanya dapat memakai tiga slot meskipun BLE penuh.
     let mut conns: Vec<TcpStream> = (0..8)
         .map(|_| TcpStream::connect(addr).expect("tcp"))
         .collect();
     thread::sleep(Duration::from_millis(200));
     let mut byte = [0u8; 1];
-    let last = &mut conns[7];
+    let last = &mut conns[0];
     last.set_read_timeout(Some(Duration::from_millis(100)))
         .unwrap();
     assert!(
         matches!(last.read(&mut byte), Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut)),
-        "TCP ke-8 harus ditahan (diterima), bukan ditutup"
+        "TCP pertama harus ditahan (diterima), bukan ditutup"
     );
-    assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 8);
+    assert_eq!(s.net.slots.used.load(Ordering::SeqCst), 3);
+    assert!(s.net.slots.try_acquire().is_some());
     drop(pipes);
 }
 

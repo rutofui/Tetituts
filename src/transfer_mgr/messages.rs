@@ -244,7 +244,12 @@ impl TransferMgr {
         let Some(x) = self.xfers.get(&offer) else {
             return;
         };
-        if x.is_terminal() || x.phase == Phase::Queued || x.phase == Phase::Manifesting {
+        // A receiver may have committed a previous attempt before the link failed.
+        let resumed = x.role == Role::Out
+            && x.phase == Phase::Offered
+            && x.flags.attempt > 1
+            && x.purpose == Purpose::Drop;
+        if x.phase != Phase::Verified && !resumed {
             return;
         }
         let sender_ok = match x.role {
@@ -255,31 +260,27 @@ impl TransferMgr {
         if !sender_ok {
             return;
         }
-        if x.purpose == Purpose::Clipboard {
-            if x.phase != Phase::Verified {
-                return;
-            }
-            if entries.len() != x.top.len()
+        if x.purpose == Purpose::Clipboard
+            && (entries.len() != x.top.len()
                 || !entries
                     .iter()
                     .zip(&x.top)
                     .all(|((id, outcome), (expected, _))| {
                         id == expected && matches!(outcome, EntryOutcome::Published { .. })
-                    })
-            {
-                self.end(
-                    now,
-                    offer,
-                    TransferState::Failed {
-                        why: "verify_failed".into(),
-                    },
-                    CleanupReason::Failed,
-                    Some(CancelReason::VerifyFailed),
-                    None,
-                    out,
-                );
-                return;
-            }
+                    }))
+        {
+            self.end(
+                now,
+                offer,
+                TransferState::Failed {
+                    why: "verify_failed".into(),
+                },
+                CleanupReason::Failed,
+                Some(CancelReason::VerifyFailed),
+                None,
+                out,
+            );
+            return;
         }
         if x.role == Role::Relay {
             out.push(Effect::Send {

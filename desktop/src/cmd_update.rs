@@ -15,6 +15,7 @@ use tauri_plugin_updater::{Updater, UpdaterExt};
 
 #[derive(Serialize)]
 pub struct UpdateInfo {
+    profile: String,
     version: String,
     enabled: bool,
     reason: Option<&'static str>,
@@ -24,6 +25,10 @@ pub struct UpdateInfo {
 pub fn app_update_info<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> UpdateInfo {
     let reason = unavailable_reason(&app);
     UpdateInfo {
+        profile: app
+            .try_state::<crate::profile::Profile>()
+            .and_then(|v| v.name.clone())
+            .unwrap_or_else(|| "default".into()),
         version: app.package_info().version.to_string(),
         enabled: reason.is_none(),
         reason,
@@ -202,8 +207,15 @@ fn install_windows<R: tauri::Runtime>(
     .map_err(launch_error)?;
     // The helper has created the verified installer suspended. It will not resume until this
     // process has exited. A failed actor shutdown drops Prepared and cancels the helper's job.
-    prepared.approve().map_err(launch_error)?;
     permit.shutdown()?;
+    if let Err(error) = prepared.approve() {
+        // The actor is already stopped. Cancel the suspended helper before
+        // restarting the installed app, so no unapproved installer can run.
+        drop(prepared);
+        drop(reservation);
+        crate::windows_update::qa_report("failed", &error.to_string());
+        app.restart();
+    }
     app.manage(reservation);
     prepared.commit();
     crate::windows_update::qa_report("started", &update.version);
@@ -524,6 +536,7 @@ mod tests {
             emit: Arc::new(|_, _| {}),
             profile_dir: profile_a.clone(),
             sharing: true,
+            selections: Default::default(),
             startup_notices: Default::default(),
         });
 

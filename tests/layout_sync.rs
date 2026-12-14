@@ -25,6 +25,36 @@ use tetituts::testkit::{ManualClock, ManualSession, MemoryClipboard, NoPower, Re
 const WAIT: Duration = Duration::from_secs(6);
 const QUIET: Duration = Duration::from_millis(300);
 
+fn pair_layout(a: &TestPeer, b: &TestPeer) {
+    pair_with(
+        a,
+        b,
+        PairOpts {
+            host_perms: control(),
+            guest_perms: control(),
+            make_controller: true,
+            ..Default::default()
+        },
+    );
+}
+
+#[test]
+fn sender_grant_alone_cannot_replace_local_layout() {
+    let a = TestPeer::new("A");
+    let b = TestPeer::new("B");
+    pair(&a, &b, control(), true);
+    wait_session(&a, &b);
+    assert!(poll_until(WAIT, || canonical(&a).devs.len() == 2));
+    let Reply::Layout { mut doc, .. } = a.call_ok(Cmd::GetLayout) else {
+        panic!()
+    };
+    doc.devices[1].x = -3500;
+    a.call_ok(Cmd::ApplyLayout(doc));
+    assert!(never(QUIET, || canonical(&b)
+        .sync
+        .is_some_and(|m| !m.auto && m.origin == a.id)));
+}
+
 fn control() -> Perms {
     Perms {
         control: true,
@@ -80,7 +110,7 @@ fn never(window: Duration, mut cond: impl FnMut() -> bool) -> bool {
 fn initial_auto_placement_and_sync_between_two_devices() {
     let a = TestPeer::new("A");
     let b = TestPeer::new("B");
-    pair(&a, &b, control(), true);
+    pair_layout(&a, &b);
     wait_session(&a, &b);
 
     assert!(
@@ -109,7 +139,7 @@ fn initial_auto_placement_and_sync_between_two_devices() {
 fn manual_apply_layout_syncs_bidirectionally() {
     let a = TestPeer::new("A");
     let b = TestPeer::new("B");
-    pair(&a, &b, control(), true);
+    pair_layout(&a, &b);
     wait_session(&a, &b);
 
     assert!(poll_until(WAIT, || {
@@ -284,7 +314,7 @@ fn changing_only_detected_monitors_conflicts_with_an_open_editor() {
 fn offline_editor_commits_converge_after_reconnect() {
     let a = TestPeer::new("A");
     let b = TestPeer::new("B");
-    pair(&a, &b, control(), true);
+    pair_layout(&a, &b);
     wait_session(&a, &b);
     assert!(poll_until(WAIT, || {
         let ca = canonical(&a);
@@ -342,9 +372,9 @@ fn star_topology_three_devices_converge_without_loop() {
     let b = TestPeer::new("B");
     let c = TestPeer::new("C");
 
-    pair(&a, &b, control(), true);
+    pair_layout(&a, &b);
     wait_session(&a, &b);
-    pair(&b, &c, control(), true);
+    pair_layout(&b, &c);
     wait_session(&b, &c);
 
     assert!(
@@ -377,7 +407,7 @@ fn star_topology_three_devices_converge_without_loop() {
 fn monitor_change_triggers_smart_reflow_and_sync() {
     let a = TestPeer::new("A");
     let b = TestPeer::new("B");
-    pair(&a, &b, control(), true);
+    pair_layout(&a, &b);
     wait_session(&a, &b);
 
     assert!(poll_until(WAIT, || {

@@ -1,4 +1,4 @@
-use super::channel::Cursor;
+use super::channel::bytes_before;
 use super::jobs::{classify_receive, Job};
 use super::recovery::{read_book, sweep_batch, valid_rel};
 use super::test_support::*;
@@ -70,6 +70,26 @@ fn ws4_k2_cancelled_worker_keeps_slot_until_return() {
         .sent
         .iter()
         .any(|(_, m)| matches!(m,Message::TransferOffer {offer,..} if *offer==first)));
+}
+
+#[test]
+fn reservations_follow_the_volume_when_the_receive_folder_changes() {
+    use super::workers::volume_need;
+    let root = tempfile::tempdir().unwrap();
+    let other = root.path().join("other");
+    std::fs::create_dir(&other).unwrap();
+    let volume = crate::transfer_storage::receive_volume(root.path()).unwrap();
+    assert_eq!(
+        crate::transfer_storage::receive_volume(&other).unwrap(),
+        volume
+    );
+    assert_eq!(volume_need(root.path(), 10, &[(other, 20)]), 30);
+    let missing = root.path().join("removed");
+    assert_eq!(
+        volume_need(root.path(), 1, &[(missing, u64::MAX)]),
+        u64::MAX
+    );
+    assert_eq!(volume_need(root.path(), 10, &[]), 10);
 }
 
 #[test]
@@ -362,6 +382,7 @@ fn hub_relay_meneruskan_tawaran_men_dial_dua_kaki_dan_gagal_bersih() {
     h.controller = true;
     h.add_peer(b, 1, true);
     h.add_peer(c, 1, true);
+    h.peers.get_mut(&c).unwrap().perms.control = true;
     h.inline = false;
     let mut x = part(tmp.path());
     up(&mut x, &mut h, b);
@@ -528,6 +549,14 @@ fn cancellation_between_atomic_save_and_worker_reply_keeps_local_results() {
     x.on_command(
         &mut HookCtx::new(&mut h),
         &EngineCommand::AnswerTransfer {
+            token: x
+                .views()
+                .into_iter()
+                .find(|v| v.offer == offer)
+                .unwrap()
+                .review
+                .unwrap()
+                .token,
             offer,
             accept: true,
         },
@@ -636,6 +665,14 @@ fn id_dipakai_ulang_setelah_berakhir_memulai_metadata_baru() {
         x.on_command(
             &mut cx,
             &EngineCommand::AnswerTransfer {
+                token: x
+                    .views()
+                    .into_iter()
+                    .find(|v| v.offer == offer)
+                    .unwrap()
+                    .review
+                    .unwrap()
+                    .token,
                 offer,
                 accept: false,
             },
@@ -709,6 +746,14 @@ fn resume_terima_setelah_pekerja_lama_kembali_lebih_dulu_tetap_menjawab() {
         x.on_command(
             &mut cx,
             &EngineCommand::AnswerTransfer {
+                token: x
+                    .views()
+                    .into_iter()
+                    .find(|v| v.offer == offer)
+                    .unwrap()
+                    .review
+                    .unwrap()
+                    .token,
                 offer,
                 accept: true,
             },
@@ -1202,7 +1247,7 @@ fn fase_tanpa_tenggat_dibatalkan_oleh_kait() {
 }
 
 #[test]
-fn kursor_progres_mengikuti_pemotongan_chunk() {
+fn progres_mulai_dari_offset_resume() {
     let m = transfer_manifest::validate(vec![
         ManifestEntry {
             path: "a".into(),
@@ -1221,11 +1266,9 @@ fn kursor_progres_mengikuti_pemotongan_chunk() {
         },
     ])
     .unwrap();
-    let mut c = Cursor::new(&m, Some((0, 0)));
-    assert_eq!(c.step_to(1), 10);
-    assert_eq!(c.step_to(2), 15);
-    assert_eq!(c.step_to(9), 15);
-    assert_eq!(Cursor::new(&m, None).step_to(5), 15);
+    assert_eq!(bytes_before(&m, Some((0, 3))), 3);
+    assert_eq!(bytes_before(&m, Some((2, 2))), 12);
+    assert_eq!(bytes_before(&m, None), 15);
 }
 
 // ---------------------------------------------------------------- PERBAIKAN 1
@@ -1256,6 +1299,7 @@ fn relay_hub(dir: &std::path::Path, offer: OfferId) -> (XferPart, MockHost, Devi
     h.controller = true;
     h.add_peer(b, 1, true);
     h.add_peer(c, 1, true);
+    h.peers.get_mut(&c).unwrap().perms.control = true;
     h.inline = false;
     let mut x = part(dir);
     up(&mut x, &mut h, b);
@@ -1395,6 +1439,14 @@ fn forget_membatalkan_penerimaan_berjalan_dan_membersihkan_staging() {
         x.on_command(
             &mut cx,
             &EngineCommand::AnswerTransfer {
+                token: x
+                    .views()
+                    .into_iter()
+                    .find(|v| v.offer == offer)
+                    .unwrap()
+                    .review
+                    .unwrap()
+                    .token,
                 offer,
                 accept: true,
             },

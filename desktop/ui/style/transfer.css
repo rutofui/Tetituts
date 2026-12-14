@@ -149,6 +149,10 @@ body:not(:has(.shell-session:not([hidden]))) .transfer-grid [data-transfers="pen
 }
 .transfer-grid .offer-summary { flex: 1 1 16rem; min-width: 0; }
 .transfer-grid .offer-summary p { margin: 0; }
+.transfer-grid .offer-files { margin-block: .5rem; }
+.transfer-grid .offer-files summary { cursor: pointer; }
+.transfer-grid .offer-files ol { max-height: 14rem; overflow: auto; overflow-wrap: anywhere; padding-inline-start: 2.2rem; }
+.transfer-grid .offer-files bdi { white-space: pre-wrap; }
 .transfer-grid .offer-summary :is([data-size], [data-deadline]) { display: inline-block; margin-inline-end: .8rem; }
 .transfer-grid .offer-actions { display: flex; flex-wrap: wrap; gap: .4rem; }
 .transfer-grid .offer-actions button { min-width: min(100%, 7.75em); }

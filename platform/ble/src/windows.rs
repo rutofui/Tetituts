@@ -310,6 +310,15 @@ fn find_char(
     v.GetAt(0).map_err(win)
 }
 
+struct Registration<F: FnOnce()>(Option<F>);
+impl<F: FnOnce()> Drop for Registration<F> {
+    fn drop(&mut self) {
+        if let Some(remove) = self.0.take() {
+            remove();
+        }
+    }
+}
+
 fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
     let dev = BluetoothLEDevice::FromBluetoothAddressAsync(addr)
         .and_then(|op| op.join())
@@ -349,7 +358,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
         let (end, drv) = pipe(mtu, PIPE_DEPTH);
 
         let d = drv.clone();
-        session
+        let mtu_token = session
             .MaxPduSizeChanged(&TypedEventHandler::new(
                 move |s: Ref<GattSession>, _: Ref<windows::core::IInspectable>| {
                     if let Ok(s) = s.ok() {
@@ -360,18 +369,28 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
             ))
             .map_err(win)?;
         let d = drv.clone();
-        dev.ConnectionStatusChanged(&TypedEventHandler::new(
-            move |s: Ref<BluetoothLEDevice>, _: Ref<windows::core::IInspectable>| {
-                if let Ok(s) = s.ok() {
-                    if s.ConnectionStatus()? == BluetoothConnectionStatus::Disconnected {
-                        d.close();
+        let session_guard = Registration(Some(move || {
+            let _ = session.RemoveMaxPduSizeChanged(mtu_token);
+            let _ = session.SetMaintainConnection(false);
+            let _ = session.Close();
+        }));
+        let status_token = dev
+            .ConnectionStatusChanged(&TypedEventHandler::new(
+                move |s: Ref<BluetoothLEDevice>, _: Ref<windows::core::IInspectable>| {
+                    if let Ok(s) = s.ok() {
+                        if s.ConnectionStatus()? == BluetoothConnectionStatus::Disconnected {
+                            d.close();
+                        }
                     }
-                }
-                Ok(())
-            },
-        ))
-        .map_err(win)?;
+                    Ok(())
+                },
+            ))
+            .map_err(win)?;
         let d = drv.clone();
+        let status_dev = dev.clone();
+        let status_guard = Registration(Some(move || {
+            let _ = status_dev.RemoveConnectionStatusChanged(status_token);
+        }));
         let value_token = tx
             .ValueChanged(&TypedEventHandler::new(
                 move |_: Ref<GattCharacteristic>, a: Ref<GattValueChangedEventArgs>| {
@@ -384,6 +403,10 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
                 },
             ))
             .map_err(win)?;
+        let subscribed = tx.clone();
+        let value_guard = Registration(Some(move || {
+            let _ = subscribed.RemoveValueChanged(value_token);
+        }));
         let w = tx
             .WriteClientCharacteristicConfigurationDescriptorAsync(
                 GattClientCharacteristicConfigurationDescriptorValue::Notify,
@@ -407,7 +430,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
                 comm_status(st.0, "tulis RX")
             },
             move || {
-                let _ = tx.RemoveValueChanged(value_token);
+                drop((value_guard, status_guard, session_guard));
                 let _ = dev2.Close();
             },
         );
@@ -492,7 +515,7 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
             PIPE_DEPTH,
         );
         let d = drv.clone();
-        client.MaxNotificationSizeChanged(&TypedEventHandler::new(
+        let size_token = client.MaxNotificationSizeChanged(&TypedEventHandler::new(
             move |c: Ref<GattSubscribedClient>, _: Ref<windows::core::IInspectable>| {
                 if let Ok(c) = c.ok() {
                     d.set_mtu(payload_from_notification(c.MaxNotificationSize()?));
@@ -510,7 +533,9 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
                     .map_err(win)?;
                 comm_status(r.Status().map_err(win)?.0, "notifikasi TX")
             },
-            || {},
+            move || {
+                let _ = client.RemoveMaxNotificationSizeChanged(size_token);
+            },
         );
         if s.incoming
             .as_ref()
@@ -594,13 +619,26 @@ impl Peripheral {
             .map_err(win)?;
 
         // Callback hanya mengambil Deferral; `.join()` dan Respond dikerjakan benang pekerja.
-        let (wtx, wrx) = channel::<(GattWriteRequestedEventArgs, Deferral)>();
+        let (wtx, wrx) =
+            std::sync::mpsc::sync_channel::<(GattWriteRequestedEventArgs, Deferral)>(PIPE_DEPTH);
+        let overflow = st.clone();
         let write_token = rx
             .WriteRequested(&TypedEventHandler::new(
                 move |_: Ref<GattLocalCharacteristic>, a: Ref<GattWriteRequestedEventArgs>| {
                     let a = a.ok()?;
                     let d = a.GetDeferral()?;
-                    let _ = wtx.send((a.clone(), d));
+                    if let Err(e) = wtx.try_send((a.clone(), d)) {
+                        let (_, deferred) = match e {
+                            std::sync::mpsc::TrySendError::Full(v)
+                            | std::sync::mpsc::TrySendError::Disconnected(v) => v,
+                        };
+                        let _ = deferred.Complete();
+                        let id = session_id(&a.Session()?)?;
+                        let client = lock(&overflow).clients.get(&id).cloned();
+                        if let Some(drv) = client {
+                            drv.close();
+                        }
+                    }
                     Ok(())
                 },
             ))
@@ -617,6 +655,9 @@ impl Peripheral {
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
+            }
+            for (_, pending) in wrx.try_iter() {
+                let _ = pending.Complete();
             }
         });
 

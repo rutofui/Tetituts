@@ -186,6 +186,7 @@ fn settings() -> Settings {
 fn transfers() -> Vec<TransferView> {
     vec![
         TransferView {
+            review: None,
             offer: OFFER_A,
             peer: WIN,
             direction: TransferDirection::Send,
@@ -203,6 +204,7 @@ fn transfers() -> Vec<TransferView> {
             can_drag: false,
         },
         TransferView {
+            review: None,
             offer: OFFER_B,
             peer: MAC,
             direction: TransferDirection::Receive,

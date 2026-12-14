@@ -69,11 +69,14 @@ impl Net {
 
     /// Jabat tangan diagnosis memakai ALPN `pair/1` (menerima sertifikat server mana
     /// pun); ia membuktikan layanan Tetituts menjawab, bukan identitas peer.
-    pub fn diagnose(&mut self, endpoint: String) {
+    pub fn diagnose(&mut self, endpoint: String) -> io::Result<()> {
+        static WORKERS: std::sync::LazyLock<Slots> = std::sync::LazyLock::new(|| Slots::new(2));
+        let permit = WORKERS.try_acquire().ok_or(io::ErrorKind::WouldBlock)?;
         let identity = self.identity.clone();
         let timeout = self.init_tuning.handshake_timeout;
         let ev = self.ev.clone();
-        let _ = spawn_named("tetituts-diagnose", move || {
+        spawn_named("tetituts-diagnose", move || {
+            let _permit = permit;
             let mut handshake = |stream: TcpStream, _addr: SocketAddr| -> io::Result<()> {
                 let _ = stream.set_nodelay(true);
                 connect_pairing(stream, &identity, timeout)
@@ -87,7 +90,8 @@ impl Net {
                 &mut handshake,
             );
             ev.net(NetEvent::Diagnosis { endpoint, steps });
-        });
+        })?;
+        Ok(())
     }
 
     /// Terapkan `DiscoveryChange`; kembalikan `true` bila kandidat berubah. Iklan ber-`id8`

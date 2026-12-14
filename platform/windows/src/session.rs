@@ -192,7 +192,7 @@ mod sys {
     use super::*;
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Once};
+    use std::sync::Arc;
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::RemoteDesktop::{
@@ -209,7 +209,6 @@ mod sys {
     };
 
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
-    static REGISTER_CLASS: Once = Once::new();
 
     /// Dibagi antara `Watch` (pemilik) dan utas jendela.
     #[derive(Default)]
@@ -301,13 +300,13 @@ mod sys {
             }
             WM_DESTROY => {
                 if !state.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let s = &mut *state;
                     s.shared.hwnd.store(0, Ordering::SeqCst);
                     if s.registered {
                         s.registered = false;
                         WTSUnRegisterSessionNotification(hwnd);
                     }
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 }
                 PostQuitMessage(0);
                 0
@@ -320,8 +319,7 @@ mod sys {
         unsafe {
             let hinst = GetModuleHandleW(null());
             let class = wide("TetitutsSessionWatch");
-            let mut reg_ok = true;
-            REGISTER_CLASS.call_once(|| {
+            {
                 let wc = WNDCLASSW {
                     style: 0,
                     lpfnWndProc: Some(wndproc),
@@ -335,11 +333,8 @@ mod sys {
                     lpszClassName: class.as_ptr(),
                 };
                 if RegisterClassW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
-                    reg_ok = false;
+                    return;
                 }
-            });
-            if !reg_ok {
-                return;
             }
             // Tingkat-atas tak terlihat (bukan HWND_MESSAGE): hanya ini yang menerima siaran daya.
             let hwnd = CreateWindowExW(
@@ -367,9 +362,18 @@ mod sys {
                 shared: Arc::clone(&shared),
             });
             let alive = !locked || state.feed(Signal::Lock);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut *state as *mut State as isize);
+            // Ownership stays on this thread. The callback borrows through the
+            // raw pointer until WM_DESTROY detaches it, including early WM_QUIT.
+            let state = Box::into_raw(state);
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize);
+            if GetWindowLongPtrW(hwnd, GWLP_USERDATA) != state as isize {
+                DestroyWindow(hwnd);
+                drop(Box::from_raw(state));
+                return;
+            }
             shared.hwnd.store(hwnd as usize, Ordering::SeqCst);
-            state.registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            let registered = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != 0;
+            (*state).registered = registered;
             if !alive || shared.stop.load(Ordering::SeqCst) {
                 DestroyWindow(hwnd);
             }
@@ -378,8 +382,14 @@ mod sys {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            shared.hwnd.store(0, Ordering::SeqCst);
-            drop(state);
+            if shared.hwnd.swap(0, Ordering::SeqCst) != 0 {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if (*state).registered {
+                    WTSUnRegisterSessionNotification(hwnd);
+                }
+                DestroyWindow(hwnd);
+            }
+            drop(Box::from_raw(state));
         }
     }
 }

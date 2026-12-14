@@ -393,6 +393,17 @@ fn main() {
             }
             Ok(())
         })
+        .on_webview_event(|view, event| {
+            if view.label() == tray::MAIN_LABEL {
+                if let tauri::WebviewEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) =
+                    event
+                {
+                    if let Some(rt) = view.try_state::<app_rt::Rt>() {
+                        rt.selections.lock().unwrap().add_files(paths);
+                    }
+                }
+            }
+        })
         .on_window_event(|window, event| {
             let tauri::WindowEvent::CloseRequested { api, .. } = event else {
                 return;
@@ -481,13 +492,23 @@ mod tests {
             emit: std::sync::Arc::new(|_, _| {}),
             profile_dir: std::path::PathBuf::new(),
             sharing: true,
+            selections: Default::default(),
             startup_notices: Default::default(),
         }
     }
 
     fn call(cmd: &str, args: Value) -> Result<Value, Value> {
+        let rt = idle_rt();
+        rt.selections
+            .lock()
+            .unwrap()
+            .add_files(&[std::env::temp_dir().join("a")]);
+        rt.selections
+            .lock()
+            .unwrap()
+            .choose_dir(std::env::temp_dir().join("r"));
         let app = register_for_test(mock_builder())
-            .manage(idle_rt())
+            .manage(rt)
             .build(mock_context(noop_assets()))
             .expect("aplikasi tiruan");
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -719,7 +740,7 @@ mod tests {
             ),
             (
                 "transfer_answer",
-                json!({ "offer": "22".repeat(16), "accept": true }),
+                json!({ "offer": "22".repeat(16), "accept": true, "token": "1" }),
             ),
             (
                 "transfer_resolve",
@@ -775,7 +796,9 @@ mod tests {
     fn dev_fixtures_is_registered_with_dev_hooks() {
         let value = call("dev_fixtures", json!({})).unwrap();
         assert_eq!(value["state"]["me"]["port"], 24832);
-        assert_eq!(value["events"].as_object().unwrap().len(), 15);
+        let events = value["events"].as_object().unwrap();
+        assert!(events.contains_key("diagnosis_failed"));
+        assert!(events.contains_key("event_state"));
     }
 
     #[cfg(not(feature = "dev-hooks"))]

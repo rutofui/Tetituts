@@ -79,6 +79,7 @@ pub const CONTROL_OUT_LIMIT: usize = 16 * 1024 + 512;
 pub const CONTROL_WINDOW: usize = 2 * CONTROL_OUT_LIMIT;
 /// Jendela kredit kanal data bawaan.
 pub const DEFAULT_DATA_WINDOW: usize = 32 * 1024;
+const MAX_DATA_WINDOW: usize = 1024 * 1024;
 /// Potongan terbesar per `try_write` kanal data.
 const DATA_CHUNK: usize = 4096;
 /// Kepala per pesan pipa: 1 byte jenis/kanal + 8 byte kepala `ble_fragments`.
@@ -108,7 +109,7 @@ const CTL_MSG_BYTES: usize = 5;
 ///
 /// `_mtu` hanya menjaga bentuk antarmuka: batas terburuk sama untuk semua MTU >= `MIN_MTU`.
 pub fn max_inbound_wire_bytes_with(_mtu: usize, data_window: usize) -> usize {
-    let stream = CONTROL_WINDOW + 2 * data_window;
+    let stream = CONTROL_WINDOW + 2 * data_window.min(MAX_DATA_WINDOW);
     stream * (WIRE_OVERHEAD + 1) + CTL_ALLOWANCE_MSGS * CTL_MSG_BYTES
 }
 
@@ -294,7 +295,7 @@ impl Inner {
                         u32::from_be_bytes(h[4..8].try_into().unwrap()) as usize,
                     )
                 }) {
-                    if seq == 0 && total > window.saturating_sub(c.rx.len()) {
+                    if seq == 0 && (total == 0 || total > window.saturating_sub(c.rx.len())) {
                         return Err(bad("message exceeds channel window"));
                     }
                 }
@@ -312,6 +313,9 @@ impl Inner {
                 let amt: [u8; 4] = rest.try_into().map_err(|_| bad("bad credit length"))?;
                 if !c.open {
                     return Err(bad("credit on closed channel"));
+                }
+                if amt == [0; 4] {
+                    return Err(bad("empty credit"));
                 }
                 let total = c
                     .send_credit
@@ -537,10 +541,10 @@ impl BleLink {
                 "ble pipe mtu below minimum",
             ));
         }
-        if opts.data_window == 0 {
+        if !(1..=MAX_DATA_WINDOW).contains(&opts.data_window) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "data_window must be > 0",
+                "data_window must be between 1 byte and 1 MiB",
             ));
         }
         let mtu = mtu.min(WIRE_OVERHEAD + u16::MAX as usize);

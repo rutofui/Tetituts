@@ -420,7 +420,7 @@ fn is_remembered(address: &str) -> bool {
 
 /// Batas laju per alamat sumber: paling banyak `burst` koneksi per `window`
 /// (jendela tetap). Tabel dibatasi [`LIMITER_CAP`].
-/// ponytail: kunci per alamat penuh (IPv6 /64 tak digabung); gabungkan per /64 bila terbukti perlu.
+/// Group IPv6 privacy addresses by their network prefix.
 struct RateLimiter {
     burst: u32,
     window: Duration,
@@ -436,14 +436,22 @@ impl RateLimiter {
         }
     }
 
+    fn source(ip: IpAddr) -> IpAddr {
+        match ip.to_canonical() {
+            IpAddr::V6(v) => IpAddr::V6((u128::from(v) & (!0u128 << 64)).into()),
+            v => v,
+        }
+    }
     fn allow(&mut self, ip: IpAddr, now: Instant) -> bool {
-        let ip = ip.to_canonical();
+        let ip = Self::source(ip);
         if self.seen.len() >= LIMITER_CAP && !self.seen.contains_key(&ip) {
             let window = self.window;
             self.seen
                 .retain(|_, (start, _)| now.saturating_duration_since(*start) < window);
             if self.seen.len() >= LIMITER_CAP {
-                return false;
+                if let Some((&oldest, _)) = self.seen.iter().min_by_key(|(_, (start, _))| *start) {
+                    self.seen.remove(&oldest);
+                }
             }
         }
         let entry = self.seen.entry(ip).or_insert((now, 0));
@@ -502,6 +510,7 @@ struct ListenCx {
     timeout: Duration,
     limiter: Arc<Mutex<RateLimiter>>,
     slots: Slots,
+    active_sources: Mutex<HashMap<IpAddr, usize>>,
     stop: AtomicBool,
     link_ids: Arc<AtomicU64>,
     /// Tenggat jabat tangan BLE (`NetTuning::ble_handshake_timeout`).
@@ -564,6 +573,7 @@ impl BleHost {
 /// Keadaan BLE bersama aktor dan pekerja (`Net::attach_ble`).
 struct BleShared {
     host: BleHost,
+    limiter: Mutex<RateLimiter>,
     opts: LinkOpts,
     timeout: Duration,
     next_id: Arc<AtomicU64>,
@@ -713,6 +723,10 @@ impl Net {
         };
         self.ble = Some(Arc::new(BleShared {
             host,
+            limiter: Mutex::new(RateLimiter::new(
+                self.init_tuning.rate_burst,
+                self.init_tuning.rate_window,
+            )),
             opts: LinkOpts::default(),
             timeout: self.init_tuning.ble_handshake_timeout,
             next_id: self.ble_ids.clone(),
@@ -743,7 +757,12 @@ impl Net {
     /// pendek menulis frame `Msg(Bye { why })` lalu menutup anggun
     /// (alert/`Bye` tidak hilang karena RST).
     pub fn reject_incoming(&mut self, conn: Connection, why: ByeReason) {
+        static REJECTS: std::sync::LazyLock<Slots> = std::sync::LazyLock::new(|| Slots::new(8));
+        let Some(slot) = REJECTS.try_acquire() else {
+            return;
+        };
         let _ = spawn_named("tetituts-reject", move || {
+            let _slot = slot;
             let mut conn = conn;
             let Ok(payload) = msg_frame(&Message::Bye { why }) else {
                 return;
@@ -823,6 +842,7 @@ impl Net {
         if let Some(ble) = &self.ble {
             // Link ditutup oleh kanal 0-nya sendiri saat sesi dilepas (`LinkChan`).
             lock(&ble.live).remove(&peer);
+            lock(&ble.dialed).remove(&peer);
         }
     }
 
@@ -899,6 +919,7 @@ impl Net {
         self.routes.forget(peer);
         lock(&self.dial_targets).remove(&peer);
         if let Some(ble) = &self.ble {
+            lock(&ble.dialed).remove(&peer);
             lock(&ble.live).remove(&peer);
         }
     }

@@ -245,7 +245,7 @@ impl Engine {
             self.core.swap_default.insert(id);
         }
         let e = self.entry_mut(id);
-        e.pending_since = pending.then_some(now);
+        e.pending_deadline = pending.then_some(now + PENDING_TTL);
         e.last_error = None;
         e.dial.hold = false;
         e.dial.forced = p.initiator && e.live.is_none();
@@ -285,9 +285,7 @@ impl Engine {
             .core
             .peers
             .iter()
-            .filter(|(_, e)| {
-                e.live.is_none() && e.pending_since.is_some_and(|s| pending_expired(s, now))
-            })
+            .filter(|(_, e)| e.live.is_none() && e.pending_deadline.is_some_and(|d| now >= d))
             .map(|(id, _)| *id)
             .collect();
         for id in expired {

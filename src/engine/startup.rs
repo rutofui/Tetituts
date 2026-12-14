@@ -2,6 +2,21 @@
 
 use super::*;
 
+fn pending_remaining(now: u64, added_at: u64) -> Duration {
+    if added_at == 0 || added_at > now {
+        return Duration::ZERO;
+    }
+    PENDING_TTL.saturating_sub(Duration::from_secs(now - added_at))
+}
+
+#[test]
+fn pending_after_restart_keeps_only_the_remaining_ttl() {
+    assert_eq!(pending_remaining(1000, 401), Duration::from_secs(1));
+    for t in [0, 400, 1001] {
+        assert_eq!(pending_remaining(1000, t), Duration::ZERO);
+    }
+}
+
 /// Bangun aktor beserta adaptornya tanpa menjalankan utas aktor (tes memanggil metodenya langsung).
 pub(super) fn build(
     cfg: EngineConfig,
@@ -13,7 +28,10 @@ pub(super) fn build(
     let persisted = store.load()?;
     let (out_tx, out_rx) = mpsc::channel::<EngineEvent>();
 
-    let (trust, dropped) = load_trust(&persisted.peers);
+    let (trust, mut dropped) = load_trust(&persisted.peers);
+    if trust.remove(&identity.fingerprint()).is_some() {
+        dropped += 1;
+    }
     if dropped > 0 {
         let _ = out_tx.send(EngineEvent::Notice {
             code: notice::PEERS_CORRUPT,
@@ -21,7 +39,8 @@ pub(super) fn build(
         });
     }
     let settings = effective_settings(persisted.settings, &cfg);
-    let layout = persisted.layout.unwrap_or_else(LayoutDoc::empty);
+    let mut layout = persisted.layout.unwrap_or_else(LayoutDoc::empty);
+    layout::recover_meta(&mut layout, env.clock.unix_ms());
 
     let id = identity.fingerprint();
     let identity = Arc::new(identity);
@@ -58,6 +77,7 @@ pub(super) fn build(
                 }
             })?;
     }
+    let awaiting_session = session.requires_initial_state();
     {
         let (tx, rx) = mpsc::channel::<SessionEvent>();
         session.watch(tx);
@@ -129,8 +149,12 @@ pub(super) fn build(
         net.restore_addresses(*pid, &tp.addresses);
         let mut entry = PeerEntry::new(*pid, backoff_cfg);
         if tp.pending {
-            let age = Duration::from_secs(unix_secs.saturating_sub(tp.added_at));
-            entry.pending_since = Some(now.checked_sub(age).unwrap_or(now));
+            let remaining = pending_remaining(unix_secs, tp.added_at);
+            if remaining.is_zero() {
+                trust.remove(pid);
+                continue;
+            }
+            entry.pending_deadline = Some(now + remaining);
         }
         peers.insert(*pid, entry);
     }
@@ -195,7 +219,10 @@ pub(super) fn build(
         shared_incoming: BTreeMap::new(),
         shared_focus: None,
         controlled_by: None,
-        session_blocks: SessionBlocks::default(),
+        session_blocks: SessionBlocks {
+            screen_locked: awaiting_session,
+            ..Default::default()
+        },
         takeover_until: None,
         roster: Vec::new(),
         snapshot: SnapshotGate::default(),
@@ -227,5 +254,8 @@ pub(super) fn build(
         hooks,
         rx: ev_rx,
     };
+    if awaiting_session {
+        engine.ctl_cmd(CtlCmd::SetLocked(true));
+    }
     Ok((engine, ev, out_rx))
 }

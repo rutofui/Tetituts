@@ -393,7 +393,7 @@ export function mount(root, ctx) {
     request.timer?.unref?.();
     render();
     try {
-      await ctx.ipc.invoke("transfer_answer", { offer, accept: action === "accept" });
+      await ctx.ipc.invoke("transfer_answer", { offer, accept: action === "accept", ...(t.review && { token: t.review.token }) });
     } catch (e) {
       retry(`Failed: ${errText(e)} Try again.`);
     }
@@ -616,6 +616,24 @@ export function mount(root, ctx) {
     let prog = null, line = null, estimate = null, deadline = null;
     if (needsAnswer(t) && Number.isFinite(t.total) && t.total >= 0) {
       summary.appendChild(text("p", { "data-size": "" }, `Size: ${fmtBytes(t.total)}`));
+    }
+    if (needsAnswer(t) && t.review?.entries?.length) {
+      const entries = t.review.entries;
+      const details = summary.appendChild(h("details", { class: "offer-files" }));
+      details.appendChild(text("summary", {}, `${entries.length} items · Review names and sizes`));
+      const list = details.appendChild(h("ol", { dir: "ltr" }));
+      let index = 0;
+      const more = btn("Show more", () => appendPage());
+      const appendPage = () => {
+        const end = Math.min(index + 50, entries.length);
+        while (index < end) {
+          const [path, size] = entries[index++];
+          list.appendChild(h("li", {}, text("bdi", { dir: "ltr" }, path), text("span", {}, ` · ${fmtBytes(size)}`)));
+        }
+        more.hidden = index === entries.length;
+      };
+      details.appendChild(more);
+      appendPage();
     }
     if (needsAction(t)) deadline = summary.appendChild(text("p", { "data-deadline": "" }, ""));
     if (["running", "accepted", "suspended", "verified"].includes(st.type) || (st.type === "offered" && t.direction === "send")) {

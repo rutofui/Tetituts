@@ -660,6 +660,7 @@ pub enum EngineCommand {
     },
     AnswerTransfer {
         offer: OfferId,
+        token: String,
         accept: bool,
     },
     ResolveTransfer {
@@ -1020,7 +1021,15 @@ pub struct PartialTransfer {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OfferReview {
+    pub token: String,
+    pub entries: Vec<(String, u64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<OfferReview>,
     #[serde(with = "hexid::id16")]
     pub offer: OfferId,
     #[serde(with = "hexid::id32")]
@@ -1162,6 +1171,11 @@ pub struct AppState {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub broadcast_finished: u64,
     pub controlled_by: Option<ControlledBy>,
+    /// OS session is locked, asleep or awaiting initial confirmation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session_blocked: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_controllers: Vec<PeerName>,
     pub transfers: Vec<TransferView>,
     pub clipboard: ClipboardView,
     pub os_permissions: PermStatus,
@@ -1199,6 +1213,8 @@ impl AppState {
             focus_request_finished: None,
             broadcast_finished: 0,
             controlled_by: None,
+            shared_controllers: Vec::new(),
+            session_blocked: false,
             transfers: Vec::new(),
             clipboard: ClipboardView {
                 paused: settings.clipboard_paused,
@@ -1529,6 +1545,9 @@ impl<'a> HookCtx<'a> {
 /// tidak boleh memblokir pada I/O jaringan atau disk. Broadcast bukan subsistem
 /// kait.
 pub trait SharingHooks: Send {
+    /// Stop outstanding workers before joining the engine threads.
+    fn shutdown(&mut self) {}
+
     fn lifecycle_busy(&self) -> bool {
         false
     }

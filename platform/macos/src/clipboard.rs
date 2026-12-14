@@ -23,7 +23,7 @@
 //!   dua profil di satu Mac berbagi pasteboard umum, dan tulisan profil lain juga bukan salinan
 //!   pengguna sehingga tidak diumumkan.
 //! - `read()` memakai `stringForType` dan `readObjectsForClasses([NSURL], fileURLsOnly)`; Files
-//!   didahulukan. Batas ukuran (`MAX_CLIP_TEXT_BYTES`) ditegakkan inti (`clip_sync`), tidak diulang di sini.
+//!   didahulukan. Ukuran teks dibatasi sebelum konversi dan sesudah pengodean UTF-8.
 //!   `accessBehavior == AlwaysDeny` -> `Err(PermissionDenied)` tanpa membaca.
 //! - `write_*`: periksa-lalu-tulis. `changeCount != expect` -> `Err(Changed)` tanpa
 //!   menyentuh pasteboard. Selain itu `clearContents()`; bila hasilnya `!= expect + 1` ada pihak lain
@@ -157,6 +157,9 @@ fn read_files(pb: &NSPasteboard) -> Vec<PathBuf> {
     let Some(objs) = (unsafe { pb.readObjectsForClasses_options(&classes, Some(&opts)) }) else {
         return Vec::new();
     };
+    if objs.count() > 10_000 {
+        return Vec::new();
+    }
     objs.iter()
         .filter_map(|o| o.downcast::<NSURL>().ok())
         .filter(|u| u.isFileURL())
@@ -275,7 +278,20 @@ impl ClipboardBackend for System {
             }
             if content == ClipContent::Empty && types_of(&pb).iter().any(|t| t == TEXT_TYPE) {
                 if let Some(s) = pb.stringForType(unsafe { NSPasteboardTypeString }) {
-                    content = ClipContent::Text(s.to_string());
+                    if s.len_utf16() > tetituts::proto::MAX_CLIP_TEXT_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Clipboard text is too long",
+                        ));
+                    }
+                    let text = s.to_string();
+                    if text.len() > tetituts::proto::MAX_CLIP_TEXT_BYTES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Clipboard text is too long",
+                        ));
+                    }
+                    content = ClipContent::Text(text);
                 }
             }
             Ok(ClipRead {

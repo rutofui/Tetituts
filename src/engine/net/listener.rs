@@ -69,6 +69,7 @@ impl Net {
             timeout: self.init_tuning.handshake_timeout,
             limiter: self.limiter.clone(),
             slots: self.slots.clone(),
+            active_sources: Mutex::default(),
             stop: AtomicBool::new(false),
             link_ids: self.link_ids.clone(),
             ble_timeout: self.init_tuning.ble_handshake_timeout,
@@ -197,6 +198,19 @@ fn accept_loop(listener: TcpListener, cx: Arc<ListenCx>) {
     }
 }
 
+struct SourcePermit(Arc<ListenCx>, IpAddr);
+impl Drop for SourcePermit {
+    fn drop(&mut self) {
+        let mut active = lock(&self.0.active_sources);
+        if let Some(n) = active.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                active.remove(&self.1);
+            }
+        }
+    }
+}
+
 /// Batas laju per alamat, lalu kuota 8 serentak; selebihnya dijatuhkan sebelum
 /// jabat tangan (tanpa membuat thread).
 fn admit(socket: TcpStream, remote: SocketAddr, cx: &Arc<ListenCx>) {
@@ -206,6 +220,16 @@ fn admit(socket: TcpStream, remote: SocketAddr, cx: &Arc<ListenCx>) {
     let Some(slot) = cx.slots.try_acquire() else {
         return;
     };
+    let key = RateLimiter::source(remote.ip());
+    let permit = {
+        let mut active = lock(&cx.active_sources);
+        let count = active.entry(key).or_default();
+        if *count >= 3 {
+            return;
+        }
+        *count += 1;
+        SourcePermit(cx.clone(), key)
+    };
     // Soket hasil accept dapat mewarisi mode non-blocking (BSD/macOS).
     if socket.set_nonblocking(false).is_err() {
         return;
@@ -213,7 +237,7 @@ fn admit(socket: TcpStream, remote: SocketAddr, cx: &Arc<ListenCx>) {
     let _ = socket.set_nodelay(true);
     let cx = cx.clone();
     let _ = spawn_named("tetituts-handshake", move || {
-        let _slot = slot;
+        let _slot = (slot, permit);
         serve(socket, remote, &cx);
     });
 }

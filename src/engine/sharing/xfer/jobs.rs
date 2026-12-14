@@ -554,6 +554,7 @@ impl XferPart {
             });
         if let Some(paths) = paths {
             self.bridges.push(Bridge::Ready { from, offer, paths });
+            self.cache_owners.insert(offer, from);
             self.published_cache.push(offer);
         } else {
             self.bridges.push(Bridge::Failed { from, offer });

@@ -90,9 +90,18 @@ fn accept_frame(receiver: &mut Receiver, frame: Frame<'_>) -> io::Result<bool> {
 /// Return after acknowledging verified staged content. Transport failures leave
 /// the receiver available to resume. Publishing remains a local decision.
 pub fn receive(
+    connection: Connection,
+    receiver: &mut Receiver,
+    authorize: impl FnMut() -> io::Result<()>,
+) -> io::Result<()> {
+    receive_with_progress(connection, receiver, authorize, |_| {})
+}
+
+pub(crate) fn receive_with_progress(
     mut connection: Connection,
     receiver: &mut Receiver,
     mut authorize: impl FnMut() -> io::Result<()>,
+    mut progress: impl FnMut(u64),
 ) -> io::Result<()> {
     require_data(&connection)?;
     loop {
@@ -104,6 +113,7 @@ pub fn receive(
             connection.write_frame(&[ACK])?;
             return authorize();
         }
+        progress((bytes.len() - HEADER) as u64);
     }
 }
 

@@ -391,11 +391,11 @@ impl SessionHost for Wiring {
     fn up(&self, up: SessionUp) {
         self.ev.session(up);
     }
-    fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) {
-        self.ctl.to_controller(peer, gen, item);
+    fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool {
+        self.ctl.to_controller(peer, gen, item)
     }
-    fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem) {
-        self.ctl.to_target(peer, gen, item);
+    fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool {
+        self.ctl.to_target(peer, gen, item)
     }
 }
 
@@ -449,7 +449,7 @@ pub(crate) struct PeerEntry {
     pub last_hello: Option<HelloInfo>,
     pub last_error: Option<String>,
     /// Sejak kapan entri `pending` (kedaluwarsa 10 menit, waktu `EngineClock`).
-    pub pending_since: Option<Instant>,
+    pub pending_deadline: Option<Instant>,
     /// `Roster` terakhir yang kita kirim ke peer ini (hub; hindari kiriman ganda).
     pub roster_sent: Option<Vec<RosterView>>,
 }
@@ -630,6 +630,7 @@ pub(crate) fn pending_age(added_at_secs: u64, now_secs: u64) -> Duration {
 }
 
 /// `true` bila entri `pending` sejak `since` sudah melewati [`PENDING_TTL`].
+#[cfg(test)]
 pub(crate) fn pending_expired(since: Instant, now: Instant) -> bool {
     now >= since + PENDING_TTL
 }
@@ -787,8 +788,8 @@ impl Engine {
         }
         let mut any_live = false;
         for e in c.peers.values() {
-            if let Some(s) = e.pending_since {
-                d = min_opt(d, Some(s + PENDING_TTL));
+            if let Some(s) = e.pending_deadline {
+                d = min_opt(d, Some(s));
             }
             any_live |= e.live.is_some();
             if self.dial_candidate(e) {

@@ -145,6 +145,7 @@ impl Engine {
 
     fn cmd_take_over(&mut self) -> Result<Reply, EngineError> {
         self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
+        self.ctl_cmd(CtlCmd::TakeOver);
         self.tgt_cmd(TgtCmd::End {
             why: EndReason::Takeover,
         });
@@ -196,7 +197,10 @@ impl Engine {
             return Err(invalid("Enter an address to check the connection."));
         }
         // Diteruskan apa adanya: `Diagnosis.endpoint` memantulkan string yang sama.
-        self.core.net.diagnose(endpoint);
+        self.core
+            .net
+            .diagnose(endpoint)
+            .map_err(|_| invalid("Connection checks are busy. Try again shortly."))?;
         Ok(Reply::Done)
     }
 

@@ -99,13 +99,7 @@ pub(crate) fn reveal_path(target: &Path, code: &'static str) -> Result<(), Engin
     }
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        let clean = platform_windows::drag::shell_path(target)
-            .map_err(|_| EngineError::new(code, "This path cannot be shown in File Explorer."))?;
-        // Explorer mengembalikan kode keluar 1 walau berhasil; cukup pastikan prosesnya mulai.
-        std::process::Command::new("explorer.exe")
-            .raw_arg(format!("/select,\"{clean}\""))
-            .spawn()
+        platform_windows::drag::reveal(target)
             .map_err(|e| EngineError::new(code, format!("Could not open File Explorer: {e}")))?;
     }
     #[cfg(all(unix, not(target_os = "macos")))]
@@ -147,6 +141,11 @@ pub fn app_reveal_location() -> Result<String, EngineError> {
             format!("Could not read the application location: {e}"),
         )
     })?;
+    #[cfg(target_os = "linux")]
+    let exe = std::env::var_os("APPIMAGE")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute() && p.is_file())
+        .unwrap_or(exe);
     let target = resolve_bundle_or_exe(&exe);
     reveal_path(&target, "buka_lokasi_gagal")?;
     Ok(target.display().to_string())

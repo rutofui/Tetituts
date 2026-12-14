@@ -38,7 +38,7 @@ export function mount(root, ctx) {
   let legendSignature = "";
   let view = { scale: 1, ox: 0, oy: 0, bx: 0, by: 0 };
   let cardNodes = new Map();
-  let trayBtns = {}; // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
+  let trayBtns = Object.create(null); // kunci baris baki -> tombol Tempatkan (untuk memulihkan fokus)
   let loaded = false;
   let incoming = null;
   let baseDetected = null;
@@ -236,7 +236,7 @@ export function mount(root, ctx) {
     } else noRoute.hidden = true;
     view = drag ? drag.view : computeView(rects);
     const hit = collisions(rects);
-    const cards = {};
+    const cards = Object.create(null);
     const nextNodes = new Map();
     const nextCards = [];
     // Follow the on-screen order like Home, without reshuffling during a drag.
@@ -333,7 +333,7 @@ export function mount(root, ctx) {
     );
     conflictList.replaceChildren(...shown.conflicts.map((c) => h("li", { "data-conflict": c.type, text: conflictText(c) })));
 
-    trayBtns = {};
+    trayBtns = Object.create(null);
     tray.replaceChildren(
       ...Array.from(unplacedDevices, (id) => trayRow(`d:${id}`, { "data-unplaced-device": id }, nameOf(id), () => place(id))),
       ...draft.unplaced_monitors.map((m) =>
@@ -367,7 +367,8 @@ export function mount(root, ctx) {
     bCancel.textContent = incoming ? "Reload latest layout" : "Cancel";
     bOverride.disabled = busy;
     const idle = busy || (!isDraft && !incoming);
-    for (const b of [bApply, bCancel]) b.setAttribute("aria-disabled", idle ? "true" : "false");
+    bApply.setAttribute("aria-disabled", String(idle));
+    bCancel.setAttribute("aria-disabled", String(idle));
   }
 
   function trayRow(key, attrs, label, onPlace) {
@@ -622,7 +623,7 @@ export function mount(root, ctx) {
   }
 
   function autoArrange() {
-    if (busy || drag) return;
+    if (dead || busy || drag) return;
     const usable = (active.detected ?? []).filter((d) => Array.isArray(d.monitors) && d.monitors.length > 0);
     if (!usable.length) return say("No monitors detected to arrange.", true);
     const ordered = [...usable].sort((a, b) => {
@@ -805,7 +806,7 @@ export function mount(root, ctx) {
       st = state ?? st;
       // Transfer progress, pairing countdowns, etc. must not rebuild the map.
       const signature = JSON.stringify([
-        st?.me?.id, st?.me?.name, st?.me?.controller, st?.controlled_by, st?.pointer_on,
+        st?.me?.id, st?.me?.name, st?.me?.controller, st?.controlled_by, st?.session_blocked, st?.shared_controllers, st?.pointer_on,
         st?.settings?.shared_pointer, st?.focus,
         st?.peers?.map(p => [p.id, p.name, p.online, p.connecting, p.monitors?.map(m => m.id)]), st?.roster?.map(p => [p.id, p.name]),
       ]);

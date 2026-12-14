@@ -48,6 +48,10 @@ defaults:
 
 jobs:
   authorize:
+    outputs:
+      public_key: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+      thumbprint: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+      timestamp_url: ${{ vars.WINDOWS_TIMESTAMP_URL }}
     runs-on: ubuntu-24.04
     environment: desktop-production
     steps:
@@ -59,6 +63,7 @@ jobs:
           GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
           MODE: ${{ inputs.mode }}
           WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
           set -eu
@@ -98,11 +103,90 @@ jobs:
           id=$(gh release view "v$VERSION" --json databaseId --jq .databaseId)
           echo "release_id=$id" >> "$GITHUB_OUTPUT"
 
-  build:
-    name: Build ${{ matrix.target }}
-    needs: reserve
+  compile:
+    name: Compile ${{ matrix.target }}
+    needs: [authorize, reserve]
     permissions:
-      contents: write
+      contents: read
+    timeout-minutes: 100
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin
+            os: macos-latest
+            triple: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: app,dmg
+          - target: windows
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            bundles: nsis
+    env:
+      TARGET: ${{ matrix.target }}
+      TRIPLE: ${{ matrix.triple }}
+      BUNDLES: ${{ matrix.bundles }}
+      WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: "1.99.1"
+          targets: ${{ matrix.rust_targets }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+      - name: Prepare locked CLI
+        run: npm ci --prefix desktop/packaging/cli --ignore-scripts --no-audit
+      - name: Compile without signing credentials
+        working-directory: desktop
+        env:
+          PUBLIC_KEY: ${{ needs.authorize.outputs.public_key }}
+          THUMBPRINT: ${{ needs.authorize.outputs.thumbprint }}
+          TIMESTAMP_URL: ${{ needs.authorize.outputs.timestamp_url }}
+        run: |
+          set -eu
+          node --input-type=module <<'JS'
+          import {writeFileSync} from 'node:fs';
+          const e = process.env;
+          const windowsUpdate = e.TARGET === 'windows' && e.WINDOWS_DELIVERY === 'updater';
+          const updater = e.TARGET === 'darwin' || windowsUpdate;
+          const bundle = {createUpdaterArtifacts: updater};
+          if (e.TARGET === 'windows') {
+            const url = new URL(e.TIMESTAMP_URL);
+            if (url.protocol !== 'https:' || !url.hostname || url.username || url.password || url.hash) throw Error('Expected HTTPS timestamp service');
+            bundle.windows = {certificateThumbprint:e.THUMBPRINT, digestAlgorithm:'sha256', timestampUrl:e.TIMESTAMP_URL};
+          }
+          writeFileSync('tauri.release.json', JSON.stringify({version:e.VERSION, bundle,
+            build:{beforeBundleCommand:null, features:windowsUpdate ? ['windows-update'] : []}, plugins:updater ? {updater:{
+            pubkey:e.PUBLIC_KEY.trim(), endpoints:[`https://github.com/${e.GH_REPO}/releases/latest/download/latest.json`]
+          }} : {}}));
+          JS
+          node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TRIPLE" --no-bundle -- --locked
+          mkdir ../unsigned
+          exe=tetituts-desktop
+          if [[ "$TARGET" == windows ]]; then exe="$exe.exe"; fi
+          cp "target/$TRIPLE/release/$exe" ../unsigned/payload
+          cd ../unsigned
+          python3 -c 'import os,hashlib; print(os.environ["SHA"], os.environ["TRIPLE"], hashlib.sha256(open("payload","rb").read()).hexdigest())' > receipt
+          cat receipt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: unsigned/
+          if-no-files-found: error
+          retention-days: 7
+
+  sign:
+    name: Sign ${{ matrix.target }}
+    needs: compile
+    permissions:
+      contents: read
+      actions: read
     environment: desktop-production
     timeout-minutes: 100
     runs-on: ${{ matrix.os }}
@@ -138,6 +222,27 @@ jobs:
           node-version: 22
       - name: Prepare locked CLI
         run: npm ci --prefix desktop/packaging/cli --ignore-scripts --no-audit
+      - name: Check the unsigned input from this run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh run download "$GITHUB_RUN_ID" --name "unsigned-$TARGET" --dir "$RUNNER_TEMP/incoming"
+          python3 - <<'PY'
+          import hashlib, os, pathlib
+          env = os.environ
+          src = pathlib.Path(env["RUNNER_TEMP"]) / "incoming"
+          payload = (src / "payload").read_bytes()
+          digest = hashlib.sha256(payload).hexdigest()
+          if (src / "receipt").read_text().split() != [env["SHA"], env["TRIPLE"], digest]:
+              raise SystemExit("Unsigned artifact identity mismatch")
+          root = pathlib.Path("desktop/target") / env["TRIPLE"] / "release"
+          root.mkdir(parents=True, exist_ok=True)
+          exe = root / ("tetituts-desktop.exe" if env["TARGET"] == "windows" else "tetituts-desktop")
+          exe.write_bytes(payload)
+          exe.chmod(0o755)
+          pathlib.Path("unsigned.sha256").write_text(digest)
+          PY
       - name: Import Windows publisher certificate
         if: runner.os == 'Windows'
         shell: pwsh
@@ -155,9 +260,10 @@ jobs:
             $cert = Import-PfxCertificate -FilePath $file -CertStoreLocation Cert:\CurrentUser\My -Password $password
             if ($env:PUBLISHER_THUMBPRINT -notin $cert.Thumbprint) { throw 'Publisher mismatch' }
           } finally { Remove-Item $file -ErrorAction SilentlyContinue }
-      - name: Build production bytes
+      - name: Bundle and sign compiled bytes
         working-directory: desktop
         env:
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ (runner.os == 'macOS' || inputs.windows_delivery == 'updater') && secrets.TAURI_SIGNING_PRIVATE_KEY || '' }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ (runner.os == 'macOS' || inputs.windows_delivery == 'updater') && secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD || '' }}
@@ -190,11 +296,11 @@ jobs:
             bundle.windows = {certificateThumbprint:e.THUMBPRINT, digestAlgorithm:'sha256', timestampUrl:e.TIMESTAMP_URL};
           }
           writeFileSync('tauri.release.json', JSON.stringify({version:e.VERSION, bundle,
-            build:{features:windowsUpdate ? ['windows-update'] : []}, plugins:updater ? {updater:{
+            build:{beforeBundleCommand:null, features:windowsUpdate ? ['windows-update'] : []}, plugins:updater ? {updater:{
             pubkey:e.PUBLIC_KEY.trim(), endpoints:[`https://github.com/${e.GH_REPO}/releases/latest/download/latest.json`]
           }} : {}}));
           JS
-          node packaging/cli/node_modules/@tauri-apps/cli/tauri.js build --config tauri.release.json --target "$TRIPLE" --bundles "$BUNDLES" -- --locked
+          node packaging/cli/node_modules/@tauri-apps/cli/tauri.js bundle --config tauri.release.json --target "$TRIPLE" --bundles "$BUNDLES"
           mkdir ../release
           root="target/$TRIPLE/release/bundle"
           if [[ "$TARGET" == darwin ]]; then
@@ -203,7 +309,8 @@ jobs:
             cp "$root"/nsis/*-setup.exe ../release/
             if [[ "$WINDOWS_DELIVERY" == updater ]]; then cp "$root"/nsis/*-setup.exe.sig ../release/; fi
           fi
-      - name: Verify notarized macOS packages
+          cp ../unsigned.sha256 ../release/
+      - name: Sign and notarize disk image
         if: runner.os == 'macOS'
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
@@ -212,15 +319,82 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+        run: bash desktop/packaging/sign-dmg.sh
+      - name: Remove temporary publisher certificate
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        env:
+          THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
+        run: |
+          if ($env:THUMBPRINT -match '^[0-9a-fA-F]{40}$') {
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$env:THUMBPRINT" -ErrorAction SilentlyContinue
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: signed-${{ matrix.target }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [reserve, sign]
+    permissions:
+      contents: write
+      actions: read
+    environment: desktop-production
+    timeout-minutes: 100
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin
+            os: macos-latest
+            triple: universal-apple-darwin
+            rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
+            bundles: app,dmg
+          - target: windows
+            os: windows-latest
+            triple: x86_64-pc-windows-msvc
+            rust_targets: x86_64-pc-windows-msvc
+            bundles: nsis
+    env:
+      TARGET: ${{ matrix.target }}
+      TRIPLE: ${{ matrix.triple }}
+      BUNDLES: ${{ matrix.bundles }}
+      WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Download signed packages on a clean runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "signed-$TARGET" --dir release
+          hash=$(cat release/unsigned.sha256)
+          [[ "$hash" =~ ^[a-f0-9]{64}$ ]] || exit 1
+          echo "UNSIGNED_SHA256=$hash" >> "$GITHUB_ENV"
+          rm release/unsigned.sha256
+      - name: Verify notarized macOS packages
+        if: runner.os == 'macOS'
+        env:
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: bash desktop/packaging/verify-candidate-macos.sh
       - name: Verify installed Windows publisher and production binary
         if: runner.os == 'Windows'
         shell: pwsh
         env:
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
           PUBLISHER_THUMBPRINT: ${{ vars.WINDOWS_CERTIFICATE_THUMBPRINT }}
         run: desktop/packaging/verify-candidate-windows.ps1
       - name: Record byte hashes and updater signatures
         env:
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: python3 -B desktop/packaging/release_gate.py native "$TARGET" release
       - name: Upload verified packages directly to the reserved draft
@@ -263,6 +437,7 @@ jobs:
         env:
           RELEASE_ID: ${{ needs.reserve.outputs.release_id }}
           WINDOWS_DELIVERY: ${{ inputs.windows_delivery }}
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: |
           set -eu
@@ -305,6 +480,7 @@ jobs:
         env:
           QA_RECEIPT_B64: ${{ secrets.QA_RECEIPT_B64 }}
           GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
           PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: python3 -B desktop/packaging/release_gate.py promote
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
@@ -331,6 +507,8 @@ jobs:
       - name: Recheck approval and CI after the final environment wait
         env:
           GH_TOKEN: ${{ secrets.RELEASE_AUDIT_TOKEN || github.token }}
+          REVIEWED_UPDATER_SHA256: ${{ vars.REVIEWED_UPDATER_SHA256 }}
+          PUBLIC_KEY: ${{ vars.TAURI_UPDATER_PUBLIC_KEY }}
         run: python3 -B desktop/packaging/release_gate.py authorize
       - name: Publish verified release
         env:

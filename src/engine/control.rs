@@ -195,6 +195,7 @@ pub(crate) enum CtlCmd {
     BroadcastStop,
     /// Kembali lokal tanpa syarat (sesi terkunci, tidur, izin dicabut).
     ReturnLocal,
+    TakeOver,
     /// Nyalakan/matikan sumber (`settings.controller || settings.shared_pointer`).
     /// Menyalakan: `InputSource::start` di pekerja (boleh memblokir), lalu
     /// `set_chord` + `set_watchdog` (+ `LayoutApplied` ulang oleh aktor).
@@ -249,7 +250,7 @@ pub(crate) enum TgtCmd {
         shared: bool,
     },
     /// Akhiri lease aktif oleh tujuan (Locked, Sleep, Takeover, Error). Lease
-    /// bersama ikut berakhir kecuali pada `Takeover` (aksi atas lease klasik).
+    /// bersama juga berakhir ketika pengguna mengambil alih.
     End {
         why: EndReason,
     },
@@ -261,6 +262,9 @@ pub(crate) enum TgtCmd {
     /// Setelan dimatikan. Lepas semua pengikut, juga selama lease klasik aktif.
     DisableShared,
     /// Akhiri hanya bila lease aktif milik `peer` (Revoked: izin/kepercayaan dicabut).
+    EndBroadcast {
+        peer: DeviceId,
+    },
     EndPeer {
         peer: DeviceId,
         why: EndReason,
@@ -383,6 +387,8 @@ pub(crate) enum CtlEvent {
 pub(crate) struct ControlHandle {
     ctl: Sender<CtlIn>,
     tgt: Sender<TgtIn>,
+    controller_input: Arc<RemoteQueue<CtlIn>>,
+    target_input: Arc<RemoteQueue<TgtIn>>,
     controlling: Arc<AtomicBool>,
     /// Waktu lease per peer (dan generasi sesinya), ditulis di `controller`
     /// saat `CtlCmd::PeerUp`/`PeerDown` lewat; dibaca thread tujuan karena
@@ -398,6 +404,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Masukan thread pengendali (privat; pengumpan lewat `ControlHandle`/bridge).
 pub(crate) enum CtlIn {
+    Network,
     Cmd(CtlCmd),
     Lease {
         peer: DeviceId,
@@ -429,6 +436,7 @@ pub(crate) enum CtlIn {
 
 /// Masukan thread tujuan.
 pub(crate) enum TgtIn {
+    Network,
     Cmd(TgtCmd),
     Lease {
         peer: DeviceId,
@@ -466,13 +474,50 @@ impl ControlHandle {
     }
 }
 
-impl ControlHandle {
-    /// Dipanggil pump sesi di thread pump. Tidak memblokir.
-    pub fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) {
-        let _ = self.ctl.send(CtlIn::Lease { peer, gen, item });
+// A single wakeup competes with local commands. Deliver one ordered remote
+// frame and requeue the wake at the tail, so local recovery always gets a turn.
+struct RemoteQueue<T> {
+    tx: Sender<T>,
+    wake: fn() -> T,
+    inbox: Mutex<std::collections::VecDeque<(DeviceId, T)>>,
+}
+
+impl<T> RemoteQueue<T> {
+    fn new(tx: Sender<T>, wake: fn() -> T) -> Self {
+        Self {
+            tx,
+            wake,
+            inbox: Mutex::default(),
+        }
     }
-    pub fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem) {
-        let _ = self.tgt.send(TgtIn::Lease { peer, gen, item });
+    fn push(&self, peer: DeviceId, item: T) -> bool {
+        let mut q = lock(&self.inbox);
+        if q.len() >= 1024
+            || (q.len() >= 256 && q.iter().filter(|(p, _)| *p == peer).count() >= 256)
+        {
+            return false;
+        }
+        q.push_back((peer, item));
+        q.len() > 1 || self.tx.send((self.wake)()).is_ok()
+    }
+    fn pop(&self) -> T {
+        let mut q = lock(&self.inbox);
+        let (_, item) = q.pop_front().expect("one wake per nonempty inbox");
+        if !q.is_empty() {
+            let _ = self.tx.send((self.wake)());
+        }
+        item
+    }
+}
+
+impl ControlHandle {
+    pub fn to_controller(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool {
+        self.controller_input
+            .push(peer, CtlIn::Lease { peer, gen, item })
+    }
+    pub fn to_target(&self, peer: DeviceId, gen: u64, item: LeaseItem) -> bool {
+        self.target_input
+            .push(peer, TgtIn::Lease { peer, gen, item })
     }
 }
 
@@ -531,7 +576,11 @@ impl Control {
         let (tgt_tx, tgt_rx) = mpsc::channel();
         let controlling = Arc::new(AtomicBool::new(false));
         let timings: Timings = Arc::default();
+        let controller_input = Arc::new(RemoteQueue::new(ctl_tx.clone(), || CtlIn::Network));
+        let target_input = Arc::new(RemoteQueue::new(tgt_tx.clone(), || TgtIn::Network));
         let handle = ControlHandle {
+            controller_input: controller_input.clone(),
+            target_input: target_input.clone(),
             ctl: ctl_tx.clone(),
             tgt: tgt_tx.clone(),
             controlling: controlling.clone(),
@@ -552,10 +601,10 @@ impl Control {
         let tgt = Tgt::new(sink, local_monitors, ev, latency, timings, ctl_tx);
         let t_ctl = std::thread::Builder::new()
             .name("tetituts-ctl".into())
-            .spawn(move || ctl_main(ctl, ctl_rx))?;
+            .spawn(move || ctl_main(ctl, ctl_rx, controller_input))?;
         let t_tgt = match std::thread::Builder::new()
             .name("tetituts-tgt".into())
-            .spawn(move || tgt_main(tgt, tgt_rx))
+            .spawn(move || tgt_main(tgt, tgt_rx, target_input))
         {
             Ok(t) => t,
             Err(e) => {
@@ -748,7 +797,10 @@ impl LatencyLog {
 /// macOS `CLOCK_UPTIME_RAW` (basis `Instant`), Linux `CLOCK_MONOTONIC`.
 /// Windows memakai QueryPerformanceCounter, dengan fallback waktu sistem bila OS gagal.
 pub fn host_monotonic_ns() -> u64 {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "macos", target_os = "linux")
+    ))]
     {
         #[repr(C)]
         struct Timespec {
@@ -831,7 +883,7 @@ pub(crate) struct GrantCtx {
 /// `Focus`, `control` DAN `broadcast` untuk `Broadcast`) -> `NoPermission`;
 /// `Broadcast` dengan monitor di luar daftar -> `Unsupported`; terkunci/tidur
 /// -> `Locked`; jeda ambil alih -> `TakenOver`; mengendalikan pihak lain -> `Busy`
-/// (dua yang terakhir dilewati untuk `shared`).
+/// (hanya pengecekan terakhir dilewati untuk `shared`).
 /// Lease lain yang masih aktif -> `Busy` oleh `TargetLease::request` sendiri.
 pub(crate) fn grant_policy(ctx: &GrantCtx) -> Result<(), DenyReason> {
     if !ctx.session_ready
@@ -855,11 +907,11 @@ pub(crate) fn grant_policy(ctx: &GrantCtx) -> Result<(), DenyReason> {
     if ctx.locked {
         return Err(DenyReason::Locked);
     }
-    if ctx.shared {
-        return Ok(());
-    }
     if ctx.takeover_pause {
         return Err(DenyReason::TakenOver);
+    }
+    if ctx.shared {
+        return Ok(());
     }
     if ctx.controlling_others {
         return Err(DenyReason::Busy);

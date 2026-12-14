@@ -195,16 +195,13 @@ impl Engine {
 
     /// SetPerms dan pairing ulang hanya boleh mengubah sesi setelah izin tersimpan.
     pub(super) fn apply_committed_perms(&mut self, peer: DeviceId, old: Perms, perms: Perms) {
-        let broadcast_lease = matches!(
-            self.core.incoming,
-            Some((p, _, LeasePurpose::Broadcast { .. })) if p == peer
-        );
-        if (old.control && !perms.control) || (old.broadcast && !perms.broadcast && broadcast_lease)
-        {
+        if old.control && !perms.control {
             self.tgt_cmd(TgtCmd::EndPeer {
                 peer,
                 why: EndReason::Revoked,
             });
+        } else if old.broadcast && !perms.broadcast {
+            self.tgt_cmd(TgtCmd::EndBroadcast { peer });
         }
         if !perms.control {
             if let Some(live) = self.entry_mut(peer).live.as_mut() {
@@ -273,7 +270,7 @@ impl PeerEntry {
             },
             last_hello: None,
             last_error: None,
-            pending_since: None,
+            pending_deadline: None,
             roster_sent: None,
         }
     }

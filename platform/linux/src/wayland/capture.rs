@@ -220,7 +220,13 @@ impl CaptureControl for Control {
     }
 
     fn stop(self: Box<Self>) {
-        if let Some(link) = self.link {
+        drop(self);
+    }
+}
+
+impl Drop for Control {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.take() {
             link.stop();
         }
     }

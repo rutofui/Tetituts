@@ -100,6 +100,20 @@ pub(super) fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
     Ok(())
 }
 
+// Resolve volume identities on the worker. A destination may have changed
+// while a previous receive was still writing into the old directory.
+// When an existing reservation cannot be located, count it conservatively.
+pub(super) fn volume_need(dest: &Path, own: u64, others: &[(PathBuf, u64)]) -> u64 {
+    use crate::transfer_storage::receive_volume;
+    let volume = receive_volume(dest).ok();
+    others.iter().fold(own, |need, (path, bytes)| {
+        match (volume, receive_volume(path).ok()) {
+            (Some(a), Some(b)) if a != b => need,
+            _ => need.saturating_add(*bytes),
+        }
+    })
+}
+
 impl XferPart {
     pub(super) fn start_manifest(
         &mut self,
@@ -110,6 +124,8 @@ impl XferPart {
     ) {
         let Some(m) = self.meta.get(&offer) else {
             self.ev("manifest_no_meta");
+            let effects = self.mgr.cancel(cx.now(), offer);
+            self.run(cx, effects);
             return;
         };
         let gen = m.gen[0];
@@ -159,6 +175,8 @@ impl XferPart {
     ) {
         let Some(b) = cx.binding(peer) else {
             self.ev("start_no_session");
+            let effects = self.mgr.cancel(cx.now(), offer);
+            self.run(cx, effects);
             return;
         };
         let b2 = match to {
@@ -166,6 +184,8 @@ impl XferPart {
                 Some(b) => Some(b),
                 None => {
                     self.ev("start_no_session");
+                    let effects = self.mgr.cancel(cx.now(), offer);
+                    self.run(cx, effects);
                     return;
                 }
             },
@@ -173,6 +193,8 @@ impl XferPart {
         };
         let Some(m) = self.meta.get_mut(&offer) else {
             self.ev("start_no_meta");
+            let effects = self.mgr.cancel(cx.now(), offer);
+            self.run(cx, effects);
             return;
         };
         let gen = [b.generation(), b2.as_ref().map_or(0, |b| b.generation())];
@@ -215,6 +237,8 @@ impl XferPart {
         let gen = b.generation();
         let Some(meta) = self.meta.get_mut(&offer) else {
             self.ev("start_no_meta");
+            let effects = self.mgr.cancel(cx.now(), offer);
+            self.run(cx, effects);
             return;
         };
         meta.gen[0] = gen;
@@ -251,9 +275,21 @@ impl XferPart {
             }
             return;
         }
+        let dir = self.receive_dir.clone();
+        if purpose != Purpose::Clipboard {
+            run.reserved = run
+                .manifest
+                .as_ref()
+                .map(|m| (dir.clone(), m.total_file_bytes()));
+        }
+        let others: Vec<_> = self
+            .run
+            .iter()
+            .filter(|(id, _)| **id != offer)
+            .filter_map(|(_, run)| run.reserved.clone())
+            .collect();
         let (cache, cache_dir, quota) =
             (self.cache.clone(), self.cache_dir.clone(), self.cache_quota);
-        let dir = self.receive_dir.clone();
         let ledger = self.ledger.clone();
         let me = self.me.id;
         cx.spawn(
@@ -271,10 +307,15 @@ impl XferPart {
                         }
                         let c = guard.as_mut().expect("dibuka di atas");
                         let dest = c.reserve(offer, manifest.total_file_bytes(), Instant::now())?;
+                        drop(guard);
                         match Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES) {
                             Ok(r) => Ok((r, Some(dest), None)),
                             Err(e) => {
-                                let _ = c.revoke(offer);
+                                if let Some(c) =
+                                    cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+                                {
+                                    let _ = c.revoke(offer);
+                                }
                                 Err(e)
                             }
                         }
@@ -284,7 +325,8 @@ impl XferPart {
                             let _ = sweep_batch(&dir, &batch);
                         }
                         let dest = prepare_receive_dir(&dir)?;
-                        check_free_space(&dest, manifest.total_file_bytes())?;
+                        let need = volume_need(&dest, manifest.total_file_bytes(), &others);
+                        check_free_space(&dest, need)?;
                         let r = Receiver::begin_recorded(
                             &dest,
                             manifest,

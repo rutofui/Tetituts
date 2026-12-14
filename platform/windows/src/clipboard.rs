@@ -172,6 +172,9 @@ pub(crate) mod logic {
             if s.is_empty() {
                 break; // NUL ganda = akhir daftar (atau data habis)
             }
+            if files.len() >= 10_000 || s.len() > 32_767 {
+                return None;
+            }
             files.push(s.to_vec());
         }
         Some(files)

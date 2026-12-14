@@ -350,7 +350,10 @@ fn scroll_events(dx: i32, dy: i32) -> Vec<INPUT> {
                 Axis::Vertical => MOUSEEVENTF_WHEEL,
                 Axis::Horizontal => MOUSEEVENTF_HWHEEL,
             };
-            mouse(0, 0, amount as u32, flag)
+            // WM_MOUSEWHEEL exposes a signed 16-bit delta. Never wrap the
+            // direction when several high-resolution events are combined.
+            let delta = amount.clamp(i32::from(i16::MIN), i32::from(i16::MAX));
+            mouse(0, 0, delta as u32, flag)
         })
         .collect()
 }
@@ -491,6 +494,11 @@ mod tests {
             ),
             (0, -120, &[(MOUSEEVENTF_WHEEL, -120)][..]),
             (120, 0, &[(MOUSEEVENTF_HWHEEL, -120)][..]),
+            (
+                i32::MIN,
+                i32::MIN,
+                &[(MOUSEEVENTF_WHEEL, -32768), (MOUSEEVENTF_HWHEEL, 32767)][..],
+            ),
         ] {
             let events = scroll_events(dx, dy);
             assert_eq!(events.len(), expected.len());

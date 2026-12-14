@@ -38,6 +38,8 @@ jobs:
       targets: ${{ steps.version.outputs.targets }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - id: version
         env:
           LINUX_ONLY: ${{ inputs.linux_smoke_only }}
@@ -72,6 +74,8 @@ jobs:
         include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
         with:
           toolchain: "1.99.1"
@@ -109,6 +113,7 @@ jobs:
           }
           const config = {
             version: process.env.VERSION,
+            identifier: "local.tetituts.desktop.qa",
             bundle,
           };
           writeFileSync('desktop/tauri.release.json', JSON.stringify(config));

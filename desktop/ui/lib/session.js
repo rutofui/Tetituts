@@ -37,7 +37,14 @@ export function sessionView(state, os) {
     if (id && (id === here || !state?.peers?.some(p => p.id === id && p.online === false))) receivers.add(id);
   };
   const local = ["focus_set", { target: { type: "local" } }];
+  if (state?.session_blocked) return view("blocked", "Remote input paused until the system confirms this desktop is unlocked.");
   const owner = state?.controlled_by;
+  if (state?.shared_controllers?.length) {
+    mark(here);
+    const ids = new Set(state.shared_controllers.map(p => p.device));
+    if (owner?.peer) ids.add(owner.peer);
+    return view("incoming", `Receiving input from ${[...ids].map(name).join(", ")}`, "Take back control", ["take_over"]);
+  }
   if (owner?.peer) {
     mark(here);
     const prefix = owner.broadcast ? "Receiving a broadcast from" : "Controlled by";

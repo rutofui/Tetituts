@@ -453,7 +453,7 @@ impl Core {
                 self.check_peer(version, &name)?;
                 let (fp_i, fp_r) = self.fps();
                 self.code = Some(sas_code(&self.exporter, fp_i, fp_r, &self.n_self, &nonce));
-                self.peer_name = Some(name);
+                self.peer_name = Some(crate::tailscale::sanitize_name(&name));
                 self.phase = SasPhase::Compare;
                 Ok(vec![PairMsg::Reveal { nonce: self.n_self }])
             }
@@ -468,7 +468,7 @@ impl Core {
             ) => {
                 self.check_peer(version, &name)?;
                 self.commit_peer = Some(commit);
-                self.peer_name = Some(name);
+                self.peer_name = Some(crate::tailscale::sanitize_name(&name));
                 // Gagal tertutup bila `now` ekstrem: tenggat = now (langsung Timeout).
                 self.deadline = Some(now.checked_add(REVEAL_TIMEOUT).unwrap_or(now));
                 self.phase = SasPhase::AwaitReveal;

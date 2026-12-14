@@ -67,6 +67,17 @@ pub fn settings_set(
     settings: Option<Settings>,
     patch: Option<SettingsPatch>,
 ) -> Result<Value, EngineError> {
+    let require_choice = |dir: &Path| {
+        if rt.read_state(|st| st.settings.receive_dir == dir) == Some(true)
+            || rt.selections.lock().unwrap().permits_dir(dir)
+        {
+            Ok(())
+        } else {
+            Err(invalid(
+                "Choose the destination folder again using the folder picker.",
+            ))
+        }
+    };
     let (saved, rev, reply) = match (settings, patch) {
         (None, Some(p)) => {
             validate_for(
@@ -75,6 +86,9 @@ pub fn settings_set(
                 p.receive_dir.as_ref().map(|e| e.after.as_path()),
                 p.chord.as_ref().map(|e| &e.after),
             )?;
+            if let Some(change) = &p.receive_dir {
+                require_choice(&change.after)?;
+            }
             let Reply::SettingsPatched {
                 settings_rev,
                 settings,
@@ -96,6 +110,7 @@ pub fn settings_set(
                 (!unchanged_empty).then_some(s.receive_dir.as_path()),
                 Some(&s.chord),
             )?;
+            require_choice(&s.receive_dir)?;
             let rev = match rt.call(EngineCommand::UpdateSettings(s.clone()))? {
                 Reply::Done => None,
                 Reply::Settings { settings_rev } => Some(settings_rev),
@@ -145,7 +160,10 @@ fn picked(path: Option<std::path::PathBuf>) -> Result<Value, EngineError> {
 
 /// Pemilih folder native. Memblokir thread pool (bukan thread utama; `async`).
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn pick_receive_dir<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<Value, EngineError> {
+pub fn pick_receive_dir<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    rt: tauri::State<'_, Rt>,
+) -> Result<Value, EngineError> {
     let chosen = app.dialog().file().blocking_pick_folder();
     let path = match chosen {
         None => None,
@@ -154,6 +172,9 @@ pub fn pick_receive_dir<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<V
                 .map_err(|e| invalid(format!("Invalid selected path: {e}")))?,
         ),
     };
+    if let Some(p) = &path {
+        rt.selections.lock().unwrap().choose_dir(p.clone());
+    }
     picked(path)
 }
 
@@ -182,6 +203,11 @@ mod tests {
     #[test]
     fn settings_set_updates_cached_snapshot_without_emitting() {
         let h = Harness::new();
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .choose_dir(good().receive_dir);
         h.set_state();
         let mut s = good();
         s.name = "Baru".into();
@@ -193,6 +219,11 @@ mod tests {
     #[test]
     fn settings_set_returns_engine_revision_and_never_overwrites_newer_cache() {
         let h = Harness::with_reply(|_| Ok(Reply::Settings { settings_rev: 7 }));
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .choose_dir(good().receive_dir);
         let mut cached = h.set_state();
         cached.settings_rev = 6;
         *h.rt().last_state.lock().unwrap() = Some(cached.clone());
@@ -215,6 +246,11 @@ mod tests {
     #[test]
     fn settings_set_forwards_valid_settings() {
         let h = Harness::new();
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .choose_dir(good().receive_dir);
         settings_set(h.rt(), Some(good()), None).unwrap();
         assert_eq!(h.sent(), vec![EngineCommand::UpdateSettings(good())]);
     }
@@ -222,6 +258,11 @@ mod tests {
     #[test]
     fn settings_set_rejects_invalid_without_calling_engine() {
         let h = Harness::new();
+        h.rt()
+            .selections
+            .lock()
+            .unwrap()
+            .choose_dir(good().receive_dir);
         let mut cases: Vec<Settings> = Vec::new();
         for name in ["", "   ", "a\nb"] {
             cases.push(Settings {

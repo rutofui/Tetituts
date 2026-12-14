@@ -41,11 +41,7 @@ impl FileStore {
     /// Membuat direktori profil (mode 0700 di Unix) bila belum ada.
     pub fn new(dir: impl Into<PathBuf>) -> io::Result<Self> {
         let dir = dir.into();
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        crate::profile::private_directory(&dir)?;
         let store = FileStore { dir };
         store.recover_pairing()?;
         Ok(store)
@@ -229,8 +225,19 @@ impl FileStore {
                 return Ok(None);
             }
         }
-        match serde_json::from_slice(&bytes) {
-            Ok(doc) => Ok(Some(doc)),
+        match serde_json::from_slice::<LayoutDoc>(&bytes) {
+            Ok(mut doc) => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                if doc.needs_sync_recovery(now) {
+                    self.write_bytes("layout.before-recovery.json", &bytes)?;
+                    doc.sync = None;
+                    self.write(LAYOUT, &doc)?;
+                }
+                Ok(Some(doc))
+            }
             Err(_) => {
                 self.quarantine(LAYOUT);
                 Ok(None)
@@ -274,7 +281,10 @@ pub const KEYRING_SERVICE: &str = "local.tetituts.desktop";
 /// Identitas perangkat dari keyring akun `account` (`Profile::keyring_account`);
 /// dibuat dan disimpan bila belum ada. Penyimpanan terkunci/tak tersedia = galat
 /// (identitas tidak boleh dibuat ulang diam-diam).
-pub fn keyring_identity(account: &str) -> Result<tetituts::identity::Identity, String> {
+pub fn keyring_identity(
+    account: &str,
+    store: &FileStore,
+) -> Result<tetituts::identity::Identity, String> {
     use tetituts::identity::Identity;
     use zeroize::Zeroizing;
     let entry = keyring::Entry::new(KEYRING_SERVICE, account).map_err(|e| e.to_string())?;
@@ -283,6 +293,13 @@ pub fn keyring_identity(account: &str) -> Result<tetituts::identity::Identity, S
             Identity::from_credential_record(&Zeroizing::new(secret)).map_err(|e| e.to_string())
         }
         Err(keyring::Error::NoEntry) => {
+            if let Some(bytes) = store.read(PEERS).map_err(|e| e.to_string())? {
+                if !serde_json::from_slice::<Vec<serde_json::Value>>(&bytes)
+                    .is_ok_and(|v| v.is_empty())
+                {
+                    return Err("Device identity is missing. Restore the credential for this profile or create a new profile and pair again. Existing pairings have been preserved.".into());
+                }
+            }
             let identity = Identity::generate().map_err(|e| e.to_string())?;
             entry
                 .set_secret(&identity.credential_record())
@@ -491,6 +508,26 @@ mod tests {
             assert!(!s.path(name).exists(), "{name}");
             assert!(s.path(&format!("{name}.corrupt")).exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn invalid_sync_rank_is_backed_up_before_recovery() {
+        let (_d, s) = store();
+        let mut doc = LayoutDoc::empty();
+        doc.sync = Some(tetituts::layout_doc::LayoutSyncMeta {
+            revision: u64::MAX,
+            updated_at_ms: u64::MAX,
+            origin: [1; 32],
+            auto: false,
+        });
+        s.save_layout(&doc).unwrap();
+        let original = s.read(LAYOUT).unwrap().unwrap();
+        assert!(s.load().unwrap().layout.unwrap().sync.is_none());
+        assert_eq!(
+            s.read("layout.before-recovery.json").unwrap().unwrap(),
+            original
+        );
+        assert!(s.load().unwrap().layout.unwrap().sync.is_none());
     }
 
     #[test]

@@ -766,6 +766,10 @@ impl Sharing {
 }
 
 impl SharingHooks for Sharing {
+    fn shutdown(&mut self) {
+        self.xfer.shutdown();
+    }
+
     fn lifecycle_busy(&self) -> bool {
         use crate::engine::api::TransferState;
         !self.files.is_empty()

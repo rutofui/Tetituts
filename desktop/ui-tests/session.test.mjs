@@ -79,3 +79,15 @@ test("only confirmed active Broadcast members are highlighted and Stop stays ava
     assert.deepEqual(partial.command, ["broadcast_stop"]);
   }
 });
+
+test("all shared controllers are shown until input is blocked", () => {
+  const active = { ...state, shared_controllers: [one, two].map(p => ({device:p.id, name:p.name})) };
+  const incoming = sessionView(active);
+  assert.equal(incoming.kind, "incoming");
+  assert.deepEqual(incoming.command, ["take_over"]);
+  for (const peer of [one, two]) assert.ok(incoming.message.includes(peer.name));
+  const blocked = sessionView({ ...active, session_blocked: true });
+  assert.equal(blocked.kind, "blocked");
+  assert.equal(blocked.command, null);
+  assert.equal(blocked.receivers.size, 0);
+});

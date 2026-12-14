@@ -196,6 +196,40 @@ fn send_until_offered(m: &mut TransferMgr, now: Instant, size: u64) -> Vec<Effec
 // ------------------------------------------------------------ alur keluar
 
 #[test]
+fn fresh_offer_cannot_be_completed_before_verification() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    send_until_offered(&mut m, now, 100);
+    let effects = m.on_message(
+        now,
+        B,
+        &Message::TransferDone {
+            offer: OFFER,
+            entries: vec![],
+        },
+    );
+    assert!(effects.is_empty());
+    assert_eq!(state_of(&m, OFFER), TransferState::Offered);
+}
+
+#[test]
+fn review_token_expires_with_the_offer() {
+    let (mut m, now) = mgr_with(&[(B, true)]);
+    m.on_message(now, B, &offer_to(ME, B, vec![fw("first", 10)]));
+    let old = view(&m).review.unwrap();
+    assert!(m.review_matches(OFFER, &old.token));
+    m.answer(now, OFFER, false);
+    assert!(!m.review_matches(OFFER, &old.token));
+    // A cancelled offer remains idempotent until the retention period ends.
+    let now = now + Duration::from_secs(m.limits.suspend_retain_secs) + VIEW_RETAIN;
+    m.tick(now);
+    m.on_message(now, B, &offer_to(ME, B, vec![fw("second", 10)]));
+    let next = view(&m).review.unwrap();
+    assert_ne!(old.token, next.token);
+    assert!(!m.review_matches(OFFER, &old.token));
+    assert_eq!(next.entries, vec![("second".into(), 10)]);
+}
+
+#[test]
 fn alur_keluar_lengkap_sampai_done() {
     let (mut m, now) = mgr_with(&[(B, false)]);
     let e = send_until_offered(&mut m, now, 100);

@@ -334,11 +334,8 @@ fn run<R: Runtime>(app: &AppHandle<R>, rt: &Rt) -> Result<Value, EngineError> {
 }
 
 /// K-5 tambahan: `identify_monitors -> { count }`.
-#[tauri::command]
-pub async fn identify_monitors(
-    app: AppHandle,
-    rt: tauri::State<'_, Rt>,
-) -> Result<Value, EngineError> {
+#[tauri::command(async)]
+pub fn identify_monitors(app: AppHandle, rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     run(&app, &rt)
 }
 
@@ -461,7 +458,10 @@ mod capability_tests {
     fn build_rs_reads_the_same_list() {
         let build = include_str!("../build.rs");
         assert!(build.contains(r#"include!("permissions/commands.rs")"#));
-        assert!(build.contains("AppManifest::new().commands("));
+        let permissions = include_str!(concat!(env!("OUT_DIR"), "/profile-commands.toml"));
+        for command in APP_COMMANDS {
+            assert!(permissions.contains(&format!("commands.allow = [\"{command}\"]")));
+        }
     }
 
     #[test]
@@ -548,6 +548,7 @@ mod capability_tests {
             emit: std::sync::Arc::new(|_, _| {}),
             profile_dir: std::path::PathBuf::new(),
             sharing: true,
+            selections: Default::default(),
             startup_notices: Default::default(),
         };
         let app = mock_builder()
@@ -592,7 +593,7 @@ mod capability_tests {
 
     #[test]
     fn dev_fixtures_exists_only_with_dev_hooks() {
-        let dev_cap = Path::new(env!("CARGO_MANIFEST_DIR")).join("capabilities/dev-hooks.json");
+        let dev_cap = Path::new(env!("OUT_DIR")).join("profile-capabilities/dev-hooks.json");
         assert_eq!(dev_cap.exists(), cfg!(feature = "dev-hooks"));
     }
 

@@ -190,13 +190,146 @@ mod private {
         path::Path,
     };
 
-    /// Membuat (bila belum ada) direktori privat. Yang sudah ada harus direktori
-    /// sungguhan, bukan symlink/junction (reparse point name-surrogate; placeholder
-    /// awan/dedup diterima).
-    /// Batas: ACL tidak diperketat (belum diuji di Windows nyata; DACL salah bisa
-    /// mengunci pemilik). Privasi bergantung pada ACL warisan induknya.
+    use std::os::windows::{
+        ffi::OsStrExt,
+        io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+    use windows_sys::Win32::{
+        Foundation::LocalFree,
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                GetSecurityInfo, SE_FILE_OBJECT,
+            },
+            GetTokenInformation, TokenUser, OWNER_SECURITY_INFORMATION, SECURITY_ATTRIBUTES,
+            TOKEN_QUERY, TOKEN_USER,
+        },
+        Storage::FileSystem::CreateDirectoryW,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    struct Local(*mut std::ffi::c_void);
+    impl Drop for Local {
+        fn drop(&mut self) {
+            // SAFETY: only buffers allocated by the security APIs use this owner.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+
+    fn sid_text(sid: *mut std::ffi::c_void) -> io::Result<String> {
+        if sid.is_null() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        let mut text = std::ptr::null_mut();
+        // SAFETY: the caller retains the SID's buffer. On success Windows
+        // returns a NUL terminated ASCII SID encoded as UTF-16.
+        unsafe {
+            if ConvertSidToStringSidW(sid, &mut text) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let _guard = Local(text.cast());
+            let mut len = 0;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            Ok(String::from_utf16_lossy(std::slice::from_raw_parts(
+                text, len,
+            )))
+        }
+    }
+
+    fn account() -> io::Result<String> {
+        let mut raw = std::ptr::null_mut();
+        let mut size = 0;
+        // A TOKEN_USER plus the maximum supported SID fits in this aligned buffer.
+        let mut words = [0usize; 64];
+        // SAFETY: all out pointers are writable, and the token and caller-owned
+        // buffer outlive the conversion of the SID embedded in TOKEN_USER.
+        unsafe {
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let token = OwnedHandle::from_raw_handle(raw);
+            if GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                words.as_mut_ptr().cast(),
+                std::mem::size_of_val(&words) as u32,
+                &mut size,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            sid_text((*words.as_ptr().cast::<TOKEN_USER>()).User.Sid)
+        }
+    }
+
+    pub(super) fn check_owner(file: &fs::File) -> io::Result<()> {
+        let mut sid = std::ptr::null_mut();
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: the file owns a live handle. The descriptor owns the SID.
+        let error = unsafe {
+            GetSecurityInfo(
+                file.as_raw_handle(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION,
+                &mut sid,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut sd,
+            )
+        };
+        if error != 0 {
+            return Err(io::Error::from_raw_os_error(error as i32));
+        }
+        let _descriptor = Local(sd);
+        if sid_text(sid)? != account()? {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn create(path: &Path) -> io::Result<()> {
+        let user = account()?;
+        // Set the protected DACL during creation so even the first file is private.
+        let acl: Vec<_> = format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)\0")
+            .encode_utf16()
+            .collect();
+        let mut path: Vec<_> = path.as_os_str().encode_wide().collect();
+        if path.contains(&0) {
+            return Err(ErrorKind::InvalidInput.into());
+        }
+        path.push(0);
+        let mut sd = std::ptr::null_mut();
+        // SAFETY: the two UTF-16 strings are terminated. The descriptor is kept
+        // alive until CreateDirectoryW returns, including on creation failure.
+        unsafe {
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                acl.as_ptr(),
+                1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            let _descriptor = Local(sd);
+            let attrs = SECURITY_ATTRIBUTES {
+                nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                lpSecurityDescriptor: sd,
+                bInheritHandle: 0,
+            };
+            if CreateDirectoryW(path.as_ptr(), &attrs) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+
     pub fn ensure_private_dir(path: &Path) -> io::Result<()> {
-        match fs::create_dir(path) {
+        match create(path) {
             Ok(()) => {}
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error),
@@ -444,7 +577,18 @@ use win::Stage;
 #[cfg(windows)]
 pub use win::move_durable;
 #[cfg(all(windows, feature = "net"))]
-pub(crate) use win::remove_recorded_stage;
+pub(crate) use win::{receive_volume, remove_recorded_stage};
+
+#[cfg(all(unix, feature = "net"))]
+pub(crate) fn receive_volume(path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(path)?.dev())
+}
+
+#[cfg(all(not(any(unix, windows)), feature = "net"))]
+pub(crate) fn receive_volume(_: &Path) -> io::Result<u64> {
+    Err(io::Error::from(io::ErrorKind::Unsupported))
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub use unsupported::Receiver;
@@ -998,6 +1142,11 @@ mod win {
         }
     }
 
+    #[cfg(feature = "net")]
+    pub(crate) fn receive_volume(path: &Path) -> io::Result<u64> {
+        Ok(file_id(&pin_directory(path)?)?[0])
+    }
+
     fn file_id(file: &File) -> io::Result<[u64; 3]> {
         use std::os::windows::io::AsRawHandle;
         use windows_sys::Win32::Storage::FileSystem::{
@@ -1096,7 +1245,20 @@ mod win {
         }
 
         pub(super) fn create_file(&self, path: &str) -> io::Result<()> {
-            open_file(&join_manifest(&self.dir, path), true).map(drop)
+            use std::io::Write;
+            let target = join_manifest(&self.dir, path);
+            let _pin = open_file(&target, true)?;
+            let mut zone = target.into_os_string();
+            zone.push(":Zone.Identifier");
+            // Mark before publication, including empty files. Never silently
+            // publish an unmarked file if the volume cannot store the stream.
+            let mut ads = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(zone)?;
+            ads.write_all(b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
+            ads.flush()
         }
 
         pub(super) fn open_for_write(&self, path: &str) -> io::Result<File> {
@@ -1144,8 +1306,11 @@ mod win {
             reject_reparse_components(destination)?;
 
             let dir = destination.join(&name);
-            fs::create_dir(&dir)?;
-            let pin = match pin_directory(&dir) {
+            super::private::create(&dir)?;
+            let pin = match pin_directory(&dir).and_then(|pin| {
+                super::private::check_owner(&pin)?;
+                Ok(pin)
+            }) {
                 Ok(pin) => pin,
                 Err(error) => {
                     let _ = fs::remove_dir(&dir);
@@ -1503,6 +1668,12 @@ mod tests {
             fs::read(published.join("日本語").join("empty")).unwrap(),
             b""
         );
+        #[cfg(windows)]
+        for rel in ["deeper/content", "empty"] {
+            let mut stream = published.join("日本語").join(rel).into_os_string();
+            stream.push(":Zone.Identifier");
+            assert_eq!(fs::read(stream).unwrap(), b"[ZoneTransfer]\r\nZoneId=3\r\n");
+        }
         assert!(published.join("empty-dir").is_dir());
         assert_eq!(fs::read_dir(path).unwrap().count(), 3);
     }

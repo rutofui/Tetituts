@@ -373,12 +373,12 @@ pub fn parse_status(json: &[u8]) -> io::Result<TailscaleStatus> {
 
 // ------------------------------------------------------------------ locate
 
-/// Mencari CLI Tailscale: `PATH`, lalu lokasi umum per OS.
+/// Mencari CLI Tailscale: lokasi baku OS, lalu direktori absolut di `PATH`.
 pub fn locate_cli() -> Option<PathBuf> {
     locate_in(std::env::var_os("PATH").as_deref(), &common_locations())
 }
 
-/// Pencarian murni: tiap entri `path_var` + nama CLI, lalu `candidates` apa adanya; hanya yang
+/// Pencarian murni: `candidates` lalu tiap entri absolut `path_var` + nama CLI; hanya yang
 /// ada dan berupa berkas yang cocok.
 pub fn locate_in(path_var: Option<&OsStr>, candidates: &[PathBuf]) -> Option<PathBuf> {
     locate_all_in(path_var, candidates).into_iter().next()
@@ -388,10 +388,13 @@ pub fn locate_in(path_var: Option<&OsStr>, candidates: &[PathBuf]) -> Option<Pat
 fn locate_all_in(path_var: Option<&OsStr>, candidates: &[PathBuf]) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut push = |c: PathBuf| {
-        if c.is_file() && !found.contains(&c) {
+        if c.is_absolute() && c.is_file() && !found.contains(&c) {
             found.push(c);
         }
     };
+    for c in candidates {
+        push(c.clone());
+    }
     if let Some(p) = path_var {
         for dir in std::env::split_paths(p) {
             if dir.as_os_str().is_empty() {
@@ -399,9 +402,6 @@ fn locate_all_in(path_var: Option<&OsStr>, candidates: &[PathBuf]) -> Vec<PathBu
             }
             push(dir.join(CLI_NAME));
         }
-    }
-    for c in candidates {
-        push(c.clone());
     }
     found
 }
@@ -815,7 +815,7 @@ mod tests {
     }
 
     #[test]
-    fn locate_in_finds_path_then_candidates() {
+    fn locate_in_prefers_standard_install_then_absolute_path() {
         let dir = temp_dir("locate");
         let bin = dir.join("bin");
         let other = dir.join("lain");
@@ -835,8 +835,9 @@ mod tests {
         std::fs::write(&in_path, b"x").unwrap();
         assert_eq!(
             locate_in(Some(&pv), std::slice::from_ref(&cand)),
-            Some(in_path)
+            Some(cand.clone())
         );
+        assert_eq!(locate_in(Some(&pv), &[]), Some(in_path));
         assert_eq!(locate_in(None, std::slice::from_ref(&cand)), Some(cand));
         assert_eq!(locate_in(None, &[dir.join("tidak-ada")]), None);
         assert_eq!(locate_in(Some(OsStr::new("")), &[other]), None);

@@ -249,6 +249,10 @@ const FIXTURES: &[(&str, &str)] = &[
         "arg_resolve_action",
         include_str!("../../fixtures/ipc/arg_resolve_action.json"),
     ),
+    (
+        "diagnosis_failed",
+        include_str!("../../fixtures/ipc/diagnosis_failed.json"),
+    ),
     ("error", include_str!("../../fixtures/ipc/error.json")),
     (
         "event_diagnosis",

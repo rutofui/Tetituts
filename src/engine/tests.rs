@@ -889,7 +889,11 @@ fn auto_heal_of_manual_layout_keeps_revision_but_advances_rank() {
         h,
     };
     // `updated_at_ms` di masa depan: cabang `old + 1` yang teruji, bukan jam.
-    let t0 = u64::MAX / 2;
+    let t0 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
     let manual = LayoutDoc {
         devices: vec![LayoutDevice {
             device: DeviceRef::SelfDevice,
