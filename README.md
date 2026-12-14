@@ -5,7 +5,11 @@
 Share one keyboard and mouse across your computers. Tetituts also shares your clipboard and lets you send files between paired devices.
 
 [![CI](https://github.com/rutofui/Tetituts/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/rutofui/Tetituts/actions/workflows/ci.yml)
-[Releases](https://github.com/rutofui/Tetituts/releases) · [Report an issue](https://github.com/rutofui/Tetituts/issues/new/choose) · [Contribute](CONTRIBUTING.md)
+[![Pre-release](https://img.shields.io/github/v/release/rutofui/Tetituts?include_prereleases&label=pre-release&color=805540)](https://github.com/rutofui/Tetituts/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-456579.svg)](LICENSE)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Windows%20%7C%20Linux%20(exp.)-635e59.svg)](docs/matriks-kemampuan.md)
+
+[Releases](https://github.com/rutofui/Tetituts/releases) · [Changelog](CHANGELOG.md) · [Discussions](https://github.com/rutofui/Tetituts/discussions) · [Report an issue](https://github.com/rutofui/Tetituts/issues/new/choose) · [Contribute](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ## What it does
 
@@ -19,7 +23,7 @@ Share one keyboard and mouse across your computers. Tetituts also shares your cl
 
 The current targets are **macOS** and **Windows x64**. Linux support is experimental. Tetituts is in early development, and some input, clipboard, and transfer scenarios still need verification on physical devices. [Platform and testing status](docs/matriks-kemampuan.md).
 
-1. Install the same version on both computers. Look for the macOS DMG or Windows x64 installer in Releases. Actions also provides test packages, including the experimental Linux x64 AppImage and Debian package. If Releases is empty, use a test build. [GitHub Releases](https://github.com/rutofui/Tetituts/releases) · [Get a test build](#getting-a-test-build)
+1. Install the same version on both computers. Download the macOS DMG, Windows x64 installer, or experimental Linux x64 packages from [GitHub Releases](https://github.com/rutofui/Tetituts/releases) (currently published as unsigned pre-releases) or grab the latest commit build from Actions. [Get a test build](#getting-a-test-build)
 2. Windows requires WebView2. On macOS, allow Local Network access for LAN discovery. For mouse and keyboard control, check **Settings → System permissions** on each Mac. File sharing alone does not require input access. [System prerequisites](https://v2.tauri.app/start/prerequisites/).
 3. Open **Workspace → Devices** on both computers and choose **Add device** if you already have a pair. On the receiver choose **Allow pairing on this computer**. On the other computer, select **Pair** next to the receiver. Compare the six digits on both screens. Decline unexpected requests and mismatches.
 4. Select the intended use on each computer and review its permissions before choosing **Codes match · Pair**. For example, **Files only** allows the initiator to send and the receiver to accept file offers. **Pair only** starts a new pairing without granting access.
@@ -41,7 +45,7 @@ Physical-device testing is pending. See [troubleshooting](docs/troubleshooting.m
 
 ### Getting a test build
 
-If Releases is empty or you are testing a specific change, sign in to GitHub and open a successful **Desktop test packages** run for the commit you want (older runs were named **Desktop release**). Under **Artifacts**, download the ZIP for your platform and extract it. Use the same run for both computers. For example, the run for commit `7a8c52e` produced version `0.1.13`. If its artifacts have expired, choose a newer successful run or build that commit from source. [Desktop package runs](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml) · [Example run for 0.1.13](https://github.com/rutofui/Tetituts/actions/runs/47926782612)
+Pre-release packages are published under [GitHub Releases](https://github.com/rutofui/Tetituts/releases). To test a newer commit on `main`, sign in to GitHub and open the latest successful **Desktop test packages** run (older runs were named **Desktop release**). Under **Artifacts**, download the ZIP for your platform and extract it. Use the same version on both computers, or build a specific commit from source. [Desktop package runs](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml)
 
 | Artifact suffix | What to open |
 |---|---|
@@ -59,7 +63,7 @@ Install Rust and the [Tauri prerequisites](https://v2.tauri.app/start/prerequisi
 cargo build --locked --manifest-path desktop/Cargo.toml
 ```
 
-The Rust engine is in [src/](src/). The Tauri application and web UI are in [desktop/](desktop/), and native keyboard, mouse, and clipboard adapters are in [platform/](platform/). The [contribution guide](CONTRIBUTING.md) lists test commands and how to submit changes. [Security policy](SECURITY.md) explains how to report vulnerabilities privately.
+The Rust engine is in [src/](src/). The Tauri application and web UI are in [desktop/](desktop/), and native keyboard, mouse, and clipboard adapters are in [platform/](platform/). The [contribution guide](CONTRIBUTING.md) lists test commands and how to submit changes. See the [changelog](CHANGELOG.md) for recent changes, the [code of conduct](CODE_OF_CONDUCT.md) for community expectations, and the [security policy](SECURITY.md) for private vulnerability reporting.
 
 ## License
 

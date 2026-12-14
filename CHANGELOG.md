@@ -1,0 +1,36 @@
+# Changelog
+
+All notable changes to Tetituts are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tetituts is in early development; pre-release builds use test package numbers (`0.1.x`) ahead of signed production releases.
+
+## [Unreleased]
+
+## [0.1.31-alpha] — 2026-12-14
+
+First public GitHub Pre-release containing unsigned test installers for macOS (universal DMG), Windows x64 (NSIS setup EXE), and experimental Linux x64 (AppImage and Debian package).
+
+### Added
+- **Adaptive display layout profiles:** Automatically remember and restore separate screen arrangements when monitor combinations change (e.g., laptop-only vs. external or extended displays), stored locally with bounded history.
+- **Clipboard mesh:** Share clipboard text directly across paired devices without requiring a classic controller/hub role, with per-device read/write permissions and private recipient scoping.
+- **Opt-in shared pointer mode:** Single visible cursor shared across paired macOS and Windows computers, allowing any paired mouse/trackpad to move it and keyboards to type where the pointer rests.
+- **Experimental adapters (opt-in in Settings):**
+  - Bluetooth LE transport across macOS, Windows, and Linux (BlueZ).
+  - Drag-and-drop file transfer onto devices and local copy gestures from Sharing.
+  - Linux Wayland backend with portal integration and headless Sway CI checks.
+- **Desktop workspace & accessibility rework:** Unified Workspace, Devices, Arrange displays, Sharing, Broadcast, Connections, System permissions, and Settings panels with keyboard navigation, zoom support, and light/dark themes.
+- **Hardened release & updater pipeline:** Protected `desktop-production` workflow with separated compile/sign/verify stages, guarded Windows NSIS runtime handoff with offline repair, and Linux `.deb`/AppImage boot checks in CI.
+- **Brand Guide 3.2 & English localization:** Complete English UI and repository documentation, refreshed icons and brand assets, and Windows x64 NSIS installer.
+- **Repository & community infrastructure:** Added `CODE_OF_CONDUCT.md`, `CHANGELOG.md`, pull request template, labeled GitHub issue forms, Discussions links, and a 1280×640 brand social preview.
+
+### Fixed
+- Enforce transfer manifest structural and depth limits before opening source files on Unix and Windows (`src/transfer_manifest.rs`).
+- Wait for initial desktop state hydration in the macOS WebKit UI check (`desktop/ui-tests/webkit.swift`) to avoid startup race failures.
+- Allow deprecated `rustls::crypto::ring::default_provider` in `src/transport/verify.rs` (contract D-07 pins `ring`) for compatibility with `rustls` 0.23.48.
+
+### Security & Maintenance
+- Pinned file offers to reviewed transfer routes and validated incoming manifests across direct and relayed paths.
+- Added exclusive profile and package locks to protect configuration and update transactions across restarts.
+- Added Windows reparse-point rejection and file identity pinning for transfer sources.
+- Updated pinned GitHub Actions (`actions/checkout` v7.0.1, `actions/setup-node` v7.2.0, `dtolnay/rust-toolchain`) and grouped Dependabot updates in `.github/dependabot.yml`.
+- Applied patch dependency updates (`rustls` 0.23.48, `serde` 1.0.230, `mdns-sd` 0.22.1, `rcgen` 0.14.12).
