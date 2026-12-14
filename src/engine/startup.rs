@@ -197,6 +197,7 @@ pub(super) fn build(
         store,
         trust,
         settings,
+        layout_profiles: layout_profiles::Profiles::load(persisted.layout_profiles, &layout),
         layout,
         peers,
         net,
@@ -247,7 +248,7 @@ pub(super) fn build(
         pair_targets: BTreeMap::new(),
     };
     core.snapshot.mark();
-    let engine = Engine {
+    let mut engine = Engine {
         lifecycle: Lifecycle::default(),
         stop_reply: None,
         core,
@@ -256,6 +257,10 @@ pub(super) fn build(
     };
     if awaiting_session {
         engine.ctl_cmd(CtlCmd::SetLocked(true));
+    }
+    // The display configuration can change while the application is closed.
+    if !engine.core.layout.devices.is_empty() && !engine.core.local_monitors.is_empty() {
+        engine.reconcile_layout(false);
     }
     Ok((engine, ev, out_rx))
 }

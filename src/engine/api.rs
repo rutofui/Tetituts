@@ -353,11 +353,16 @@ pub struct PeerRecord {
     pub added_at: u64,
 }
 
+/// Maximum number of monitor combinations retained per application profile.
+pub const MAX_LAYOUT_PROFILES: usize = 24;
+
 /// Isi penyimpanan saat start. `None` = berkas belum ada.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Persisted {
     pub peers: Vec<PeerRecord>,
     pub layout: Option<LayoutDoc>,
+    /// Local monitor combinations, oldest first. Never included in LayoutSync.
+    pub layout_profiles: Vec<LayoutDoc>,
     pub settings: Option<Settings>,
 }
 
@@ -367,6 +372,11 @@ pub trait Store: Send {
     fn load(&self) -> io::Result<Persisted>;
     fn save_peers(&self, peers: &[PeerRecord]) -> io::Result<()>;
     fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()>;
+    /// Commit the active layout and its local profiles together. Legacy stores
+    /// can continue to persist only the current layout.
+    fn save_layout_state(&self, layout: &LayoutDoc, _profiles: &[LayoutDoc]) -> io::Result<()> {
+        self.save_layout(layout)
+    }
     fn save_settings(&self, settings: &Settings) -> io::Result<()>;
     /// Commit a pairing that also enables the controller role. Stores must make
     /// both changes atomically recoverable before returning success.
@@ -466,6 +476,8 @@ pub enum Reply {
     /// `layout_get -> { doc, detected, routes, conflicts }`; `layout_apply`
     /// memakai varian yang sama.
     Layout {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<LayoutProfileView>,
         doc: LayoutDoc,
         detected: Vec<DetectedMonitors>,
         routes: Vec<RouteView>,
@@ -1130,7 +1142,16 @@ pub struct ClipboardView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LayoutProfileView {
+    pub count: usize,
+    pub remembered: bool,
+    pub restored: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<LayoutProfileView>,
     pub doc: LayoutDoc,
     pub detected: Vec<DetectedMonitors>,
     pub routes: Vec<RouteView>,
@@ -1224,6 +1245,7 @@ impl AppState {
             },
             os_permissions,
             layout: LayoutView {
+                profile: None,
                 doc: LayoutDoc::empty(),
                 detected: Vec::new(),
                 routes: Vec::new(),

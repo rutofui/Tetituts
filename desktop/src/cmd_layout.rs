@@ -9,7 +9,8 @@
 //!   `base_detected` opsional membandingkan monitor yang terdeteksi saat itu.
 //!   Perubahan basis menghasilkan `layout_conflict`. Pemanggil lama tanpa basis tetap didukung.
 //! - Hasil: `Reply::Layout` -> `{ doc, detected, routes, conflicts }` (`layout_get`) /
-//!   `{ doc, routes, conflicts }` (`layout_apply`); `layout_preview` -> `()`, hasilnya lewat event.
+//!   `{ doc, routes, conflicts }` (`layout_apply`). Keduanya bisa menyertakan
+//!   `profile` (ringkasan saja, tanpa dokumen lain). `layout_preview` -> `()`, hasilnya lewat event.
 
 use crate::app_rt::Rt;
 use crate::ipc::{invalid, to_json, unexpected};
@@ -21,16 +22,18 @@ use tetituts::layout_doc::LayoutDoc;
 pub fn layout_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     match rt.call(EngineCommand::GetLayout)? {
         Reply::Layout {
+            profile,
             doc,
             detected,
             routes,
             conflicts,
-        } => Ok(json!({
-            "doc": to_json(&doc)?,
-            "detected": to_json(&detected)?,
-            "routes": to_json(&routes)?,
-            "conflicts": to_json(&conflicts)?,
-        })),
+        } => to_json(&tetituts::engine::api::LayoutView {
+            profile,
+            doc,
+            detected,
+            routes,
+            conflicts,
+        }),
         _ => Err(unexpected()),
     }
 }
@@ -66,15 +69,18 @@ pub fn layout_apply(
     };
     match rt.call(command)? {
         Reply::Layout {
+            profile,
             doc,
             routes,
             conflicts,
             ..
-        } => Ok(json!({
-            "doc": to_json(&doc)?,
-            "routes": to_json(&routes)?,
-            "conflicts": to_json(&conflicts)?,
-        })),
+        } => {
+            let mut result = json!({ "doc": to_json(&doc)?, "routes": to_json(&routes)?, "conflicts": to_json(&conflicts)? });
+            if let Some(profile) = profile {
+                result["profile"] = to_json(&profile)?;
+            }
+            Ok(result)
+        }
         _ => Err(unexpected()),
     }
 }
@@ -89,6 +95,7 @@ mod tests {
         let state: AppState = crate::testkit::fixture_state();
         let l = state.layout;
         Reply::Layout {
+            profile: l.profile,
             doc: l.doc,
             detected: l.detected,
             routes: l.routes,

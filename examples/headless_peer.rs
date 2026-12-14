@@ -471,11 +471,24 @@ mod app {
         }
     }
 
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct LayoutFile {
+        #[serde(flatten)]
+        active: LayoutDoc,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        adaptive_profiles: Vec<LayoutDoc>,
+    }
+
     impl Store for JsonStore {
         fn load(&self) -> io::Result<Persisted> {
+            let (layout, layout_profiles) = match self.read::<LayoutFile>("layout.json")? {
+                Some(file) => (Some(file.active), file.adaptive_profiles),
+                None => (None, Vec::new()),
+            };
             Ok(Persisted {
                 peers: self.read("peers.json")?.unwrap_or_default(),
-                layout: self.read("layout.json")?,
+                layout,
+                layout_profiles,
                 settings: self.read("settings.json")?,
             })
         }
@@ -484,6 +497,15 @@ mod app {
         }
         fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()> {
             self.write("layout.json", layout)
+        }
+        fn save_layout_state(&self, layout: &LayoutDoc, profiles: &[LayoutDoc]) -> io::Result<()> {
+            self.write(
+                "layout.json",
+                &LayoutFile {
+                    active: layout.clone(),
+                    adaptive_profiles: profiles.to_vec(),
+                },
+            )
         }
         fn save_settings(&self, settings: &Settings) -> io::Result<()> {
             self.write("settings.json", settings)

@@ -346,6 +346,7 @@ fn app_state() -> AppState {
         recipient: None,
     };
     st.layout = LayoutView {
+        profile: None,
         doc: layout_doc(),
         detected: detected(),
         routes: routes(),
@@ -494,6 +495,30 @@ fn to_json<T: serde::Serialize>(v: &T) -> Value {
 }
 
 // ---------------------------------------------------------------- snapshot
+
+#[test]
+fn adaptive_profile_summary_is_optional_and_separate_from_the_layout_document() {
+    let mut state = app_state();
+    let legacy = to_json(&state);
+    assert!(legacy["layout"].get("profile").is_none());
+    state.layout.profile = Some(LayoutProfileView {
+        count: 3,
+        remembered: true,
+        restored: true,
+    });
+    let value = to_json(&state);
+    assert_eq!(value["layout"]["doc"], legacy["layout"]["doc"]);
+    assert_eq!(
+        value["layout"]["profile"],
+        serde_json::json!({
+            "count": 3, "remembered": true, "restored": true
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<AppState>(value).unwrap().layout,
+        state.layout
+    );
+}
 
 #[test]
 fn snapshot_app_state() {
@@ -649,6 +674,7 @@ fn snapshot_replies_and_error() {
     check_snapshot(
         "reply_layout.json",
         &render(&Reply::Layout {
+            profile: None,
             doc: layout_doc(),
             detected: detected(),
             routes: routes(),
@@ -759,6 +785,7 @@ fn all_documents() -> Vec<(String, Value)> {
         (
             "reply_layout".to_string(),
             to_json(&Reply::Layout {
+                profile: None,
                 doc: layout_doc(),
                 detected: detected(),
                 routes: routes(),
@@ -915,6 +942,7 @@ fn k5_tagged_enums_have_type_field() {
         Reply::Offer { offer: OFFER_B },
         Reply::Count { count: 2 },
         Reply::Layout {
+            profile: None,
             doc: LayoutDoc::empty(),
             detected: vec![],
             routes: vec![],

@@ -397,10 +397,15 @@ impl Store for MemoryStore {
     }
 
     fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()> {
+        self.save_layout_state(layout, &[])
+    }
+
+    fn save_layout_state(&self, layout: &LayoutDoc, profiles: &[LayoutDoc]) -> io::Result<()> {
         let mut st = lock(&self.shared);
         st.save_layout_calls += 1;
         store_failed(&mut st)?;
         st.data.layout = Some(layout.clone());
+        st.data.layout_profiles = profiles.to_vec();
         Ok(())
     }
 
@@ -2161,6 +2166,7 @@ mod tests {
         let init = Persisted {
             peers: vec![peer(1)],
             layout: None,
+            layout_profiles: Vec::new(),
             settings: Some(Settings::default()),
         };
         let store = MemoryStore::new(init.clone());

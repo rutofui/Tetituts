@@ -63,6 +63,7 @@ impl Engine {
             });
         }
         LayoutView {
+            profile: self.core.layout_profiles.status.clone(),
             doc: doc.clone(),
             detected: det,
             routes,
@@ -141,12 +142,24 @@ impl Engine {
     }
 
     pub(super) fn reconcile_layout(&mut self, broadcast: bool) -> bool {
+        self.reconcile_displays(broadcast, false)
+    }
+
+    pub(super) fn reconcile_displays(&mut self, broadcast: bool, restore_only: bool) -> bool {
         let (online, detected) = self.layout_inputs();
         if online.is_empty() && self.core.layout.devices.is_empty() {
             return false;
         }
+        let mut profiles = self.core.layout_profiles.clone();
+        let saved = profiles.switch(&self.core.layout, self.core.id, &detected);
+        if restore_only && saved.is_none() {
+            return false;
+        }
+        let base = saved.as_ref().unwrap_or(&self.core.layout);
+        // Reflow saved offsets against live geometry, including changes in
+        // scale or rotation since the last visit to this profile.
         let Some(mut next) =
-            layout_sync::smart_reconcile(&self.core.layout, self.core.id, &online, &detected)
+            layout_sync::smart_reconcile(base, self.core.id, &online, &detected).or(saved)
         else {
             return false;
         };
@@ -172,9 +185,19 @@ impl Engine {
             origin: self.core.id,
             auto: !had_manual_devices,
         });
-        if self.core.store.save_layout(&next).is_err() {
-            self.notice(notice::STORE_FAILED, "Could not save the layout.");
+        profiles.update_status(&next);
+        if self
+            .core
+            .store
+            .save_layout_state(&next, &profiles.saved)
+            .is_err()
+        {
+            self.notice(
+                notice::STORE_FAILED,
+                "Could not save the layout and display profiles.",
+            );
         }
+        self.core.layout_profiles = profiles;
         self.core.layout = next;
         self.push_layout();
         self.dirty();
@@ -187,6 +210,7 @@ impl Engine {
     pub(super) fn cmd_get_layout(&mut self) -> Result<Reply, EngineError> {
         let v = self.layout_view(&self.core.layout);
         Ok(Reply::Layout {
+            profile: v.profile,
             doc: v.doc,
             detected: v.detected,
             routes: v.routes,
@@ -216,16 +240,21 @@ impl Engine {
             origin: self.core.id,
             auto: false,
         });
+        let mut profiles = self.core.layout_profiles.clone();
+        profiles.applied(&doc, self.core.id, &self.layout_inputs().1);
+        profiles.update_status(&doc);
         self.core
             .store
-            .save_layout(&doc)
+            .save_layout_state(&doc, &profiles.saved)
             .map_err(|e| storage_err(&e))?;
+        self.core.layout_profiles = profiles;
         self.core.layout = doc;
         self.push_layout();
         self.broadcast_layout_sync(None);
         self.dirty();
         let v = self.layout_view(&self.core.layout);
         Ok(Reply::Layout {
+            profile: v.profile,
             doc: v.doc,
             detected: v.detected,
             routes: v.routes,

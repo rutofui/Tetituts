@@ -9,7 +9,7 @@ Share one keyboard and mouse across your computers. Tetituts also shares your cl
 
 ## What it does
 
-- Move the pointer between paired computers by crossing a configured screen edge. Arrange their displays in **Workspace → Arrange displays**.
+- Move the pointer between paired computers by crossing a configured screen edge. Arrange their displays in **Workspace → Arrange displays**. Adaptive Layout Profiles remember separate arrangements for the laptop screen, an external monitor, and extended displays. Select **Apply** after arranging each setup.
 - Optionally share one pointer. With **Share one pointer across devices** on, a single cursor is visible across the paired computers, the mouse or trackpad of any of them moves it, and each keyboard types on the computer that shows the pointer. This mode is off by default and runs on macOS and Windows.
 - Share clipboard content and send files with per-device permissions. Check **Sharing** for each connected computer’s clipboard permissions. A controller is optional for text sharing. Pairing prompts show a verification code to compare on both computers.
 - Find devices on the local network, connect by address, use an existing Tailscale network or opt into Bluetooth LE. Paired devices reconnect when reachable if automatic connection is enabled.

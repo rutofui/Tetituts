@@ -46,7 +46,7 @@ export function mount(root, ctx) {
   const lastSig = new Map(); // deviceKey -> monSig terakhir yang tidak kosong
 
   const status = h("p", { role: "status", tabindex: "-1", "aria-live": "polite", "data-status": true, text: "Loading layout…" });
-  const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, hidden: true });
+  const syncBadge = h("p", { class: "layout-sync-status", "data-sync-status": true, role: "status", hidden: true });
   const btn = (action, text) => h("button", { type: "button", "data-action": action, text });
   const bApply = btn("apply", "Apply");
   const bCancel = btn("cancel", "Cancel");
@@ -68,6 +68,9 @@ export function mount(root, ctx) {
   const routesHeading = h("h3", { text: "Cursor crossing edges" });
   const details = h("details", { class: "layout-details" }, h("summary", { text: "Layout details" }), devList, routesHeading, routeList);
   const hint = h("p", { class: "layout-hint", text: "Drag screens together until the edges touch, or use the arrows. Screens on one computer move together." });
+  const profileHint = h("span", { "data-profile-hint": true, hidden: true,
+    text: " Apply saves this arrangement for the current displays. It returns when you reconnect them." });
+  hint.append(profileHint);
   const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge);
   const group = h("select", { "aria-label": "Device to move", "data-move-device": true });
   const size = h("select", { "aria-label": "Move by", "data-move-step": true },
@@ -345,7 +348,16 @@ export function mount(root, ctx) {
     if (isDraft) syncBadge.setAttribute("data-draft", "");
     else syncBadge.removeAttribute("data-draft");
     const syncMeta = isDraft ? null : active.doc?.sync;
-    if (syncMeta && typeof syncMeta === "object") {
+    const profile = active.profile;
+    profileHint.hidden = !profile;
+    if (profile && !isDraft && !incoming) {
+      const label = profile.restored ? "Display profile restored"
+        : profile.remembered ? "Display profile saved" : "New display combination";
+      const count = profile.count > 0 ? ` · ${profile.count} saved ${profile.count === 1 ? "profile" : "profiles"}` : "";
+      const text = label + count;
+      if (syncBadge.textContent !== text) syncBadge.textContent = text;
+      syncBadge.hidden = false;
+    } else if (syncMeta && typeof syncMeta === "object") {
       syncBadge.textContent = syncMeta.auto
         ? "Automatically arranged and saved on this computer"
         : "Saved on this computer";
@@ -464,7 +476,7 @@ export function mount(root, ctx) {
 
   // Susunan aktif selalu mengikuti backend; draf pengguna hanya diganti lewat load().
   function setActive(l) {
-    active = { doc: l.doc ?? emptyDoc(), detected: l.detected ?? active.detected, routes: l.routes ?? [], conflicts: l.conflicts ?? [] };
+    active = { profile: l.profile, doc: l.doc ?? emptyDoc(), detected: l.detected ?? active.detected, routes: l.routes ?? [], conflicts: l.conflicts ?? [] };
     for (const d of active.detected) if (d.monitors?.length) lastSig.set(deviceKey(d.device), monSig(d));
   }
   function load(l) {

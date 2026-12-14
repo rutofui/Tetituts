@@ -49,6 +49,7 @@ mod commands;
 mod control_events;
 mod hooks;
 mod layout;
+mod layout_profiles;
 mod lifecycle;
 mod network_events;
 mod pairing;
@@ -517,6 +518,7 @@ pub(crate) struct Core {
     pub trust: TrustStore,
     pub settings: Settings,
     pub layout: LayoutDoc,
+    layout_profiles: layout_profiles::Profiles,
     pub peers: BTreeMap<DeviceId, PeerEntry>,
     pub net: Net,
     pub pairing: PairingFlow,

@@ -214,19 +214,34 @@ impl FileStore {
         }
     }
 
-    fn load_layout(&self) -> io::Result<Option<LayoutDoc>> {
+    fn load_layout(&self) -> io::Result<(Option<LayoutDoc>, Vec<LayoutDoc>)> {
         let Some(bytes) = self.read(LAYOUT)? else {
-            return Ok(None);
+            return Ok((None, Vec::new()));
         };
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) {
-            if map.contains_key("topology") && !map.contains_key("devices") {
-                // v1: tidak dimigrasi; disimpan sebagai cadangan.
-                std::fs::rename(self.path(LAYOUT), self.path(LAYOUT_V1_BAK))?;
-                return Ok(None);
-            }
+        let Ok(mut root) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            self.quarantine(LAYOUT);
+            return Ok((None, Vec::new()));
+        };
+        if root.get("topology").is_some() && root.get("devices").is_none() {
+            std::fs::rename(self.path(LAYOUT), self.path(LAYOUT_V1_BAK))?;
+            return Ok((None, Vec::new()));
         }
-        match serde_json::from_slice::<LayoutDoc>(&bytes) {
+        // One malformed history entry must not hide the active v2 document.
+        let history = root
+            .get_mut("adaptive_profiles")
+            .map(serde_json::Value::take);
+        match serde_json::from_value::<LayoutDoc>(root) {
             Ok(mut doc) => {
+                let profiles: Vec<LayoutDoc> = match history {
+                    Some(serde_json::Value::Array(items)) => items
+                        .into_iter()
+                        .rev()
+                        .take(tetituts::engine::api::MAX_LAYOUT_PROFILES)
+                        .rev()
+                        .filter_map(|value| serde_json::from_value(value).ok())
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 let now = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -234,13 +249,13 @@ impl FileStore {
                 if doc.needs_sync_recovery(now) {
                     self.write_bytes("layout.before-recovery.json", &bytes)?;
                     doc.sync = None;
-                    self.write(LAYOUT, &doc)?;
+                    self.save_layout_state(&doc, &profiles)?;
                 }
-                Ok(Some(doc))
+                Ok((Some(doc), profiles))
             }
             Err(_) => {
                 self.quarantine(LAYOUT);
-                Ok(None)
+                Ok((None, Vec::new()))
             }
         }
     }
@@ -253,9 +268,11 @@ impl Store for FileStore {
 
     fn load(&self) -> io::Result<Persisted> {
         self.recover_pairing()?;
+        let (layout, layout_profiles) = self.load_layout()?;
         Ok(Persisted {
             peers: self.load_peers()?,
-            layout: self.load_layout()?,
+            layout,
+            layout_profiles,
             settings: self.load_settings()?,
         })
     }
@@ -266,7 +283,24 @@ impl Store for FileStore {
     }
 
     fn save_layout(&self, layout: &LayoutDoc) -> io::Result<()> {
-        self.write(LAYOUT, layout)
+        self.save_layout_state(layout, &[])
+    }
+
+    fn save_layout_state(&self, layout: &LayoutDoc, profiles: &[LayoutDoc]) -> io::Result<()> {
+        #[derive(serde::Serialize)]
+        struct LayoutFile<'a> {
+            #[serde(flatten)]
+            active: &'a LayoutDoc,
+            #[serde(skip_serializing_if = "<[LayoutDoc]>::is_empty")]
+            adaptive_profiles: &'a [LayoutDoc],
+        }
+        self.write(
+            LAYOUT,
+            &LayoutFile {
+                active: layout,
+                adaptive_profiles: profiles,
+            },
+        )
     }
 
     fn save_settings(&self, settings: &Settings) -> io::Result<()> {
@@ -478,6 +512,50 @@ mod tests {
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         assert_eq!(names, vec![SETTINGS.to_string()], "{names:?}");
+    }
+
+    #[test]
+    fn display_history_is_atomic_profile_local_and_tolerates_a_bad_snapshot() {
+        use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
+        let (dir, s) = store();
+        let single = |id: &str| LayoutDoc {
+            devices: vec![LayoutDevice {
+                device: DeviceRef::SelfDevice,
+                x: 20,
+                y: 30,
+                monitors: vec![LayoutMonitor {
+                    id: id.to_owned(),
+                    x: 0,
+                    y: 0,
+                    w: 1920,
+                    h: 1080,
+                }],
+            }],
+            ..LayoutDoc::empty()
+        };
+        let laptop = single("internal");
+        let external = single("dock");
+        s.save_layout(&laptop).unwrap();
+        assert!(s.load().unwrap().layout_profiles.is_empty());
+        let saved = [laptop, external.clone()];
+        s.save_layout_state(&external, &saved).unwrap();
+        let bytes = s.read(LAYOUT).unwrap().unwrap();
+        // Unmodified v2 readers still see the active arrangement.
+        assert_eq!(
+            serde_json::from_slice::<LayoutDoc>(&bytes).unwrap(),
+            external
+        );
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        json["adaptive_profiles"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, serde_json::json!({"version":99}));
+        s.write(LAYOUT, &json).unwrap();
+        let loaded = FileStore::new(&s.dir).unwrap().load().unwrap();
+        assert_eq!(loaded.layout, Some(external));
+        assert_eq!(loaded.layout_profiles, saved);
+        let other = FileStore::new(dir.path().join("other")).unwrap();
+        assert_eq!(other.load().unwrap(), Persisted::default());
     }
 
     #[test]

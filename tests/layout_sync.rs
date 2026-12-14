@@ -637,3 +637,156 @@ fn capture_start_failed_permission_denied_auto_recovers_on_grant() {
 
     let _ = handle.call(Cmd::Shutdown);
 }
+
+fn active_doc(peer: &TestPeer) -> LayoutDoc {
+    let Reply::Layout { doc, .. } = peer.call_ok(Cmd::GetLayout) else {
+        panic!("layout")
+    };
+    doc
+}
+
+fn set_neighbor(peer: &TestPeer, neighbor: DeviceId, x: i32) {
+    let mut doc = active_doc(peer);
+    let own = doc
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceRef::SelfDevice)
+        .unwrap();
+    let (px, py) = (own.x, own.y);
+    let other = doc
+        .devices
+        .iter_mut()
+        .find(|d| d.device == DeviceRef::Peer(neighbor))
+        .unwrap();
+    other.x = px + x;
+    other.y = py;
+    peer.call_ok(Cmd::ApplyLayout(doc));
+}
+
+fn neighbor_is(
+    peer: &TestPeer,
+    laptop: DeviceId,
+    neighbor: DeviceId,
+    x: i32,
+    ids: &[&str],
+) -> bool {
+    let state = canonical(peer);
+    let Some(a) = state.devs.iter().find(|d| d.0 == laptop) else {
+        return false;
+    };
+    let Some(b) = state.devs.iter().find(|d| d.0 == neighbor) else {
+        return false;
+    };
+    state.conflicts == 0
+        && state.routes > 0
+        && b.1 - a.1 == x
+        && a.3.len() == ids.len()
+        && ids.iter().all(|id| a.3.iter().any(|m| m.0 == *id))
+}
+
+#[test]
+fn adaptive_profiles_recall_laptop_external_and_extended_on_both_peers() {
+    let a = TestPeer::new("laptop");
+    let b = TestPeer::new("desktop");
+    pair_layout(&a, &b);
+    wait_session(&a, &b);
+    let both = |x, ids: &[&str]| {
+        poll_until(WAIT, || {
+            neighbor_is(&a, a.id, b.id, x, ids)
+                && neighbor_is(&b, a.id, b.id, x, ids)
+                && canonical(&a).sync == canonical(&b).sync
+        })
+    };
+    assert!(poll_until(WAIT, || canonical(&a).devs.len() == 2
+        && canonical(&a).devs == canonical(&b).devs));
+    let builtin = monitor("m0", 0, 0, 1920, 1080, true);
+    let external = monitor("dock", 0, 0, 1920, 1080, true);
+    let extended = monitor("dock", 1920, 0, 1920, 1080, false);
+    set_neighbor(&a, b.id, 1920);
+    assert!(both(1920, &["m0"]));
+    // Equal dimensions, distinct hardware. The first visit uses Smart Layout.
+    a.monitors.set(vec![external.clone()]);
+    assert!(both(1920, &["dock"]));
+    set_neighbor(&a, b.id, -1920);
+    assert!(both(-1920, &["dock"]));
+    a.monitors.set(vec![builtin.clone(), extended.clone()]);
+    assert!(both(-1920, &["m0", "dock"]));
+    // Edit from the other computer. Its own monitor also has the ID m0.
+    set_neighbor(&b, a.id, -3840);
+    assert!(both(3840, &["m0", "dock"]));
+    let revision = canonical(&a).sync.unwrap().revision;
+    for _ in 0..2 {
+        a.monitors.set(vec![external.clone()]);
+        assert!(both(-1920, &["dock"]));
+        a.monitors.set(vec![builtin.clone()]);
+        assert!(both(1920, &["m0"]));
+        a.monitors.set(vec![extended.clone(), builtin.clone()]);
+        assert!(both(3840, &["m0", "dock"]));
+    }
+    assert_eq!(canonical(&a).sync.unwrap().revision, revision);
+    for p in [&a, &b] {
+        let Reply::Layout {
+            profile: Some(status),
+            ..
+        } = p.call_ok(Cmd::GetLayout)
+        else {
+            panic!("profile")
+        };
+        assert!(status.remembered && status.restored, "{status:?}");
+        assert_eq!(status.count, 3);
+    }
+    // A saved arrangement must follow the current desktop geometry rather
+    // than restoring yesterday's pixel coordinates or creating another entry.
+    let mut resized = monitor("m0", 0, 0, 2560, 1440, true);
+    resized.scale_milli = 1250;
+    a.monitors.set(vec![resized]);
+    assert!(both(2560, &["m0"]));
+    assert_eq!(a.store.persisted().layout_profiles.len(), 3);
+    assert_eq!(b.store.persisted().layout_profiles.len(), 3);
+    let before = (a.store.save_layout_calls(), b.store.save_layout_calls());
+    assert!(never(QUIET, || before
+        != (a.store.save_layout_calls(), b.store.save_layout_calls())));
+}
+
+#[test]
+fn adaptive_profiles_restart_undocked_and_failed_save_preserve_offsets() {
+    let identity = Identity::generate().unwrap();
+    let laptop = TestPeer::start(PeerOpts::new("laptop").identity(clone_identity(&identity)));
+    let single = |id: &str, x| LayoutDoc {
+        devices: vec![LayoutDevice {
+            device: DeviceRef::SelfDevice,
+            x,
+            y: 0,
+            monitors: vec![LayoutMonitor {
+                id: id.into(),
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080,
+            }],
+        }],
+        ..LayoutDoc::empty()
+    };
+    laptop.call_ok(Cmd::ApplyLayout(single("m0", 42)));
+    laptop
+        .monitors
+        .set(vec![monitor("dock", 0, 0, 1920, 1080, true)]);
+    assert!(poll_until(WAIT, || active_doc(&laptop).devices[0].monitors
+        [0]
+    .id == "dock"));
+    laptop.call_ok(Cmd::ApplyLayout(single("dock", -71)));
+    let saved = laptop.store.persisted();
+    assert_eq!(saved.layout_profiles.len(), 2);
+    laptop.store.fail_next_save();
+    assert!(laptop.call(Cmd::ApplyLayout(single("dock", 88))).is_err());
+    assert_eq!(laptop.store.persisted(), saved);
+    assert_eq!(active_doc(&laptop).devices[0].x, -71);
+    laptop.shutdown();
+    let restarted = TestPeer::start(PeerOpts::new("laptop").identity(identity).persisted(saved));
+    assert_eq!(active_doc(&restarted).devices, single("m0", 42).devices);
+    restarted
+        .monitors
+        .set(vec![monitor("dock", 0, 0, 1920, 1080, true)]);
+    assert!(poll_until(WAIT, || active_doc(&restarted).devices
+        == single("dock", -71).devices));
+}

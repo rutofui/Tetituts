@@ -483,11 +483,16 @@ impl Engine {
                     h.monitors = monitors;
                 }
                 self.push_peer_params(peer);
-                if self.is_layout_sync_peer(peer) {
-                    // Rekan mendukung LAYOUT_SYNC dan segera mengirim LayoutSync hasil pemulihan
-                    // sendiri; hindari balapan revisi ganda, cukup perbarui router lokal dulu.
-                    self.push_layout();
-                } else if !self.reconcile_layout(true) {
+                // A sync-capable peer normally sends its own reflow. Recall
+                // a known profile immediately, including on one-way grants
+                // where its layout messages cannot be accepted locally.
+                let wait_for_sync = self.is_layout_sync_peer(peer)
+                    && self
+                        .core
+                        .trust
+                        .get(&peer)
+                        .is_some_and(|tp| tp.perms.control);
+                if !self.reconcile_displays(true, wait_for_sync) {
                     self.push_layout();
                 }
                 self.core.peers_dirty = true;
@@ -579,8 +584,25 @@ impl Engine {
                         &detected,
                     );
                     let new_rank = layout_sync::layout_rank(&merged, self.core.id);
-                    if self.core.store.save_layout(&merged).is_err() {
-                        self.notice(notice::STORE_FAILED, "Could not save the layout.");
+                    let profiles = &mut self.core.layout_profiles;
+                    profiles.received(
+                        &self.core.layout,
+                        &incoming,
+                        &merged,
+                        self.core.id,
+                        &detected,
+                    );
+                    profiles.update_status(&merged);
+                    if self
+                        .core
+                        .store
+                        .save_layout_state(&merged, &profiles.saved)
+                        .is_err()
+                    {
+                        self.notice(
+                            notice::STORE_FAILED,
+                            "Could not save the layout and display profiles.",
+                        );
                     }
                     self.core.layout = merged;
                     if new_rank == in_rank {

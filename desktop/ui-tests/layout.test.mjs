@@ -1137,3 +1137,28 @@ test("monitor-only update retains the original topology and rechecks before over
   assert.equal(card(m.root, "self", "a").getAttribute("data-y"), "-10");
   m.panel.unmount();
 });
+
+test("adaptive display profiles follow the active layout and preserve an unsaved draft", async () => {
+  const fx = fixtures.find((f) => f.name === "dua-perangkat-kiri-kanan");
+  const reply = { doc: fx.doc, detected: toDetected(fx), routes: [], conflicts: [],
+    profile: { count: 1, remembered: false, restored: false } };
+  const state = toState(fx);
+  const m = await boot({ reply, state });
+  const badge = m.root.querySelector("[data-sync-status]");
+  assert.match(badge.textContent, /New display combination · 1 saved profile$/);
+  assert.equal(m.root.querySelector("[data-profile-hint]").hidden, false);
+  const restored = { ...reply, profile: { count: 2, remembered: true, restored: true } };
+  m.panel.update({ ...state, layout: restored });
+  assert.equal(badge.textContent, "Display profile restored · 2 saved profiles");
+  key(cards(m.root)[0], "ArrowUp");
+  assert.match(badge.textContent, /draft/i);
+  const changed = clone(restored);
+  changed.detected[0].monitors[0].id = "external";
+  changed.doc.devices[0].monitors[0].id = "external";
+  m.panel.update({ ...state, layout: changed });
+  assert.match(statusText(m.root), /draft is preserved/);
+  assert.equal(m.applies.length, 0);
+  button(m.root, "cancel").click();
+  assert.equal(badge.textContent, "Display profile restored · 2 saved profiles");
+  m.panel.unmount();
+});
