@@ -95,14 +95,16 @@ mod tests {
     #[test]
     #[ignore = "butuh wadah tanpa logind: platform/linux/tests/xvfb/jalankan.sh"]
     fn xvfb_power_new_fails_fast_without_logind() {
-        let t = std::time::Instant::now();
-        if Guard::new(&AdapterOpts::new("tes")).is_ok() {
-            panic!("wadah uji seharusnya tanpa logind");
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(6),
-            "{:?}",
-            t.elapsed()
-        );
+        crate::session::logind::without_system_bus(|| {
+            let t = std::time::Instant::now();
+            if Guard::new(&AdapterOpts::new("tes")).is_ok() {
+                panic!("wadah uji seharusnya tanpa logind");
+            }
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(6),
+                "{:?}",
+                t.elapsed()
+            );
+        });
     }
 }

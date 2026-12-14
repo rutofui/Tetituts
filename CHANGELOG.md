@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 
 ## [Unreleased]
 
-## [0.1.31-alpha] — 2026-12-14
+## [0.1.32-alpha] — 2026-12-14
 
 First public GitHub Pre-release containing unsigned test installers for macOS (universal DMG), Windows x64 (NSIS setup EXE), and experimental Linux x64 (AppImage and Debian package).
 
@@ -27,6 +27,7 @@ First public GitHub Pre-release containing unsigned test installers for macOS (u
 - Enforce transfer manifest structural and depth limits before opening source files on Unix and Windows (`src/transfer_manifest.rs`).
 - Wait for initial desktop state hydration in the macOS WebKit UI check (`desktop/ui-tests/webkit.swift`) to avoid startup race failures.
 - Allow deprecated `rustls::crypto::ring::default_provider` in `src/transport/verify.rs` (contract D-07 pins `ring`) for compatibility with `rustls` 0.23.48.
+- Updated `platform/linux` (logind absence and Xvfb `Observe`-mode capture tests) and `platform/macos` (`system_session` initial-state check) tests to match hardened session and input-filtering behavior.
 
 ### Security & Maintenance
 - Pinned file offers to reviewed transfer routes and validated incoming manifests across direct and relayed paths.

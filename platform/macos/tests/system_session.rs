@@ -33,6 +33,10 @@ mod system_session {
     fn system_session_workspace_events_are_delivered_then_observer_released() {
         let (tx, rx) = channel();
         Watch::new().unwrap().watch(tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionEvent::Locked | SessionEvent::Unlocked)
+        ));
         // SAFETY: membaca statis konstanta AppKit.
         unsafe {
             post(NSWorkspaceWillSleepNotification);

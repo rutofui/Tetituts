@@ -109,6 +109,25 @@ pub(crate) mod logind {
             .map_err(err)?;
         Ok(conn)
     }
+
+    #[cfg(test)]
+    pub(crate) fn without_system_bus<T>(f: impl FnOnce() -> T) -> T {
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("DBUS_SYSTEM_BUS_ADDRESS", v),
+                    None => std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS"),
+                }
+            }
+        }
+        let _guard = Restore(std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS"));
+        std::env::set_var(
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "unix:path=/nonexistent/tetituts-no-logind",
+        );
+        f()
+    }
 }
 
 pub struct Watch {
@@ -387,16 +406,17 @@ mod tests {
     #[test]
     #[ignore = "butuh wadah tanpa logind: platform/linux/tests/xvfb/jalankan.sh"]
     fn xvfb_session_new_fails_fast_without_logind() {
-        let t = std::time::Instant::now();
-        // Wadah uji tidak punya bus sistem/logind (GF-X11.9 untuk logind nyata).
-        if Watch::new().is_ok() {
-            panic!("wadah uji seharusnya tanpa logind");
-        }
-        assert!(
-            t.elapsed() < std::time::Duration::from_secs(6),
-            "{:?}",
-            t.elapsed()
-        );
+        logind::without_system_bus(|| {
+            let t = std::time::Instant::now();
+            if Watch::new().is_ok() {
+                panic!("wadah uji seharusnya tanpa logind");
+            }
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(6),
+                "{:?}",
+                t.elapsed()
+            );
+        });
     }
 
     #[cfg(not(target_os = "linux"))]

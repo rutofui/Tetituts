@@ -19,8 +19,8 @@ body:
       label: Tetituts version and device setup
       description: Give the Tetituts version or commit and OS version for each device. For test packages include the Actions run if known. Identify the direction and observed route, such as wired LAN, Wi-Fi, Tailscale direct or relay, or unknown.
       placeholder: |
-        Controller — Tetituts 0.1.31-alpha (or commit SHA), macOS on Apple Silicon
-        Target — Tetituts 0.1.31-alpha (or commit SHA), Windows 11 x64
+        Controller — Tetituts 0.1.32-alpha (or commit SHA), macOS on Apple Silicon
+        Target — Tetituts 0.1.32-alpha (or commit SHA), Windows 11 x64
         Connection — same Wi-Fi network
     validations:
       required: true

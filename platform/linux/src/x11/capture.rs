@@ -2838,20 +2838,15 @@ mod tests {
             for k in [K_SHIFT, K_ALT, K_CTRL] {
                 rig.key(k, false);
             }
-            let tail = rig.collect(|c| {
-                matches!(
-                    c,
-                    Captured::Input {
-                        input: Input::Up(Ctl::Key(CTRL)),
-                        ..
-                    }
-                )
-            });
+            // Observe filters regular keys; synchronize with pointer motion to confirm
+            // neither Esc nor any stale chord leaked after releasing the chord keys.
+            rig.move_rel(5, 0);
+            let tail = rig.collect(|c| matches!(c, Captured::Pointer { .. }));
             let ti = Rig::inputs(&tail);
             assert!(
                 !ti.iter()
-                    .any(|i| matches!(i, Input::Up(Ctl::Key(ESC)) | Input::Down(Ctl::Key(ESC)))),
-                "Esc bocor: {ti:?}"
+                    .any(|i| matches!(i, Input::Up(Ctl::Key(_)) | Input::Down(Ctl::Key(_)))),
+                "Key leaked in Observe: {ti:?}"
             );
             assert!(!tail.iter().any(|c| matches!(c, Captured::Chord(_))));
             // dapat masuk Suppress lagi
@@ -3094,10 +3089,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(500));
             assert!(!crate::x11::inject::own_injection_active());
             drain_for(&rig, Duration::from_millis(100));
+            rig.ctl().set_mode(CaptureMode::Suppress).unwrap();
             rig.key(K_A, true);
             rig.key(K_A, false);
             rig.move_rel(7, 0);
-            let got = rig.collect(|c| matches!(c, Captured::Pointer { .. }));
+            let got = rig.collect(|c| {
+                matches!(
+                    c,
+                    Captured::Input {
+                        input: Input::Motion { .. },
+                        ..
+                    }
+                )
+            });
             let i = Rig::inputs(&got);
             assert!(
                 i.contains(&down_in(A)),
