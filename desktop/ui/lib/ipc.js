@@ -7,7 +7,7 @@
 //                           Tauri asinkron); event yang dipancarkan sebelumnya hilang.
 //   emit(event, payload)  - hanya backend palsu: memicu pendengar event.
 //   calls()               - salinan catatan panggilan invoke palsu [{cmd, args}].
-//   onFileDrop(fn,onDrag) - fn(paths: string[]) hanya saat berkas dilepas, onDrag?(active)
+//   onFileDrop(fn,onDrag,onMove) - fn(paths,position) saat lepas, onDrag?(active), onMove?(position)
 //                           untuk sorotan sementara. Aman tanpa __TAURI__.
 //   useReal()             - kembali ke backend nyata (untuk tes).
 //   EVENTS                - nama event K-5.
@@ -110,7 +110,7 @@ export function emit(event, payload) {
   for (const h of [...(fake.listeners.get(event) ?? [])]) h(payload);
 }
 
-export function onFileDrop(fn, onDrag) {
+export function onFileDrop(fn, onDrag, onMove) {
   let dragging = false;
   const highlight = (active) => {
     if (dragging === active) return;
@@ -120,14 +120,18 @@ export function onFileDrop(fn, onDrag) {
   const drop = listen("tauri://drag-drop", (p) => {
     highlight(false);
     const paths = Array.isArray(p?.paths) ? p.paths : [];
-    if (paths.length) fn(paths);
+    if (paths.length) fn(paths, p.position);
   });
-  if (!onDrag) return drop;
+  if (!onDrag && !onMove) return drop;
+  const move = (p) => {
+    highlight(true);
+    onMove?.(p?.position);
+  };
   // A drag can already be in progress when the WebView starts listening.
   const listeners = [
     drop,
-    listen("tauri://drag-enter", () => highlight(true)),
-    listen("tauri://drag-over", () => highlight(true)),
+    listen("tauri://drag-enter", move),
+    listen("tauri://drag-over", move),
     listen("tauri://drag-leave", () => highlight(false)),
   ];
   const stop = () => { for (const unlisten of listeners) unlisten(); };

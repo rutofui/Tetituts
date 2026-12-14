@@ -1,6 +1,5 @@
-//! Drag lintas perangkat macOS. KERANGKA WS-01 (port drag ditambah di batas G-4/G-5) + bahan SPIKE WS-75.
-//!
-//! KONSTRUKTOR BEKU: `drag::Drag::new() -> io::Result<Drag>` (kerangka: `Unsupported`).
+//! AppKit copy drag for an already published item, plus the separate
+//! cross-screen file promise probe (WS-75).
 //!
 //! SPIKE WS-75 (aditif, BUKAN port produk; dipakai `examples/drag_probe.rs`):
 //! - fungsi murni yang bisa diuji tanpa GUI/izin: [`names_match`], [`verify_delivery`],
@@ -17,10 +16,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{define_class, msg_send, AnyThread, ClassType, DefinedClass, MainThreadOnly};
 use objc2_app_kit::{
-    NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo, NSDraggingItem,
-    NSDraggingSession, NSDraggingSource, NSEvent, NSFilePromiseProvider,
-    NSFilePromiseProviderDelegate, NSFilePromiseReceiver, NSPasteboard, NSPasteboardNameDrag,
-    NSPasteboardURLReadingFileURLsOnlyKey, NSView, NSWorkspace,
+    NSApplication, NSDragOperation, NSDraggingContext, NSDraggingDestination, NSDraggingInfo,
+    NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent, NSEventModifierFlags,
+    NSEventType, NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSFilePromiseReceiver,
+    NSPasteboard, NSPasteboardNameDrag, NSPasteboardURLReadingFileURLsOnlyKey, NSView, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDictionary, NSError, NSNumber, NSObjectProtocol, NSOperationQueue,
@@ -36,15 +35,77 @@ use tetituts::proto::MonitorInfo;
 
 #[derive(Debug)]
 pub struct Drag {
-    _private: (),
+    main: MainThreadMarker,
+}
+
+define_class!(
+    // SAFETY: the delegate has no mutable state or additional ivars.
+    #[unsafe(super = objc2_foundation::NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "TetitutsReceivedItemSource"]
+    struct CopySource;
+    unsafe impl NSObjectProtocol for CopySource {}
+    // SAFETY: matches the required NSDraggingSource selector.
+    unsafe impl NSDraggingSource for CopySource {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn operation(&self, _: &NSDraggingSession, _: NSDraggingContext) -> NSDragOperation {
+            NSDragOperation::Copy
+        }
+    }
+);
+
+thread_local! {
+    // AppKit may refer back to its delegate after beginDraggingSession returns.
+    static COPY_SOURCE: std::cell::OnceCell<Retained<CopySource>> = const { std::cell::OnceCell::new() };
 }
 
 impl Drag {
     pub fn new() -> io::Result<Drag> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "Native drag and drop is not implemented",
-        ))
+        let main = MainThreadMarker::new()
+            .ok_or_else(|| io::Error::other("AppKit requires the main thread"))?;
+        Ok(Self { main })
+    }
+
+    pub fn copy(&self, path: &Path) -> io::Result<()> {
+        let cancelled = || io::Error::from(io::ErrorKind::Interrupted);
+        let app = NSApplication::sharedApplication(self.main);
+        let window = app.keyWindow().ok_or_else(cancelled)?;
+        let view = window.contentView().ok_or_else(cancelled)?;
+        if !path.is_absolute() || NSEvent::pressedMouseButtons() & 1 == 0 {
+            return Err(cancelled());
+        }
+        let name = NSString::from_str(path.to_str().ok_or(io::ErrorKind::InvalidInput)?);
+        let url = NSURL::fileURLWithPath(&name);
+        let item = NSDraggingItem::initWithPasteboardWriter(
+            NSDraggingItem::alloc(),
+            ProtocolObject::from_ref(&*url),
+        );
+        let pos = window.mouseLocationOutsideOfEventStream();
+        let at = view.convertPoint_fromView(pos, None);
+        let rect = NSRect::new(NSPoint::new(at.x - 20., at.y - 20.), NSSize::new(40., 40.));
+        let icon = NSWorkspace::sharedWorkspace().iconForFile(&name);
+        // SAFETY: NSImage is a supported dragging item representation.
+        unsafe { item.setDraggingFrame_contents(rect, Some(&icon)) };
+        // Package the current physical drag for AppKit without posting events.
+        let timestamp = app.currentEvent().map_or(0., |e| e.timestamp());
+        let event = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            NSEventType::LeftMouseDragged, pos, NSEventModifierFlags::empty(), timestamp,
+            window.windowNumber(), None, 0, 1, 1.,
+        ).ok_or_else(cancelled)?;
+        if NSEvent::pressedMouseButtons() & 1 == 0 {
+            return Err(cancelled());
+        }
+        COPY_SOURCE.with(|cell| {
+            // SAFETY: NSObject's designated initializer, no ivars to initialize.
+            let source =
+                cell.get_or_init(|| unsafe { msg_send![CopySource::alloc(self.main), init] });
+            let _session = view.beginDraggingSessionWithItems_event_source(
+                &NSArray::from_slice(&[&*item]),
+                &event,
+                ProtocolObject::from_ref(&**source),
+            );
+        });
+        Ok(())
     }
 }
 
@@ -695,8 +756,8 @@ mod tests {
     use tetituts::layout::denormalize;
 
     #[test]
-    fn skeleton_is_unsupported() {
-        assert_eq!(Drag::new().unwrap_err().kind(), io::ErrorKind::Unsupported);
+    fn appkit_drag_is_never_started_on_a_worker_thread() {
+        assert!(std::thread::spawn(|| Drag::new().is_err()).join().unwrap());
     }
 
     fn scratch(tag: &str) -> PathBuf {

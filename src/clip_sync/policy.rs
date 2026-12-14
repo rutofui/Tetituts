@@ -75,7 +75,7 @@ impl ClipSync {
     }
 
     pub(super) fn job_valid(&self, job: &Job, latest: &Latest) -> bool {
-        if self.paused || job.dest == latest.source {
+        if self.paused || job.dest() == latest.source {
             return false;
         }
         if let Endpoint::Peer(s) = latest.source {
@@ -83,10 +83,10 @@ impl ClipSync {
                 return false;
             }
         }
-        if !self.dest_leg_ok(job.dest) || !self.dest_supports(latest.kind, job.dest) {
+        if !self.dest_leg_ok(job.dest()) || !self.dest_supports(latest.kind, job.dest()) {
             return false;
         }
-        job.explicit || self.focus_dest() == Some(job.dest)
+        job.explicit() || self.focus_dest() == Some(job.dest())
     }
 
     pub(super) fn check_route(&mut self, latest: Latest, dest: Endpoint) -> Result<(), SendError> {

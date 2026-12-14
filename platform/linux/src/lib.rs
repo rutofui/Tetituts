@@ -23,8 +23,24 @@ pub mod power;
 pub mod session;
 pub mod x11;
 
+// Native file drags use the toolkit's current display on both X11 and Wayland.
+#[cfg(target_os = "linux")]
+pub use x11::drag;
+
 #[cfg(feature = "wayland")]
 pub mod wayland;
+
+/// URI decoding must preserve arbitrary Unix filenames. A non-Unix host
+/// compiling the platform-independent parsers can only represent UTF-8 here.
+fn unix_path(bytes: Vec<u8>) -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(std::ffi::OsString::from_vec(bytes).into())
+    }
+    #[cfg(not(unix))]
+    String::from_utf8(bytes).ok().map(Into::into)
+}
 
 /// Opsi adaptor (sama di macos, windows, linux). Bukan kait uji.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -99,199 +115,82 @@ fn adapters_for(backend: Backend, opts: &AdapterOpts) -> io::Result<Adapters> {
         #[cfg(feature = "wayland")]
         Backend::Wayland if opts.wayland => wayland::adapters(opts)?,
         // Wayland tanpa fitur atau tanpa `experimental.wayland`: komponen nol, JANGAN jatuh ke XWayland.
-        Backend::Wayland => zero::adapters(),
+        Backend::Wayland => fallback(),
         #[cfg(target_os = "linux")]
         Backend::X11 => x11::adapters(opts)?,
         #[cfg(not(target_os = "linux"))]
-        Backend::X11 => zero::adapters(),
-        Backend::None => zero::adapters(),
+        Backend::X11 => fallback(),
+        Backend::None => fallback(),
     };
     // Session dan power selalu dari akar (logind/D-Bus), fallback nol.
-    set.session = match session::Watch::new() {
-        Ok(w) => Box::new(w),
-        Err(_) => Box::new(zero::NullSession),
-    };
-    set.power = match power::Guard::new(opts) {
-        Ok(g) => Box::new(g),
-        Err(_) => Box::new(zero::NullPower),
-    };
+    if let Ok(session) = session::Watch::new() {
+        set.session = Box::new(session);
+    }
+    if let Ok(power) = power::Guard::new(opts) {
+        set.power = Box::new(power);
+    }
     Ok(set)
 }
 
-/// Komponen nol: dipakai saat backend tidak ada/tidak didukung atau konstruktor nyata gagal.
-pub(crate) mod zero {
-    use std::io;
-    use std::path::PathBuf;
-    use std::sync::mpsc::{Sender, SyncSender};
-    use tetituts::lease::Input;
+fn fallback() -> Adapters {
+    Adapters::unavailable("no supported backend")
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::*;
+    use std::sync::mpsc::{channel, sync_channel};
+    use tetituts::lease::{Control, Input};
     use tetituts::ports::*;
-    use tetituts::proto::MonitorInfo;
 
-    fn unsupported(what: &str) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("{what}: no supported backend"),
-        )
+    #[test]
+    fn null_sink_counts_and_never_errs() {
+        let mut s = fallback().sink;
+        assert_eq!(s.caps(), SinkCaps::default());
+        s.set_monitors(&[]);
+        s.dispatch(Input::Down(Control::Key(4))).unwrap();
+        s.dispatch(Input::Motion { dx: 1, dy: 1 }).unwrap();
+        assert_eq!(s.unsupported_count(), 2);
+        assert!(!s.cleanup_pending());
+        s.finish_cleanup().unwrap();
     }
 
-    #[derive(Default)]
-    pub struct NullSink {
-        count: u64,
-    }
-    impl InputSink for NullSink {
-        fn caps(&self) -> SinkCaps {
-            SinkCaps::default()
-        }
-        fn set_monitors(&mut self, _monitors: &[MonitorInfo]) {}
-        fn dispatch(&mut self, _input: Input) -> io::Result<()> {
-            self.count += 1;
-            Ok(())
-        }
-        fn unsupported_count(&self) -> u64 {
-            self.count
-        }
-        fn cleanup_pending(&self) -> bool {
-            false
-        }
-        fn finish_cleanup(&mut self) -> io::Result<()> {
-            Ok(())
-        }
+    #[test]
+    fn null_source_is_unsupported() {
+        let mut s = fallback().source;
+        assert_eq!(s.caps(), SourceCaps::default());
+        let (tx, _rx) = sync_channel(1);
+        let err = s.start(tx).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
     }
 
-    pub struct NullSource;
-    impl InputSource for NullSource {
-        fn caps(&self) -> SourceCaps {
-            SourceCaps::default()
-        }
-        fn start(&mut self, _events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
-            Err(unsupported("capture"))
-        }
+    #[test]
+    fn null_monitors_clipboard_permissions_power() {
+        assert!(fallback().monitors.monitors().unwrap().is_empty());
+        let (tx, _rx) = channel();
+        fallback().monitors.watch(tx);
+        let mut c = fallback().clipboard;
+        assert_eq!(c.caps(), ClipCaps::default());
+        assert_eq!(c.change_token(), 0);
+        assert_eq!(c.peek().unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert_eq!(c.read().unwrap_err().kind(), io::ErrorKind::Unsupported);
+        assert!(matches!(c.write_text("x", 0), Err(ClipWriteError::Io(_))));
+        assert!(matches!(c.write_files(&[], 0), Err(ClipWriteError::Io(_))));
+        assert!(c.clear_if_token(0).is_err());
+        let p = fallback().permissions;
+        assert_eq!(p.status(), PermStatus::uniform(PermState::NotApplicable));
+        assert_eq!(
+            p.request(PermKind::PostEvents).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
+        let _held = fallback().power.hold_active("tes");
+        let (tx, _rx) = channel();
+        fallback().session.watch(tx);
     }
 
-    pub struct NullMonitors;
-    impl MonitorProvider for NullMonitors {
-        fn monitors(&self) -> io::Result<Vec<MonitorInfo>> {
-            Ok(Vec::new())
-        }
-        fn watch(&self, _changed: Sender<()>) {}
-    }
-
-    pub struct NullClipboard;
-    impl ClipboardBackend for NullClipboard {
-        fn caps(&self) -> ClipCaps {
-            ClipCaps::default()
-        }
-        fn change_token(&self) -> u64 {
-            0
-        }
-        fn peek(&self) -> io::Result<ClipMeta> {
-            Err(unsupported("clipboard"))
-        }
-        fn read(&self) -> io::Result<ClipRead> {
-            Err(unsupported("clipboard"))
-        }
-        fn write_text(&mut self, _text: &str, _expect: u64) -> Result<u64, ClipWriteError> {
-            Err(ClipWriteError::Io(unsupported("clipboard")))
-        }
-        fn write_files(&mut self, _paths: &[PathBuf], _expect: u64) -> Result<u64, ClipWriteError> {
-            Err(ClipWriteError::Io(unsupported("clipboard")))
-        }
-        fn clear_if_token(&mut self, _token: u64) -> io::Result<bool> {
-            Err(unsupported("clipboard"))
-        }
-    }
-
-    pub struct NullSession;
-    impl SessionWatch for NullSession {
-        fn watch(&self, _events: Sender<SessionEvent>) {}
-    }
-
-    pub struct NullPermissions;
-    impl OsPermissions for NullPermissions {
-        fn status(&self) -> PermStatus {
-            PermStatus::uniform(PermState::NotApplicable)
-        }
-        fn request(&self, _which: PermKind) -> io::Result<()> {
-            Err(unsupported("permissions"))
-        }
-    }
-
-    pub struct NullPower;
-    impl PowerHint for NullPower {
-        fn hold_active(&self, _reason: &str) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
-
-    /// Semua komponen nol (`ble: None`).
-    pub fn adapters() -> Adapters {
-        Adapters {
-            sink: Box::new(NullSink::default()),
-            source: Box::new(NullSource),
-            monitors: Box::new(NullMonitors),
-            clipboard: Box::new(NullClipboard),
-            session: Box::new(NullSession),
-            permissions: Box::new(NullPermissions),
-            power: Box::new(NullPower),
-            ble: None,
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::sync::mpsc::{channel, sync_channel};
-        use tetituts::lease::Control;
-
-        #[test]
-        fn null_sink_counts_and_never_errs() {
-            let mut s = NullSink::default();
-            assert_eq!(s.caps(), SinkCaps::default());
-            s.set_monitors(&[]);
-            s.dispatch(Input::Down(Control::Key(4))).unwrap();
-            s.dispatch(Input::Motion { dx: 1, dy: 1 }).unwrap();
-            assert_eq!(s.unsupported_count(), 2);
-            assert!(!s.cleanup_pending());
-            s.finish_cleanup().unwrap();
-        }
-
-        #[test]
-        fn null_source_is_unsupported() {
-            let mut s = NullSource;
-            assert_eq!(s.caps(), SourceCaps::default());
-            let (tx, _rx) = sync_channel(1);
-            let err = s.start(tx).err().unwrap();
-            assert_eq!(err.kind(), io::ErrorKind::Unsupported);
-        }
-
-        #[test]
-        fn null_monitors_clipboard_permissions_power() {
-            assert!(NullMonitors.monitors().unwrap().is_empty());
-            let (tx, _rx) = channel();
-            NullMonitors.watch(tx);
-            let mut c = NullClipboard;
-            assert_eq!(c.caps(), ClipCaps::default());
-            assert_eq!(c.change_token(), 0);
-            assert_eq!(c.peek().unwrap_err().kind(), io::ErrorKind::Unsupported);
-            assert_eq!(c.read().unwrap_err().kind(), io::ErrorKind::Unsupported);
-            assert!(matches!(c.write_text("x", 0), Err(ClipWriteError::Io(_))));
-            assert!(matches!(c.write_files(&[], 0), Err(ClipWriteError::Io(_))));
-            assert!(c.clear_if_token(0).is_err());
-            let p = NullPermissions;
-            assert_eq!(p.status(), PermStatus::uniform(PermState::NotApplicable));
-            assert_eq!(
-                p.request(PermKind::PostEvents).unwrap_err().kind(),
-                io::ErrorKind::Unsupported
-            );
-            let _held = NullPower.hold_active("tes");
-            let (tx, _rx) = channel();
-            NullSession.watch(tx);
-        }
-
-        #[test]
-        fn zero_adapters_have_no_ble() {
-            assert!(adapters().ble.is_none());
-        }
+    #[test]
+    fn zero_adapters_have_no_ble() {
+        assert!(fallback().ble.is_none());
     }
 }
 

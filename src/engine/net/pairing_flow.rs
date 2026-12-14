@@ -300,7 +300,6 @@ impl PairingFlow {
                 link,
                 peer_cert,
                 exporter,
-                ..
             } => self.on_inbound(link, peer_cert, exporter, now),
             PairNetEvent::Outbound {
                 attempt,

@@ -223,10 +223,6 @@ impl ClipPart {
         }
     }
 
-    fn is_hub(&self) -> bool {
-        self.peers.values().any(|r| r.role == Role::Target)
-    }
-
     /// Baca ulang izin peer; teruskan perubahan ke `ClipSync`.
     fn refresh_perms(&mut self, cx: &mut HookCtx<'_>) -> Vec<ClipReqK2> {
         // Dipanggil di awal setiap pintu masuk: peran pengendali ikut disegarkan.

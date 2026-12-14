@@ -60,7 +60,7 @@ use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection};
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 const TCP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -575,7 +575,9 @@ struct RelayShared {
     frozen: [AtomicBool; 2],
     moved: [AtomicU64; 2],
     accepted: AtomicU64,
-    pumps: AtomicUsize,
+    // A relay can be half-closed. Keep a weak reference until the last
+    // direction finishes, without extending the lifetime of either socket.
+    connections: Mutex<Vec<Weak<[TcpStream; 2]>>>,
     epoch: AtomicU64,
     /// Koneksi dengan nomor < nilai ini ditahan pada arahnya (WS-31 S-C): menahan
     /// koneksi yang SUDAH ada saja, koneksi baru tetap lancar.
@@ -606,7 +608,7 @@ impl TcpRelay {
             frozen: [AtomicBool::new(false), AtomicBool::new(false)],
             moved: [AtomicU64::new(0), AtomicU64::new(0)],
             accepted: AtomicU64::new(0),
-            pumps: AtomicUsize::new(0),
+            connections: Mutex::new(Vec::new()),
             epoch: AtomicU64::new(0),
             frozen_below: [AtomicU64::new(0), AtomicU64::new(0)],
             rate: AtomicU64::new(0),
@@ -626,25 +628,32 @@ impl TcpRelay {
                         let Ok(up) = TcpStream::connect(target) else {
                             continue;
                         };
-                        let _ = client.set_nonblocking(false);
-                        let id = s.accepted.fetch_add(1, Ordering::SeqCst) + 1;
-                        let epoch = s.epoch.load(Ordering::SeqCst);
+                        if client.set_nonblocking(false).is_err() {
+                            continue;
+                        }
+                        let sockets = Arc::new([client, up]);
+                        let (id, epoch) = {
+                            let mut connections = lock(&s.connections);
+                            if s.stop.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            connections.retain(|c| c.strong_count() > 0);
+                            connections.push(Arc::downgrade(&sockets));
+                            (
+                                s.accepted.fetch_add(1, Ordering::SeqCst) + 1,
+                                s.epoch.load(Ordering::SeqCst),
+                            )
+                        };
                         let hold = Arc::new(AtomicBool::new(s.hold_new.load(Ordering::SeqCst)));
                         if hold.load(Ordering::SeqCst) {
                             lock(&s.held).push(hold.clone());
                         }
-                        for (dir, from, to) in
-                            [(Dir::ToTarget, &client, &up), (Dir::ToClient, &up, &client)]
-                        {
-                            let (Ok(from), Ok(to)) = (from.try_clone(), to.try_clone()) else {
-                                continue;
-                            };
-                            s.pumps.fetch_add(1, Ordering::SeqCst);
+                        for dir in [Dir::ToTarget, Dir::ToClient] {
+                            let sockets = sockets.clone();
                             let s2 = s.clone();
                             let hold = hold.clone();
                             thread::spawn(move || {
-                                pump(&s2, from, to, dir, epoch, id, &hold);
-                                s2.pumps.fetch_sub(1, Ordering::SeqCst);
+                                pump(&s2, &sockets, dir, epoch, id, &hold);
                             });
                         }
                     }
@@ -694,7 +703,14 @@ impl TcpRelay {
 
     /// Putuskan semua koneksi yang sedang berjalan (koneksi baru tetap diterima).
     pub fn cut(&self) {
+        // Close the current generation before registering another connection.
+        let connections = lock(&self.shared.connections);
         self.shared.epoch.fetch_add(1, Ordering::SeqCst);
+        for sockets in connections.iter().filter_map(Weak::upgrade) {
+            for socket in sockets.iter() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
     }
 
     /// Tahan arah `dir` hanya pada koneksi yang SUDAH terbuka; koneksi baru lancar
@@ -766,35 +782,73 @@ impl TcpRelay {
 
     /// Koneksi yang masih terbuka (paling tidak satu arah masih hidup).
     pub fn open_connections(&self) -> usize {
-        self.shared.pumps.load(Ordering::SeqCst).div_ceil(2)
+        lock(&self.shared.connections)
+            .iter()
+            .filter(|c| c.strong_count() > 0)
+            .count()
     }
 }
 
 impl Drop for TcpRelay {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.cut();
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
     }
 }
 
+// On Windows, shutdown does not reliably interrupt an already pending recv
+// on a half-closed connection. Short SO_RCVTIMEO reads can in turn report
+// WSA_IO_PENDING during the handshake. Wait for readiness without starting
+// a receive, so the pump can still observe cut/drop on an idle socket.
+#[cfg(windows)]
+fn relay_readable(src: &TcpStream) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAPoll, POLLRDNORM, SOCKET_ERROR, WSAPOLLFD,
+    };
+    let mut fd = WSAPOLLFD {
+        fd: src.as_raw_socket() as _,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: fd is a single writable descriptor and src owns the socket
+    // for the duration of the call. There is only one reader per direction.
+    match unsafe { WSAPoll(&mut fd, 1, 20) } {
+        SOCKET_ERROR => {
+            // SAFETY: read the error from this thread before another Winsock call.
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+        }
+        ready => Ok(ready > 0),
+    }
+}
+
 fn pump(
     shared: &RelayShared,
-    mut src: TcpStream,
-    mut dst: TcpStream,
+    sockets: &[TcpStream; 2],
     dir: Dir,
     epoch: u64,
     id: u64,
     hold: &AtomicBool,
 ) {
     let i = dir as usize;
-    let _ = src.set_read_timeout(Some(Duration::from_millis(20)));
+    let (mut src, mut dst) = (&sockets[i], &sockets[1 - i]);
     let mut buf = [0u8; 16 * 1024];
     let alive =
         || !shared.stop.load(Ordering::SeqCst) && shared.epoch.load(Ordering::SeqCst) == epoch;
     let mut hard = false;
     while alive() {
+        #[cfg(windows)]
+        match relay_readable(src) {
+            Ok(false) => continue,
+            Ok(true) => {}
+            Err(_) => {
+                hard = true;
+                break;
+            }
+        }
         match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -1110,6 +1164,9 @@ pub struct PeerOpts {
     pub limits: Option<Limits>,
     /// Transport BLE (`Adapters.ble`); `None` = tanpa BLE (perilaku lama).
     pub ble: Option<Box<dyn BleTransport>>,
+    /// Optional desktop profile for testing live adapter changes.
+    pub desktop: Option<crate::engine::api::DesktopBackend>,
+    pub ble_factory: Option<crate::engine::api::BleFactory>,
 }
 
 impl PeerOpts {
@@ -1140,6 +1197,8 @@ impl PeerOpts {
             sharing: false,
             limits: None,
             ble: None,
+            desktop: None,
+            ble_factory: None,
         }
     }
 
@@ -1321,6 +1380,8 @@ impl TestPeer {
         let profile = format!("rig-{}", RIG_SEQ.fetch_add(1, Ordering::Relaxed));
         let mut cfg = EngineConfig::new(opts.name.clone(), opts.port, profile, receive, cache);
         cfg.controller = opts.controller;
+        cfg.desktop = opts.desktop;
+        cfg.ble_factory = opts.ble_factory;
         if let Some(l) = opts.limits.clone() {
             cfg.limits = l;
         }
@@ -1917,6 +1978,59 @@ mod tests {
         let t0 = c.now();
         c.advance(Duration::from_secs(5));
         assert_eq!(c.now() - t0, Duration::from_secs(5));
+    }
+
+    #[test]
+    fn tcp_relay_wakes_idle_readers_and_preserves_half_closed_connections() {
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = TcpRelay::start(target.local_addr().unwrap()).unwrap();
+        let connect = || {
+            let src = TcpStream::connect(relay.addr()).unwrap();
+            let (dst, _) = target.accept().unwrap();
+            for socket in [&src, &dst] {
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+            }
+            (src, dst)
+        };
+        let closed = |mut socket: TcpStream| match socket.read(&mut [0]) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset
+                ) => {}
+            result => panic!("relay did not disconnect: {result:?}"),
+        };
+        // Half-closing one direction still allows the other to deliver its reply.
+        let (mut a, mut b) = connect();
+        let (mut c, mut d) = connect();
+        for (client, server) in [(&mut a, &mut b), (&mut c, &mut d)] {
+            client.shutdown(Shutdown::Write).unwrap();
+            assert_eq!(server.read(&mut [0]).unwrap(), 0);
+            server.write_all(b"ok").unwrap();
+            let mut reply = [0; 2];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, b"ok");
+        }
+        assert_eq!(relay.open_connections(), 2);
+        relay.cut();
+        closed(a);
+        closed(c);
+        assert!(poll_until(Duration::from_secs(3), || relay
+            .open_connections()
+            == 0));
+        // A new generation works after cut. Dropping the relay must wake
+        // readers even if neither endpoint sends another byte.
+        let (mut client, mut server) = connect();
+        client.write_all(b"x").unwrap();
+        let mut data = [0];
+        server.read_exact(&mut data).unwrap();
+        assert_eq!(&data, b"x");
+        drop(relay);
+        closed(client);
+        closed(server);
     }
 
     #[test]

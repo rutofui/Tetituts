@@ -7,7 +7,7 @@
 //! - `target`: `FocusTarget` (`{type:"local"}` | `{type:"peer", peer}`); `members`: `Vec<BroadcastMember>` (`{ peer, monitor }`, tidak kosong, <= 256, `monitor` u16); `mode`: `BroadcastModeView` (`keyboard|pointer|both`).
 
 use crate::app_rt::Rt;
-use crate::cmd_state::{done, invalid};
+use crate::ipc::invalid;
 use tetituts::engine::api::{BroadcastMember, BroadcastModeView, EngineCommand, EngineError};
 use tetituts::proto::FocusTarget;
 
@@ -31,12 +31,12 @@ pub fn focus_set(
             ))
         }
     };
-    done(&rt, cmd)
+    rt.done(cmd)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn take_over(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::TakeOver)
+    rt.done(EngineCommand::TakeOver)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -48,24 +48,21 @@ pub fn broadcast_start(
     if members.is_empty() || members.len() > MAX_MEMBERS {
         return Err(invalid(format!("Select 1 to {MAX_MEMBERS} members.")));
     }
-    done(
-        &rt,
-        EngineCommand::BroadcastStart {
-            members: members.into_iter().map(Into::into).collect(),
-            mode: mode.into(),
-        },
-    )
+    rt.done(EngineCommand::BroadcastStart {
+        members: members.into_iter().map(Into::into).collect(),
+        mode: mode.into(),
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn broadcast_stop(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::BroadcastStop)
+    rt.done(EngineCommand::BroadcastStop)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
     use tetituts::broadcast::Mode;
 
     #[test]

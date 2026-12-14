@@ -1,3 +1,5 @@
+export const PAIR_EXPIRED = "The pairing code expired. Select Allow pairing on the receiving device and compare the new code on both devices.";
+
 // Each checkbox names the local decision. The other computer makes its own
 // choice. In particular, files_send here needs files_receive there.
 export const PERMS = [

@@ -1,4 +1,12 @@
+use super::ble_io::{ble_control_io, ble_remote};
+use super::dial::{ble_last, test_remap};
+use super::listener::bind_on;
 use super::*;
+use crate::pair_sas::{encode_pair, PairMsg};
+use crate::proto::MAX_PAIR_MSG_BYTES;
+use std::collections::VecDeque;
+use std::net::Ipv6Addr;
+use std::sync::mpsc::Receiver;
 
 #[test]
 fn backoff_doubles_up_to_max_and_resets() {
@@ -203,6 +211,19 @@ fn bind_on_shares_one_port_and_marks_v6_only() {
     }
     let (only4, _) = bind_on(Ipv4Addr::LOCALHOST, None, 0).unwrap();
     assert_eq!(only4.len(), 1);
+}
+
+#[test]
+fn failed_rebind_keeps_old_listener_and_drop_releases_the_port() {
+    let mut side = Side::new(loopback());
+    let old = side.listen();
+    let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = occupied.local_addr().unwrap().port();
+    assert!(side.net.set_listening(true, port).is_err());
+    assert_eq!(side.net.listening_port(), Some(old.port()));
+    assert!(std::net::TcpListener::bind(old).is_err());
+    drop(side);
+    std::net::TcpListener::bind(old).unwrap();
 }
 
 #[test]
@@ -1010,33 +1031,163 @@ fn ble_browse_lists_advertisers_and_stops_cleanly() {
     let (tx, _rx) = mpsc::channel();
     other.advertise(true, tx).expect("iklan lawan");
     s.net.browse_ble(true).expect("browse");
-    let found = loop {
+    let (token, found) = loop {
         match next_net(&s.rx, WAIT) {
-            Some(NetEvent::BleFound(c)) => break c,
+            Some(NetEvent::BleFound(token, c)) => break (token, c),
+            Some(NetEvent::BleStatus(token, status)) => {
+                assert!(s.net.apply_ble_status(&token, status));
+            }
             Some(_) => {}
             None => panic!("kandidat BLE tidak datang"),
         }
     };
-    assert!(s.net.apply_ble_found(found.clone()));
+    assert_eq!(s.net.ble_view().unwrap().scan, BleStatus::Active);
+    assert!(s.net.apply_ble_found(&token, found.clone()));
     assert!(
-        !s.net.apply_ble_found(found.clone()),
+        !s.net.apply_ble_found(&token, found.clone()),
         "kandidat sama = tak berubah"
     );
     let cands = s.net.candidates(&BTreeMap::new());
     assert_eq!(cands.len(), 1);
     assert_eq!(cands[0].source, CandidateSource::Ble);
     assert_eq!(cands[0].ble_id.as_deref(), Some(found.id.as_str()));
+    assert_eq!(cands[0].rssi, found.rssi);
     assert!(cands[0].addresses.is_empty());
     s.net.browse_ble(false).expect("berhenti");
     assert!(s.net.candidates(&BTreeMap::new()).is_empty());
     // Id yang bukan `ble://<id>` sah dibuang (spasi).
     s.net.browse_ble(true).expect("browse lagi");
+    let current = s.net.ble_browse.clone().unwrap();
+    assert!(!s.net.apply_ble_status(&token, BleStatus::Interrupted));
+    assert!(!s.net.apply_ble_found(&token, found.clone()));
+    assert!(s.net.candidates(&BTreeMap::new()).is_empty());
+    assert_eq!(s.net.ble_view().unwrap().scan_id, 2);
     let bad = BleCandidate {
         id: "ada spasi".into(),
         name: "x".into(),
         rssi: None,
     };
-    assert!(!s.net.apply_ble_found(bad));
+    assert!(!s.net.apply_ble_found(&current, bad));
+    let mut noisy = found;
+    noisy.name = format!("\u{202e}{}\n", "🎵".repeat(32));
+    assert!(s.net.apply_ble_found(&current, noisy));
+    assert_eq!(s.net.ble_cands[0].name, "🎵".repeat(15));
+    assert!(s.net.apply_ble_status(&current, BleStatus::Interrupted));
+    assert!(s.net.candidates(&BTreeMap::new()).is_empty());
+    assert!(s.net.ble_browse.is_none());
+}
+
+#[test]
+fn dropping_the_network_stops_scans_advertising_and_open_ble_channels() {
+    let mut side = Side::new(loopback());
+    let radio = crate::testkit::FakeBle::new();
+    side.net.attach_ble(radio.transport("drop"));
+    side.listen();
+    side.net.browse_ble(true).unwrap();
+    let scan = side.net.ble_browse.clone().unwrap();
+    let advert = side.net.ble_advert.clone().unwrap();
+    let (pipe, _peer, _handle) = crate::testkit::pipe_pair(Default::default());
+    let (link, _channel) = ble_control_io(
+        side.net.ble.as_ref().unwrap(),
+        Box::new(pipe),
+        LinkRole::ControlClient,
+    )
+    .unwrap();
+    assert!(!link.is_closed());
+    drop(side);
+    assert!(scan.load(Ordering::Acquire));
+    assert!(advert.load(Ordering::Acquire));
+    assert!(link.is_closed());
+}
+
+#[test]
+fn disabling_ble_closes_pending_channels_and_does_not_disturb_tcp() {
+    let mut side = Side::new(loopback());
+    let addr = side.listen();
+    let radio = crate::testkit::FakeBle::new();
+    side.net.attach_ble(radio.transport("first"));
+    assert!(side.net.ble_advert.is_some());
+    side.net.browse_ble(true).unwrap();
+    let token = side.net.ble_browse.clone().unwrap();
+    let old = side.net.ble.clone().unwrap();
+    let (pipe, _peer, _handle) = crate::testkit::pipe_pair(Default::default());
+    let (link, _channel) = ble_control_io(&old, Box::new(pipe), LinkRole::ControlClient).unwrap();
+    assert!(!link.is_closed());
+    let peer = [9; 32];
+    side.net
+        .restore_addresses(peer, &["ble://fake-ble-1".to_string()]);
+    assert!(side.net.has_control_route(peer));
+    side.net.detach_ble();
+    assert!(link.is_closed());
+    assert!(side.net.ble_view().is_none());
+    assert!(!side.net.has_control_route(peer));
+    assert!(!side.net.apply_ble_status(&token, BleStatus::Active));
+    assert!(side.net.browse_ble(true).is_err());
+    let (pipe, _other, _handle) = crate::testkit::pipe_pair(Default::default());
+    assert!(ble_control_io(&old, Box::new(pipe), LinkRole::ControlClient).is_err());
+    assert!(TcpStream::connect(addr).is_ok());
+    side.net.attach_ble(radio.transport("second"));
+    assert!(side.net.has_control_route(peer));
+    assert!(side.net.ble_advert.is_some());
+    assert_eq!(side.listen(), addr);
+    side.net.shutdown();
+}
+
+#[test]
+fn ble_role_failures_are_retryable_without_rebinding_tcp() {
+    struct PartialRadio {
+        scans: AtomicUsize,
+        active: Mutex<Option<Sender<BleCandidate>>>,
+    }
+    impl BleTransport for PartialRadio {
+        fn browse(&self, on: bool, tx: Sender<BleCandidate>) -> io::Result<()> {
+            if on && self.scans.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            *lock(&self.active) = on.then_some(tx);
+            Ok(())
+        }
+        fn advertise(&self, on: bool, _: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
+            if on {
+                return Err(io::ErrorKind::Unsupported.into());
+            }
+            Ok(())
+        }
+        fn connect(&self, _: &str) -> io::Result<Box<dyn MessagePipe>> {
+            Err(io::ErrorKind::Unsupported.into())
+        }
+    }
+    let mut s = Side::new(loopback());
+    s.net.attach_ble(Box::new(PartialRadio {
+        scans: AtomicUsize::new(0),
+        active: Mutex::new(None),
+    }));
+    let apply = |s: &mut Side| {
+        let Some(NetEvent::BleStatus(token, status)) = next_net(&s.rx, WAIT) else {
+            panic!("missing BLE status");
+        };
+        assert!(s.net.apply_ble_status(&token, status));
+    };
+    let addr = s.listen();
+    s.net.browse_ble(true).unwrap();
+    apply(&mut s);
+    apply(&mut s);
+    let radio = s.net.ble_view().unwrap();
+    assert_eq!(radio.advertising, BleStatus::Unsupported);
+    assert_eq!(radio.scan, BleStatus::PermissionDenied);
+    s.net.browse_ble(true).unwrap();
+    apply(&mut s);
+    assert_eq!(s.net.ble_view().unwrap().scan, BleStatus::Active);
+    assert_eq!(s.listen(), addr);
+    apply(&mut s);
+    assert_eq!(
+        s.net.ble_view().unwrap().advertising,
+        BleStatus::Unsupported
+    );
+    assert_eq!(s.net.ble_view().unwrap().scan, BleStatus::Active);
+    assert!(TcpStream::connect(addr).is_ok());
+    s.net.shutdown();
+    assert_eq!(s.net.ble_view().unwrap().scan, BleStatus::Idle);
 }
 
 #[test]

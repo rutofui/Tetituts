@@ -1,5 +1,5 @@
 //! Paket BLE (crate `platform_ble`): `BleTransport` untuk central dan peripheral.
-//! Kerangka WS-01; pengisi: WS-74. Satu layanan GATT dengan dua karakteristik (TX, RX).
+//! Satu layanan GATT dengan dua karakteristik (TX, RX).
 //!
 //! KONSTRUKTOR BEKU:
 //!   `BleCentral::new() -> io::Result<BleCentral>`
@@ -155,35 +155,78 @@ impl BleTransport for BlePeripheral {
     }
 }
 
-/// Gabungan: browse/connect ke central, advertise ke peripheral.
+// The engine owns this object on a single transport thread. Construct each
+// role there, on first use. A central-only adapter must still be able to pair
+// and an unavailable system bus at launch should be retryable.
+#[derive(Default)]
 struct Combined {
-    central: BleCentral,
-    peripheral: BlePeripheral,
+    central: std::cell::OnceCell<BleCentral>,
+    peripheral: std::cell::OnceCell<BlePeripheral>,
+}
+
+fn role<T>(slot: &std::cell::OnceCell<T>, new: impl FnOnce() -> io::Result<T>) -> io::Result<&T> {
+    if let Some(value) = slot.get() {
+        return Ok(value);
+    }
+    let value = new()?;
+    Ok(slot.get_or_init(|| value))
 }
 
 impl BleTransport for Combined {
     fn browse(&self, on: bool, found: Sender<BleCandidate>) -> io::Result<()> {
-        self.central.browse(on, found)
+        if !on && self.central.get().is_none() {
+            return Ok(());
+        }
+        role(&self.central, BleCentral::new)?.browse(on, found)
     }
     fn advertise(&self, on: bool, incoming: Sender<Box<dyn MessagePipe>>) -> io::Result<()> {
-        self.peripheral.advertise(on, incoming)
+        if !on && self.peripheral.get().is_none() {
+            return Ok(());
+        }
+        role(&self.peripheral, BlePeripheral::new)?.advertise(on, incoming)
     }
     fn connect(&self, candidate: &str) -> io::Result<Box<dyn MessagePipe>> {
-        self.central.connect(candidate)
+        role(&self.central, BleCentral::new)?.connect(candidate)
     }
 }
 
-/// KONSTRUKTOR BEKU. Pengisi: WS-74. Dipakai desktop untuk `Adapters::ble`.
+/// No radio access, D-Bus calls or permission dialogs on the UI thread.
 pub fn transport() -> io::Result<Box<dyn BleTransport>> {
-    Ok(Box::new(Combined {
-        central: BleCentral::new()?,
-        peripheral: BlePeripheral::new()?,
-    }))
+    if cfg!(any(
+        target_os = "macos",
+        target_os = "windows",
+        target_os = "linux"
+    )) {
+        Ok(Box::new(Combined::default()))
+    } else {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roles_are_lazy_independent_and_retry_failed_initialization() {
+        let central = std::cell::OnceCell::new();
+        let peripheral = std::cell::OnceCell::<usize>::new();
+        assert!(role(&peripheral, || Err(io::ErrorKind::Unsupported.into())).is_err());
+        assert_eq!(*role(&central, || Ok(7)).unwrap(), 7);
+        assert_eq!(*role(&peripheral, || Ok(11)).unwrap(), 11);
+        assert_eq!(
+            *role(&central, || panic!("already initialized")).unwrap(),
+            7
+        );
+        let deferred = Combined::default();
+        deferred
+            .browse(false, std::sync::mpsc::channel().0)
+            .unwrap();
+        deferred
+            .advertise(false, std::sync::mpsc::channel().0)
+            .unwrap();
+        assert!(deferred.central.get().is_none() && deferred.peripheral.get().is_none());
+    }
 
     fn is_uuid(s: &str) -> bool {
         let parts: Vec<&str> = s.split('-').collect();

@@ -1,7 +1,7 @@
 //! Adaptor Wayland (portal InputCapture/RemoteDesktop/Clipboard lewat ashpd, libei lewat reis,
-//! data-control lewat wayland-client). Hanya dengan fitur Cargo `wayland` (bawaan mati).
-//! Diisi WS-72 (status `adapter-compiled` + `pending-validation` GF-WL; belum pernah dijalankan
-//! di compositor nyata). Kode ber-API OS digerbangi `cfg(target_os = "linux")`; logika murni
+//! data-control lewat wayland-client). Fitur Cargo `wayland` disertakan oleh desktop.
+//! Validasi perangkat GF-WL masih diperlukan. Kode ber-API OS digerbangi
+//! `cfg(target_os = "linux")`; logika murni
 //! (keymap, mesin keadaan capture, penerjemah inject, uri-list, perakitan monitor) dites di host.
 //! Di luar Linux tiap komponen berperilaku seperti kerangka (caps kosong / `Unsupported`).
 //! Catatan: merakit adaptor di Linux memulai sesi portal RemoteDesktop di latar (dialog izin),
@@ -12,6 +12,8 @@
 
 pub mod capture;
 pub mod clipboard;
+#[cfg(target_os = "linux")]
+mod connection;
 #[cfg(target_os = "linux")]
 mod ei_io;
 pub mod inject;
@@ -31,32 +33,28 @@ pub fn available() -> bool {
 /// Merakit adaptor Wayland; komponen yang gagal dibuat diganti komponen nol.
 /// Session dan power di-overwrite dari akar oleh `crate::adapters`.
 pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
-    use crate::zero;
-    Ok(Adapters {
-        sink: match inject::Sink::arm() {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(zero::NullSink::default()),
-        },
-        source: match capture::Source::new() {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(zero::NullSource),
-        },
-        monitors: match monitors::Provider::new() {
-            Ok(m) => Box::new(m),
-            Err(_) => Box::new(zero::NullMonitors),
-        },
-        clipboard: match clipboard::System::new(opts) {
-            Ok(c) => Box::new(c),
-            Err(_) => Box::new(zero::NullClipboard),
-        },
-        session: Box::new(zero::NullSession),
-        permissions: match permissions::Os::new() {
-            Ok(p) => Box::new(p),
-            Err(_) => Box::new(zero::NullPermissions),
-        },
-        power: Box::new(zero::NullPower),
-        ble: None,
-    })
+    let clipboard = clipboard::System::new(opts)?;
+    #[cfg(target_os = "linux")]
+    let mut clipboard = clipboard;
+    #[cfg(target_os = "linux")]
+    let sink = inject::Sink::arm_with_clipboard(clipboard.portal_fallback(opts));
+    #[cfg(not(target_os = "linux"))]
+    let sink = inject::Sink::arm();
+    let mut set = crate::fallback();
+    set.clipboard = Box::new(clipboard);
+    if let Ok(sink) = sink {
+        set.sink = Box::new(sink);
+    }
+    if let Ok(source) = capture::Source::new() {
+        set.source = Box::new(source);
+    }
+    if let Ok(monitors) = monitors::Provider::new() {
+        set.monitors = Box::new(monitors);
+    }
+    if let Ok(permissions) = permissions::Os::new() {
+        set.permissions = Box::new(permissions);
+    }
+    Ok(set)
 }
 
 // Di Linux `adapters()` nyata: memunculkan dialog RemoteDesktop dan caps bergantung compositor.

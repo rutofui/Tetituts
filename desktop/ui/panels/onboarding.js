@@ -341,7 +341,7 @@ export function mount(root, ctx) {
   }
   const initial = ctx.state?.get?.();
   lanVisible = hasLanDevice(initial);
-  bleAvailable = availableBackends(initial?.support, os).ble;
+  bleAvailable = availableBackends(initial?.support, os, initial?.backends).ble;
   perms = last_state = initial?.os_permissions ?? null;
   render();
 
@@ -354,7 +354,7 @@ export function mount(root, ctx) {
       }
       const sp = state?.os_permissions ?? null;
       last_state = sp;
-      const { ble } = availableBackends(state?.support, os);
+      const { ble } = availableBackends(state?.support, os, state?.backends);
       const keepRecheck = recheck_result && same(sp, recheck_base);
       if (!keepRecheck) recheck_result = null;
       if (bleAvailable === ble && (keepRecheck || same(sp, perms))) return;

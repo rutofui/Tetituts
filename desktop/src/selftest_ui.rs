@@ -174,6 +174,15 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
         }
     };
     app.run(|handle, event| {
+        // WebView2 owns child HWNDs. Release the view on the UI thread after
+        // the report callback returns, before the event loop is torn down.
+        #[cfg(windows)]
+        if matches!(&event, tauri::RunEvent::ExitRequested { code: Some(_), .. }) {
+            if let Some(window) = handle.get_webview_window("main") {
+                let view: &tauri::Webview<_> = window.as_ref();
+                let _ = view.close();
+            }
+        }
         // Jendela ditutup sebelum melapor: gagal, jangan keluar 0.
         if let tauri::RunEvent::ExitRequested {
             code: None, api, ..

@@ -167,8 +167,27 @@ impl Engine {
             self.core.net.set_advert_name(advert);
         }
         let mut result = Ok(());
+        // A radio change is independent of TCP. Stop before rebinding a port
+        // so a disabled radio cannot start advertising in the meantime.
+        let radio_change = new.experimental.ble != old.experimental.ble;
+        if radio_change && !new.experimental.ble {
+            self.core.net.detach_ble();
+        }
         if new.listening != old.listening || new.port != old.port {
             result = self.apply_listening();
+        }
+        if radio_change {
+            if new.experimental.ble {
+                if let Some(make) = self.core.cfg.ble_factory {
+                    if let Ok(transport) = make() {
+                        self.core.net.attach_ble(transport);
+                    }
+                }
+            }
+            let active = self.core.net.ble_view().is_some();
+            if let Some(desktop) = &mut self.core.cfg.desktop {
+                desktop.ble = active;
+            }
         }
         if shared_mode(&new) != shared_mode(&old) {
             self.ctl_cmd(CtlCmd::SetShared(shared_mode(&new)));

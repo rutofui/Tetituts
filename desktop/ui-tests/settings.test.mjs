@@ -125,6 +125,7 @@ test("Windows paths are shortened only for display and the exact selection survi
 
 test("only unavailable experiments collapse and a support refresh preserves the disclosure", async () => {
   const m = await linuxWithWayland();
+  assert.match(q(m, '[id="settings-startup-note"]').textContent, /Without a tray.*quits/);
   const details = field(m, "exp_drag_native").closest("details");
   const restart = q(m, '[data-role="experimental_restart"]');
   assert.ok(details && !details.open && !restart.hidden);
@@ -657,8 +658,66 @@ test("K-26: sakelar wayland, drag_native, ble ada; keterangan perlu mulai ulang;
   assert.deepEqual(setCalls(m)[0].args.patch, { exp_ble: { before: true, after: false }, exp_wayland: { before: false, after: true } });
 });
 
+test("a Bluetooth-only build keeps file transfers available in a Wayland session", async () => {
+  const m = await open({ ctx: { os: "linux" } });
+  const s = structuredClone(m.raw.state);
+  s.backends = { session: "wayland", ble: true, wayland: false, caps: [], radio: { scan: "idle", advertising: "active" } };
+  s.support = [waylandCell("not-in-build"), { ...waylandCell("not-in-build"), route: "ble" },
+    { os: "linux_wayland", route: "ble", feature: "file_transfer", status: "pending-validation" },
+    { os: "linux_wayland", route: "lan", feature: "drop_zone", status: "pending-validation" }];
+  m.panel.update(s);
+  assert.ok(field(m, "exp_wayland").hasAttribute("disabled"));
+  assert.ok(!field(m, "exp_ble").hasAttribute("disabled"));
+  assert.ok(!field(m, "exp_drag_native").hasAttribute("disabled"));
+  assert.equal(q(m, '[data-support="ble"]').textContent, "Experimental");
+  assert.equal(q(m, '[data-support="controller"]').textContent, "Unavailable in this build");
+});
+
 // C-4 (review akhir): sakelar tanpa efek dinonaktifkan.
-test("C-4: drag_native selalu nonaktif; ble nonaktif hanya bila tidak ada di build", async () => {
+test("current desktop session controls available backends, permissions and restart", async () => {
+  const m = await open();
+  const s = structuredClone(m.raw.state);
+  s.support = [waylandCell("pending-validation"),
+    { os: "linux_wayland", route: "ble", status: "pending-validation" },
+    { os: "linux", route: "ble", status: "pending-validation" },
+    { os: "macos", route: "ble", status: "not-in-build" }];
+  s.backends = { session: "x11", ble: false, wayland: false, radio: null, caps: [] };
+  s.settings.experimental.ble = true;
+  m.panel.update(s);
+  assert.ok(field(m, "exp_wayland").hasAttribute("disabled"));
+  assert.match(q(m, '[data-support="wayland"]').textContent, /Wayland session/);
+  assert.ok(!field(m, "exp_drag_native").hasAttribute("disabled"));
+  assert.ok(!field(m, "exp_ble").hasAttribute("disabled"));
+  const restart = q(m, '[data-action="restart-backends"]');
+  assert.equal(restart.hidden, false);
+  edit(m, "exp_drag_native", true);
+  assert.ok(restart.disabled);
+  restart.click();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "app_relaunch").length, 0);
+  edit(m, "exp_drag_native", false);
+  restart.click();
+  await tick();
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "app_relaunch").length, 1);
+  s.backends = { session: "wayland", ble: true, wayland: true,
+    radio: { advertising: "unsupported" }, caps: ["control_target", "clip_text"] };
+  s.settings.experimental.wayland = true;
+  m.panel.update(s);
+  assert.equal(restart.hidden, true);
+  assert.ok(!field(m, "exp_wayland").hasAttribute("disabled"));
+  assert.match(q(m, '[data-role="wayland-hint"]').textContent, /capture unavailable, remote input ready, text clipboard available/);
+  assert.match(q(m, '[data-role="ble-hint"]').textContent, /searching from this computer/);
+  s.backends.caps = ["control_source"];
+  m.panel.update(s);
+  assert.ok(!restart.hidden && !restart.disabled);
+  assert.match(q(m, '[data-role="experimental_restart"]').textContent, /request access again/);
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "app_relaunch").length, 1);
+  s.backends.caps.push("control_target", "clip_text");
+  m.panel.update(s);
+  assert.ok(restart.hidden);
+  m.panel.unmount();
+});
+
+test("legacy state without session capabilities keeps device targeting disabled", async () => {
   const m = await open();
   const off = (k) => field(m, `exp_${k}`).hasAttribute("disabled") && field(m, `exp_${k}`).getAttribute("aria-disabled") === "true";
   assert.ok(off("drag_native"));
@@ -685,7 +744,7 @@ test("U-1: tidak-ada-di-build hanya memengaruhi label rute ble", async () => {
 });
 
 test("U-1: matriks asli tanpa fitur ble: hanya label ble yang 'Unavailable in this build'", async () => {
-  // Turunan sama dengan desktop/src/cmd_state.rs support_matrix() tanpa fitur `ble`.
+  // Turunan sama dengan desktop/src/support.rs support_matrix() tanpa fitur `ble`.
   const ipc = (e) =>
     e.code_status === "not-implemented" ? "not-implemented"
       : e.gate_status.startsWith("validation-passed ") ? "passed"

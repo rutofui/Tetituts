@@ -163,7 +163,7 @@ impl Engine {
                         why,
                     });
                 }
-                PairingOut::WindowClosed(_) => {
+                PairingOut::WindowClosed(_reason) => {
                     self.core.gate.close();
                     self.dirty();
                 }
@@ -267,13 +267,7 @@ impl Engine {
         if !tp.pending {
             return;
         }
-        let remaining: Vec<api::PeerRecord> = self
-            .core
-            .trust
-            .to_records()
-            .into_iter()
-            .filter(|r| r.id != peer)
-            .collect();
+        let remaining = self.records_without(peer);
         // Kepercayaan dicabut di memori apa pun hasil simpan (lebih aman).
         self.core.trust.remove(&peer);
         if self.core.store.save_peers(&remaining).is_err() {

@@ -47,8 +47,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tetituts::lease::{Control as Ctl, Input};
 use tetituts::ports::{
-    Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, Captured, Chord, ChordAction,
-    ChordMods, ForceReason, InputSource, SourceCaps,
+    Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, CaptureSettings, Captured, Chord,
+    ChordAction, ChordMods, ForceReason, InputSource, SourceCaps,
 };
 
 #[cfg(target_os = "linux")]
@@ -92,58 +92,6 @@ const PING_STALL: Duration = Duration::from_secs(3);
 /// tertahan antrean engine penuh) paling lama ini; konsumen yang tak pernah menguras tidak
 /// boleh menggantung utas tanpa batas.
 const LOST_DRAIN: Duration = Duration::from_secs(5);
-
-// ------------------------------------------------------------ status chord/watchdog (murni)
-
-/// Status chord dan watchdog (murni; dapat dites di host). Pencocokan chord memakai
-/// `Chord::matches(held, usage)` inti, tanpa tabel nama tuts sendiri.
-#[derive(Debug)]
-pub(crate) struct ControlState {
-    chord: Chord,
-    watchdog: Option<Duration>,
-}
-
-impl ControlState {
-    /// Keadaan awal tiap `start`: chord bawaan, watchdog `None`.
-    pub(crate) fn new() -> Self {
-        Self {
-            chord: Chord::default(),
-            watchdog: None,
-        }
-    }
-
-    /// Chord tak sah -> `InvalidInput` dan chord lama TETAP.
-    pub(crate) fn set_chord(&mut self, chord: &Chord) -> io::Result<()> {
-        if !chord.is_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Input capture: the shortcut requires a recognized key and a modifier",
-            ));
-        }
-        self.chord = chord.clone();
-        Ok(())
-    }
-
-    /// `Some(0)` -> `InvalidInput`; `None` mematikan watchdog.
-    pub(crate) fn set_watchdog(&mut self, max: Option<Duration>) -> io::Result<()> {
-        if max == Some(Duration::ZERO) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Input capture: the watchdog timeout must be greater than zero",
-            ));
-        }
-        self.watchdog = max;
-        Ok(())
-    }
-
-    pub(crate) fn chord(&self) -> &Chord {
-        &self.chord
-    }
-
-    pub(crate) fn watchdog(&self) -> Option<Duration> {
-        self.watchdog
-    }
-}
 
 // ------------------------------------------------------------ mesin mode (murni)
 
@@ -425,7 +373,7 @@ pub(crate) fn valuator(mask: &[u32], values: &[f64], axis: usize) -> Option<f64>
 /// Seluruh keadaan capture di bawah SATU kunci. Panggilan X yang memblokir (roundtrip) tidak
 /// boleh dilakukan sambil memegang kunci ini; permintaan tanpa balasan (ungrab) boleh.
 pub(crate) struct Core {
-    pub(crate) ctl: ControlState,
+    pub(crate) ctl: CaptureSettings,
     pub(crate) machine: Machine,
     pub(crate) decoder: Decoder,
     pub(crate) pump: Pump,
@@ -445,7 +393,7 @@ pub(crate) struct Core {
 impl Core {
     pub(crate) fn new(tx: SyncSender<Captured>) -> Self {
         Core {
-            ctl: ControlState::new(),
+            ctl: CaptureSettings::default(),
             machine: Machine::new(),
             decoder: Decoder::default(),
             pump: Pump::new(tx, Instant::now()).with_backlog_limit(BACKLOG_HARD),
@@ -3194,16 +3142,8 @@ mod tests {
 
         impl Frozen {
             fn xvfb() -> Frozen {
-                let pid = std::fs::read_dir("/proc")
-                    .unwrap()
-                    .filter_map(|e| e.ok())
-                    .filter(|e| {
-                        std::fs::read_to_string(e.path().join("comm"))
-                            .is_ok_and(|c| c.trim() == "Xvfb")
-                    })
-                    .map(|e| e.file_name().to_string_lossy().into_owned())
-                    .next()
-                    .expect("proses Xvfb tak ditemukan");
+                let pid = crate::x11::xvfb_pid();
+                let pid = pid.to_string();
                 // `kill` bawaan sh (citra tanpa /bin/kill).
                 Self::signal(&pid, "STOP");
                 Frozen(pid)

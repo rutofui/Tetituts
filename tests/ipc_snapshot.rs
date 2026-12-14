@@ -200,6 +200,7 @@ fn transfers() -> Vec<TransferView> {
             answer_deadline: None,
             saved_dir: None,
             can_reveal: false,
+            can_drag: false,
         },
         TransferView {
             offer: OFFER_B,
@@ -218,6 +219,7 @@ fn transfers() -> Vec<TransferView> {
             answer_deadline: None,
             saved_dir: None,
             can_reveal: false,
+            can_drag: false,
         },
     ]
 }
@@ -302,6 +304,7 @@ fn app_state() -> AppState {
             source: CandidateSource::Lan,
             paired_hint: false,
             ble_id: None,
+            rssi: None,
         },
         CandidateView {
             name: "Phone".into(),
@@ -309,6 +312,7 @@ fn app_state() -> AppState {
             source: CandidateSource::Ble,
             paired_hint: true,
             ble_id: Some("AA:BB:CC:DD:EE:FF".into()),
+            rssi: None,
         },
     ];
     st.focus = FocusState {
@@ -688,6 +692,46 @@ fn snapshot_state_round_trips() {
     assert_eq!(back, st);
     let s = settings();
     assert_eq!(serde_json::from_value::<Settings>(to_json(&s)).unwrap(), s);
+}
+
+#[test]
+fn runtime_backends_are_additive_and_do_not_expose_a_saved_path() {
+    let mut st = app_state();
+    let original = to_json(&st);
+    assert!(original.get("backends").is_none());
+    assert!(original["candidates"][1].get("rssi").is_none());
+    assert!(original["transfers"][0].get("can_drag").is_none());
+    st.backends = Some(BackendView {
+        desktop: DesktopBackend {
+            session: DesktopSession::Wayland,
+            wayland: true,
+            ble: true,
+        },
+        caps: Caps::CONTROL_SOURCE | Caps::CLIP_TEXT,
+        radio: Some(BleView {
+            scan: BleStatus::Active,
+            scan_id: 7,
+            advertising: BleStatus::PermissionDenied,
+        }),
+    });
+    st.candidates[1].rssi = Some(-52);
+    st.transfers[0].can_drag = true;
+    st.transfers[0].saved_dir = Some(PathBuf::from("private-receive-directory"));
+    let json = to_json(&st);
+    assert_eq!(
+        json["backends"],
+        serde_json::json!({
+            "session": "wayland", "wayland": true, "ble": true,
+            "caps": ["control_source", "clip_text"],
+            "radio": { "scan": "active", "scan_id": 7, "advertising": "permission_denied" },
+        })
+    );
+    assert_eq!(json["candidates"][1]["rssi"], -52);
+    assert_eq!(json["transfers"][0]["can_drag"], true);
+    assert!(json["transfers"][0].get("saved_dir").is_none());
+    assert!(!json.to_string().contains("private-receive-directory"));
+    st.transfers[0].saved_dir = None;
+    assert_eq!(serde_json::from_value::<AppState>(json).unwrap(), st);
 }
 
 #[test]

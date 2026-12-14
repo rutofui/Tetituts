@@ -6,20 +6,15 @@
 //! cadangan); makro `data_control!` membuat dispatch + `Ctl` untuk masing-masing.
 
 use super::{
-    classify, decode_uri_list, files_payload, pick_text_mime, read_limited, text_payload, ClipCaps,
-    ClipMeta, ClipRead, ClipWriteError, ClipboardBackend, Payload, TokenState, MAX_TEXT,
-    MAX_URI_LIST, MIME_GNOME_FILES, MIME_URI_LIST, READ_TIMEOUT,
+    classify, files_payload, read_limited, text_payload, ClipCaps, ClipMeta, ClipRead,
+    ClipWriteError, ClipboardBackend, Payload, TokenState, MAX_TEXT, READ_TIMEOUT,
 };
-use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use tetituts::ports::ClipContent;
 use wayland_client::backend::ObjectId;
 use wayland_client::globals::{registry_queue_init, GlobalList, GlobalListContents};
-use wayland_client::protocol::wl_callback::WlCallback;
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{event_created_child, Connection, Dispatch, Proxy, QueueHandle};
@@ -76,7 +71,6 @@ struct Inner {
 
 struct Shared {
     inner: Mutex<Inner>,
-    stop: AtomicBool,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -108,7 +102,10 @@ impl Shared {
     }
 
     fn mark_dead(&self) {
-        self.lock().dead = true;
+        let mut state = self.lock();
+        state.dead = true;
+        state.own = None;
+        state.current = None;
     }
 }
 
@@ -126,8 +123,7 @@ struct State {
 }
 
 /// Layani satu `send`: tulis di utas sendiri agar pembaca yang lambat tidak menahan utas event.
-/// ponytail: satu utas per permintaan; penerima yang tak pernah membaca menyisakan satu utas sampai
-/// ia menutup pipa.
+/// A recipient that stops reading is disconnected at READ_TIMEOUT.
 fn serve(payload: &Arc<Payload>, mime: &str, fd: OwnedFd) {
     let Some(idx) = payload.iter().position(|(m, _)| *m == mime) else {
         return; // fd ditutup
@@ -136,7 +132,7 @@ fn serve(payload: &Arc<Payload>, mime: &str, fd: OwnedFd) {
     let _ = std::thread::Builder::new()
         .name("tetituts-wl-clip-send".into())
         .spawn(move || {
-            let _ = File::from(fd).write_all(&payload[idx].1);
+            let _ = zbus::block_on(super::write_pipe(fd, &payload[idx].1));
         });
 }
 
@@ -310,24 +306,12 @@ impl Dispatch<WlSeat, ()> for State {
     }
 }
 
-impl Dispatch<WlCallback, ()> for State {
-    fn event(
-        _: &mut Self,
-        _: &WlCallback,
-        _: <WlCallback as Proxy>::Event,
-        _: &(),
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
-
 // ------------------------------------------------------------------ klien
 
 pub(super) struct Client {
     shared: Arc<Shared>,
     conn: Connection,
-    qh: QueueHandle<State>,
+    _connection: crate::wayland::connection::Listener,
     ctl: Box<dyn Ctl>,
     profile: String,
 }
@@ -340,7 +324,11 @@ impl Client {
     /// Sambung ke compositor sesi, ikat manajer data-control (ext dulu, lalu wlr), seat pertama.
     /// `Err` = C3 (pemanggil menjadikannya komponen tanpa kemampuan).
     pub(super) fn connect(profile: &str) -> io::Result<Client> {
-        let conn = Connection::connect_to_env().map_err(other)?;
+        let profile = profile.to_string();
+        crate::wayland::connection::connect(move |conn| Self::init(profile, conn))
+    }
+
+    fn init(profile: String, conn: Connection) -> io::Result<Client> {
         let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(other)?;
         let qh = queue.handle();
         let seat: WlSeat = globals.bind(&qh, 1..=1, ()).map_err(other)?;
@@ -354,30 +342,22 @@ impl Client {
                 own: None,
                 dead: false,
             }),
-            stop: AtomicBool::new(false),
         });
         let mut state = State {
             shared: Arc::clone(&shared),
         };
         // Seleksi awal diproses sebelum utas berjalan agar token awal tidak melompat sesudahnya.
         queue.roundtrip(&mut state).map_err(other)?;
-        let sh = Arc::clone(&shared);
-        std::thread::Builder::new()
-            .name("tetituts-wl-clipboard".into())
-            .spawn(move || {
-                while !sh.stop.load(Ordering::Relaxed) {
-                    if queue.blocking_dispatch(&mut state).is_err() {
-                        sh.mark_dead();
-                        break;
-                    }
-                }
+        let listener =
+            crate::wayland::connection::listen("tetituts-wl-clipboard", queue, state, |s| {
+                s.shared.mark_dead()
             })?;
         Ok(Client {
             shared,
             conn,
-            qh,
+            _connection: listener,
             ctl,
-            profile: profile.to_string(),
+            profile,
         })
     }
 
@@ -427,17 +407,11 @@ impl Client {
     }
 }
 
-impl Drop for Client {
-    fn drop(&mut self) {
-        // Bangunkan utas event dari `blocking_dispatch`: balasan sync memicu satu putaran lagi.
-        self.shared.stop.store(true, Ordering::Relaxed);
-        self.conn.display().sync(&self.qh, ());
-        self.flush();
-    }
-}
-
 impl ClipboardBackend for Client {
     fn caps(&self) -> ClipCaps {
+        if self.shared.lock().dead {
+            return ClipCaps::default();
+        }
         // Manajer terikat. Konservatif (C5/C6): yang dijamin hanya sisi kita (membaca dan melayani
         // teks serta uri-list); kesediaan aplikasi lain menempel berkas tidak dapat diketahui di sini.
         ClipCaps {
@@ -447,7 +421,7 @@ impl ClipboardBackend for Client {
     }
 
     fn change_token(&self) -> u64 {
-        self.shared.lock().tokens.token
+        self.guard().map_or(0, |g| g.tokens.token)
     }
 
     fn peek(&self) -> io::Result<ClipMeta> {
@@ -466,46 +440,13 @@ impl ClipboardBackend for Client {
             let g = self.guard()?;
             (g.tokens.token, g.current.as_ref().map(|c| c.mimes.clone()))
         };
-        let info = mimes.as_deref().map(classify);
-        let (sensitive, ours) = info
-            .as_ref()
-            .map_or((false, false), |c| (c.sensitive, c.ours));
-        let done = |content| {
-            Ok(ClipRead {
-                token,
-                content,
-                sensitive,
-                ours,
-            })
-        };
-        let Some(mimes) = mimes else {
-            return done(ClipContent::Empty);
-        };
-        // Berkas didahulukan; uri-list tanpa satu pun `file://` lokal jatuh ke teks.
-        for m in [MIME_URI_LIST, MIME_GNOME_FILES] {
-            if super::has_mime(&mimes, m) {
-                let bytes = self.fetch(token, m, MAX_URI_LIST)?;
-                let paths: Vec<PathBuf> = decode_uri_list(&String::from_utf8_lossy(&bytes));
-                if !paths.is_empty() {
-                    return done(ClipContent::Files(paths));
-                }
-            }
-        }
-        let Some(m) = pick_text_mime(&mimes) else {
-            return done(ClipContent::Empty);
-        };
-        let bytes = self.fetch(token, m, MAX_TEXT)?;
-        let text = String::from_utf8(bytes).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Clipboard: the text is not valid UTF-8",
-            )
+        let result = super::read_selection(token, mimes.as_deref(), |mime, cap| {
+            self.fetch(token, mime, cap)
         })?;
-        done(if text.is_empty() {
-            ClipContent::Empty
-        } else {
-            ClipContent::Text(text)
-        })
+        if !self.guard()?.tokens.is(token) {
+            return Err(other("The clipboard changed while being read"));
+        }
+        Ok(result)
     }
 
     fn write_text(&mut self, text: &str, expect: u64) -> Result<u64, ClipWriteError> {

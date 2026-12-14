@@ -187,7 +187,7 @@ pub(super) struct Ctl {
     controlling: Arc<AtomicBool>,
     latency: Option<Arc<LatencyLog>>,
     source: Arc<Mutex<Box<dyn InputSource>>>,
-    source_caps: SourceCaps,
+    pub(super) source_caps: SourceCaps,
     pub(super) router: Router,
     capture: Option<Box<dyn CaptureControl>>,
     /// Pengguna menyalakan sumber (tetap benar setelah `Stopped`, untuk `RestartSource`).
@@ -366,6 +366,7 @@ impl Ctl {
 
     fn on_cmd(&mut self, cmd: CtlCmd, now: Instant, q: &mut VecDeque<RouterIn>) {
         match cmd {
+            CtlCmd::PollSource => self.poll_source(),
             CtlCmd::Fence { epoch, until, ack } => {
                 let idle = now < until
                     && self.fence.is_none()
@@ -829,6 +830,22 @@ impl Ctl {
         }
     }
 
+    fn poll_source(&mut self) {
+        if self.source_caps != SourceCaps::default() {
+            return;
+        }
+        // Never wait on a start worker that owns the portal consent dialog.
+        let Ok(source) = self.source.try_lock() else {
+            return;
+        };
+        let caps = source.caps();
+        if caps.barriers && !caps.pointer_observe {
+            self.router.enable_barriers();
+            self.source_caps = caps;
+            self.ev.ctl(CtlEvent::SourceCaps(caps));
+        }
+    }
+
     fn set_controller(&mut self, on: bool, q: &mut VecDeque<RouterIn>) {
         if on {
             self.want_source = true;
@@ -915,6 +932,7 @@ impl Ctl {
             return;
         }
         self.starting = false;
+        self.poll_source();
         if !self.want_source {
             // Disabled while start was running, possibly during recovery.
             self.stop_bridge();

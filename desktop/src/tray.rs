@@ -307,7 +307,58 @@ struct TrayCtl<R: Runtime> {
     last_glyph: Mutex<Option<TrayGlyph>>,
 }
 
+#[cfg(target_os = "linux")]
+fn has_tray_host() -> bool {
+    platform_linux::session::has_tray_host(platform_linux::detect_backend_from_env())
+}
+
+#[cfg(target_os = "linux")]
+fn load_indicator() -> std::io::Result<libloading::Library> {
+    // libappindicator-sys 0.10 panics when all four names fail. Keep the
+    // library loaded through tray creation, when GTK takes its own reference.
+    for name in [
+        "libayatana-appindicator3.so.1",
+        "libappindicator3.so.1",
+        "libayatana-appindicator3.so",
+        "libappindicator3.so",
+    ] {
+        // SAFETY: Only the same fixed system libraries as libappindicator-sys,
+        // on GTK's initialized main thread. No symbol or pointer escapes.
+        if let Ok(lib) = unsafe { libloading::Library::new(name) } {
+            return Ok(lib);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "The desktop does not have an AppIndicator library.",
+    ))
+}
+
+pub fn can_reopen<R: Runtime>(app: &AppHandle<R>) -> bool {
+    if app.tray_by_id(TRAY_ID).is_none() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        has_tray_host()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    #[cfg(target_os = "linux")]
+    if !has_tray_host() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "No system tray host is available.",
+        )
+        .into());
+    }
+    #[cfg(target_os = "linux")]
+    let _indicator = load_indicator()?;
     let status = MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
     let show = MenuItem::with_id(app, ID_SHOW, "Open Tetituts", true, None::<&str>)?;
     let recover = MenuItem::with_id(app, ID_RECOVER, LOCAL_LABEL, false, None::<&str>)?;
@@ -724,8 +775,7 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         ID_RECOVER => {
             if let Some(action) = app
                 .try_state::<Rt>()
-                .and_then(|rt| rt.state())
-                .and_then(|state| recovery(&state))
+                .and_then(|rt| rt.read_state(recovery).flatten())
             {
                 engine(app, action.label(), action.command());
             }
@@ -761,7 +811,7 @@ fn toggle_pause<R: Runtime>(app: &AppHandle<R>) {
 /// saat diklik; acuan tetap state engine.
 fn toggle_pause_guarded(rt: &Rt) -> Result<(), tetituts::engine::api::EngineError> {
     crate::cmd_sharing::require_sharing(rt)?;
-    let pause = !rt.state().is_some_and(|s| s.clipboard.paused);
+    let pause = !rt.read_state(|s| s.clipboard.paused).unwrap_or(false);
     rt.call(EngineCommand::ClipboardPause(pause)).map(|_| ())
 }
 
@@ -785,8 +835,7 @@ mod tests {
     }
 
     fn fixture() -> AppState {
-        let mut s: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let mut s: AppState = crate::testkit::fixture_state();
         s.controlled_by = None;
         s.focus = tetituts::engine::api::FocusState::local();
         s.pairing.open_until = None;
@@ -897,8 +946,7 @@ mod tests {
 
     #[test]
     fn broadcast_menu_counts_active_devices_and_can_stop_during_startup() {
-        let mut state: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let mut state: AppState = crate::testkit::fixture_state();
         state.controlled_by = None;
         state.focus.broadcast_mode = Some(BroadcastModeView::Keyboard);
         for p in &mut state.peers {
@@ -1223,7 +1271,7 @@ mod tests {
 
     #[test]
     fn tray_pause_goes_through_the_sharing_guard() {
-        use crate::cmd_state::testkit::Harness;
+        use crate::testkit::Harness;
         let off = Harness::without_sharing();
         let err = toggle_pause_guarded(&off.rt()).unwrap_err();
         assert_eq!(err.code, tetituts::engine::api::codes::NOT_AVAILABLE);

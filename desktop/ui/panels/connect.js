@@ -1,199 +1,16 @@
-import { element } from "../lib/dom.js";
+import { element, listenerScope } from "../lib/dom.js";
 import { deviceLabel } from "../lib/device-label.js";
-import { outgoingPairing } from "../lib/pairing.js";
-import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, localOs, renderSupportLabel, supportFor } from "../lib/support.js";
+import { PAIR_EXPIRED, outgoingPairing } from "../lib/pairing.js";
+import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
+import { DEFAULT_PORT, isIpLiteral, parseManual, sortAddresses, validBleId } from "../lib/addresses.js";
+import { createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
 
-// ---- Validasi alamat: port JS setia dari src/routes.rs (valid_host, RouteTarget::parse_input). ----
-export const DEFAULT_PORT = 24832;
+export { DEFAULT_PORT, parseManual, preferredAddress, sortAddresses, validHost } from "../lib/addresses.js";
+export { lanDiscovery, localAddressList } from "../lib/discovery.js";
+export { PAIR_EXPIRED } from "../lib/pairing.js";
+
 export const LIMIT_MESSAGE =
   "This device already has 8 manual addresses. Remove one before adding another.";
-
-// Report each RouteParseError in terms of what the user can enter.
-const PARSE_MESSAGES = {
-  Empty: "Enter an address",
-  MissingPort: "Include a port in host:port format",
-  BadPort: "Enter a port from 1 to 65535",
-  BadHost: "Enter a valid hostname. Put IPv6 addresses in square brackets, as in [::1]:24832",
-  BadAddress: "Enter a valid IP address in square brackets",
-  BadBleId: "Enter a BLE ID from 1 to 64 bytes without spaces or control characters",
-};
-const bad = (code) => ({ ok: false, code, message: PARSE_MESSAGES[code] });
-
-// Pemangkasan = char::is_whitespace Rust (bukan String.trim JS: U+0085 dan U+FEFF berbeda).
-const WS = "\\t\\n\\v\\f\\r \\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000";
-const TRIM = new RegExp(`^[${WS}]+|[${WS}]+$`, "g");
-const rustTrim = (s) => s.replace(TRIM, "");
-
-/** Aturan host bersama (routes::valid_host). */
-export function validHost(host) {
-  if (host.endsWith(".")) host = host.slice(0, -1);
-  if (host === "" || host.length > 253) return false;
-  if (/^[0-9.]+$/.test(host)) return false;
-  return host.split(".").every((l) => /^[A-Za-z0-9-]{1,63}$/.test(l) && !l.startsWith("-") && !l.endsWith("-"));
-}
-
-const utf8 = new TextEncoder();
-
-/** ID kandidat BLE mengikuti routes::valid_ble_id. Batas dihitung dalam byte UTF-8. */
-function validBleId(id) {
-  return typeof id === "string" && id.length > 0 && utf8.encode(id).length <= 64 &&
-    !/[\p{White_Space}\p{Cc}]/u.test(id);
-}
-
-function parseV4(s) {
-  const parts = s.split(".");
-  if (parts.length !== 4) return null;
-  const out = [];
-  for (const p of parts) {
-    // Rust menolak nol di depan ("01").
-    if (!/^[0-9]{1,3}$/.test(p) || (p.length > 1 && p[0] === "0") || Number(p) > 255) return null;
-    out.push(Number(p));
-  }
-  return out;
-}
-
-function parseV6(s) {
-  if (!/^[0-9a-fA-F:.]+$/.test(s)) return null;
-  const groupsOf = (part, allowV4) => {
-    if (part === "") return [];
-    const gs = part.split(":");
-    const out = [];
-    for (let i = 0; i < gs.length; i++) {
-      const g = gs[i];
-      if (g.includes(".")) {
-        const v4 = i === gs.length - 1 && allowV4 ? parseV4(g) : null;
-        if (!v4) return null;
-        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
-      } else if (/^[0-9a-fA-F]{1,4}$/.test(g)) out.push(parseInt(g, 16));
-      else return null;
-    }
-    return out;
-  };
-  const halves = s.split("::");
-  if (halves.length > 2) return null;
-  if (halves.length === 1) {
-    const g = groupsOf(s, true);
-    return g && g.length === 8 ? g : null;
-  }
-  const head = groupsOf(halves[0], false);
-  const tail = groupsOf(halves[1], true);
-  if (!head || !tail || head.length + tail.length > 7) return null;
-  return [...head, ...Array(8 - head.length - tail.length).fill(0), ...tail];
-}
-
-/** Display Ipv6Addr Rust: huruf kecil, run nol terpanjang (>=2, yang pertama) jadi "::", ::ffff:a.b.c.d. */
-function fmtV6(g) {
-  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) return `::ffff:${g[6] >> 8}.${g[6] & 255}.${g[7] >> 8}.${g[7] & 255}`;
-  let bs = -1, bl = 0;
-  for (let i = 0; i < 8;) {
-    if (g[i] !== 0) { i++; continue; }
-    let j = i;
-    while (j < 8 && g[j] === 0) j++;
-    if (j - i > bl) { bs = i; bl = j - i; }
-    i = j;
-  }
-  const hex = (x) => x.toString(16);
-  if (bl < 2) return g.map(hex).join(":");
-  return `${g.slice(0, bs).map(hex).join(":")}::${g.slice(bs + bl).map(hex).join(":")}`;
-}
-
-function parsePort(s) {
-  if (!/^[0-9]+$/.test(s)) return null;
-  const n = Number(s);
-  return n >= 1 && n <= 65535 ? n : null;
-}
-
-/** Port bawaan sah = bilangan bulat 1..65535 (0 atau lainnya -> BadPort seperti nonzero_port). */
-const defaultPortOk = (p) => Number.isInteger(p) && p >= 1 && p <= 65535;
-
-function done(host, port, canonical) { return { ok: true, canonical, host, port }; }
-
-/** Alamat kandidat terurut dari yang paling mungkin terjangkau: IPv4 biasa, IPv6 global, nama
- *  host, lalu link-local (IPv4 169.254.x.x, IPv6 fe80::). Urutan asal dipertahankan dalam kelas. */
-export function sortAddresses(addresses) {
-  const list = (addresses ?? []).filter((a) => typeof a === "string" && a);
-  const host = (a) => {
-    const m = /^\[([^\]]+)\](?::\d+)?$/.exec(a);
-    if (m) return m[1];
-    return /^[^:]+:\d+$/.test(a) ? a.slice(0, a.lastIndexOf(":")) : a;
-  };
-  const rank = (a) => {
-    const h = host(a).toLowerCase();
-    if (/^\d+\.\d+\.\d+\.\d+$/.test(h)) return h.startsWith("169.254.") ? 3 : 0;
-    if (h.includes(":")) return /^fe[89ab]/.test(h) ? 4 : 1;
-    return 2; // nama host
-  };
-  return list.map((a, i) => [rank(a), i, a]).sort((x, y) => x[0] - y[0] || x[1] - y[1]).map((x) => x[2]);
-}
-
-/** Alamat pertama dari `sortAddresses`, atau null. */
-export function preferredAddress(addresses) {
-  return sortAddresses(addresses)[0] ?? null;
-}
-
-/** Cermin RouteTarget::parse_input(input, default_port). canonical = Display Rust. */
-export function parseManual(input, defaultPort = DEFAULT_PORT) {
-  input = rustTrim(String(input ?? ""));
-  if (input === "") return bad("Empty");
-  if (input.startsWith("[")) {
-    // parse_bracketed(rest, Some(default_port))
-    const rest = input.slice(1);
-    const close = rest.indexOf("]");
-    if (close < 0) return bad("BadAddress");
-    const inner = rest.slice(0, close);
-    const suffix = rest.slice(close + 1);
-    let port;
-    if (suffix === "") {
-      if (!defaultPortOk(defaultPort)) return bad("BadPort");
-      port = defaultPort;
-    } else {
-      if (!suffix.startsWith(":")) return bad("BadAddress");
-      port = parsePort(suffix.slice(1));
-      if (port === null) return bad("BadPort");
-    }
-    const pct = inner.indexOf("%");
-    let addr = inner;
-    let scope = "";
-    if (pct >= 0) {
-      addr = inner.slice(0, pct);
-      scope = inner.slice(pct + 1);
-      if (!/^[0-9]+$/.test(scope) || Number(scope) === 0 || Number(scope) > 4294967295) return bad("BadAddress");
-      scope = String(Number(scope));
-    }
-    const g = parseV6(addr);
-    if (!g) return bad("BadAddress");
-    const host = scope ? `${fmtV6(g)}%${scope}` : fmtV6(g);
-    return done(host, port, `[${host}]:${port}`);
-  }
-  const v6 = parseV6(input);
-  if (v6) {
-    if (!defaultPortOk(defaultPort)) return bad("BadPort");
-    return done(fmtV6(v6), defaultPort, `[${fmtV6(v6)}]:${defaultPort}`);
-  }
-  const v4whole = parseV4(input);
-  if (v4whole) {
-    if (!defaultPortOk(defaultPort)) return bad("BadPort");
-    return done(v4whole.join("."), defaultPort, `${v4whole.join(".")}:${defaultPort}`);
-  }
-  // IPv6 tanpa kurung yang bukan literal sah (mis. fe80::1%4).
-  if (input.split(":").length - 1 > 1) return bad("BadHost");
-  let host = input;
-  let port;
-  const colon = input.indexOf(":");
-  if (colon >= 0) {
-    host = input.slice(0, colon);
-    port = parsePort(input.slice(colon + 1));
-    if (port === null) return bad("BadPort");
-  } else {
-    if (!defaultPortOk(defaultPort)) return bad("BadPort");
-    port = defaultPort;
-  }
-  const v4 = parseV4(host);
-  if (v4) return done(v4.join("."), port, `${v4.join(".")}:${port}`);
-  if (!validHost(host)) return bad("BadHost");
-  host = (host.endsWith(".") ? host.slice(0, -1) : host).toLowerCase();
-  return done(host, port, `${host}:${port}`);
-}
 
 // ---- Galat invoke ----
 const ERROR_TEXT = {
@@ -205,63 +22,6 @@ export function errorText(e) {
   return String(e?.message ?? e ?? "Unknown error");
 }
 
-// Perangkat dan Koneksi mengamati satu pencarian LAN milik shell.
-export function lanDiscovery(ctx) {
-  return ctx.lanDiscovery ??= new EventTarget();
-}
-
-export function localAddressList(doc, notify, toast = notify) {
-  const root = doc.createElement("div");
-  root.setAttribute("class", "local-addresses");
-  const title = doc.createElement("strong");
-  title.textContent = "This computer’s addresses";
-  let previous = null;
-  function update(me) {
-    const addresses = new Set();
-    if (me?.listening) for (const raw of me.addresses ?? []) {
-      const parsed = parseManual(raw, me.port);
-      if (parsed.ok) addresses.add(parsed.canonical);
-    }
-    const key = JSON.stringify([...addresses]);
-    if (key === previous) return;
-    previous = key;
-    root.hidden = addresses.size === 0;
-    root.replaceChildren(title);
-    for (const address of addresses) {
-      const row = doc.createElement("div");
-      const input = doc.createElement("input");
-      input.setAttribute("type", "text");
-      input.setAttribute("readonly", "");
-      input.setAttribute("aria-label", "This computer’s LAN address");
-      input.value = address;
-      const copy = doc.createElement("button");
-      copy.setAttribute("type", "button");
-      copy.setAttribute("aria-label", `Copy address ${address}`);
-      copy.textContent = "Copy address";
-      copy.addEventListener("click", async () => {
-        try {
-          await doc.defaultView.navigator.clipboard.writeText(address);
-        } catch {
-          input.focus();
-          input.select();
-          try {
-            if (doc.execCommand?.("copy")) {
-              toast?.("This computer’s address was copied.");
-              return;
-            }
-          } catch { /* WebView membatasi akses papan klip; alamat tetap terpilih. */ }
-          notify?.("Address selected. Use the Copy shortcut to copy it.");
-          return;
-        }
-        toast?.("This computer’s address was copied.");
-      });
-      row.append(input, copy);
-      root.append(row);
-    }
-  }
-  return { root, update };
-}
-
 // ---- Tailscale ----
 const TS_TEXT = {
   running: "Tailscale is running",
@@ -271,14 +31,11 @@ const TS_TEXT = {
 };
 const TS_ABSENT_ADVICE = "Install Tailscale from tailscale.com/download, then sign in to your Tailscale network.";
 const TS_EXPLAIN = "Connect both devices to the same Tailscale network, then pair them in Tetituts.";
-const isIpLiteral = (s) => parseV4(s) !== null || parseV6(s) !== null;
-
 const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Device identity" };
 const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
 const OWN_ADDRESS = "That is this computer’s own address. Enter the other computer’s address.";
 const PAIR_SENT = "Pairing request sent. If no code appears, select Allow pairing on the other computer and try again.";
 const PAIR_CLOSED = "Select Allow pairing on the other computer, then select Pair again.";
-export const PAIR_EXPIRED = "The pairing code expired. Select Allow pairing on the receiving device and compare the new code on both devices.";
 const STEPS = [
   "Open Tetituts on both computers, on the same Wi-Fi or wired network.",
   "On the computer you want to add, select Allow pairing.",
@@ -288,7 +45,7 @@ const STEPS = [
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const { ipc } = ctx;
-  const bound = []; // [el, type, fn] untuk dilepas saat unmount
+  const { on, clear } = listenerScope();
   let alive = true;
   let current = null; // AppState terakhir
   const outgoing = outgoingPairing(ctx, root);
@@ -300,12 +57,8 @@ export function mount(root, ctx) {
   let bleSig = null;
 
   const h = element.bind(null, doc);
-  const on = (el, type, fn) => { el.addEventListener(type, fn); bound.push([el, type, fn]); };
   const setText = (el, text) => { el.textContent = text ?? ""; el.hidden = !text; };
 
-  // Kontrol baris kandidat: listener langsung, tidak dicatat di `bound`. Baris dibuang utuh
-  // saat daftar dibangun ulang, sehingga catatan untuk dilepas saat unmount hanya akan
-  // menahan elemen lama di memori selama sesi.
   function rowButton(action, label, fn) {
     const b = h("button", { type: "button", "data-action": action }, label);
     b.addEventListener("click", (e) => { if (alive) fn(e); });
@@ -431,9 +184,17 @@ export function mount(root, ctx) {
   bleStatus.hidden = true;
   bleError.hidden = true;
   const bleScan = button("ble-scan", "Find devices", () => toggleBle());
+  const bleIncoming = h("p", { "data-role": "ble-incoming", role: "status" });
+  const bleRetry = button("ble-retry", "Retry incoming connections", async () => {
+    if (bleRetry.hidden || bleRetry.disabled || !current?.settings?.listening) return;
+    bleRetry.disabled = true;
+    try { await ipc.invoke("set_listening", { on: true }); }
+    catch (e) { if (alive) setText(bleError, errorText(e)); }
+    finally { bleRetry.disabled = false; }
+  });
   ble.s.append(
-    h("p", { "data-role": "experimental" }, "Experimental features"),
-    bleScan, bleStatus, bleError, bleList,
+    h("p", { "data-role": "experimental" }, "Experimental. Turn on Bluetooth in Tetituts on both computers. Allow pairing on the receiving computer and compare the codes."),
+    bleIncoming, bleRetry, bleScan, bleStatus, bleError, bleList,
   );
   ble.s.hidden = true;
 
@@ -530,29 +291,74 @@ export function mount(root, ctx) {
   const pair = (canonical) => pairEndpoint({ type: "ip", value: canonical });
 
   // ---- BLE: pindai hanya selagi panel terlihat dan experimental.ble hidup ----
-  let bleActive = false; // ble_browse(true) sudah diterima engine
-  const bleEnabled = () => !!current?.settings?.experimental?.ble && availableBackends(current?.support, ctx.os).ble;
+  let bleActive = false;
+  let bleRequest = 0;
+  let blePending = null;
+  let acceptedScan = 0;
+  let scanFloor = 0;
+  const bleEnabled = () => !!current?.settings?.experimental?.ble &&
+    availableBackends(current?.support, ctx.os, current?.backends).ble;
+  const bleReady = () => bleEnabled() && (!current?.backends || !!current.backends.radio);
   function bleErrorText(e) {
     if (e?.code !== "belum_tersedia") return errorText(e);
     if (ble.support.textContent === LABEL_NOT_IN_BUILD) return "This build of Tetituts does not include Bluetooth.";
     return "Bluetooth is unavailable. Turn it on in Settings, then restart Tetituts.";
   }
-  const visible = () => alive && !root.hasAttribute("hidden");
+  const visible = () => alive && !root.hasAttribute("hidden") && doc.visibilityState !== "hidden";
+  function renderRadio() {
+    const runtime = current?.backends;
+    const radio = runtime?.radio;
+    const incoming = bleProblem(radio?.advertising, true);
+    bleScan.disabled = !bleReady();
+    bleRetry.hidden = !incoming || !current?.me?.listening || !current?.settings?.listening;
+    const note = !runtime ? "" :
+      !runtime.ble ? "Restart Tetituts to turn on Bluetooth." :
+      !radio ? "Bluetooth could not start. Check your adapter and restart Tetituts." :
+      incoming || (radio.advertising === "active" ? "Nearby devices can find this computer." :
+        radio.advertising === "starting" ? "Making this computer discoverable…" :
+        "To let the other computer find this one, enable incoming connections in Settings.");
+    if (bleIncoming.textContent !== note) setText(bleIncoming, note);
+    else bleIncoming.hidden = !note;
+    // A previous scan's error may still be in flight while Retry starts.
+    if (!bleActive || !radio || radio.scan_id <= scanFloor) return;
+    const error = bleProblem(radio.scan);
+    if (error || radio.scan === "idle") {
+      bleActive = false;
+      ++bleRequest;
+      renderBleButton();
+      if (error && visible()) setText(bleError, error);
+    }
+  }
   function renderBleButton() {
     bleScan.textContent = bleActive ? "Stop searching" : "Find devices";
     bleScan.setAttribute("aria-pressed", String(bleActive));
     setText(bleStatus, bleActive ? "Searching for Bluetooth devices…" : "");
   }
-  async function setBle(on) {
-    if (on === bleActive) return;
+  function setBle(on) {
+    if (on === bleActive || (on && (!bleReady() || !visible()))) return;
+    const request = ++bleRequest;
+    scanFloor = Infinity;
     bleActive = on;
     renderBleButton();
-    try {
-      await ipc.invoke("ble_browse", { on });
-    } catch (e) {
-      if (on) bleActive = false; // gagal menyala: engine tidak memindai
-      if (alive) { if (on) setText(bleError, bleErrorText(e)); renderBleButton(); }
-    }
+    // Tauri may schedule two async commands out of order. In particular,
+    // the final stop must follow a pending start, even after unmount.
+    const apply = async () => {
+      if (on && (request !== bleRequest || !bleReady() || !visible())) return;
+      const floor = Math.max(acceptedScan, current?.backends?.radio?.scan_id ?? 0);
+      if (on) scanFloor = floor;
+      try {
+        await ipc.invoke("ble_browse", { on });
+        if (on) acceptedScan = floor + 1;
+      } catch (e) {
+        if (request !== bleRequest || !alive) return;
+        if (on) bleActive = false;
+        if (visible() && bleReady()) setText(bleError, bleErrorText(e));
+        renderBleButton();
+      }
+    };
+    const pending = blePending ? blePending.then(apply) : apply();
+    blePending = pending;
+    return pending.finally(() => { if (blePending === pending) blePending = null; });
   }
   function toggleBle() {
     setText(bleError, "");
@@ -581,11 +387,12 @@ export function mount(root, ctx) {
   discovery.retry = startLan;
   // Visibilitas hanya memengaruhi BLE (pindai Bluetooth berhenti saat panel tersembunyi atau experimental.ble mati).
   function syncVisibility() {
-    if (!visible() || !bleEnabled()) {
+    if (!visible() || !bleReady()) {
       stopBle();
       setText(bleError, "");
     }
   }
+  if (doc.addEventListener) on(doc, "visibilitychange", syncVisibility);
 
   async function checkManual() {
     const a = manualTarget();
@@ -597,29 +404,8 @@ export function mount(root, ctx) {
     if (a) await pair(a);
   }
 
-  // Alamat kandidat -> bentuk kanonis; tidak sah = galat tanpa invoke.
-  // Kandidat beralamat lebih dari satu: pengguna bisa memilih alamat lain bila yang pertama gagal.
-  // sumber|nama -> alamat pilihan (satu per kandidat). Kandidat bernama sama (mis. HostName
-  // Tailscale) punya alamat berbeda, jadi pilihan dipulihkan dari alamat yang masih ada di
-  // daftar kandidat itu; alamat baru dari discovery tidak menghapus pilihan yang masih ada.
-  // Saat diklik, nilai <select> baris itu sendiri yang dipakai.
-  const chosenAddr = new Map();
-  function addressPicker(c) {
-    const list = sortAddresses(c.addresses);
-    if (list.length < 2) return null;
-    const key = `${c.source}|${c.name}`;
-    const sel = h("select", { "data-field": "candidate-address", "aria-label": `Address for ${c.name}` });
-    for (const a of list) { const o = h("option", { value: a }, a); sel.append(o); }
-    sel.value = (chosenAddr.get(key) ?? []).find((a) => list.includes(a)) ?? list[0];
-    sel.addEventListener("change", () => {
-      clearDiagnosis();
-      chosenAddr.set(key, [...(chosenAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]);
-    });
-    return sel;
-  }
-  function candidateAddr(c, sel) {
-    const list = sortAddresses(c.addresses);
-    const first = sel && list.includes(sel.value) ? sel.value : list[0];
+  const addressPicker = createAddressPicker(doc, clearDiagnosis);
+  function candidateAddr(first) {
     if (!first) { showError("This device has no address yet."); return null; }
     const p = parseManual(first, current?.me?.port || DEFAULT_PORT);
     if (!p.ok) { showError(`${first}: ${p.message}`); return null; }
@@ -632,7 +418,7 @@ export function mount(root, ctx) {
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
-      if (outgoing.pending()) return;
+      if (outgoing.pending() || !bleReady() || !visible() || !bleList.contains(li)) return;
       setText(bleError, "");
       return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus, bleError).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
@@ -659,12 +445,15 @@ export function mount(root, ctx) {
   }
 
   function candidateRow(c, withTry) {
-    const li = h("li", { "data-candidate": c.name, "data-cand-addrs": sortAddresses(c.addresses).join(",") });
-    const pickAddr = addressPicker(c);
+    const addresses = sortAddresses(c.addresses);
+    const li = h("li", { "data-candidate": c.name, "data-cand-addrs": addresses.join(",") });
+    const { select, current: selectedAddress } = addressPicker(c, addresses, {
+      "data-field": "candidate-address", "aria-label": `Address for ${c.name}`,
+    });
     li.append(h("span", { "data-role": "name" }, c.name));
     // Pemilih alamat sudah menampilkan semua alamat: jangan cetak dua kali.
-    li.append(pickAddr ?? h("span", { "data-role": "addr" }, ` ${(c.addresses ?? []).join(", ")}`));
-    const addrOf = () => candidateAddr(c, pickAddr);
+    li.append(select ?? h("span", { "data-role": "addr" }, ` ${(c.addresses ?? []).join(", ")}`));
+    const addrOf = () => candidateAddr(selectedAddress());
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     if (withTry) {
       li.append(rowButton("try", "Check connection", () => act(async () => { const a = addrOf(); if (a) await diagnose(a); })));
@@ -773,10 +562,11 @@ export function mount(root, ctx) {
     const s = current;
     addresses.update(s?.me);
     renderMe();
-    const os = ctx.os ?? localOs();
+    const os = matrixOs(s?.backends, ctx.os);
     // Tanpa OS dikenal, supportFor mencocokkan semua OS; lebih aman anggap belum terverifikasi.
     const labelFor = route => os ? supportFor(s?.support, { os, route }) : LABEL_UNVERIFIED;
     ble.s.hidden = !bleEnabled();
+    renderRadio();
     const label = labelFor("lan");
     const tsLabel = labelFor("tailscale");
     const bleLabel = labelFor("ble");
@@ -812,7 +602,7 @@ export function mount(root, ctx) {
       tsSig = nextTsSig;
       keepFocus(tsList, () => tsList.replaceChildren(...tsCandidates.map((c) => candidateRow(c, true))));
     }
-    const bleCandidates = cands.filter((c) => c.source === "ble" && validBleId(c.ble_id));
+    const bleCandidates = bleReady() ? cands.filter((c) => c.source === "ble" && validBleId(c.ble_id)) : [];
     const nextBleSig = JSON.stringify(bleCandidates);
     if (nextBleSig !== bleSig) {
       bleSig = nextBleSig;
@@ -871,17 +661,15 @@ export function mount(root, ctx) {
     unmount() {
       if (!alive) return;
       const wasLan = lanOn;
-      const wasBle = bleActive;
       alive = false;
+      stopBle();
       delete discovery.retry;
       stopWatch();
       offDiag();
       outgoing.stop();
       clearTimeout(openTimer);
-      for (const [el, type, fn] of bound) el.removeEventListener(type, fn);
-      bound.length = 0;
+      clear();
       if (wasLan) ipc.invoke("lan_browse", { on: false }).catch(() => {});
-      if (wasBle) ipc.invoke("ble_browse", { on: false }).catch(() => {});
       root.replaceChildren();
     },
   };

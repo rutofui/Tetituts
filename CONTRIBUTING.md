@@ -8,6 +8,20 @@ Search existing issues first. Describe the result you expected, what happened, a
 
 Include the time and time zone, the action that failed, and how often it failed. For example, “14:20 UTC, Mac to Windows over wired LAN, input returned locally in 1 of 3 attempts after disconnecting.” For test packages include the Actions run or commit for each computer. Attachments are optional. Remove credentials, pairing codes, device names, addresses, file paths, clipboard contents and typed text. Use the private reporting process for suspected vulnerabilities. [Troubleshooting](docs/troubleshooting.md) · [Security policy](SECURITY.md)
 
+## Find the code for a change
+
+Start with the [contracts](docs/kontrak/README.md) when changing a port, an IPC payload or the network protocol. The table points to the code that owns each decision.
+
+| Change | Start here |
+| --- | --- |
+| Platform support | [Ports](src/ports.rs) validate capture settings. [Fallback adapters](src/ports/fallback.rs) implement unavailable capabilities. Each [platform](platform) supplies its native adapters. |
+| Engine commands and state | [The actor](src/engine/mod.rs) owns the event loop. [Commands](src/engine/commands.rs) dispatch requests, [lifecycle](src/engine/lifecycle.rs) coordinates restarts and updates, and [snapshots](src/engine/snapshots.rs) expose state. |
+| Connections | [Networking](src/engine/net.rs) manages sessions. [Listening](src/engine/net/listener.rs), [dialing](src/engine/net/dial.rs) and [pairing](src/engine/net/pair_link.rs) own their respective workers. |
+| Pointer and keyboard routing | [The router](src/router.rs) owns focus. [Geometry](src/router/geometry.rs) selects destinations, [switching](src/router/switching.rs) handles handoffs and [broadcast](src/router/broadcast.rs) tracks members. |
+| File and clipboard sharing | [Incoming offers](src/transfer_mgr/offers.rs) share [manifest validation](src/transfer_manifest.rs) across direct and relayed routes. [Clipboard progress](src/clip_sync/progress.rs) tracks network transfers. |
+| Desktop commands | [IPC helpers](desktop/src/ipc.rs) validate and serialize values. [Support](desktop/src/support.rs) derives the capability matrix. [Lifecycle permits](desktop/src/lifecycle.rs) release the engine reservation if a restart or update stops early. |
+| Desktop UI | [Panels](desktop/ui/panels) own DOM events and rendering. [Settings](desktop/ui/lib/settings.js), [transfers](desktop/ui/lib/transfers.js) and [addresses](desktop/ui/lib/addresses.js) can be tested directly with Node.js. |
+
 ## Build and test
 
 Install Rust with `rustup` and Node.js 22 or later. On macOS, install Xcode Command Line Tools. On Windows, use the MSVC Rust toolchain, Microsoft C++ Build Tools, and WebView2. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/).
@@ -17,13 +31,53 @@ Run these commands from the repository root.
 ```sh
 cargo build --locked --manifest-path desktop/Cargo.toml
 cargo test --locked --all-targets -- --test-threads=1
+cargo check --locked --lib --no-default-features
+cargo check --locked --lib --no-default-features --features testkit
 cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
 cargo fmt --check
 cargo fmt --check --manifest-path desktop/Cargo.toml
 ```
 
+CI also runs the desktop UI with simulated devices and IPC on WebView2, WebKitGTK and macOS WebKit. The tests verify device selection, cancellation and feature availability. The executable for this check uses `--features dev-hooks`. On Linux, run `python3 -B desktop/ui-tests/wayland.py` after this build to check the WebView at 200% on a wide headless Sway display. Build again without that flag before using the app with real devices.
+
 For platform changes, run `cargo test --locked --manifest-path platform/macos/Cargo.toml -- --test-threads=1` on macOS or `cargo test --locked --manifest-path platform/windows/Cargo.toml -- --test-threads=1` on Windows. On macOS, use the development bundle for tests that need system permissions. [Desktop packaging and permissions](desktop/packaging/README.md).
+
+### Optional backends
+
+The desktop defaults include `ble` on all three platforms and `wayland` on Linux. The saved profile controls use of each adapter. Keep the switches off for ordinary smoke tests. Check the reduced builds as well.
+
+```sh
+cargo check --locked --manifest-path desktop/Cargo.toml --no-default-features --all-targets
+cargo check --locked --manifest-path desktop/Cargo.toml --no-default-features --features ble --all-targets
+cargo test --locked --manifest-path platform/ble/Cargo.toml -- --test-threads=1
+cargo test --locked --test ble_link -- --test-threads=1
+```
+
+On Ubuntu 24.04, install the Tauri development libraries and Xvfb packages listed in [CI](.github/workflows/ci.yml). Run the following command on an isolated virtual display. It includes GTK file copy and Escape, a private D-Bus service for the Clipboard portal and tests that deliberately pause the X server. Keep the display separate from any interactive desktop.
+
+```sh
+cargo check --locked --manifest-path desktop/Cargo.toml --no-default-features --features wayland --all-targets
+XDG_SESSION_TYPE=x11 GDK_BACKEND=x11 NO_AT_BRIDGE=1 \
+  xvfb-run -a -s "-noreset -screen 0 1920x1080x24" \
+  cargo test --locked --manifest-path platform/linux/Cargo.toml --all-features --lib -- \
+  --include-ignored --test-threads=1
+```
+
+With `dbus-daemon` installed, check Bluetooth discovery, signal changes, power loss, GATT subscriptions and re-registration. The test starts a private bus with a simulated BlueZ service and leaves the system radio alone.
+
+```sh
+cargo test --locked --manifest-path platform/ble/Cargo.toml --lib private_bluez -- --ignored --test-threads=1
+```
+
+With `sway` and `wl-clipboard` installed, run this check as an unprivileged user. It creates a temporary headless compositor, checks GTK drag and cancellation on the isolated seat, verifies monitor geometry and exchanges text and file URLs between two clients. It never connects to the interactive desktop.
+
+```sh
+cargo test --locked --manifest-path platform/linux/Cargo.toml --all-features \
+  --test wayland_desktop -- --ignored --test-threads=1
+```
+
+### Physical and performance checks
 
 The full local suite includes four quantitative link tests for latency and socket queues. Shared GitHub runners can introduce scheduling delays that affect these measurements. The automatic CI run keeps the functional link tests enabled. To collect the four measurements in Actions, run **CI** manually with **Include link latency and queue measurements** checked.
 

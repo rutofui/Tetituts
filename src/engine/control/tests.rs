@@ -1481,6 +1481,60 @@ fn control_spawns_and_shuts_down_with_real_threads() {
     assert!(t0.elapsed() < Duration::from_secs(2));
 }
 
+#[test]
+fn delayed_portal_caps_arrive_after_start_and_disappear_on_revocation() {
+    struct LateSource(Arc<AtomicBool>);
+    impl InputSource for LateSource {
+        fn caps(&self) -> SourceCaps {
+            SourceCaps {
+                pointer_observe: false,
+                barriers: self.0.load(Ordering::Acquire),
+            }
+        }
+        fn start(&mut self, _: mpsc::SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
+            panic!("polling must not request portal access")
+        }
+    }
+    let (ev, rx) = EvTx::channel();
+    let (sink, handle) = RecordingSink::pair();
+    let available = sink.caps();
+    handle.set_caps(SinkCaps::default());
+    let source = Arc::new(AtomicBool::new(false));
+    let mut control = Control::spawn(ControlInit {
+        self_id: HOST,
+        sink: Box::new(sink),
+        source: Box::new(LateSource(source.clone())),
+        local_monitors: vec![info("panel", 0, 0, 1920, 1080, true)],
+        chord: Chord::default(),
+        watchdog: None,
+        latency: None,
+        start_source: false,
+        shared_pointer: false,
+        shared_only: false,
+        ev,
+    })
+    .unwrap();
+    assert_eq!(control.sink_caps(), SinkCaps::default());
+    assert_eq!(control.source_caps(), SourceCaps::default());
+    source.store(true, Ordering::Release);
+    handle.set_caps(available);
+    control.poll_caps();
+    for _ in 0..2 {
+        match rx.recv_timeout(Duration::from_secs(3)).unwrap() {
+            Ev::Ctl(CtlEvent::SourceCaps(caps)) => control.set_source_caps(caps),
+            Ev::Ctl(CtlEvent::SinkCaps(caps)) => control.set_sink_caps(caps),
+            _ => panic!("unexpected event"),
+        }
+    }
+    assert!(control.source_caps().barriers);
+    assert_eq!(control.sink_caps(), available);
+    handle.set_caps(SinkCaps::default());
+    control.poll_caps();
+    assert!(matches!(rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        Ev::Ctl(CtlEvent::SinkCaps(caps)) if caps == SinkCaps::default()));
+    assert!(control.shutdown());
+}
+
 /// Sumber uji: menyimpan pengirim agar tes dapat menjatuhkannya (utas capture mati).
 type TxSlot = Arc<Mutex<Option<mpsc::SyncSender<Captured>>>>;
 struct DyingSource(TxSlot);

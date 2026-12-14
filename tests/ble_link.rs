@@ -99,6 +99,59 @@ fn apply_layout(ctrl: &TestPeer, id: DeviceId) {
     }));
 }
 
+#[test]
+fn desktop_bluetooth_save_can_pair_disconnect_and_resume_without_restarting() {
+    use std::sync::LazyLock;
+    use tetituts::engine::api::{BleStatus, DesktopBackend, DesktopSession};
+
+    static RADIO: LazyLock<FakeBle> = LazyLock::new(FakeBle::new);
+    RADIO.set_pipe_opts(good_link());
+    let remote = peer("receiver", &RADIO);
+    let mut opts = PeerOpts::new("desktop").sharing();
+    opts.desktop = Some(DesktopBackend {
+        session: DesktopSession::X11,
+        wayland: false,
+        ble: false,
+    });
+    opts.ble_factory = Some(|| Ok(RADIO.transport("desktop")));
+    let local = TestPeer::start(opts);
+    let toggle = |enabled| {
+        let mut settings = local.state().settings;
+        settings.experimental.ble = enabled;
+        local.call_ok(Cmd::UpdateSettings(settings));
+        local.expect_state("radio follows saved choice", |s| {
+            s.backends
+                .is_some_and(|b| b.desktop.ble == enabled && b.radio.is_some() == enabled)
+                && s.settings.experimental.ble == enabled
+        });
+    };
+    assert!(local.call(Cmd::BrowseBle(true)).is_err());
+    toggle(true);
+    let id = ble_candidate_id(&local, "receiver");
+    local.expect_state("independent scan and advertising", |s| {
+        s.backends
+            .and_then(|b| b.radio)
+            .is_some_and(|r| r.scan == BleStatus::Active && r.advertising == BleStatus::Active)
+    });
+    pair_ble(&remote, &local, &id, all_perms(), all_perms(), false, true);
+    wait_session(&local, &remote);
+    toggle(false);
+    local.expect_state("disabling Bluetooth drops routes but keeps pairing", |s| {
+        s.candidates
+            .iter()
+            .all(|c| c.source != CandidateSource::Ble)
+            && s.peers
+                .iter()
+                .any(|p| p.id == remote.id && !p.online && !p.connecting)
+    });
+    assert!(local.call(Cmd::BrowseBle(true)).is_err());
+    toggle(true);
+    assert_eq!(ble_candidate_id(&local, "receiver"), id);
+    local.call_ok(Cmd::Connect { peer: remote.id });
+    wait_session(&local, &remote);
+    assert_eq!(local.state().peers.len(), 1);
+}
+
 impl Duo {
     /// Pengendali = pemrakarsa pairing (guest, mendial), tujuan = host (peripheral).
     fn new(link: PipeOpts) -> Duo {

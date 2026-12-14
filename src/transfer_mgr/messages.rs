@@ -1,5 +1,6 @@
 //! Dispatch incoming control messages and apply replies on the appropriate leg.
 
+use super::offers::ReceivedOffer;
 use super::{
     answer, done_from, reject_text, CancelReason, CleanupReason, DeviceId, Effect, EntryOutcome,
     EntryResult, Instant, Message, OfferId, Phase, Purpose, RejectReason, Role, RouteClass,
@@ -31,13 +32,15 @@ impl TransferMgr {
                 hashes,
             } => self.on_offer(
                 now,
-                peer,
-                *offer,
-                origin,
-                *destination,
-                *purpose,
-                entries,
-                hashes,
+                ReceivedOffer {
+                    peer,
+                    id: *offer,
+                    origin,
+                    destination: *destination,
+                    purpose: *purpose,
+                    entries,
+                    hashes,
+                },
                 &mut out,
             ),
             Message::TransferAnswer {

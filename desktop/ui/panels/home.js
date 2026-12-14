@@ -162,6 +162,7 @@ export function mount(root, ctx) {
     stations = ids.map((id, i) => {
       const key = button("select-device", "", () => select(id));
       key.setAttribute("data-select", id);
+      if (id !== s.me.id) key.setAttribute("data-file-recipient", id);
       key.setAttribute("aria-controls", "home-details");
       key.addEventListener("focus", () => {
         if (key.matches?.(":focus-visible") === false) return;
@@ -179,6 +180,7 @@ export function mount(root, ctx) {
         // The named button below is the accessible and keyboard target for
         // the same selection. Exact positions and route spans stay in logical units.
         const screen = make("span", { class: "home-screen", "data-display": rect.id, "data-station": id });
+        if (id !== s.me.id) screen.setAttribute("data-file-recipient", id);
         nodes.push(screen);
         const glass = make("span", { class: "home-glass", "data-tone": i % 3 });
         const n = displays.number(id, rect.id);

@@ -7,8 +7,8 @@
 //! di bawah kunci `State`; tidak pernah menunggu portal, dialog, atau soket.
 
 use super::{avail_from, Avail, Cmd, DeviceDesc, Link, Phase, Rect};
-use crate::wayland::ei_io;
-use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop};
+use crate::wayland::{clipboard::portal, ei_io};
+use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
 use ashpd::desktop::{PersistMode, Session};
 use reis::ei;
 use reis::event::{Connection, Device, DeviceCapability, EiEvent, EiEventConverter};
@@ -25,6 +25,9 @@ fn ei_timestamp_us() -> u64 {
     u64::try_from(elapsed).unwrap_or(u64::MAX)
 }
 use tetituts::proto::MonitorInfo;
+
+#[cfg(test)]
+mod portal_tests;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -49,14 +52,14 @@ pub(super) struct OsLink {
 }
 
 impl OsLink {
-    pub(super) fn spawn() -> io::Result<OsLink> {
+    pub(super) fn spawn(clipboard: Option<portal::Client>) -> io::Result<OsLink> {
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let (s, st) = (state.clone(), stop.clone());
         thread::Builder::new()
             .name("tetituts-wl-inject".into())
             .spawn(move || {
-                let result = run(&s, &st);
+                let result = run(&s, &st, clipboard);
                 let mut g = lock(&s);
                 g.closed.get_or_insert(match result {
                     Ok(()) => io::ErrorKind::BrokenPipe,
@@ -181,35 +184,50 @@ fn portal_err(e: ashpd::Error) -> io::Error {
     io::Error::new(kind, e.to_string())
 }
 
-type Portal = (
-    RemoteDesktop<'static>,
-    Session<'static, RemoteDesktop<'static>>,
-);
-
-/// Dialog RemoteDesktop muncul di sini (utas pekerja). Tanpa restore token, tanpa ScreenCast.
-async fn open_portal() -> Result<(std::os::fd::OwnedFd, Portal), ashpd::Error> {
-    let rd = RemoteDesktop::new().await?;
-    let session = rd.create_session().await?;
-    rd.select_devices(
-        &session,
-        DeviceType::Keyboard | DeviceType::Pointer,
-        None,
-        PersistMode::DoNot,
-    )
-    .await?
-    .response()?;
-    rd.start(&session, None).await?.response()?;
-    let fd = rd.connect_to_eis(&session).await?;
-    Ok((fd, (rd, session)))
+/// Keep both interfaces on the same connection and the same consent dialog.
+/// A missing Clipboard portal must never prevent RemoteDesktop from starting.
+fn run(
+    state: &Mutex<State>,
+    stop: &AtomicBool,
+    clipboard: Option<portal::Client>,
+) -> io::Result<()> {
+    let rd = zbus::block_on(RemoteDesktop::new()).map_err(portal_err)?;
+    let session =
+        Arc::new(zbus::block_on(rd.create_session(Default::default())).map_err(portal_err)?);
+    let opened = zbus::block_on(open_portal(&rd, &session, clipboard, stop));
+    let result = match opened {
+        Ok((stream, _guard)) => pump(state, stop, stream),
+        Err(e) => Err(portal_err(e)),
+    };
+    let _ = zbus::block_on(session.close());
+    result
 }
 
-fn run(state: &Mutex<State>, stop: &AtomicBool) -> io::Result<()> {
-    let (fd, portal) = zbus::block_on(open_portal()).map_err(portal_err)?;
-    let result = pump(state, stop, UnixStream::from(fd));
-    // Tutup sesi portal (upaya terbaik) setelah soket ei dilepas.
-    let _ = zbus::block_on(portal.1.close());
-    drop(portal);
-    result
+async fn open_portal(
+    rd: &RemoteDesktop,
+    session: &Arc<Session<RemoteDesktop>>,
+    clipboard: Option<portal::Client>,
+    stop: &AtomicBool,
+) -> Result<(UnixStream, Option<portal::Guard>), ashpd::Error> {
+    let options = SelectDevicesOptions::default()
+        .set_devices(DeviceType::Keyboard | DeviceType::Pointer)
+        .set_persist_mode(PersistMode::DoNot);
+    rd.select_devices(session, options).await?.response()?;
+    let request = match clipboard {
+        Some(client) => client.request(rd, session.clone()).await,
+        None => None,
+    };
+    let response = rd
+        .start(session, None, Default::default())
+        .await?
+        .response()?;
+    let fd = rd.connect_to_eis(session, Default::default()).await?;
+    let guard = if response.is_clipboard_enabled() && !stop.load(Ordering::Relaxed) {
+        request.and_then(portal::Request::activate)
+    } else {
+        None
+    };
+    Ok((UnixStream::from(fd), guard))
 }
 
 fn pump(state: &Mutex<State>, stop: &AtomicBool, stream: UnixStream) -> io::Result<()> {

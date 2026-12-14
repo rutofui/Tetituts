@@ -13,23 +13,18 @@
 //!   (absolut, direktori). Tidak menyimpan apa pun: UI memanggil `settings_set` sesudahnya.
 
 use crate::app_rt::Rt;
-use crate::cmd_state::{check_abs_path, invalid, to_json, unexpected};
+use crate::ipc::{check_abs_path, invalid, to_json, unexpected};
 use serde_json::{json, Value};
 use std::path::Path;
 use tauri_plugin_dialog::DialogExt;
-use tetituts::engine::api::{
-    codes, Chord, EngineCommand, EngineError, Reply, Settings, SettingsPatch,
-};
+use tetituts::engine::api::{Chord, EngineCommand, EngineError, Reply, Settings, SettingsPatch};
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn settings_get(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
-    let state = rt.state().ok_or_else(|| {
-        EngineError::new(
-            codes::NOT_AVAILABLE,
-            "The engine has not published its state yet.",
-        )
-    })?;
-    to_json(&state.settings)
+    let settings = rt
+        .read_state(|state| state.settings.clone())
+        .ok_or_else(crate::ipc::state_unavailable)?;
+    to_json(&settings)
 }
 
 fn validate_for(
@@ -93,8 +88,8 @@ pub fn settings_set(
         (Some(s), None) => {
             let unchanged_empty = s.receive_dir.as_os_str().is_empty()
                 && rt
-                    .state()
-                    .is_some_and(|st| st.settings.receive_dir.as_os_str().is_empty());
+                    .read_state(|st| st.settings.receive_dir.as_os_str().is_empty())
+                    .unwrap_or(false);
             validate_for(
                 Some(&s.name),
                 Some(s.port),
@@ -165,7 +160,7 @@ pub fn pick_receive_dir<R: tauri::Runtime>(app: tauri::AppHandle<R>) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
 
     fn good() -> Settings {
         let dir = std::env::temp_dir();
@@ -311,7 +306,7 @@ mod tests {
             let patch = serde_json::from_value(value).unwrap();
             assert_eq!(
                 settings_set(h.rt(), None, Some(patch)).unwrap_err().code,
-                codes::INVALID_ARGUMENT
+                tetituts::engine::api::codes::INVALID_ARGUMENT
             );
         }
         assert!(serde_json::from_value::<SettingsPatch>(

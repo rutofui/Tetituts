@@ -601,10 +601,15 @@ impl RouteBook {
         self.peers.remove(&peer);
     }
 
-    pub(crate) fn has_targets(&self, peer: DeviceId) -> bool {
-        self.peers
-            .get(&peer)
-            .is_some_and(|p| !p.entries.is_empty() || p.remembered.is_some())
+    #[cfg(feature = "net")]
+    pub(crate) fn has_targets(&self, peer: DeviceId, ble: bool) -> bool {
+        let usable = |target: &RouteTarget| ble || !matches!(target, RouteTarget::Ble(_));
+        self.peers.get(&peer).is_some_and(|p| {
+            p.entries.iter().any(|entry| usable(&entry.target))
+                || p.remembered
+                    .as_ref()
+                    .is_some_and(|(target, _)| usable(target))
+        })
     }
 
     /// Urutan coba dial: `last_ok` lebih dulu, lalu alamat sesuai prioritas sumber.

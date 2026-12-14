@@ -43,5 +43,6 @@
     "settings_set",
     "pick_receive_dir",
     "transfer_reveal",
+    "transfer_drag",
     "identify_monitors",
 ]

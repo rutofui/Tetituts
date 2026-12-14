@@ -161,6 +161,11 @@ impl Drop for PipeEnd {
 }
 
 impl PipeDriver {
+    /// A drain worker may finish after the OS has accepted a new subscription.
+    pub(crate) fn same_pipe(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared)
+    }
+
     /// Pesan masuk dari radio. `false` bila pipa tertutup atau byte antrean masuk akan melebihi
     /// batas (pemanggil sebaiknya menutup tautan: aliran akan rusak bila pesan dibuang).
     pub(crate) fn deliver(&self, msg: Vec<u8>) -> bool {
@@ -233,12 +238,119 @@ impl PipeDriver {
         let s = self.shared.lock();
         s.closed || s.end_dropped
     }
+
+    // A final send and a dropped PipeEnd can race the preceding empty pop.
+    // Decide whether to stop while holding the same lock as the queue.
+    fn drain_finished(&self) -> bool {
+        let s = self.shared.lock();
+        s.closed || (s.end_dropped && s.outgoing.is_empty())
+    }
+}
+
+/// Penguras untuk backend dengan operasi kirim yang memblokir (BlueZ dan WinRT).
+/// Pesan tetap berada di pipa. Satu notifikasi cukup untuk menguras seluruh antrean.
+pub(crate) fn spawn_drain(
+    drv: PipeDriver,
+    mut send: impl FnMut(Vec<u8>) -> io::Result<()> + Send + 'static,
+    on_exit: impl FnOnce() + Send + 'static,
+) {
+    let (wake, ready) = std::sync::mpsc::sync_channel(1);
+    drv.set_outgoing_notify(Arc::new(move || {
+        let _ = wake.try_send(());
+    }));
+    std::thread::spawn(move || {
+        loop {
+            while let Some(message) = drv.take_outgoing() {
+                if send(message).is_err() {
+                    drv.close();
+                    break;
+                }
+            }
+            // close() melepas pengirim. Drop PipeEnd juga membangunkan pekerja.
+            if drv.drain_finished() || ready.recv().is_err() {
+                break;
+            }
+        }
+        on_exit();
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    #[test]
+    fn drain_sends_existing_and_new_messages_in_order_before_exit() {
+        let (mut end, drv) = pipe(8, 4);
+        let (tx, rx) = channel();
+        let sent = tx.clone();
+        end.try_send(b"first").unwrap();
+        spawn_drain(
+            drv,
+            move |message| {
+                sent.send(Some(message)).unwrap();
+                Ok(())
+            },
+            move || tx.send(None).unwrap(),
+        );
+        let next = || rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(next(), Some(b"first".to_vec()));
+        end.try_send(b"second").unwrap();
+        end.try_send(b"last").unwrap();
+        drop(end);
+        assert_eq!(next(), Some(b"second".to_vec()));
+        assert_eq!(next(), Some(b"last".to_vec()));
+        assert_eq!(next(), None);
+    }
+
+    #[test]
+    fn last_message_after_an_empty_pop_prevents_early_drain_exit() {
+        let (mut end, drv) = pipe(8, 1);
+        assert_eq!(drv.take_outgoing(), None);
+        end.try_send(b"last").unwrap();
+        drop(end);
+        assert!(drv.is_closed());
+        assert!(!drv.drain_finished());
+        assert_eq!(drv.take_outgoing(), Some(b"last".to_vec()));
+        assert!(drv.drain_finished());
+    }
+
+    #[test]
+    fn drain_closes_and_discards_backlog_on_send_failure() {
+        let (mut end, drv) = pipe(8, 4);
+        end.try_send(b"first").unwrap();
+        end.try_send(b"unsent").unwrap();
+        let (tx, rx) = channel();
+        spawn_drain(
+            drv,
+            |message| {
+                assert_eq!(message, b"first");
+                Err(io::ErrorKind::BrokenPipe.into())
+            },
+            move || tx.send(()).unwrap(),
+        );
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            end.try_send(b"later").unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+    }
+
+    #[test]
+    fn closing_an_idle_pipe_releases_the_drain() {
+        let (_end, drv) = pipe(8, 4);
+        let (tx, rx) = channel();
+        spawn_drain(
+            drv.clone(),
+            |_| unreachable!(),
+            move || tx.send(()).unwrap(),
+        );
+        drv.close();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
 
     fn counter() -> (Arc<AtomicUsize>, Wake) {
         let n = Arc::new(AtomicUsize::new(0));

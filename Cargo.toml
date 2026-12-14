@@ -26,7 +26,7 @@ net = [
     "dep:socket2",
 ]
 # Perangkat uji (`tetituts::testkit`): hanya untuk tes, contoh, dan build uji.
-testkit = []
+testkit = ["windows-sys/Win32_Networking_WinSock"]
 # Kait uji. Bawaan mati; build distribusi tidak pernah menyalakannya.
 dev-hooks = ["testkit"]
 

@@ -1,9 +1,10 @@
-import { DEFAULT_PORT, lanDiscovery, localAddressList, PAIR_EXPIRED, parseManual, sortAddresses } from "./connect.js";
-import { element } from "../lib/dom.js";
+import { DEFAULT_PORT, parseManual, sortAddresses } from "../lib/addresses.js";
+import { createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
+import { element, listenerScope, preventRepeatedEnter } from "../lib/dom.js";
 import { deviceCode, deviceLabel } from "../lib/device-label.js";
 import { controlReason, crossing, showControl } from "../lib/control.js";
 import { sessionReceiverLabel, sessionView, sharedPointerEnabled } from "../lib/session.js";
-import { PERMS, allPerms, outgoingPairing, pairingChoices, pairingDecision, pairingSummary } from "../lib/pairing.js";
+import { PAIR_EXPIRED, PERMS, allPerms, outgoingPairing, pairingChoices, pairingDecision, pairingSummary } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
 import { localOs, supportFor } from "../lib/support.js";
 
@@ -51,6 +52,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
+  const subscriptions = listenerScope();
   const discovery = lanDiscovery(ctx);
   const outgoing = outgoingPairing(ctx, root);
   const addresses = localAddressList(doc, ctx.notify, ctx.toast);
@@ -63,10 +65,7 @@ export function mount(root, ctx) {
   let followup = null;
   let adding = false;
   let forgetAsk = null;
-  // sumber|nama -> alamat pilihan pengguna (satu per kandidat). Kandidat bernama sama punya
-  // alamat berbeda, jadi pilihan dipulihkan dari alamat yang masih ada di daftar kandidat itu;
-  // alamat baru dari discovery tidak menghapus pilihan yang masih tersedia.
-  const candAddr = new Map();
+  const addressPicker = createAddressPicker(doc);
   // Tampilkan perubahan lokal sampai engine mengirim nilai yang sama.
   // ponytail: entri bertahan bila engine tak pernah memantulkan nilai persis; hapus juga saat sukses bila itu terjadi.
   const pendingPerms = new Map();
@@ -210,7 +209,7 @@ export function mount(root, ctx) {
     }, { "data-connection": "", "aria-describedby": `dev-status-${p.id}` });
     if (pendingLinks.has(p.id)) button.setAttribute("aria-disabled", "true");
     // A held Enter must not trigger the inverse action after a snapshot.
-    button.addEventListener("keydown", e => { if (e.key === "Enter" && e.repeat) e.preventDefault(); });
+    button.addEventListener("keydown", preventRepeatedEnter);
     return button;
   }
 
@@ -376,27 +375,15 @@ export function mount(root, ctx) {
     row.append(info);
     let endpoint = null;
     const list = c.source === "ble" ? [] : sortAddresses(c.addresses);
-    const key = `${c.source}|${c.name}`;
-    const saved = () => (candAddr.get(key) ?? []).find((a) => list.includes(a));
-    let sel = null;
-    // Saat diklik, nilai <select> baris ini sendiri yang dipakai.
-    const addrOf = () => (sel && list.includes(sel.value) ? sel.value : saved() ?? list[0]);
+    const { select: sel, current: addrOf } = addressPicker(c, list, {
+      "data-action": "address", "aria-label": `Address for ${c.name || "this device"}`,
+    });
     const toEndpoint = (addr) => {
       const parsed = parseManual(addr, state?.me?.port || DEFAULT_PORT);
       return { type: "ip", value: parsed.ok ? parsed.canonical : addr };
     };
     if (c.source === "ble") { if (c.ble_id) endpoint = { type: "ble", value: c.ble_id }; }
     else if (list.length) endpoint = toEndpoint(addrOf());
-    // Lebih dari satu alamat: pengguna bisa mencoba alamat lain bila yang pertama gagal.
-    if (list.length > 1) {
-      sel = el("select", { "data-action": "address", "aria-label": `Address for ${c.name || "this device"}` });
-      for (const a of list) sel.append(el("option", { value: a }, a));
-      // Pulihkan dari pilihan tersimpan, bukan dari nilai bawaan <select> (opsi pertama).
-      sel.value = saved() ?? list[0];
-      sel.addEventListener("change", () => {
-        candAddr.set(key, [...(candAddr.get(key) ?? []).filter((a) => !list.includes(a)), sel.value]);
-      });
-    }
     const b = btn("pair", c.paired_hint ? "Pair again" : "Pair", () => {
       const ep = c.source === "ble" ? endpoint : list.length ? toEndpoint(addrOf()) : null;
       if (!ep || !attached(b) || outgoing.pending()) return;
@@ -636,7 +623,7 @@ export function mount(root, ctx) {
       }
     }
   }
-  doc.addEventListener("keydown", onKey);
+  subscriptions.on(doc, "keydown", onKey);
   function onPairing(ev) {
     if (dead || !ev) return;
     if (ev.type === "pairing_prompt") {
@@ -938,8 +925,8 @@ export function mount(root, ctx) {
     if (!(focusedBefore && attached(focusedBefore))) restoreFocus(fk);
   }
 
-  const stopListen = ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing);
-  discovery.addEventListener("change", render);
+  subscriptions.add(ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing));
+  subscriptions.on(discovery, "change", render);
   state = ctx.state?.get?.() ?? null;
   render();
 
@@ -951,11 +938,10 @@ export function mount(root, ctx) {
     showClipboardPermission: (id, direction) => showDevice(id, direction === "write" ? "clip_write" : "clip_read"),
     update(s) { if (dead) return; state = s ?? null; render(); },
     unmount() {
+      if (dead) return;
       dead = true;
-      discovery.removeEventListener("change", render);
+      subscriptions.clear();
       outgoing.stop();
-      stopListen();
-      doc.removeEventListener("keydown", onKey);
       stopTimer();
       closeDialog();
       pendingPerms.clear();

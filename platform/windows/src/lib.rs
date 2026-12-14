@@ -3,10 +3,10 @@
 //! juga murni. `clipboard`, `permissions`, `power`, `session` digerbangi `cfg(any(windows, test))`:
 //! bagian murninya (logika) dites di host, bagian FFI-nya `cfg(windows)` di dalam berkas. `capture`,
 //! `cursor`, `drag`, `inject`, `monitors` hanya dikompilasi di Windows. Semua modul dideklarasikan di
-//! sini (WS-70 tidak menambah modul); `drag` tetap kerangka (Q-9 (b)).
+//! sini. `drag` menyerahkan berkas yang sudah diterima ke Windows Shell.
 //!
 //! `adapters(opts)`: tiap komponen mencoba konstruktor nyata; bila `Err`, dipakai komponen nol dari
-//! `mod zero` (kemampuan kosong). Di bukan-Windows semuanya komponen nol. Di Windows `adapters`
+//! `Adapters::unavailable` (kemampuan kosong). Di bukan-Windows semuanya komponen nol. Di Windows `adapters`
 //! juga memulihkan kursor sistem (sisa proses yang mati saat `Suppress`) dan memasang kait panik
 //! yang memulihkannya.
 
@@ -158,168 +158,37 @@ pub fn adapters(opts: &AdapterOpts) -> io::Result<Adapters> {
             monitors: Vec::new(),
         }),
     };
-    Ok(Adapters {
-        sink,
-        source: match capture::Source::new() {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(zero::NullSource),
-        },
-        monitors: match monitors::Provider::new() {
-            Ok(p) => Box::new(p),
-            Err(_) => Box::new(zero::NullMonitors),
-        },
-        clipboard: match clipboard::System::new(opts) {
-            Ok(c) => Box::new(c),
-            Err(_) => Box::new(zero::NullClipboard),
-        },
-        session: match session::Watch::new() {
-            Ok(w) => Box::new(w),
-            Err(_) => Box::new(zero::NullSession),
-        },
-        permissions: match permissions::Os::new() {
-            Ok(o) => Box::new(o),
-            Err(_) => Box::new(zero::NullPermissions),
-        },
-        power: match power::Guard::new(opts) {
-            Ok(g) => Box::new(g),
-            Err(_) => Box::new(zero::NullPower),
-        },
-        ble: None,
-    })
+    let mut set = fallback();
+    set.sink = sink;
+    if let Ok(source) = capture::Source::new() {
+        set.source = Box::new(source);
+    }
+    if let Ok(monitors) = monitors::Provider::new() {
+        set.monitors = Box::new(monitors);
+    }
+    if let Ok(clipboard) = clipboard::System::new(opts) {
+        set.clipboard = Box::new(clipboard);
+    }
+    if let Ok(session) = session::Watch::new() {
+        set.session = Box::new(session);
+    }
+    if let Ok(permissions) = permissions::Os::new() {
+        set.permissions = Box::new(permissions);
+    }
+    if let Ok(power) = power::Guard::new(opts) {
+        set.power = Box::new(power);
+    }
+    Ok(set)
 }
 
 /// Bukan-Windows (host pengembangan): semua komponen nol.
 #[cfg(not(windows))]
 pub fn adapters(_opts: &AdapterOpts) -> io::Result<Adapters> {
-    Ok(zero::all())
+    Ok(fallback())
 }
 
-/// Komponen nol: kemampuan kosong, tanpa efek. Dipakai `adapters()` sebagai cadangan dan dites.
-mod zero {
-    use std::io;
-    use std::path::PathBuf;
-    use std::sync::mpsc::{Sender, SyncSender};
-    use tetituts::lease::Input;
-    use tetituts::ports::*;
-    use tetituts::proto::MonitorInfo;
-
-    fn unsupported(what: &str) -> io::Error {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!("{what}: unavailable (null component)"),
-        )
-    }
-
-    #[derive(Default)]
-    pub struct NullSink {
-        unsupported: u64,
-    }
-
-    impl InputSink for NullSink {
-        fn caps(&self) -> SinkCaps {
-            SinkCaps::default()
-        }
-        fn set_monitors(&mut self, _monitors: &[MonitorInfo]) {}
-        fn dispatch(&mut self, _input: Input) -> io::Result<()> {
-            self.unsupported += 1;
-            Ok(())
-        }
-        fn unsupported_count(&self) -> u64 {
-            self.unsupported
-        }
-        fn cleanup_pending(&self) -> bool {
-            false
-        }
-        fn finish_cleanup(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    pub struct NullSource;
-
-    impl InputSource for NullSource {
-        fn caps(&self) -> SourceCaps {
-            SourceCaps::default()
-        }
-        fn start(&mut self, _events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
-            Err(unsupported("capture"))
-        }
-    }
-
-    pub struct NullMonitors;
-
-    impl MonitorProvider for NullMonitors {
-        fn monitors(&self) -> io::Result<Vec<MonitorInfo>> {
-            Ok(Vec::new())
-        }
-        fn watch(&self, _changed: Sender<()>) {}
-    }
-
-    pub struct NullClipboard;
-
-    impl ClipboardBackend for NullClipboard {
-        fn caps(&self) -> ClipCaps {
-            ClipCaps::default()
-        }
-        fn change_token(&self) -> u64 {
-            0
-        }
-        fn peek(&self) -> io::Result<ClipMeta> {
-            Err(unsupported("clipboard"))
-        }
-        fn read(&self) -> io::Result<ClipRead> {
-            Err(unsupported("clipboard"))
-        }
-        fn write_text(&mut self, _text: &str, _expect: u64) -> Result<u64, ClipWriteError> {
-            Err(ClipWriteError::Io(unsupported("clipboard")))
-        }
-        fn write_files(&mut self, _paths: &[PathBuf], _expect: u64) -> Result<u64, ClipWriteError> {
-            Err(ClipWriteError::Io(unsupported("clipboard")))
-        }
-        fn clear_if_token(&mut self, _token: u64) -> io::Result<bool> {
-            Err(unsupported("clipboard"))
-        }
-    }
-
-    pub struct NullSession;
-
-    impl SessionWatch for NullSession {
-        fn watch(&self, _events: Sender<SessionEvent>) {}
-    }
-
-    pub struct NullPermissions;
-
-    impl OsPermissions for NullPermissions {
-        fn status(&self) -> PermStatus {
-            PermStatus::uniform(PermState::NotApplicable)
-        }
-        fn request(&self, _which: PermKind) -> io::Result<()> {
-            Err(unsupported("permissions"))
-        }
-    }
-
-    pub struct NullPower;
-
-    impl PowerHint for NullPower {
-        fn hold_active(&self, _reason: &str) -> Box<dyn Send> {
-            Box::new(())
-        }
-    }
-
-    /// Semua komponen nol (host bukan-Windows dan tes).
-    #[cfg_attr(windows, allow(dead_code))]
-    pub fn all() -> Adapters {
-        Adapters {
-            sink: Box::new(NullSink::default()),
-            source: Box::new(NullSource),
-            monitors: Box::new(NullMonitors),
-            clipboard: Box::new(NullClipboard),
-            session: Box::new(NullSession),
-            permissions: Box::new(NullPermissions),
-            power: Box::new(NullPower),
-            ble: None,
-        }
-    }
+fn fallback() -> Adapters {
+    Adapters::unavailable("unavailable (null component)")
 }
 
 #[cfg(test)]
@@ -336,7 +205,7 @@ mod tests {
 
     #[test]
     fn zero_components_report_empty_capabilities() {
-        let mut a = zero::all();
+        let mut a = fallback();
         assert_eq!(a.sink.caps(), SinkCaps::default());
         assert!(a.sink.dispatch(Input::Down(Control::Key(4))).is_ok());
         assert!(a.sink.dispatch(Input::Scroll { dx: 1, dy: 1 }).is_ok());

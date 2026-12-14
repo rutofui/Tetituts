@@ -60,8 +60,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tetituts::lease::{Control as Ctl, Input};
 use tetituts::ports::{
-    Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, Captured, Chord, ChordAction,
-    ChordMods, ForceReason, InputSource, SourceCaps, StopReason,
+    Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, CaptureSettings, Captured, Chord,
+    ChordAction, ChordMods, ForceReason, InputSource, SourceCaps, StopReason,
 };
 
 type Ref = *mut c_void;
@@ -130,46 +130,6 @@ pub fn accessibility_trusted() -> bool {
 /// Secure Event Input sedang aktif (mis. kolom kata sandi): tap tidak melihat tuts.
 pub fn secure_input_enabled() -> bool {
     unsafe { IsSecureEventInputEnabled() != 0 }
-}
-
-// ------------------------------------------------------------ keadaan chord/watchdog (murni)
-
-/// Chord darurat dan watchdog yang dibaca callback; reset tiap `start` (Control baru).
-#[derive(Debug)]
-struct ChordState {
-    chord: Chord,
-    watchdog: Option<Duration>,
-}
-
-impl ChordState {
-    fn new() -> Self {
-        ChordState {
-            chord: Chord::default(),
-            watchdog: None,
-        }
-    }
-
-    fn set_chord(&mut self, chord: &Chord) -> io::Result<()> {
-        if !chord.is_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The shortcut requires a recognized key and a modifier",
-            ));
-        }
-        self.chord = chord.clone();
-        Ok(())
-    }
-
-    fn set_watchdog(&mut self, max: Option<Duration>) -> io::Result<()> {
-        if max == Some(Duration::ZERO) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "The watchdog timeout must be greater than zero (use None to disable it)",
-            ));
-        }
-        self.watchdog = max;
-        Ok(())
-    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -619,7 +579,7 @@ impl Decoder {
 // ------------------------------------------------------------ tap
 
 struct Shared {
-    state: Mutex<ChordState>,
+    state: Mutex<CaptureSettings>,
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
     suppress_since: Mutex<Option<Instant>>,
     cancel: AtomicBool,
@@ -632,7 +592,7 @@ struct Shared {
 impl Shared {
     fn new() -> Arc<Shared> {
         Arc::new(Shared {
-            state: Mutex::new(ChordState::new()),
+            state: Mutex::new(CaptureSettings::default()),
             suppress_since: Mutex::new(None),
             cancel: AtomicBool::new(false),
             hide_cursor: AtomicBool::new(false),
@@ -911,7 +871,7 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     cb.owners.pass_unmapped = cb.shared.hide_cursor.load(Ordering::Acquire);
     let remote = cb
         .owners
-        .route(&raw, &mut cb.decoder, &chord.chord, suppress, |o| {
+        .route(&raw, &mut cb.decoder, chord.chord(), suppress, |o| {
             if pending_before {
                 return;
             }
@@ -1320,7 +1280,7 @@ impl Engine {
                 }
             }
             self.cb().pump.flush(Instant::now());
-            let watchdog = lock(&self.shared.state).watchdog;
+            let watchdog = lock(&self.shared.state).watchdog();
             let suppressing = self.machine.mode() == CaptureMode::Suppress;
             let secure = suppressing && secure_input_enabled();
             let stalled = self.cb().pump.stalled_for(now);
@@ -1633,11 +1593,21 @@ impl CaptureControl for Control {
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {
-        lock(&self.shared.state).set_chord(chord)
+        lock(&self.shared.state).set_chord(chord).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                "The shortcut requires a recognized key and a modifier",
+            )
+        })
     }
 
     fn set_watchdog(&self, max: Option<Duration>) -> io::Result<()> {
-        lock(&self.shared.state).set_watchdog(max)
+        lock(&self.shared.state).set_watchdog(max).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                "The watchdog timeout must be greater than zero (use None to disable it)",
+            )
+        })
     }
 
     fn stop(self: Box<Self>) {
@@ -2262,7 +2232,7 @@ mod input_tests {
                 ctl.set_chord(bad).unwrap_err().kind(),
                 ErrorKind::InvalidInput
             );
-            assert_eq!(lock(&ctl.shared.state).chord, valid);
+            assert_eq!(lock(&ctl.shared.state).chord(), &valid);
         }
     }
 
@@ -2273,7 +2243,7 @@ mod input_tests {
             ctl.set_watchdog(Some(Duration::ZERO)).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
-        assert_eq!(lock(&ctl.shared.state).watchdog, None);
+        assert_eq!(lock(&ctl.shared.state).watchdog(), None);
         ctl.set_watchdog(Some(Duration::from_secs(5))).unwrap();
         ctl.set_chord(&Chord {
             key: "KeyQ".into(),
@@ -2281,15 +2251,15 @@ mod input_tests {
         })
         .unwrap();
         assert_eq!(
-            lock(&ctl.shared.state).watchdog,
+            lock(&ctl.shared.state).watchdog(),
             Some(Duration::from_secs(5))
         );
         ctl.set_watchdog(None).unwrap();
-        assert_eq!(lock(&ctl.shared.state).watchdog, None);
+        assert_eq!(lock(&ctl.shared.state).watchdog(), None);
         // Control baru (start ulang) kembali ke bawaan.
         let fresh = Control::detached();
-        assert_eq!(lock(&fresh.shared.state).chord, Chord::default());
-        assert_eq!(lock(&fresh.shared.state).watchdog, None);
+        assert_eq!(lock(&fresh.shared.state).chord(), &Chord::default());
+        assert_eq!(lock(&fresh.shared.state).watchdog(), None);
     }
 
     #[test]

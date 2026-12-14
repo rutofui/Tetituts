@@ -11,78 +11,34 @@
 //! - `hook_stalled`: deteksi hook dicopot sistem (kecocokan-port.md, T-7).
 
 use crate::monitor_layout::{self, PhysicalMonitor};
-use std::io;
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tetituts::lease::{Control, Input};
 use tetituts::ports::{
-    CaptureMode, CaptureQueue as Pump, Captured, Chord, ChordAction, ChordMods, ForceReason,
+    CaptureMode, CaptureQueue as Pump, CaptureSettings, Captured, ChordAction, ChordMods,
+    ForceReason,
 };
 use tetituts::proto::MonitorInfo;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChordState {
-    chord: Chord,
-    watchdog: Option<Duration>,
+    pub(crate) settings: CaptureSettings,
     pub(crate) suppress_since: Option<Instant>,
     /// Mode pointer bersama (`CaptureControl::set_hide_cursor`). Mati: perilaku klasik persis.
     pub(crate) shared: bool,
 }
 
-impl Default for ChordState {
-    /// Keadaan awal tiap `start`: `Chord::default()`, watchdog mati, mode pointer bersama mati.
-    fn default() -> Self {
-        Self {
-            chord: Chord::default(),
-            watchdog: None,
-            suppress_since: None,
-            shared: false,
-        }
-    }
-}
-
 impl ChordState {
-    /// Chord tak sah → `InvalidInput` dan chord lama TETAP.
-    pub(crate) fn set_chord(&mut self, chord: &Chord) -> io::Result<()> {
-        if !chord.is_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Input capture: the shortcut requires a recognized key and a modifier",
-            ));
-        }
-        self.chord = chord.clone();
-        Ok(())
-    }
-
-    /// `Some(Duration::ZERO)` → `InvalidInput` dan nilai lama TETAP.
-    pub(crate) fn set_watchdog(&mut self, max: Option<Duration>) -> io::Result<()> {
-        if max == Some(Duration::ZERO) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Input capture: the watchdog timeout must be greater than zero",
-            ));
-        }
-        self.watchdog = max;
-        Ok(())
-    }
-
-    pub(crate) fn chord(&self) -> &Chord {
-        &self.chord
-    }
-
-    pub(crate) fn watchdog(&self) -> Option<Duration> {
-        self.watchdog
-    }
-
     /// `Down` tuts non-modifier dengan modifier tertahan `held` cocok dengan chord?
     pub(crate) fn matches(&self, held: ChordMods, usage: u16) -> bool {
-        self.chord.matches(held, usage)
+        self.settings.chord().matches(held, usage)
     }
 
     /// Periode `Suppress` yang mulai pada `since` melampaui watchdog pada `now`?
     pub(crate) fn watchdog_expired(&self, since: Instant, now: Instant) -> bool {
-        self.watchdog
+        self.settings
+            .watchdog()
             .is_some_and(|max| now.saturating_duration_since(since) >= max)
     }
 }
@@ -761,6 +717,8 @@ impl Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io;
+    use tetituts::ports::Chord;
 
     fn bad_chords() -> [Chord; 2] {
         [
@@ -781,8 +739,8 @@ mod tests {
     #[test]
     fn starts_with_default_chord_and_no_watchdog() {
         let s = ChordState::default();
-        assert_eq!(s.chord(), &Chord::default());
-        assert_eq!(s.watchdog(), None);
+        assert_eq!(s.settings.chord(), &Chord::default());
+        assert_eq!(s.settings.watchdog(), None);
     }
 
     #[test]
@@ -795,40 +753,45 @@ mod tests {
             meta: true,
             key: "KeyQ".into(),
         };
-        s.set_chord(&good).unwrap();
+        s.settings.set_chord(&good).unwrap();
         for bad in bad_chords() {
-            let err = s.set_chord(&bad).unwrap_err();
+            let err = s.settings.set_chord(&bad).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-            assert_eq!(s.chord(), &good);
+            assert_eq!(s.settings.chord(), &good);
         }
     }
 
     #[test]
     fn zero_watchdog_is_rejected_and_old_one_stays() {
         let mut s = ChordState::default();
-        s.set_watchdog(Some(Duration::from_secs(5))).unwrap();
-        let err = s.set_watchdog(Some(Duration::ZERO)).unwrap_err();
+        s.settings
+            .set_watchdog(Some(Duration::from_secs(5)))
+            .unwrap();
+        let err = s.settings.set_watchdog(Some(Duration::ZERO)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-        assert_eq!(s.watchdog(), Some(Duration::from_secs(5)));
-        s.set_watchdog(None).unwrap();
-        assert_eq!(s.watchdog(), None);
+        assert_eq!(s.settings.watchdog(), Some(Duration::from_secs(5)));
+        s.settings.set_watchdog(None).unwrap();
+        assert_eq!(s.settings.watchdog(), None);
     }
 
     #[test]
     fn restart_returns_to_defaults() {
         let mut s = ChordState::default();
-        s.set_chord(&Chord {
-            key: "KeyQ".into(),
-            ..Chord::default()
-        })
-        .unwrap();
-        s.set_watchdog(Some(Duration::from_secs(1))).unwrap();
+        s.settings
+            .set_chord(&Chord {
+                key: "KeyQ".into(),
+                ..Chord::default()
+            })
+            .unwrap();
+        s.settings
+            .set_watchdog(Some(Duration::from_secs(1)))
+            .unwrap();
         // `start` membuat Control (dan ChordState) baru
         assert_eq!(ChordState::default(), ChordState::default());
         assert_ne!(s, ChordState::default());
         s = ChordState::default();
-        assert_eq!(s.chord(), &Chord::default());
-        assert_eq!(s.watchdog(), None);
+        assert_eq!(s.settings.chord(), &Chord::default());
+        assert_eq!(s.settings.watchdog(), None);
     }
 
     #[test]
@@ -856,14 +819,15 @@ mod tests {
             0x29
         ));
         assert!(!s.matches(exact, 0x2a));
-        s.set_chord(&Chord {
-            ctrl: false,
-            alt: false,
-            shift: false,
-            meta: true,
-            key: "KeyL".into(),
-        })
-        .unwrap();
+        s.settings
+            .set_chord(&Chord {
+                ctrl: false,
+                alt: false,
+                shift: false,
+                meta: true,
+                key: "KeyL".into(),
+            })
+            .unwrap();
         let win = ChordMods {
             meta: true,
             ..ChordMods::default()
@@ -877,7 +841,9 @@ mod tests {
         let t0 = Instant::now();
         let mut s = ChordState::default();
         assert!(!s.watchdog_expired(t0, t0 + Duration::from_secs(3600)));
-        s.set_watchdog(Some(Duration::from_secs(2))).unwrap();
+        s.settings
+            .set_watchdog(Some(Duration::from_secs(2)))
+            .unwrap();
         assert!(!s.watchdog_expired(t0, t0 + Duration::from_millis(1999)));
         assert!(s.watchdog_expired(t0, t0 + Duration::from_secs(2)));
         // jam mundur tidak memicu
@@ -1457,6 +1423,7 @@ mod tests {
         // chord kustom Win+L, modifier sisi kanan juga dihitung
         st.lock()
             .unwrap()
+            .settings
             .set_chord(&Chord {
                 ctrl: false,
                 alt: false,
@@ -1490,6 +1457,7 @@ mod tests {
         assert_eq!(c.tick(t + Duration::from_secs(3600)), None);
         st.lock()
             .unwrap()
+            .settings
             .set_watchdog(Some(Duration::from_secs(2)))
             .unwrap();
         assert_eq!(c.tick(t + Duration::from_millis(1999)), None);

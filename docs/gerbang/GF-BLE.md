@@ -11,7 +11,7 @@ The source criteria are the Bluetooth-only row in `BUILDING_PLAN.md` section 2 a
 ## Devices and prerequisites
 
 - Use at least two devices with Bluetooth LE adapters. Record OS and version, adapter model, and supported radio roles (central, peripheral, or both). This gate can cover `<os>/*/*/ble` only for participating operating systems. Each OS requires a working BLE adapter implementation in `platform/ble` under matrix rule 3b.
-- Use a desktop build with the Cargo feature `ble`, which is off by default. Enable `experimental.ble` in `settings.json` on both devices. See WS-74 and the rollout plan. Both are required for the Bluetooth option to appear and for the checks to run.
+- Standard desktop builds include the `ble` Cargo feature. Both computers start with Bluetooth off on a new profile. A reduced build with `--no-default-features` requires `--features ble` for these checks.
 - Grant Bluetooth permission to the app (H-2). On macOS, this is the `local.tetituts.desktop` bundle. On Windows and Linux, follow and record the OS permission or BlueZ requirements.
 - For GF-BLE.2–.6, have a way to disable every IP route on both sides. Turn off Wi-Fi, Ethernet, and Tailscale, or use airplane mode with Bluetooth still active. Have one IP route you can restore for GF-BLE.7.
 - Record distance, radio interference, and the physical Bluetooth mouse used for GF-BLE.8. Start with the devices less than 1 m apart. Record changes to distance and obstructions.
@@ -20,9 +20,9 @@ The source criteria are the Bluetooth-only row in `BUILDING_PLAN.md` section 2 a
 
 ## Step 0. Build and launch
 
-1. Build the desktop application on each participating device with `cargo build --locked --manifest-path desktop/Cargo.toml --features ble`. Follow Step 0 in [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), or [GF-WL](GF-WL.md) for OS-specific details, using `--features ble`.
-2. Launch Tetituts, enable `experimental.ble`, and grant Bluetooth permission (H-2). The Bluetooth option should appear in Connections and be labeled Experimental (WS-74 subtask 6).
-3. Confirm the native adapter is selected. With `ble` enabled, `runtime.rs` fills `Adapters.ble` from `platform/ble` under WS-74. WS-40 also tracks adapter verification, and the plan defines no adapter diagnostic flag. Record the app's adapter and permission status, `AppState.support` labels, and reported radio roles. If you cannot establish adapter selection, for example because only a simulated link is available, record “not verified” and leave the gate pending.
+1. Build with `cargo build --locked --manifest-path desktop/Cargo.toml`. Follow the OS steps in [GF-MAC2](GF-MAC2.md), [GF-WIN](GF-WIN.md), [GF-X11](GF-X11.md), or [GF-WL](GF-WL.md).
+2. On both computers, enable **Settings → General → Experimental features → Bluetooth**, save, and grant access when the OS prompts. Enable incoming connections on the computer acting as a peripheral. In **Settings → Network → Bluetooth**, check incoming availability independently of **Find devices**. Scan from the central. If a device supports only one role, reverse the discovery direction and record that restriction. Either device can subsequently control the other with permission.
+3. Record the adapter, permission status, `AppState.support` labels, `backends.radio.scan` and `backends.radio.advertising`. Check that denying permission, switching off a radio and retrying report the correct role. Confirm that leaving the panel stops scanning while incoming connections remain available. Save Bluetooth off and back on without restarting. A disabled radio must stop scans and advertising, release any active BLE session and leave IP connections usable. A simulated link alone leaves the physical gate pending.
 
 ## Test steps
 

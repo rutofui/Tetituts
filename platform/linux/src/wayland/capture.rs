@@ -10,7 +10,7 @@
 //!
 //! Perilaku (kecocokan-port kolom wl):
 //! - `caps()` = `{pointer_observe: false, barriers: true}` HANYA bila antarmuka portal InputCapture
-//!   ada dan mengiklankan Keyboard+Pointer (probe di utas latar sejak `new`, tunggu ≤1 s per panggilan;
+//!   ada dan mengiklankan Keyboard+Pointer (probe di utas latar sejak `new`, `caps` tidak menunggu;
 //!   hanya jawaban probe yang di-cache, tenggat habis tidak, agar portal yang lambat bangun saat
 //!   startup dingin masih terdeteksi pada panggilan berikutnya; KT-8 I1); selain itu
 //!   `{false,false}` dan `start` -> `Unsupported`.
@@ -59,64 +59,14 @@ mod os {
     }
 }
 
-/// Tenggat probe antarmuka portal untuk `caps()`.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Only the capture start worker may wait for D-Bus activation.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn unsupported(what: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         format!("wayland::capture: {what} is unsupported by this backend"),
     )
-}
-
-/// Status chord dan watchdog (murni; dapat dites di host). Pencocokan chord memakai
-/// `Chord::matches(held, usage)` inti, tanpa tabel nama tuts sendiri.
-#[derive(Debug)]
-pub(crate) struct ControlState {
-    chord: Chord,
-    watchdog: Option<Duration>,
-}
-
-impl ControlState {
-    /// Keadaan awal tiap `start`: chord bawaan, watchdog `None`.
-    pub(crate) fn new() -> Self {
-        Self {
-            chord: Chord::default(),
-            watchdog: None,
-        }
-    }
-
-    /// Chord tak sah -> `InvalidInput` dan chord lama TETAP.
-    pub(crate) fn set_chord(&mut self, chord: &Chord) -> io::Result<()> {
-        if !chord.is_valid() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Input capture: the shortcut requires a recognized key and a modifier",
-            ));
-        }
-        self.chord = chord.clone();
-        Ok(())
-    }
-
-    /// `Some(0)` -> `InvalidInput`; `None` mematikan watchdog.
-    pub(crate) fn set_watchdog(&mut self, max: Option<Duration>) -> io::Result<()> {
-        if max == Some(Duration::ZERO) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Input capture: the watchdog timeout must be greater than zero",
-            ));
-        }
-        self.watchdog = max;
-        Ok(())
-    }
-
-    pub(crate) fn chord(&self) -> &Chord {
-        &self.chord
-    }
-
-    pub(crate) fn watchdog(&self) -> Option<Duration> {
-        self.watchdog
-    }
 }
 
 /// Sumber capture: probe portal di `new`, sesi dibuat saat `start`.
@@ -136,13 +86,13 @@ impl Source {
 
     /// Hanya jawaban probe yang di-cache; tenggat habis -> `false` sekarang, probe tetap ditunggu
     /// pada panggilan berikutnya (xdg-desktop-portal diaktifkan D-Bus dan bisa >1 s saat dingin).
-    fn portal_ready(&self) -> bool {
+    fn portal_ready(&self, timeout: Duration) -> bool {
         use std::sync::mpsc::RecvTimeoutError;
         if let Some(&v) = self.caps.get() {
             return v;
         }
         let mut probe = self.probe.lock().unwrap_or_else(|e| e.into_inner());
-        let v = match probe.as_ref().map(|rx| rx.recv_timeout(PROBE_TIMEOUT)) {
+        let v = match probe.as_ref().map(|rx| rx.recv_timeout(timeout)) {
             Some(Err(RecvTimeoutError::Timeout)) => return false,
             Some(Ok(v)) => v,
             // Utas probe mati tanpa jawaban, atau sudah dijawab pemanggil lain (cache terisi).
@@ -160,12 +110,12 @@ impl InputSource for Source {
     fn caps(&self) -> SourceCaps {
         SourceCaps {
             pointer_observe: false,
-            barriers: self.portal_ready(),
+            barriers: self.portal_ready(Duration::ZERO),
         }
     }
 
     fn start(&mut self, events: SyncSender<Captured>) -> io::Result<Box<dyn CaptureControl>> {
-        if !self.portal_ready() {
+        if !self.portal_ready(PROBE_TIMEOUT) {
             return Err(unsupported("start (InputCapture portal unavailable)"));
         }
         let (core, link) = os::start(events)?;

@@ -69,6 +69,14 @@ impl Rt {
         self.engine.call(cmd)
     }
 
+    /// Kirim perintah yang hasilnya `()` (`Reply::Done`).
+    pub(crate) fn done(&self, cmd: EngineCommand) -> Result<(), EngineError> {
+        match self.call(cmd)? {
+            Reply::Done => Ok(()),
+            _ => Err(crate::ipc::unexpected()),
+        }
+    }
+
     /// Pancarkan `tetituts://notice` berbentuk `EngineEvent::Notice`.
     pub fn notice(&self, code: &'static str, message: impl Into<String>) {
         let event = EngineEvent::Notice {
@@ -93,19 +101,29 @@ impl Rt {
         }
     }
 
-    pub fn state(&self) -> Option<AppState> {
+    /// Only copy the fields needed for small queries. Do not perform I/O or
+    /// re-enter the runtime from the callback while the snapshot is locked.
+    pub(crate) fn read_state<T>(&self, read: impl FnOnce(&AppState) -> T) -> Option<T> {
+        let state = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
+        state.as_ref().map(read)
+    }
+
+    pub(crate) fn has_state(&self) -> bool {
         self.last_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .is_some()
+    }
+
+    pub fn state(&self) -> Option<AppState> {
+        self.read_state(Clone::clone)
     }
 
     /// Simpan snapshot dan pancarkan `tetituts://state`. Emit terjadi di bawah kunci
     /// agar urutan event sama dengan urutan snapshot tersimpan.
     pub fn publish_state(&self, mut state: AppState) {
-        // Sisa waktu menjawab dihitung saat dipancarkan, bukan saat snapshot dibangun.
-        state.refresh_answer_times(std::time::Instant::now());
-        let payload = serde_json::to_value(&state).unwrap_or(Value::Null);
+        crate::cmd_drag::mark_results(&mut state);
+        let payload = crate::ipc::state_json(&mut state).unwrap_or(Value::Null);
         let mut g = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(state);
         (self.emit)(EV_STATE, payload);
@@ -117,9 +135,7 @@ impl Rt {
         let mut g = self.last_state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(state) = g.as_mut() {
             if f(state) {
-                // Snapshot tersimpan bisa sudah lama: sisa waktu menjawab dihitung ulang.
-                state.refresh_answer_times(std::time::Instant::now());
-                let payload = serde_json::to_value(&*state).unwrap_or(Value::Null);
+                let payload = crate::ipc::state_json(state).unwrap_or(Value::Null);
                 (self.emit)(EV_STATE, payload);
             }
         }

@@ -70,6 +70,11 @@ impl Engine {
         let layout = self.layout_view(&self.core.layout);
         let pairing: PairingView = self.core.pairing.view(now, unix);
         let mut st = AppState::new(me, self.core.os_status, self.core.settings.clone());
+        st.backends = self.core.cfg.desktop.map(|desktop| api::BackendView {
+            desktop,
+            radio: self.core.net.ble_view(),
+            caps: self.local_caps(),
+        });
         st.settings_rev = self.settings_rev();
         st.peers = peers;
         st.roster = self.core.roster.clone();
@@ -102,5 +107,72 @@ impl Engine {
         let st = self.build_state();
         let _ = self.core.out.send(EngineEvent::State(st));
         self.core.snapshot.emitted(now);
+    }
+}
+
+// ------------------------------------------------------------------ snapshot <= 10 Hz
+
+/// Selang minimum antar `EngineEvent::State` (<= 10 Hz).
+pub(crate) const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Penahan laju snapshot: tandai kotor di tiap perubahan, terbitkan paling cepat
+/// tiap [`SNAPSHOT_INTERVAL`]. Murni.
+#[derive(Debug, Default)]
+pub(crate) struct SnapshotGate {
+    dirty: bool,
+    last: Option<Instant>,
+}
+
+impl SnapshotGate {
+    pub fn mark(&mut self) {
+        self.dirty = true;
+    }
+
+    /// `true` bila kotor dan (belum pernah terbit atau sudah >= interval).
+    pub fn due(&self, now: Instant) -> bool {
+        self.dirty && self.last.is_none_or(|t| now >= t + SNAPSHOT_INTERVAL)
+    }
+
+    /// Catat penerbitan.
+    pub fn emitted(&mut self, now: Instant) {
+        self.dirty = false;
+        self.last = Some(now);
+    }
+
+    /// Kapan aktor harus bangun untuk menerbitkan (`None` bila tidak kotor).
+    pub fn next_deadline(&self, now: Instant) -> Option<Instant> {
+        if !self.dirty {
+            return None;
+        }
+        Some(self.last.map_or(now, |t| (t + SNAPSHOT_INTERVAL).max(now)))
+    }
+}
+
+/// Tampilan IPC dari fokus router (+ parameter Broadcast bila ada).
+pub(crate) fn focus_state(view: &FocusView, bc: Option<&BroadcastInfo>) -> FocusState {
+    // Surface Stop even while the router is retiring a previous remote lease.
+    // Only confirmed grants count as recipients.
+    let members: &[DeviceId] = match view {
+        FocusView::Local | FocusView::Peer(_) if bc.is_some() => &[],
+        FocusView::Local => return FocusState::local(),
+        FocusView::Peer(p) => return FocusState::remote(*p),
+        FocusView::Broadcast { members } => members,
+    };
+    FocusState {
+        mode: FocusMode::Broadcast,
+        peer: None,
+        members: Some(
+            members
+                .iter()
+                .map(|m| api::BroadcastMember {
+                    peer: *m,
+                    monitor: bc
+                        .and_then(|b| b.members.iter().find(|(p, _)| p == m))
+                        .map_or(0, |(_, mon)| *mon),
+                })
+                .collect(),
+        ),
+        broadcast_mode: bc.map(|b| b.mode.into()),
+        evicted: bc.map(|b| b.evicted.clone()).unwrap_or_default(),
     }
 }

@@ -1309,6 +1309,62 @@ fn files_flow_peer_to_peer_and_to_hub() {
 }
 
 #[test]
+fn a_delayed_file_offer_uses_the_original_job_deadline() {
+    for (elapsed, accepted) in [
+        (FILE_IDLE - Duration::from_millis(1), true),
+        (FILE_IDLE, false),
+    ] {
+        let (mut sim, hub, peers) = file_star(1);
+        let dst = peers[0];
+        sim.hold_files = true;
+        focus_on(&mut sim, hub, dst);
+        sim.copy_files(hub, vec!["/tmp/ws14-expiry".into()]);
+        assert!(sim
+            .events
+            .iter()
+            .any(|event| matches!(event, Event::NeedFiles { .. })));
+
+        sim.advance(elapsed);
+        sim.run();
+        assert_eq!(offers_to(&sim, dst).len(), usize::from(accepted));
+        assert_eq!(sim.nodes[hub].cancelled.len(), usize::from(!accepted));
+        if !accepted {
+            assert_eq!(
+                sim.nodes[hub].statuses.last(),
+                Some(&ClipboardStatus::Failed)
+            );
+        }
+    }
+}
+
+#[cfg(feature = "net")]
+#[test]
+fn offering_a_file_does_not_reset_its_preparation_timer() {
+    let (mut sim, hub, peers) = file_star(1);
+    let dst = peers[0];
+    sim.hold_files = true;
+    focus_on(&mut sim, hub, dst);
+    sim.copy_files(hub, vec!["/tmp/ws14-deadline".into()]);
+    let started = sim.now;
+    sim.advance(FILE_IDLE / 2);
+    sim.run();
+    let offer = match offers_to(&sim, dst).as_slice() {
+        [(_, _, ClipPayload::Files { offer }, _)] => *offer,
+        other => panic!("{other:?}"),
+    };
+    let env = Env {
+        now: started + FILE_IDLE,
+        token: sim.nodes[hub].clip.change_token(),
+    };
+    let expired = sim.nodes[hub].sync.expire_files(env);
+    assert!(expired.contains(&Output::CancelFiles {
+        peer: Endpoint::Peer(sim.id(dst)),
+        offer
+    }));
+    assert!(sim.nodes[hub].sync.expire_files(env).is_empty());
+}
+
+#[test]
 fn focus_away_cancels_unfinished_nonexplicit_file_offer() {
     let (mut s, h, t) = file_star(2);
     let (b, c) = (t[0], t[1]);

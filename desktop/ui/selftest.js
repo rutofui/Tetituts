@@ -54,7 +54,9 @@ export async function runUiSelfTest(env) {
       if (fresh.length) add(name, false, `Console error: ${fresh[0]}`);
       else add(name, r?.ok !== false, r?.detail ?? "");
     } catch (e) {
-      add(name, false, e?.stack || e?.message || e);
+      // WebKitGTK stack traces can omit the exception message entirely.
+      const detail = e?.stack || e?.message || e;
+      add(name, false, e?.message && !String(detail).includes(e.message) ? `${e.message}\n${detail}` : detail);
     }
   };
 
@@ -128,28 +130,48 @@ export async function runUiSelfTest(env) {
         if (scale !== 2) continue;
         const picker = doc.querySelector("[data-panel-picker]");
         const main = doc.querySelector("main");
-        if (!picker?.getClientRects().length || main.clientHeight < win.innerHeight * .35) {
-          throw new Error(`At 200% main height is ${main.clientHeight} of ${win.innerHeight}, picker width ${picker?.clientWidth}`);
+        // A tiling compositor can give the window an entire wide display.
+        // At 200% the navigation may still be the full set of buttons.
+        const compact = win.matchMedia("(max-width: 460px), (max-width: 780px) and (max-height: 460px)").matches;
+        if (Boolean(picker?.getClientRects().length) !== compact || main.clientHeight < win.innerHeight * .35) {
+          throw new Error(`At 200% main height is ${main.clientHeight} of ${win.innerHeight}, expected compact navigation: ${compact}, picker width ${picker?.clientWidth}`);
         }
-        picker.focus();
+        if (compact) picker.focus();
         for (const panel of Object.keys(app.MENUS)) {
-          picker.value = panel;
-          picker.dispatchEvent(new win.Event("change", { bubbles: true }));
+          const nav = doc.querySelector(`[data-nav="${panel}"]`);
+          if (compact) {
+            picker.value = panel;
+            picker.dispatchEvent(new win.Event("change", { bubbles: true }));
+          } else {
+            if (!nav.getClientRects().length) throw new Error(`At 200% the ${panel} button is hidden`);
+            nav.click();
+          }
           await tick();
-          if (!isFocused(picker) || doc.querySelector(`[data-panel="${panel}"]`).hidden) {
-            throw new Error(`At 200% the picker lost focus or failed to open ${panel}`);
+          if ((compact && !isFocused(picker)) || nav.getAttribute("aria-current") !== "page" ||
+              doc.querySelector(`[data-panel="${panel}"]`).hidden) {
+            throw new Error(`At 200% navigation lost focus or failed to open ${panel}`);
           }
         }
-        const pending = doc.querySelector("[data-pending-files]");
-        if (!pending.getClientRects().length) throw new Error("Missing pending transfer indicator");
+        const pending = doc.querySelector(compact ? "[data-pending-files]" : '[data-nav="transfer"][data-pending]');
+        if (!pending?.getClientRects().length) throw new Error("Missing pending transfer indicator");
         pending.click();
+        await tick();
+        // The badge focuses the row so a held Enter cannot accept a file.
+        // The next keyboard action must be reachable and fully visible.
+        const row = doc.activeElement;
+        if (!row.matches("[data-transfer][data-awaiting]")) {
+          throw new Error("The pending transfer badge did not focus the offer for review");
+        }
+        const decision = row.querySelector("button:not([disabled]),input:not([disabled])");
+        if (!decision) throw new Error("The pending transfer has no available decision");
+        decision.focus();
         await tick();
         const checkFocus = () => {
           const target = doc.activeElement;
           const r = target.getBoundingClientRect(), m = main.getBoundingClientRect();
           if (!target.matches("button,input") || !target.closest("[data-awaiting]") ||
               r.top < m.top - 1 || r.bottom > m.bottom + 1 || r.left < m.left - 1 || r.right > m.right + 1)
-            throw new Error("The pending transfer decision was not fully in view");
+            throw new Error(`Pending transfer focus ${target.tagName} ${target.dataset.fk || ""} outside main. Target ${JSON.stringify(r)}, main ${JSON.stringify(m)}`);
         };
         checkFocus();
         shell.show("settings");
@@ -165,6 +187,49 @@ export async function runUiSelfTest(env) {
       }
       button.focus();
       return { ok: isFocused(button), detail: `All panels at 200%, pending file focus and reset verified at initial width ${initial}px` };
+    });
+  }
+  // Synthetic Wry events, real WebView geometry and focus. Only test paths
+  // reach the fake IPC layer and no system drag is started by this check.
+  if (win && doc.elementFromPoint) {
+    await step("file-drop-review", async () => {
+      const s = structuredClone(raw.state);
+      const peer = s.peers[0];
+      s.settings.experimental.drag_native = true;
+      s.backends = { session: os === "linux" ? "x11" : os, ble: false, wayland: false };
+      const calls = () => ipc.calls().filter(c => c.cmd === "files_send" || c.cmd === "transfer_drag").length;
+      const before = calls();
+      const review = doc.querySelector("[data-send-review]");
+      const cancel = review.querySelector('[data-fk="send|cancel"]');
+      try {
+        ipc.emit(ipc.EVENTS.state, s);
+        for (const panel of ["home", "transfer"]) {
+          shell.show(panel);
+          await tick();
+          const target = doc.querySelector(`[data-panel="${panel}"] ${panel === "home" ? "button" : "div"}[data-file-recipient="${peer.id}"]`);
+          target.scrollIntoView({ block: "center", behavior: "instant" });
+          await tick();
+          const box = target.getBoundingClientRect();
+          const scale = os === "windows" ? win.devicePixelRatio : 1;
+          const position = { x: (box.left + box.width / 2) * scale, y: (box.top + box.height / 2) * scale };
+          const payload = { paths: ["/tmp/Résumé #1.txt"], position };
+          ipc.emit("tauri://drag-enter", payload);
+          ipc.emit("tauri://drag-over", { position });
+          if (!target.hasAttribute("data-file-hover")) throw new Error(`Drop missed ${panel} recipient`);
+          ipc.emit("tauri://drag-drop", payload);
+          await tick();
+          if (review.hidden || !review.textContent.includes(peer.name) || !review.textContent.includes("Résumé #1.txt")
+              || doc.querySelector('[data-panel="transfer"]').hidden || target.hasAttribute("data-file-hover")) {
+            throw new Error(`Incorrect review after drop on ${panel}`);
+          }
+          cancel.click();
+          if (!review.hidden || calls() !== before) throw new Error("File review must be cancellable before sending");
+        }
+      } finally {
+        ipc.emit("tauri://drag-leave", {});
+        if (!review.hidden) cancel.click();
+        ipc.emit(ipc.EVENTS.state, structuredClone(raw.state));
+      }
     });
   }
   for (const [file, channel] of EVENT_MAP) {

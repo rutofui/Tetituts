@@ -13,10 +13,13 @@ required.update(f"event:event_{event}" for event in (
     "state", "pairing_result", "layout_preview", "transfer", "diagnosis", "notice",
 ))
 required.update({
-    "fixtures", "shell-start", "state-snapshot", "webkit-zoom-shortcuts", "transfer-edit-rename",
+    "fixtures", "shell-start", "state-snapshot", "file-drop-review", "transfer-edit-rename",
     "pairing-prompt-from-connect", "pairing-confirm-permissions",
     "same-name-permission-and-address-shortcuts", "unmount", "console-errors",
 })
+# WebView2 implements zoom accelerators in the OS, outside the DOM.
+if sys.platform != "win32":
+    required.add("webkit-zoom-shortcuts")
 actions = report["actions"]
 for action in actions:
     if action.get("status") != "pass":

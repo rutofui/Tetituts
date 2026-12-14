@@ -21,8 +21,7 @@
 //!   yang di-drop menghentikan pengiriman, tautan putus saat klien sendiri memutus.
 //! - Semua `.join()` (blocking, pengganti `.get()` pada windows-future 0.3) di benang pekerja atau benang pembantu. Satu-satunya pengecualian:
 //!   callback `WriteRequested` hanya mengambil `Deferral` lalu menyerahkan ke benang pekerja.
-//! - Tidak diimplementasikan: pairing/bonding, beberapa adaptor, L2CAP. Status radio saat
-//!   peripheral diiklankan tidak diperiksa selain lewat galat `GattServiceProvider::CreateAsync`.
+//! - Tidak diimplementasikan: pairing/bonding, beberapa adaptor, L2CAP.
 //!
 //! Waker pipa tidak dipanggil sambil memegang `Mutex`. Logika murni ada di `pure.rs` (diuji di
 //! host mana pun); modul ini sendiri hanya terkompilasi di Windows dan tidak diuji dengan radio.
@@ -48,6 +47,8 @@ use windows::Devices::Bluetooth::GenericAttributeProfile::{
     GattCharacteristic, GattCharacteristicProperties,
     GattClientCharacteristicConfigurationDescriptorValue, GattLocalCharacteristic,
     GattLocalCharacteristicParameters, GattServiceProvider,
+    GattServiceProviderAdvertisementStatus as AdvertStatus,
+    GattServiceProviderAdvertisementStatusChangedEventArgs,
     GattServiceProviderAdvertisingParameters, GattSession, GattSubscribedClient,
     GattValueChangedEventArgs, GattWriteOption, GattWriteRequestedEventArgs,
 };
@@ -57,7 +58,7 @@ use windows::Devices::Bluetooth::{
 use windows::Foundation::{Deferral, TypedEventHandler};
 use windows::Storage::Streams::{DataReader, DataWriter, IBuffer};
 
-use crate::pipe::{pipe, PipeDriver};
+use crate::pipe::{pipe, spawn_drain, PipeDriver};
 use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
 
 use pure::*;
@@ -127,38 +128,6 @@ fn check_adapter(need_peripheral: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Penguras: pesan keluar dari pipa -> `send` (radio). Berhenti saat pipa tertutup; lalu `on_exit`.
-/// Galat `send` menutup pipa.
-fn spawn_drain(
-    drv: PipeDriver,
-    mut send: impl FnMut(Vec<u8>) -> io::Result<()> + Send + 'static,
-    on_exit: impl FnOnce() + Send + 'static,
-) {
-    let (wake_tx, wake_rx) = channel::<()>();
-    let wake_tx = Mutex::new(wake_tx);
-    drv.set_outgoing_notify(Arc::new(move || {
-        let _ = lock(&wake_tx).send(());
-    }));
-    thread::spawn(move || {
-        loop {
-            while let Some(m) = drv.take_outgoing() {
-                if send(m).is_err() {
-                    drv.close();
-                }
-            }
-            if drv.is_closed() {
-                break;
-            }
-            if let Err(RecvTimeoutError::Disconnected) =
-                wake_rx.recv_timeout(Duration::from_millis(500))
-            {
-                break;
-            }
-        }
-        on_exit();
-    });
-}
-
 // ---------------------------------------------------------------- central
 
 struct Scan {
@@ -208,6 +177,8 @@ impl Central {
 
         // alamat -> sudah dikirim dengan nama?
         let seen: Mutex<HashMap<u64, bool>> = Mutex::new(HashMap::new());
+        let listener = Arc::new(Mutex::new(Some(found)));
+        let results = listener.clone();
         let received = w
             .Received(&TypedEventHandler::new(
                 move |_: Ref<BluetoothLEAdvertisementWatcher>,
@@ -236,6 +207,9 @@ impl Central {
                     let rssi = a.RawSignalStrengthInDBm()?;
                     let id = format_addr(addr);
                     // -127 = RSSI indisponible.
+                    let Some(found) = lock(&results).clone() else {
+                        return Ok(());
+                    };
                     let _ = found.send(BleCandidate {
                         name: if name.is_empty() { id.clone() } else { name },
                         id,
@@ -254,6 +228,8 @@ impl Central {
                     if let Ok(e) = a.ok().and_then(|a| a.Error()) {
                         *lock(&se) = Some(e.0);
                     }
+                    // Notify the subscriber even if there are no more packets.
+                    lock(&listener).take();
                     Ok(())
                 },
             ))
@@ -270,7 +246,13 @@ impl Central {
         // Tunggu Started; Aborted berarti radio mati/izin ditolak (alasan datang lewat `Stopped`).
         let deadline = Instant::now() + WATCH_START_TIMEOUT;
         loop {
-            let st = w.Status().map_err(win)?;
+            let st = match w.Status() {
+                Ok(st) => st,
+                Err(e) => {
+                    scan.stop();
+                    return Err(win(e));
+                }
+            };
             if st == BluetoothLEAdvertisementWatcherStatus::Started {
                 break;
             }
@@ -440,7 +422,7 @@ fn do_connect(addr: u64) -> io::Result<Box<dyn MessagePipe>> {
 // ---------------------------------------------------------------- peripheral
 
 struct PState {
-    incoming: Sender<Box<dyn MessagePipe>>,
+    incoming: Option<Sender<Box<dyn MessagePipe>>>,
     /// id sesi klien -> pipa.
     clients: HashMap<String, PipeDriver>,
 }
@@ -453,6 +435,7 @@ struct Active {
     rx: GattLocalCharacteristic,
     subs_token: i64,
     write_token: i64,
+    advert_token: Option<i64>,
     alive: Arc<AtomicBool>,
     st: Shared,
 }
@@ -529,7 +512,10 @@ fn sync_clients(st: &Shared, tx: &GattLocalCharacteristic) -> windows::core::Res
             },
             || {},
         );
-        if s.incoming.send(Box::new(end)).is_err() {
+        if s.incoming
+            .as_ref()
+            .is_none_or(|tx| tx.send(Box::new(end)).is_err())
+        {
             drv.close();
         }
         s.clients.insert(id, drv);
@@ -594,7 +580,7 @@ impl Peripheral {
             "RX",
         )?;
         let st: Shared = Arc::new(Mutex::new(PState {
-            incoming,
+            incoming: Some(incoming),
             clients: HashMap::new(),
         }));
 
@@ -634,30 +620,74 @@ impl Peripheral {
             }
         });
 
-        let a = Active {
+        let mut a = Active {
             provider,
             tx,
             rx,
             subs_token,
             write_token,
+            advert_token: None,
             alive,
             st,
         };
-        let params = (|| {
-            let p = GattServiceProviderAdvertisingParameters::new()?;
-            p.SetIsConnectable(true)?;
-            p.SetIsDiscoverable(true)?;
-            a.provider.StartAdvertisingWithParameters(&p)
-        })();
-        match params {
+        match start_advertising(&mut a) {
             Ok(()) => {
                 *active = Some(a);
                 Ok(())
             }
             Err(e) => {
                 teardown(a);
-                Err(win(e))
+                Err(e)
             }
+        }
+    }
+}
+
+// StartAdvertisingWithParameters is asynchronous. A successful call alone
+// does not establish that peers can discover the service UUID.
+fn start_advertising(a: &mut Active) -> io::Result<()> {
+    let st = a.st.clone();
+    let (tx, rx) = channel();
+    let token = a
+        .provider
+        .AdvertisementStatusChanged(&TypedEventHandler::new(
+            move |_: Ref<GattServiceProvider>,
+                  args: Ref<GattServiceProviderAdvertisementStatusChangedEventArgs>| {
+                let args = args.ok()?;
+                let status = args.Status()?;
+                let _ = tx.send((status, args.Error().map(|e| e.0).unwrap_or(0)));
+                if matches!(
+                    status,
+                    AdvertStatus::Aborted
+                        | AdvertStatus::Stopped
+                        | AdvertStatus::StartedWithoutAllAdvertisementData
+                ) {
+                    lock(&st).incoming.take();
+                }
+                Ok(())
+            },
+        ))
+        .map_err(win)?;
+    a.advert_token = Some(token);
+    let p = GattServiceProviderAdvertisingParameters::new().map_err(win)?;
+    p.SetIsConnectable(true).map_err(win)?;
+    p.SetIsDiscoverable(true).map_err(win)?;
+    a.provider.StartAdvertisingWithParameters(&p).map_err(win)?;
+    let deadline = Instant::now() + WATCH_START_TIMEOUT;
+    loop {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok((AdvertStatus::Started, _)) => return Ok(()),
+            Ok((AdvertStatus::Created, _)) if Instant::now() < deadline => continue,
+            Ok((_, code)) => {
+                bluetooth_error(code)?;
+                return Err(other(
+                    "Bluetooth could not advertise the complete service UUID",
+                ));
+            }
+            Err(_) if a.provider.AdvertisementStatus().map_err(win)? == AdvertStatus::Started => {
+                return Ok(());
+            }
+            Err(_) => return Err(io::ErrorKind::TimedOut.into()),
         }
     }
 }
@@ -665,6 +695,9 @@ impl Peripheral {
 /// Lepas semuanya; galat diabaikan (dipakai juga untuk rollback).
 fn teardown(a: Active) {
     a.alive.store(false, Ordering::SeqCst);
+    if let Some(token) = a.advert_token {
+        let _ = a.provider.RemoveAdvertisementStatusChanged(token);
+    }
     let _ = a.provider.StopAdvertising();
     let _ = a.tx.RemoveSubscribedClientsChanged(a.subs_token);
     let _ = a.rx.RemoveWriteRequested(a.write_token);

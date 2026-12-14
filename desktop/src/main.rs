@@ -8,6 +8,7 @@ use tauri::Manager;
 
 mod app_rt;
 mod cmd_control;
+mod cmd_drag;
 mod cmd_layout;
 mod cmd_net;
 mod cmd_pairing;
@@ -20,13 +21,18 @@ mod cmd_update;
 mod dev_hooks;
 mod hex_arg;
 mod identify;
+mod ipc;
 #[cfg(test)]
 mod it_two_runtimes;
+mod lifecycle;
 mod profile;
 mod runtime;
 #[cfg(feature = "dev-hooks")]
 mod selftest_ui;
 mod store;
+mod support;
+#[cfg(test)]
+mod testkit;
 mod tray;
 #[cfg(target_os = "windows")]
 mod windows_update;
@@ -77,6 +83,7 @@ macro_rules! app_handler {
             cmd_settings::settings_get,
             cmd_settings::settings_set,
             cmd_settings::pick_receive_dir,
+            cmd_drag::transfer_drag,
             cmd_sharing::transfer_reveal
             $(, $extra)*
         ]
@@ -374,7 +381,7 @@ fn main() {
                 app.manage(profile.clone());
                 windows_update::qa_after_start(app.handle().clone(), qa_version.clone());
             }
-            // Tray gagal tidak fatal. Dock atau taskbar dapat memulihkan jendela.
+            // A missing tray must not prevent the window from starting.
             if let Err(e) = tray::install(app.handle()) {
                 eprintln!("Tetituts: system tray icon unavailable: {e}");
                 if let Some(rt) = app.try_state::<app_rt::Rt>() {
@@ -395,7 +402,7 @@ fn main() {
                 return;
             }
             api.prevent_close();
-            if app.tray_by_id(tray::TRAY_ID).is_some() {
+            if tray::can_reopen(app) {
                 if let Err(err) = window.hide() {
                     eprintln!("Tetituts: could not hide the window: {err}");
                 } else {
@@ -403,6 +410,11 @@ fn main() {
                     let _ = app.set_dock_visibility(false);
                 }
             } else {
+                // A Linux desktop without a tray can leave the user with
+                // no way to quit. Release inputs through the normal Quit path.
+                #[cfg(target_os = "linux")]
+                app.exit(0);
+                #[cfg(not(target_os = "linux"))]
                 let _ = window.minimize();
             }
         });
@@ -415,8 +427,7 @@ fn main() {
         }
     };
     app.run(|handle, event| match event {
-        // Jendela utama hanya disembunyikan, jadi ExitRequested datang dari menu
-        // Keluar / Cmd+Q: lepas lease dan capture dulu (sekali saja).
+        // Release active leases and capture once on every exit path.
         tauri::RunEvent::ExitRequested { .. } => shutdown_once(handle),
         tauri::RunEvent::Exit => shutdown_once(handle),
         // Klik ikon Dock saat jendela utama tersembunyi (ditutup = disembunyikan). Tidak
@@ -431,6 +442,10 @@ fn main() {
 
 /// Kode dan pesan Notice bila ikon tray gagal dipasang (khusus desktop).
 const NOTICE_NO_TRAY: &str = "tray";
+#[cfg(target_os = "linux")]
+const NO_TRAY_MESSAGE: &str =
+    "The system tray is unavailable. Closing the window quits Tetituts. Leave it open to keep sharing.";
+#[cfg(not(target_os = "linux"))]
 const NO_TRAY_MESSAGE: &str =
     "The system tray icon is unavailable. Reopen Tetituts from the Dock or taskbar.";
 
@@ -723,8 +738,12 @@ mod tests {
             ("pick_send_files", json!({})),
             ("pick_receive_dir", json!({})),
             ("transfer_reveal", json!({ "offer": "22".repeat(16) })),
+            (
+                "transfer_drag",
+                json!({ "offer": "22".repeat(16), "peer": "11".repeat(32), "entry": "a" }),
+            ),
         ];
-        assert_eq!(cases.len(), 38);
+        assert_eq!(cases.len(), 39);
         for (cmd, args) in cases {
             if cmd.starts_with("os_permissions_") {
                 continue; // dilayani adaptor izin bersama (Rt.perms), bukan engine
@@ -734,6 +753,7 @@ mod tests {
                 "pick_send_files"
                     | "pick_receive_dir"
                     | "transfer_reveal"
+                    | "transfer_drag"
                     | "app_reveal_location"
                     | "app_relaunch"
             ) {

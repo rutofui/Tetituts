@@ -36,15 +36,16 @@ function supportLabel(status) {
   return STATUS_LABEL[status] ?? LABEL_UNVERIFIED;
 }
 
-/** Ambil status terburuk dari sel yang cocok dengan `match`. Drag native hanya ikut
- *  bila ditanya langsung. Status tanpa build hanya berlaku untuk inkuiri rute BLE. */
+/** A missing input backend must not disable a working file route. Only
+ *  consider continuous drag when that capability was requested explicitly. */
 export function supportFor(support, match) {
-  const cells = (support ?? []).filter(
+  const matched = (support ?? []).filter(
     (c) =>
       Object.entries(match).every(([k, v]) => v == null || c[k] === v) &&
-      (match.feature != null || c.feature !== "drag_native") &&
-      (c.status !== STATUS_NOT_IN_BUILD || match.route === "ble"),
+      (match.feature != null || c.feature !== "drag_native"),
   );
+  const cells = matched.filter(c => c.status !== STATUS_NOT_IN_BUILD);
+  if (matched.length && !cells.length && match.route) return LABEL_NOT_IN_BUILD;
   if (cells.length === 0) return LABEL_UNVERIFIED;
   let worst = null;
   for (const c of cells) {
@@ -63,14 +64,35 @@ export function localOs(nav = globalThis.navigator) {
   return null;
 }
 
-// The desktop marks omitted backends in its matrix. Older snapshots only
-// signalled BLE exclusion. Wayland needs positive evidence of an input backend.
-export function availableBackends(support = [], os = localOs()) {
+// XWayland WebViews also report "Linux". The session selected in Rust is
+// authoritative. Keep the navigator fallback for older IPC snapshots.
+export function matrixOs(backends, fallback = localOs()) {
+  return ({ x11: "linux", wayland: "linux_wayland", headless: "linux", macos: "macos", windows: "windows" })[backends?.session] ?? fallback;
+}
+
+export function availableBackends(support = [], os = localOs(), backends) {
   const cells = support ?? [];
+  const local = matrixOs(backends, os);
+  const radio = cells.filter(c => c.route === "ble" && (!local || c.os === local));
   return {
-    ble: !cells.some(c => c.route === "ble" && c.status === STATUS_NOT_IN_BUILD),
-    wayland: os === "linux" && cells.some(c => c.os === "linux_wayland" &&
+    drag: ["macos", "windows", "x11", "wayland"].includes(backends?.session),
+    ble: radio.length ? radio.some(c => c.status !== STATUS_NOT_IN_BUILD) : !backends,
+    wayland: (backends ? backends.session === "wayland" : os === "linux") && cells.some(c => c.os === "linux_wayland" &&
       c.route === "lan" && c.feature === "capture" &&
       ["passed", "pending-validation", "adapter-compiled"].includes(c.status)),
   };
+}
+
+export function bleProblem(status, incoming = false) {
+  const action = incoming ? "receive Bluetooth connections" : "search for Bluetooth devices";
+  switch (status) {
+    case "unsupported": return incoming
+      ? "This adapter cannot receive Bluetooth connections. Try searching from this computer instead."
+      : "Bluetooth LE scanning is unavailable. Check the adapter or search from the other computer.";
+    case "permission_denied": return `Allow Bluetooth access in system settings to ${action}, then retry.`;
+    case "unavailable": return `Turn on Bluetooth to ${action}, then retry.`;
+    case "interrupted": return `Bluetooth stopped. Check the adapter and retry to ${action}.`;
+    case "failed": return `Could not ${action}. Check Bluetooth and retry.`;
+    default: return "";
+  }
 }

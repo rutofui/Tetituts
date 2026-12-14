@@ -4,10 +4,10 @@ use super::jobs::Job;
 use super::recovery::sweep_batch;
 use super::{nfc, Bridge, Start, XferPart};
 use crate::engine::api::HookCtx;
-use crate::proto::{DeviceId, EntryKindWire, EntryWire, OfferId, Purpose, RouteClass};
+use crate::proto::{DeviceId, EntryWire, OfferId, Purpose};
 use crate::transfer_channel;
 use crate::transfer_manifest::{
-    self, EntryKind, ManifestEntry, SourceSet, ValidatedManifest, MAX_TOTAL_BYTES,
+    self, ManifestEntry, SourceSet, ValidatedManifest, MAX_TOTAL_BYTES,
 };
 use crate::transfer_mgr::{JobFlags, SetupError};
 use crate::transfer_storage::{prepare_receive_dir, Cache, PublishAction, Receiver};
@@ -53,20 +53,8 @@ fn build_nfc_checked(
 
 /// `EntryWire` -> manifest tervalidasi.
 pub(super) fn manifest_of(entries: &[EntryWire]) -> io::Result<ValidatedManifest> {
-    transfer_manifest::validate(
-        entries
-            .iter()
-            .map(|e| ManifestEntry {
-                path: e.path.clone(),
-                kind: match e.kind {
-                    EntryKindWire::File => EntryKind::File,
-                    EntryKindWire::Directory => EntryKind::Directory,
-                },
-                size: e.size,
-            })
-            .collect(),
-    )
-    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))
+    ValidatedManifest::from_wire(entries)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, format!("{e:?}")))
 }
 
 pub(super) fn cancelled() -> io::Error {
@@ -160,7 +148,6 @@ impl XferPart {
     }
 
     /// `StartSend` (kaki `peer`) atau `StartRelay` (kaki `peer`/`to`).
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn start_attempt(
         &mut self,
         cx: &mut HookCtx<'_>,
@@ -169,7 +156,6 @@ impl XferPart {
         to: Option<DeviceId>,
         resume: Option<(u32, u64)>,
         flags: JobFlags,
-        route: RouteClass,
     ) {
         let Some(b) = cx.binding(peer) else {
             self.ev("start_no_session");
@@ -199,9 +185,7 @@ impl XferPart {
             attempt: flags.attempt,
             flags,
             resume,
-            route,
             at: cx.now(),
-            gen,
         });
         self.drive(cx, offer);
     }
@@ -216,7 +200,6 @@ impl XferPart {
         hashes: Vec<[u8; 32]>,
         resume: bool,
         flags: JobFlags,
-        route: RouteClass,
     ) {
         let Some(b) = cx.binding(peer) else {
             self.ev("start_no_session");
@@ -230,17 +213,12 @@ impl XferPart {
             return;
         };
         let gen = b.generation();
-        let (purpose, ok) = match self.meta.get_mut(&offer) {
-            Some(m) => {
-                m.gen[0] = gen;
-                (m.purpose, true)
-            }
-            None => (Purpose::Drop, false),
-        };
-        if !ok {
+        let Some(meta) = self.meta.get_mut(&offer) else {
             self.ev("start_no_meta");
             return;
-        }
+        };
+        meta.gen[0] = gen;
+        let purpose = meta.purpose;
         let attempt = flags.attempt;
         let run = self.run.entry(offer).or_default();
         run.reset_attempt();
@@ -252,27 +230,24 @@ impl XferPart {
             attempt,
             flags: flags.clone(),
             resume: None,
-            route,
             at: cx.now(),
-            gen: [gen, 0],
         });
         if resume {
             // Pekerja lama mungkin masih memegang `Receiver`: ia dihentikan
             // (`reset_attempt`), lalu hasilnya mengembalikan penerima.
-            if run.receiver.is_some() && !run.worker {
-                self.receiver_ready(cx, offer, attempt);
-            } else if run.worker || run.receiver.is_none() {
+            if run.worker {
                 run.resume_pending = true;
-                if !run.worker {
-                    run.resume_pending = false;
-                    let eff = self.mgr.receiver_ready(
-                        cx.now(),
-                        offer,
-                        attempt,
-                        Err(SetupError::Failed("io".into())),
-                    );
-                    self.run(cx, eff);
-                }
+            } else if run.receiver.is_some() {
+                self.receiver_ready(cx, offer, attempt);
+            } else {
+                run.resume_pending = false;
+                let eff = self.mgr.receiver_ready(
+                    cx.now(),
+                    offer,
+                    attempt,
+                    Err(SetupError::Failed("io".into())),
+                );
+                self.run(cx, eff);
             }
             return;
         }

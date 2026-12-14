@@ -11,6 +11,7 @@
 //! Windows sibuk); `InvalidInput` = argumen salah; selain itu `Other`.
 
 mod capture_queue;
+mod fallback;
 pub use capture_queue::CaptureQueue;
 
 use crate::lease::Input;
@@ -156,6 +157,48 @@ impl Chord {
     /// `CaptureControl::set_chord` menolak chord yang tidak sah.
     pub fn is_valid(&self) -> bool {
         self.key_usage().is_some() && (self.ctrl || self.alt || self.meta)
+    }
+}
+
+/// Pengaturan untuk satu sesi capture. Setiap sumber baru memakai chord
+/// bawaan dan watchdog nonaktif sampai nilai yang valid diterapkan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CaptureSettings {
+    chord: Chord,
+    watchdog: Option<Duration>,
+}
+
+impl CaptureSettings {
+    /// Chord tak sah -> `InvalidInput` dan chord lama TETAP.
+    pub fn set_chord(&mut self, chord: &Chord) -> io::Result<()> {
+        if !chord.is_valid() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Input capture: the shortcut requires a recognized key and a modifier",
+            ));
+        }
+        self.chord = chord.clone();
+        Ok(())
+    }
+
+    /// `Some(0)` -> `InvalidInput`; `None` mematikan watchdog.
+    pub fn set_watchdog(&mut self, max: Option<Duration>) -> io::Result<()> {
+        if max == Some(Duration::ZERO) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Input capture: the watchdog timeout must be greater than zero",
+            ));
+        }
+        self.watchdog = max;
+        Ok(())
+    }
+
+    pub fn chord(&self) -> &Chord {
+        &self.chord
+    }
+
+    pub fn watchdog(&self) -> Option<Duration> {
+        self.watchdog
     }
 }
 
@@ -450,9 +493,9 @@ pub enum ClipWriteError {
 }
 
 pub trait ClipboardBackend: Send {
-    /// Kemampuan statis untuk `Hello.caps` (`CLIP_TEXT`/`CLIP_FILES`). Tanpa
-    /// metode bawaan agar tak ada implementor yang lupa. Nilai hanya boleh
-    /// berubah saat `start`/inisialisasi adaptor, bukan di tengah sesi.
+    /// Kemampuan saat ini untuk `Hello.caps` (`CLIP_TEXT`/`CLIP_FILES`).
+    /// Izin portal bisa tiba atau dicabut setelah startup. Engine membuat
+    /// sesi baru bila kemampuan yang diumumkan berubah.
     fn caps(&self) -> ClipCaps;
     fn change_token(&self) -> u64;
     /// Jenis dan penanda saja; tidak membaca isi (dipakai pemantau).
@@ -597,6 +640,38 @@ pub trait DuplexIo: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_settings_reject_invalid_changes_atomically() {
+        let mut settings = CaptureSettings::default();
+        assert_eq!(settings.chord(), &Chord::default());
+        assert_eq!(settings.watchdog(), None);
+        let mut chord = Chord {
+            key: "KeyM".into(),
+            ..Chord::default()
+        };
+        settings.set_chord(&chord).unwrap();
+        settings
+            .set_watchdog(Some(Duration::from_millis(1)))
+            .unwrap();
+        let saved = settings.clone();
+        chord.key.clear();
+        assert_eq!(
+            settings.set_chord(&chord).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            settings
+                .set_watchdog(Some(Duration::ZERO))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(settings, saved);
+        settings.set_watchdog(None).unwrap();
+        assert_eq!(settings.watchdog(), None);
+        assert_eq!(settings.chord(), saved.chord());
+    }
 
     #[test]
     fn chord_default_without_net() {

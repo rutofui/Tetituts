@@ -381,11 +381,20 @@ impl Sink {
     /// sesi portal). Satu percobaan per `arm()`; gagal/ditolak -> caps tetap false.
     pub fn arm() -> io::Result<Sink> {
         #[cfg(target_os = "linux")]
-        let link = os::OsLink::spawn()?;
+        let link = os::OsLink::spawn(None)?;
         #[cfg(not(target_os = "linux"))]
         let link = NullLink;
         Ok(Sink {
             core: Core::new(link, Mapping::keymap()),
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn arm_with_clipboard(
+        clipboard: Option<super::clipboard::portal::Client>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            core: Core::new(os::OsLink::spawn(clipboard)?, Mapping::keymap()),
         })
     }
 }

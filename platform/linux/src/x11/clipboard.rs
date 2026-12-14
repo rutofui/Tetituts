@@ -56,9 +56,8 @@ fn is_unreserved(b: u8) -> bool {
 /// `file://` + path dengan percent-encoding byte mentah (UTF-8 apa adanya; non-UTF-8 pun aman).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn encode_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
     let mut s = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
+    for &b in path.as_os_str().as_encoded_bytes() {
         if is_unreserved(b) {
             s.push(b as char);
         } else {
@@ -111,7 +110,6 @@ fn percent_decode(s: &[u8]) -> Vec<u8> {
 
 /// Satu URI -> path lokal. Hanya `file:` dengan host kosong/`localhost`; selain itu `None`.
 fn uri_to_path(uri: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
     if uri.len() < 5 || !uri[..5].eq_ignore_ascii_case(b"file:") {
         return None;
     }
@@ -129,7 +127,10 @@ fn uri_to_path(uri: &[u8]) -> Option<PathBuf> {
         return None;
     };
     let decoded = percent_decode(path);
-    (decoded.first() == Some(&b'/')).then(|| PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+    if decoded.first() != Some(&b'/') {
+        return None;
+    }
+    crate::unix_path(decoded)
 }
 
 /// `text/uri-list`: baris dipisah CRLF atau LF, `#` = komentar, baris kosong dan URI non-file diabaikan.
@@ -262,7 +263,9 @@ mod sys {
                 SECRET_HINT.as_bytes(),
                 b"INCR",
                 b"TIMESTAMP",
-                b"TETITUTS_CLIP",
+                // Private result property on our read window. Keep its name
+                // distinct from the TETITUTS_* test environment variables.
+                b"Tetituts-Selection",
             ];
             let cookies: Vec<_> = names
                 .iter()
@@ -1357,6 +1360,7 @@ mod tests {
         assert_eq!(parse_gnome_files(encode_gnome_files(&v).as_bytes()), v);
     }
 
+    #[cfg(unix)]
     #[test]
     fn roundtrip_non_utf8_path() {
         use std::os::unix::ffi::OsStringExt;

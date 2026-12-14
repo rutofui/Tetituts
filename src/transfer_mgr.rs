@@ -33,7 +33,7 @@ use crate::proto::{
     transfer_done_bounded, CancelReason, DeviceId, EntryKindWire, EntryOutcome, EntryWire, Limits,
     Message, OfferId, Origin, Perms, Purpose, RejectReason, RouteClass,
 };
-use crate::transfer_manifest::{self, EntryKind, ManifestEntry, ValidatedManifest};
+use crate::transfer_manifest::ValidatedManifest;
 use crate::transfer_storage::{PublishAction, PublishOutcome};
 
 mod incoming;
@@ -522,18 +522,10 @@ fn top_level(entries: &[EntryWire]) -> Vec<(u32, String)> {
         .collect()
 }
 
-fn file_total(entries: &[EntryWire]) -> u64 {
-    entries
-        .iter()
-        .filter(|e| e.kind == EntryKindWire::File)
-        .map(|e| e.size)
-        .sum()
-}
-
-fn label_of(names: &[String]) -> String {
-    match names {
+fn label_of<T>(items: &[T], name: impl FnOnce(&T) -> String) -> String {
+    match items {
         [] => String::new(),
-        [one] => one.clone(),
+        [one] => name(one),
         many => format!("{} files", many.len()),
     }
 }
@@ -970,6 +962,7 @@ impl TransferMgr {
                 }),
                 saved_dir: None,
                 can_reveal: false,
+                can_drag: false,
             })
             .collect()
     }

@@ -265,7 +265,7 @@ test("label status rute mengikuti fixture dan support buatan", async () => {
 
 // sel nyata support-matrix.json dalam bentuk IPC. Pemetaan = cmd_state::ipc_status
 // (dikunci tes Rust `ipc_status_keeps_not_built_and_gate_wins`).
-test("matriks nyata: rute IP Windows dan macOS menunggu verifikasi perangkat", async () => {
+test("desktop builds cover IP and Bluetooth on Windows, macOS, X11 and Wayland pending hardware checks", async () => {
   const json = JSON.parse(fs.readFileSync(path.join(UI_DIR, "..", "support-matrix.json"), "utf8"));
   const ipc = (e) =>
     e.code_status === "not-implemented" ? e.code_status
@@ -273,17 +273,21 @@ test("matriks nyata: rute IP Windows dan macOS menunggu verifikasi perangkat", a
     : ["adapter-compiled", "not-compiled"].includes(e.code_status) ? e.code_status
     : "pending-validation";
   const support = json.map((e) => ({ os: e.os, role: e.role, feature: e.feature, route: e.route, status: ipc(e) }));
-  for (const [os, want] of [["windows", "Experimental"], ["linux", LABEL_NOT_BUILT], ["macos", "Experimental"]]) {
+  for (const [os, session] of [["windows", "windows"], ["linux", "x11"], ["linux", "wayland"], ["macos", "macos"]]) {
     const m = await mountPanel("connect", { ctx: { os } });
     const s = structuredClone(m.raw.state);
     s.support = support;
+    s.backends = { session, ble: true, radio: { scan: "idle", advertising: "active" } };
+    s.settings.experimental.ble = true;
     m.panel.update(s);
-    assert.equal(txt(sec(m, "lan").querySelector('[data-role="support"]')), want, os);
-    assert.equal(txt(sec(m, "tailscale").querySelector('[data-role="support"]')), want, os);
+    for (const route of ["lan", "tailscale", "ble"]) {
+      assert.equal(txt(sec(m, route).querySelector('[data-role="support"]')), "Experimental", session);
+    }
+    m.panel.unmount();
   }
   // Label settings.js (supportFor): drag_native belum dikerjakan tidak menular ke label rute/OS.
-  assert.equal(supportFor(support, { os: "macos", route: "ble" }), LABEL_NOT_BUILT);
-  assert.equal(supportFor(support, { os: "linux_wayland" }), LABEL_NOT_BUILT);
+  assert.equal(supportFor(support, { os: "macos", route: "ble" }), LABEL_UNVERIFIED);
+  assert.equal(supportFor(support, { os: "linux_wayland" }), LABEL_UNVERIFIED);
   assert.equal(supportFor(support, { os: "macos", feature: "drag_native" }), LABEL_NOT_DONE);
 });
 
@@ -566,6 +570,81 @@ async function mountVis(handlers = {}, { hidden = false, ble = true } = {}) {
 }
 const bleSec = (m) => sec(m, "ble");
 const bleOnOff = (m) => cmds(m, "ble_browse").map((c) => c.args.on);
+
+test("Bluetooth handles a pending restart, independent roles, retries and stale scan errors", async () => {
+  const m = await mountVis({ set_listening: () => ({}) });
+  const { s } = m;
+  const scan = bleSec(m).querySelector('[data-action="ble-scan"]');
+  const retry = bleSec(m).querySelector('[data-action="ble-retry"]');
+  const incoming = bleSec(m).querySelector('[data-role="ble-incoming"]');
+  const error = bleSec(m).querySelector('[data-role="ble-error"]');
+  s.support = [{ os: "windows", route: "ble", status: "pending-validation" }];
+  s.me.listening = s.settings.listening = true;
+  s.backends = { session: "windows", ble: false, radio: null };
+  m.panel.update(s);
+  assert.match(txt(incoming), /Restart/);
+  assert.ok(scan.disabled);
+  s.backends.ble = true;
+  const radio = s.backends.radio = { scan_id: 4, scan: "unavailable", advertising: "unsupported" };
+  m.panel.update(s);
+  assert.match(txt(incoming), /searching from this computer/);
+  assert.ok(!scan.disabled && !retry.hidden);
+  retry.click();
+  await tick();
+  assert.deepEqual(cmds(m, "set_listening").map(c => c.args), [{ on: true }]);
+  scan.click();
+  await tick();
+  m.panel.update(s);
+  assert.equal(scan.getAttribute("aria-pressed"), "true");
+  radio.scan_id++;
+  radio.scan = "permission_denied";
+  m.panel.update(s);
+  assert.equal(scan.getAttribute("aria-pressed"), "false");
+  assert.match(txt(error), /Allow Bluetooth access/);
+  scan.click();
+  await tick();
+  radio.scan_id++;
+  radio.scan = radio.advertising = "active";
+  m.panel.update(s);
+  assert.equal(error.hidden, true);
+  assert.equal(retry.hidden, true);
+  assert.equal(scan.getAttribute("aria-pressed"), "true");
+  m.panel.unmount();
+  assert.deepEqual(bleOnOff(m), [true, true, false]);
+});
+
+test("a slow Bluetooth start cannot outlive the panel and a delayed stop cannot cancel a retry", async () => {
+  const releases = [];
+  const m = await mountVis({ ble_browse: () => new Promise(resolve => releases.push(resolve)) });
+  const scan = bleSec(m).querySelector('[data-action="ble-scan"]');
+  const error = bleSec(m).querySelector('[data-role="ble-error"]');
+  const radio = { scan_id: 3, scan: "idle", advertising: "idle" };
+  m.s.support = [{ os: "macos", route: "ble", status: "pending-validation" }];
+  m.s.backends = { session: "macos", ble: true, radio };
+  m.panel.update(m.s);
+  scan.click();
+  scan.click();
+  scan.click();
+  assert.deepEqual(bleOnOff(m), [true]);
+  releases.shift()();
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true, false]);
+  releases.shift()();
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true, false, true]);
+  // Even the snapshot of the first accepted scan arrived after retry.
+  radio.scan_id = 4;
+  radio.scan = "permission_denied";
+  m.panel.update(m.s);
+  assert.equal(scan.getAttribute("aria-pressed"), "true");
+  assert.equal(error.hidden, true);
+  m.panel.unmount();
+  assert.deepEqual(bleOnOff(m), [true, false, true]);
+  releases.shift()();
+  await tick();
+  assert.deepEqual(bleOnOff(m), [true, false, true, false]);
+  releases.shift()();
+});
 
 test("BLE: daftar kandidat hanya menawarkan ID yang diterima parser rute", async () => {
   const m = await mountVis();

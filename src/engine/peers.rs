@@ -31,12 +31,7 @@ impl Engine {
 
     pub(super) fn require_live(&self, peer: &DeviceId) -> Result<(), EngineError> {
         self.require_peer(peer)?;
-        let up = self
-            .core
-            .peers
-            .get(peer)
-            .and_then(|e| e.live.as_ref())
-            .is_some_and(|l| l.exposed);
+        let up = self.core.exposed(peer).is_some();
         if up {
             Ok(())
         } else {
@@ -97,7 +92,7 @@ impl Engine {
         self.core
             .peers
             .entry(peer)
-            .or_insert_with(|| new_entry(peer, cfg))
+            .or_insert_with(|| PeerEntry::new(peer, cfg))
     }
 
     pub(super) fn push_peer_params(&mut self, peer: DeviceId) {
@@ -145,15 +140,16 @@ impl Engine {
         Ok(Reply::Done)
     }
 
+    /// Manual removal saves first. Expired pairings revoke trust even if saving fails.
+    pub(super) fn records_without(&self, peer: DeviceId) -> Vec<api::PeerRecord> {
+        let mut records = self.core.trust.to_records();
+        records.retain(|r| r.id != peer);
+        records
+    }
+
     pub(super) fn cmd_forget(&mut self, peer: DeviceId) -> Result<Reply, EngineError> {
         self.require_peer(&peer)?;
-        let remaining: Vec<api::PeerRecord> = self
-            .core
-            .trust
-            .to_records()
-            .into_iter()
-            .filter(|r| r.id != peer)
-            .collect();
+        let remaining = self.records_without(peer);
         self.core
             .store
             .save_peers(&remaining)
@@ -211,7 +207,7 @@ impl Engine {
             });
             self.maybe_clear_target_roster();
         }
-        if let Some(live) = self.core.peers.get(&peer).and_then(|e| e.live.as_ref()) {
+        if let Some(live) = self.core.live(&peer) {
             // Hello sudah dibuat ketika sesi dimulai. Bila izin baru tidak bisa
             // dikirim berurutan sesudahnya, sesi baru akan membawa izin terkini.
             if old != perms
@@ -256,5 +252,24 @@ impl Engine {
         self.push_peer_params(peer);
         self.dirty();
         Ok(Reply::Done)
+    }
+}
+
+impl PeerEntry {
+    pub(super) fn new(id: DeviceId, backoff: BackoffCfg) -> Self {
+        PeerEntry {
+            id,
+            live: None,
+            dial: DialState {
+                backoff: Backoff::new(backoff),
+                inflight: false,
+                forced: false,
+                hold: false,
+            },
+            last_hello: None,
+            last_error: None,
+            pending_since: None,
+            roster_sent: None,
+        }
     }
 }

@@ -183,6 +183,7 @@ impl TailscaleStatus {
                 source: CandidateSource::Tailscale,
                 paired_hint: false,
                 ble_id: None,
+                rssi: None,
             })
             .collect()
     }

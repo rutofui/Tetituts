@@ -16,7 +16,8 @@
 use super::machine::{self, Core, Mailbox, ReleaseOp};
 use crate::wayland::ei_io;
 use ashpd::desktop::input_capture::{
-    ActivatedBarrier, Barrier as PBarrier, Capabilities, InputCapture,
+    ActivatedBarrier, Barrier as PBarrier, Capabilities, CreateSessionOptions, InputCapture,
+    ReleaseOptions, StartOptions,
 };
 use ashpd::desktop::Session;
 use reis::{ei, event::DeviceCapability, event::EiEvent, event::EiEventConverter};
@@ -376,14 +377,39 @@ async fn run(
     let mut ready = Some(ready);
     let res = async {
         let ic = InputCapture::new().await.map_err(io_err)?;
-        let (session, caps) = ic
-            .create_session(None, Capabilities::Keyboard | Capabilities::Pointer)
+        let wanted = Capabilities::Keyboard | Capabilities::Pointer;
+        let (session, caps) = if ic.version() >= 2 {
+            let session = ic
+                .create_session2(Default::default())
+                .await
+                .map_err(io_err)?;
+            let started = ic
+                .start(
+                    &session,
+                    None,
+                    StartOptions::default().set_capabilities(wanted),
+                )
+                .await
+                .and_then(|r| r.response());
+            match started {
+                Ok(response) => (session, response.capabilities()),
+                Err(error) => {
+                    let _ = session.close().await;
+                    return Err(io_err(error));
+                }
+            }
+        } else {
+            ic.create_session(
+                None,
+                CreateSessionOptions::default().set_capabilities(wanted),
+            )
             .await
-            .map_err(io_err)?;
+            .map_err(io_err)?
+        };
         let r = serve(
             &ic,
             &session,
-            caps.contains(Capabilities::Keyboard | Capabilities::Pointer),
+            caps.contains(wanted),
             &core,
             &mailbox,
             &mut ready,
@@ -406,8 +432,8 @@ async fn run(
 /// Penghalang ke portal; `Err(InvalidInput)` memuat id yang ditolak compositor. Bila ada yang
 /// ditolak, himpunan dikosongkan di portal (semua-atau-tidak).
 async fn apply_barriers(
-    ic: &InputCapture<'_>,
-    session: &Session<'_, InputCapture<'_>>,
+    ic: &InputCapture,
+    session: &Session<InputCapture>,
     zone_set: u32,
     barriers: &[Barrier],
 ) -> io::Result<()> {
@@ -416,7 +442,7 @@ async fn apply_barriers(
         .map(|(id, pos)| PBarrier::new(id, pos))
         .collect();
     let resp = ic
-        .set_pointer_barriers(session, &list, zone_set)
+        .set_pointer_barriers(session, &list, zone_set, Default::default())
         .await
         .map_err(io_err)?
         .response()
@@ -425,16 +451,15 @@ async fn apply_barriers(
     if failed.is_empty() {
         return Ok(());
     }
-    let _ = ic.set_pointer_barriers(session, &[], zone_set).await;
+    let _ = ic
+        .set_pointer_barriers(session, &[], zone_set, Default::default())
+        .await;
     Err(machine::failed_barriers_error(&failed))
 }
 
-async fn fetch_zone_set(
-    ic: &InputCapture<'_>,
-    session: &Session<'_, InputCapture<'_>>,
-) -> io::Result<u32> {
+async fn fetch_zone_set(ic: &InputCapture, session: &Session<InputCapture>) -> io::Result<u32> {
     let zones = ic
-        .zones(session)
+        .zones(session, Default::default())
         .await
         .map_err(io_err)?
         .response()
@@ -443,13 +468,18 @@ async fn fetch_zone_set(
 }
 
 async fn do_release(
-    ic: &InputCapture<'_>,
-    session: &Session<'_, InputCapture<'_>>,
+    ic: &InputCapture,
+    session: &Session<InputCapture>,
     op: ReleaseOp,
 ) -> io::Result<()> {
-    ic.release(session, op.activation, op.at)
-        .await
-        .map_err(io_err)
+    ic.release(
+        session,
+        ReleaseOptions::default()
+            .set_activation_id(op.activation)
+            .set_cursor_position(op.at),
+    )
+    .await
+    .map_err(io_err)
 }
 
 enum Ev<A, D, Z> {
@@ -462,8 +492,8 @@ enum Ev<A, D, Z> {
 }
 
 async fn serve(
-    ic: &InputCapture<'_>,
-    session: &Session<'_, InputCapture<'_>>,
+    ic: &InputCapture,
+    session: &Session<InputCapture>,
     caps_ok: bool,
     core: &Arc<Mutex<Core>>,
     mailbox: &Arc<Mailbox<Cmd>>,
@@ -482,7 +512,10 @@ async fn serve(
     let mut zones_changed = pin!(ic.receive_zones_changed().await.map_err(io_err)?);
     let mut closed = pin!(session.receive_closed().await.map_err(io_err)?);
 
-    let fd = ic.connect_to_eis(session).await.map_err(io_err)?;
+    let fd = ic
+        .connect_to_eis(session, Default::default())
+        .await
+        .map_err(io_err)?;
     let stream = UnixStream::from(fd);
     let _sock = EiSock(stream.try_clone()?);
     let (hs_tx, hs_rx) = channel();
@@ -504,7 +537,9 @@ async fn serve(
     }
 
     let mut zone_set = fetch_zone_set(ic, session).await?;
-    ic.enable(session).await.map_err(io_err)?;
+    ic.enable(session, Default::default())
+        .await
+        .map_err(io_err)?;
     match ready.take() {
         Some(r) if r.send(Ok(ei)).is_ok() => {}
         _ => return Ok(()), // `start` sudah menyerah
@@ -536,7 +571,7 @@ async fn serve(
         let now = Instant::now();
         match ev {
             Ev::Cmd(None) | Ev::Cmd(Some(Cmd::Stop)) => {
-                let _ = ic.disable(session).await;
+                let _ = ic.disable(session, Default::default()).await;
                 return Ok(());
             }
             Ev::Cmd(Some(Cmd::SetBarriers {
@@ -570,7 +605,9 @@ async fn serve(
             Ev::Deactivated(Some(d)) => lock(core).deactivated(now, d.activation_id()),
             Ev::Disabled(true) => {
                 lock(core).disabled(now);
-                ic.enable(session).await.map_err(io_err)?; // I4: Enable ulang
+                ic.enable(session, Default::default())
+                    .await
+                    .map_err(io_err)?; // I4: Enable ulang
             }
             Ev::Zones(Some(z)) => {
                 zone_set = match z.zone_set() {

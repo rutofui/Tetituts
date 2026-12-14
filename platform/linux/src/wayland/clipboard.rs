@@ -2,9 +2,10 @@
 //!
 //! C1 = protokol data-control latar belakang (`ext_data_control_v1`, cadangan
 //! `zwlr_data_control_manager_v1`), satu utas event pada koneksi Wayland sendiri (`os.rs`, hanya
-//! Linux). Tanpa koneksi Wayland atau manajer data-control = C3: `caps()` default,
+//! Linux). Jika tak tersedia, C2 meminta akses Clipboard pada sesi RemoteDesktop
+//! yang sama. Tanpa izin atau dukungan portal = C3: `caps()` default,
 //! `change_token()` = 0 konstan, operasi lain `Unsupported`; tidak ada polling/akses latar belakang
-//! di jalur itu. Portal Clipboard (C2) belum didukung.
+//! di jalur itu.
 //!
 //! KONSTRUKTOR BEKU: `wayland::clipboard::System::new(opts: &AdapterOpts) -> io::Result<System>`
 //! (impl `ClipboardBackend`). Mengubah tanda tangan ini butuh tiket/prosedur perubahan kontrak.
@@ -32,16 +33,18 @@
 
 use crate::AdapterOpts;
 use std::fmt::Write as _;
-use std::io::{self, Read};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
 use std::time::Duration;
-use tetituts::ports::{ClipCaps, ClipMeta, ClipRead, ClipWriteError, ClipboardBackend};
+use tetituts::ports::{
+    ClipCaps, ClipContent, ClipMeta, ClipRead, ClipWriteError, ClipboardBackend,
+};
 use tetituts::proto::ClipKind;
 
 #[cfg(target_os = "linux")]
 mod os;
+#[cfg(target_os = "linux")]
+pub(super) mod portal;
 
 const MIME_TEXT_UTF8: &str = "text/plain;charset=utf-8";
 const MIME_UTF8_STRING: &str = "UTF8_STRING";
@@ -101,7 +104,7 @@ fn classify(mimes: &[String]) -> Classified {
 
 fn encode_uri(path: &Path) -> String {
     let mut s = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
+    for &b in path.as_os_str().as_encoded_bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
                 s.push(b as char)
@@ -146,7 +149,7 @@ fn decode_uri(line: &str) -> Option<PathBuf> {
     if out.contains(&0) {
         return None;
     }
-    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    crate::unix_path(out)
 }
 
 /// Penguraian toleran: baris kosong, komentar `#`, dan baris bukan `file://` (mis. "copy" pada
@@ -157,6 +160,54 @@ fn decode_uri_list(text: &str) -> Vec<PathBuf> {
         .filter(|l| !l.starts_with('#'))
         .filter_map(decode_uri)
         .collect()
+}
+
+/// Keep the two transports identical for URI lists, text limits and origin markers.
+fn read_selection(
+    token: u64,
+    mimes: Option<&[String]>,
+    mut fetch: impl FnMut(&str, usize) -> io::Result<Vec<u8>>,
+) -> io::Result<ClipRead> {
+    let info = mimes.map(classify);
+    let (sensitive, ours) = info
+        .as_ref()
+        .map_or((false, false), |c| (c.sensitive, c.ours));
+    let done = |content| {
+        Ok(ClipRead {
+            token,
+            content,
+            sensitive,
+            ours,
+        })
+    };
+    let Some(mimes) = mimes else {
+        return done(ClipContent::Empty);
+    };
+    // Berkas didahulukan; uri-list tanpa satu pun `file://` lokal jatuh ke teks.
+    for m in [MIME_URI_LIST, MIME_GNOME_FILES] {
+        if has_mime(mimes, m) {
+            let bytes = fetch(m, MAX_URI_LIST)?;
+            let paths: Vec<PathBuf> = decode_uri_list(&String::from_utf8_lossy(&bytes));
+            if !paths.is_empty() {
+                return done(ClipContent::Files(paths));
+            }
+        }
+    }
+    let Some(m) = pick_text_mime(mimes) else {
+        return done(ClipContent::Empty);
+    };
+    let bytes = fetch(m, MAX_TEXT)?;
+    let text = String::from_utf8(bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Clipboard: the text is not valid UTF-8",
+        )
+    })?;
+    done(if text.is_empty() {
+        ClipContent::Empty
+    } else {
+        ClipContent::Text(text)
+    })
 }
 
 // ------------------------------------------------------------------ payload
@@ -173,7 +224,11 @@ fn text_payload(text: &str, profile: &str) -> Payload {
 
 /// Jalur harus mutlak dan tidak kosong (kontrak `write_files`).
 fn files_payload(paths: &[PathBuf], profile: &str) -> io::Result<Payload> {
-    if paths.is_empty() || paths.iter().any(|p| !p.is_absolute()) {
+    if paths.is_empty()
+        || paths
+            .iter()
+            .any(|p| !p.as_os_str().as_encoded_bytes().starts_with(b"/"))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Clipboard: the file list is empty or contains a relative path",
@@ -246,35 +301,44 @@ impl TokenState {
 
 // ------------------------------------------------------------------ baca pipa
 
-/// Baca ujung baca pipa sampai EOF, paling banyak `cap` byte, dalam `timeout`. Utas pembantu
-/// menahan pembaca sampai penulis menutup (ponytail: tanpa `poll`/O_NONBLOCK karena tidak boleh
-/// menambah dependensi; pemilik seleksi yang macet menyisakan satu utas sampai ia menutup pipa).
+/// Both transports use non-blocking pipes. Dropping a timed out future
+/// closes the descriptor even if the other application never closes its end.
+#[cfg(target_os = "linux")]
 fn read_limited(
-    mut r: impl Read + Send + 'static,
+    reader: impl Into<std::os::fd::OwnedFd>,
     cap: usize,
     timeout: Duration,
 ) -> io::Result<Vec<u8>> {
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let res = r
-            .by_ref()
-            .take(cap as u64 + 1)
-            .read_to_end(&mut buf)
-            .map(|_| buf);
-        let _ = tx.send(res);
-    });
-    match rx.recv_timeout(timeout) {
-        Ok(Ok(b)) if b.len() > cap => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "clipboard: isi melebihi batas",
-        )),
-        Ok(res) => res,
-        Err(_) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Clipboard: the selection owner did not respond",
-        )),
-    }
+    use futures_lite::io::AsyncReadExt;
+    let file = async_io::Async::new(std::fs::File::from(reader.into()))?;
+    zbus::block_on(futures_lite::future::or(
+        async {
+            let mut bytes = Vec::new();
+            file.take(cap as u64 + 1).read_to_end(&mut bytes).await?;
+            if bytes.len() > cap {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "Clipboard data exceeds the limit",
+                ));
+            }
+            Ok(bytes)
+        },
+        async {
+            async_io::Timer::after(timeout).await;
+            Err(io::ErrorKind::TimedOut.into())
+        },
+    ))
+}
+
+#[cfg(target_os = "linux")]
+async fn write_pipe(fd: std::os::fd::OwnedFd, bytes: &[u8]) -> io::Result<()> {
+    use futures_lite::io::AsyncWriteExt;
+    let mut file = async_io::Async::new(std::fs::File::from(fd))?;
+    futures_lite::future::or(file.write_all(bytes), async {
+        async_io::Timer::after(READ_TIMEOUT).await;
+        Err(io::ErrorKind::TimedOut.into())
+    })
+    .await
 }
 
 // ------------------------------------------------------------------ System
@@ -297,6 +361,16 @@ fn connect(_opts: &AdapterOpts) -> Option<Box<dyn ClipboardBackend>> {
 }
 
 impl System {
+    #[cfg(target_os = "linux")]
+    pub(super) fn portal_fallback(&mut self, opts: &AdapterOpts) -> Option<portal::Client> {
+        if self.inner.is_some() {
+            return None;
+        }
+        let client = portal::Client::new(&opts.profile);
+        self.inner = Some(Box::new(client.clone()));
+        Some(client)
+    }
+
     pub fn new(opts: &AdapterOpts) -> io::Result<System> {
         Ok(System {
             inner: connect(opts),
@@ -445,7 +519,8 @@ mod tests {
         let paths = vec![
             PathBuf::from("/home/u/a b.txt"),
             PathBuf::from("/tmp/%25 #? é/ü.png"),
-            PathBuf::from(std::ffi::OsString::from_vec(b"/tmp/\xff\xfe".to_vec())),
+            #[cfg(unix)]
+            crate::unix_path(b"/tmp/\xff\xfe".to_vec()).unwrap(),
         ];
         let p = files_payload(&paths, "prof").unwrap();
         let uri_list = String::from_utf8(p[0].1.clone()).unwrap();
@@ -534,6 +609,7 @@ mod tests {
         assert_eq!(t.token, 10);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_limited_caps_and_times_out() {
         let (r, mut w) = std::io::pipe().unwrap();

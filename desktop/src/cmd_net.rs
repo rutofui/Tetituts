@@ -11,7 +11,7 @@
 //!   Objek `{type, value}` ditolak deserialisasi (lihat tes di `main.rs`).
 
 use crate::app_rt::Rt;
-use crate::cmd_state::{done, invalid};
+use crate::ipc::invalid;
 use tetituts::engine::api::{EngineCommand, EngineError, DEFAULT_PORT};
 use tetituts::routes::RouteTarget;
 
@@ -24,7 +24,7 @@ fn browse_lan(rt: &Rt, on: bool, disabled: bool) -> Result<(), EngineError> {
     if disabled {
         return Ok(());
     }
-    done(rt, EngineCommand::BrowseLan(on))
+    rt.done(EngineCommand::BrowseLan(on))
 }
 
 #[cfg(feature = "dev-hooks")]
@@ -49,12 +49,12 @@ fn discovery_disabled(v: Option<&std::ffi::OsStr>) -> bool {
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn ble_browse(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::BrowseBle(on))
+    rt.done(EngineCommand::BrowseBle(on))
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn tailscale_probe(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::ProbeTailscale)
+    rt.done(EngineCommand::ProbeTailscale)
 }
 
 /// Batas nama host berlaku sebelum penambahan port. Teruskan ejaan asli
@@ -68,13 +68,13 @@ pub(crate) fn validate_ip_endpoint(endpoint: &str) -> Result<(), EngineError> {
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn diagnose(rt: tauri::State<'_, Rt>, endpoint: String) -> Result<(), EngineError> {
     validate_ip_endpoint(&endpoint)?;
-    done(&rt, EngineCommand::Diagnose { endpoint })
+    rt.done(EngineCommand::Diagnose { endpoint })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
 
     #[test]
     fn commands_are_forwarded() {

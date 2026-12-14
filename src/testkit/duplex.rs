@@ -199,10 +199,10 @@ fn both(st: &State) -> Vec<Waker> {
 }
 
 /// Bangunkan pembaca yang punya byte siap.
-fn wake_ready(core: &Core) {
+fn wake_ready(core: &Core) -> Option<Instant> {
     let now = core.now();
-    let wakers = {
-        let st = lock(&core.state);
+    let (wakers, next) = {
+        let mut st = lock(&core.state);
         let mut v = Vec::new();
         for reader in 0..2 {
             // pembaca `reader` membaca pipes[1 - reader]
@@ -213,9 +213,26 @@ fn wake_ready(core: &Core) {
                 }
             }
         }
-        v
+        // The OS may start the timer after even the last chunk became ready.
+        // Collect due readers and decide whether to retire under one lock, so
+        // a writer either joins this pass or starts a replacement timer.
+        let next = if st.timer_running {
+            let target = st
+                .pipes
+                .iter()
+                .flat_map(|p| p.chunks.iter())
+                .map(|c| c.ready_at)
+                .filter(|t| *t > now)
+                .min();
+            st.timer_running = target.is_some();
+            target
+        } else {
+            None
+        };
+        (v, next)
     };
     call(wakers);
+    next
 }
 
 fn spawn_timer(core: &Arc<Core>, st: &mut State) {
@@ -226,26 +243,11 @@ fn spawn_timer(core: &Arc<Core>, st: &mut State) {
     let weak = Arc::downgrade(core);
     std::thread::spawn(move || loop {
         let Some(core) = weak.upgrade() else { return };
-        let now = Instant::now();
-        let target = {
-            let mut st = lock(&core.state);
-            let next = st
-                .pipes
-                .iter()
-                .flat_map(|p| p.chunks.iter())
-                .map(|c| c.ready_at)
-                .filter(|t| *t > now)
-                .min();
-            if next.is_none() {
-                st.timer_running = false;
-            }
-            next
+        let Some(target) = wake_ready(&core) else {
+            return;
         };
-        let Some(target) = target else { return };
         drop(core);
         std::thread::sleep(target.saturating_duration_since(Instant::now()));
-        let Some(core) = weak.upgrade() else { return };
-        wake_ready(&core);
     });
 }
 
@@ -584,6 +586,28 @@ mod tests {
         assert_eq!(got1, got2);
         assert_eq!(t1, t2);
         assert_ne!(t1, t3);
+    }
+
+    #[test]
+    fn late_first_timer_tick_wakes_the_reader_before_retiring() {
+        let clock = ManualClock::new();
+        let (mut a, mut b) = duplex_pair(DuplexOpts {
+            rate_bytes_per_sec: Some(1),
+            clock: Some(clock.clone()),
+            ..Default::default()
+        });
+        let wb = counter(&mut b);
+        // Simulate the period between spawning a timer and its first poll.
+        lock(&a.core.state).timer_running = true;
+        a.try_write(b"x").unwrap();
+        let mut buf = [0];
+        assert_eq!(kind(b.try_read(&mut buf)), io::ErrorKind::WouldBlock);
+        assert_eq!(wb.load(Ordering::SeqCst), 0);
+        clock.advance(Duration::from_secs(2));
+        assert_eq!(wb.load(Ordering::SeqCst), 1);
+        assert!(!lock(&a.core.state).timer_running);
+        assert_eq!(b.try_read(&mut buf).unwrap(), 1);
+        assert_eq!(buf, [b'x']);
     }
 
     #[test]

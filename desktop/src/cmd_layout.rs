@@ -12,7 +12,7 @@
 //!   `{ doc, routes, conflicts }` (`layout_apply`); `layout_preview` -> `()`, hasilnya lewat event.
 
 use crate::app_rt::Rt;
-use crate::cmd_state::{done, invalid, to_json, unexpected};
+use crate::ipc::{invalid, to_json, unexpected};
 use serde_json::{json, Value};
 use tetituts::engine::api::{DetectedMonitors, EngineCommand, EngineError, Reply};
 use tetituts::layout_doc::LayoutDoc;
@@ -41,7 +41,7 @@ pub fn layout_preview(
     req: u64,
     doc: LayoutDoc,
 ) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::PreviewLayout { req, doc })
+    rt.done(EngineCommand::PreviewLayout { req, doc })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -82,12 +82,11 @@ pub fn layout_apply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
     use tetituts::engine::api::AppState;
 
     fn layout_reply() -> Reply {
-        let state: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let state: AppState = crate::testkit::fixture_state();
         let l = state.layout;
         Reply::Layout {
             doc: l.doc,

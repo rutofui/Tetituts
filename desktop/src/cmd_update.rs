@@ -1,7 +1,10 @@
 //! Pembaruan aplikasi melalui artefak rilis yang diverifikasi oleh Tauri.
 
+use crate::ipc::unavailable;
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+use crate::lifecycle::LifecyclePermit;
 use serde::Serialize;
-use tetituts::engine::api::{codes, EngineError};
+use tetituts::engine::api::EngineError;
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use std::time::{Duration, Instant};
@@ -9,69 +12,6 @@ use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use tauri_plugin_updater::{Updater, UpdaterExt};
-
-/// The actor owns admission. An installer error releases exactly this epoch.
-pub(crate) struct LifecyclePermit<'a> {
-    engine: &'a tetituts::engine::EngineHandle,
-    epoch: u64,
-    released: bool,
-}
-
-impl<'a> LifecyclePermit<'a> {
-    pub fn acquire(engine: &'a tetituts::engine::EngineHandle) -> Result<Self, EngineError> {
-        use tetituts::engine::api::{EngineCommand, Reply};
-        match engine.call_timeout(
-            EngineCommand::AcquireLifecycle,
-            std::time::Duration::from_secs(4),
-        )? {
-            Reply::LifecyclePermit { epoch } => Ok(Self {
-                engine,
-                epoch,
-                released: false,
-            }),
-            _ => Err(unavailable(
-                "The engine did not confirm permission to restart.",
-            )),
-        }
-    }
-
-    fn release(&mut self) -> Result<(), EngineError> {
-        use tetituts::engine::api::{EngineCommand, Reply};
-        match self.engine.call_timeout(
-            EngineCommand::ReleaseLifecycle(self.epoch),
-            std::time::Duration::from_secs(2),
-        )? {
-            Reply::Done => {
-                self.released = true;
-                Ok(())
-            }
-            _ => Err(unavailable(
-                "The engine did not confirm the end of the update check.",
-            )),
-        }
-    }
-
-    pub fn shutdown(self) -> Result<(), EngineError> {
-        use tetituts::engine::api::{EngineCommand, Reply};
-        match self.engine.call_timeout(
-            EngineCommand::ShutdownLifecycle(self.epoch),
-            std::time::Duration::from_secs(8),
-        )? {
-            Reply::Done => Ok(()),
-            _ => Err(unavailable(
-                "The engine did not confirm a complete shutdown.",
-            )),
-        }
-    }
-}
-
-impl Drop for LifecyclePermit<'_> {
-    fn drop(&mut self) {
-        if !self.released {
-            let _ = self.release();
-        }
-    }
-}
 
 #[derive(Serialize)]
 pub struct UpdateInfo {
@@ -127,10 +67,6 @@ fn unavailable_reason<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Option<&'
     None
 }
 
-fn unavailable(reason: &str) -> EngineError {
-    EngineError::new(codes::NOT_AVAILABLE, reason)
-}
-
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn update_error(error: tauri_plugin_updater::Error) -> EngineError {
     EngineError::new("pembaruan_gagal", error.to_string())
@@ -177,8 +113,7 @@ fn ensure_idle<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> Result<(), Engin
     // A local pointer in the snapshot says nothing about active followers.
     // Release the probe before the network operation. Installation must obtain
     // a fresh permit after download, even when this probe succeeded.
-    let mut permit = LifecyclePermit::acquire(&rt.engine)?;
-    permit.release()
+    LifecyclePermit::probe(&rt.engine)
 }
 
 #[tauri::command]
@@ -201,11 +136,15 @@ pub async fn app_update_check<R: tauri::Runtime>(
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
-#[cfg(any(not(target_os = "windows"), test))]
-fn install_when_idle<R: tauri::Runtime>(
+fn install_access<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    install: impl FnOnce() -> Result<(), EngineError>,
-) -> Result<(), EngineError> {
+) -> Result<
+    (
+        LifecyclePermit,
+        tauri::State<'_, crate::profile::PackageUse>,
+    ),
+    EngineError,
+> {
     let rt = app
         .try_state::<crate::app_rt::Rt>()
         .ok_or_else(|| unavailable("Device state is unavailable."))?;
@@ -213,8 +152,27 @@ fn install_when_idle<R: tauri::Runtime>(
     let usage = app
         .try_state::<crate::profile::PackageUse>()
         .ok_or_else(|| unavailable("The application package reservation is unavailable."))?;
-    let reservation = usage.reserve_install().map_err(|e|
-        EngineError::new("paket_sibuk", format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {e}")))?;
+    Ok((permit, usage))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+fn reserve_package(
+    usage: &crate::profile::PackageUse,
+) -> Result<crate::profile::PackageInstall, EngineError> {
+    usage.reserve_install().map_err(|error| EngineError::new(
+        "paket_sibuk",
+        format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {error}"),
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+#[cfg(any(not(target_os = "windows"), test))]
+fn install_when_idle<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    install: impl FnOnce() -> Result<(), EngineError>,
+) -> Result<(), EngineError> {
+    let (permit, usage) = install_access(app)?;
+    let reservation = reserve_package(&usage)?;
     install()?;
     // The package has changed. Hold its reservation until process exit even if teardown times out.
     app.manage(reservation);
@@ -227,19 +185,11 @@ fn install_windows<R: tauri::Runtime>(
     update: &tauri_plugin_updater::Update,
     package: &[u8],
 ) -> Result<(), EngineError> {
-    let rt = app
-        .try_state::<crate::app_rt::Rt>()
-        .ok_or_else(|| unavailable("Device state is unavailable."))?;
-    let permit = LifecyclePermit::acquire(&rt.engine)?;
-    let usage = app
-        .try_state::<crate::profile::PackageUse>()
-        .ok_or_else(|| unavailable("The application package reservation is unavailable."))?;
+    let (permit, usage) = install_access(app)?;
     let profile = app
         .try_state::<crate::profile::Profile>()
         .ok_or_else(|| unavailable("The active update profile is unavailable."))?;
-    let reservation = usage.reserve_install().map_err(|e| {
-        EngineError::new("paket_sibuk", format!("Could not reserve this installation. Close Tetituts in every other profile and retry. {e}"))
-    })?;
+    let reservation = reserve_package(&usage)?;
     let launch_error = |error: Box<dyn std::error::Error + Send + Sync>| {
         EngineError::new("pembaruan_gagal", error.to_string())
     };
@@ -372,8 +322,8 @@ mod tests {
 
     #[test]
     fn fake_installer_requires_both_permissions_and_rolls_back_errors() {
-        use crate::cmd_state::testkit::Harness;
         use crate::profile::PackageUse;
+        use crate::testkit::Harness;
         use tetituts::engine::api::{EngineCommand as Cmd, Reply};
 
         let h = Harness::with_reply(|cmd| match cmd {
@@ -409,7 +359,9 @@ mod tests {
         assert!(launch().is_ok(), "failure restores shared package use");
         install_when_idle(app, || Ok(())).unwrap();
         assert!(launch().is_err(), "success keeps reservation through exit");
-        assert!(h.sent().contains(&Cmd::ShutdownLifecycle(4)));
+        assert!(h
+            .sent()
+            .ends_with(&[Cmd::AcquireLifecycle, Cmd::ShutdownLifecycle(4)]));
     }
 
     #[test]
@@ -657,7 +609,7 @@ mod tests {
 
     #[test]
     fn update_uses_engine_admission_before_download_and_again_at_install() {
-        use crate::cmd_state::testkit::Harness;
+        use crate::testkit::Harness;
         use std::sync::{
             atomic::{AtomicBool, Ordering},
             Arc,

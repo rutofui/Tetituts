@@ -37,3 +37,34 @@ export function clipboardScope(state) {
 export function clipboardSummary(state) {
   return clipboardScope(state).summary;
 }
+
+// Only the controller can relay a file offer. Prefer an online direct route
+// even when a relay route is also advertised for that device.
+export function fileRecipients(state) {
+  const nameOf = (id) => deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`);
+  if (!state) return [];
+  // An offline peer may still have a usable route via the controller.
+  const roster = state.me?.controller ? [] : state.roster ?? [];
+  const relayIds = new Set(roster.map((r) => r.id));
+  const direct = (state.peers ?? []).filter((p) => p.online || !relayIds.has(p.id)).map((p) => {
+    const name = nameOf(p.id);
+    const fix = p.online && !p.my_perms?.files_send;
+    let why = null;
+    if (p.pending_pair) why = "finish pairing first";
+    else if (!p.online) why = "device disconnected";
+    else if (fix) why = `Please allow this computer to send files to ${name}.`;
+    else if (p.their_perms?.files_receive === false || (Array.isArray(p.caps) && !p.caps.includes("file_receive"))) {
+      why = "this device is not accepting files";
+    }
+    return { id: p.id, name, label: p.receive_label, why, fix: fix && !p.pending_pair, connect: !p.online || !!p.pending_pair };
+  });
+  if (state.me?.controller) return direct;
+
+  // The engine sends to connected peers directly, even if neither controls input.
+  const directIds = new Set(direct.map((p) => p.id));
+  const relayed = roster.filter((r) => !directIds.has(r.id)).map((r) => ({
+    id: r.id, name: nameOf(r.id), label: r.receive_label, relayed: true,
+    why: !r.files_receive ? "this device is not accepting files" : null,
+  }));
+  return direct.concat(relayed);
+}

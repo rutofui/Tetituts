@@ -122,10 +122,6 @@ impl MockHost {
     pub fn drain_jobs(&mut self) -> Vec<Box<dyn Any + Send>> {
         self.jobs_rx.try_iter().collect()
     }
-
-    pub fn events(&self) -> Vec<&EngineEvent> {
-        self.emitted.iter().collect()
-    }
 }
 
 impl HookHost for MockHost {

@@ -1,7 +1,7 @@
-# This workflow verifies that the macOS and Windows apps compile without physical devices.
-# Enable include_linux to run the Linux and Wayland checks.
+# Compile all three desktop targets without physical devices. Linux also
+# exercises GTK and WebKit under Xvfb and headless Sway, plus private D-Bus services.
 # It uses no secrets. The desktop/packaging scripts handle local bundling and signing.
-# The macOS `ble` job builds the experimental feature, runs ble_gate, and runs Clippy.
+# The macOS `ble` job isolates the radio feature, runs ble_gate, and runs Clippy.
 # Standard desktop builds omit `dev-hooks`.
 # Third-party actions are pinned to commit SHAs, with versions in comments. Rust is pinned to the
 # project's local rustc and Cargo version (1.99.1) so `cargo fmt --check` stays consistent.
@@ -17,10 +17,6 @@ on:
     - cron: '37 3 * * 1'
   workflow_dispatch:
     inputs:
-      include_linux:
-        description: Include experimental Linux builds
-        type: boolean
-        default: false
       include_link_performance:
         description: Include link latency and queue measurements
         type: boolean
@@ -51,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: ${{ fromJSON((inputs.include_linux || github.event_name == 'schedule') && '["macos", "windows", "linux"]' || '["macos", "windows"]') }}
+        platform: [macos, windows, linux]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
@@ -65,12 +61,13 @@ jobs:
             .
             desktop
             platform/${{ matrix.platform }}
+            platform/ble
 
       - name: System dependencies (Ubuntu, Tauri 2)
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          # libayatana-appindicator3-dev: K-9, tray-icon panics at runtime if this library is missing.
+          # Exercise the same AppIndicator library bundled for tray-enabled desktops.
           # libdbus-1-dev: keyring sync-secret-service. libxdo-dev: Tauri/tao dependency.
           # platform/linux uses pure Rust x11rb without libxcb. The libx11-dev/libxcb*/libxtst/libxi packages
           # are only for tao/webkit (X11) and Xvfb.
@@ -78,10 +75,27 @@ jobs:
             build-essential pkg-config libssl-dev libdbus-1-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
             libgtk-3-dev libx11-dev libxtst-dev libxi-dev \
-            xvfb xauth
+            xvfb xauth dbus-daemon sway wl-clipboard
 
       - name: Build the desktop app without dev-hooks
         run: cargo build --locked --manifest-path desktop/Cargo.toml
+
+      - name: Check the desktop without optional backends
+        run: cargo check --locked --manifest-path desktop/Cargo.toml --no-default-features --all-targets
+
+      - name: Check each Linux backend independently
+        if: runner.os == 'Linux'
+        run: |
+          for backend in ble wayland; do
+            cargo check --locked --manifest-path desktop/Cargo.toml --no-default-features --features "$backend" --all-targets
+          done
+
+      - name: Test the Bluetooth adapter without a radio
+        run: cargo test --locked --manifest-path platform/ble/Cargo.toml -- --test-threads=1
+
+      - name: Exercise discovery and GATT registration on a private BlueZ bus
+        if: runner.os == 'Linux'
+        run: cargo test --locked --manifest-path platform/ble/Cargo.toml --lib private_bluez -- --ignored --test-threads=1
 
       # X-DIST-NOHOOKS checks a distribution binary for test hooks and exercises signing with stubs.
       - name: Test packaging (macOS)
@@ -114,44 +128,66 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 
+      - name: Test the Linux WebView with fake IPC and 200% zoom
+        if: runner.os == 'Linux'
+        env:
+          XDG_SESSION_TYPE: x11
+          GDK_BACKEND: x11
+          NO_AT_BRIDGE: "1"
+          WEBKIT_DISABLE_DMABUF_RENDERER: "1"
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks
+          dbus-run-session -- xvfb-run -a -s "-noreset -screen 0 1920x1080x24" \
+            desktop/target/debug/tetituts-desktop --self-test ui --report "$RUNNER_TEMP/webview.json"
+          python3 desktop/ui-tests/check-webview.py "$RUNNER_TEMP/webview.json"
+
+      - name: Test the Wayland WebView at 200% on a wide tiled output
+        if: runner.os == 'Linux'
+        run: python3 -B desktop/ui-tests/wayland.py
+
+      - name: Test WebView2 with fake IPC and an isolated profile
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $window = (Get-Content -Raw desktop/tauri.conf.json | ConvertFrom-Json -AsHashtable).app.windows[0]
+          $window.visible = $false
+          $window.focus = $false
+          $env:TAURI_CONFIG = ConvertTo-Json @{app=@{windows=@($window)}} -Compress -Depth 12
+          cargo build --locked --manifest-path desktop/Cargo.toml --features dev-hooks
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $env:RUNNER_TEMP 'tetituts-webview'
+          $app = Start-Process -FilePath (Resolve-Path 'desktop/target/debug/tetituts-desktop.exe').Path `
+            -WorkingDirectory $env:RUNNER_TEMP -ArgumentList '--self-test','ui','--report','webview.json' `
+            -WindowStyle Hidden -PassThru
+          if (!$app.WaitForExit(60000)) { $app.Kill(); throw 'WebView2 self-test timed out' }
+          if ($app.ExitCode -ne 0) { exit $app.ExitCode }
+          python -B desktop/ui-tests/check-webview.py (Join-Path $env:RUNNER_TEMP 'webview.json')
+
       - name: Test desktop
         if: runner.os != 'Linux'
         run: cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 
       - name: Test the platform crate (${{ matrix.platform }})
+        if: runner.os != 'Linux'
         run: cargo test --locked --manifest-path platform/${{ matrix.platform }}/Cargo.toml -- --test-threads=1
 
-  # Experimental Wayland backend on Ubuntu. The `wayland` feature is disabled by default.
-  wayland:
-    if: inputs.include_linux || github.event_name == 'schedule'
-    name: desktop --features wayland (ubuntu)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master 2026-11-30
-        with:
-          toolchain: "1.99.1"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: |
-            .
-            desktop
-            platform/linux
-      - name: System dependencies (Ubuntu, Tauri 2)
+      - name: Test X11, GTK drag and drop, and Wayland portals
+        if: runner.os == 'Linux'
+        env:
+          XDG_SESSION_TYPE: x11
+          GDK_BACKEND: x11
+          NO_AT_BRIDGE: "1"
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev libdbus-1-dev \
-            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev \
-            libgtk-3-dev libx11-dev libxtst-dev libxi-dev \
-            xvfb xauth
-      - name: Build desktop --features wayland
-        run: cargo build --locked --manifest-path desktop/Cargo.toml --features wayland
-      - name: Test desktop --features wayland (Xvfb)
-        run: xvfb-run -a cargo test --locked --manifest-path desktop/Cargo.toml --features wayland -- --test-threads=1
-      - name: Test platform/linux --features wayland
-        run: cargo test --locked --manifest-path platform/linux/Cargo.toml --features wayland
+          xvfb-run -a -s "-noreset -screen 0 1920x1080x24" \
+            cargo test --locked --manifest-path platform/linux/Cargo.toml --all-features --lib -- \
+            --include-ignored --test-threads=1
+
+      - name: Test Wayland monitors and clipboard in a private headless Sway session
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --manifest-path platform/linux/Cargo.toml --all-features \
+            --test wayland_desktop -- --ignored --test-threads=1
 
   # Run synthetic UI tests on macOS. Distribution builds never include dev hooks.
   dev-hooks:
@@ -189,7 +225,7 @@ jobs:
           retention-days: 7
 
   # K-36 (board:406, review-WS-74 F-7): the BLE feature gate test requires `ble` (mutant G1 survived
-  # without it). Experimental BLE is outside the `test` matrix. This job runs `ble_gate` and Clippy.
+  # without it). Also verify the BLE-only build, independently of the defaults.
   ble:
     name: desktop --features ble (macos)
     runs-on: macos-latest
@@ -207,9 +243,9 @@ jobs:
             desktop
             platform/macos
       - name: Test the BLE feature gate (--features ble)
-        run: cargo test --locked --manifest-path desktop/Cargo.toml --features ble --bins ble_gate -- --test-threads=1
+        run: cargo test --locked --manifest-path desktop/Cargo.toml --no-default-features --features ble --bins ble_gate -- --test-threads=1
       - name: clippy desktop --features ble
-        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets --features ble -- -D warnings
+        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets --no-default-features --features ble -- -D warnings
 
   # JavaScript UI tests (node:test without npm dependencies) and Rust formatting.
   ui-and-fmt:
@@ -231,7 +267,10 @@ jobs:
           python3 -B desktop/packaging/tests/test-release-gate.py
       - name: Test the UI
         run: node --test --test-concurrency=1 desktop/ui-tests/*.test.mjs
-      - name: rustfmt (root and desktop)
+      - name: rustfmt (root, desktop, and adapters)
         run: |
           cargo fmt --check
           cargo fmt --check --manifest-path desktop/Cargo.toml
+          for platform in ble linux macos windows; do
+            cargo fmt --check --manifest-path "platform/$platform/Cargo.toml"
+          done

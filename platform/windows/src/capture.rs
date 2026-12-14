@@ -954,11 +954,11 @@ impl CaptureControl for Control {
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {
-        lock(&self.state).set_chord(chord)
+        lock(&self.state).settings.set_chord(chord)
     }
 
     fn set_watchdog(&self, max: Option<Duration>) -> io::Result<()> {
-        lock(&self.state).set_watchdog(max)
+        lock(&self.state).settings.set_watchdog(max)
     }
 
     fn stop(self: Box<Self>) {

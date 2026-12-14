@@ -667,11 +667,43 @@ fn file_target_to_hub_is_byte_exact_and_direct() {
 }
 
 #[test]
+fn reviewed_file_routes_cannot_silently_change_in_either_direction() {
+    let r = Rig::new();
+    r.auto_accept_all();
+    let src = write_file(r.scratch.path(), "reviewed.bin", 4096, 17);
+    let request = |relayed| Cmd::SendFilesOnRoute {
+        peer: r.c.id,
+        paths: vec![src.clone()],
+        relayed,
+    };
+    // A has a direct session with C. B can only reach C via A.
+    for (sender, relayed) in [(&r.a, true), (&r.b, false)] {
+        let error = sender.call(request(relayed)).unwrap_err();
+        assert!(
+            error.message.contains("delivery route changed"),
+            "{error:?}"
+        );
+    }
+    assert!(r.c.sharing_view().transfers.is_empty());
+    let Reply::Offer { offer } = r.a.call_ok(request(false)) else {
+        panic!("missing offer")
+    };
+    wait_done(&r.a, offer);
+    assert_same_file(&src, &recv_dir(&r.c).join("reviewed.bin"));
+}
+
+#[test]
 fn file_target_to_target_is_relayed_by_the_hub() {
     let r = Rig::new();
     r.auto_accept_all();
     let src = write_file(r.scratch.path(), "relay.bin", 400_000, 3);
-    let offer = send(&r.b, r.c.id, std::slice::from_ref(&src));
+    let Reply::Offer { offer } = r.b.call_ok(Cmd::SendFilesOnRoute {
+        peer: r.c.id,
+        paths: vec![src.clone()],
+        relayed: true,
+    }) else {
+        panic!("missing relay offer")
+    };
     let at_c = wait_incoming(&r.c, &[], "tawaran relay tiba di C", |_| true);
     assert_eq!(
         at_c.origin.as_ref().map(|o| o.device),

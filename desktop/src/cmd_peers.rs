@@ -8,39 +8,29 @@
 //! - Kode galat dari engine (mis. `bukan_pengendali`, `peer_tidak_dikenal`) diteruskan apa adanya.
 
 use crate::app_rt::Rt;
-use crate::cmd_state::done;
 use crate::hex_arg::PeerArg;
 use tetituts::engine::api::{EngineCommand, EngineError};
 use tetituts::proto::Perms;
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn peer_connect(rt: tauri::State<'_, Rt>, peer: PeerArg) -> Result<(), EngineError> {
-    done(
-        &rt,
-        EngineCommand::Connect {
-            peer: peer.device_id(),
-        },
-    )
+    rt.done(EngineCommand::Connect {
+        peer: peer.device_id(),
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn peer_disconnect(rt: tauri::State<'_, Rt>, peer: PeerArg) -> Result<(), EngineError> {
-    done(
-        &rt,
-        EngineCommand::Disconnect {
-            peer: peer.device_id(),
-        },
-    )
+    rt.done(EngineCommand::Disconnect {
+        peer: peer.device_id(),
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn peer_forget(rt: tauri::State<'_, Rt>, peer: PeerArg) -> Result<(), EngineError> {
-    done(
-        &rt,
-        EngineCommand::Forget {
-            peer: peer.device_id(),
-        },
-    )
+    rt.done(EngineCommand::Forget {
+        peer: peer.device_id(),
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -49,13 +39,10 @@ pub fn peer_set_perms(
     peer: PeerArg,
     perms: Perms,
 ) -> Result<(), EngineError> {
-    done(
-        &rt,
-        EngineCommand::SetPerms {
-            peer: peer.device_id(),
-            perms,
-        },
-    )
+    rt.done(EngineCommand::SetPerms {
+        peer: peer.device_id(),
+        perms,
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -65,20 +52,17 @@ pub fn peer_set_options(
     auto_connect: bool,
     swap_ctrl_cmd: bool,
 ) -> Result<(), EngineError> {
-    done(
-        &rt,
-        EngineCommand::SetPeerOptions {
-            peer: peer.device_id(),
-            auto_connect,
-            swap_ctrl_cmd,
-        },
-    )
+    rt.done(EngineCommand::SetPeerOptions {
+        peer: peer.device_id(),
+        auto_connect,
+        swap_ctrl_cmd,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
 
     const P: PeerArg = crate::hex_arg::HexId([0x11; 32]);
 

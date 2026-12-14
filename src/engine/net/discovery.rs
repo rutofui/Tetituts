@@ -38,8 +38,8 @@ impl Net {
                         }
                     }
                     Ok(None) => thread::sleep(poll),
-                    Err(e) => {
-                        ev.net(NetEvent::LanStopped(e.kind()));
+                    Err(_) => {
+                        ev.net(NetEvent::LanStopped);
                         return;
                     }
                 }
@@ -48,85 +48,6 @@ impl Net {
         .map_err(|e| EngineError::new("gagal_penemuan", e.kind().to_string()))?;
         self.browse = Some(stop);
         Ok(())
-    }
-
-    /// `BrowseBle(on)`: selama `Adapters.ble` kosong (`attach_ble` tak dipanggil) ->
-    /// `Err(belum_tersedia)`. Selain itu `BleTransport::browse` di thread transport;
-    /// kandidat -> `NetEvent::BleFound`. Berhenti membuang kandidat BLE.
-    /// Iklan (peripheral) dan `connect` ada di `set_listening`/dial/pairing.
-    pub fn browse_ble(&mut self, on: bool) -> Result<(), EngineError> {
-        let Some(ble) = self.ble.clone() else {
-            return Err(EngineError::not_available());
-        };
-        if !on {
-            if let Some(stop) = self.ble_browse.take() {
-                stop.store(true, Ordering::SeqCst);
-                ble.host.post(|t| {
-                    let (tx, _rx) = mpsc::channel();
-                    let _ = t.browse(false, tx);
-                });
-            }
-            self.ble_cands.clear();
-            return Ok(());
-        }
-        if self.ble_browse.is_some() {
-            return Ok(());
-        }
-        if self.down {
-            return Err(EngineError::stopped());
-        }
-        let (tx, rx) = mpsc::channel::<BleCandidate>();
-        let ev = self.ev.clone();
-        let err_ev = ev.clone();
-        ble.host.post(move |t| {
-            if let Err(e) = t.browse(true, tx) {
-                err_ev.net(NetEvent::BleStopped(e.kind()));
-            }
-        });
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        spawn_named("tetituts-ble-browse", move || {
-            while !flag.load(Ordering::Relaxed) {
-                match rx.recv_timeout(ACCEPT_POLL * 5) {
-                    Ok(found) => {
-                        if !ev.net(NetEvent::BleFound(found)) {
-                            return;
-                        }
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
-        })
-        .map_err(|e| EngineError::new("gagal_penemuan", e.kind().to_string()))?;
-        self.ble_browse = Some(stop);
-        Ok(())
-    }
-
-    /// Terapkan `NetEvent::BleFound`; `true` bila daftar kandidat berubah. Hanya selama
-    /// `BrowseBle` hidup; id yang tidak membentuk `ble://<id>` sah dibuang.
-    pub fn apply_ble_found(&mut self, found: BleCandidate) -> bool {
-        if self.ble_browse.is_none() || !routes::valid_ble_id(&found.id) {
-            return false;
-        }
-        if let Some(old) = self.ble_cands.iter_mut().find(|c| c.id == found.id) {
-            let changed = *old != found;
-            *old = found;
-            return changed;
-        }
-        if self.ble_cands.len() >= MAX_BLE_CANDIDATES {
-            self.ble_cands.remove(0);
-        }
-        self.ble_cands.push(found);
-        true
-    }
-
-    /// Browse/iklan BLE berhenti sendiri (galat platform): lepas keadaan browse.
-    pub fn apply_ble_stopped(&mut self) {
-        if let Some(stop) = self.ble_browse.take() {
-            stop.store(true, Ordering::SeqCst);
-        }
-        self.ble_cands.clear();
     }
 
     /// `ProbeTailscale`: pekerja `tailscale::status()` -> `NetEvent::Tailscale`.
@@ -149,11 +70,13 @@ impl Net {
     /// Jabat tangan diagnosis memakai ALPN `pair/1` (menerima sertifikat server mana
     /// pun); ia membuktikan layanan Tetituts menjawab, bukan identitas peer.
     pub fn diagnose(&mut self, endpoint: String) {
-        let cx = self.dial_cx();
+        let identity = self.identity.clone();
+        let timeout = self.init_tuning.handshake_timeout;
+        let ev = self.ev.clone();
         let _ = spawn_named("tetituts-diagnose", move || {
             let mut handshake = |stream: TcpStream, _addr: SocketAddr| -> io::Result<()> {
                 let _ = stream.set_nodelay(true);
-                connect_pairing(stream, &cx.identity, cx.timeout)
+                connect_pairing(stream, &identity, timeout)
                     .map(|_| ())
                     .map_err(io_of)
             };
@@ -163,7 +86,7 @@ impl Net {
                 &DiagOptions::default(),
                 &mut handshake,
             );
-            cx.ev.net(NetEvent::Diagnosis { endpoint, steps });
+            ev.net(NetEvent::Diagnosis { endpoint, steps });
         });
     }
 
@@ -370,6 +293,7 @@ impl Net {
                 .as_ref()
                 .is_some_and(|id8| trusted_id8.contains_key(id8)),
             ble_id: None,
+            rssi: None,
         });
         // `paired_hint` Tailscale: node yang IP/MagicDNS-nya sudah diautentikasi untuk peer tepercaya.
         let bound: Vec<String> = self
@@ -400,6 +324,7 @@ impl Net {
                         .any(|(t, _)| *t == known)
                 }),
                 ble_id: Some(c.id.clone()),
+                rssi: c.rssi,
             }
         });
         lan.chain(ts).chain(ble).collect()

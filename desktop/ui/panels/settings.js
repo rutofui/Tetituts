@@ -1,9 +1,11 @@
 import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { EVENTS } from "../lib/ipc.js";
-import { element } from "../lib/dom.js";
-import { supportFor, localOs, availableBackends, renderSupportLabel, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
+import { element, listenerScope } from "../lib/dom.js";
+import { createSettingsDraft, displayFolder, patchKey } from "../lib/settings.js";
+import { supportFor, localOs, matrixOs, availableBackends, renderSupportLabel, bleProblem, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
 
-const MAX_NAME_BYTES = 63; // proto::MAX_NAME_BYTES
+export { chordValid, validateSettings } from "../lib/settings.js";
+
 const MODS = ["ctrl", "alt", "shift", "meta"];
 const EXPERIMENTAL = [
   ["drag_native", "Drag files between devices"],
@@ -11,53 +13,16 @@ const EXPERIMENTAL = [
   ["wayland", "Wayland"],
 ];
 
-/** Port `Chord::is_valid` + aturan desktop (cmd_settings::validate_for): key dikenal dan minimal
- *  satu dari Ctrl, Alt/Option, atau Meta aktif. Shift saja ditolak karena akan memakan ketikan
- *  huruf besar dan simbol di perangkat yang sedang dikendalikan. */
-export function chordValid(chord) {
-  return !!chord && KEY_LABELS.has(chord.key) && ["ctrl", "alt", "meta"].some((m) => chord[m] === true);
-}
-
-const utf8Len = (s) => new TextEncoder().encode(s).length;
-
-/** Validasi Settings (port boleh berupa string dari kontrol). -> { ok, errors: { <bidang>: pesan } } */
-export function validateSettings(s) {
-  const errors = {};
-  const rawName = typeof s?.name === "string" ? s.name : "";
-  const name = rawName.trim();
-  if (!name) errors.name = "Enter a device name.";
-  else if (/[\x00-\x1f\x7f]/.test(rawName)) errors.name = "Remove control characters from the device name.";
-  else if (utf8Len(name) > MAX_NAME_BYTES) errors.name = `Keep the device name to ${MAX_NAME_BYTES} bytes or less.`;
-  const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
-  const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
-  if (!Number.isInteger(port) || port < 1 || port > 65535) errors.port = "Enter a whole number from 1 to 65535 for the port.";
-  if (!chordValid(s?.chord)) {
-    errors.chord = KEY_LABELS.has(s?.chord?.key) && s?.chord?.shift
-      ? "Add Ctrl, Alt/Option, or Cmd/Win. Using Shift alone interferes with typing capital letters."
-      : "Choose Ctrl, Alt/Option, or Cmd/Win, plus one main key.";
-  }
-  return { ok: Object.keys(errors).length === 0, errors };
-}
-
 const errText = (e) => e?.message ?? String(e);
 const AUTO_UPDATE_KEY = "tetituts.autoUpdate";
-
-// Keep the canonical path for IPC. Only ordinary Windows drives and UNC shares
-// have a shorter equivalent. Other device namespaces must stay intact.
-function displayFolder(path, os) {
-  if (os !== "windows") return path;
-  return path.replace(/^\\\\\?\\(?=[a-z]:\\)/i, "").replace(/^\\\\\?\\UNC\\/i, "\\\\");
-}
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const el = element.bind(null, doc);
-  const cleanups = [];
-  const on = (node, ev, fn) => { node.addEventListener(ev, fn); cleanups.push(() => node.removeEventListener(ev, fn)); };
+  const subscriptions = listenerScope();
+  const { on } = subscriptions;
 
   let alive = true;
-  let latest = null; // Settings terbaru dari backend (settings_get / state.settings); dasar collect()
-  const touched = new Set(); // nama kontrol yang disunting pengguna; tidak ditimpa refill
   let saving = false;
   let actual = ctx.state?.get?.()?.me;
   let bindError = "";
@@ -65,6 +30,7 @@ export function mount(root, ctx) {
   let picking = false;
   let installing = false;
   let support = ctx.state?.get?.()?.support;
+  let backends = ctx.state?.get?.()?.backends;
 
   // ---- DOM ----
   const form = el("div", { class: "settings-form" });
@@ -122,7 +88,9 @@ export function mount(root, ctx) {
   incoming.append(listener, retry);
   const startup = line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
   startup.append(el("p", { class: "settings-hint", id: "settings-startup-note" },
-    `Closing the window keeps Tetituts in the ${os === "macos" ? "menu bar" : "system tray"}.`));
+    os === "linux"
+      ? "Closing the window keeps Tetituts in the system tray when available. Without a tray, closing the window quits Tetituts."
+      : `Closing the window keeps Tetituts in the ${os === "macos" ? "menu bar" : "system tray"}.`));
   controls.autostart.setAttribute("aria-describedby", "settings-startup-note");
 
   const control = group("input", "Mouse and keyboard");
@@ -206,16 +174,24 @@ export function mount(root, ctx) {
 
   const experiments = group("experiment", "Experimental features", extras);
   const restart = el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Save and restart the app to apply these changes.");
+  const restartButton = el("button", { type: "button", "data-action": "restart-backends" }, "Restart Tetituts");
+  restartButton.hidden = true;
+  let relaunching = false;
   const availableRows = el("div", { class: "settings-experimental" });
   const unavailable = el("details", { class: "settings-unavailable" });
   const unavailableSummary = el("summary");
   const unavailableRows = el("div");
   unavailable.append(unavailableSummary, unavailableRows);
-  experiments.append(restart, availableRows, unavailable);
+  experiments.append(restart, restartButton, availableRows, unavailable);
   const expRows = new Map();
+  const hints = {};
   for (const [k, label] of EXPERIMENTAL) {
     const id = "settings-experimental-" + k;
     expRows.set(k, row(availableRows, k, label, checkbox("exp_" + k, id), true, id));
+    hints[k] = el("p", { class: "settings-hint", id: id + "-hint", "data-role": k + "-hint" });
+    hints[k].hidden = true;
+    expRows.get(k).append(hints[k]);
+    controls["exp_" + k].setAttribute("aria-describedby", "settings-support-" + k + " " + id + "-hint");
   }
 
   const formErr = el("div", { class: "settings-error", "data-error": "form", role: "alert" });
@@ -249,51 +225,10 @@ export function mount(root, ctx) {
   // ---- model <-> kontrol ----
   let draftDir = ""; // path + label terpilih
   let draftDirLabel = "";
-  // Nilai tersimpan satu kontrol, dalam bentuk yang sama dengan draftValue().
-  function savedValue(field, src = latest) {
-    const s = src ?? {};
-    if (field === "receive_dir") return s.receive_dir ?? "";
-    if (field === "name") return s.name ?? "";
-    if (field === "port") return String(s.port ?? "");
-    if (field === "chord_key") return s.chord?.key ?? "";
-    if (field.startsWith("chord_")) return !!s.chord?.[field.slice(6)];
-    if (field.startsWith("exp_")) return !!s.experimental?.[field.slice(4)];
-    return !!s[field];
-  }
-  // Pertahankan nilai hasil Simpan per kontrol sampai snapshot mengonfirmasinya.
-  // Engine tanpa revisi memakai snapshot pertama sesudah Simpan.
-  const pinned = new Map();
-  let latestRev = null; // settings_rev snapshot terakhir (null bila engine tidak mengirimnya)
-  // Revisi yang harus dicapai snapshot agar `pinned` dilepas: revisi efektif dari balasan
-  // settings_set (`>=`), atau bila engine tidak mengirimnya, revisi terakhir saat Simpan
-  // dikirim (`>`).
-  let pinnedRev = null;
-  let pinnedExact = false;
-  const baseValue = (f) => (pinned.has(f) ? pinned.get(f) : savedValue(f));
-  /** Pengaturan tersimpan menurut panel: snapshot terakhir + nilai yang dikonfirmasi Simpan. */
-  function effective() {
-    const out = { ...latest, chord: { ...(latest?.chord ?? {}) }, experimental: { ...(latest?.experimental ?? {}) } };
-    for (const [f, v] of pinned) {
-      if (f === "port") out.port = Number(v);
-      else if (f === "chord_key") out.chord.key = v;
-      else if (f.startsWith("chord_")) out.chord[f.slice(6)] = v;
-      else if (f.startsWith("exp_")) out.experimental[f.slice(4)] = v;
-      else out[f] = v;
-    }
-    return out;
-  }
-  // Bentuk yang akan disimpan: teks dipangkas, port sebagai angka ("024832" sama dengan 24832).
-  const norm = (field, v) => {
-    if (typeof v !== "string" || field === "receive_dir") return v;
-    const t = v.trim();
-    return field === "port" && /^\d+$/.test(t) ? String(Number(t)) : t;
-  };
-  const same = (f) => norm(f, draftValue(f)) === norm(f, baseValue(f));
-  const changed = (f) => !same(f) && !(f.startsWith("exp_") && controls[f].hasAttribute("disabled"));
-  /** Ada suntingan yang nilainya berbeda dari yang tersimpan (bukan sekadar pernah disentuh).
-   *  Sebelum pengaturan termuat, setiap suntingan dianggap perubahan yang tertunda. */
-  const hasChanges = () => (latest ? [...touched].some(changed) : touched.size > 0);
-  const canSave = (dirty = hasChanges()) => !!latest && dirty && !saving && !picking && !installing;
+  const draft = createSettingsDraft(draftValue,
+    field => !field.startsWith("exp_") || !controls[field].hasAttribute("disabled"));
+  const { effective, hasChanges } = draft;
+  const canSave = (dirty = hasChanges()) => !!draft.latest && dirty && !saving && !picking && !installing;
   const syncDirty = () => {
     const dirty = hasChanges();
     if (dirty) {
@@ -306,7 +241,7 @@ export function mount(root, ctx) {
     dirtyNote.hidden = !dirty;
     if (!dirty && doc.activeElement === discard) save.focus?.({ preventScroll: true });
     discard.hidden = !dirty;
-    discard.disabled = !latest || saving || picking || installing;
+    discard.disabled = !draft.latest || saving || picking || installing;
     // Keep the footer's focus target when Discard disappears or a save completes.
     if (canSave(dirty)) save.removeAttribute("aria-disabled");
     else save.setAttribute("aria-disabled", "true");
@@ -320,13 +255,14 @@ export function mount(root, ctx) {
       general?.removeAttribute("aria-label");
     }
     showListener();
-    const portChanged = touched.has("port") && !!latest && !same("port");
+    showBackendState(dirty);
+    const portChanged = draft.touched("port") && !!draft.latest && !draft.same("port");
     portNote.hidden = !portChanged;
     if (portChanged) controls.port.setAttribute("aria-describedby", "settings-port-note");
     else controls.port.removeAttribute("aria-describedby");
   };
   function showListener() {
-    if (!actual || !latest) return;
+    if (!actual || !draft.latest) return;
     const s = effective();
     const mismatch = s.listening && (!actual.listening || actual.port !== s.port);
     const endpoint = actual.listening ? `Listening on port ${actual.port}.` : "Not listening.";
@@ -344,10 +280,10 @@ export function mount(root, ctx) {
     catch (e) { bindError = errText(e); }
     finally { retrying = false; if (alive) showListener(); }
   });
-  const mine = (f) => !touched.has(f);
-  /** Isi ulang kontrol yang belum disunting dari `latest`. */
+  const mine = (f) => !draft.touched(f);
+  /** Isi ulang kontrol yang belum disunting dari `draft.latest`. */
   function fill() {
-    if (!latest) return;
+    if (!draft.latest) return;
     const s = effective();
     if (mine("name")) controls.name.value = s.name ?? "";
     if (mine("port")) controls.port.value = String(s.port ?? "");
@@ -382,36 +318,86 @@ export function mount(root, ctx) {
     return control.getAttribute("type") === "checkbox" ? control.checked : control.value;
   }
 
-  /** Objek Settings LENGKAP: dasar `latest`, hanya bidang `touched` ditimpa dari kontrol. */
-  function collect() {
-    const out = effective();
-    if (touched.has("name")) out.name = controls.name.value.trim();
-    if (touched.has("port")) out.port = controls.port.value;
-    for (const f of ["listening", "controller", "shared_pointer", "auto_accept_files", "autostart"]) if (touched.has(f)) out[f] = !!controls[f].checked;
-    if (touched.has("receive_dir")) out.receive_dir = draftDir;
-    for (const m of MODS) if (touched.has(`chord_${m}`)) out.chord[m] = !!controls[`chord_${m}`].checked;
-    if (touched.has("chord_key")) out.chord.key = controls.chord_key.value.trim();
-    for (const [k] of EXPERIMENTAL) if (touched.has(`exp_${k}`) && !controls[`exp_${k}`].hasAttribute("disabled")) out.experimental[k] = !!controls[`exp_${k}`].checked;
-    return out;
-  }
-
   let lastUnavailable;
+  function showBackendState(dirty) {
+    if (!backends || !draft.latest) {
+      restartButton.hidden = true;
+      return;
+    }
+    const enabled = effective().experimental;
+    const available = availableBackends(support, os, backends);
+    const caps = backends.caps ?? [];
+    // RemoteDesktop and its clipboard grant share a session. Offer an
+    // explicit retry after revocation without repeatedly prompting the user.
+    const retryPortal = available.wayland && enabled.wayland && backends.wayland &&
+      (!caps.includes("control_target") || !caps.includes("clip_text"));
+    const pending = [];
+    if (available.ble && !!draft.latest.experimental.ble !== backends.ble) pending.push("Bluetooth");
+    if (available.wayland && !!enabled.wayland !== backends.wayland) pending.push("Wayland");
+    const message = pending.length
+      ? `Restart Tetituts to apply your ${pending.join(" and ")} changes.`
+      : retryPortal ? "After changing desktop permissions, restart Tetituts to request access again."
+      : available.wayland ? "Wayland changes require a restart. Other changes apply when saved." : "Changes apply when saved.";
+    if (restart.textContent !== message) restart.textContent = message;
+    restart.hidden = !message;
+    restartButton.hidden = !pending.length && !retryPortal;
+    restartButton.disabled = dirty || picking || saving || installing || relaunching;
+    const hint = (key, text) => {
+      const note = hints[key];
+      if (note.textContent !== text) note.textContent = text;
+      note.hidden = !text;
+    };
+    const radio = backends.radio;
+    hint("drag_native", !available.drag ? "" :
+      "Drop files on a device in Home or Sharing, then review and send. On the receiving computer, drag a saved item from Sharing to a folder to copy it.");
+    hint("ble", !available.ble ? "" : backends.ble && !enabled.ble
+      ? "Saving will disconnect Bluetooth sessions and stop discovery."
+      : !backends.ble
+      ? "Find nearby computers without Wi-Fi. Your system may ask for Bluetooth access."
+      : !radio ? "The Bluetooth adapter did not start. Check the adapter and restart Tetituts."
+      : bleProblem(radio.advertising, true) || (radio.advertising === "active"
+        ? "Discoverable. Open Network to find other computers."
+        : "Open Network to find other computers."));
+    const input = caps.includes("control_source") ? "Input capture available" : "Input capture unavailable";
+    const target = caps.includes("control_target") ? "remote input ready" : "remote input not ready";
+    const clipboard = caps.includes("clip_text") ? "text clipboard available" : "text clipboard unavailable";
+    hint("wayland", !available.wayland ? "" : !backends.wayland
+      ? "Use the desktop portals to share input. Approve the system prompts after restart. File transfers also work without input access."
+      : `${input}, ${target}, ${clipboard}. Check your desktop portal permissions if a feature is missing.`);
+  }
+  on(restartButton, "click", async () => {
+    if (restartButton.hidden || restartButton.disabled || hasChanges() || relaunching) return;
+    relaunching = true;
+    restartButton.disabled = true;
+    restartButton.setAttribute("aria-busy", "true");
+    formErr.textContent = "";
+    try {
+      await ctx.ipc.invoke("app_relaunch", {});
+    } catch (e) {
+      if (alive) formErr.textContent = `Could not restart Tetituts. ${errText(e)}`;
+    } finally {
+      relaunching = false;
+      restartButton.removeAttribute("aria-busy");
+      if (alive) syncDirty();
+    }
+  });
   function showSupport() {
-    const available = availableBackends(support, os);
+    const available = availableBackends(support, os, backends);
+    const local = matrixOs(backends, os);
     const labels = {
-      controller: supportFor(support, { os, role: "controller", feature: "capture" }),
-      auto_accept_files: supportFor(support, { os, feature: "file_transfer" }),
-      drag_native: LABEL_NOT_DONE,
-      ble: available.ble ? supportFor(support, { os, route: "ble" }) : LABEL_NOT_IN_BUILD,
-      wayland: os !== "linux" ? "Only available on Linux" :
+      controller: supportFor(support, { os: local, role: "controller", feature: "capture", route: "lan" }),
+      auto_accept_files: supportFor(support, { os: local, feature: "file_transfer", route: "lan" }),
+      drag_native: available.drag ? supportFor(support, { os: local, feature: "drop_zone", route: "lan" }) : LABEL_NOT_DONE,
+      ble: available.ble ? supportFor(support, { os: local, route: "ble" }) : LABEL_NOT_IN_BUILD,
+      wayland: !["linux", "linux_wayland"].includes(local) ? "Only available on Linux" :
+        backends && backends.session !== "wayland" ? "Sign in to a Wayland session to use this feature." :
         available.wayland ? supportFor(support, { os: "linux_wayland", route: "lan" }) : LABEL_NOT_IN_BUILD,
     };
     for (const [k, node] of Object.entries(supports)) renderSupportLabel(node, labels[k]);
     if (installing) return;
-    // sakelar tanpa efek di build ini dinonaktifkan. drag_native belum punya kode sama
-    // sekali; ble hanya ada bila desktop dikompilasi dengan fitur `ble`.
+    // Keep settings from other devices/builds intact until their backend is available.
     const inert = {
-      drag_native: true,
+      drag_native: !available.drag,
       ble: !available.ble,
       wayland: !available.wayland,
     };
@@ -443,15 +429,6 @@ export function mount(root, ctx) {
     formErr.textContent = "";
   };
 
-  // Nilai awal disimpan sejak suntingan pertama, termasuk saat snapshot baru
-  // tiba sebelum Simpan. Seluruh chord harus divalidasi sebagai satu kesatuan.
-  const originals = new Map();
-  const patchKey = (f) => f.startsWith("chord_") ? "chord" : f;
-  const patchValue = (key, src) => {
-    if (key === "chord") return src.chord;
-    if (key === "port") return src.port;
-    return savedValue(key, src);
-  };
   function markEdited(f) {
     clearSuccess();
     const key = patchKey(f);
@@ -460,33 +437,14 @@ export function mount(root, ctx) {
       errs[key].textContent = "";
       invalid[key]().removeAttribute("aria-invalid");
     }
-    if (!saving && latest && draftValue(f) === baseValue(f)) {
-      touched.delete(f);
-      if (![...touched].some((other) => patchKey(other) === key)) originals.delete(key);
-    } else {
-      touched.add(f);
-      if (latest && !originals.has(key)) originals.set(key, patchValue(key, effective()));
-    }
+    draft.edit(f, saving);
     syncDirty();
-  }
-
-  function changes(draft) {
-    const base = effective();
-    const patch = {};
-    for (const f of touched) {
-      if (!changed(f)) continue;
-      const key = patchKey(f);
-      const before = originals.get(key) ?? patchValue(key, base);
-      patch[key] = { before, after: patchValue(key, draft) };
-    }
-    return patch;
   }
 
   // ---- aksi ----
   on(discard, "click", () => {
     if (discard.hidden || discard.disabled) return;
-    touched.clear();
-    originals.clear();
+    draft.discard();
     clearErrors();
     fill();
     syncDirty();
@@ -497,63 +455,31 @@ export function mount(root, ctx) {
     if (!canSave()) return;
     clearSuccess();
     clearErrors();
-    const base = latest; // R-1: update(state) selama invoke lebih baru dari s
-    const sentFields = new Set(touched);
-    const sendRev = latestRev;
-    const s = collect();
-    const v = validateSettings(s);
-    if (!v.ok) {
-      for (const [k, msg] of Object.entries(v.errors)) errs[k].textContent = msg;
+    const request = draft.prepare();
+    if (!request.ok) {
+      for (const [k, msg] of Object.entries(request.errors)) errs[k].textContent = msg;
       // Bawa pengguna ke kolom yang salah: di jendela kecil pesannya bisa berada di luar layar.
-      const bad = Object.keys(invalid).filter((k) => v.errors[k]);
+      const bad = Object.keys(invalid).filter((k) => request.errors[k]);
       for (const k of bad) invalid[k]()?.setAttribute("aria-invalid", "true");
-      if (v.errors.chord) shortcut.open = true;
+      if (request.errors.chord) shortcut.open = true;
       invalid[bad[0]]?.()?.focus?.();
       errs[bad[0]]?.scrollIntoView?.({ block: "center" }); // keluar dari bawah bilah Save yang menempel
       return;
     }
-    s.port = Number(String(s.port).trim());
     saving = true;
     syncDirty();
     save.setAttribute("aria-busy", "true");
     save.textContent = "Saving…";
     try {
-      const res = await ctx.ipc.invoke("settings_set", { patch: changes(s) });
+      const res = await ctx.ipc.invoke("settings_set", { patch: request.patch });
       if (!alive) return;
-      const appliedRev = Number.isFinite(res?.settings_rev) ? res.settings_rev : null;
-      const observed = appliedRev !== null && latestRev !== null && latestRev >= appliedRev;
-      if (observed) {
-        pinned.clear();
-      } else if (res?.settings && appliedRev !== null) {
-        // Revisi yang dikonfirmasi aktor sudah mencakup perubahan dari luar panel.
-        latest = res.settings;
-        latestRev = appliedRev;
-        pinned.clear();
-      } else {
-        if (latest === base) latest = s;
-        for (const f of sentFields) pinned.set(f, savedValue(f, s));
-        pinnedRev = appliedRev ?? sendRev;
-        pinnedExact = appliedRev !== null;
-      }
-      // Lepas suntingan yang sudah tersimpan dan pertahankan perubahan selama IPC.
-      for (const field of touched) {
-        const draft = draftValue(field);
-        const submitted = sentFields.has(field) && norm(field, draft) === savedValue(field, s);
-        if (draft === baseValue(field) || submitted) touched.delete(field);
-      }
-      // Bila pengguna meneruskan suntingannya saat IPC, perubahan berikutnya
-      // harus dibandingkan dengan nilai yang barusan dikirim.
-      for (const field of sentFields) {
-        const key = patchKey(field);
-        if ([...touched].some((f) => patchKey(f) === key)) originals.set(key, patchValue(key, s));
-        else originals.delete(key);
-      }
+      const appliedRev = request.accept(res);
       syncDirty();
       fill();
       const pending = hasChanges() ? " You still have unsaved changes." : "";
       success("Settings saved." + pending, `Settings saved${appliedRev === null ? "" : ` (revision ${appliedRev})`}.${pending}`);
     } catch (e) {
-      if (e?.code === "settings_conflict") originals.clear();
+      if (e?.code === "settings_conflict") draft.rebase();
       if (alive) formErr.textContent = `Could not save settings. ${errText(e)}`;
     } finally {
       saving = false;
@@ -630,7 +556,7 @@ export function mount(root, ctx) {
       percent.textContent = `${value}%`;
     }
   });
-  if (stopProgress) cleanups.push(stopProgress);
+  subscriptions.add(stopProgress);
 
   async function doUpdate(onLaunch = false) {
     if (checkingOrInstalling) return;
@@ -702,11 +628,6 @@ export function mount(root, ctx) {
   }
 
   for (const [f, c] of Object.entries(controls)) {
-    // Suntingan yang kembali ke nilai tersimpan dilepas agar pembaruan dari luar tetap diikuti.
-    // Selama penyimpanan berjalan bidang tetap ditandai (R-2: suntingan tidak boleh hilang).
-    // Dilepas hanya bila teks mentahnya persis sama: nilai yang dipangkas (indikator dan
-    // payload) tidak boleh membuat fill() menulis ulang kontrol saat pengguna masih mengetik
-    // (mis. spasi di antara kata).
     const mark = () => markEdited(f);
     on(c, "input", mark);
     on(c, "change", mark);
@@ -759,33 +680,29 @@ export function mount(root, ctx) {
       s = ctx.state?.get?.()?.settings;
       if (!s && alive) formErr.textContent = `Could not load settings. ${errText(e)}`;
     }
-    if (alive && s && !latest) { latest = s; fill(); syncDirty(); }
+    if (alive && !draft.latest && draft.observe(s)) { fill(); syncDirty(); }
   })();
 
   return {
     listenFailed(message) { bindError = message; showListener(); },
     update(state) {
+      if (!alive) return;
       support = state?.support;
+      backends = state?.backends;
       showSupport();
       // Pengaturan berubah dari luar panel: ikuti, kecuali kontrol yang sedang disunting.
-      if (state?.settings) {
-        const rev = Number.isFinite(state.settings_rev) ? state.settings_rev : null;
-        if (latestRev !== null && (rev === null || rev < latestRev)) return;
+      if (draft.observe(state?.settings, state?.settings_rev, saving)) {
         actual = state.me ?? actual;
         if (!state.settings.listening || (actual?.listening && actual.port === state.settings.port)) bindError = "";
-        latest = state.settings;
-        latestRev = rev;
-        // Nilai hasil Simpan digantikan snapshot yang lebih baru dari Simpan itu.
-        const reached = rev === null || pinnedRev === null || (pinnedExact ? rev >= pinnedRev : rev > pinnedRev);
-        if (!saving && pinned.size && reached) pinned.clear();
         fill();
         syncDirty();
       }
     },
     unmount() {
+      if (!alive) return;
       alive = false;
       clearSuccess();
-      for (const fn of cleanups.splice(0)) fn();
+      subscriptions.clear();
       root.replaceChildren();
     },
   };

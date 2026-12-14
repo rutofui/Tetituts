@@ -1,5 +1,6 @@
 use super::*;
 use crate::proto::{decode, encode, MAX_MSG_BYTES};
+use crate::transfer_manifest::{self, EntryKind, ManifestEntry};
 
 const ME: DeviceId = [1; 32];
 const B: DeviceId = [2; 32];
@@ -592,6 +593,71 @@ fn manifest_tak_sah_dan_hash_salah_jumlah_ditolak() {
         }]
     ));
     assert!(m.views().is_empty());
+}
+
+#[test]
+fn direct_and_relay_admission_use_the_smallest_route_limit_and_keep_offer_metadata() {
+    for (destination, incoming, outgoing) in [
+        (ME, RouteClass::Slow, RouteClass::Fast),
+        (C, RouteClass::Fast, RouteClass::Slow),
+        (C, RouteClass::Slow, RouteClass::Fast),
+    ] {
+        let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+        m.set_peer(now, B, env(all_perms(), incoming, false));
+        m.set_peer(now, C, env(all_perms(), outgoing, false));
+        let limit = m.limits.max_file_bytes_slow;
+        let too_big = offer_to(destination, B, vec![fw("a", limit + 1)]);
+        let effects = m.on_message(now, B, &too_big);
+        assert_eq!(
+            msgs(&effects, B),
+            vec![answer(OFFER, false, None, Some(RejectReason::Unsupported))]
+        );
+        assert!(m.views().is_empty());
+        assert!(msgs(&effects, C).is_empty());
+
+        let offer = offer_to(
+            destination,
+            B,
+            vec![dw("tree"), fw("tree/a", limit), fw("empty", 0)],
+        );
+        let effects = m.on_message(now, B, &offer);
+        let record = &m.xfers[&OFFER];
+        assert_eq!(record.total, limit);
+        assert_eq!(record.label, "2 files");
+        assert_eq!(record.deadline, Some(now + ANSWER_TIMEOUT));
+        assert_eq!(record.top, [(0, "tree".into()), (2, "empty".into())]);
+        if destination == ME {
+            assert_eq!(record.phase, Phase::AwaitUser);
+            assert_eq!(record.peer2, None);
+            assert!(msgs(&effects, C).is_empty());
+        } else {
+            assert_eq!(record.phase, Phase::Offered);
+            assert_eq!(record.peer2, Some(C));
+            assert_eq!(msgs(&effects, C), std::slice::from_ref(&offer));
+        }
+        assert!(m.on_message(now, B, &offer).is_empty());
+    }
+}
+
+#[test]
+fn a_full_local_prompt_queue_does_not_consume_relay_capacity() {
+    let (mut m, now) = mgr_with(&[(B, false), (C, false)]);
+    for id in 1..=MAX_PENDING_PROMPTS {
+        let mut offer = offer_to(ME, B, vec![fw("one", 1)]);
+        if let Message::TransferOffer { offer, .. } = &mut offer {
+            *offer = [id as u8 + 16; 16];
+        }
+        let effects = m.on_message(now, B, &offer);
+        assert_eq!(states(&effects), [TransferState::Offered]);
+    }
+    let extra = offer_to(ME, B, vec![fw("two", 2)]);
+    let effects = m.on_message(now, B, &extra);
+    assert_eq!(
+        msgs(&effects, B),
+        vec![answer(OFFER, false, None, Some(RejectReason::Busy))]
+    );
+    let forwarded = offer_to(C, B, vec![fw("three", 3)]);
+    assert_eq!(msgs(&m.on_message(now, B, &forwarded), C), [forwarded]);
 }
 
 // ------------------------------------------------------------ batas

@@ -14,6 +14,61 @@ use std::io;
 use std::sync::mpsc::Sender;
 use tetituts::ports::{SessionEvent, SessionWatch};
 
+/// A StatusNotifier watcher alone is insufficient. X11 can also use GTK's
+/// XEmbed fallback when a tray manager owns the current screen's selection.
+/// Never probe XWayland for a native Wayland application.
+#[cfg(target_os = "linux")]
+pub fn has_tray_host(backend: crate::Backend) -> bool {
+    use std::time::Duration;
+    if backend == crate::Backend::None {
+        return false;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    // Bound connection setup too. A broken session bus must never strand the
+    // main window during startup or while deciding whether it is safe to hide.
+    let probe = std::thread::Builder::new()
+        .name("tetituts-tray-probe".into())
+        .spawn(move || {
+            if backend == crate::Backend::X11
+                && x11rb::connect(None).is_ok_and(|(conn, screen)| {
+                    selection_owned(&conn, format!("_NET_SYSTEM_TRAY_S{screen}").as_bytes())
+                })
+            {
+                let _ = tx.send(true);
+                return;
+            }
+            let ready = zbus::blocking::connection::Builder::session()
+                .and_then(|b| b.method_timeout(Duration::from_millis(250)).build())
+                .and_then(|c| indicator_host(&c))
+                .unwrap_or(false);
+            let _ = tx.send(ready);
+        });
+    probe.is_ok() && rx.recv_timeout(Duration::from_millis(350)).unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+fn selection_owned(conn: &x11rb::rust_connection::RustConnection, name: &[u8]) -> bool {
+    use x11rb::protocol::xproto::ConnectionExt;
+    conn.intern_atom(true, name)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .filter(|reply| reply.atom != x11rb::NONE)
+        .and_then(|reply| conn.get_selection_owner(reply.atom).ok())
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some_and(|reply| reply.owner != x11rb::NONE)
+}
+
+#[cfg(target_os = "linux")]
+fn indicator_host(conn: &zbus::blocking::Connection) -> zbus::Result<bool> {
+    zbus::blocking::Proxy::new(
+        conn,
+        "org.kde.StatusNotifierWatcher",
+        "/StatusNotifierWatcher",
+        "org.kde.StatusNotifierWatcher",
+    )?
+    .get_property("IsStatusNotifierHostRegistered")
+}
+
 /// Memetakan sinyal logind ke peristiwa port (murni). `sleeping` = argumen `PrepareForSleep`.
 pub fn map_signal(member: &str, sleeping: Option<bool>) -> Option<SessionEvent> {
     match (member, sleeping) {
@@ -141,6 +196,82 @@ impl SessionWatch for Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires Xvfb"]
+    fn xembed_needs_a_live_selection_owner() {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::ConnectionExt;
+        let (conn, screen) = x11rb::connect(None).unwrap();
+        let root = conn.setup().roots[screen].root;
+        // Never claim the desktop's real tray selection.
+        let name = format!("Tetituts-Test-Tray-{}", std::process::id());
+        let name = name.as_bytes();
+        assert!(!selection_owned(&conn, name));
+        let atom = conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        assert!(!selection_owned(&conn, name));
+        for owner in [root, x11rb::NONE] {
+            conn.set_selection_owner(owner, atom, x11rb::CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            assert_eq!(selection_owned(&conn, name), owner == root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires dbus-daemon for an isolated session bus"]
+    fn tray_requires_a_host_and_not_only_a_watcher() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Child, Command, Stdio};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        use zbus::blocking::connection::Builder;
+
+        struct Bus(Child);
+        impl Drop for Bus {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        struct Watcher(Arc<AtomicBool>);
+        #[zbus::interface(name = "org.kde.StatusNotifierWatcher")]
+        impl Watcher {
+            #[zbus(property)]
+            fn is_status_notifier_host_registered(&self) -> bool {
+                self.0.load(Ordering::Acquire)
+            }
+        }
+        let mut bus = Bus(Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address=1"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap());
+        let mut address = String::new();
+        BufReader::new(bus.0.stdout.take().unwrap())
+            .read_line(&mut address)
+            .unwrap();
+        let connect = || Builder::address(address.trim()).unwrap();
+        let client = connect().build().unwrap();
+        assert!(!indicator_host(&client).unwrap_or(false));
+        let registered = Arc::new(AtomicBool::new(false));
+        let _service = connect()
+            .name("org.kde.StatusNotifierWatcher")
+            .unwrap()
+            .serve_at("/StatusNotifierWatcher", Watcher(registered.clone()))
+            .unwrap()
+            .build()
+            .unwrap();
+        for visible in [false, true, false] {
+            registered.store(visible, Ordering::Release);
+            assert_eq!(indicator_host(&client).unwrap(), visible);
+        }
+    }
 
     #[test]
     fn signals_map_to_session_events() {

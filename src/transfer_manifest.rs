@@ -53,6 +53,43 @@ impl ValidatedManifest {
     }
 }
 
+#[cfg(feature = "net")]
+impl ValidatedManifest {
+    /// Validate peer paths with the same rules used when opening the receiver.
+    pub(crate) fn from_wire(entries: &[crate::proto::EntryWire]) -> Result<Self, ManifestError> {
+        use crate::proto::EntryKindWire;
+        validate(
+            entries
+                .iter()
+                .map(|e| ManifestEntry {
+                    path: e.path.clone(),
+                    kind: match e.kind {
+                        EntryKindWire::File => EntryKind::File,
+                        EntryKindWire::Directory => EntryKind::Directory,
+                    },
+                    size: e.size,
+                })
+                .collect(),
+        )
+    }
+
+    /// Preserve the entry order used by the file hashes and resume offsets.
+    pub(crate) fn into_wire(self) -> Vec<crate::proto::EntryWire> {
+        use crate::proto::{EntryKindWire, EntryWire};
+        self.entries
+            .into_iter()
+            .map(|e| EntryWire {
+                path: e.path,
+                kind: match e.kind {
+                    EntryKind::File => EntryKindWire::File,
+                    EntryKind::Directory => EntryKindWire::Directory,
+                },
+                size: e.size,
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ManifestError {
     TooManyEntries,

@@ -2,17 +2,28 @@
 
 use super::*;
 
+impl Core {
+    /// A live session can still be waiting for Hello.
+    pub(super) fn live(&self, peer: &DeviceId) -> Option<&LiveSession> {
+        self.peers.get(peer)?.live.as_ref()
+    }
+
+    /// Only sessions with a validated Hello may be exposed to the sharing hooks.
+    pub(super) fn exposed(&self, peer: &DeviceId) -> Option<&LiveSession> {
+        self.live(peer).filter(|l| l.exposed)
+    }
+
+    /// Ignore delayed events from a pump or lease of a replaced connection.
+    pub(super) fn is_current(&self, peer: DeviceId, gen: u64) -> bool {
+        self.live(&peer).is_some_and(|l| l.gen == gen)
+    }
+}
+
 impl Engine {
     /// Putusan duplikat untuk koneksi baru. `true` = koneksi baru dipertahankan
     /// (yang lama sudah ditutup); `false` = koneksi baru harus ditolak.
     fn resolve_duplicate(&mut self, peer: DeviceId, new_dialer_is_local: bool) -> bool {
-        let Some(existing) = self
-            .core
-            .peers
-            .get(&peer)
-            .and_then(|e| e.live.as_ref())
-            .map(|l| l.dialer_is_local)
-        else {
+        let Some(existing) = self.core.live(&peer).map(|l| l.dialer_is_local) else {
             return true;
         };
         let verdict = duplicate_verdict(
@@ -142,9 +153,7 @@ impl Engine {
     pub(super) fn on_data_conn(&mut self, peer: DeviceId, offer: OfferId, conn: Connection) {
         let session_ok = self
             .core
-            .peers
-            .get(&peer)
-            .and_then(|e| e.live.as_ref())
+            .live(&peer)
             .is_some_and(|l| l.exposed && !l.dialer_is_local && l.mux.binding().is_alive());
         let cert_ok = conn.peer_device().is_ok_and(|d| d == peer);
         if !(session_ok && cert_ok && self.core.trust.contains(&peer)) {
@@ -325,17 +334,11 @@ impl Engine {
     /// `Closed` (teardown). Laporan dengan `gen` bukan sesi hidup peer dibuang.
     pub(super) fn handle_session(&mut self, up: SessionUp) {
         let SessionUp { peer, gen, what } = up;
-        let current = self
-            .core
-            .peers
-            .get(&peer)
-            .and_then(|e| e.live.as_ref())
-            .map(|l| l.gen);
-        if current != Some(gen) {
+        if !self.core.is_current(peer, gen) {
             return;
         }
         match what {
-            Upward::Hello(_) | Upward::Msg(_) if self.fenced => {
+            Upward::Hello(_) | Upward::Msg(_) if self.lifecycle.fenced() => {
                 self.end_session(peer, Some(ByeReason::Shutdown), CloseWhy::Local);
             }
             Upward::Hello(info) => self.on_hello(peer, gen, info),
@@ -570,12 +573,7 @@ impl Engine {
         let perms = self.core.trust.get(&peer).map(|t| t.perms);
         let sink = self.core.ctl.sink_caps();
         let ctx = GrantCtx {
-            session_ready: self
-                .core
-                .peers
-                .get(&peer)
-                .and_then(|e| e.live.as_ref())
-                .is_some_and(|l| l.exposed && l.gen == gen),
+            session_ready: self.core.exposed(&peer).is_some_and(|l| l.gen == gen),
             allow_control: perms.is_some_and(|p| p.control),
             allow_broadcast: perms.is_some_and(|p| p.broadcast),
             purpose,
@@ -586,7 +584,7 @@ impl Engine {
             controlling_others: self.core.ctl.handle().is_controlling(),
             shared,
         };
-        match if self.fenced {
+        match if self.lifecycle.fenced() {
             Err(crate::proto::DenyReason::Busy)
         } else {
             grant_policy(&ctx)
@@ -599,7 +597,7 @@ impl Engine {
                 shared: false,
             }),
             Err(why) => {
-                if let Some(live) = self.core.peers.get(&peer).and_then(|e| e.live.as_ref()) {
+                if let Some(live) = self.core.live(&peer) {
                     let _ = live.mux.send_msg(Message::LeaseDenied { why });
                 }
             }
@@ -635,5 +633,22 @@ impl Engine {
                 self.core.snapshot.mark(); // `PeerView.connecting` dapat berubah
             }
         }
+    }
+}
+
+/// Teks pendek `PeerView.last_error` untuk sebab sesi berakhir (tanpa data pribadi);
+/// `None` = akhir normal.
+pub(super) fn close_error(why: &CloseWhy) -> Option<String> {
+    match why {
+        CloseWhy::Local => None,
+        CloseWhy::PeerBye(ByeReason::Shutdown) => Some("the other device shut down".into()),
+        CloseWhy::PeerBye(ByeReason::Duplicate) => None,
+        CloseWhy::PeerBye(ByeReason::Revoked) => Some("the other device revoked trust".into()),
+        CloseWhy::PeerBye(ByeReason::VersionMismatch) | CloseWhy::VersionMismatch(_) => {
+            Some("protocol versions differ".into())
+        }
+        CloseWhy::Transport(kind) => Some(format!("connection dropped ({kind:?})")),
+        CloseWhy::HelloTimeout => Some("the other device did not send a Hello message".into()),
+        CloseWhy::Protocol(_) => Some("protocol violation".into()),
     }
 }

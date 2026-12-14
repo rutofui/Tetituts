@@ -387,6 +387,22 @@ impl Tgt {
 
     fn on_cmd(&mut self, cmd: TgtCmd, now: Instant) {
         match cmd {
+            TgtCmd::PollSink(previous) => {
+                let caps = self.sink.caps();
+                if caps != previous {
+                    // A compositor can revoke the keyboard, pointer, or the
+                    // entire EIS session. Retire leases before readvertising.
+                    if (previous.keyboard && !caps.keyboard)
+                        || (previous.buttons && !caps.buttons)
+                        || (previous.scroll && !caps.scroll)
+                        || (previous.pointer_absolute && !caps.pointer_absolute)
+                    {
+                        self.end_active(EndReason::Error);
+                        self.end_shared(EndReason::Error);
+                    }
+                    self.ev.ctl(CtlEvent::SinkCaps(caps));
+                }
+            }
             TgtCmd::Fence { epoch, until, ack } => {
                 let idle = now < until
                     && self.fence.is_none()
@@ -437,7 +453,11 @@ impl Tgt {
                 purpose,
                 shared,
             } => {
-                if self.fence.is_some() {
+                if !crate::engine::sink_usable(self.sink.caps()) {
+                    if self.peers.get(&peer).is_some_and(|(g, _)| *g == gen) {
+                        self.deny(peer, DenyReason::Unsupported);
+                    }
+                } else if self.fence.is_some() {
                     if self.peers.get(&peer).is_some_and(|(g, _)| *g == gen) {
                         self.deny(peer, DenyReason::Busy);
                     }

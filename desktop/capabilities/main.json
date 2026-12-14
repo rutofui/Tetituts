@@ -45,6 +45,7 @@
     "allow-settings-set",
     "allow-pick-receive-dir",
     "allow-transfer-reveal",
+    "allow-transfer-drag",
     "allow-identify-monitors",
     "core:event:allow-listen",
     "core:event:allow-unlisten"

@@ -17,7 +17,10 @@ use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
-use tetituts::engine::api::{AppState, EngineCommand, EngineConfig, EngineEvent, Settings, Store};
+use tetituts::engine::api::{
+    AppState, DesktopBackend, DesktopSession, EngineCommand, EngineConfig, EngineEvent, Settings,
+    Store,
+};
 use tetituts::engine::{start_with, EngineEnv};
 use tetituts::identity::Identity;
 use tetituts::ports::Adapters;
@@ -429,7 +432,7 @@ pub fn engine_config(profile: &Profile, host: &str, dirs: &ProfileDirs) -> Engin
         dirs.receive.clone(),
         dirs.cache.clone(),
     );
-    cfg.support = crate::cmd_state::support_matrix().unwrap_or_default();
+    cfg.support = crate::support::support_matrix().unwrap_or_default();
     cfg
 }
 
@@ -464,17 +467,39 @@ pub fn want_wayland(settings: Option<&Settings>) -> bool {
     settings.is_some_and(|s| s.experimental.wayland)
 }
 
+fn desktop_backend(settings: Option<&Settings>) -> DesktopBackend {
+    #[cfg(target_os = "linux")]
+    let session = match platform_linux::detect_backend_from_env() {
+        platform_linux::Backend::Wayland => DesktopSession::Wayland,
+        platform_linux::Backend::X11 => DesktopSession::X11,
+        platform_linux::Backend::None => DesktopSession::Headless,
+    };
+    #[cfg(target_os = "macos")]
+    let session = DesktopSession::Macos;
+    #[cfg(target_os = "windows")]
+    let session = DesktopSession::Windows;
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    let session = DesktopSession::Headless;
+    DesktopBackend {
+        session,
+        wayland: session == DesktopSession::Wayland
+            && cfg!(all(target_os = "linux", feature = "wayland"))
+            && want_wayland(settings),
+        ble: want_ble(settings),
+    }
+}
+
 /// Kode Notice BLE gagal dibuat (khusus desktop, di luar `api::codes`).
 pub const NOTICE_BLE: &str = "ble";
 
-/// BLE dicoba hanya bila fitur Cargo `ble` aktif DAN `experimental.ble` true di
-/// `settings.json` tersimpan (K74-4). Absen/false = mati. Berlaku setelah aplikasi dimulai ulang.
+/// Saat peluncuran, gunakan BLE hanya bila tersedia di build dan diaktifkan
+/// di profil. Perubahan berikutnya diterapkan oleh engine lewat `ble_factory`.
 pub fn want_ble(settings: Option<&Settings>) -> bool {
     cfg!(feature = "ble") && settings.is_some_and(|s| s.experimental.ble)
 }
 
 /// Bangun transport BLE bila [`want_ble`]; `make` tidak dipanggil bila gerbang tertutup
-/// (di macOS `platform_ble::transport()` bisa memunculkan dialog izin Bluetooth). Galat
+/// (peran native yang dapat meminta izin dibuat saat pemakaian pertama). Galat
 /// bukan fatal: `Err(pesan)` untuk Notice, `ble` tetap `None`.
 pub fn ble_transport(
     settings: Option<&Settings>,
@@ -508,8 +533,12 @@ pub fn start<R: tauri::Runtime>(
     let saved_settings = store.load().ok().and_then(|p| p.settings);
     let dirs = ProfileDirs { receive, ..dirs };
     let identity = crate::store::keyring_identity(&profile.keyring_account())?;
-    #[allow(unused_mut)]
     let mut cfg = engine_config(profile, &host_name(), &dirs);
+    cfg.desktop = Some(desktop_backend(saved_settings.as_ref()));
+    #[cfg(feature = "ble")]
+    {
+        cfg.ble_factory = Some(platform_ble::transport);
+    }
     #[allow(unused_mut)]
     let mut adapters = os_adapters(profile, saved_settings.as_ref())
         .map_err(|e| format!("System adapter: {e}"))?;
@@ -637,8 +666,7 @@ mod tests {
     #[test]
     fn native_offer_alerts_follow_window_and_transfer_state() {
         use tetituts::engine::api::{TransferDirection, TransferState};
-        let mut state: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let mut state: AppState = crate::testkit::fixture_state();
         let mut transfer = state.transfers[0].clone();
         let peer = state.peers[0].clone();
         transfer.peer = peer.id;
@@ -712,8 +740,7 @@ mod tests {
     #[test]
     fn a_conflict_after_an_offer_gets_one_private_actionable_notification() {
         use tetituts::engine::api::{TransferDirection, TransferState};
-        let mut state: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let mut state: AppState = crate::testkit::fixture_state();
         state.transfers.truncate(1);
         state.transfers[0].direction = TransferDirection::Receive;
         let id = tetituts::engine::api::hexid::encode(&state.transfers[0].offer);

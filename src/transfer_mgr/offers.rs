@@ -1,219 +1,213 @@
 //! Validation, admission, resume and relay of incoming offers.
 
 use super::{
-    answer, file_total, label_of, offer_msg, receive_allowed, send_allowed, top_level,
-    transfer_manifest, BTreeMap, CleanupReason, DeviceId, Effect, EntryKind, EntryKindWire,
-    EntryWire, Instant, JobFlags, ManifestEntry, Message, OfferId, Origin, PeerEnv, Phase, Purpose,
-    RejectReason, Role, RouteClass, TerminalRecord, TransferMgr, TransferState, Xfer,
-    ANSWER_TIMEOUT, MAX_PENDING_PROMPTS, MAX_XFERS_PER_PEER,
+    answer, label_of, offer_msg, receive_allowed, send_allowed, top_level, BTreeMap, CleanupReason,
+    DeviceId, Effect, EntryKindWire, EntryWire, Instant, JobFlags, Message, OfferId, Origin, Phase,
+    Purpose, RejectReason, Role, RouteClass, TerminalRecord, TransferMgr, TransferState,
+    ValidatedManifest, Xfer, ANSWER_TIMEOUT, MAX_PENDING_PROMPTS, MAX_XFERS_PER_PEER,
 };
 
+/// Borrow the wire payload until the offer has passed admission. The authenticated
+/// sender is separate from the origin reported in the message.
+pub(super) struct ReceivedOffer<'a> {
+    pub peer: DeviceId,
+    pub id: OfferId,
+    pub origin: &'a Origin,
+    pub destination: DeviceId,
+    pub purpose: Purpose,
+    pub entries: &'a [EntryWire],
+    pub hashes: &'a [[u8; 32]],
+}
+
+impl ReceivedOffer<'_> {
+    fn validate(&self, limit: u64) -> Result<u64, RejectReason> {
+        if self.entries.is_empty() {
+            return Err(RejectReason::InvalidManifest);
+        }
+        let manifest = ValidatedManifest::from_wire(self.entries)
+            .map_err(|_| RejectReason::InvalidManifest)?;
+        let mut files = self
+            .entries
+            .iter()
+            .filter(|e| e.kind == EntryKindWire::File);
+        if files.clone().count() != self.hashes.len() {
+            return Err(RejectReason::InvalidManifest);
+        }
+        if files.any(|e| e.size > limit) {
+            return Err(RejectReason::Unsupported);
+        }
+        Ok(manifest.total_file_bytes())
+    }
+}
+
 impl TransferMgr {
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn on_offer(
         &mut self,
         now: Instant,
-        peer: DeviceId,
-        offer: OfferId,
-        origin: &Origin,
-        destination: DeviceId,
-        purpose: Purpose,
-        entries: &[EntryWire],
-        hashes: &[[u8; 32]],
+        incoming: ReceivedOffer<'_>,
         out: &mut Vec<Effect>,
     ) {
-        let reject = |out: &mut Vec<Effect>, why: RejectReason| {
+        if let Err(why) = self.admit_offer(now, &incoming, out) {
             out.push(Effect::Send {
-                peer,
-                msg: answer(offer, false, None, Some(why)),
+                peer: incoming.peer,
+                msg: answer(incoming.id, false, None, Some(why)),
             });
-        };
-        let Some(env) = self.peers.get(&peer).cloned() else {
-            reject(out, RejectReason::NoPermission);
-            return;
-        };
-        if origin.id != peer && !env.peer_is_controller {
+        }
+    }
+
+    fn admit_offer(
+        &mut self,
+        now: Instant,
+        incoming: &ReceivedOffer<'_>,
+        out: &mut Vec<Effect>,
+    ) -> Result<(), RejectReason> {
+        let ReceivedOffer {
+            peer,
+            id: offer,
+            destination,
+            purpose,
+            ..
+        } = *incoming;
+        let sender = self.peers.get(&peer).ok_or(RejectReason::NoPermission)?;
+        if incoming.origin.id != peer && !sender.peer_is_controller {
             out.push(Effect::CloseConnection {
                 peer,
                 why: "transfer_origin_spoofed",
             });
-            return;
+            return Ok(());
         }
-        if destination == self.me.id {
-            self.offer_in(
-                now, peer, &env, offer, origin, purpose, entries, hashes, out,
-            );
-        } else {
-            self.offer_relay(
-                now,
-                peer,
-                &env,
-                offer,
-                origin,
-                destination,
-                purpose,
-                entries,
-                hashes,
-                out,
-            );
-        }
-    }
 
-    fn check_manifest(
-        entries: &[EntryWire],
-        hashes: &[[u8; 32]],
-        limit: u64,
-    ) -> Result<(), RejectReason> {
-        if entries.is_empty() {
-            return Err(RejectReason::InvalidManifest);
+        // A relay must be able to receive from the first leg and send on the second.
+        let mut limit = self.limits.max_file_bytes(sender.route);
+        let (role, throttle) = if destination == self.me.id {
+            (Role::In, false)
+        } else {
+            let recipient = self
+                .peers
+                .get(&destination)
+                .filter(|e| e.connected && destination != peer && !sender.peer_is_controller)
+                .ok_or(RejectReason::Unsupported)?;
+            if !send_allowed(&recipient.perms, purpose) {
+                return Err(RejectReason::NoPermission);
+            }
+            limit = limit.min(self.limits.max_file_bytes(recipient.route));
+            (Role::Relay, recipient.lease_active)
+        };
+        if !receive_allowed(&sender.perms, purpose) {
+            return Err(RejectReason::NoPermission);
         }
-        let list: Vec<ManifestEntry> = entries
-            .iter()
-            .map(|e| ManifestEntry {
-                path: e.path.clone(),
-                kind: match e.kind {
-                    EntryKindWire::File => EntryKind::File,
-                    EntryKindWire::Directory => EntryKind::Directory,
-                },
-                size: e.size,
-            })
-            .collect();
-        transfer_manifest::validate(list).map_err(|_| RejectReason::InvalidManifest)?;
-        let files = entries
-            .iter()
-            .filter(|e| e.kind == EntryKindWire::File)
-            .count();
-        if files != hashes.len() {
-            return Err(RejectReason::InvalidManifest);
+
+        // Replays still require current permission, but do not take another slot.
+        if self.handle_known_offer(now, incoming, role, out)? {
+            return Ok(());
         }
-        if entries
-            .iter()
-            .any(|e| e.kind == EntryKindWire::File && e.size > limit)
+        let total = incoming.validate(limit)?;
+        let needs_prompt = role == Role::In && !self.auto_accept;
+        if !self.has_slot((purpose == Purpose::Clipboard).then_some(offer))
+            || (needs_prompt && self.prompt_queue_full())
+            || !self.make_room(peer, offer)
         {
-            return Err(RejectReason::Unsupported);
+            return Err(RejectReason::Busy);
         }
+
+        let top = top_level(incoming.entries);
+        let transfer = Xfer {
+            seq: self.bump(),
+            offer,
+            role,
+            peer,
+            peer2: (role == Role::Relay).then_some(destination),
+            destination,
+            origin: incoming.origin.clone(),
+            purpose,
+            phase: if role == Role::Relay {
+                Phase::Offered
+            } else {
+                Phase::AwaitUser
+            },
+            terminal: None,
+            paths: Vec::new(),
+            entries: incoming.entries.to_vec(),
+            hashes: incoming.hashes.to_vec(),
+            label: label_of(&top, |(_, name)| name.clone()),
+            top,
+            total,
+            done: 0,
+            flags: JobFlags::new(throttle),
+            deadline: Some(now + ANSWER_TIMEOUT),
+            conflict_deadline: None,
+            claimed: [false; 2],
+            retries: 0,
+            conflicts: Vec::new(),
+            outcomes: BTreeMap::new(),
+            partial: None,
+            last_emit: None,
+            dirty: false,
+            finished_at: None,
+        };
+        self.xfers.insert(offer, transfer);
+        if role == Role::Relay {
+            out.push(Effect::Send {
+                peer: destination,
+                msg: offer_msg(&self.xfers[&offer]),
+            });
+        } else if self.auto_accept {
+            self.accept_in(now, offer, out);
+            return Ok(());
+        }
+        self.emit(now, offer, true, out);
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn offer_in(
-        &mut self,
-        now: Instant,
-        peer: DeviceId,
-        env: &PeerEnv,
-        offer: OfferId,
-        origin: &Origin,
-        purpose: Purpose,
-        entries: &[EntryWire],
-        hashes: &[[u8; 32]],
-        out: &mut Vec<Effect>,
-    ) {
-        let reject = |out: &mut Vec<Effect>, why: RejectReason| {
-            out.push(Effect::Send {
-                peer,
-                msg: answer(offer, false, None, Some(why)),
-            });
-        };
-        if !receive_allowed(&env.perms, purpose) {
-            reject(out, RejectReason::NoPermission);
-            return;
-        }
-        // Tawaran yang dikenal: lanjutan (Suspended) atau hasil terminal tersimpan.
-        match self.terminals.get(&(peer, offer)).cloned() {
-            Some((TerminalRecord::Done(msg), _)) => {
-                out.push(Effect::Send { peer, msg });
-                return;
-            }
-            Some((TerminalRecord::Cancelled(why), _)) => {
-                out.push(Effect::Send {
-                    peer,
-                    msg: Message::TransferCancel { offer, why },
-                });
-                return;
-            }
-            None => {}
-        }
-        if let Some(x) = self.xfers.get(&offer) {
-            if !x.is_terminal() {
-                if x.role != Role::In || x.peer != peer {
-                    reject(out, RejectReason::Declined);
-                    return;
-                }
-                match x.phase {
-                    Phase::Accepted | Phase::Running | Phase::Suspended => {
-                        self.resume_in(now, offer, entries, hashes, out)
-                    }
-                    Phase::Verified | Phase::Publishing | Phase::Conflict => {
-                        out.push(Effect::Send {
-                            peer,
-                            msg: Message::TransferVerified { offer },
-                        })
-                    }
-                    _ => {}
-                }
-                return;
-            }
-        }
-        // Tawaran baru.
-        let limit = self.limits.max_file_bytes(env.route);
-        if let Err(why) = Self::check_manifest(entries, hashes, limit) {
-            reject(out, why);
-            return;
-        }
-        let prompts = self
-            .xfers
+    fn prompt_queue_full(&self) -> bool {
+        self.xfers
             .values()
             .filter(|x| x.phase == Phase::AwaitUser)
-            .count();
-        let full = !self.has_slot((purpose == Purpose::Clipboard).then_some(offer));
-        if full
-            || (!self.auto_accept && prompts >= MAX_PENDING_PROMPTS)
-            || !self.make_room(peer, offer)
-        {
-            reject(out, RejectReason::Busy);
-            return;
+            .take(MAX_PENDING_PROMPTS)
+            .count()
+            == MAX_PENDING_PROMPTS
+    }
+
+    /// Only the final receiver can resume a transfer or replay the terminal answer.
+    fn handle_known_offer(
+        &mut self,
+        now: Instant,
+        incoming: &ReceivedOffer<'_>,
+        role: Role,
+        out: &mut Vec<Effect>,
+    ) -> Result<bool, RejectReason> {
+        let ReceivedOffer {
+            peer, id: offer, ..
+        } = *incoming;
+        if role == Role::In {
+            if let Some((record, _)) = self.terminals.get(&(peer, offer)) {
+                let msg = match record {
+                    TerminalRecord::Done(msg) => msg.clone(),
+                    TerminalRecord::Cancelled(why) => Message::TransferCancel { offer, why: *why },
+                };
+                out.push(Effect::Send { peer, msg });
+                return Ok(true);
+            }
         }
-        let top = top_level(entries);
-        let names: Vec<String> = top.iter().map(|(_, n)| n.clone()).collect();
-        let seq = self.bump();
-        self.xfers.insert(
-            offer,
-            Xfer {
-                seq,
-                offer,
-                role: Role::In,
-                peer,
-                peer2: None,
-                destination: self.me.id,
-                origin: origin.clone(),
-                purpose,
-                phase: Phase::AwaitUser,
-                terminal: None,
-                paths: Vec::new(),
-                entries: entries.to_vec(),
-                hashes: hashes.to_vec(),
-                top,
-                label: label_of(&names),
-                total: file_total(entries),
-                done: 0,
-                flags: JobFlags::new(false),
-                deadline: Some(now + ANSWER_TIMEOUT),
-                conflict_deadline: None,
-                claimed: [false; 2],
-                retries: 0,
-                conflicts: Vec::new(),
-                outcomes: BTreeMap::new(),
-                partial: None,
-                last_emit: None,
-                dirty: false,
-                finished_at: None,
-            },
-        );
-        if self.auto_accept {
-            self.accept_in(now, offer, out);
-        } else {
-            self.emit(now, offer, true, out);
+        let Some(x) = self.xfers.get(&offer).filter(|x| !x.is_terminal()) else {
+            return Ok(false);
+        };
+        if x.role != role || x.peer != peer {
+            return Err(RejectReason::Declined);
         }
+        if role == Role::In {
+            match x.phase {
+                Phase::Accepted | Phase::Running | Phase::Suspended => {
+                    self.resume_in(now, offer, incoming.entries, incoming.hashes, out)
+                }
+                Phase::Verified | Phase::Publishing | Phase::Conflict => out.push(Effect::Send {
+                    peer,
+                    msg: Message::TransferVerified { offer },
+                }),
+                _ => {}
+            }
+        }
+        Ok(true)
     }
 
     /// Pastikan ada tempat untuk catatan tawaran baru `offer` dari `peer`
@@ -287,103 +281,6 @@ impl TransferMgr {
             resume: true,
             flags: x.flags.clone(),
             route: self.peers.get(&peer).map_or(RouteClass::Slow, |e| e.route),
-        });
-        self.emit(now, offer, true, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn offer_relay(
-        &mut self,
-        now: Instant,
-        peer: DeviceId,
-        env: &PeerEnv,
-        offer: OfferId,
-        origin: &Origin,
-        destination: DeviceId,
-        purpose: Purpose,
-        entries: &[EntryWire],
-        hashes: &[[u8; 32]],
-        out: &mut Vec<Effect>,
-    ) {
-        let reject = |out: &mut Vec<Effect>, why: RejectReason| {
-            out.push(Effect::Send {
-                peer,
-                msg: answer(offer, false, None, Some(why)),
-            });
-        };
-        let envc = self.peers.get(&destination).cloned();
-        let Some(envc) =
-            envc.filter(|e| e.connected && destination != peer && !env.peer_is_controller)
-        else {
-            reject(out, RejectReason::Unsupported);
-            return;
-        };
-        if !receive_allowed(&env.perms, purpose) || !send_allowed(&envc.perms, purpose) {
-            reject(out, RejectReason::NoPermission);
-            return;
-        }
-        if let Some(x) = self.xfers.get(&offer) {
-            if !x.is_terminal() {
-                if !(x.role == Role::Relay && x.peer == peer) {
-                    reject(out, RejectReason::Declined);
-                }
-                return;
-            }
-        }
-        let limit = self
-            .limits
-            .max_file_bytes(env.route)
-            .min(self.limits.max_file_bytes(envc.route));
-        if let Err(why) = Self::check_manifest(entries, hashes, limit) {
-            reject(out, why);
-            return;
-        }
-        if !self.has_slot((purpose == Purpose::Clipboard).then_some(offer))
-            || !self.make_room(peer, offer)
-        {
-            reject(out, RejectReason::Busy);
-            return;
-        }
-        let top = top_level(entries);
-        let names: Vec<String> = top.iter().map(|(_, n)| n.clone()).collect();
-        let seq = self.bump();
-        self.xfers.insert(
-            offer,
-            Xfer {
-                seq,
-                offer,
-                role: Role::Relay,
-                peer,
-                peer2: Some(destination),
-                destination,
-                origin: origin.clone(),
-                purpose,
-                phase: Phase::Offered,
-                terminal: None,
-                paths: Vec::new(),
-                entries: entries.to_vec(),
-                hashes: hashes.to_vec(),
-                top,
-                label: label_of(&names),
-                total: file_total(entries),
-                done: 0,
-                flags: JobFlags::new(envc.lease_active),
-                deadline: Some(now + ANSWER_TIMEOUT),
-                conflict_deadline: None,
-                claimed: [false; 2],
-                retries: 0,
-                conflicts: Vec::new(),
-                outcomes: BTreeMap::new(),
-                partial: None,
-                last_emit: None,
-                dirty: false,
-                finished_at: None,
-            },
-        );
-        let msg = offer_msg(&self.xfers[&offer]);
-        out.push(Effect::Send {
-            peer: destination,
-            msg,
         });
         self.emit(now, offer, true, out);
     }

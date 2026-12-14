@@ -20,7 +20,6 @@
 // Di non-Linux `os.rs` hanya rintisan, jadi sebagian besar inti tampak tak terpakai di sana.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
-use super::ControlState;
 use crate::wayland::keymap::{ei_to_scroll, evdev_to_button, evdev_to_usage, ScrollAccum};
 use std::collections::{BTreeSet, VecDeque};
 use std::io;
@@ -30,6 +29,7 @@ use std::sync::Mutex;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 use tetituts::lease::{Control, Input};
+use tetituts::ports::CaptureSettings;
 use tetituts::ports::{Barrier, Captured, ChordAction, ChordMods, ForceReason, StopReason};
 
 /// Antrean engine macet selama ini -> turun ke `Observe` + `ForceLocal(Overflow)`.
@@ -277,7 +277,7 @@ struct Installed {
 }
 
 pub(crate) struct Core {
-    ctl: ControlState,
+    ctl: CaptureSettings,
     out: Emitter,
     active: Option<Active>,
     installed: Option<Installed>,
@@ -306,7 +306,7 @@ fn is_modifier(usage: u16) -> bool {
 impl Core {
     pub(crate) fn new(tx: SyncSender<Captured>) -> Self {
         Self {
-            ctl: ControlState::new(),
+            ctl: CaptureSettings::default(),
             out: Emitter::new(tx),
             active: None,
             installed: None,
@@ -321,7 +321,7 @@ impl Core {
         }
     }
 
-    pub(crate) fn ctl(&mut self) -> &mut ControlState {
+    pub(crate) fn ctl(&mut self) -> &mut CaptureSettings {
         &mut self.ctl
     }
 

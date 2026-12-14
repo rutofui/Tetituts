@@ -189,7 +189,7 @@ impl ClipSync {
                     self.waiters
                         .retain(|(wv, w)| !(*wv == v && *w == Waiter::Hub));
                 }
-                self.jobs.retain(|j| j.stage != Stage::WaitText);
+                self.jobs.retain(|j| matches!(j, Job::Files { .. }));
                 self.mesh_handled = None;
                 out.push(Output::Status(ClipboardStatus::Failed));
             }

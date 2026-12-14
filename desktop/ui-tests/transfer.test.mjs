@@ -390,9 +390,61 @@ test("drop menampilkan nama berkas dan penerima, konfirmasi mengirim satu kali",
   confirm.click();
   confirm.click();
   await tick();
-  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send"), [{ cmd: "files_send", args: { peer: PC, paths: ["/tmp/a.txt", "/tmp/b.txt"] } }]);
+  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send"), [{ cmd: "files_send", args: { peer: PC, relayed: false, paths: ["/tmp/a.txt", "/tmp/b.txt"] } }]);
   assert.match(txt(m.root), /Requested transfer of 2 items to Office PC/);
   assert.doesNotMatch(txt(m.root), /Offered 2 items/);
+});
+
+test("native file events target the device at release using each WebView's coordinate units", async () => {
+  for (const session of ["windows", "macos", "x11", "wayland"]) {
+    const ipc = await lib("ipc");
+    const m = await open(s => {
+      s.settings.experimental.drag_native = true;
+      s.backends = { session };
+    }, {}, { on_file_drop: ipc.onFileDrop });
+    m.doc.defaultView = { devicePixelRatio: 2 };
+    const zone = () => m.root.querySelector(`[data-zone="${PC}"]`);
+    m.doc.elementFromPoint = (x, y) => x === 12 && y === 8 ? zone().children[0] : null;
+    const position = session === "windows" ? { x: 24, y: 16 } : { x: 12, y: 8 };
+    ipc.emit("tauri://drag-enter", { position });
+    assert.ok(zone().hasAttribute("data-file-hover"), session);
+    ipc.emit("tauri://drag-over", { position: { x: 200, y: 15 } });
+    assert.ok(!zone().hasAttribute("data-file-hover"));
+    ipc.emit("tauri://drag-drop", { paths: ["/tmp/é.txt"], position });
+    assert.match(txt(m.root.querySelector("[data-send-review]")), /Office PC.*é.txt/);
+    assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+    ipc.emit("tauri://drag-enter", { position });
+    m.s.peers[0].my_perms.files_send = false;
+    m.panel.update(m.s);
+    assert.ok(!zone().hasAttribute("data-file-hover"));
+    ipc.emit("tauri://drag-drop", { paths: ["/tmp/b"], position });
+    assert.ok(one(m.root, /^Send files$/).hasAttribute("aria-disabled"));
+    assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+    m.panel.unmount();
+  }
+});
+
+test("a device drop never silently switches between direct and relayed delivery", async () => {
+  const m = await open(s => {
+    s.me.controller = false;
+    s.settings.experimental.drag_native = true;
+  });
+  const home = m.doc.createElement("button");
+  home.setAttribute("data-file-recipient", PC);
+  m.doc.elementFromPoint = () => home;
+  m.root.hidden = true;
+  m.drops[0](["/tmp/a"], { x: 1, y: 1 });
+  assert.match(txt(m.root.querySelector("[data-send-review]")), /Office PC/);
+  m.s.peers[0].online = false;
+  m.s.roster = [{ id: PC, name: "Office PC", files_receive: true }];
+  m.panel.update(m.s);
+  assert.match(txt(m.root.querySelector("[data-drop-msg]")), /no longer available/);
+  assert.ok(one(m.root, /^Send files$/).hasAttribute("aria-disabled"));
+  m.s.settings.experimental.drag_native = false;
+  m.panel.update(m.s);
+  m.drops[0](["/tmp/b"], { x: 1, y: 1 });
+  assert.ok(one(m.root, /^Send files$/).hasAttribute("aria-disabled"));
+  m.panel.unmount();
 });
 
 test("holding Enter cannot select a recipient and send the draft", async () => {
@@ -418,7 +470,7 @@ test("holding Enter cannot select a recipient and send the draft", async () => {
     enter(false);
     await tick();
     assert.deepEqual(m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args),
-      [{ peer: PC, paths: ["/example/report.pdf"] }]);
+      [{ peer: PC, relayed: false, paths: ["/example/report.pdf"] }]);
     m.panel.unmount();
   });
 });
@@ -473,7 +525,7 @@ test("remove a single matching name, keep the chosen peer and freeze the batch w
     assert.equal(m.root.querySelector("bdi").getAttribute("data-tooltip"), "/b/test.txt");
     assert.equal(remove()[1].getAttribute("aria-label"), "Remove log.txt from selection, item 2 of 2");
     fkEl(m, "send|confirm").click();
-    assert.deepEqual(sent, { peer: PC, paths: paths.slice(1) });
+    assert.deepEqual(sent, { peer: PC, relayed: false, paths: paths.slice(1) });
     assert.equal(remove()[0].getAttribute("aria-disabled"), "true");
     remove()[0].click();
     assert.equal(remove().length, 2);
@@ -520,7 +572,7 @@ test("zona drop di tujuan memakai roster; ditolak bila files_receive mati", asyn
   one(m.root.querySelector(`[data-zone="${MAC}"]`), /^Select$/).click();
   one(m.root, /^Send files to Mac Mini$/).click();
   await tick();
-  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: MAC, paths: ["/tmp/a"] }]);
+  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: MAC, relayed: true, paths: ["/tmp/a"] }]);
 });
 
 test("two file-only peers can send directly without a controller or roster", async () => {
@@ -536,7 +588,7 @@ test("two file-only peers can send directly without a controller or roster", asy
   one(m.root, /^Send files to Office PC$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args),
-    [{ peer: PC, paths: ["/tmp/direct.txt"] }]);
+    [{ peer: PC, relayed: false, paths: ["/tmp/direct.txt"] }]);
 
   const next = structuredClone(m.s);
   next.peers[0].their_perms.files_receive = false;
@@ -566,7 +618,7 @@ test("tujuan terpilih hilang: drop tidak dikirim ke perangkat lain", async () =>
   one(m.root.querySelector(`[data-zone="${PC}"]`), /^Select$/).click();
   one(m.root, /^Send files to Office PC$/).click();
   await tick();
-  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, paths: ["/tmp/rahasia.pdf"] }]);
+  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, relayed: false, paths: ["/tmp/rahasia.pdf"] }]);
 });
 
 test("drop dari panel lain membuka tinjauan, satu tujuan pun tidak mengirim bila dibatalkan", async () => {
@@ -603,7 +655,7 @@ test("pemilih berkas, pembatalan pemilih, dan kegagalan kirim mempertahankan dra
   one(m.root.querySelector(`[data-zone="${PC}"]`), /^Select$/).click();
   one(review, /^Send files to Office PC$/).click();
   await tick();
-  assert.deepEqual(sent, { peer: PC, paths: ["C:\\Dokumen\\tugas.txt"] });
+  assert.deepEqual(sent, { peer: PC, relayed: false, paths: ["C:\\Dokumen\\tugas.txt"] });
   assert.match(txt(m.root), /Could not send files to Office PC.*Koneksi terputus/);
   assert.equal(review.hidden, false);
 });
@@ -650,7 +702,7 @@ test("tujuan -> hub: entri pengendali di roster tampil dan menerima drop", async
   await m.drops[0](["/tmp/a"]);
   one(m.root, /^Send files to Office PC$/).click();
   await tick();
-  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, paths: ["/tmp/a"] }]);
+  assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "files_send").map((c) => c.args), [{ peer: PC, relayed: false, paths: ["/tmp/a"] }]);
 });
 
 // harness tidak punya fokus; tes ini memberi Element.focus + document.activeElement minimal.
@@ -863,6 +915,40 @@ for (const [action, state] of [["accept", "running"], ["decline", "cancelled"]])
     });
   });
 }
+
+test("a late WebKit scroll keeps the focused conflict input visible without chasing old focus", async () => {
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.jpg"] }, { direction: "receive" }));
+  const main = new Element("main", m.doc);
+  main.append(m.root);
+  main.getBoundingClientRect = () => ({ top: 150, bottom: 280, left: 0, right: 260 });
+  const row = m.root.querySelector("[data-awaiting]");
+  const input = row.querySelector("input");
+  const decisions = row.closest("ul");
+  const scrolled = [];
+  let top = 220;
+  input.matches = selector => selector.split(",").includes("input");
+  input.getBoundingClientRect = () => ({ top, bottom: top + 34, left: 32, right: 220 });
+  input.scrollIntoView = opts => scrolled.push(opts);
+  m.doc.activeElement = input;
+  try {
+    decisions.dispatch("focusin", { target: input });
+    // The native focus scroll occurs after dispatch, before the next task.
+    top = 400;
+    await tick();
+    assert.deepEqual(scrolled, [{ block: "nearest", inline: "nearest" }]);
+    decisions.dispatch("focusin", { target: input });
+    m.doc.activeElement = row;
+    await tick();
+    assert.equal(scrolled.length, 1);
+    m.doc.activeElement = input;
+    top = 220;
+    decisions.dispatch("focusin", { target: input });
+    await tick();
+    assert.equal(scrolled.length, 1);
+  } finally {
+    m.panel.unmount();
+  }
+});
 
 test("when a pending offer disappears, focus moves to a safe remaining target", async () => {
   await withDetachFocus(async () => {
@@ -1387,6 +1473,35 @@ for (const [end, reason] of [
     m.panel.unmount();
   });
 }
+
+test("a receiver drag requires motion with the button held and a current published receipt", async () => {
+  const done = { type: "done", entries: [
+    { entry: "a.txt", outcome: { type: "published", renamed: "a (2).txt" } },
+    { entry: "b.txt", outcome: { type: "skipped" } },
+  ] };
+  const m = await open(s => {
+    withTransfer(done, { direction: "receive", can_drag: true })(s);
+    s.settings.experimental.drag_native = true;
+  });
+  const handles = () => m.root.querySelectorAll("[data-drag-copy]");
+  assert.equal(handles().length, 1);
+  const handle = handles()[0];
+  const down = () => handle.dispatch("pointerdown", { pointerId: 1, button: 0, clientX: 2, clientY: 2 });
+  const move = (x, buttons = 1) => handle.dispatch("pointermove", { pointerId: 1, buttons, clientX: x, clientY: 2 });
+  const calls = () => m.ipc.calls().filter(c => c.cmd === "transfer_drag");
+  down(); move(3); handle.dispatch("pointercancel"); move(80);
+  down(); move(14, 0); move(44);
+  assert.equal(calls().length, 0);
+  down(); move(14); move(49);
+  assert.deepEqual(calls().map(c => c.args), [{ offer: OFFER, peer: m.s.transfers[0].peer, entry: "a (2).txt" }]);
+  await tick();
+  m.ipc.emit("tetituts://transfer", { offer: OFFER, state: { type: "running" } });
+  assert.equal(handles().length, 0);
+  m.s.settings.experimental.drag_native = false;
+  m.panel.update(m.s);
+  assert.equal(handles().length, 0);
+  m.panel.unmount();
+});
 
 test("transfer masuk selesai menampilkan berkasnya di folder tempat ia disimpan", async () => {
   const done = { type: "done", entries: [{ entry: "a.txt", outcome: { type: "published", renamed: null } }] };
@@ -1924,7 +2039,7 @@ test("Home file picker opens once and preserves an existing draft until review o
   confirm.click();
   assert.equal(confirm.getAttribute("aria-disabled"), "true");
   assert.deepEqual(m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args),
-    [{ peer: PC, paths: ["/example/test.pdf"] }]);
+    [{ peer: PC, relayed: false, paths: ["/example/test.pdf"] }]);
 });
 
 test("replacing staged files or losing permissions requires a fresh recipient choice", async () => {

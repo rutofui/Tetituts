@@ -382,6 +382,10 @@ struct Shared {
     q: Mutex<Queues>,
     waker: Arc<Waker>,
     iterations: AtomicU64,
+    // The loopback test counts encrypted writes accepted by the socket.
+    // SO_SNDBUF plus FIONREAD can miss in-flight data on Linux and Windows.
+    #[cfg(test)]
+    written: AtomicU64,
     rejected: AtomicU64,
     next_stream: AtomicU32,
     cfg: MuxConfig,
@@ -565,6 +569,8 @@ impl Mux {
             q: Mutex::new(Queues::default()),
             waker,
             iterations: AtomicU64::new(0),
+            #[cfg(test)]
+            written: AtomicU64::new(0),
             rejected: AtomicU64::new(0),
             next_stream: AtomicU32::new(0),
             cfg: cfg.clone(),
@@ -910,7 +916,11 @@ impl Engine {
         while self.tls.wants_write() {
             match self.tls.write_tls(&mut self.io) {
                 Ok(0) => break,
-                Ok(_) => progress = true,
+                Ok(_n) => {
+                    #[cfg(test)]
+                    self.shared.written.fetch_add(_n as u64, Ordering::SeqCst);
+                    progress = true;
+                }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
@@ -1286,7 +1296,7 @@ mod tests {
     use crate::proto::{encode_part, LeasePurpose};
     use crate::testkit::net::nb_connection_pair;
     use crate::testkit::ws12::{
-        clip, ping, pipe_capacity, sndbuf_of, tcp_nb_pair, wait_stalled, wait_until, RawPeer, Seen,
+        clip, ping, sndbuf_of, tcp_nb_pair, wait_stalled, wait_until, RawPeer, Seen,
     };
     use crate::testkit::{CutKind, DuplexOpts};
     use std::sync::atomic::AtomicBool;
@@ -2135,7 +2145,7 @@ mod tests {
     /// tiap frame tinggi mencatat nilainya saat dikirim dan saat tiba. Selisihnya =
     /// byte yang melewati relay selama frame itu menempuh pipa = byte di depannya
     /// (ditambah frame itu sendiri), tidak bergantung pada kecepatan relay.
-    /// `queued()` dibaca tepat setelah penghitung saat kirim (antrean kernel saat itu).
+    /// `queued(sent)` memakai sampel penghitung yang sama saat kirim.
     fn probe_counted(
         a: &Side,
         b: Side,
@@ -2143,7 +2153,7 @@ mod tests {
         every: Duration,
         limit: Duration,
         counter: Option<ByteCounter>,
-        queued: &dyn Fn() -> u64,
+        queued: &dyn Fn(u64) -> u64,
     ) -> Probe {
         let n_big = bigs.len();
         let done = Arc::new(AtomicBool::new(false));
@@ -2203,8 +2213,9 @@ mod tests {
             r.expect("frame tinggi diterima");
             // Dibaca SETELAH frame masuk antrean: batas atas tegas (mux tak dapat lagi
             // mengisi potongan baru di depannya; bila frame sudah tertulis, selisih mengecil).
-            at_send.push(counter.as_ref().map_or(0, |c| c()));
-            queued_at_send.push(queued());
+            let count = counter.as_ref().map_or(0, |c| c());
+            at_send.push(count);
+            queued_at_send.push(queued(count));
             i += 1;
             // Jarak tak seragam (deterministik, rata-rata ~1.1 x every): jarak tetap dapat
             // terkunci fase dengan siklus potongan dan selalu mengambil sampel pada fase sama.
@@ -2310,7 +2321,7 @@ mod tests {
             Duration::from_millis(40),
             Duration::from_secs(30),
             Some(Arc::new(move || h.bytes_written() as u64)),
-            &|| 0,
+            &|_| 0,
         );
         let frame = MAX_PART_BYTES + 17 + 2 * 22; // satu Part + kepala + overhead dua record
         let bound = budget(CAP, frame, RATE, jitter, Duration::from_millis(200));
@@ -2360,7 +2371,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_secs(30),
             Some(Arc::new(move || h.bytes_written() as u64)),
-            &|| 0,
+            &|_| 0,
         );
         let frame = MAX_PART_BYTES_SLOW + 17 + 2 * 22;
         let bound = budget(CAP, frame, RATE, jitter, Duration::from_millis(250));
@@ -2407,7 +2418,7 @@ mod tests {
             Duration::from_millis(50),
             Duration::from_secs(40),
             Some(Arc::new(move || h.bytes_written() as u64)),
-            &|| 0,
+            &|_| 0,
         );
         let frame = MAX_PART_BYTES_SLOW + 17 + 2 * 22;
         let bound = budget(CAP, frame, RATE, jitter, Duration::from_millis(250));
@@ -2555,7 +2566,6 @@ mod tests {
         const RATE: u64 = 1024 * 1024; // relay membatasi klien -> server
         let link = tcp_nb_pair(Some(RATE)).unwrap();
         let relayed = link.relayed.clone();
-        let rq = link.relay_queue;
         let a = side(link.client, MuxConfig::default());
         let b = side(link.server, MuxConfig::default());
         // SO_SNDBUF sudah dipasang Mux::spawn; ukur nilai aktual (kernel boleh membulatkan).
@@ -2564,12 +2574,15 @@ mod tests {
             sndbuf <= MAX_SEND_BUFFER_BYTES + 4096,
             "SO_SNDBUF aktual {sndbuf}"
         );
-        // Gunakan kapasitas pipa terukur bila FIONREAD tidak tersedia.
-        let fallback = match rq.queued() {
-            Some(_) => None,
-            None => Some(pipe_capacity(MAX_SEND_BUFFER_BYTES).unwrap() as u64),
+        // Both counters cover the same encrypted stream after the handshake.
+        // Include both sockets and the bytes in transit between them. Reading
+        // FIONREAD on the relay alone undercounts the outstanding writes.
+        let queued = |forwarded| {
+            a.h.shared()
+                .written
+                .load(Ordering::SeqCst)
+                .saturating_sub(forwarded)
         };
-        let queued = || rq.queued().or(fallback).unwrap_or(0);
         let bigs = vec![clip(1, 1024 * 1024), clip(2, 1024 * 1024)];
         let p = probe_counted(
             &a,
@@ -2583,16 +2596,12 @@ mod tests {
         // Anggaran DIUKUR DALAM BYTE, bukan waktu (K-WS12-4): relay berpacing menyusul
         // bergelombang, jadi waktu tiba tidak mencerminkan byte di depan frame.
         // Selisih penghitung relay antara kirim dan tiba = byte di depan frame + frame
-        // itu sendiri. Dari situ dikurangi antrean kernel yang TERUKUR saat kirim
-        // (FIONREAD penyangga terima relay; macOS menumbuhkannya sendiri 390-650 KiB);
-        // sisanya = byte yang ditahan mux (dan buffer rustls) di depan frame tinggi.
-        // Anggaran mux = SO_SNDBUF klien (byte yang mungkin tertahan di
-        // penyangga kirim kernel, tak terbaca tanpa SO_NWRITE) + satu frame Part penuh
-        // (kepala + overhead dua record TLS) + 2 potongan relay (2 x 2048, satu di
-        // tangan relay) + 8 KiB untuk ketidakserentakan pembacaan penghitung dan
-        // FIONREAD. Bila mux menyimpan pesan besar sendiri (bug), sisa >= ~1 MiB.
+        // itu sendiri. Kurangi byte yang diterima soket dan belum diteruskan
+        // relay. Sisa mux dan rustls dibatasi satu Part, dua potongan relay
+        // dan 8 KiB toleransi penjadwalan pengukuran. Tidak ada lagi tambahan
+        // SO_SNDBUF karena pengukuran sudah mencakup antrean kirim.
         let part_frame = MAX_PART_BYTES + 17 + 2 * 22;
-        let mux_bound = (sndbuf + part_frame + 2 * 2048 + 8 * 1024) as u64;
+        let mux_bound = (part_frame + 2 * 2048 + 8 * 1024) as u64;
         let mux_ahead: Vec<u64> = p
             .ahead
             .iter()

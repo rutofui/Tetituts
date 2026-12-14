@@ -1,5 +1,7 @@
 # macOS native drag-and-drop spike (WS-75)
 
+This historical decision concerns holding one mouse button across a display boundary. The current [two-step copy](gerbang/GF-DRAG.md#two-step-copy) starts a new local drag with a saved file URL on a physical press in Tetituts. It uses no posted mouse event, promised file or remote start. H-4 remains open for the original continuous gesture.
+
 This record covers the WS-75 spike for L-18. Passing results below come from commands that ran without special permissions. All real drag behavior still requires manual testing. The spike is a test probe. Section 6 contains the proposed product interface.
 
 ## 1. Summary and decision

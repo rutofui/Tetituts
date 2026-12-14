@@ -157,6 +157,8 @@ pub(crate) struct PeerUp {
 
 /// Aktor -> thread pengendali.
 pub(crate) enum CtlCmd {
+    /// Collect a delayed InputCapture portal probe without waiting for a dialog.
+    PollSource,
     Fence {
         epoch: u64,
         until: Instant,
@@ -221,6 +223,7 @@ pub(crate) enum CtlCmd {
 
 /// Aktor atau pengendali -> thread tujuan.
 pub(crate) enum TgtCmd {
+    PollSink(SinkCaps),
     Fence {
         epoch: u64,
         until: Instant,
@@ -333,6 +336,8 @@ pub(crate) enum TargetEvent {
 /// Thread -> aktor (`Ev::Ctl`).
 #[derive(Debug)]
 pub(crate) enum CtlEvent {
+    SinkCaps(SinkCaps),
+    SourceCaps(SourceCaps),
     BroadcastStarted {
         attempt: u64,
         members: Vec<(DeviceId, u16)>,
@@ -519,9 +524,8 @@ impl Control {
             shared_only,
             ev,
         } = init;
-        let source_caps = source.caps();
-        let sink_caps = sink.caps();
         sink.set_monitors(&local_monitors);
+        let sink_caps = sink.caps();
         let latency = latency.map(Arc::new);
         let (ctl_tx, ctl_rx) = mpsc::channel();
         let (tgt_tx, tgt_rx) = mpsc::channel();
@@ -544,6 +548,7 @@ impl Control {
             chord,
             watchdog,
         );
+        let source_caps = ctl.source_caps;
         let tgt = Tgt::new(sink, local_monitors, ev, latency, timings, ctl_tx);
         let t_ctl = std::thread::Builder::new()
             .name("tetituts-ctl".into())
@@ -580,12 +585,26 @@ impl Control {
         self.handle.clone()
     }
 
-    /// Kemampuan sumber (`InputSource::caps`) dibaca sekali saat `spawn`.
+    /// Updated on the actor only, in the order that each owner reports changes.
+    pub fn poll_caps(&self) {
+        self.handle.target(TgtCmd::PollSink(self.sink_caps));
+        if self.source_caps == SourceCaps::default() {
+            self.handle.controller(CtlCmd::PollSource);
+        }
+    }
+
+    pub fn set_source_caps(&mut self, caps: SourceCaps) {
+        self.source_caps = caps;
+    }
+
+    pub fn set_sink_caps(&mut self, caps: SinkCaps) {
+        self.sink_caps = caps;
+    }
+
     pub fn source_caps(&self) -> SourceCaps {
         self.source_caps
     }
 
-    /// Kemampuan sink (`InputSink::caps`) dibaca sekali saat `spawn`.
     pub fn sink_caps(&self) -> SinkCaps {
         self.sink_caps
     }

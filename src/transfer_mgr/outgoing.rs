@@ -1,26 +1,10 @@
 //! Local file selection, manifest preparation and sending an offer.
 
 use super::{
-    file_total, label_of, notice, offer_msg, send_allowed, top_level, BTreeMap, CancelReason,
-    CleanupReason, DeviceId, Effect, EntryKind, EntryKindWire, EntryWire, Instant, JobFlags,
-    ManifestOutcome, Message, OfferId, PathBuf, Phase, Purpose, Role, RouteClass, TransferMgr,
-    TransferState, ValidatedManifest, Xfer, ANSWER_TIMEOUT, MAX_QUEUED,
+    label_of, notice, send_allowed, top_level, BTreeMap, CancelReason, CleanupReason, DeviceId,
+    Effect, EntryKindWire, Instant, JobFlags, ManifestOutcome, Message, OfferId, PathBuf, Phase,
+    Purpose, Role, RouteClass, TransferMgr, TransferState, Xfer, ANSWER_TIMEOUT, MAX_QUEUED,
 };
-
-fn to_wire(manifest: &ValidatedManifest) -> Vec<EntryWire> {
-    manifest
-        .entries()
-        .iter()
-        .map(|e| EntryWire {
-            path: e.path.clone(),
-            kind: match e.kind {
-                EntryKind::File => EntryKindWire::File,
-                EntryKind::Directory => EntryKindWire::Directory,
-            },
-            size: e.size,
-        })
-        .collect()
-}
 
 impl TransferMgr {
     /// `EngineCommand::SendFiles`. `peer` = hop kendali; `destination` = tujuan
@@ -64,14 +48,12 @@ impl TransferMgr {
             out.push(notice("transfer_queue_full", "Antrean transfer penuh."));
             return out;
         }
-        let names: Vec<String> = paths
-            .iter()
-            .map(|p| {
-                p.file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| p.to_string_lossy().into_owned())
-            })
-            .collect();
+        let label = label_of(&paths, |path| {
+            path.file_name()
+                .unwrap_or(path.as_os_str())
+                .to_string_lossy()
+                .into_owned()
+        });
         let x = Xfer {
             seq: self.bump(),
             offer,
@@ -91,7 +73,7 @@ impl TransferMgr {
             entries: Vec::new(),
             hashes: Vec::new(),
             top: Vec::new(),
-            label: label_of(&names),
+            label,
             total: 0,
             done: 0,
             flags: JobFlags::new(env.lease_active),
@@ -183,7 +165,8 @@ impl TransferMgr {
             );
             return out;
         };
-        let entries = to_wire(&manifest);
+        let total = manifest.total_file_bytes();
+        let entries = manifest.into_wire();
         if entries.is_empty() {
             out.push(notice(
                 "nothing_to_send",
@@ -229,10 +212,7 @@ impl TransferMgr {
             );
             return out;
         }
-        let top = top_level(&entries);
-        let names: Vec<String> = top.iter().map(|(_, n)| n.clone()).collect();
-        let label = label_of(&names);
-        let preview = {
+        let msg = {
             let x = &self.xfers[&offer];
             Message::TransferOffer {
                 offer,
@@ -243,7 +223,7 @@ impl TransferMgr {
                 hashes: hashes.clone(),
             }
         };
-        if crate::proto::encode(&preview).len() > crate::proto::MAX_MSG_BYTES {
+        if crate::proto::encode(&msg).len() > crate::proto::MAX_MSG_BYTES {
             self.end(
                 now,
                 offer,
@@ -257,17 +237,14 @@ impl TransferMgr {
             );
             return out;
         }
-        let msg = {
-            let x = self.xfers.get_mut(&offer).expect("ada");
-            x.total = file_total(&entries);
-            x.top = top;
-            x.label = label;
-            x.entries = entries;
-            x.hashes = hashes;
-            x.phase = Phase::Offered;
-            x.deadline = Some(now + ANSWER_TIMEOUT);
-            offer_msg(x)
-        };
+        let x = self.xfers.get_mut(&offer).expect("ada");
+        x.total = total;
+        x.top = top_level(&entries);
+        x.label = label_of(&x.top, |(_, name)| name.clone());
+        x.entries = entries;
+        x.hashes = hashes;
+        x.phase = Phase::Offered;
+        x.deadline = Some(now + ANSWER_TIMEOUT);
         out.push(Effect::Send { peer, msg });
         self.emit(now, offer, true, &mut out);
         out

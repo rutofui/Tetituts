@@ -61,8 +61,15 @@
 
 mod files;
 mod policy;
+#[cfg(feature = "net")]
+mod progress;
 mod publication;
+
 use policy::{kind_matches, local_kind_ok, missing_permission};
+#[cfg(feature = "net")]
+use progress::FileClock;
+#[cfg(feature = "net")]
+pub(crate) use progress::FileProgress;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -297,12 +304,6 @@ struct Fetch {
     since: Instant,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Stage {
-    WaitText,
-    WaitFiles,
-}
-
 /// Identitas lokal. Versi ini milik sumber, bukan versi ClipOffer tujuan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileJob {
@@ -327,85 +328,41 @@ pub(crate) enum FileKey {
     },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FileProgress {
-    Preparing { entries: u32, bytes: u64 },
-    Manifest,
-    TransferDone,
-}
-
+/// A queued text request needs only its destination and send mode. File
+/// requests keep their own routing and generation information throughout.
 #[derive(Clone, Copy)]
-struct FileClock {
-    start: Instant,
-    last: Instant,
-    phase: FileProgress,
+enum Job {
+    Text { dest: Endpoint, explicit: bool },
+    Files { file: FileJob, started: Instant },
 }
 
-impl FileClock {
-    fn new(now: Instant) -> Self {
-        Self {
-            start: now,
-            last: now,
-            phase: FileProgress::Preparing {
-                entries: 0,
-                bytes: 0,
-            },
+impl Job {
+    fn dest(&self) -> Endpoint {
+        match self {
+            Self::Text { dest, .. } => *dest,
+            Self::Files { file, .. } => file.dst,
         }
     }
 
-    fn expired(&self, now: Instant) -> bool {
-        match self.phase {
-            FileProgress::Manifest => false, // TransferManager owns the data timer.
-            phase => {
-                now.saturating_duration_since(self.last) >= FILE_IDLE
-                    || (matches!(phase, FileProgress::Preparing { .. })
-                        && now.saturating_duration_since(self.start)
-                            >= Duration::from_secs(24 * 3600))
-            }
+    fn explicit(&self) -> bool {
+        match self {
+            Self::Text { explicit, .. } => *explicit,
+            Self::Files { file, .. } => file.explicit,
         }
     }
 
-    fn advance(&mut self, next: FileProgress, now: Instant) -> bool {
-        if self.expired(now) {
-            return false;
+    fn file(&self) -> Option<(&FileJob, Instant)> {
+        match self {
+            Self::Text { .. } => None,
+            Self::Files { file, started } => Some((file, *started)),
         }
-        let valid = match (self.phase, next) {
-            (
-                FileProgress::Preparing {
-                    entries: a,
-                    bytes: b,
-                },
-                FileProgress::Preparing { entries, bytes },
-            ) => {
-                bytes <= crate::transfer_manifest::MAX_TOTAL_BYTES
-                    && entries as usize <= crate::proto::MAX_TRANSFER_ENTRIES
-                    && entries >= a
-                    && bytes >= b
-                    && (entries > a || bytes > b)
-            }
-            (FileProgress::Preparing { .. }, FileProgress::Manifest)
-            | (FileProgress::Manifest, FileProgress::TransferDone) => true,
-            _ => false,
-        };
-        if valid {
-            self.phase = next;
-            self.last = now;
-        }
-        valid
     }
-}
-
-#[derive(Clone, Copy)]
-struct Job {
-    file: Option<(FileJob, FileClock)>,
-    dest: Endpoint,
-    explicit: bool,
-    stage: Stage,
 }
 
 /// Tawaran berkas ke tujuan yang `ClipResult`-nya belum tiba.
 struct Outstanding {
     file: FileJob,
+    #[cfg(feature = "net")]
     clock: FileClock,
     dest: DeviceId,
     out_version: u64,
@@ -416,6 +373,7 @@ struct Outstanding {
 /// Berkas diterima (staging) menunggu `files_ready`.
 struct Staging {
     key: FileKey,
+    #[cfg(feature = "net")]
     clock: FileClock,
     prepared: Prepared,
     peer: DeviceId,
@@ -423,20 +381,6 @@ struct Staging {
     version: u64,
     /// Kirim `ClipResult` ke `peer` (jalur tujuan); hub lokal tidak.
     reply: bool,
-}
-
-impl Staging {
-    fn peer_endpoint_matches(
-        &self,
-        leg: Endpoint,
-        generation: u64,
-        peers: &BTreeMap<DeviceId, PeerState>,
-    ) -> bool {
-        leg == Endpoint::Peer(self.peer)
-            && peers
-                .get(&self.peer)
-                .is_some_and(|p| p.info.session == generation)
-    }
 }
 
 struct Inflight {
@@ -669,7 +613,7 @@ impl ClipSync {
         }
         if !(mine.clip_read && theirs.clip_write) {
             self.fail_pending_result(peer, &mut out);
-            self.jobs.retain(|j| j.dest != Endpoint::Peer(peer));
+            self.jobs.retain(|j| j.dest() != Endpoint::Peer(peer));
             self.cancel_outstanding_to(peer, |_| true, &mut out);
         }
         if !mine.clip_read {
@@ -715,7 +659,7 @@ impl ClipSync {
                     let e = Endpoint::Peer(peer);
                     if missing_permission(mine, theirs, true).is_some() {
                         self.cancel_outstanding_to(peer, |_| true, &mut out);
-                        self.jobs.retain(|j| j.dest != e);
+                        self.jobs.retain(|j| j.dest() != e);
                     }
                     if l.source == e && missing_permission(theirs, mine, true).is_some() {
                         self.cancel_outstanding(|o| o.file.source == e, &mut out);
@@ -992,7 +936,7 @@ impl ClipSync {
             .is_some_and(|f| f.source == Endpoint::Local && f.version == version)
         {
             self.fetch = None;
-            self.jobs.retain(|j| j.stage != Stage::WaitText);
+            self.jobs.retain(|j| matches!(j, Job::Files { .. }));
             out.push(Output::Status(ClipboardStatus::Failed));
         }
         out
@@ -1236,6 +1180,7 @@ impl ClipSync {
                         version,
                         offer: *offer,
                     },
+                    #[cfg(feature = "net")]
                     clock: FileClock::new(env.now),
                     prepared,
                     peer,
@@ -1283,15 +1228,15 @@ impl ClipSync {
         self.refresh_focus(&mut out);
         let nd = self.focus_dest();
         if self.jobs.iter().any(|j| {
-            !j.explicit
-                && Some(j.dest) != nd
-                && j.file
+            !j.explicit()
+                && Some(j.dest()) != nd
+                && j.file()
                     .is_some_and(|(f, _)| Some(f.id) == self.visible_file_job)
         }) {
             self.visible_file_job = None;
             out.push(Output::Status(ClipboardStatus::Idle));
         }
-        self.jobs.retain(|j| j.explicit || Some(j.dest) == nd);
+        self.jobs.retain(|j| j.explicit() || Some(j.dest()) == nd);
         self.cancel_outstanding(
             |o| !o.explicit && Some(Endpoint::Peer(o.dest)) != nd,
             &mut out,
@@ -1473,18 +1418,13 @@ impl ClipSync {
         // kiriman terdahulu sudah tidak menjelaskan pekerjaan yang terlihat.
         self.visible_file_job = None;
         self.pending_result = None;
-        self.jobs.retain(|j| j.dest != dest);
+        self.jobs.retain(|j| j.dest() != dest);
         if let Endpoint::Peer(d) = dest {
             self.cancel_outstanding_to(d, |_| true, out);
         }
         match l.kind {
             ClipKind::Text { .. } => {
-                self.jobs.push(Job {
-                    file: None,
-                    dest,
-                    explicit,
-                    stage: Stage::WaitText,
-                });
+                self.jobs.push(Job::Text { dest, explicit });
                 if self.cache_matches(&l) {
                     self.run_text_jobs(env, out);
                 } else {
@@ -1504,11 +1444,9 @@ impl ClipSync {
                     explicit,
                 };
                 self.visible_file_job = Some(file.id);
-                self.jobs.push(Job {
-                    file: Some((file, FileClock::new(env.now))),
-                    dest,
-                    explicit,
-                    stage: Stage::WaitFiles,
+                self.jobs.push(Job::Files {
+                    file,
+                    started: env.now,
                 });
                 out.push(Output::Status(ClipboardStatus::Receiving));
                 out.push(Output::NeedFiles {
@@ -1555,7 +1493,7 @@ impl ClipSync {
 
     #[cfg(feature = "net")]
     pub(crate) fn preparing_route(&self) -> Option<(Endpoint, Endpoint)> {
-        Some((self.latest?.source, self.jobs.last()?.dest))
+        Some((self.latest?.source, self.jobs.last()?.dest()))
     }
 
     fn accept_fetched(&mut self, source: Endpoint, session: u64, version: u64, text: String) {
@@ -1587,7 +1525,7 @@ impl ClipSync {
         }
         let (text_jobs, rest): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.jobs)
             .into_iter()
-            .partition(|j| j.stage == Stage::WaitText);
+            .partition(|j| matches!(j, Job::Text { .. }));
         self.jobs = rest;
         let text = match &self.cache {
             Some(c) => c.text.clone(),
@@ -1597,13 +1535,13 @@ impl ClipSync {
             if !self.job_valid(&job, &l) {
                 continue;
             }
-            match job.dest {
+            match job.dest() {
                 Endpoint::Peer(d) => {
                     let v = self.next_out(d, Some(env.now + TEXT_RESULT_TIMEOUT));
                     let msg = Message::ClipOffer {
                         version: v,
                         origin: self.origin(l.source),
-                        explicit: job.explicit,
+                        explicit: job.explicit(),
                         payload: ClipPayload::Text(text.clone()),
                     };
                     if msg.validate().is_ok() {
@@ -1626,7 +1564,7 @@ impl ClipSync {
                         source: s,
                         session,
                         version: l.version,
-                        explicit: job.explicit,
+                        explicit: job.explicit(),
                         payload: Payload::Text(text.clone()),
                     };
                     match self.prepare(o, env.token, out) {
@@ -1717,7 +1655,7 @@ impl ClipSync {
 
     /// Buang pekerjaan hub dan sumber yang melibatkan `peer`.
     fn drop_peer_work(&mut self, peer: DeviceId, cancel: bool, out: &mut Vec<Output>) {
-        if self.jobs.iter().filter_map(|j| j.file).any(|(f, _)| {
+        if self.jobs.iter().filter_map(Job::file).any(|(f, _)| {
             Some(f.id) == self.visible_file_job
                 && (f.source == Endpoint::Peer(peer) || f.dst == Endpoint::Peer(peer))
         }) {
@@ -1730,7 +1668,7 @@ impl ClipSync {
             self.cancel_outstanding(|o| o.file.source == e, out);
             self.clear_latest();
         }
-        self.jobs.retain(|j| j.dest != e);
+        self.jobs.retain(|j| j.dest() != e);
         self.waiters.retain(|(_, w)| *w != Waiter::Peer(peer));
         if cancel {
             self.cancel_outstanding_to(peer, |_| true, out);

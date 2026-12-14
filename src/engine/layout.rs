@@ -81,9 +81,7 @@ impl Engine {
         }
         let already_sent = self
             .core
-            .peers
-            .get(&peer)
-            .and_then(|e| e.live.as_ref())
+            .live(&peer)
             .is_some_and(|l| l.layout_sent == Some(rank));
         if already_sent {
             return;
@@ -91,9 +89,7 @@ impl Engine {
         let msg = layout_sync::to_wire(&self.core.layout, self.core.id);
         let sent_ok = self
             .core
-            .peers
-            .get(&peer)
-            .and_then(|e| e.live.as_ref())
+            .live(&peer)
             .is_some_and(|l| l.mux.send_msg(msg).is_ok());
         if sent_ok {
             if let Some(live) = self.core.peers.get_mut(&peer).and_then(|e| e.live.as_mut()) {

@@ -319,11 +319,12 @@ fn manifest_pengirim_ternormalisasi_nfc_dan_sumber_tetap_terbuka() {
 fn why_selalu_kode_tabel() {
     assert_eq!(why_code("peer_gone"), "peer_gone");
     assert_eq!(why_code("Permission denied (os error 13)"), "io");
-    // Tabel UI = daftar kait.
-    let js = std::fs::read_to_string(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/ui/panels/transfer.js"),
-    );
-    if let Ok(js) = js {
+    // A standalone core checkout may omit the desktop. If it is present, the
+    // status table must exist and cover exactly the codes exposed by the engine.
+    let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("desktop/ui");
+    if ui.is_dir() {
+        let js = std::fs::read_to_string(ui.join("lib/transfer-status.js"))
+            .expect("modul status transfer desktop");
         let body = js
             .split("const WHY = {")
             .nth(1)
@@ -1542,7 +1543,8 @@ fn koneksi_data_sesudah_reconnect_untuk_percobaan_lama_ditolak() {
         let mut cx = HookCtx::new(&mut h);
         x.on_message(&mut cx, P, &answer_yes(offer), false);
     }
-    assert_eq!(x.run[&offer].start.as_ref().unwrap().gen, [1, 0]);
+    assert!(x.run[&offer].start.is_some());
+    assert_eq!(x.meta[&offer].gen, [1, 0]);
     h.reconnect(P, 2); // sesi baru, tawaran belum dikirim ulang (`m.gen` = 1)
     {
         let mut cx = HookCtx::new(&mut h);
@@ -1618,7 +1620,8 @@ fn rv_reoffer_gen2_conn_before_answer() {
         let mut cx = HookCtx::new(&mut h);
         x.on_message(&mut cx, P, &answer_yes(offer), false);
     }
-    assert_eq!(x.run[&offer].start.as_ref().unwrap().gen, [2, 0]);
+    assert!(x.run[&offer].start.is_some());
+    assert_eq!(x.meta[&offer].gen, [2, 0]);
     assert!(x.events.contains(&"unparked"), "events={:?}", x.events);
     assert!(x.parked.is_empty());
 }

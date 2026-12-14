@@ -178,13 +178,10 @@ fn other<E: std::fmt::Display>(e: E) -> io::Error {
 }
 
 /// Sambung, kumpulkan keadaan awal (dua roundtrip), lalu serahkan antrean ke utas pemantau.
-pub(super) fn start(shared: Arc<Shared>) -> io::Result<()> {
-    let conn = Connection::connect_to_env().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::NotConnected,
-            format!("wayland monitors: {e}"),
-        )
-    })?;
+pub(super) fn start(
+    shared: Arc<Shared>,
+    conn: Connection,
+) -> io::Result<crate::wayland::connection::Listener> {
     let (globals, mut queue) = registry_queue_init::<App>(&conn).map_err(other)?;
     let qh = queue.handle();
     let mgr = globals
@@ -209,14 +206,7 @@ pub(super) fn start(shared: Arc<Shared>) -> io::Result<()> {
     }
     queue.roundtrip(&mut app).map_err(other)?;
     queue.roundtrip(&mut app).map_err(other)?;
-    std::thread::Builder::new()
-        .name("wl-monitors".into())
-        .spawn(move || {
-            let _conn = conn; // jaga koneksi tetap hidup
-            while queue.blocking_dispatch(&mut app).is_ok() {}
-            eprintln!(
-                "Wayland monitors: the connection closed, so the snapshot is no longer updated"
-            );
-        })?;
-    Ok(())
+    crate::wayland::connection::listen("wl-monitors", queue, app, |app| {
+        app.shared.publish(Vec::new())
+    })
 }

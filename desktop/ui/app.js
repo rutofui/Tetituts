@@ -76,7 +76,7 @@ export async function start(doc = globalThis.document) {
   retryState?.addEventListener("click", connectState);
   const ctx = {
     ipc: { ...ipc, invoke(cmd, args) {
-      if (!currentKnown && (["files_send", "clipboard_send", "broadcast_start", "transfer_resolve"].includes(cmd)
+      if (!currentKnown && (["files_send", "transfer_drag", "clipboard_send", "broadcast_start", "transfer_resolve"].includes(cmd)
         || (cmd === "focus_set" && args?.target?.type !== "local")
         || (cmd === "transfer_answer" && args?.accept))) {
         return Promise.reject(new Error("Current device state is unavailable. Retry the connection before sharing."));
@@ -104,8 +104,8 @@ export async function start(doc = globalThis.document) {
     toggleClipboard() { return mounted.transfer?.toggleClipboard(); },
     clipboardPending() { return !!mounted.transfer?.clipboardPending(); },
     refreshClipboard() { mounted.home?.refreshClipboard(); },
-    on_file_drop(fn, onDrag) {
-      drops.set(fn, onDrag);
+    on_file_drop(fn, onDrag, onMove) {
+      drops.set(fn, { onDrag, onMove });
       return () => drops.delete(fn);
     },
     // Kembalikan identitas pemberitahuan; dismiss_notice(id) hanya menutupnya bila masih tampil.
@@ -281,7 +281,7 @@ export async function start(doc = globalThis.document) {
       );
       // Di Windows/Linux tanpa izin yang perlu ditindaklanjuti, menu ini hanya berisi
       // "Tidak berlaku": sembunyikan agar navigasi tidak menambah pilihan kosong.
-      const { ble } = availableBackends(s?.support, ctx.os);
+      const { ble } = availableBackends(s?.support, ctx.os, s?.backends);
       const nothingToDo = !isMac && p && Object.entries(p).every(([key, v]) =>
         (key === "bluetooth" && !ble) || v === "granted" || v === "not_applicable");
       if (nothingToDo) onboardingNav.setAttribute("data-unavailable", "");
@@ -325,10 +325,12 @@ export async function start(doc = globalThis.document) {
     }
   };
   const stopState = state.subscribe(push);
-  const stopDrop = ipc.onFileDrop((paths) => {
-    for (const fn of [...drops.keys()]) fn(paths);
+  const stopDrop = ipc.onFileDrop((paths, position) => {
+    for (const fn of [...drops.keys()]) fn(paths, currentKnown ? position : undefined);
   }, (active) => {
-    for (const onDrag of [...drops.values()]) onDrag?.(active);
+    for (const { onDrag } of [...drops.values()]) onDrag?.(active);
+  }, (position) => {
+    for (const { onMove } of [...drops.values()]) onMove?.(currentKnown ? position : undefined);
   });
 
   // Dialog baru bisa menerima fokus setelah panelnya terlihat.

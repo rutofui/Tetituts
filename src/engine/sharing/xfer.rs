@@ -70,7 +70,7 @@ const VERIFIED_TIMEOUT: Duration = PUBLISH_TIMEOUT
     .saturating_add(crate::transfer_mgr::CONFLICT_TIMEOUT)
     .saturating_add(Duration::from_secs(60));
 
-/// Kode `why` yang dipetakan tabel WHY `desktop/ui/panels/transfer.js`. Kode baru
+/// Kode `why` yang dipetakan tabel WHY `desktop/ui/lib/transfer-status.js`. Kode baru
 /// WAJIB lewat TIKET (tambahkan di tabel UI lalu di sini).
 pub(crate) const WHY_CODES: [&str; 26] = [
     "relay_broken",
@@ -265,10 +265,7 @@ struct Start {
     attempt: u64,
     flags: JobFlags,
     resume: Option<(u32, u64)>,
-    route: RouteClass,
     at: Instant,
-    /// generasi sesi kendali tiap kaki saat PERCOBAAN ini dimulai.
-    gen: [u64; 2],
 }
 
 #[derive(Default)]
@@ -963,8 +960,8 @@ impl XferPart {
                 peer,
                 resume,
                 flags,
-                route,
-            } => self.start_attempt(cx, offer, peer, None, resume, flags, route),
+                ..
+            } => self.start_attempt(cx, offer, peer, None, resume, flags),
             Effect::StartReceive {
                 offer,
                 peer,
@@ -972,17 +969,16 @@ impl XferPart {
                 hashes,
                 resume,
                 flags,
-                route,
-            } => self.start_receive(cx, offer, peer, entries, hashes, resume, flags, route),
+                ..
+            } => self.start_receive(cx, offer, peer, entries, hashes, resume, flags),
             Effect::StartRelay {
                 offer,
                 from,
                 to,
                 resume,
                 flags,
-                route_from,
                 ..
-            } => self.start_attempt(cx, offer, from, Some(to), resume, flags, route_from),
+            } => self.start_attempt(cx, offer, from, Some(to), resume, flags),
             Effect::Publish {
                 offer,
                 peer,

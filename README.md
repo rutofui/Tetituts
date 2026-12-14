@@ -12,8 +12,8 @@ Share one keyboard and mouse across your computers. Tetituts also shares your cl
 - Move the pointer between paired computers by crossing a configured screen edge. Arrange their displays in **Workspace → Arrange displays**.
 - Optionally share one pointer. With **Share one pointer across devices** on, a single cursor is visible across the paired computers, the mouse or trackpad of any of them moves it, and each keyboard types on the computer that shows the pointer. This mode is off by default and runs on macOS and Windows.
 - Share clipboard content and send files with per-device permissions. Check **Sharing** for each connected computer’s clipboard permissions. A controller is optional for text sharing. Pairing prompts show a verification code to compare on both computers.
-- Find devices on the local network, connect by address, or use an existing Tailscale network. Paired devices reconnect when reachable if automatic connection is enabled.
-- Keep connections running when the window is closed. Reopen Tetituts from the macOS menu bar or Windows notification area.
+- Find devices on the local network, connect by address, use an existing Tailscale network or opt into Bluetooth LE. Paired devices reconnect when reachable if automatic connection is enabled.
+- Keep connections running from the macOS menu bar or the Windows notification area. On a Linux desktop without a system tray, leave the window open to keep sharing. Closing it quits Tetituts.
 
 ## Install and pair
 
@@ -27,6 +27,18 @@ The current targets are **macOS** and **Windows x64**. Linux support is experime
 6. To share one pointer, enable **Settings → General → Share one pointer across devices** on every computer. Pair every computer with every other one and allow control in both directions. The first mouse movement determines the starting computer. Use **Bring pointer here** to bring the pointer back. Shared pointer works without the classic controller role. [Supported platforms and limits](docs/matriks-kemampuan.md#shared-pointer-mode).
 7. For text sharing from one computer to another, let the receiver read the source clipboard and let the source write to the receiver clipboard in **Workspace → Devices**. To share both ways, grant the reverse permissions too. Check the scope or pause in **Sharing**. For file offers, choose the recipient explicitly before sending. [Clipboard sharing details](docs/troubleshooting.md#clipboard-sharing).
 
+### Experimental features
+
+Open **Settings → General → Experimental features**, choose the features you need and save. New profiles start with all three off. Standard desktop builds include the adapters. The available switches depend on the running OS and desktop session.
+
+| Feature | How to use it |
+|---|---|
+| **Bluetooth** on macOS, Windows and Linux | Enable it on both computers. Allow Bluetooth access and open the receiver's pairing window. On the other computer choose **Settings → Network → Bluetooth → Find devices**. Compare the six digits before pairing. Saving the switch starts or stops Bluetooth without restarting. |
+| **Drag files between devices** on macOS, Windows, X11 and Wayland | Drop files or folders onto a computer in **Home** or **Sharing**. Check the destination and choose **Send files**. The receiver can enable the same switch and drag a saved item from **Sharing** into a local folder to make a copy. These are two separate gestures. |
+| **Wayland** in a Linux Wayland session | Save, choose **Restart Tetituts**, then respond to the desktop permission prompts. Check input and clipboard availability under the switch. File transfers still work when the desktop denies input or clipboard access. |
+
+Physical-device testing is pending. See [troubleshooting](docs/troubleshooting.md#experimental-features) for radio roles, permissions and recovery.
+
 ### Getting a test build
 
 If Releases is empty or you are testing a specific change, sign in to GitHub and open a successful **Desktop test packages** run for the commit you want (older runs were named **Desktop release**). Under **Artifacts**, download the ZIP for your platform and extract it. Use the same run for both computers. For example, the run for commit `7a8c52e` produced version `0.1.13`. If its artifacts have expired, choose a newer successful run or build that commit from source. [Desktop package runs](https://github.com/rutofui/Tetituts/actions/workflows/desktop-release.yml) · [Example run for 0.1.13](https://github.com/rutofui/Tetituts/actions/runs/47926782612)
@@ -35,7 +47,7 @@ If Releases is empty or you are testing a specific change, sign in to GitHub and
 |---|---|
 | `universal-apple-darwin` | Open the DMG and copy Tetituts to Applications. The ad hoc test signature can cause macOS to ask for input permissions again after an upgrade. |
 | `x86_64-pc-windows-msvc` | Run the x64 setup EXE. Windows test packages may show an unknown publisher. |
-| `x86_64-unknown-linux-gnu` | Make the AppImage executable and launch it, or install the matching `.deb` with your package manager. X11 and Wayland have separate capability records. Wayland requires a build with the experimental backend. |
+| `x86_64-unknown-linux-gnu` | Make the AppImage executable and launch it, or install the matching `.deb` with your package manager. Tetituts detects the active session. For Wayland, enable the backend in Settings. |
 
 Download another build to update a test package. On macOS and Windows releases that include the updater, open **Settings → General → App updates**. For a manual Windows update, quit Tetituts and run the approved installer for the new version. On Linux, replace the experimental AppImage or upgrade the `.deb` through your package manager. To stop Tetituts before switching builds, choose **Quit** from its tray or menu-bar icon. [Troubleshooting and upgrade recovery](docs/troubleshooting.md) · [Release and update setup](desktop/packaging/README.md#desktop-releases-and-updates)
 

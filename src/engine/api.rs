@@ -116,6 +116,10 @@ pub struct DevHooks {
     pub capture_max_secs: Option<u64>,
 }
 
+/// An optional lazy factory. The returned transport opens radios only on
+/// its own worker, never on the settings or UI thread.
+pub type BleFactory = fn() -> io::Result<Box<dyn crate::ports::BleTransport>>;
+
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
     pub name: String,
@@ -132,6 +136,10 @@ pub struct EngineConfig {
     pub limits: Limits,
     /// Dari `desktop/support-matrix.json`.
     pub support: Vec<SupportCell>,
+    /// Graphical session selected by the desktop at startup. Independent of
+    /// the WebView user agent and the saved preferences for the next launch.
+    pub desktop: Option<DesktopBackend>,
+    pub ble_factory: Option<BleFactory>,
     /// Kosong tanpa `dev-hooks`.
     pub hooks: DevHooks,
 }
@@ -157,6 +165,8 @@ impl EngineConfig {
             chord: Chord::default(),
             limits: Limits::default(),
             support: Vec::new(),
+            desktop: None,
+            ble_factory: None,
             hooks: DevHooks::default(),
         }
     }
@@ -181,6 +191,55 @@ pub struct Experimental {
     pub drag_native: bool,
     pub ble: bool,
     pub wayland: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopSession {
+    Macos,
+    Windows,
+    X11,
+    Wayland,
+    Headless,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopBackend {
+    pub session: DesktopSession,
+    pub wayland: bool,
+    pub ble: bool,
+}
+
+/// Radio roles are independent. Only expose categories, never OS error
+/// strings which can contain adapter addresses and system object paths.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BleStatus {
+    #[default]
+    Idle,
+    Starting,
+    Active,
+    Unsupported,
+    PermissionDenied,
+    Unavailable,
+    Interrupted,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleView {
+    pub scan: BleStatus,
+    pub scan_id: u64,
+    pub advertising: BleStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendView {
+    #[serde(flatten)]
+    pub desktop: DesktopBackend,
+    pub radio: Option<BleView>,
+    #[serde(with = "caps_names")]
+    pub caps: Caps,
 }
 
 /// `settings.json`. Bidang yang hilang di berkas memakai nilai bawaan
@@ -556,6 +615,13 @@ pub enum EngineCommand {
         peer: DeviceId,
         paths: Vec<PathBuf>,
     },
+    /// The user reviewed a specific route. Reject a switch between direct
+    /// delivery and a controller relay while that request was in flight.
+    SendFilesOnRoute {
+        peer: DeviceId,
+        paths: Vec<PathBuf>,
+        relayed: bool,
+    },
     AnswerTransfer {
         offer: OfferId,
         accept: bool,
@@ -823,6 +889,8 @@ pub struct CandidateView {
     pub paired_hint: bool,
     /// Id kandidat buram (hanya `source = ble`), untuk `Endpoint::Ble`.
     pub ble_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rssi: Option<i16>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -938,13 +1006,17 @@ pub struct TransferView {
     pub answer_deadline: Option<std::time::Instant>,
     /// Transfer masuk berkas (bukan papan klip): folder tempat entri diterbitkan
     /// (sesudah `prepare_receive_dir`). Hanya di Rust: jalur bisa non-UTF-8, jadi
-    /// UI hanya menerima [`TransferView::can_reveal`].
+    /// UI hanya menerima [`TransferView::can_reveal`] dan [`TransferView::can_drag`].
     #[serde(skip)]
     pub saved_dir: Option<PathBuf>,
     /// `saved_dir` diketahui: perintah `transfer_reveal` dapat memperlihatkan
     /// berkasnya. Aditif; dihilangkan bila `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_reveal: bool,
+    /// Set by the desktop for published receiver entries that can be copied
+    /// into another app. Never expose a local path to the WebView.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_drag: bool,
 }
 
 impl TransferView {
@@ -1031,6 +1103,8 @@ pub struct PairingView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AppState {
     pub me: MeView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backends: Option<BackendView>,
     pub peers: Vec<PeerView>,
     pub roster: Vec<RosterView>,
     pub candidates: Vec<CandidateView>,
@@ -1071,6 +1145,7 @@ impl AppState {
     pub fn new(me: MeView, os_permissions: PermStatus, settings: Settings) -> Self {
         AppState {
             me,
+            backends: None,
             peers: Vec::new(),
             roster: Vec::new(),
             candidates: Vec::new(),
@@ -1190,9 +1265,10 @@ impl EngineHandle {
         Self::channel().0
     }
 
-    /// Kirim perintah dan tunggu balasan. Tidak panik; engine yang belum atau
-    /// tidak lagi berjalan menghasilkan `Err`.
-    pub fn call(&self, cmd: EngineCommand) -> Result<Reply, EngineError> {
+    fn submit(
+        &self,
+        cmd: EngineCommand,
+    ) -> Result<mpsc::Receiver<Result<Reply, EngineError>>, EngineError> {
         let (rtx, rrx) = mpsc::sync_channel(1);
         self.tx
             .send(Call {
@@ -1200,6 +1276,13 @@ impl EngineHandle {
                 reply: ReplyTx(rtx),
             })
             .map_err(|_| EngineError::not_available())?;
+        Ok(rrx)
+    }
+
+    /// Kirim perintah dan tunggu balasan. Tidak panik; engine yang belum atau
+    /// tidak lagi berjalan menghasilkan `Err`.
+    pub fn call(&self, cmd: EngineCommand) -> Result<Reply, EngineError> {
+        let rrx = self.submit(cmd)?;
         rrx.recv().map_err(|_| EngineError::stopped())?
     }
 
@@ -1209,13 +1292,7 @@ impl EngineHandle {
         cmd: EngineCommand,
         timeout: Duration,
     ) -> Result<Reply, EngineError> {
-        let (rtx, rrx) = mpsc::sync_channel(1);
-        self.tx
-            .send(Call {
-                cmd,
-                reply: ReplyTx(rtx),
-            })
-            .map_err(|_| EngineError::not_available())?;
+        let rrx = self.submit(cmd)?;
         match rrx.recv_timeout(timeout) {
             Ok(r) => r,
             Err(mpsc::RecvTimeoutError::Timeout) => Err(EngineError::new(

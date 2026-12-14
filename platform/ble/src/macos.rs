@@ -135,7 +135,7 @@ fn state_error(s: Option<isize>) -> Option<io::Error> {
         Some(ST_UNAUTHORIZED) => Some(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Bluetooth access was denied. Allow it in System Settings > Privacy & Security > \
-             Bluetooth lalu jalankan ulang",
+             Bluetooth and try again.",
         )),
         Some(ST_POWERED_OFF) => Some(io::Error::new(
             io::ErrorKind::NotConnected, // radio mati != izin (kecocokan-port.md §3.4, KT-12)
@@ -212,6 +212,7 @@ struct Conn {
     driver: Option<PipeDriver>,
 }
 
+#[derive(Default)]
 struct CState {
     scan: Option<Sender<BleCandidate>>,
     /// Cache hasil scan agar `connect` memegang peripheral yang sama.
@@ -252,7 +253,14 @@ impl CShared {
     }
 
     fn fail_all(&self, why: &str) {
-        let ids: Vec<String> = lock(&self.st).conns.keys().cloned().collect();
+        let ids: Vec<String> = {
+            let mut st = lock(&self.st);
+            // CoreBluetooth stops discovery silently on a state change.
+            // Close the engine subscription even when no peers were seen.
+            st.scan = None;
+            st.seen.clear();
+            st.conns.keys().cloned().collect()
+        };
         for id in ids {
             self.fail(&id, reset(why));
         }
@@ -299,6 +307,9 @@ impl CShared {
         // 127 = "tidak tersedia" (spesifikasi CoreBluetooth).
         let rssi = if r == 127 { None } else { Some(r) };
         let mut st = lock(&self.st);
+        if st.scan.is_none() {
+            return;
+        }
         st.seen.entry(id.clone()).or_insert_with(|| p.retain());
         if let Some(tx) = &st.scan {
             if tx.send(BleCandidate { id, name, rssi }).is_err() {
@@ -548,12 +559,7 @@ impl Central {
         let shared = Arc::new(CShared {
             gate: Gate::new(),
             queue: queue("tetituts.ble.central"),
-            st: Mutex::new(CState {
-                scan: None,
-                seen: HashMap::new(),
-                conns: HashMap::new(),
-                manager: None,
-            }),
+            st: Mutex::new(CState::default()),
         });
         let delegate = CDelegate::new(shared.clone());
         let manager = unsafe {
@@ -581,7 +587,12 @@ impl Central {
         if on {
             self.shared.gate.wait_ready(STATE_TIMEOUT)?;
             lock(&self.shared.st).scan = Some(found);
+            let sh = self.shared.clone();
             self.shared.queue.exec_async(move || {
+                if sh.gate.current() != Some(ST_POWERED_ON) {
+                    lock(&sh.st).scan = None;
+                    return;
+                }
                 let svc = [uuid(SERVICE_UUID)];
                 let arr = NSArray::from_retained_slice(&svc);
                 unsafe {
@@ -740,6 +751,14 @@ fn ckey(c: &CBCentral) -> String {
 }
 
 impl PShared {
+    fn check_advertiser(&self, state: &PState) -> io::Result<()> {
+        let current = self.gate.current();
+        if current == Some(ST_POWERED_ON) && state.incoming.is_some() {
+            return Ok(());
+        }
+        Err(state_error(current).unwrap_or_else(|| io::ErrorKind::Interrupted.into()))
+    }
+
     fn close_all(&self) {
         let subs: Vec<Sub> = lock(&self.st).subs.drain().map(|(_, s)| s).collect();
         for s in subs {
@@ -887,7 +906,10 @@ define_class!(
                     st.service_requested = false;
                     st.service_added = None;
                     st.advertising = false;
+                    st.adv_result = None;
+                    st.incoming = None;
                 }
+                sh.cv.notify_all();
                 sh.close_all();
             }
         }
@@ -912,7 +934,7 @@ define_class!(
             let sh = self.ivars();
             {
                 let mut st = lock(&sh.st);
-                st.advertising = error.is_none();
+                st.advertising = st.incoming.is_some() && error.is_none();
                 st.adv_result = Some(match error {
                     None => Ok(()),
                     Some(_) => Err(err_text(error)),
@@ -1009,6 +1031,7 @@ impl Peripheral {
         let deadline = Instant::now() + ADV_TIMEOUT;
         let mut g = lock(&self.shared.st);
         loop {
+            self.shared.check_advertiser(&g)?;
             if let Some(r) = slot(&mut g).take() {
                 return r.map_err(|e| other(format!("{what}: {e}")));
             }
@@ -1089,6 +1112,7 @@ impl Peripheral {
         let deadline = Instant::now() + ADV_TIMEOUT;
         let mut g = lock(&self.shared.st);
         loop {
+            self.shared.check_advertiser(&g)?;
             match &g.service_added {
                 Some(Ok(())) => return Ok(()),
                 Some(Err(e)) => return Err(other(format!("addService: {e}"))),
@@ -1182,6 +1206,51 @@ impl Drop for Peripheral {
 mod tests {
     //! Tes TIDAK membuat manager CoreBluetooth (tanpa Info.plist TCC bisa mematikan biner tes).
     use super::*;
+
+    #[test]
+    fn power_loss_stops_scanning_even_without_a_peripheral() {
+        let (tx, rx) = channel();
+        let shared = CShared {
+            gate: Gate::new(),
+            queue: queue("tetituts.ble.test-central"),
+            st: Mutex::new(CState {
+                scan: Some(tx),
+                ..Default::default()
+            }),
+        };
+        shared.fail_all("off");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn a_revoked_advertisement_cannot_complete_an_earlier_request() {
+        let shared = PShared {
+            gate: Gate::new(),
+            queue: queue("tetituts.ble.test-adv"),
+            st: Mutex::default(),
+            cv: Condvar::new(),
+        };
+        let mut st = PState {
+            incoming: Some(channel().0),
+            ..Default::default()
+        };
+        shared.gate.set(ST_POWERED_ON);
+        shared.check_advertiser(&st).unwrap();
+        shared.gate.set(ST_POWERED_OFF);
+        assert_eq!(
+            shared.check_advertiser(&st).unwrap_err().kind(),
+            io::ErrorKind::NotConnected
+        );
+        shared.gate.set(ST_POWERED_ON);
+        st.incoming = None;
+        assert_eq!(
+            shared.check_advertiser(&st).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
 
     #[test]
     fn state_errors_map_to_clear_kinds() {

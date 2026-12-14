@@ -27,6 +27,39 @@ pub mod inject;
 #[cfg(target_os = "linux")]
 pub mod permissions;
 
+#[cfg(all(test, target_os = "linux"))]
+fn xvfb_pid() -> u32 {
+    // Multiple Xvfb jobs may run concurrently. Only pause the
+    // server for this test's local display, never an unrelated one.
+    let display = std::env::var("DISPLAY").expect("missing DISPLAY");
+    let number: u32 = display
+        .strip_prefix(':')
+        .expect("expected local Xvfb")
+        .split('.')
+        .next()
+        .unwrap()
+        .parse()
+        .expect("invalid display");
+    let pid: u32 = std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
+        .expect("missing Xvfb lock")
+        .trim()
+        .parse()
+        .expect("invalid Xvfb PID");
+    assert!(pid > 1);
+    assert_eq!(
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .unwrap()
+            .trim(),
+        "Xvfb"
+    );
+    let args = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
+    let expected = format!(":{number}");
+    assert!(args
+        .split(|b| *b == 0)
+        .any(|arg| arg == expected.as_bytes()));
+    pid
+}
+
 /// Sesi X11 asli tersedia (hanya Linux): jenis sesi X11 dan `DISPLAY` terisi.
 pub fn available() -> bool {
     cfg!(target_os = "linux")
@@ -62,32 +95,23 @@ pub(crate) fn motion_delta(delta: i32) -> i16 {
 /// Merakit adaptor X11; komponen yang gagal dibuat diganti komponen nol. Selalu `Ok` (kerangka).
 #[cfg(target_os = "linux")]
 pub fn adapters(opts: &crate::AdapterOpts) -> std::io::Result<tetituts::ports::Adapters> {
-    use crate::zero;
-    Ok(tetituts::ports::Adapters {
-        sink: match inject::Sink::arm() {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(zero::NullSink::default()),
-        },
-        source: match capture::Source::new() {
-            Ok(s) => Box::new(s),
-            Err(_) => Box::new(zero::NullSource),
-        },
-        monitors: match monitors::Provider::new() {
-            Ok(m) => Box::new(m),
-            Err(_) => Box::new(zero::NullMonitors),
-        },
-        clipboard: match clipboard::System::new(opts) {
-            Ok(c) => Box::new(c),
-            Err(_) => Box::new(zero::NullClipboard),
-        },
-        session: Box::new(zero::NullSession),
-        permissions: match permissions::Os::new() {
-            Ok(p) => Box::new(p),
-            Err(_) => Box::new(zero::NullPermissions),
-        },
-        power: Box::new(zero::NullPower),
-        ble: None,
-    })
+    let mut set = crate::fallback();
+    if let Ok(sink) = inject::Sink::arm() {
+        set.sink = Box::new(sink);
+    }
+    if let Ok(source) = capture::Source::new() {
+        set.source = Box::new(source);
+    }
+    if let Ok(monitors) = monitors::Provider::new() {
+        set.monitors = Box::new(monitors);
+    }
+    if let Ok(clipboard) = clipboard::System::new(opts) {
+        set.clipboard = Box::new(clipboard);
+    }
+    if let Ok(permissions) = permissions::Os::new() {
+        set.permissions = Box::new(permissions);
+    }
+    Ok(set)
 }
 
 #[cfg(test)]

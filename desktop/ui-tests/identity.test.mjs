@@ -97,7 +97,7 @@ test("file review retains the chosen ID across direct and relayed routes, then b
   assert.equal(send.getAttribute("aria-disabled"), "true", "reconnecting must not silently reselect a missing recipient");
   fk(m.root, `z:${B}|pick`).click();
   send.click();
-  assert.deepEqual(calls(m.ipc, "files_send"), [{ peer: B, paths: ["/example/document.pdf"] }]);
+  assert.deepEqual(calls(m.ipc, "files_send"), [{ peer: B, relayed: false, paths: ["/example/document.pdf"] }]);
 });
 
 test("a lost target blocks the entire broadcast until reconnect or an explicit new selection", async (t) => {

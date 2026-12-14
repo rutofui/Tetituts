@@ -17,8 +17,8 @@
 //!   ada untuk `Rt` tanpa kait (runtime uji `Harness::without_sharing`).
 
 use crate::app_rt::Rt;
-use crate::cmd_state::{check_abs_path, done, invalid, unexpected};
 use crate::hex_arg::{OfferArg, PeerArg};
+use crate::ipc::{check_abs_path, invalid, unexpected};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tetituts::engine::api::{
@@ -66,18 +66,15 @@ pub fn pick_send_files<R: tauri::Runtime>(
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn clipboard_send(rt: tauri::State<'_, Rt>, peer: PeerArg) -> Result<(), EngineError> {
     require_sharing(&rt)?;
-    done(
-        &rt,
-        EngineCommand::ClipboardSend {
-            peer: peer.device_id(),
-        },
-    )
+    rt.done(EngineCommand::ClipboardSend {
+        peer: peer.device_id(),
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn clipboard_pause(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineError> {
     require_sharing(&rt)?;
-    done(&rt, EngineCommand::ClipboardPause(on))
+    rt.done(EngineCommand::ClipboardPause(on))
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -85,6 +82,7 @@ pub fn files_send(
     rt: tauri::State<'_, Rt>,
     peer: PeerArg,
     paths: Vec<String>,
+    relayed: Option<bool>,
 ) -> Result<Value, EngineError> {
     require_sharing(&rt)?;
     if paths.is_empty() || paths.len() > MAX_PATHS {
@@ -93,9 +91,15 @@ pub fn files_send(
     for p in &paths {
         check_abs_path("paths", p)?;
     }
-    let cmd = EngineCommand::SendFiles {
-        peer: peer.device_id(),
-        paths: paths.into_iter().map(PathBuf::from).collect(),
+    let peer = peer.device_id();
+    let paths = paths.into_iter().map(PathBuf::from).collect();
+    let cmd = match relayed {
+        Some(relayed) => EngineCommand::SendFilesOnRoute {
+            peer,
+            paths,
+            relayed,
+        },
+        None => EngineCommand::SendFiles { peer, paths },
     };
     match rt.call(cmd)? {
         Reply::Offer { offer } => Ok(json!({ "offer": hexid::encode(&offer) })),
@@ -110,13 +114,10 @@ pub fn transfer_answer(
     accept: bool,
 ) -> Result<(), EngineError> {
     require_sharing(&rt)?;
-    done(
-        &rt,
-        EngineCommand::AnswerTransfer {
-            offer: offer.offer_id(),
-            accept,
-        },
-    )
+    rt.done(EngineCommand::AnswerTransfer {
+        offer: offer.offer_id(),
+        accept,
+    })
 }
 
 fn check_entry(entry: &str) -> Result<(), EngineError> {
@@ -170,24 +171,18 @@ pub fn transfer_resolve(
         }
         rt.notice("invalid_name", message);
     }
-    done(
-        &rt,
-        EngineCommand::ResolveTransfer {
-            offer: offer.offer_id(),
-            actions: valid,
-        },
-    )
+    rt.done(EngineCommand::ResolveTransfer {
+        offer: offer.offer_id(),
+        actions: valid,
+    })
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn transfer_cancel(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), EngineError> {
     require_sharing(&rt)?;
-    done(
-        &rt,
-        EngineCommand::CancelTransfer {
-            offer: offer.offer_id(),
-        },
-    )
+    rt.done(EngineCommand::CancelTransfer {
+        offer: offer.offer_id(),
+    })
 }
 
 const REVEAL_FAILED: &str = "buka_folder_gagal";
@@ -244,12 +239,7 @@ pub fn transfer_reveal(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), 
             "Showing files in the file manager is unavailable on this system.",
         ));
     }
-    let state = rt.state().ok_or_else(|| {
-        EngineError::new(
-            codes::NOT_AVAILABLE,
-            "The engine has not published its state yet.",
-        )
-    })?;
+    let state = rt.state().ok_or_else(crate::ipc::state_unavailable)?;
     let target = reveal_target(&state, offer.offer_id())?;
     crate::cmd_state::reveal_path(&target, REVEAL_FAILED)
 }
@@ -257,7 +247,7 @@ pub fn transfer_reveal(rt: tauri::State<'_, Rt>, offer: OfferArg) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
     use tetituts::engine::api::{TransferDirection, TransferState};
 
     const P: PeerArg = crate::hex_arg::HexId([0x11; 32]);
@@ -279,8 +269,7 @@ mod tests {
         let dir = tmp.path().canonicalize().unwrap();
         std::fs::write(dir.join("a.txt"), b"x").unwrap();
         std::fs::write(dir.join("a (2).txt"), b"x").unwrap();
-        let mut st: AppState =
-            serde_json::from_str(include_str!("../../fixtures/ipc/app_state.json")).unwrap();
+        let mut st: AppState = crate::testkit::fixture_state();
         let published = |entry: &str, renamed: Option<&str>| EntryResult {
             entry: entry.into(),
             outcome: EntryOutcomeView::Published {
@@ -415,7 +404,7 @@ mod tests {
         let results = [
             clipboard_send(h.rt(), P),
             clipboard_pause(h.rt(), true),
-            files_send(h.rt(), P, vec![abs("/tmp/a")]).map(|_| ()),
+            files_send(h.rt(), P, vec![abs("/tmp/a")], Some(false)).map(|_| ()),
             transfer_answer(h.rt(), O, true),
             transfer_resolve(h.rt(), O, Vec::new()),
             transfer_cancel(h.rt(), O),
@@ -438,7 +427,7 @@ mod tests {
     #[test]
     fn files_send_returns_lowercase_hex_offer() {
         let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [0xAB; 16] }));
-        let v = files_send(h.rt(), P, vec![abs("/tmp/a.txt"), abs("/tmp/d")]).unwrap();
+        let v = files_send(h.rt(), P, vec![abs("/tmp/a.txt"), abs("/tmp/d")], None).unwrap();
         assert_eq!(v, json!({ "offer": "ab".repeat(16) }));
         assert_eq!(
             h.sent(),
@@ -450,6 +439,22 @@ mod tests {
                 ]
             }]
         );
+    }
+
+    #[test]
+    fn reviewed_file_routes_reach_the_engine_unchanged() {
+        for relayed in [false, true] {
+            let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [1; 16] }));
+            files_send(h.rt(), P, vec![abs("/tmp/test")], Some(relayed)).unwrap();
+            assert_eq!(
+                h.sent(),
+                vec![EngineCommand::SendFilesOnRoute {
+                    peer: [0x11; 32],
+                    paths: vec![PathBuf::from(abs("/tmp/test"))],
+                    relayed,
+                }]
+            );
+        }
     }
 
     #[test]
@@ -465,7 +470,7 @@ mod tests {
             too_many,
         ] {
             assert_eq!(
-                files_send(h.rt(), P, paths).unwrap_err().code,
+                files_send(h.rt(), P, paths, Some(true)).unwrap_err().code,
                 "argumen_tidak_valid"
             );
         }

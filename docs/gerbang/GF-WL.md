@@ -4,7 +4,7 @@ Gate status: Pending. This gate requires physical devices. Local evidence alone 
 
 ## Objective
 
-Verify the experimental Wayland adapter on a physical Linux PC (`platform/linux/src/wayland/`, Cargo feature `wayland`, initial status `adapter-compiled`). Test control through the InputCapture portal with edge barriers and compositor activation, target input through RemoteDesktop and libei, and clipboard behavior according to each compositor's reported capabilities. Run GNOME and KDE Plasma separately with separate results sheets. A pass on one applies only to that compositor. Use LAN under the criteria in Sections 4 (Linux Wayland), 5, 6, and 8 of the original building plan. The plan excludes native Wayland drag and drop under item 8 because it has no supported third-party app path. Use the drop zone for file transfers.
+Verify the experimental Wayland adapter on a physical Linux PC (`platform/linux/src/wayland/`, Cargo feature `wayland`, code status `app-compiled`). Test control through the InputCapture portal with edge barriers and compositor activation, target input through RemoteDesktop and libei, and clipboard behavior according to each compositor's reported capabilities. Run GNOME and KDE Plasma separately with separate results sheets. A pass on one applies only to that compositor. Use LAN under the criteria in Sections 4 (Linux Wayland), 5, 6, and 8 of the original building plan. The plan excludes native Wayland drag and drop under item 8 because it has no supported third-party app path. Use the drop zone for file transfers.
 
 ## Devices and prerequisites
 
@@ -28,24 +28,24 @@ busctl --user introspect org.freedesktop.portal.Desktop /org/freedesktop/portal/
 
 On L, open the repository root. Complete these steps separately for each compositor, in either order.
 
-1. Build with `wayland` and without `dev-hooks`. In Wayland sessions, a build without the feature uses a null backend.
+1. Build the default desktop app without `dev-hooks`. It includes both the X11 and Wayland backends.
 
    ```sh
-   cargo build --locked --release --manifest-path desktop/Cargo.toml --features wayland
+   cargo build --locked --release --manifest-path desktop/Cargo.toml
    ```
 2. Launch with separate profiles, `gf-gnome` and `gf-kde`. Example for GNOME:
 
    ```sh
    desktop/target/release/tetituts-desktop --profile gf-gnome --port 47100
    ```
-3. Enable `experimental.wayland` in Settings. The backend is disabled until enabled at runtime (WS-40). Follow the actual Settings location provided by WS-40/WS-53 and restart if prompted.
+3. Enable **Settings → General → Experimental features → Wayland**, save and choose **Restart Tetituts**. Verify that the same profile reopens. Record the input, target and clipboard status under the switch before and after each permission prompt.
 4. Verify native Wayland adapter selection.
-   - **a.** Record `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, and `DISPLAY`. In `platform/linux/src/lib.rs`, `XDG_SESSION_TYPE=wayland` selects Wayland. In the absence of the `wayland` feature, a Wayland session uses a null component without falling back to XWayland, as tested in GF-WL.9.
+   - **a.** Record `XDG_SESSION_TYPE`, `WAYLAND_DISPLAY`, and `DISPLAY`. In `platform/linux/src/lib.rs`, `XDG_SESSION_TYPE=wayland` selects Wayland. When the session type is absent, a nonempty `WAYLAND_DISPLAY` selects it. In the absence of the `wayland` feature, a Wayland session uses a null component without falling back to XWayland, as tested in GF-WL.9.
    - **b.** Check that `dev-hooks-active.json` is absent from the profile directory and that there are no `TETITUTS_*` variables at launch.
-   - **c.** After pairing in GF-WL.1, verify reported `Hello.caps` on P. Wayland should report `CONTROL_SOURCE` (controller, `SourceCaps { pointer_observe: false, barriers: true }`) and `CONTROL_TARGET`. It reports `POINTER_ABSOLUTE`, `CLIP_TEXT`, and `CLIP_FILES` only when available. An empty report indicates a null component and fails Step 0. The capabilities viewer depends on WS-40/WS-53. Use the WS-40 adapter diagnostic log until the viewer is available. The log path depends on WS-40.
-   - **d.** K-9 defines `--self-test` only on macOS. WS-72 did not add a Linux self-test. If WS-40 adds one, record the mode used.
-   - **e.** Confirm relevant portal permission prompts on first use, respond, and record the prompt text and response. The clipboard adapter currently uses C1 data-control (`ext_data_control_v1` or `zwlr_data_control_v1`). The C2 Clipboard portal path is `not-implemented`, so the adapter does not trigger that prompt.
-   - **f.** Record the InputCapture, RemoteDesktop, and Clipboard interface versions for each compositor and backend release (`-gnome` or `-kde`) using the non-interactive portal probe. RemoteDesktop's ConnectToEIS requires version ≥ 2. Earlier versions return `Unsupported` on dispatch and report capabilities unavailable. Probe InputCapture on startup with `xdg-desktop-portal` initially stopped. `SourceCaps.barriers` may become true only after the portal answers. The engine reads `source.caps()` once during `Control::spawn`. Record whether L needs to restart before it reports `CONTROL_SOURCE`.
+   - **c.** After pairing in GF-WL.1, verify reported `Hello.caps` on P. Wayland should report `CONTROL_SOURCE` (controller, `SourceCaps { pointer_observe: false, barriers: true }`) and `CONTROL_TARGET`. It reports `POINTER_ABSOLUTE`, `CLIP_TEXT`, and `CLIP_FILES` only when available. Record the actual `AppState.backends` session and capabilities. Missing grants or an unavailable portal can limit one role while the other continues working. A role cannot pass without the corresponding capability.
+   - **d.** The separate Linux `--features dev-hooks` WebView run uses fixtures. It checks UI interactions and cannot establish compositor support.
+   - **e.** Record each prompt and response. Check C1 data-control (`ext_data_control_v1` or `zwlr_data_control_v1`) first. In its absence check C2 through the Clipboard portal in the same RemoteDesktop session. Require an explicit `clipboard_enabled` response from Start. Denial or missing support gives C3 with no background clipboard access.
+   - **f.** Record the InputCapture, RemoteDesktop, and Clipboard interface versions for each compositor and backend release (`-gnome` or `-kde`) using the non-interactive portal probe. RemoteDesktop's ConnectToEIS requires version ≥ 2. Earlier versions return `Unsupported` on dispatch and report capabilities unavailable. Probe InputCapture on startup with `xdg-desktop-portal` initially stopped. `SourceCaps.barriers` may become true only after the portal answers. Check that a late barrier capability updates the running control state and the next peer handshake. Verify recovery after portal availability changes.
 
 ## Test steps
 
@@ -90,17 +90,17 @@ Complete all steps on GNOME and then on KDE, with separate results. L → P uses
   9. Client key repeat (T-6). Hold a key 2 seconds and record whether the target repeats it. The adapter does not generate repeats itself.
   10. Pending writes after `WouldBlock` flush within 50 ms. Confirm input continues without stalls.
   11. Calibration of `PX_PER_NOTCH`.
-- **GF-WL.7. Clipboard capabilities (X-WL-CLIPCAPS).** Record reported `CLIP_TEXT` and `CLIP_FILES` and the backend used. This design considers data-control and a Clipboard portal within a RemoteDesktop session, while forbidding polling that assumes background access. C2 portal support is still unimplemented. Test Unicode text (accented Latin, CJK, emoji, and 1 MiB) in both directions without feedback. If `CLIP_FILES` is reported, paste a multi-file selection, nested folders, and Unicode names in L's file manager and compare hashes. Reported capabilities must match what the tests prove. If the compositor lacks a feature, verify that it is shown as unavailable in the UI and that explicit file sending is available. Complete the capabilities table for each compositor.
+- **GF-WL.7. Clipboard capabilities (X-WL-CLIPCAPS).** Record reported `CLIP_TEXT` and `CLIP_FILES` and the backend used. Use selection change signals from C1 or C2. Verify that C3 never reports clipboard access. Test Unicode text (accented Latin, CJK, emoji, and 1 MiB) in both directions without feedback. If `CLIP_FILES` is reported, paste a multi-file selection, nested folders, and Unicode names in L's file manager and compare hashes. Reported capabilities must match what the tests prove. If the compositor lacks a feature, verify that it is shown as unavailable in the UI and that explicit file sending is available. Complete the capabilities table for each compositor.
 
-  On GNOME/Mutter without data-control, expect no background clipboard access (C3), capabilities unavailable, and a matching UI label. On KDE/KWin with `ext` or `wlr` data-control, prefer `ext`. Verify the change token increments on copy, `peek` reports the correct type, text and file reads work, and another app can paste written content. Verify that an echo `selection` event arrives after the app's own write without incrementing the token twice. Verify data-control protocol availability on each compositor.
+  On GNOME/Mutter without data-control, try granting and denying Clipboard access separately from input. On a compositor with both `ext` and `wlr` data-control, prefer `ext`. Verify that revoking the session drops C2 capabilities and aborts any pending selection transfers, including a stalled reader. A replacement session must receive its own grant. Verify the change token increments on copy, `peek` reports the correct type, text and file reads work, and another app can paste written content. Verify that an echo `selection` event arrives after the app's own write without incrementing the token twice. Verify data-control protocol availability on each compositor.
   - **a.** Test pasting files from `text/uri-list` and `x-special/gnome-copied-files` in Nautilus, Dolphin, and Thunar. Record results per file manager. Remove `CLIP_FILES` from the reported capabilities if the path fails.
   - **b.** T-13. Check that data the app owns disappears when it exits and whether Klipper takes ownership on KDE.
   - **c.** Test `sensitive` with `x-kde-passwordManagerHint` from KeePassXC, Bitwarden, or Klipper. Test `ours`. Another Tetituts profile in the same session is considered `ours`, and a foreign selection just after a write can be swallowed if there is no echo.
   - **d.** Measure the T-12 check-then-write race window.
-  - **e.** Check startup with an unresponsive compositor. The constructor waits for a round trip without a deadline. Record whether the app starts without freezing.
+  - **e.** Check startup with an unresponsive compositor. Verify that registry discovery times out, the app remains responsive and stale clipboard and monitor capabilities disappear on disconnection.
 - **GF-WL.8. Sleep and lock (X-SLEEPLOCK-linux_wayland).** (a) Lock L as target while control is active with Ctrl held, then unlock. Verify release, no remote input on the lock screen, and recovery. Record whether the portal session survives or asks for permission again. (b) Sleep and wake L as target and apply the same checks. (c) Lock or sleep L as controller during control, then verify return to local control and zero stuck keys on P. Record whether capture recovers or needs activation again. (d) Record logout and login behavior. (e) On lock, check whether EIS devices report `Paused` and then `Resumed`. Require no stuck input and record any renewed permission prompt when injection resumes.
-- **GF-WL.9. No XWayland fallback.** Run a build without `wayland` in a Wayland session, then run a build with the feature but with `experimental.wayland` disabled. In both cases, the app must launch with no control capabilities and a matching UI label. Verify that there is no XWayland capture or injection and the app does not claim input support limited to XWayland windows.
-- **GF-WL.10. File transfer and drop zone.** Drop files from the file manager into the Tetituts panel in both directions. Test multiple files, nested directories, empty files, Unicode names, name conflicts, and cancellation. Send a 1 GiB file over IP and compare SHA-256. Record whether the compositor supports dropping from its file manager into the app window and document limitations. The plan excludes native cross-screen drag and drop on Wayland.
+- **GF-WL.9. No XWayland fallback.** Run a reduced build (`--no-default-features --features ble`) in a Wayland session, then run a build with the feature but with `experimental.wayland` disabled. In both cases, the app must launch with no control capabilities and a matching UI label. Verify that there is no XWayland capture or injection and the app does not claim input support limited to XWayland windows.
+- **GF-WL.10. File transfer and drop zone.** Drop files from the file manager into the Tetituts panel in both directions. Test multiple files, nested directories, empty files, Unicode names, name conflicts, and cancellation. Send a 1 GiB file over IP and compare SHA-256. Record whether the compositor supports dropping from its file manager into the app window and document limitations. Try the [two-step copy](GF-DRAG.md#two-step-copy) to a chosen folder. The continuous gesture is outside the Wayland gate.
 - **GF-WL.11. Both roles for each compositor.** Summarize GF-WL.2 through .10 by role for that compositor. This supplies evidence for `X-WL-GNOME` or `X-WL-KDE`.
 
 ## Measurements to record
@@ -149,7 +149,7 @@ Wayland's experimental OS identifier is `linux_wayland`. A cell requires every l
 | `linux_wayland/both/file_transfer/lan` | GF-WL.10 |
 | `linux_wayland/both/drop_zone/lan` | GF-WL.10 |
 | `linux_wayland/controller/broadcast/lan` | GF-WL.3 (b) and (c), with a third device. A T-8 limitation fails the step and leaves the cell pending. |
-| `linux_wayland/both/drag_native/lan` | Item 8 of the plan excludes native Wayland drag and drop. Use the drop zone. The native implementation has Code status `not-implemented` and Gate status `pending-validation`. |
+| `linux_wayland/both/drag_native/lan` | Verify [two-step copy](GF-DRAG.md#two-step-copy) on each compositor. A single held drag across desktops remains `not-implemented` and `pending-validation`. |
 
 Table B items are `X-WL-GNOME` (GF-WL.11 on GNOME), `X-WL-KDE` (GF-WL.11 on KDE), `X-WL-CLIPCAPS` (GF-WL.7 on both), and `X-SLEEPLOCK-linux_wayland` (GF-WL.8). GF-TS and GF-BLE repeat a subset of the features with a Wayland participant for `linux_wayland/*/*/tailscale` and `linux_wayland/*/*/ble`.
 
@@ -169,7 +169,7 @@ XDG_SESSION_TYPE=   WAYLAND_DISPLAY=   DISPLAY=   XDG_CURRENT_DESKTOP=
 Device P: OS/version / build:
 Third device C (required for .3 (b)–(c)): OS / build:
 Route: lan   Network:
-Step 0:  built with --features wayland [ ]  experimental.wayland enabled [ ]  no dev-hooks [ ]  L capabilities populated [ ]  portal prompt answered [ ]
+Step 0:  default desktop build [ ]  experimental.wayland enabled [ ]  no dev-hooks [ ]  L capabilities populated [ ]  portal prompt answered [ ]
 Result per step (passed | failed | blocked-on-manual-step (H-n) | not-implemented), L->P / P->L:
  .1  .2  .3  .4(a-i)  .5  .6  .7  .8(a-e)  .9  .10  .11
 Clipboard capabilities (reported and verified):

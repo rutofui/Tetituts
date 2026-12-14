@@ -1,3 +1,8 @@
+use super::capabilities::{compute_caps, shared_pointer_cap};
+use super::control_events::{deny_text, end_text};
+use super::roster::roster_for;
+use super::sessions::close_error;
+use super::snapshots::{focus_state, SNAPSHOT_INTERVAL};
 use super::*;
 use crate::engine::api::{Endpoint, PeerRecord};
 use crate::proto::Perms;
@@ -472,6 +477,52 @@ fn paired(peer: &Identity, dialed: &str) -> PairedPeer {
 }
 
 #[test]
+fn abandoned_lifecycle_request_restores_admission_and_replays_monitor_change() {
+    let (mut eng, _) = pairing_engine();
+    let (handle, calls) = EngineHandle::channel();
+    // No actor is reading yet. The request stays queued after the caller gives up.
+    assert!(handle
+        .call_timeout(Cmd::AcquireLifecycle, Duration::ZERO)
+        .is_err());
+    eng.handle_call(calls.try_recv().unwrap());
+    assert!(eng.lifecycle.waiting());
+
+    eng.core.local_monitors.clear();
+    eng.handle_os(OsEvent::MonitorsChanged);
+    assert!(eng.core.local_monitors.is_empty());
+
+    let until = Instant::now() + Duration::from_secs(3);
+    while eng.lifecycle.waiting() && Instant::now() < until {
+        eng.poll_fence();
+        std::thread::yield_now();
+    }
+    assert!(!eng.lifecycle.fenced());
+    assert_eq!(eng.core.local_monitors.len(), 1);
+    assert!(eng.finish());
+}
+
+#[test]
+fn broadcast_tracks_only_requested_members_until_they_rejoin() {
+    let (mut eng, _) = pairing_engine();
+    let (first, second, other) = ([1; 32], [2; 32], [3; 32]);
+    eng.handle_ctl(CtlEvent::BroadcastStarted {
+        attempt: 2,
+        members: vec![(first, 1), (second, 2)],
+        mode: Mode::Both,
+    });
+    let focus = |members| CtlEvent::Focus(FocusView::Broadcast { members });
+    eng.handle_ctl(focus(vec![first, second, other]));
+    eng.handle_ctl(focus(vec![second]));
+    eng.handle_ctl(CtlEvent::BroadcastEnded(1));
+    assert_eq!(eng.core.broadcast.as_ref().unwrap().evicted, [first]);
+    eng.handle_ctl(focus(vec![first, second]));
+    assert!(eng.core.broadcast.as_ref().unwrap().evicted.is_empty());
+    eng.handle_ctl(CtlEvent::BroadcastEnded(2));
+    assert!(eng.core.broadcast.is_none());
+    assert!(eng.finish());
+}
+
+#[test]
 fn later_snapshots_keep_the_latest_requested_focus_result() {
     let (mut eng, _) = pairing_engine();
     eng.core.pending_focus_request = Some(3);
@@ -488,18 +539,24 @@ fn shared_focus_expiry_preserves_cleanup_and_ignores_stale_generations() {
     let peer = [1; 32];
     eng.core.shared_incoming.insert(peer, 2);
     eng.core.shared_focus = Some((peer, 2));
-    eng.on_target_event(TargetEvent::SharedFocusEnded { peer, gen: 1 });
+    eng.handle_ctl(CtlEvent::Target(TargetEvent::SharedFocusEnded {
+        peer,
+        gen: 1,
+    }));
     assert_eq!(eng.core.shared_focus, Some((peer, 2)));
-    eng.on_target_event(TargetEvent::SharedFocusEnded { peer, gen: 2 });
+    eng.handle_ctl(CtlEvent::Target(TargetEvent::SharedFocusEnded {
+        peer,
+        gen: 2,
+    }));
     assert_eq!(eng.core.shared_focus, None);
     assert_eq!(eng.core.shared_incoming.get(&peer), Some(&2));
     eng.core.shared_focus = Some(([2; 32], 1));
-    eng.on_target_event(TargetEvent::LeaseEnded {
+    eng.handle_ctl(CtlEvent::Target(TargetEvent::LeaseEnded {
         peer,
         gen: 2,
         why: EndReason::Expired,
         shared: true,
-    });
+    }));
     assert!(eng.core.shared_incoming.is_empty());
     assert_eq!(eng.core.shared_focus, Some(([2; 32], 1)));
 }
@@ -605,6 +662,39 @@ fn closing_reasons_have_short_private_free_text() {
         .contains("TimedOut"));
     assert_eq!(deny_text(DenyReason::Locked), "screen is locked");
     assert_eq!(end_text(EndReason::Revoked), "permission was revoked");
+}
+
+#[test]
+fn listener_can_stop_while_the_actor_queue_is_full() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (ev, rx) = EvTx::channel();
+    let failure = || NetEvent::ListenFailed {
+        error: io::ErrorKind::Other,
+        detail: "test".into(),
+    };
+    let stopped = Arc::new(AtomicBool::new(false));
+    ev.net_until_stopped(failure(), &stopped);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Ev::Net(NetEvent::ListenFailed { .. }))
+    ));
+    for _ in 0..EV_CAPACITY {
+        ev.tx.try_send(Ev::Wake).unwrap();
+    }
+    let cancel = stopped.clone();
+    let (done, done_rx) = mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        ev.net_until_stopped(failure(), &cancel);
+        let _ = done.send(());
+    });
+    assert_eq!(
+        done_rx.recv_timeout(Duration::from_millis(20)),
+        Err(RecvTimeoutError::Timeout)
+    );
+    stopped.store(true, Ordering::Release);
+    done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    worker.join().unwrap();
+    assert!(rx.try_iter().all(|event| matches!(event, Ev::Wake)));
 }
 
 #[test]

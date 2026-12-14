@@ -9,7 +9,7 @@
 
 use crate::app_rt::Rt;
 use crate::cmd_net::validate_ip_endpoint;
-use crate::cmd_state::{done, invalid, unexpected};
+use crate::ipc::{invalid, unexpected};
 use serde_json::{json, Value};
 use tetituts::engine::api::{Endpoint, EngineCommand, EngineError, Reply};
 use tetituts::proto::Perms;
@@ -17,12 +17,12 @@ use tetituts::routes::{valid_ble_id, RouteParseError};
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn pairing_open(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::OpenPairing)
+    rt.done(EngineCommand::OpenPairing)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn pairing_close(rt: tauri::State<'_, Rt>) -> Result<(), EngineError> {
-    done(&rt, EngineCommand::ClosePairing)
+    rt.done(EngineCommand::ClosePairing)
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
@@ -48,21 +48,18 @@ pub fn pairing_confirm(
     perms: Perms,
     make_controller: bool,
 ) -> Result<(), EngineError> {
-    done(
-        &rt,
-        EngineCommand::ConfirmPairing {
-            attempt,
-            accept,
-            perms,
-            make_controller,
-        },
-    )
+    rt.done(EngineCommand::ConfirmPairing {
+        attempt,
+        accept,
+        perms,
+        make_controller,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cmd_state::testkit::Harness;
+    use crate::testkit::Harness;
 
     #[test]
     fn open_close_confirm_are_forwarded() {

@@ -182,6 +182,8 @@ impl Shared {
 
 pub struct Provider {
     shared: Arc<Shared>,
+    #[cfg(target_os = "linux")]
+    _connection: super::connection::Listener,
 }
 
 impl Provider {
@@ -189,8 +191,15 @@ impl Provider {
     pub fn new() -> io::Result<Provider> {
         let shared = Arc::new(Shared::default());
         #[cfg(target_os = "linux")]
-        live::start(shared.clone())?;
-        Ok(Provider { shared })
+        let connection = super::connection::connect({
+            let shared = shared.clone();
+            move |conn| live::start(shared, conn)
+        })?;
+        Ok(Provider {
+            shared,
+            #[cfg(target_os = "linux")]
+            _connection: connection,
+        })
     }
 }
 

@@ -2,6 +2,17 @@
 
 Gate status: Pending. This gate requires physical devices. Local evidence alone cannot advance a matrix cell.
 
+## Two-step copy
+
+The desktop app supports two local gestures on Windows, macOS, X11 and Wayland. This works over the existing file transfer route and needs no remote control of the receiving computer. It is available independently of the single continuous gesture defined by GF-DRAG below.
+
+1. Pair the computers. In **Workspace → Devices**, allow sending on the source and receiving on the destination. Enable **Settings → General → Experimental features → Drag files between devices** and save on both computers. The setting takes effect immediately. Each computer can also use its half of the workflow independently.
+2. Drag a file and a folder from the file manager onto the intended computer in **Home** or **Sharing**. Verify that the correct device is highlighted. Move off it and check that the highlight disappears. Release over the device and check the recipient, route and filenames in **Sharing**. Check **Cancel sending** first. There should be no offer on the other computer.
+3. Repeat and choose **Send files**. Review the offer on the destination. Test rejection, acceptance and naming conflicts with a renamed item and a skipped item. Check the agreed receive directory, file hashes, Unicode names, nested folders and an empty file. Keep the original source intact.
+4. Once a file or folder has been saved, drag its handle in the receiving computer’s **Sharing** panel into another folder in the file manager. Only successfully saved items have handles. The published name, including a rename, must match the item copied. Try cancelling over a non-droppable area, then test Escape. Record whether the desktop forwards Escape during a drag. On Sway 1.9 the reliable cancellation is releasing over a non-droppable area. The existing saved copy must survive each action. If the desktop rejects the gesture, open the receive folder and copy the item there.
+5. Repeat with a disconnected device, a revoked file permission and a direct route that changes to a relay during review. An invalid target must never send, and a route change for a targeted drop must require another choice. Cancel in progress and confirm there is no handle for an incomplete transfer. Remove a saved item or replace it with a symbolic link and verify that a drag is refused.
+6. Turn off the setting on each side. Check ordinary **Choose files…**, drop-to-review, acceptance and opening the receive folder. Record these results with the OS drop-zone checks. The two-step workflow does not advertise `DRAG_SOURCE` or `DRAG_TARGET` or start a local drag on request from a peer.
+
 ## Objective
 
 Verify native drag and drop in each direction. Hold the physical mouse button while dragging files out of the source file manager, cross the edge to the target display, and drop the files into a chosen subfolder in the target file manager. As specified in Section 5 of the original building plan, verify two behaviors separately. Tetituts must receive the drag payload from the source file manager at the edge, then start a native drag on the target while the same physical button is still held. The transfer must stay bound to one target, one gesture, and valid consent. The Tetituts drop zone is covered by each OS's `drop_zone` tests as a temporary workflow.
@@ -15,7 +26,7 @@ Under the user's Q-10 answer (b), at least one direction between different opera
 | Devices | Use two physical devices for each OS pair and a physical mouse on the controller. Use two Macs for Mac-to-Mac. For cross-platform testing, use a Mac and a Windows PC or a Mac and a Linux PC in an X11 session, or test both pairs. Wayland has no native direction in this plan. |
 | OS gates | Run the relevant GF-MAC2, GF-WIN, and GF-X11 steps for controller and target on the same build. Verify basic control, pairing, file sharing permissions, and the receive folder. |
 | Implementation | Enable `experimental.drag_native` on both devices. It is disabled by default. Mac-to-Mac depends on the WS-75 feasibility probe and decision to proceed, then WS-76. If WS-75 stops, mark this direction `not-implemented`. For Windows or Linux X11 directions, Q-9(a) assigns implementation to WS-70/WS-71 in G-5 only if WS-75 proceeds. If WS-75 stops, Q-9(b) applies and WS-79 is deferred. Leave any direction with no implementation at `not-implemented` and wait to run its gate. |
-| Drag port | The drag port in `src/ports.rs` (`Adapters` fields) depends on approval through the contract change process after WS-75. The build includes native drag only when this port is available. |
+| Drag port | The continuous gesture requires a separate source and target contract after WS-75. The current desktop command copies a saved local item and cannot assert either continuous gesture capability. |
 | File managers | Use Finder on macOS, Explorer on Windows, and the designated X11 file manager, such as Nautilus, Dolphin, or Thunar. Record the choices for both sides. Prepare test subfolders, for example `uji/a` and `uji/b`. |
 | Second session | Keep SSH or another terminal session open to each device so you can `kill` a process if the button or drag gets stuck. |
 | Git | Record the build's commit hash. |
@@ -24,7 +35,7 @@ Under the user's Q-10 answer (b), at least one direction between different opera
 
 On each device, follow Step 0 of GF-MAC2, GF-WIN, or GF-X11. Build the desktop app without `dev-hooks` as for release, launch using the OS-specific method, and verify that the native adapter reports `CONTROL_SOURCE` and `CONTROL_TARGET`. Check that the adapter is active and that `dev-hooks-active.json` is absent.
 
-1. Enable `experimental.drag_native` on both devices. Its Settings location awaits WS-53/WS-76.
+1. Enable **Settings → General → Experimental features → Drag files between devices** on both devices.
 2. Verify `DRAG_SOURCE` on the source and `DRAG_TARGET` on the target using `Hello.caps` and the UI support labels. WS-40/WS-53 cover the viewer. If these capabilities are absent, mark the direction `not-implemented` and stop testing it.
 3. Record the OS version and file manager on each device.
 
@@ -43,11 +54,11 @@ Run the complete block for each direction. Repeat each step 10 times and record 
 
 ## Directions
 
-Each Table B ID follows `X-DRAG-<source>-<target>`, with source and target taken from `macos`, `windows`, and `linux`. The source OS acts as the controller. Each direction starts with Code status `not-implemented` and Gate status `pending-validation`. The macOS adapter currently has a stub in `platform/macos/src/drag.rs:47`. [Status column formats](../matriks-kemampuan.md#status-column-formats)
+Each Table B ID follows `X-DRAG-<source>-<target>`, with source and target taken from `macos`, `windows`, and `linux`. The source OS acts as the controller. Each direction starts with Code status `not-implemented` and Gate status `pending-validation` for continuous handoff. [Status column formats](../matriks-kemampuan.md#status-column-formats)
 
 | Direction (ID) | File managers (source → target) | Dependency | Initial code status |
 |---|---|---|---|
-| `X-DRAG-macos-macos` | Finder → Finder | WS-75 decision to proceed, then WS-76 | `not-implemented` (stub in `drag.rs:47`) |
+| `X-DRAG-macos-macos` | Finder → Finder | WS-75 decision to proceed, then WS-76 | `not-implemented` |
 | `X-DRAG-macos-windows` | Finder → Explorer | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |
 | `X-DRAG-windows-macos` | Explorer → Finder | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |
 | `X-DRAG-macos-linux` | Finder → X11 file manager | WS-79 and Q-9(a), after WS-75 proceeds | `not-implemented` |

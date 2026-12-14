@@ -4,10 +4,10 @@
 //! (advertise). Pesan = satu nilai karakteristik <= mtu.
 //!
 //! Penyederhanaan (disengaja, terdokumentasi):
-//! - Satu adaptor: yang pertama (urut path) yang menyediakan antarmuka yang dibutuhkan.
+//! - Satu adaptor per peran. Utamakan yang menyala dan menyediakan antarmuka yang dibutuhkan.
 //! - Browse = polling `GetManagedObjects` tiap detik selama `StartDiscovery` aktif (bukan sinyal
-//!   `InterfacesAdded`: iterator sinyal blocking tidak bisa dihentikan). Kandidat dikirim sekali
-//!   per path. id kandidat = object path perangkat (`/org/bluez/hci0/dev_AA_BB_..`); `connect`
+//!   `InterfacesAdded`: iterator sinyal blocking tidak bisa dihentikan). Perubahan nama dan
+//!   RSSI dikirim per path. ID kandidat = object path perangkat (`/org/bluez/hci0/dev_AA_BB_..`); `connect`
 //!   juga menerima alamat `AA:BB:CC:DD:EE:FF` (dicari di perangkat yang dikenal BlueZ).
 //! - Peripheral: satu central sekaligus (`StartNotify` kedua saat pipa aktif ditolak, karena
 //!   BlueZ tidak menyebut perangkat di `StartNotify`). mtu awal 20, diperbarui dari opsi `mtu`
@@ -23,10 +23,10 @@
 //! (radio -> pipa). Waker pipa tidak dipanggil sambil memegang `Mutex`. Tes unit tidak menyentuh
 //! radio maupun bus.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,7 +38,7 @@ use zbus::message::Type as MsgType;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 use zbus::{DBusError, MatchRule};
 
-use crate::pipe::{pipe, PipeDriver};
+use crate::pipe::{pipe, spawn_drain, PipeDriver};
 use crate::{CHAR_RX_UUID, CHAR_TX_UUID, SERVICE_UUID};
 
 /// Batas `connect` (hubung + resolusi layanan + subscribe).
@@ -183,7 +183,8 @@ fn candidate(path: &str, ifaces: &HashMap<String, Props>) -> Option<BleCandidate
         return None;
     }
     let name = s(d, "Alias")
-        .or_else(|| s(d, "Name"))
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| s(d, "Name").filter(|s| !s.trim().is_empty()))
         .or_else(|| s(d, "Address"))
         .unwrap_or_else(|| path.to_string());
     let rssi = d.get("RSSI").and_then(|v| i16::try_from(&**v).ok());
@@ -194,15 +195,13 @@ fn candidate(path: &str, ifaces: &HashMap<String, Props>) -> Option<BleCandidate
     })
 }
 
-/// Adaptor pertama (urut path) yang punya `Adapter1` dan semua antarmuka `need`. Murni.
+/// Keep an unpowered match only to distinguish a radio that can be turned on
+/// from a missing role. Resolve ties by object path, independent of map order.
 fn pick_adapter<'m>(m: &'m Managed, need: &[&str]) -> Option<(&'m str, &'m Props)> {
-    let mut v: Vec<_> = m
-        .iter()
+    m.iter()
         .filter(|(_, i)| i.contains_key(ADAPTER) && need.iter().all(|n| i.contains_key(*n)))
         .map(|(p, i)| (p.as_str(), &i[ADAPTER]))
-        .collect();
-    v.sort_by_key(|(p, _)| *p);
-    v.into_iter().next()
+        .min_by_key(|(path, p)| (b(p, "Powered") != Some(true), *path))
 }
 
 fn proxy<'a>(conn: &Connection, path: &'a str, iface: &'a str) -> io::Result<Proxy<'a>> {
@@ -237,38 +236,6 @@ fn system_bus() -> io::Result<Connection> {
     Connection::system().map_err(zb)
 }
 
-/// Pasang penguras: pesan keluar dari pipa -> `send` (radio). Berhenti saat pipa tertutup; lalu
-/// `on_exit`. Galat `send` menutup pipa.
-fn spawn_drain(
-    drv: PipeDriver,
-    mut send: impl FnMut(Vec<u8>) -> io::Result<()> + Send + 'static,
-    on_exit: impl FnOnce() + Send + 'static,
-) {
-    let (wake_tx, wake_rx) = channel::<()>();
-    let wake_tx = Mutex::new(wake_tx);
-    drv.set_outgoing_notify(Arc::new(move || {
-        let _ = lock(&wake_tx).send(());
-    }));
-    thread::spawn(move || {
-        loop {
-            while let Some(m) = drv.take_outgoing() {
-                if send(m).is_err() {
-                    drv.close();
-                }
-            }
-            if drv.is_closed() {
-                break;
-            }
-            if let Err(RecvTimeoutError::Disconnected) =
-                wake_rx.recv_timeout(Duration::from_millis(500))
-            {
-                break;
-            }
-        }
-        on_exit();
-    });
-}
-
 // ---------------------------------------------------------------- central
 
 /// Sisi central: `StartDiscovery` + polling kandidat; `connect` = `Device1.Connect` + GATT.
@@ -292,9 +259,15 @@ impl Central {
         if !on {
             return Ok(());
         }
-        let adapter = ready_adapter(&self.conn, &[])?;
+        // BlueZ owns discovery per D-Bus client. A previous worker's
+        // StopDiscovery must never cancel the next scan on a quick restart.
+        self.start_scan(system_bus()?, found)
+    }
+
+    fn start_scan(&self, conn: Connection, found: Sender<BleCandidate>) -> io::Result<()> {
+        let adapter = ready_adapter(&conn, &[])?;
         {
-            let p = proxy(&self.conn, &adapter, ADAPTER)?;
+            let p = proxy(&conn, &adapter, ADAPTER)?;
             let mut filter: HashMap<&str, Value> = HashMap::new();
             filter.insert("UUIDs", Value::new(vec![SERVICE_UUID.to_string()]));
             filter.insert("Transport", Value::new("le"));
@@ -310,28 +283,46 @@ impl Central {
         }
         let stop = Arc::new(AtomicBool::new(false));
         *lock(&self.scan) = Some(stop.clone());
-        let conn = self.conn.clone();
-        thread::spawn(move || {
-            let mut seen: HashSet<String> = HashSet::new();
-            'outer: while !stop.load(Ordering::SeqCst) {
-                if let Ok(m) = managed(&conn) {
+        thread::Builder::new()
+            .name("tetituts-bluez-scan".into())
+            .spawn(move || {
+                let mut seen = HashMap::new();
+                'outer: while !stop.load(Ordering::SeqCst) {
+                    let Ok(m) = managed(&conn) else {
+                        break;
+                    };
+                    if !m.iter().any(|(path, ifaces)| {
+                        path.as_str() == adapter
+                            && ifaces.get(ADAPTER).and_then(|p| b(p, "Powered")) == Some(true)
+                    }) {
+                        break;
+                    }
+                    let mut current = HashMap::new();
                     for (path, ifaces) in &m {
+                        if !path
+                            .as_str()
+                            .strip_prefix(&adapter)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                        {
+                            continue;
+                        }
                         if let Some(c) = candidate(path.as_str(), ifaces) {
-                            if seen.insert(c.id.clone()) && found.send(c).is_err() {
+                            if seen.get(&c.id) != Some(&c) && found.send(c.clone()).is_err() {
                                 break 'outer;
                             }
+                            current.insert(c.id.clone(), c);
                         }
                     }
+                    seen = current;
+                    let t = Instant::now();
+                    while t.elapsed() < POLL && !stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
-                let t = Instant::now();
-                while t.elapsed() < POLL && !stop.load(Ordering::SeqCst) {
-                    thread::sleep(Duration::from_millis(100));
+                if let Ok(p) = proxy(&conn, &adapter, ADAPTER) {
+                    let _ = p.call::<_, _, ()>("StopDiscovery", &());
                 }
-            }
-            if let Ok(p) = proxy(&conn, &adapter, ADAPTER) {
-                let _ = p.call::<_, _, ()>("StopDiscovery", &());
-            }
-        });
+            })?;
         Ok(())
     }
 
@@ -349,6 +340,14 @@ impl Central {
                 io::ErrorKind::TimedOut,
                 "ble: connect melewati tenggat",
             )),
+        }
+    }
+}
+
+impl Drop for Central {
+    fn drop(&mut self) {
+        if let Some(stop) = lock(&self.scan).take() {
+            stop.store(true, Ordering::SeqCst);
         }
     }
 }
@@ -514,11 +513,32 @@ fn spawn_signals(conn: &Connection, dev: &str, tx_path: String, drv: PipeDriver)
 struct PState {
     incoming: Option<Sender<Box<dyn MessagePipe>>>,
     pipe: Option<PipeDriver>,
-    /// Perangkat central yang terakhir menulis (untuk `Disconnect`).
+    /// First writer on this subscription. Reject writes from other devices.
     device: Option<String>,
 }
 
 type Shared = Arc<Mutex<PState>>;
+
+impl PState {
+    fn retire(&mut self, owner: &PipeDriver) -> Option<String> {
+        if !self.pipe.as_ref().is_some_and(|d| d.same_pipe(owner)) {
+            return None;
+        }
+        self.pipe = None;
+        self.device.take()
+    }
+}
+
+fn stop_advertising(state: &Shared) {
+    let pipe = {
+        let mut st = lock(state);
+        st.incoming = None;
+        st.pipe.clone()
+    };
+    if let Some(d) = pipe {
+        d.close();
+    }
+}
 
 struct Service;
 
@@ -570,9 +590,18 @@ impl TxChar {
             (end, drv, incoming)
         };
         let (conn, st) = (self.conn.clone(), self.st.clone());
+        let writer = drv.clone();
+        let target = self.st.clone();
         spawn_drain(
             drv.clone(),
             move |msg| {
+                if !lock(&target)
+                    .pipe
+                    .as_ref()
+                    .is_some_and(|active| active.same_pipe(&writer))
+                {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 let mut changed: HashMap<&str, Value> = HashMap::new();
                 changed.insert("Value", Value::new(msg));
                 conn.emit_signal(
@@ -586,9 +615,12 @@ impl TxChar {
             },
             {
                 let conn = self.conn.clone();
+                let owner = drv.clone();
                 move || {
-                    // Pipa aplikasi di-drop: putuskan central agar tautan radio ikut berhenti.
-                    if let Some(dev) = lock(&st).device.take() {
+                    // A reconnect may already own the characteristic. Do not
+                    // disconnect it or hold the state lock across a bus call.
+                    let dev = lock(&st).retire(&owner);
+                    if let Some(dev) = dev {
                         if let Ok(p) = proxy(&conn, &dev, DEVICE) {
                             let _ = p.call::<_, _, ()>("Disconnect", &());
                         }
@@ -603,7 +635,12 @@ impl TxChar {
     }
 
     fn stop_notify(&self) {
-        if let Some(d) = lock(&self.st).pipe.take() {
+        let pipe = {
+            let mut st = lock(&self.st);
+            st.device = None;
+            st.pipe.take()
+        };
+        if let Some(d) = pipe {
             d.close();
         }
     }
@@ -632,16 +669,22 @@ impl RxChar {
     fn write_value(&self, value: Vec<u8>, options: HashMap<String, OwnedValue>) -> fdo::Result<()> {
         let drv = {
             let mut st = lock(&self.st);
-            if let Some(d) = options
-                .get("device")
-                .and_then(|v| <&str>::try_from(&**v).ok())
-            {
-                st.device = Some(d.to_string());
+            let pipe = st
+                .pipe
+                .clone()
+                .filter(|d| !d.is_closed())
+                .ok_or_else(|| fdo::Error::Failed("TX subscription required".into()))?;
+            if let Some(value) = options.get("device") {
+                let path = <&ObjectPath<'_>>::try_from(&**value)
+                    .map_err(|_| fdo::Error::InvalidArgs("Invalid central path".into()))?;
+                if st.device.as_deref().is_some_and(|id| id != path.as_str()) {
+                    return Err(fdo::Error::AccessDenied(
+                        "Another central owns this subscription".into(),
+                    ));
+                }
+                st.device.get_or_insert_with(|| path.to_string());
             }
-            st.pipe.clone()
-        };
-        let Some(drv) = drv.filter(|d| !d.is_closed()) else {
-            return Err(fdo::Error::Failed("TX subscription required".into()));
+            pipe
         };
         if let Some(att) = options.get("mtu").and_then(|v| u16::try_from(&**v).ok()) {
             drv.set_mtu(payload_mtu(Some(usize::from(att))));
@@ -658,7 +701,7 @@ impl RxChar {
 }
 
 /// Iklan BlueZ (`LEAdvertisement1`).
-struct Advert;
+struct Advert(Shared);
 
 #[zbus::interface(name = "org.bluez.LEAdvertisement1")]
 impl Advert {
@@ -674,7 +717,9 @@ impl Advert {
     fn local_name(&self) -> String {
         LOCAL_NAME.to_string()
     }
-    fn release(&self) {}
+    fn release(&self) {
+        stop_advertising(&self.0);
+    }
 }
 
 /// Aplikasi GATT yang sedang terdaftar.
@@ -740,7 +785,7 @@ impl Peripheral {
         )
         .map_err(zb)?;
         os.at(RX_PATH, RxChar { st: a.st.clone() }).map_err(zb)?;
-        os.at(ADV_PATH, Advert).map_err(zb)?;
+        os.at(ADV_PATH, Advert(a.st.clone())).map_err(zb)?;
         let opts: HashMap<&str, Value> = HashMap::new();
         let app = ObjectPath::from_static_str_unchecked(APP);
         proxy(&self.conn, &a.adapter, GATT_MGR)?
@@ -755,10 +800,7 @@ impl Peripheral {
 
     /// Lepas semuanya; galat diabaikan (dipakai juga untuk rollback).
     fn teardown(&self, a: &Active) {
-        if let Some(d) = lock(&a.st).pipe.take() {
-            d.close();
-        }
-        lock(&a.st).incoming = None;
+        stop_advertising(&a.st);
         if let Ok(p) = proxy(&self.conn, &a.adapter, ADV_MGR) {
             let _ = p.call::<_, _, ()>(
                 "UnregisterAdvertisement",
@@ -787,6 +829,9 @@ impl Drop for Peripheral {
         }
     }
 }
+
+#[cfg(test)]
+mod bluez_tests;
 
 #[cfg(test)]
 mod tests {
@@ -925,5 +970,48 @@ mod tests {
         );
         assert!(pick_adapter(&m, &["org.bluez.Nope"]).is_none());
         assert_eq!(b(pick_adapter(&m, &[]).unwrap().1, "Powered"), Some(true));
+        let first = OwnedObjectPath::try_from("/org/bluez/hci0").unwrap();
+        m.get_mut(&first)
+            .unwrap()
+            .get_mut(ADAPTER)
+            .unwrap()
+            .insert("Powered".into(), ov(false));
+        assert_eq!(pick_adapter(&m, &[]).unwrap().0, "/org/bluez/hci1");
+        m.remove(&OwnedObjectPath::try_from("/org/bluez/hci1").unwrap());
+        assert_eq!(b(pick_adapter(&m, &[]).unwrap().1, "Powered"), Some(false));
+    }
+
+    #[test]
+    fn peripheral_binds_the_first_writer_and_a_late_drain_cannot_retire_a_new_pipe() {
+        let (mut end, first) = pipe(FALLBACK_MTU, 2);
+        let st = Shared::default();
+        lock(&st).pipe = Some(first.clone());
+        let rx = RxChar { st: st.clone() };
+        let a = "/org/bluez/hci0/dev_01_02_03_04_05_06";
+        let b = "/org/bluez/hci0/dev_11_12_13_14_15_16";
+        let options = |device| {
+            Props::from([
+                (
+                    "device".into(),
+                    ov(ObjectPath::from_static_str_unchecked(device)),
+                ),
+                ("mtu".into(), ov(188u16)),
+            ])
+        };
+        rx.write_value(vec![7], options(a)).unwrap();
+        assert_eq!(end.mtu(), 185);
+        assert!(rx.write_value(vec![8], options(b)).is_err());
+        assert_eq!(end.try_recv().unwrap(), Some(vec![7]));
+        assert_eq!(end.try_recv().unwrap(), None);
+        assert_eq!(lock(&st).retire(&first).as_deref(), Some(a));
+        let (mut new, next) = pipe(FALLBACK_MTU, 2);
+        lock(&st).pipe = Some(next.clone());
+        rx.write_value(vec![9], options(b)).unwrap();
+        assert!(lock(&st).retire(&first).is_none());
+        assert_eq!(new.try_recv().unwrap(), Some(vec![9]));
+        assert_eq!(lock(&st).device.as_deref(), Some(b));
+        Advert(st).release();
+        assert!(next.is_closed());
+        assert!(rx.write_value(vec![1], options(b)).is_err());
     }
 }
