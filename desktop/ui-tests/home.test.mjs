@@ -241,6 +241,39 @@ test("Incoming, shared and Broadcast sessions never offer a conflicting direct s
   assert.equal(el("[data-session-return]").textContent, "Stop Broadcast");
 });
 
+test("taking back shared control completes when the last controller leaves without moving the pointer", async t => {
+  const { shell, peer, s, emit, select, el, button, calls } = await boot(t, { take_over() {} });
+  select(peer.id).click();
+  const receive = ids => emit({ shared_controllers: ids.map(device => ({ device })) });
+  receive([peer.id, s.peers[1].id]);
+  assert.ok(button("control-peer").hidden);
+  assert.equal(await shell.ctx.controlPeer(peer.id), false);
+  const action = el("[data-session-return]");
+  action.click();
+  receive([peer.id]);
+  action.click();
+  assert.equal(calls("take_over").length, 1);
+  receive([]);
+  assert.equal(shell.ctx.pendingControl(), null);
+  assert.ok(el("[data-session]").hidden);
+  assert.equal(await shell.ctx.controlPeer(peer.id), true);
+});
+
+test("a locked desktop cancels pending UI actions and cannot request a switch before unlock", async t => {
+  const { shell, peer, emit, select, el, button, calls } = await boot(t);
+  select(peer.id).click();
+  button("control-peer").click();
+  emit({ session_blocked: true });
+  assert.equal(shell.ctx.pendingControl(), null);
+  assert.ok(button("control-peer").hidden);
+  assert.ok(!el('[data-panel="devices"]').querySelector('[data-action="focus"]'));
+  assert.equal(await shell.ctx.controlPeer(peer.id), false);
+  assert.equal(calls("focus_set").length, 1);
+  emit({ session_blocked: false });
+  assert.ok(!button("control-peer").hidden);
+  assert.equal(calls("focus_set").length, 1);
+});
+
 test("A rejected switch leaves control here. An overdue reply cannot override a newer session", async t => {
   let reject;
   const { shell, el, emit, peer, s } = await boot(t, {focus_set: () => new Promise((_, fail) => { reject = fail; })});

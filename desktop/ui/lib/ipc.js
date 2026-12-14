@@ -53,6 +53,18 @@ export function calls() {
   return log.map((c) => ({ ...c }));
 }
 
+// A timeout only stops waiting. Use this for reads and listener setup, never
+// to retry a command whose effects could still be applied by the engine.
+export async function waitForRead(promise, ms = 8000) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error("Tetituts took too long to respond.")), ms);
+    timer.unref?.();
+  });
+  try { return await Promise.race([promise, timeout]); }
+  finally { clearTimeout(timer); }
+}
+
 export function invoke(cmd, args) {
   if (fake) {
     log.push({ cmd, args });

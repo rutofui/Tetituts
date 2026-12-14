@@ -1,6 +1,6 @@
-import { element, listenerScope } from "../lib/dom.js";
+import { element, listenerScope, preventRepeatedEnter } from "../lib/dom.js";
 import { deviceLabel } from "../lib/device-label.js";
-import { PAIR_EXPIRED, outgoingPairing } from "../lib/pairing.js";
+import { PAIR_EXPIRED, pairingRequests } from "../lib/pairing.js";
 import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
 import { DEFAULT_PORT, isIpLiteral, parseManual, sortAddresses, validBleId } from "../lib/addresses.js";
 import { createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
@@ -36,6 +36,8 @@ const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
 const OWN_ADDRESS = "That is this computer’s own address. Enter the other computer’s address.";
 const PAIR_SENT = "Pairing request sent. If no code appears, select Allow pairing on the other computer and try again.";
 const PAIR_CLOSED = "Select Allow pairing on the other computer, then select Pair again.";
+// Allow for name resolution, up to four TCP attempts and the handshake.
+const DIAGNOSIS_TIMEOUT_MS = 25000;
 const STEPS = [
   "Open Tetituts on both computers, on the same Wi-Fi or wired network.",
   "On the computer you want to add, select Allow pairing.",
@@ -48,7 +50,7 @@ export function mount(root, ctx) {
   const { on, clear } = listenerScope();
   let alive = true;
   let current = null; // AppState terakhir
-  const outgoing = outgoingPairing(ctx, root);
+  const pairing = pairingRequests(ctx, root);
   let diagnosis = null;
   let addressRevision = 0;
   let pairedSig = null;
@@ -114,8 +116,9 @@ export function mount(root, ctx) {
   const meHint = h("p", { "data-role": "pairing-hint" }, "To add this computer from another one, select Allow pairing here first.");
   const meOpen = h("p", { "data-role": "pairing-open", role: "status" });
   const meOff = h("p", { "data-role": "listening-off" }, "Incoming connections are off.");
-  const allowBtn = button("pairing-open", "Allow pairing", () => act(() => ipc.invoke("pairing_open", undefined)));
-  const stopBtn = button("pairing-close", "Stop", () => act(() => ipc.invoke("pairing_close", undefined)));
+  const allowBtn = button("pairing-open", "Allow pairing", () => { if (!allowBtn.hidden) act(() => pairing.setWindow(true)); });
+  const stopBtn = button("pairing-close", "Stop", () => { if (!stopBtn.hidden) act(() => pairing.setWindow(false)); });
+  for (const b of [allowBtn, stopBtn]) on(b, "keydown", preventRepeatedEnter);
   const settingsBtn = button("settings", "Open Settings", () => ctx.show("settings"));
   const meActions = h("div", { class: "connect-actions" });
   meActions.append(allowBtn, stopBtn, settingsBtn);
@@ -132,7 +135,7 @@ export function mount(root, ctx) {
   });
   hostInput.value = "";
   on(hostInput, "keydown", (e) => {
-    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat || outgoing.pending()) return;
+    if (e.key !== "Enter" || e.isComposing || e.keyCode === 229 || e.repeat || pairing.pending()) return;
     e.preventDefault?.();
     act(pairManual, manualBox);
   });
@@ -153,7 +156,7 @@ export function mount(root, ctx) {
   const hostHint = h("p", { "data-role": "host-hint", id: "connect-host-hint" });
   const actions = h("div", { class: "connect-actions" });
   actions.append(
-    button("pair", "Pair", () => { if (!outgoing.pending()) act(pairManual, manualBox); }),
+    button("pair", "Pair", () => { if (!pairing.pending()) act(pairManual, manualBox); }),
     button("check", "Check connection", () => act(checkManual, manualBox)),
   );
   manualBox.append(h("summary", {}, "Not listed? Connect by address"), fields, hostHint, actions);
@@ -245,19 +248,26 @@ export function mount(root, ctx) {
   }
 
   function clearDiagnosis() {
+    clearTimeout(diagnosis?.timer);
     diagnosis = null;
     diagEl.hidden = true;
     diagEl.replaceChildren();
   }
   async function diagnose(canonical, refocus = false) {
+    if (diagnosis?.endpoint === canonical && diagnosis.timer != null) return;
+    clearTimeout(diagnosis?.timer);
     const request = diagnosis = { endpoint: canonical, refocus };
+    request.timer = setTimeout(() => {
+      if (alive && diagnosis === request) renderDiagnosis([]);
+    }, DIAGNOSIS_TIMEOUT_MS);
+    request.timer.unref?.();
     diagEl.replaceChildren(h("p", { "data-role": "diag-pending" }, `Checking ${canonical}…`));
     diagEl.hidden = false;
     showManual();
     try {
       await ipc.invoke("diagnose", { endpoint: canonical }); // string, bukan objek (K-5)
     } catch (e) {
-      if (diagnosis !== request) return;
+      if (diagnosis !== request || request.timer == null) return;
       clearDiagnosis();
       throw e;
     }
@@ -270,7 +280,7 @@ export function mount(root, ctx) {
     const valid = () => !manual || revision === addressRevision;
     if (address && diagnosis?.endpoint !== address) clearDiagnosis();
     setText(statusTarget, "Sending pairing request…");
-    return outgoing.start(endpoint, () => {
+    return pairing.start(endpoint, () => {
       if (valid()) setText(statusTarget, PAIR_SENT);
     }, ev => {
       if (!valid()) return;
@@ -418,7 +428,7 @@ export function mount(root, ctx) {
     if (c.rssi != null) li.append(h("span", { "data-role": "rssi" }, ` ${c.rssi} dBm`));
     if (c.paired_hint) li.append(h("span", { "data-role": "paired" }, "Already paired"));
     li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
-      if (outgoing.pending() || !bleReady() || !visible() || !bleList.contains(li)) return;
+      if (pairing.pending() || !bleReady() || !visible() || !bleList.contains(li)) return;
       setText(bleError, "");
       return pairEndpoint({ type: "ble", value: c.ble_id }, bleStatus, bleError).catch((e) => { if (alive) setText(bleError, bleErrorText(e)); });
     }));
@@ -459,7 +469,7 @@ export function mount(root, ctx) {
       li.append(rowButton("try", "Check connection", () => act(async () => { const a = addrOf(); if (a) await diagnose(a); })));
     }
     li.append(rowButton("pair", c.paired_hint ? "Pair again" : "Pair", () => {
-      if (!outgoing.pending()) act(async () => { const a = addrOf(); if (a) await pair(a); });
+      if (!pairing.pending()) act(async () => { const a = addrOf(); if (a) await pair(a); });
     }));
     return li;
   }
@@ -480,6 +490,7 @@ export function mount(root, ctx) {
       reconnect.setAttribute("aria-disabled", "true");
       act(() => ipc.invoke(`peer_${action}`, { peer: p.id })).finally(() => reconnect.removeAttribute("aria-disabled"));
     });
+    reconnect.addEventListener("keydown", preventRepeatedEnter);
     li.append(reconnect);
     for (const b of li.querySelectorAll("button")) b.setAttribute("aria-label", `${b.textContent} · ${p.name}`);
     if (p.last_error && !p.connecting) {
@@ -492,7 +503,9 @@ export function mount(root, ctx) {
 
   // ---- diagnosis bertahap ----
   function renderDiagnosis(steps) {
-    steps = steps ?? [];
+    clearTimeout(diagnosis.timer);
+    diagnosis.timer = null;
+    if (!Array.isArray(steps)) steps = [];
     const rows = steps.map((s) => {
       const row = h("div", { "data-step": s.name, "data-status": s.status });
       row.append(
@@ -511,16 +524,18 @@ export function mount(root, ctx) {
     });
     const { endpoint } = diagnosis;
     const failed = steps.find((s) => s.status === "failed");
-    const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : "ok" },
-      failed ? `Could not reach ${endpoint}.` : `${endpoint} is reachable. You can pair.`)];
+    const reached = steps.some(s => ["tcp", "tls"].includes(s.name) && s.status === "ok");
+    const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : reached ? "ok" : "unknown" },
+      failed ? `Could not reach ${endpoint}.` : reached ? `${endpoint} is reachable. You can pair.`
+        : `Connection to ${endpoint} was not confirmed. Check the address and try again.`)];
     const advice = failed?.advice ?? failed?.message ?? failed?.detail;
     if (advice) kids.push(h("p", { "data-role": "verdict-advice" }, advice));
     const tech = h("details");
     tech.append(h("summary", {}, "Technical details"), ...rows);
     const again = rowButton("recheck", "Check again", () => act(() => diagnose(endpoint, true)));
-    diagEl.replaceChildren(...kids, tech, again);
+    diagEl.replaceChildren(...kids, ...(rows.length ? [tech] : []), again);
     diagEl.hidden = false;
-    if (diagnosis.refocus) again.focus?.();
+    if (diagnosis.refocus && !root.hidden && (!doc.activeElement || doc.activeElement === doc.body)) again.focus?.();
     diagnosis.refocus = false;
   }
 
@@ -546,6 +561,7 @@ export function mount(root, ctx) {
     meOff.hidden = settingsBtn.hidden = open || listening;
     allowBtn.hidden = open;
     stopBtn.hidden = !open;
+    pairing.syncWindow(open);
     if (listening) allowBtn.removeAttribute("disabled");
     else allowBtn.setAttribute("disabled", "");
     if (swap) (open ? stopBtn : allowBtn).focus?.();
@@ -608,7 +624,7 @@ export function mount(root, ctx) {
       bleSig = nextBleSig;
       keepFocus(bleList, () => bleList.replaceChildren(...bleCandidates.map(bleRow)));
     }
-    outgoing.refresh();
+    pairing.refresh();
     syncVisibility();
 
     hostHint.textContent = `Shown under This computer on the other PC. Port ${s?.me?.port || DEFAULT_PORT} is used unless you add :port.`;
@@ -666,7 +682,8 @@ export function mount(root, ctx) {
       delete discovery.retry;
       stopWatch();
       offDiag();
-      outgoing.stop();
+      clearDiagnosis();
+      pairing.stop();
       clearTimeout(openTimer);
       clear();
       if (wasLan) ipc.invoke("lan_browse", { on: false }).catch(() => {});

@@ -15,9 +15,45 @@ export const allPerms = (v) => Object.fromEntries(PERMS.map(([k]) => [k, !!v?.[k
 
 // Devices and Network use the same outgoing pairing slot. The IPC reply only
 // assigns an attempt number. Keep the slot until that attempt actually ends.
-export function outgoingPairing(ctx, root) {
+export function pairingRequests(ctx, root) {
   const group = ctx.pairRequests ??= { roots: new Set(), request: null };
   group.roots.add(root);
+  // Opening again resets the pairing window and can interrupt a connection.
+  // Both panels must wait for the same transition, even after a redraw.
+  function syncWindow(open) {
+    if (group.change && group.change.open === open) {
+      clearTimeout(group.change.timer);
+      group.change = null;
+    }
+    for (const panel of group.roots) {
+      for (const action of ["pairing-open", "pairing-close"]) {
+        const button = panel.querySelector(`[data-action="${action}"]`);
+        if (group.change) button?.setAttribute("aria-disabled", "true");
+        else button?.removeAttribute("aria-disabled");
+      }
+    }
+  }
+  async function setWindow(open) {
+    if (group.change || !group.roots.has(root)) return;
+    const change = group.change = { open };
+    syncWindow();
+    try {
+      await ctx.ipc.invoke(open ? "pairing_open" : "pairing_close");
+      if (group.change !== change) return;
+      change.timer = setTimeout(() => {
+        if (group.change !== change) return;
+        group.change = null;
+        syncWindow();
+        ctx.notify?.("The pairing window status was not confirmed. Check Devices before trying again.");
+      }, 5000);
+      change.timer.unref?.();
+    } catch (e) {
+      if (group.change !== change) return;
+      group.change = null;
+      syncWindow();
+      throw e;
+    }
+  }
   function refresh() {
     for (const panel of group.roots) {
       for (const b of panel.querySelectorAll('[data-action="pair"]')) {
@@ -42,6 +78,7 @@ export function outgoingPairing(ctx, root) {
   }
   group.stop ??= ctx.ipc.listen(ctx.ipc.EVENTS.pairing, finish);
   return {
+    syncWindow, setWindow,
     pending: () => !!group.request,
     ignores: attempt => group.request?.attempt != null && group.request.attempt !== attempt,
     refresh,
@@ -71,6 +108,8 @@ export function outgoingPairing(ctx, root) {
     stop() {
       group.roots.delete(root);
       if (group.roots.size) return;
+      clearTimeout(group.change?.timer);
+      group.change = null;
       group.stop();
       group.request = null;
       delete ctx.pairRequests;

@@ -368,8 +368,9 @@ export async function start(doc = globalThis.document) {
     if (typeof ev === "object" && ev?.code === "capture_berhenti") ctx.notify(msg, { panel: "onboarding" });
     else ctx.notify(msg);
   });
-  // Daftarkan pendengar sebelum app_state memancarkan pemberitahuan awal.
-  await stopNotice.ready;
+  // Register before app_state emits startup notices, but an optional notice
+  // listener must never leave the workspace waiting indefinitely.
+  await ipc.waitForRead(stopNotice.ready, 2000).catch(() => {});
   await connectState();
 
   return {

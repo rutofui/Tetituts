@@ -1,4 +1,4 @@
-import { element } from "./dom.js";
+import { element, preventRepeatedEnter } from "./dom.js";
 import { formatChord } from "./keyboard.js";
 import { localOs } from "./support.js";
 import { sessionView } from "./session.js";
@@ -109,6 +109,7 @@ export function mountNavigation(doc, show, ctx) {
     if (shortcutFailure) ctx.dismiss_notice(shortcutFailure.notice);
     shortcutFailure = null;
   }
+  action.addEventListener("keydown", preventRepeatedEnter);
   action.addEventListener("click", () => ctx.recover());
   check.addEventListener("click", () => ctx.recheck());
   function updateSession() {

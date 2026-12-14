@@ -1,6 +1,7 @@
 import { deviceLabel } from "../lib/device-label.js";
 import { displayIndex } from "../lib/displays.js";
-import { broadcastReceivers } from "../lib/session.js";
+import { broadcastReceivers, sessionView } from "../lib/session.js";
+import { preventRepeatedEnter } from "../lib/dom.js";
 
 const MODES = [
   ["keyboard", "Keyboard"],
@@ -55,7 +56,9 @@ export function mount(root, ctx) {
   // Older snapshots can contain only an ID. Keep the receiver visible but
   // never invent a monitor index when the engine didn't provide one.
   const members = () => (state?.focus?.members ?? []).map(m => typeof m === "string" ? { peer: m } : m);
-  const sessionReturn = () => state?.controlled_by?.peer || state?.pointer_on ? null : doc.querySelector("[data-session-return]");
+  // The shell may instead offer Take back control for incoming shared input.
+  const sessionReturn = () => active() && sessionView(state, ctx.os).kind === "broadcast"
+    ? doc.querySelector("[data-session-return]") : null;
   let wasActive = active();
   let waiting = null;
   let previousEnd = 0;
@@ -66,7 +69,7 @@ export function mount(root, ctx) {
   // Anggota yang bisa dikirim: dipilih DAN masih tersedia.
   const selectedTargets = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p))
     .map((p) => ({ peer: p.id, monitor: p.monitors.findIndex((m) => m.id === chosen.get(p.id)) }));
-  const canStart = (targets) => state?.me?.controller === true && !state.controlled_by?.peer && !busy && !waiting && !active()
+  const canStart = (targets) => state?.me?.controller === true && !state.session_blocked && !state.controlled_by?.peer && !busy && !waiting && !active()
     && targets.length > 0 && targets.length === chosen.size && targets.every((t) => t.monitor >= 0);
 
   // Teks yang sama berturut-turut diberi/dilepas NBSP di akhir supaya aria-live tetap diumumkan ulang.
@@ -278,7 +281,8 @@ export function mount(root, ctx) {
     const displays = displayIndex(state);
     const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.pending_pair, p.their_perms?.control, p.their_perms?.broadcast, p.monitors,
       p.monitors?.map(m => displays.number(p.id, m.id))]),
-      state?.me?.controller, state?.controlled_by?.peer, state?.pointer_on, active() ? state.focus : null, [...chosen], mode, busy, !!waiting, [...started], [...seen]]);
+      state?.me?.controller, state?.controlled_by?.peer, !!state?.session_blocked, !!sessionReturn(),
+      active() ? state.focus : null, [...chosen], mode, busy, !!waiting, [...started], [...seen]]);
     if (sig === lastSig) return;
     lastSig = sig;
 
@@ -330,6 +334,7 @@ export function mount(root, ctx) {
     const lostSel = peers().filter((p) => p.online && chosen.get(p.id) === null);
     const unavailable = peers().filter((p) => chosen.has(p.id) && unavailableReason(p));
     const why = active() || busy || waiting || state?.me?.controller !== true ? ""
+      : state.session_blocked ? "Wait for this computer to unlock before starting Broadcast."
       : state?.controlled_by?.peer ? "Take back control before starting Broadcast."
       : lostSel.length ? lostSel.map(lostMonitorText).join(" ")
       : unavailable.length ? `Deselect unavailable devices to continue. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
@@ -340,11 +345,13 @@ export function mount(root, ctx) {
     const whyEl = el("p", why, { class: "broadcast-hint", id: "bc-start-why", "data-role": "start-why" });
     whyEl.hidden = !why;
     if (why) go.setAttribute("aria-describedby", "bc-start-why");
+    go.addEventListener("keydown", preventRepeatedEnter);
     go.addEventListener("click", () => { if (sig === lastSig && !off(go)) start(); });
     const no = el("button", waiting ? "Cancel Broadcast" : "Stop Broadcast", { type: "button", "data-action": "stop", "data-fk": "stop" });
     no.hidden = !active() && !waiting;
     if (busy && !no.hidden) no.setAttribute("aria-busy", "true");
     if (no.hidden || busy) no.setAttribute("aria-disabled", "true");
+    no.addEventListener("keydown", preventRepeatedEnter);
     no.addEventListener("click", () => { if (sig === lastSig && !off(no)) stop(); });
     const actions = el("div", undefined, { class: "broadcast-actions" });
     actions.append(go);

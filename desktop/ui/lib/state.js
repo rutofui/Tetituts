@@ -1,7 +1,7 @@
 // AppState terakhir. Sumber: invoke("app_state") awal + event tetituts://state.
 // Tambahan aditif: start() (inisialisasi, mengembalikan Promise<AppState|null>),
 // reset() (untuk tes; berhenti mendengar dan melupakan state).
-import { invoke, listen, EVENTS } from "./ipc.js";
+import { invoke, listen, waitForRead, EVENTS } from "./ipc.js";
 
 let current = null;
 let subs = new Set();
@@ -35,9 +35,9 @@ export async function start(onFailure = () => {}) {
       eventSeen = true;
       set(s);
     }, true);
-    await stopListen.ready;
+    await waitForRead(stopListen.ready);
     if (gen !== generation) return current;
-    const snapshot = await invoke("app_state");
+    const snapshot = await waitForRead(invoke("app_state"));
     if (gen === generation && !eventSeen) {
       if (!snapshot) throw new Error("No snapshot available");
       set(snapshot);
@@ -52,7 +52,13 @@ export async function start(onFailure = () => {}) {
 // while the snapshot was in flight.
 export async function refresh() {
   const gen = generation, before = current;
-  const snapshot = await invoke("app_state");
+  let snapshot;
+  try {
+    snapshot = await waitForRead(invoke("app_state"));
+  } catch (error) {
+    if (gen !== generation || current !== before) return;
+    throw error;
+  }
   if (gen !== generation || current !== before) return;
   if (!snapshot) throw new Error("No snapshot available");
   set(snapshot);

@@ -954,6 +954,43 @@ test("manual: alamat komputer ini sendiri ditolak tanpa invoke", async () => {
   assert.equal(cmds(m, "pair_with").length, 1);
 });
 
+test("a missing connection result offers a retry and repeated clicks start only one check", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const m = await mountWith({ diagnose: () => ({}) });
+  t.after(() => m.panel.unmount());
+  const manual = sec(m, "manual");
+  manual.querySelector('[data-field="host"]').value = "office.local";
+  const check = manual.querySelector('[data-action="check"]');
+  check.click();
+  check.click();
+  await new Promise(setImmediate);
+  assert.equal(cmds(m, "diagnose").length, 1);
+  t.mock.timers.tick(30000);
+  assert.equal(role(m, "diag-pending"), null);
+  assert.match(txt(role(m, "verdict")), /not confirmed/);
+  role(m, "diagnosis").querySelector('[data-action="recheck"]').click();
+  assert.equal(cmds(m, "diagnose").length, 2);
+  for (const steps of [[], [{ name: "resolve", status: "ok" }], [{ name: "tcp", status: "skipped" }]]) {
+    m.ipc.emit(m.ipc.EVENTS.diagnosis, { endpoint: "office.local:24832", steps });
+    assert.doesNotMatch(txt(role(m, "verdict")), /reachable|can pair/);
+  }
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, { endpoint: "office.local:24832", steps: [{ name: "tls", status: "ok" }] });
+  t.mock.timers.tick(30000);
+  assert.match(txt(role(m, "verdict")), /reachable/);
+});
+
+test("a diagnosis event wins over a delayed command error", async t => {
+  let reject;
+  const m = await mountWith({ diagnose: () => new Promise((_, fail) => { reject = fail; }) });
+  t.after(() => m.panel.unmount());
+  await diagStart(m);
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis);
+  reject({ message: "Late error" });
+  await tick();
+  assert.equal(role(m, "verdict")?.getAttribute("data-state"), "failed");
+  assert.equal(role(m, "error").hidden, true);
+});
+
 test("diagnosis: vonis gagal dengan saran, vonis berhasil, baris dilewati tanpa detail ganda, periksa lagi", async () => {
   const m = await mountWith({ diagnose: () => ({}) });
   await diagStart(m);
@@ -1028,6 +1065,59 @@ test("terpasang tetapi luring: Connect memanggil peer_connect; Check connection 
   for (const p of s2.peers) p.online = true;
   m.panel.update(structuredClone(s2));
   assert.equal(sec(m, "paired").hidden, true);
+});
+
+test("Devices and Network share one pairing window request until the engine confirms it", async t => {
+  const env = await setupFake();
+  let failClose;
+  env.ipc.useFake({ ...env.fake, handlers: { ...env.fake.handlers, pairing_open() {},
+    pairing_close: () => new Promise((_, fail) => { failClose = fail; }) } });
+  const doc = createDocument(["devices", "connect"]);
+  const ctx = { ipc: env.ipc, state: env.state, os: "windows" };
+  const devices = (await import("../ui/panels/devices.js")).mount(doc.querySelector('[data-panel="devices"]'), ctx);
+  const network = connect.mount(doc.querySelector('[data-panel="connect"]'), ctx);
+  t.after(() => { devices.unmount(); network.unmount(); });
+  const update = open_until => {
+    const s = { ...env.raw.state, pairing: { open_until, attempts_left: 2 } };
+    devices.update(s);
+    network.update(s);
+  };
+  const buttons = action => doc.querySelectorAll(`[data-action="pairing-${action}"]`).filter(b => !b.hidden);
+  update(null);
+  buttons("open")[0].click();
+  await tick();
+  update(null);
+  assert.equal(buttons("open").length, 2);
+  assert.ok(buttons("open").every(b => b.getAttribute("aria-disabled") === "true"));
+  buttons("open")[1].click();
+  assert.equal(cmds(env, "pairing_open").length, 1);
+  update(Date.now() + 60000);
+  assert.ok(buttons("close").every(b => !b.hasAttribute("aria-disabled")));
+  for (const b of buttons("close")) b.click();
+  assert.equal(cmds(env, "pairing_close").length, 1);
+  update(null);
+  failClose(new Error("Old close failure"));
+  await tick();
+  assert.ok(buttons("open").every(b => !b.hasAttribute("aria-disabled")));
+  assert.equal(doc.querySelector('[role="status"]').textContent, "");
+});
+
+test("an unconfirmed pairing window can be retried without automatically opening it again", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const notices = [];
+  const m = await mountWith({ pairing_open() {} }, { notify: message => notices.push(message) });
+  t.after(() => m.panel.unmount());
+  m.panel.update({ ...m.raw.state, pairing: { open_until: null } });
+  const allow = sec(m, "me").querySelector('[data-action="pairing-open"]');
+  allow.click();
+  await new Promise(setImmediate);
+  assert.equal(allow.getAttribute("aria-disabled"), "true");
+  t.mock.timers.tick(5000);
+  assert.equal(cmds(m, "pairing_open").length, 1);
+  assert.match(notices[0], /not confirmed/);
+  assert.ok(!allow.hasAttribute("aria-disabled"));
+  allow.click();
+  assert.equal(cmds(m, "pairing_open").length, 2);
 });
 
 test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tambahan saat dipasang", async () => {

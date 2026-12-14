@@ -27,7 +27,8 @@ export function crossing(s, target) {
 
 // An explicit switch has different prerequisites than crossing a screen edge.
 export function showControl(state, peer, os) {
-  return !!peer?.online && !!state?.me?.id && !state.controlled_by?.peer && !state.pointer_on &&
+  return !!peer?.online && !!state?.me?.id && !state.session_blocked &&
+    !state.controlled_by?.peer && !state.shared_controllers?.length && !state.pointer_on &&
     !sharedPointerEnabled(state, os) && ["local", "remote"].includes(state.focus?.mode) &&
     !(state?.focus?.mode === "remote" && state.focus.peer === peer.id);
 }
@@ -69,7 +70,10 @@ function nextRequestId(s) {
 // a failure notice without a matching request ID must not release a request.
 export function controlRequests(ctx, render) {
   let pending, timer;
-  const key = s => JSON.stringify([s?.controlled_by?.peer, s?.pointer_on, s?.focus?.mode, s?.focus?.peer]);
+  // Taking back shared input can leave both focus and pointer unchanged.
+  // Keep the action pending until the last shared controller leaves.
+  const key = s => JSON.stringify([!!s?.session_blocked, !!s?.shared_controllers?.length,
+    s?.controlled_by?.peer, s?.pointer_on, s?.focus?.mode, s?.focus?.peer]);
   function clear() {
     clearTimeout(timer);
     pending = null;

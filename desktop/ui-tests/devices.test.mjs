@@ -446,7 +446,9 @@ test("fokus pulih setelah render ulang; hitung mundur tidak mengganti tombol", a
     old.closest = (sel) => (sel === "[data-peer]" ? q(m, `[data-peer="${P3}"]`) : null);
     m.root.ownerDocument.activeElement = old;
     focused.length = 0;
-    m.panel.update(base());
+    const renamed = base();
+    renamed.peers[0].name = "Office desktop";
+    m.panel.update(renamed);
     assert.ok(details().hasAttribute("open"), "izin tetap terbuka setelah pembaruan perangkat");
     assert.ok(!q(m, `[data-peer="${P2}"] details`).hasAttribute("open"));
     const fresh = q(m, `[data-peer="${P3}"] [data-option="auto_connect"]`);
@@ -538,6 +540,80 @@ test("M-3: dua perubahan izin beruntun tanpa update -> panggilan kedua memuat ke
   assert.equal(Object.keys(calls[1]).length, 6);
 });
 
+test("rapid edits wait for the previous save per device and keep the latest choices", async () => {
+  const m = await open();
+  const saves = [];
+  const save = () => new Promise((resolve, reject) => saves.push({ resolve, reject }));
+  await remount(m, base(), { peer_set_perms: save, peer_set_options: save });
+  const uncheck = (group, field) => {
+    const input = q(m, `[data-peer="${P3}"] [data-${group}="${field}"]`);
+    input.checked = false;
+    input.dispatch("change");
+  };
+  uncheck("perm", "control");
+  uncheck("perm", "broadcast");
+  uncheck("perm", "clip_read");
+  uncheck("option", "auto_connect");
+  uncheck("option", "swap_ctrl_cmd");
+  assert.equal(saves.length, 2, "the two independent groups can save concurrently");
+  saves[0].resolve();
+  saves[1].resolve();
+  await tick();
+  assert.equal(saves.length, 4);
+  assert.deepEqual(cmds(m, "peer_set_perms")[1].args.perms, {
+    ...base().peers[0].my_perms, control: false, broadcast: false, clip_read: false,
+  });
+  assert.equal(cmds(m, "peer_set_options")[1].args.auto_connect, false);
+  saves[3].resolve();
+  saves[2].reject({ message: "Save failed" });
+  await tick();
+  assert.equal(q(m, '[data-perm="control"]').checked, false, "the first save succeeded before the snapshot");
+  assert.equal(q(m, '[data-perm="broadcast"]').checked, true);
+  assert.equal(q(m, '[role="status"]').textContent, "Save failed");
+  m.panel.unmount();
+});
+
+test("an old snapshot matching a quick undo cannot hide a failed save", async () => {
+  const m = await open();
+  const saves = [];
+  await remount(m, base(), { peer_set_perms: () => new Promise((resolve, reject) => saves.push({ resolve, reject })) });
+  const control = () => q(m, '[data-perm="control"]');
+  control().checked = false;
+  control().dispatch("change");
+  control().checked = true;
+  control().dispatch("change");
+  m.panel.update(base());
+  saves[0].resolve();
+  await tick();
+  m.panel.update(base());
+  saves[1].reject({ message: "Could not undo" });
+  await tick();
+  assert.equal(control().checked, false);
+  assert.equal(q(m, '[role="status"]').textContent, "Could not undo");
+  m.panel.unmount();
+});
+
+test("forgetting a peer invalidates queued settings and any late replies, even if paired again", async () => {
+  const m = await open();
+  let finish;
+  await remount(m, base(), { peer_set_perms: () => new Promise(resolve => { finish = resolve; }) });
+  const old = q(m, '[data-perm="control"]');
+  old.checked = false;
+  old.dispatch("change");
+  const next = q(m, '[data-perm="broadcast"]');
+  next.checked = false;
+  next.dispatch("change");
+  m.panel.update({ ...base(), peers: [] });
+  m.panel.update(base());
+  finish();
+  await tick();
+  old.dispatch("change");
+  assert.equal(cmds(m, "peer_set_perms").length, 1);
+  assert.equal(q(m, '[data-perm="control"]').checked, true);
+  assert.equal(q(m, '[role="status"]').textContent, "");
+  m.panel.unmount();
+});
+
 test("M-3: perubahan izin gagal mengembalikan kotak centang ke nilai state", async () => {
   const m = await open();
   await remount(m, base(), { peer_set_perms: () => { throw { code: "x", message: "failed" }; } });
@@ -582,12 +658,15 @@ test("m-6: fokus pulih untuk jendela pemasangan, kandidat, kembali, lupakan", as
     mock.timers.enable({ apis: ["Date", "setInterval"], now: 1795949950000 });
     try {
       const m = await open();
+      let revision = 0;
       const check = (find, label) => {
         const old = find();
         assert.ok(old, `${label}: elemen ada`);
         m.root.ownerDocument.activeElement = old;
         focused.length = 0;
-        m.panel.update(base());
+        const changed = base();
+        changed.peers[0].name = `Office PC ${++revision}`;
+        m.panel.update(changed);
         const fresh = find();
         assert.ok(fresh !== old, `${label}: dibangun ulang`);
         assert.ok(focused.length === 1 && focused[0] === fresh, label);
@@ -613,6 +692,7 @@ test("m-6: fokus pulih untuk jendela pemasangan, kandidat, kembali, lupakan", as
       const old = q(m, '[data-action="pairing-open"]');
       m.root.ownerDocument.activeElement = old;
       focused.length = 0;
+      closed.pairing.closed_reason = "expired";
       m.panel.update(closed);
       assert.ok(focused.length === 1 && focused[0] === q(m, '[data-action="pairing-open"]'));
       m.panel.unmount();
@@ -1323,14 +1403,22 @@ test("pemulihan fokus melewati kontrol di rincian tertutup", async () => {
   }
 });
 
-test("snapshot yang hanya mengubah progres transfer tidak membangun ulang pemilih alamat", async () => {
+test("transfer and clipboard progress preserve the actual device controls during a click", async () => {
   const s = base();
+  s.pairing = { open_until: null };
   s.candidates = [{ name: "Laptop", source: "lan", addresses: ["10.0.0.5", "192.168.1.30"], paired_hint: false }];
   const m = await open(s);
   const sel = q(m, '[data-candidate="0"] [data-action="address"]');
+  const permission = q(m, '[data-perm="control"]');
+  const link = q(m, '[data-connection]');
+  const pairing = q(m, '[data-action="pairing-open"]');
   const s2 = structuredClone(s);
   s2.transfers = (s2.transfers ?? []).map((t) => ({ ...t, done: (t.done ?? 0) + 1 }));
+  s2.clipboard.status = "sending";
   m.panel.update(s2);
+  assert.ok(q(m, '[data-perm="control"]') === permission);
+  assert.ok(q(m, '[data-connection]') === link);
+  assert.ok(pairing && q(m, '[data-action="pairing-open"]') === pairing);
   assert.ok(q(m, '[data-candidate="0"] [data-action="address"]') === sel, "elemen pemilih (dan menunya) dipertahankan");
   const s3 = structuredClone(s2);
   s3.candidates[0].addresses.push("10.0.0.6");
@@ -1579,7 +1667,10 @@ test("Devices delegates control once, uses the unique label, and blocks competin
   assert.equal(control().textContent, "Control Office PC · ID 33333333");
   const old = control();
   old.click(); old.click();
-  m.panel.update(s);
+  const changed = structuredClone(s);
+  changed.peers[1].name = "Another computer";
+  m.panel.update(changed);
+  assert.equal(control().textContent, "Control Office PC");
   assert.equal(control().getAttribute("aria-disabled"), "true");
   control().click();
   assert.deepEqual(calls, [P3]);

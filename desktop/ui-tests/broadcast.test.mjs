@@ -705,6 +705,32 @@ test("a changed selection, pending pairing or incoming control cannot activate a
   assert.equal(calls(m, "broadcast_start").length, 0);
 });
 
+test("Broadcast pauses on lock and retains its own Stop when the shell offers Take back control", async () => {
+  const { m, raw } = await idle({ ok: true });
+  const action = m.doc.createElement("button");
+  action.setAttribute("data-session-return", "");
+  m.doc.querySelector("[data-sidebar]").append(action);
+  pick(m, A);
+  const start = btn(m.root, "start");
+  m.panel.update({ ...raw.state, session_blocked: true });
+  assert.ok(isOff(btn(m.root, "start")));
+  assert.match(byAttr(m.root, "data-role", "start-why")[0].textContent, /unlock/i);
+  start.click();
+  btn(m.root, "start").click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+  m.panel.update(raw.state);
+  assert.ok(!isOff(btn(m.root, "start")));
+  const live = setActive(structuredClone(raw.state), [A]);
+  m.panel.update(live);
+  assert.equal(btn(m.root, "stop"), undefined);
+  m.panel.update({ ...live, shared_controllers: [{ device: C }] });
+  const stop = btn(m.root, "stop");
+  assert.ok(stop && !stop.hidden);
+  stop.click();
+  assert.equal(calls(m, "broadcast_stop").length, 1);
+  m.panel.unmount();
+});
+
 test("an ID-only Broadcast snapshot can name its recipient without claiming a monitor", async () => {
   const { m, raw } = await idle();
   m.panel.update(setActive(raw.state, [A]));

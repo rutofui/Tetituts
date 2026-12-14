@@ -343,10 +343,17 @@ export async function runUiSelfTest(env) {
     const devices = doc.querySelector('[data-panel="devices"]');
     const permission = devices.querySelector(`[data-peer="${b.id}"]`).querySelector('[data-perm="files_send"]');
     if (!isFocused(permission) || !permission.closest("details").hasAttribute("open")) return { ok: false, detail: "Wrong file permission focused." };
+    const progress = structuredClone(s);
+    progress.transfers.find(t => t.state.type === "running").done++;
+    ipc.emit(ipc.EVENTS.state, progress);
+    await tick();
+    if (!isFocused(permission) || !devices.contains(permission)) {
+      return { ok: false, detail: "Transfer progress replaced the focused permission." };
+    }
     devices.querySelector('[data-action="add-device"]')?.click();
     devices.querySelector('[data-action="connect-address"]').click();
     const host = doc.querySelector('[data-field="host"]');
-    return { ok: isFocused(host) && host.closest("details").hasAttribute("open"), detail: "Checked device ID, file permission and manual address focus." };
+    return { ok: isFocused(host) && host.closest("details").hasAttribute("open"), detail: "Checked device ID, permission focus during transfers and manual address focus." };
   });
   await step("unmount", async () => { shell.stop(); });
   add("console-errors", errors.length === 0, errors.length ? errors.slice(0, 5).join(" | ") : "no console errors");

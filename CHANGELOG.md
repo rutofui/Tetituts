@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 
 ## [Unreleased]
 
+### Fixed
+- **Device control** now clears pending requests on screen lock and after the last shared controller leaves. Stop Broadcast stays available when the toolbar offers Take back control.
+- **Devices** keeps controls in place during transfer progress and saves rapid permission and connection option changes in order. A failed change restores the last saved selection.
+- **Pairing and startup** now handle delayed responses more reliably. Devices and Network share pending pairing window actions. A stalled startup or connection check offers a retry, and incomplete checks no longer report success.
+
 ## [0.1.33-alpha] — 2026-12-15
 
 ### Changed

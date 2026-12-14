@@ -743,6 +743,64 @@ test("state recovery after subscription and snapshot failures keeps one listener
   } finally { shell?.stop(); delete globalThis.__TAURI__; ipc.useReal(); state.reset(); }
 });
 
+test("a stalled startup read exposes Retry and a late response cannot replace the retry result", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ipc, raw, state } = await setupFake();
+  const { start } = await import(pathToFileURL(path.join(UI_DIR, "app.js")).href);
+  let finish;
+  const doc = createDocument([]);
+  const recovery = doc.createElement("div");
+  recovery.hidden = true;
+  recovery.setAttribute("data-state-recovery", "");
+  const retry = doc.createElement("button");
+  retry.setAttribute("data-retry-state", "");
+  doc.appendChild(recovery).appendChild(retry);
+  ipc.useFake({ handlers: { app_state: () => finish ? raw.state : new Promise(resolve => { finish = resolve; }) } });
+  const loading = start(doc);
+  await new Promise(setImmediate);
+  assert.equal(typeof finish, "function");
+  t.mock.timers.tick(10000);
+  await new Promise(setImmediate);
+  assert.equal(recovery.hidden, false);
+  assert.equal(retry.disabled, false);
+  const shell = await loading;
+  t.after(() => shell.stop());
+  await assert.rejects(shell.ctx.ipc.invoke("clipboard_send"), /Retry/);
+  retry.click();
+  await new Promise(setImmediate);
+  assert.ok(recovery.hidden);
+  finish({ ...raw.state, peers: [] });
+  await new Promise(setImmediate);
+  assert.equal(state.get().peers.length, raw.state.peers.length);
+});
+
+test("a stalled subscription can be retried without leaking the late listener", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { ipc, raw, state } = await setupFake();
+  ipc.useReal();
+  let finish, late, removed = 0, failures = 0;
+  globalThis.__TAURI__ = {
+    event: { listen(_name, fn) {
+      if (late) return Promise.resolve(() => {});
+      late = fn;
+      return new Promise(resolve => { finish = resolve; });
+    } },
+    core: { invoke: () => raw.state },
+  };
+  t.after(() => { state.reset(); delete globalThis.__TAURI__; });
+  const first = state.start(() => failures++);
+  t.mock.timers.tick(10000);
+  await new Promise(setImmediate);
+  assert.equal(failures, 1);
+  await first;
+  await state.start();
+  finish(() => removed++);
+  await new Promise(setImmediate);
+  late({ payload: { ...raw.state, peers: [] } });
+  assert.equal(removed, 1);
+  assert.equal(state.get().peers.length, raw.state.peers.length);
+});
+
 test("late bind notice stays quiet after the actual listener matches saved settings", async () => {
   const { env, shell, doc } = await boot(["devices", "settings"]);
   const notice = doc.querySelector("[data-notice]");

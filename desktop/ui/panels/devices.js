@@ -4,7 +4,7 @@ import { element, listenerScope, preventRepeatedEnter } from "../lib/dom.js";
 import { deviceCode, deviceLabel } from "../lib/device-label.js";
 import { controlReason, crossing, showControl } from "../lib/control.js";
 import { sessionReceiverLabel, sessionView, sharedPointerEnabled } from "../lib/session.js";
-import { PAIR_EXPIRED, PERMS, allPerms, outgoingPairing, pairingChoices, pairingDecision, pairingSummary } from "../lib/pairing.js";
+import { PAIR_EXPIRED, PERMS, allPerms, pairingRequests, pairingChoices, pairingDecision, pairingSummary } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
 import { localOs, supportFor } from "../lib/support.js";
 
@@ -54,7 +54,7 @@ export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const subscriptions = listenerScope();
   const discovery = lanDiscovery(ctx);
-  const outgoing = outgoingPairing(ctx, root);
+  const pairing = pairingRequests(ctx, root);
   const addresses = localAddressList(doc, ctx.notify, ctx.toast);
   let state = null;
   let dead = false;
@@ -66,17 +66,24 @@ export function mount(root, ctx) {
   let adding = false;
   let forgetAsk = null;
   const addressPicker = createAddressPicker(doc);
-  // Tampilkan perubahan lokal sampai engine mengirim nilai yang sama.
-  // ponytail: entri bertahan bila engine tak pernah memantulkan nilai persis; hapus juga saat sukses bila itu terjadi.
+  // Each command replaces a whole group. Keep the latest edit visible while
+  // serializing writes for the same peer and group, independently of other peers.
   const pendingPerms = new Map();
   const pendingOpts = new Map();
   const pendingLinks = new Map();
-  const settle = (map, id, now) => { if (map.has(id) && same(map.get(id), now)) map.delete(id); return map.get(id) ?? now; };
-  const drop = (map, id, v) => () => { if (map.get(id) === v) map.delete(id); };
+  function settle(map, id, now) {
+    const edit = map.get(id);
+    if (!edit) return;
+    // A rapid undo can match a snapshot from before the first save. Keep
+    // subsequent writes pending until their own command has completed.
+    if (edit.sending && edit.saved) edit.observed = now;
+    else if (same(edit.value, now) && (!edit.sending || same(edit.sending, now))) map.delete(id);
+  }
 
   const el = element.bind(null, doc);
   const btn = (action, text, onClick, extra = {}) => {
     const b = el("button", { type: "button", "data-action": action, ...extra }, text);
+    b.addEventListener("keydown", preventRepeatedEnter);
     b.addEventListener("click", onClick);
     return b;
   };
@@ -187,8 +194,41 @@ export function mount(root, ctx) {
       return false;
     }
   }
-  async function change(cmd, args, okText, onFail) {
-    if (!(await run(cmd, args, okText)) && !dead) { onFail?.(); render(); }
+  async function savePeer(map, id, value) {
+    const edit = map.get(id) ?? {};
+    edit.value = value;
+    map.set(id, edit);
+    if (edit.sending) return;
+    const permissions = map === pendingPerms;
+    while (map.get(id) === edit) {
+      const sent = edit.sending = edit.value;
+      edit.observed = null;
+      try {
+        if (permissions) await ctx.ipc.invoke("peer_set_perms", { peer: id, perms: sent });
+        else await ctx.ipc.invoke("peer_set_options", { peer: id, ...sent });
+        if (map.get(id) !== edit) return;
+        edit.saved = sent;
+      } catch (error) {
+        if (map.get(id) !== edit) return;
+        if (!same(sent, edit.value)) continue;
+        // A successful earlier save may not have reached AppState yet.
+        if (edit.saved) edit.value = edit.saved;
+        else map.delete(id);
+        edit.sending = null;
+        if (edit.observed) settle(map, id, edit.observed);
+        sayError(error?.message || "Something went wrong.");
+        render();
+        return;
+      }
+      if (!same(sent, edit.value)) continue;
+      edit.sending = null;
+      if (edit.observed) {
+        settle(map, id, edit.observed);
+        if (permissions && followup?.id === id) renderNext();
+      }
+      say(permissions ? "Permissions updated." : "Options updated.");
+      return;
+    }
   }
 
   // IPC acknowledges the command. Only a snapshot can say whether a link is up
@@ -208,8 +248,6 @@ export function mount(root, ctx) {
       peersEl.querySelector(`[data-peer="${p.id}"]`)?.querySelector("[data-connection]")?.removeAttribute("aria-disabled");
     }, { "data-connection": "", "aria-describedby": `dev-status-${p.id}` });
     if (pendingLinks.has(p.id)) button.setAttribute("aria-disabled", "true");
-    // A held Enter must not trigger the inverse action after a snapshot.
-    button.addEventListener("keydown", preventRepeatedEnter);
     return button;
   }
 
@@ -291,20 +329,20 @@ export function mount(root, ctx) {
       manage.append(btn("forget", "Forget device", () => { forgetAsk = p.id; render(); }));
     }
 
-    const mine = settle(pendingPerms, p.id, allPerms(p.my_perms));
+    const mine = pendingPerms.get(p.id)?.value ?? allPerms(p.my_perms);
     const fs = el("fieldset", { class: "dev-perms" });
     fs.append(el("legend", {}, `Permissions for ${name}`));
     fs.append(el("p", { class: "dev-hint" }, "Changes take effect immediately."));
     for (const [k, label, group] of PERMS) {
       if (group) fs.append(el("h4", {}, group));
       fs.append(check(label(name), mine[k], () => {
+        if (!attached(fs)) return;
         const perms = Object.fromEntries(PERMS.map(([pk]) => [pk, !!fs.querySelector(`[data-perm="${pk}"]`)?.checked]));
-        pendingPerms.set(p.id, perms);
+        void savePeer(pendingPerms, p.id, perms);
         if (followup?.id === p.id) {
           followup.previousPerms = null;
           renderNext();
         }
-        change("peer_set_perms", { peer: p.id, perms }, "Permissions updated.", drop(pendingPerms, p.id, perms));
       }, { "data-perm": k }));
     }
     details.append(fs);
@@ -313,13 +351,13 @@ export function mount(root, ctx) {
     details.append(el("p", { "data-field": "their_perms" },
       `What ${name} allows this computer to do: ${on.length ? on.map((k) => THEIR[k](name)).join(", ") : "none"}.`));
 
-    const o = settle(pendingOpts, p.id, allOpts(p.options));
+    const o = pendingOpts.get(p.id)?.value ?? allOpts(p.options);
     const os = el("div", { class: "dev-options" });
     const sendOpt = () => {
+      if (!attached(os)) return;
       const on = (k) => !!os.querySelector(`[data-option="${k}"]`)?.checked;
       const v = { auto_connect: on("auto_connect"), swap_ctrl_cmd: on("swap_ctrl_cmd") };
-      pendingOpts.set(p.id, v);
-      change("peer_set_options", { peer: p.id, ...v }, "Options updated.", drop(pendingOpts, p.id, v));
+      void savePeer(pendingOpts, p.id, v);
     };
     os.append(check("Connect automatically", o.auto_connect, sendOpt, { "data-option": "auto_connect", class: "ui-switch", role: "switch" }));
     os.append(check("Swap Ctrl and Cmd", o.swap_ctrl_cmd, sendOpt, { "data-option": "swap_ctrl_cmd", class: "ui-switch", role: "switch" }));
@@ -386,8 +424,8 @@ export function mount(root, ctx) {
     else if (list.length) endpoint = toEndpoint(addrOf());
     const b = btn("pair", c.paired_hint ? "Pair again" : "Pair", () => {
       const ep = c.source === "ble" ? endpoint : list.length ? toEndpoint(addrOf()) : null;
-      if (!ep || !attached(b) || outgoing.pending()) return;
-      outgoing.start(ep, () => say(`Pairing with ${c.name || "this device"}…`))
+      if (!ep || !attached(b) || pairing.pending()) return;
+      pairing.start(ep, () => say(`Pairing with ${c.name || "this device"}…`))
         .catch(e => sayError(e?.message || "Could not start pairing."));
     });
     if (!endpoint) { b.disabled = true; b.setAttribute("disabled", ""); }
@@ -423,6 +461,12 @@ export function mount(root, ctx) {
   }
   function renderWindow() {
     const pv = state?.pairing;
+    const change = open => event => {
+      const button = event.currentTarget ?? event.target;
+      if (dead || !attached(button) || button.hasAttribute("aria-disabled") || winOpen() === open) return;
+      say("");
+      pairing.setWindow(open).catch(e => sayError(e?.message || "Could not change the pairing window."));
+    };
     const info = el("div");
     info.append(el("h3", { id: "dev-h-win", class: "group-title", "data-icon": "computer" }, "Incoming pairing"));
     const kids = [info];
@@ -430,7 +474,7 @@ export function mount(root, ctx) {
       info.append(el("p", { "data-field": "countdown" }, countdownText()));
       info.append(el("p", {}, `On the other computer, select Pair next to ${state?.me?.name || "this computer’s name"}.`));
       info.append(el("p", { "data-field": "attempts" }, `Attempts remaining: ${pv.attempts_left}`));
-      kids.push(btn("pairing-close", "Close pairing", () => run("pairing_close", undefined)));
+      kids.push(btn("pairing-close", "Close pairing", change(false)));
     } else {
       const listening = state?.me?.listening !== false;
       info.append(listening
@@ -438,7 +482,7 @@ export function mount(root, ctx) {
         : el("p", { id: "dev-listen-off", "data-field": "listening-off" }, "Incoming connections are off. Turn on “Accept incoming connections” in Settings to pair from another computer."));
       if (pv?.closed_reason) info.append(el("p", { "data-field": "closed_reason" }, CLOSED[pv.closed_reason] ?? pv.closed_reason));
       if (!listening) kids.push(btn("settings", "Open Settings", () => ctx.show("settings")));
-      kids.push(btn("pairing-open", "Allow pairing on this computer", () => run("pairing_open", undefined, "Accepting pairing requests."),
+      kids.push(btn("pairing-open", "Allow pairing on this computer", change(true),
         listening ? {} : { disabled: "", "aria-describedby": "dev-listen-off", "data-tooltip": "Turn on “Accept incoming connections” in Settings" }));
     }
     addresses.update(state?.me);
@@ -449,6 +493,7 @@ export function mount(root, ctx) {
     localId.hidden = !id;
     if (localId.textContent !== id) localId.textContent = id ?? "";
     winControls.replaceChildren(...kids);
+    pairing.syncWindow(winOpen());
     if (winOpen() && !timer) timer = setInterval(tick, 1000);
     else if (!winOpen() && timer) stopTimer();
   }
@@ -658,11 +703,12 @@ export function mount(root, ctx) {
       }
       renderDialog();
     } else if (ev.type === "pairing_result") {
-      if (!dlg && !pendingAnswer && outgoing.ignores(ev.attempt)) return;
+      if (!dlg && !pendingAnswer && pairing.ignores(ev.attempt)) return;
       if ((dlg && dlg.attempt !== ev.attempt) || (pendingAnswer && pendingAnswer.attempt !== ev.attempt)) return;
       const approved = pendingAnswer?.accept && pendingAnswer.attempt === ev.attempt;
       if (approved && ev.ok && ev.peer) {
         pendingPerms.delete(ev.peer);
+        pendingOpts.delete(ev.peer);
         // A re-pair may still have the previous session's permissions in state.
         const current = state?.peers?.find(p => p.id === ev.peer)?.my_perms;
         const previous = current && allPerms(current);
@@ -858,6 +904,11 @@ export function mount(root, ctx) {
     hint.hidden = state?.me?.controller !== false;
     hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
     const peers = state?.peers ?? [];
+    const paired = new Set(peers.map(p => p.id));
+    for (const map of [pendingPerms, pendingOpts]) {
+      for (const id of map.keys()) if (!paired.has(id)) map.delete(id);
+    }
+    if (!paired.has(forgetAsk)) forgetAsk = null;
     const session = sessionView(state, ctx.os);
     const enabled = sharedPointerEnabled(state, ctx.os);
     const eligible = enabled && peers.some(p => p.online && !p.pending_pair && p.caps?.includes("shared_pointer") && p.my_perms?.control && p.their_perms?.control);
@@ -916,7 +967,7 @@ export function mount(root, ctx) {
         candEl.append(actions);
       }
     }
-    outgoing.refresh();
+    pairing.refresh();
     candEl.hidden = !state;
     winEl.hidden = !state;
     renderWindow();
@@ -927,8 +978,26 @@ export function mount(root, ctx) {
 
   subscriptions.add(ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing));
   subscriptions.on(discovery, "change", render);
-  state = ctx.state?.get?.() ?? null;
-  render();
+  let lastView;
+  function update(s) {
+    if (dead) return;
+    state = s ?? null;
+    // Reconcile only with engine snapshots, never a local redraw of old data.
+    for (const p of s?.peers ?? []) {
+      if (pendingPerms.has(p.id)) settle(pendingPerms, p.id, allPerms(p.my_perms));
+      if (pendingOpts.has(p.id)) settle(pendingOpts, p.id, allOpts(p.options));
+    }
+    // A transfer can deliver ten snapshots per second. Keep the actual buttons,
+    // checkboxes and disclosures under the pointer while their data is unchanged.
+    const view = JSON.stringify([ctx.os, s?.me, s?.peers, s?.roster, s?.candidates, s?.pairing, winOpen(),
+      s?.focus, s?.controlled_by, s?.shared_controllers, s?.pointer_on, s?.session_blocked,
+      s?.settings?.chord, s?.settings?.shared_pointer, s?.os_permissions, s?.layout, s?.support,
+      !!(followup && pendingPerms.has(followup.id))]);
+    if (view === lastView) return updateControl();
+    lastView = view;
+    render();
+  }
+  update(ctx.state?.get?.());
 
   return {
     updateControl,
@@ -936,12 +1005,12 @@ export function mount(root, ctx) {
     showDevice: id => showDevice(id),
     showFilePermission: id => showDevice(id, "files_send"),
     showClipboardPermission: (id, direction) => showDevice(id, direction === "write" ? "clip_write" : "clip_read"),
-    update(s) { if (dead) return; state = s ?? null; render(); },
+    update,
     unmount() {
       if (dead) return;
       dead = true;
       subscriptions.clear();
-      outgoing.stop();
+      pairing.stop();
       stopTimer();
       closeDialog();
       pendingPerms.clear();

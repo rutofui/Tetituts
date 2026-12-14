@@ -1,4 +1,4 @@
-import { element } from "../lib/dom.js";
+import { element, preventRepeatedEnter } from "../lib/dom.js";
 import { controlReason, crossing, hasDisplay, needsInputPermission, showControl } from "../lib/control.js";
 import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
@@ -90,6 +90,7 @@ export function mount(root, ctx) {
   const clip = button("toggle-clipboard", "", () => {
     if (!clip.disabled && !ctx.clipboardPending?.()) ctx.toggleClipboard();
   });
+  clip.addEventListener("keydown", preventRepeatedEnter);
   clipControl.append(clipState, clip);
   function refreshClipboard() {
     const waiting = ctx.clipboardPending?.();
