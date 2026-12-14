@@ -126,25 +126,64 @@ impl HookHost for HostView<'_> {
 
 impl Engine {
     /// Check the selected route on the same actor turn as the sharing hook.
-    pub(super) fn check_file_route(
-        &self,
-        peer: &DeviceId,
-        relayed: bool,
-    ) -> Result<(), EngineError> {
-        let direct = self.core.exposed(peer).is_some();
-        let can_relay = || {
-            self.core
-                .roster
-                .iter()
-                .any(|r| r.id == *peer && r.files_receive)
-        };
-        if direct == relayed || (relayed && !can_relay()) {
-            return Err(engine_err(
+    pub(super) fn send_on_route(
+        &mut self,
+        peer: DeviceId,
+        paths: Vec<std::path::PathBuf>,
+        relayed: Option<bool>,
+        reviewed: Option<api::RelayRoute>,
+    ) -> Result<Reply, EngineError> {
+        let changed = || {
+            engine_err(
                 api::codes::NOT_AVAILABLE,
                 "The delivery route changed. Review the destination and try again.",
-            ));
+            )
+        };
+        let direct = self.core.exposed(&peer).is_some();
+        if relayed == Some(direct) {
+            return Err(changed());
         }
-        Ok(())
+        if paths.is_empty() {
+            return Err(invalid("There are no files to send."));
+        }
+        let cmd = if direct {
+            Cmd::SendFiles { peer, paths }
+        } else {
+            let route = self
+                .core
+                .roster
+                .iter()
+                .find(|r| r.id == peer && r.files_receive)
+                .and_then(|r| r.via.as_ref());
+            if relayed.is_none() && route.is_none() {
+                self.require_live(&peer)?;
+            }
+            let via = route
+                .filter(|r| {
+                    !self.core.settings.controller
+                        && reviewed.as_ref().is_none_or(|v| v == *r)
+                        && self
+                            .core
+                            .exposed(&r.controller)
+                            .is_some_and(|l| l.gen.to_string() == r.session)
+                        && self
+                            .core
+                            .trust
+                            .get(&r.controller)
+                            .is_some_and(|t| t.perms.control && t.perms.files_send)
+                })
+                .ok_or_else(changed)?
+                .clone();
+            Cmd::SendFilesVia { peer, paths, via }
+        };
+        self.forward_to_hooks(&cmd)
+            .map(|offer| Reply::Offer { offer })
+            .ok_or_else(|| {
+                engine_err(
+                    api::codes::NOT_AVAILABLE,
+                    "File transfer is unavailable or was declined.",
+                )
+            })
     }
 
     pub(super) fn cmd_sharing(&mut self, cmd: Cmd) -> Result<Reply, EngineError> {
@@ -157,31 +196,13 @@ impl Engine {
                 s.clipboard_paused = *on;
                 self.apply_settings(s)?;
             }
-            Cmd::SendFiles { peer, paths } => {
-                if paths.is_empty() {
-                    return Err(invalid("There are no files to send."));
-                }
-                // T4: peer yang hanya ada di roster hub = zona drop B -> C lewat hub.
-                if !self.core.roster.iter().any(|r| r.id == *peer) {
-                    self.require_live(peer)?;
-                }
-            }
             Cmd::AnswerTransfer { .. }
             | Cmd::ResolveTransfer { .. }
             | Cmd::CancelTransfer { .. } => {}
             _ => return Err(invalid("This is not a sharing command.")),
         }
-        let offer = self.forward_to_hooks(&cmd);
-        match cmd {
-            Cmd::SendFiles { .. } => match offer {
-                Some(offer) => Ok(Reply::Offer { offer }),
-                None => Err(engine_err(
-                    api::codes::NOT_AVAILABLE,
-                    "File transfer is unavailable or was declined.",
-                )),
-            },
-            _ => Ok(Reply::Done),
-        }
+        self.forward_to_hooks(&cmd);
+        Ok(Reply::Done)
     }
 
     /// Panggil `SharingHooks::on_command(&cmd)` dengan `HostView` baru. Mengembalikan

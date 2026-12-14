@@ -31,7 +31,9 @@ impl TransferMgr {
             ));
             return out;
         };
-        if !send_allowed(&env.perms, purpose) {
+        if !send_allowed(&env.perms, purpose)
+            || (destination != peer && (!env.peer_is_controller || !env.perms.control))
+        {
             out.push(notice(
                 "files_no_permission",
                 "You do not have permission to send files to this device.",

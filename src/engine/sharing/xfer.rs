@@ -716,6 +716,23 @@ impl XferPart {
                 self.send_files(cx, *peer, paths.clone());
                 return;
             }
+            EngineCommand::SendFilesVia { peer, paths, via } => {
+                if self.is_controller(via.controller)
+                    && cx
+                        .binding(via.controller)
+                        .is_some_and(|b| b.generation().to_string() == via.session)
+                {
+                    self.send_via(
+                        cx,
+                        via.controller,
+                        fresh_offer(),
+                        *peer,
+                        paths.clone(),
+                        Purpose::Drop,
+                    );
+                }
+                return;
+            }
             EngineCommand::Forget { peer } => {
                 self.forget(cx, *peer);
                 return;
@@ -757,22 +774,14 @@ impl XferPart {
         self.run(cx, eff);
     }
 
-    /// Kirim berkas ke `peer`. Peer langsung = kiriman langsung; peer yang bukan
-    /// peer langsung (zona drop B -> C) dikirim lewat pengendali sebagai
-    /// `destination`.
+    /// Direct delivery only. Relays require an explicit session binding.
     fn send_files(
         &mut self,
         cx: &mut HookCtx<'_>,
         peer: DeviceId,
         paths: Vec<PathBuf>,
     ) -> Option<OfferId> {
-        let direct = cx.peers().contains(&peer);
-        let hop = if direct {
-            Some(peer)
-        } else {
-            cx.peers().into_iter().find(|p| self.is_controller(*p))
-        };
-        let Some(hop) = hop.filter(|_| peer != self.me.id) else {
+        if peer == self.me.id || !cx.peers().contains(&peer) {
             cx.emit(EngineEvent::Notice {
                 code: "files_peer_offline",
                 message: "The destination device is not connected.".into(),
@@ -780,7 +789,7 @@ impl XferPart {
             return None;
         };
         let offer = fresh_offer();
-        self.send_via(cx, hop, offer, peer, paths, Purpose::Drop)
+        self.send_via(cx, peer, offer, peer, paths, Purpose::Drop)
             .then_some(offer)
     }
 

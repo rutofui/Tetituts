@@ -75,3 +75,17 @@ test("normalization preserves exact folder paths and ignores disabled experiment
   });
   assert.equal(draft.effective().experimental.ble, false);
 });
+
+test("reverting a second control during Save clears its original value", () => {
+  const { draft, edit } = editor();
+  edit("name", "Upstairs");
+  const save = draft.prepare();
+  edit("port", "24833", true);
+  edit("port", "24832", true);
+  const confirmed = { ...settings, name: "Upstairs" };
+  save.accept({settings: confirmed, settings_rev: 6});
+  assert.equal(draft.touched("port"), false);
+  draft.observe({ ...confirmed, port: 26000 }, 7);
+  edit("port", "26001");
+  assert.deepEqual(draft.prepare().patch.port, {before: 26000, after: 26001});
+});

@@ -4,6 +4,12 @@
 
 Use the session action at the top of the window or in the Tetituts menu bar or tray. On a computer being controlled, choose **Take back control**. When controlling another computer, choose **Return to this computer**. For a shared pointer, choose **Bring pointer here**. To end simultaneous input, choose **Stop Broadcast**. If a shortcut conflicts with another app, use the tray and change the shortcut under **Settings → General → Mouse and keyboard**.
 
+If Tetituts resets a shortcut after you change computers or desktop sessions, use **Ctrl + Alt + Shift + Esc** (**Ctrl + Option + Shift + Esc** on Mac). Choose another supported combination in **Settings → General → Mouse and keyboard**. The list depends on the active desktop session.
+
+## Launch at sign-in
+
+Open Tetituts without the `--profile` argument to manage **Launch Tetituts at sign-in**. The operating system launches the default profile. Opening another profile leaves this setting alone.
+
 ## Connect two computers
 
 | Symptom | What to do |
@@ -25,6 +31,8 @@ Use **Settings → General → Experimental features**. A switch under **Unavail
 - **File dragging.** The sender needs permission to send and the destination needs permission to receive. Dropping onto a computer opens a review. If that route becomes unavailable, select the recipient again. On the receiving computer, enable **Drag files between devices** and use **Drag to copy** beside a saved entry. A skipped, incomplete, moved or deleted item cannot be dragged. To cancel, release over an area that does not accept drops. Escape also works on some desktops. Sway 1.9 can intercept it during a drag. Use the receiving folder if the file manager declines the drag. A single held drag between two file managers is still pending.
 
 ## Recover a file transfer
+
+- **The destination needs to be selected again.** The connection may have changed between direct and relayed delivery, the controller may have reconnected, or the receiving folder may have changed. Check the controller name and the destination folder in **Sharing**, select the device again and confirm. If the receiver runs an older build, reconnect to refresh its folder label.
 
 - **The incoming file banner disappeared.** Open Tetituts from the tray or menu bar and select **Sharing**. While the offer is pending, check the sender and file name, then choose **Accept** or **Decline**. If the offer expired, ask the sender to send it again.
 - **Disconnected during a direct transfer.** Keep both Tetituts processes open and restore the connection. A suspended transfer can resume during its retention period, which defaults to 120 seconds. Cancel ends the offer. Once the engine marks it failed after expiry, send a new offer. Restarting the app ends the in-memory session.

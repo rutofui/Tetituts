@@ -6,7 +6,7 @@ use super::*;
 /// bawaan aman K-7 dengan nama/port/folder/peran/chord dari `EngineConfig`.
 /// Bidang identitas yang kosong di berkas diisi dari `EngineConfig`.
 pub(crate) fn effective_settings(persisted: Option<Settings>, cfg: &EngineConfig) -> Settings {
-    match persisted {
+    let mut settings = match persisted {
         None => {
             let mut s =
                 Settings::secure_defaults(cfg.name.clone(), cfg.port, cfg.receive_dir.clone());
@@ -31,7 +31,17 @@ pub(crate) fn effective_settings(persisted: Option<Settings>, cfg: &EngineConfig
             s.version = api::SETTINGS_VERSION;
             s
         }
+    };
+    if let Some(desktop) = cfg.desktop {
+        if !desktop.session.supports_return_chord(&settings.chord) {
+            settings.chord = crate::ports::Chord::default();
+        }
+        // There is one OS login entry. Only the default desktop profile owns it.
+        if !cfg.profile.is_empty() {
+            settings.autostart = false;
+        }
     }
+    settings
 }
 
 /// Mode pointer bersama berlaku di host ini. Linux tidak pernah mengiklankan
@@ -147,6 +157,18 @@ impl Engine {
     /// tidak ada perubahan. Galat pengikatan pendengar dikembalikan SETELAH pengaturan tersimpan.
     pub(super) fn apply_settings(&mut self, new: Settings) -> Result<(), EngineError> {
         validate_settings(&new)?;
+        if let Some(desktop) = self.core.cfg.desktop {
+            if !desktop.session.supports_return_chord(&new.chord) {
+                return Err(invalid(
+                    "Choose a return shortcut supported by this desktop session.",
+                ));
+            }
+            if new.autostart && !self.core.cfg.profile.is_empty() {
+                return Err(invalid(
+                    "Manage launch at sign-in from the default profile.",
+                ));
+            }
+        }
         let mut new = new;
         new.version = api::SETTINGS_VERSION;
         if new == self.core.settings {
@@ -207,7 +229,7 @@ impl Engine {
             }
         }
         if old.controller && !new.controller {
-            self.maybe_clear_target_roster();
+            self.refresh_target_roster();
         }
         // Roster tujuan memuat nama hub dan label folder terima hub (`sync_rosters`); ia
         // hanya mengirim bila daftar berubah, jadi menandai kotor tiap perubahan itu murah.

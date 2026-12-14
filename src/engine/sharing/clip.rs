@@ -205,6 +205,15 @@ impl ClipPart {
         self.run(cx, outs)
     }
 
+    pub(super) fn rename_peer(&mut self, peer: DeviceId, name: &str) {
+        if let Some(record) = self.peers.get_mut(&peer) {
+            name.clone_into(&mut record.name);
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.rename_peer(peer, name);
+        }
+    }
+
     fn peer_name(&self, p: DeviceId) -> PeerName {
         PeerName {
             device: p,

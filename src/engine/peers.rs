@@ -173,7 +173,7 @@ impl Engine {
         self.core.swap_default.remove(&peer);
         self.core.peers.remove(&peer);
         self.core.outgoing.remove(&peer);
-        self.maybe_clear_target_roster();
+        self.refresh_target_roster();
         self.core.peers_dirty = true;
         self.push_layout();
         self.dirty();
@@ -205,8 +205,13 @@ impl Engine {
                 peer,
                 why: EndReason::Revoked,
             });
-            self.maybe_clear_target_roster();
         }
+        if !perms.control {
+            if let Some(live) = self.entry_mut(peer).live.as_mut() {
+                live.advertised_routes.clear();
+            }
+        }
+        self.refresh_target_roster();
         if let Some(live) = self.core.live(&peer) {
             // Hello sudah dibuat ketika sesi dimulai. Bila izin baru tidak bisa
             // dikirim berurutan sesudahnya, sesi baru akan membawa izin terkini.

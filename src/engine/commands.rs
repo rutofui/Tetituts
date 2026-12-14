@@ -108,14 +108,14 @@ impl Engine {
                 peer,
                 paths,
                 relayed,
-            } => {
-                self.check_file_route(&peer, relayed)?;
-                self.cmd_sharing(Cmd::SendFiles { peer, paths })
+            } => self.send_on_route(peer, paths, Some(relayed), None),
+            Cmd::SendFilesVia { peer, paths, via } => {
+                self.send_on_route(peer, paths, Some(true), Some(via))
             }
+            Cmd::SendFiles { peer, paths } => self.send_on_route(peer, paths, None, None),
             // Subsistem berbagi: hanya validasi dasar di engine, selebihnya kait.
             sharing @ (Cmd::ClipboardSend { .. }
             | Cmd::ClipboardPause(_)
-            | Cmd::SendFiles { .. }
             | Cmd::AnswerTransfer { .. }
             | Cmd::ResolveTransfer { .. }
             | Cmd::CancelTransfer { .. }) => self.cmd_sharing(sharing),

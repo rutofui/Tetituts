@@ -582,6 +582,16 @@ pub fn start<R: tauri::Runtime>(
         on_state,
     })
     .map_err(|e| format!("Could not start the engine: {e}"))?;
+    if saved_settings.as_ref().is_some_and(|s| {
+        !desktop_backend(Some(s))
+            .session
+            .supports_return_chord(&s.chord)
+    }) {
+        rt.startup_notices.lock().unwrap_or_else(|e| e.into_inner()).push((
+            "shortcut_reset",
+            "Your saved return shortcut is unavailable in this session. Using Ctrl + Alt/Option + Shift + Escape. Choose a replacement in Settings.".into(),
+        ));
+    }
     if let Some(message) = receive_notice {
         rt.startup_notices
             .lock()

@@ -415,6 +415,12 @@ mod tests {
                     Err(e) => panic!("loopback manifest server: {e}"),
                 }
             };
+            // On Windows accept can inherit the nonblocking listener mode.
+            // Wait for the client headers even if the first packet comes later.
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             stream
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();

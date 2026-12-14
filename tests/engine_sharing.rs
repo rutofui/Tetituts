@@ -560,7 +560,8 @@ fn explicit_clipboard_send_uses_copy_made_before_next_poll() {
     r.a.clipboard.external_set_text("salinan lama");
     r.a.advance(Duration::from_millis(250));
     assert!(poll_until(WAIT, || r.a.clipboard.peek_count() > before));
-    r.a.call_ok(Cmd::ClipboardSend { peer: r.b.id });
+    // The first poll already sends to B. Sending that copy explicitly too
+    // would leave a second old write racing the assertion below.
     wait_clip(&r.b, text("salinan lama"));
 
     // Jam hub tidak maju, sehingga pemantau belum melihat salinan baru.
@@ -2234,4 +2235,175 @@ fn busy_listener_commits_sharing_policy_and_retries_the_saved_port() {
     assert_eq!(state.settings_rev, settings_rev);
     r.b.call_ok(Cmd::SetListening(true));
     assert_eq!(r.b.state().settings_rev, settings_rev);
+}
+
+#[test]
+fn relay_reacts_to_control_and_both_file_permissions_without_reconnecting() {
+    let r = Rig::new();
+    let available = |want| {
+        r.b.expect_state("relay permissions reflected", |s| {
+            s.roster
+                .iter()
+                .any(|p| p.id == r.c.id && p.files_receive == want)
+        });
+    };
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: Perms {
+            control: false,
+            ..all_perms()
+        },
+    });
+    r.b.expect_state("revoked roster", |s| s.roster.is_empty());
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: all_perms(),
+    });
+    available(true);
+    for (peer, perms) in [
+        (
+            r.c.id,
+            Perms {
+                files_send: false,
+                ..all_perms()
+            },
+        ),
+        (
+            r.b.id,
+            Perms {
+                files_receive: false,
+                ..all_perms()
+            },
+        ),
+    ] {
+        r.a.call_ok(Cmd::SetPerms { peer, perms });
+        available(false);
+        assert!(r
+            .b
+            .call(Cmd::SendFilesOnRoute {
+                peer: r.c.id,
+                paths: vec!["file".into()],
+                relayed: true
+            })
+            .is_err());
+        r.a.call_ok(Cmd::SetPerms {
+            peer,
+            perms: all_perms(),
+        });
+        available(true);
+    }
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: Perms {
+            files_send: false,
+            ..all_perms()
+        },
+    });
+    available(false);
+    r.b.call_ok(Cmd::SetPerms {
+        peer: r.a.id,
+        perms: all_perms(),
+    });
+    available(true);
+}
+
+#[test]
+fn folder_and_name_change_reach_live_peer_and_relay_before_next_send() {
+    let r = Rig::new();
+    let dir = r.scratch.path().join("NewDestination");
+    fs::create_dir(&dir).unwrap();
+    update_settings(&r.c, |s| {
+        s.receive_dir = dir.clone();
+        s.name = "Renamed".into()
+    });
+    r.a.expect_state("live metadata", |s| {
+        s.peers.iter().any(|p| {
+            p.id == r.c.id && p.online && p.receive_label == "NewDestination" && p.name == "Renamed"
+        })
+    });
+    r.b.expect_state("relay metadata", |s| {
+        s.roster
+            .iter()
+            .any(|p| p.id == r.c.id && p.receive_label == "NewDestination" && p.name == "Renamed")
+    });
+    let file = write_file(r.scratch.path(), "review.txt", 80, 9);
+    let offer = send(&r.a, r.c.id, std::slice::from_ref(&file));
+    let incoming = wait_incoming(&r.c, &[], "updated destination", |_| true);
+    answer(&r.c, incoming.offer, true);
+    wait_done(&r.c, incoming.offer);
+    wait_done(&r.a, offer);
+    assert_same_file(&file, &dir.join("review.txt"));
+}
+
+#[test]
+fn relay_uses_only_the_advertising_controller_session() {
+    let scratch = TempDir::new("two-hubs");
+    let first = TestPeer::start(PeerOpts::new("one").sharing());
+    let second = TestPeer::start(PeerOpts::new("two").sharing());
+    let (small, large) = if first.id < second.id {
+        (&first, &second)
+    } else {
+        (&second, &first)
+    };
+    let b = TestPeer::start(PeerOpts::new("sender").sharing());
+    let c = TestPeer::start(PeerOpts::new("receiver").sharing());
+    for (host, guest) in [(&b, small), (&b, large), (&c, large)] {
+        pair_with(
+            host,
+            guest,
+            PairOpts {
+                via: None,
+                host_perms: all_perms(),
+                guest_perms: all_perms(),
+                make_controller: true,
+            },
+        );
+        wait_session(host, guest);
+        if guest.id == small.id {
+            b.expect_state("first roster", |s| {
+                s.roster.iter().any(|r| r.id == small.id)
+            });
+        }
+    }
+    b.expect_state("second roster", |s| {
+        s.roster.iter().any(|r| r.id == c.id && r.files_receive)
+    });
+    let path = write_file(scratch.path(), "via-second.txt", 80, 5);
+    let route = b
+        .state()
+        .roster
+        .into_iter()
+        .find(|r| r.id == c.id)
+        .unwrap()
+        .via
+        .unwrap();
+    assert_eq!(route.controller, large.id);
+    let request = |via| Cmd::SendFilesVia {
+        peer: c.id,
+        paths: vec![path.clone()],
+        via,
+    };
+    let mut stale = route.clone();
+    stale.session.push('0');
+    assert!(b.call(request(stale)).is_err());
+    let mut wrong = route.clone();
+    wrong.controller = small.id;
+    assert!(b.call(request(wrong)).is_err());
+    let Reply::Offer { offer } = b.call_ok(request(route.clone())) else {
+        panic!("missing relay offer")
+    };
+    assert_eq!(
+        wait_transfer(&b, offer, "first hop", |_| true).peer,
+        large.id
+    );
+    let incoming = wait_incoming(&c, &[], "only the selected route", |_| true);
+    answer(&c, incoming.offer, true);
+    wait_done(&b, offer);
+    assert_same_file(&path, &recv_dir(&c).join("via-second.txt"));
+    b.call_ok(Cmd::Disconnect { peer: large.id });
+    b.expect_state("remove disconnected relay", |s| {
+        s.roster.iter().all(|r| r.id != c.id)
+    });
+    assert!(b.call(request(route)).is_err());
+    assert!(small.sharing_view().transfers.is_empty());
 }

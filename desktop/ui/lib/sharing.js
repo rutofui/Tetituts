@@ -64,7 +64,8 @@ export function fileRecipients(state) {
   const directIds = new Set(direct.map((p) => p.id));
   const relayed = roster.filter((r) => !directIds.has(r.id)).map((r) => ({
     id: r.id, name: nameOf(r.id), label: r.receive_label, relayed: true,
-    why: !r.files_receive ? "this device is not accepting files" : null,
+    ...(r.via && { via: { ...r.via }, controller: nameOf(r.via.controller) }),
+    why: !r.files_receive ? "this device is not accepting files on this route" : null,
   }));
   return direct.concat(relayed);
 }

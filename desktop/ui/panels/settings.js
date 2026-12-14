@@ -121,7 +121,22 @@ export function mount(root, ctx) {
     chordBox.append(lab);
   }
   controls.chord_key = el("select", { "data-field": "chord_key", id: "settings-chord_key", "aria-label": "Main key for the return shortcut" });
-  for (const [value, label] of KEY_LABELS) controls.chord_key.append(el("option", { value }, label));
+  let shortcutOptions;
+  function updateSessionControls() {
+    const excluded = backends?.unsupported_return_keys ?? [];
+    const signature = JSON.stringify(excluded);
+    if (signature !== shortcutOptions) {
+      shortcutOptions = signature;
+      const key = controls.chord_key.value;
+      controls.chord_key.replaceChildren(...Array.from(KEY_LABELS)
+        .filter(([value]) => !excluded.includes(value))
+        .map(([value, label]) => el("option", { value }, label)));
+      if (key && !excluded.includes(key)) controls.chord_key.value = key;
+    }
+    startup.hidden = !!backends?.named_profile;
+    controls.autostart.disabled = startup.hidden;
+  }
+  updateSessionControls();
   chordBox.append(controls.chord_key);
   shortcut.append(shortcutSummary, chordBox);
   row(control, "chord", "Shortcut to return to this computer", shortcut);
@@ -226,7 +241,7 @@ export function mount(root, ctx) {
   let draftDir = ""; // path + label terpilih
   let draftDirLabel = "";
   const draft = createSettingsDraft(draftValue,
-    field => !field.startsWith("exp_") || !controls[field].hasAttribute("disabled"));
+    field => field === "autostart" ? !backends?.named_profile : !field.startsWith("exp_") || !controls[field].hasAttribute("disabled"));
   const { effective, hasChanges } = draft;
   const canSave = (dirty = hasChanges()) => !!draft.latest && dirty && !saving && !picking && !installing;
   const syncDirty = () => {
@@ -689,6 +704,7 @@ export function mount(root, ctx) {
       if (!alive) return;
       support = state?.support;
       backends = state?.backends;
+      updateSessionControls();
       showSupport();
       // Pengaturan berubah dari luar panel: ikuti, kecuali kontrol yang sedang disunting.
       if (draft.observe(state?.settings, state?.settings_rev, saving)) {

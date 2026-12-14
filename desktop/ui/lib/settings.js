@@ -167,8 +167,9 @@ export function createSettingsDraft(read, enabled = () => true) {
     for (const field of fields) {
       const key = patchKey(field);
       if (editing(key)) originals.set(key, patchValue(key, values));
-      else originals.delete(key);
     }
+    // A control first edited and then reverted during IPC is absent from fields.
+    for (const key of originals.keys()) if (!editing(key)) originals.delete(key);
     return rev;
   }
 

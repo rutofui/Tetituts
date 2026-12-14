@@ -15,6 +15,7 @@ pub(crate) fn roster_for(
             open.iter()
                 .filter(|(id, _)| Some(*id) != target)
                 .map(|(id, h)| RosterView {
+                    via: None,
                     id: *id,
                     name: clamp_bytes(&h.name, MAX_NAME_BYTES),
                     files_receive: h.caps.contains(Caps::FILE_RECEIVE) && h.perms.files_receive,
@@ -49,18 +50,42 @@ impl Engine {
             .collect()
     }
 
-    /// Kosongkan roster tujuan bila tidak lagi menjadi controller maupun terhubung ke hub aktif.
-    pub(super) fn maybe_clear_target_roster(&mut self) {
+    /// Merge live advertisements in stable controller order. Prefer a usable
+    /// route when more than one controller knows the same destination.
+    pub(super) fn refresh_target_roster(&mut self) {
         if self.core.settings.controller {
             return;
         }
-        let has_hub = self.core.peers.iter().any(|(id, e)| {
-            e.live.as_ref().is_some_and(|l| l.exposed)
-                && e.last_hello.as_ref().is_some_and(|h| h.controller)
-                && self.core.trust.get(id).is_some_and(|t| t.perms.control)
-        });
-        if !has_hub && !self.core.roster.is_empty() {
-            self.core.roster.clear();
+        let mut routes: Vec<RosterView> = Vec::new();
+        for (id, e) in &self.core.peers {
+            let Some(live) = e.live.as_ref().filter(|l| l.exposed) else {
+                continue;
+            };
+            let Some(h) = e.last_hello.as_ref().filter(|h| h.controller) else {
+                continue;
+            };
+            let Some(t) = self.core.trust.get(id).filter(|t| t.perms.control) else {
+                continue;
+            };
+            let can_relay = t.perms.files_send
+                && h.perms.files_receive
+                && h.caps.contains(Caps::FILE_RECEIVE | Caps::FILE_SEND);
+            for entry in &live.advertised_routes {
+                let mut route = entry.clone();
+                if entry.id != *id {
+                    route.files_receive &= can_relay;
+                }
+                if let Some(prev) = routes.iter_mut().find(|r| r.id == route.id) {
+                    if !prev.files_receive && route.files_receive {
+                        *prev = route;
+                    }
+                } else if routes.len() < MAX_ROSTER {
+                    routes.push(route);
+                }
+            }
+        }
+        if self.core.roster != routes {
+            self.core.roster = routes;
             self.dirty();
         }
     }
@@ -70,7 +95,11 @@ impl Engine {
         if !self.core.settings.controller {
             return;
         }
-        let open = self.open_peers();
+        let mut open = self.open_peers();
+        for (id, hello) in &mut open {
+            hello.perms.files_receive &=
+                self.core.trust.get(id).is_some_and(|t| t.perms.files_send);
+        }
         let local = roster_for(None, &open, None);
         let hub_name = clamp_bytes(&self.core.settings.name, MAX_NAME_BYTES);
         let hub_label = self.hello_info(self.core.id).receive_label;
@@ -80,7 +109,7 @@ impl Engine {
             self.dirty();
         }
         for (id, hello) in &open {
-            if !hello.caps.contains(Caps::CONTROL_TARGET) {
+            if !hello.perms.control || !hello.caps.contains(Caps::CONTROL_TARGET) {
                 continue;
             }
             // Hub ikut tampil sebagai tujuan kiriman; izin = `files_receive` hub untuk peer itu.
@@ -90,12 +119,18 @@ impl Engine {
                 .get(id)
                 .is_some_and(|t| t.perms.files_receive);
             let hub = RosterView {
+                via: None,
                 id: self.core.id,
                 name: hub_name.clone(),
                 files_receive: hub_can_receive && allow,
                 receive_label: hub_label.clone(),
             };
-            let list = roster_for(Some(*id), &open, Some(hub));
+            let mut list = roster_for(Some(*id), &open, Some(hub));
+            if !allow || !hub_can_receive || !hello.perms.files_send {
+                for dest in list.iter_mut().skip(1) {
+                    dest.files_receive = false;
+                }
+            }
             let Some(e) = self.core.peers.get_mut(id) else {
                 continue;
             };
@@ -111,6 +146,8 @@ impl Engine {
             });
             if sent {
                 e.roster_sent = Some(list);
+            } else {
+                self.core.peers_dirty = true;
             }
         }
     }

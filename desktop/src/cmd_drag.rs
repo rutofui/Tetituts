@@ -182,6 +182,7 @@ mod tests {
         let mut s: AppState = crate::testkit::fixture_state();
         s.settings.experimental.drag_native = true;
         s.backends = Some(BackendView {
+            named_profile: false,
             desktop: DesktopBackend {
                 session: DesktopSession::Windows,
                 ble: false,

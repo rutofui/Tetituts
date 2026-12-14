@@ -112,8 +112,16 @@ impl TransferMgr {
             .collect();
         list.sort_unstable_by_key(|t| t.0);
         for (_, offer, role, phase) in list {
+            let relayed = role == Role::Relay
+                || (role == Role::Out
+                    && self
+                        .xfers
+                        .get(&offer)
+                        .is_some_and(|x| x.destination != peer));
             match (role, phase) {
-                (Role::Relay, _) => self.end(
+                // The sender reviewed a particular relay session. Never resume its
+                // offer (including queued or hashing work) on a replacement link.
+                _ if relayed => self.end(
                     now,
                     offer,
                     TransferState::Failed {
@@ -205,7 +213,10 @@ impl TransferMgr {
     fn allowed(&self, x: &Xfer) -> bool {
         let p = |d: DeviceId| self.peers.get(&d).map(|e| e.perms);
         match x.role {
-            Role::Out => p(x.peer).is_some_and(|m| send_allowed(&m, x.purpose)),
+            Role::Out => self.peers.get(&x.peer).is_some_and(|e| {
+                send_allowed(&e.perms, x.purpose)
+                    && (x.destination == x.peer || (e.peer_is_controller && e.perms.control))
+            }),
             Role::In => p(x.peer).is_some_and(|m| receive_allowed(&m, x.purpose)),
             Role::Relay => {
                 p(x.peer).is_some_and(|m| receive_allowed(&m, x.purpose))

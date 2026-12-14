@@ -2236,3 +2236,28 @@ fn manifest_kosong_gagal_lokal_tanpa_tawaran() {
         }
     );
 }
+
+#[test]
+fn outgoing_relay_does_not_resume_after_revocation_or_link_replacement() {
+    for lost_link in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, true)]);
+        m.send_files(now, OFFER, B, C, vec!["/a".into()], Purpose::Drop);
+        assert_eq!(state_of(&m, OFFER), TransferState::Preparing);
+        if lost_link {
+            m.peer_gone(now, B);
+        } else {
+            m.set_peer(now, B, env(all_perms(), RouteClass::Fast, false));
+        }
+        assert!(matches!(state_of(&m, OFFER), TransferState::Failed { .. }));
+        m.set_peer(now, B, env(all_perms(), RouteClass::Fast, true));
+        let actions = m.manifest_ready(
+            now,
+            OFFER,
+            ManifestOutcome::Ready {
+                manifest: validated(&[("a.txt", EntryKind::File, 1)]),
+                hashes: vec![[9; 32]],
+            },
+        );
+        assert!(!actions.iter().any(|e| matches!(e, Effect::Send { .. })));
+    }
+}

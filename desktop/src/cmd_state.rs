@@ -27,7 +27,11 @@ pub fn app_state<R: tauri::Runtime>(
     rt: tauri::State<'_, Rt>,
 ) -> Result<Value, EngineError> {
     if window.label() == crate::tray::MAIN_LABEL {
+        use tauri::Manager;
         rt.flush_startup_notices();
+        if let Some(sync) = window.try_state::<crate::tray::AppSyncState>() {
+            sync.login_ui_ready(&rt);
+        }
     }
     snapshot(&rt)
 }
@@ -170,6 +174,34 @@ mod tests {
     use super::*;
     use crate::testkit;
     use tetituts::engine::api::Reply;
+
+    #[test]
+    fn snapshot_filters_shortcuts_using_the_active_capture_backend() {
+        use tetituts::engine::api::{BackendView, DesktopBackend, DesktopSession};
+        let h = testkit::Harness::new();
+        let mut st = h.set_state();
+        st.backends = Some(BackendView {
+            named_profile: true,
+            desktop: DesktopBackend {
+                session: DesktopSession::Windows,
+                wayland: false,
+                ble: false,
+            },
+            radio: None,
+            caps: Default::default(),
+        });
+        h.rt().publish_state(st);
+        let v = snapshot(&h.rt()).unwrap();
+        assert_eq!(
+            v["backends"]["unsupported_return_keys"],
+            serde_json::json!(["Pause"])
+        );
+        assert_eq!(v["backends"]["named_profile"], true);
+        assert_eq!(
+            h.events.lock().unwrap().last().unwrap().1["backends"],
+            v["backends"]
+        );
+    }
 
     #[test]
     fn cached_snapshot_recomputes_answer_time_instead_of_replaying_it() {

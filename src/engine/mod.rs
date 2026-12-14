@@ -433,6 +433,9 @@ pub(crate) struct LiveSession {
     /// `Hello.monitors` (lalu `MonitorsChanged`) terakhir yang KITA kirim di sesi ini.
     pub sent_monitors: Vec<MonitorInfo>,
     pub sent_controller: bool,
+    pub sent_metadata: (String, String),
+    /// Owned by this session. A replacement connection cannot inherit routes.
+    pub advertised_routes: Vec<RosterView>,
     /// Peringkat `LayoutSync` terakhir yang dikirim pada sesi ini (hindari loop/duplikat).
     pub layout_sent: Option<layout_sync::LayoutRank>,
 }
@@ -897,6 +900,7 @@ impl Engine {
         }
         if self.core.peers_dirty {
             self.core.peers_dirty = false;
+            self.sync_metadata();
             self.sync_rosters();
         }
     }

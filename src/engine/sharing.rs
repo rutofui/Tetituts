@@ -786,6 +786,12 @@ impl SharingHooks for Sharing {
             Message::Hello {
                 name, controller, ..
             } => self.on_hello(cx, peer, name, *controller),
+            Message::PeerMetadata { name, .. } => {
+                if let Some(session) = self.sessions.get_mut(&peer) {
+                    session.clip_session.name.clone_from(name);
+                    self.clip.rename_peer(peer, name);
+                }
+            }
             Message::ClipAnnounce { .. } | Message::ClipFetch { .. } | Message::ClipData { .. } => {
                 reqs.extend(self.clip.on_message_k2(cx, peer, msg))
             }
@@ -993,6 +999,7 @@ impl SharingHooks for Sharing {
                 self.xfer.on_command(cx, cmd);
             }
             EngineCommand::SendFiles { .. }
+            | EngineCommand::SendFilesVia { .. }
             | EngineCommand::AnswerTransfer { .. }
             | EngineCommand::ResolveTransfer { .. } => self.xfer.on_command(cx, cmd),
             EngineCommand::CancelTransfer { offer } if self.files.contains_key(offer) => {

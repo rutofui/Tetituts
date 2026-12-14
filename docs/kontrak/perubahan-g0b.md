@@ -324,3 +324,21 @@ The three saved `experimental` switches retain their original names and default 
 - `files_send` accepts an optional `relayed` boolean. When supplied, the engine verifies the reviewed route type and permissions at dispatch. Omitting it preserves automatic route selection for older clients.
 - On a completed incoming transfer, optional `can_drag` lets the UI display handles for published entries. The local command `transfer_drag` takes `offer`, `peer` and the exact published `entry` name (including any rename). It accepts no path. The desktop checks the current receipt, the saved item, the focused main window and a held mouse button. It only offers a copy to the local file manager. An interrupted or rejected drag leaves the received item in place.
 - Device targeting uses the existing file transfer protocol. The receiver can review the offer independently. This workflow does not negotiate continuous-drag capabilities or change handling of `Purpose::Drag`.
+
+## File routes and desktop settings, 2026-12-14
+
+### File destinations and controller sessions
+
+A target keeps each controller’s roster with the live session that supplied it. A destination can appear through several controllers. The target prefers a usable route and breaks ties by controller ID. The list stays bounded by `MAX_ROSTER`. Revoking control or closing a session removes its routes. Restoring control triggers a fresh roster even when no destination changed. Relay availability requires the sender to be allowed to send to the controller, the controller to accept from the sender and send to the destination, and the destination to accept from the controller.
+
+The desktop snapshot adds an optional `via` object on a roster entry. Its `controller` is a hex device ID and its `session` is an opaque decimal string. A direct connection takes precedence. For a relayed offer, `files_send` sends `relayed: true` together with the reviewed `via`. Selection by button and selection by drop use the same checks. A changed route or receive label clears the selection but keeps the files. The actor validates the controller and generation again before submitting the offer. A sender must start a fresh relayed transfer after a disconnect. Direct transfer resume remains available. Older callers may omit `via` and use the currently advertised route.
+
+### Live display metadata
+
+`Caps::PEER_METADATA` (bit 14) negotiates `Message::PeerMetadata` (postcard discriminant 27, normal priority, one frame). Its fields are `name` and `receive_label` in that order, with the same byte limits as `Hello`. The message is sent only when both ends advertise support. It refreshes display metadata and the controller’s outgoing roster without restarting the transport. The folder label is the final path component. Pairing identity, permissions and already published files are unchanged. Older peers retain their previous metadata until the next handshake.
+
+### Return shortcuts and launch at sign-in
+
+The desktop IPC snapshot can include `backends.unsupported_return_keys` and `backends.named_profile`. The active capture session determines the key restrictions. Startup falls back to the default return shortcut and queues a notice when a saved shortcut is unsupported. A save containing an unsupported chord fails validation.
+
+The OS login entry belongs to the default profile. Named desktop profiles ignore legacy autostart values, reject enabling autostart and leave the OS login entry alone. Failed syncs can retry on later state updates following a 30-second delay or when the requested value changes.

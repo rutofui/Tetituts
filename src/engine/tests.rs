@@ -335,6 +335,7 @@ fn roster_excludes_target_and_reflects_receive_ability() {
 fn roster_lists_hub_first_so_targets_can_send_to_it() {
     let open = vec![([2; 32], hello("B", Caps::FILE_RECEIVE, Perms::default(), 1))];
     let hub = RosterView {
+        via: None,
         id: [9; 32],
         name: "Hub".into(),
         files_receive: true,
@@ -1124,4 +1125,41 @@ fn session_lease_timing_survives_route_class_asymmetry() {
         ),
         bad.lease_slow
     );
+}
+
+#[test]
+fn desktop_settings_guard_capture_keys_and_default_profile_login() {
+    use api::{DesktopBackend, DesktopSession::*};
+    let (mut eng, _) = pairing_engine();
+    let mut old = eng.core.settings.clone();
+    old.autostart = true;
+    for (session, key) in [
+        (Windows, "Pause"),
+        (Macos, "F24"),
+        (Macos, "CapsLock"),
+        (X11, "F13"),
+    ] {
+        eng.core.cfg.desktop = Some(DesktopBackend {
+            session,
+            wayland: false,
+            ble: false,
+        });
+        old.chord.key = key.into();
+        let safe = effective_settings(Some(old.clone()), &eng.core.cfg);
+        assert_eq!(safe.chord, crate::ports::Chord::default());
+        assert!(!safe.autostart);
+        let mut invalid = safe.clone();
+        invalid.chord = old.chord.clone();
+        assert!(eng.apply_settings(invalid).is_err());
+        assert!(eng
+            .apply_settings(Settings {
+                autostart: true,
+                ..safe
+            })
+            .is_err());
+    }
+    assert!(Wayland.supports_return_chord(&old.chord));
+    assert!(Windows.supports_return_chord(&old.chord));
+    eng.core.cfg.profile.clear();
+    assert!(effective_settings(Some(old), &eng.core.cfg).autostart);
 }

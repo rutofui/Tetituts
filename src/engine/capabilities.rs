@@ -63,12 +63,13 @@ impl Engine {
     pub(super) fn local_caps(&self) -> Caps {
         let c = &self.core;
         let (sink, source) = (c.ctl.sink_caps(), c.ctl.source_caps());
-        let mut caps = compute_caps(
-            sink,
-            source,
-            c.clipboard.caps(),
-            c.sharing && !c.settings.receive_dir.as_os_str().is_empty(),
-        );
+        let mut caps = Caps::PEER_METADATA
+            | compute_caps(
+                sink,
+                source,
+                c.clipboard.caps(),
+                c.sharing && !c.settings.receive_dir.as_os_str().is_empty(),
+            );
         // Tanpa izin capture host ini tidak bisa mengikuti, dan pointer yang
         // diserahkan ke sini tidak bisa didorong keluar lagi (tepi dinilai router
         // pemegang, yang butuh sumber berjalan): jangan mengaku peer bersama.
@@ -194,6 +195,37 @@ impl Engine {
             }
         }
         self.refresh_advertised_caps();
+    }
+
+    /// Update without interrupting control, transfers or clipboard sessions.
+    pub(super) fn sync_metadata(&mut self) {
+        let info = self.hello_info(self.core.id);
+        let metadata = (info.name, info.receive_label);
+        for e in self.core.peers.values_mut() {
+            let Some(live) = e.live.as_mut().filter(|l| l.exposed) else {
+                continue;
+            };
+            if live.sent_metadata == metadata
+                || !e
+                    .last_hello
+                    .as_ref()
+                    .is_some_and(|h| (live.sent_caps & h.caps).contains(Caps::PEER_METADATA))
+            {
+                continue;
+            }
+            if live
+                .mux
+                .send_msg(Message::PeerMetadata {
+                    name: metadata.0.clone(),
+                    receive_label: metadata.1.clone(),
+                })
+                .is_ok()
+            {
+                live.sent_metadata.clone_from(&metadata);
+            } else {
+                self.core.peers_dirty = true;
+            }
+        }
     }
 
     pub(super) fn refresh_advertised_caps(&mut self) {

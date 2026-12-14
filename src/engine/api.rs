@@ -203,6 +203,34 @@ pub enum DesktopSession {
     Headless,
 }
 
+impl DesktopSession {
+    /// Capture limitations, not restrictions on the wire key vocabulary.
+    /// macOS emits Caps Lock as flagsChanged, not a normal key down.
+    pub fn unsupported_return_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Windows => &["Pause"],
+            Self::Macos => &[
+                "CapsLock",
+                "Pause",
+                "PrintScreen",
+                "ScrollLock",
+                "F21",
+                "F22",
+                "F23",
+                "F24",
+            ],
+            Self::X11 => &[
+                "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
+            ],
+            Self::Wayland | Self::Headless => &[],
+        }
+    }
+
+    pub fn supports_return_chord(self, chord: &Chord) -> bool {
+        chord.is_valid() && !self.unsupported_return_keys().contains(&chord.key.as_str())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopBackend {
     pub session: DesktopSession,
@@ -235,6 +263,8 @@ pub struct BleView {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackendView {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named_profile: bool,
     #[serde(flatten)]
     pub desktop: DesktopBackend,
     pub radio: Option<BleView>,
@@ -622,6 +652,12 @@ pub enum EngineCommand {
         paths: Vec<PathBuf>,
         relayed: bool,
     },
+    /// Relay selected from a particular controller session, validated by the actor.
+    SendFilesVia {
+        peer: DeviceId,
+        paths: Vec<PathBuf>,
+        via: RelayRoute,
+    },
     AnswerTransfer {
         offer: OfferId,
         accept: bool,
@@ -864,7 +900,17 @@ pub struct PeerView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayRoute {
+    #[serde(with = "hexid::id32")]
+    pub controller: DeviceId,
+    /// Decimal generation kept opaque to JS (u64 exceeds Number precision).
+    pub session: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RosterView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<RelayRoute>,
     #[serde(with = "hexid::id32")]
     pub id: DeviceId,
     pub name: String,

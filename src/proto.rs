@@ -89,6 +89,7 @@ bitflags::bitflags! {
         /// Clipboard tanpa hub: menerima pengumuman teks dan kiriman eksplisit dari
         /// peer berizin mana pun, bukan hanya dari pengendali.
         const CLIP_MESH        = 1 << 13;
+        const PEER_METADATA    = 1 << 14;
     }
 }
 
@@ -469,6 +470,13 @@ pub enum Message {
         holder: Option<DeviceId>,
         epoch: u64,
     },
+    /// Display-only updates. Send only after negotiating PEER_METADATA.
+    PeerMetadata {
+        #[serde(deserialize_with = "bounded::name")]
+        name: String,
+        #[serde(deserialize_with = "bounded::label")]
+        receive_label: String,
+    },
 }
 
 impl Message {
@@ -524,6 +532,13 @@ impl Message {
                 check_str("Hello.name", name, MAX_NAME_BYTES)?;
                 check_monitors("Hello.monitors", monitors)?;
                 check_str("Hello.receive_label", receive_label, MAX_LABEL_BYTES)
+            }
+            Message::PeerMetadata {
+                name,
+                receive_label,
+            } => {
+                check_str("PeerMetadata.name", name, MAX_NAME_BYTES)?;
+                check_str("PeerMetadata.receive_label", receive_label, MAX_LABEL_BYTES)
             }
             Message::MonitorsChanged { monitors } => {
                 check_monitors("MonitorsChanged.monitors", monitors)
@@ -1346,7 +1361,7 @@ mod tests {
         }
     }
 
-    /// Satu contoh untuk SETIAP varian `Message` (27), urut sesuai deklarasi.
+    /// Satu contoh untuk SETIAP varian `Message` (28), urut sesuai deklarasi.
     pub(crate) fn samples() -> Vec<Message> {
         vec![
             Message::Hello {
@@ -1504,6 +1519,10 @@ mod tests {
                 holder: Some([4; 32]),
                 epoch: u64::MAX,
             },
+            Message::PeerMetadata {
+                name: "Office".into(),
+                receive_label: "Downloads".into(),
+            },
         ]
     }
 
@@ -1586,10 +1605,25 @@ mod tests {
     }
 
     #[test]
+    fn metadata_obeys_the_same_limits_as_hello() {
+        for (name, receive_label) in [
+            ("a".repeat(MAX_NAME_BYTES + 1), String::new()),
+            (String::new(), "b".repeat(MAX_LABEL_BYTES + 1)),
+        ] {
+            let msg = Message::PeerMetadata {
+                name,
+                receive_label,
+            };
+            assert!(msg.validate().is_err());
+            assert!(decode(&encode(&msg)).is_err());
+        }
+    }
+
+    #[test]
     fn samples_cover_all_variants() {
         // indeks varian postcard = byte pertama untuk varian < 128
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-        assert_eq!(idx, (0..27).collect::<Vec<u8>>());
+        assert_eq!(idx, (0..28).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1884,6 +1918,7 @@ mod tests {
             Normal, // LayoutSync
             Normal, // ClipPrepareProgress
             High,   // Holder
+            Normal, // PeerMetadata
         ];
         let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
         assert_eq!(got, expect);

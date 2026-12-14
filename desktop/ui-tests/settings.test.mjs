@@ -1180,3 +1180,21 @@ test("a busy shared pointer explains how to stop sharing before any download", a
   assert.equal(button.textContent, "Install version 0.1.5");
   m.panel.unmount();
 });
+
+test("return key options and login ownership follow the active desktop session", async () => {
+  const m = await open();
+  const state = structuredClone(m.raw.state);
+  const keys = () => field(m, "chord_key").children.map(o => o.getAttribute("value"));
+  state.backends = { session: "macos", unsupported_return_keys: ["Pause", "F24", "CapsLock"], named_profile: true };
+  m.panel.update(state);
+  for (const key of state.backends.unsupported_return_keys) assert.ok(!keys().includes(key), key);
+  assert.ok(keys().includes("Escape"));
+  assert.equal(field(m, "autostart").disabled, true);
+  edit(m, "autostart", true);
+  assert.equal(q(m, '[data-action="save"]').getAttribute("aria-disabled"), "true");
+  state.backends = { session: "wayland" };
+  m.panel.update(state);
+  assert.ok(keys().includes("F24"));
+  assert.equal(field(m, "autostart").disabled, false);
+  m.panel.unmount();
+});

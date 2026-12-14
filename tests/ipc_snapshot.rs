@@ -292,6 +292,7 @@ fn app_state() -> AppState {
         },
     ];
     st.roster = vec![RosterView {
+        via: None,
         id: MAC,
         name: "Mac Mini".into(),
         files_receive: true,
@@ -702,6 +703,7 @@ fn runtime_backends_are_additive_and_do_not_expose_a_saved_path() {
     assert!(original["candidates"][1].get("rssi").is_none());
     assert!(original["transfers"][0].get("can_drag").is_none());
     st.backends = Some(BackendView {
+        named_profile: false,
         desktop: DesktopBackend {
             session: DesktopSession::Wayland,
             wayland: true,

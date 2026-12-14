@@ -533,6 +533,13 @@ impl ClipSync {
         self.controller = on;
     }
 
+    #[cfg(feature = "net")]
+    pub(crate) fn rename_peer(&mut self, peer: DeviceId, name: &str) {
+        if let Some(state) = self.peers.get_mut(&peer) {
+            name.clone_into(&mut state.info.name);
+        }
+    }
+
     /// `Settings.name` berubah (berlaku untuk pengumuman/tawaran keluar berikutnya).
     pub fn set_name(&mut self, name: String) {
         self.self_name = name;

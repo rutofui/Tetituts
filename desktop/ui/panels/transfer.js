@@ -20,14 +20,13 @@ export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const subscriptions = listenerScope();
   let state = null;
-  let selected = null; // id zona drop terpilih
+  let selected = null; // Recipient and route as reviewed, for either selection gesture.
   let files = [];
   let sending = false;
   let picking = false;
   let dragging = false;
   let dragTarget = null;
   let dragPosition;
-  let dropRoute = null;
   let dropMsg = "";
   const tracker = createTransferTracker();
   let recipients = [];
@@ -172,9 +171,8 @@ export function mount(root, ctx) {
     }
     for (const k of answers.keys()) if (!live.has(k)) clearAnswer(k);
     for (const [k, held] of [...resolving]) if (!live.has(k)) { clearTimeout(held.timer); resolving.delete(k); }
-    if (selected !== null && !recipients.some((z) => z.id === selected && !z.why && matchesRoute(z))) {
+    if (selected !== null && !recipients.some((z) => !z.why && matchesRoute(z))) {
       selected = null;
-      dropRoute = null;
       dropMsg = "The target device is no longer available. Choose another device.";
     }
   }
@@ -203,7 +201,9 @@ export function mount(root, ctx) {
   }
 
   function matchesRoute(zone) {
-    return dropRoute === null || dropRoute === !!zone.relayed;
+    return selected?.id === zone.id && selected.relayed === zone.relayed &&
+      selected.via?.controller === zone.via?.controller && selected.via?.session === zone.via?.session &&
+      selected.label === zone.label;
   }
 
   // Wry forwards WebView2 client pixels, AppKit points and GTK widget units.
@@ -259,10 +259,9 @@ export function mount(root, ctx) {
     if (dead || !Array.isArray(paths) || !paths.length) return;
     if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
     const hit = dropAt(position);
-    if (files.length || (navigate && root.hidden) || hit) selected = hit?.zone?.id ?? null;
+    if (files.length || (navigate && root.hidden) || hit) selected = hit?.zone ?? null;
     files = [...paths];
-    const z = recipients.find((x) => x.id === selected);
-    dropRoute = hit?.zone ? !!hit.zone.relayed : null;
+    const z = recipients.find(matchesRoute);
     dropMsg = "";
     if (navigate && root.hidden) ctx.show?.("transfer");
     if (!z || z.why) shout(dropLive, recipientHint(recipients));
@@ -294,14 +293,14 @@ export function mount(root, ctx) {
   }
 
   async function sendFiles() {
-    const z = recipients.find((x) => x.id === selected);
-    if (sending || !files.length || !z || z.why || !matchesRoute(z)) return;
+    const z = recipients.find(matchesRoute);
+    if (sending || !files.length || !z || z.why) return;
     const paths = files;
     sending = true;
     dropMsg = "";
     render();
     try {
-      await ctx.ipc.invoke("files_send", { peer: z.id, paths, relayed: !!z.relayed });
+      await ctx.ipc.invoke("files_send", { peer: z.id, paths, relayed: !!z.relayed, ...(z.via && { via: z.via }) });
       if (dead) return;
       files = [];
       selected = null;
@@ -319,14 +318,14 @@ export function mount(root, ctx) {
   }
 
   function drawZones() {
-    const z = recipients.find((x) => x.id === selected);
+    const z = recipients.find(matchesRoute);
     drawFiles();
     showDrag(dragging);
     review.hidden = !files.length;
     setText(pick, files.length ? "Replace files…" : "Choose files…");
     setText(dropHint, files.length ? "New files replace this selection." : state?.settings?.experimental?.drag_native
       ? "Drop on a device here or on Home to choose it. Review before sending." : "Review before sending.");
-    const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via controller" : ""}` : " selected";
+    const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via " + (z.controller || "controller") : ""}` : " selected";
     setText(reviewTitle, `Review ${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
     setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
     if (sending) send.setAttribute("aria-busy", "true");
@@ -345,10 +344,10 @@ export function mount(root, ctx) {
       h("div", {}, text("p", {}, "Pair or connect a device to send files."),
         btn("Open Devices", () => ctx.show?.("devices"), { class: "sharing-link", "data-fk": "z|devices" }))));
     for (const z of recipients) {
-      const on = selected === z.id;
+      const on = matchesRoute(z);
       const li = h("div", { "data-zone": z.id, "data-file-recipient": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
       const details = h("div", {}, text("strong", {}, z.name));
-      if (z.relayed) details.appendChild(text("span", {}, "Via controller"));
+      if (z.relayed) details.appendChild(text("span", {}, z.controller ? "Via controller · " + z.controller : "Via controller"));
       if (z.label) details.appendChild(text("span", {}, `Destination folder: ${z.label}`));
       if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
       if (z.connect) details.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: z.id }),
@@ -359,8 +358,7 @@ export function mount(root, ctx) {
       const label = on ? "Selected" : "Select";
       li.appendChild(btn(label, () => {
         if (dead || sending || z.why || sig !== sigs.zones) return;
-        selected = z.id;
-        dropRoute = null;
+        selected = z;
         dropMsg = "";
         render();
         // Sending requires a separate action after reviewing the destination and files.

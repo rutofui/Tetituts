@@ -22,8 +22,8 @@ use crate::ipc::{check_abs_path, invalid, unexpected};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use tetituts::engine::api::{
-    codes, hexid, AppState, EngineCommand, EngineError, EntryAction, EntryOutcomeView, Reply,
-    ResolveAction,
+    codes, hexid, AppState, EngineCommand, EngineError, EntryAction, EntryOutcomeView, RelayRoute,
+    Reply, ResolveAction,
 };
 
 const MAX_PATHS: usize = 10_000;
@@ -83,6 +83,7 @@ pub fn files_send(
     peer: PeerArg,
     paths: Vec<String>,
     relayed: Option<bool>,
+    via: Option<RelayRoute>,
 ) -> Result<Value, EngineError> {
     require_sharing(&rt)?;
     if paths.is_empty() || paths.len() > MAX_PATHS {
@@ -93,13 +94,15 @@ pub fn files_send(
     }
     let peer = peer.device_id();
     let paths = paths.into_iter().map(PathBuf::from).collect();
-    let cmd = match relayed {
-        Some(relayed) => EngineCommand::SendFilesOnRoute {
+    let cmd = match (relayed, via) {
+        (Some(true), Some(via)) => EngineCommand::SendFilesVia { peer, paths, via },
+        (_, Some(_)) => return Err(invalid("Choose a controller only for relayed transfers.")),
+        (Some(relayed), None) => EngineCommand::SendFilesOnRoute {
             peer,
             paths,
             relayed,
         },
-        None => EngineCommand::SendFiles { peer, paths },
+        (None, None) => EngineCommand::SendFiles { peer, paths },
     };
     match rt.call(cmd)? {
         Reply::Offer { offer } => Ok(json!({ "offer": hexid::encode(&offer) })),
@@ -404,7 +407,7 @@ mod tests {
         let results = [
             clipboard_send(h.rt(), P),
             clipboard_pause(h.rt(), true),
-            files_send(h.rt(), P, vec![abs("/tmp/a")], Some(false)).map(|_| ()),
+            files_send(h.rt(), P, vec![abs("/tmp/a")], Some(false), None).map(|_| ()),
             transfer_answer(h.rt(), O, true),
             transfer_resolve(h.rt(), O, Vec::new()),
             transfer_cancel(h.rt(), O),
@@ -427,7 +430,14 @@ mod tests {
     #[test]
     fn files_send_returns_lowercase_hex_offer() {
         let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [0xAB; 16] }));
-        let v = files_send(h.rt(), P, vec![abs("/tmp/a.txt"), abs("/tmp/d")], None).unwrap();
+        let v = files_send(
+            h.rt(),
+            P,
+            vec![abs("/tmp/a.txt"), abs("/tmp/d")],
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(v, json!({ "offer": "ab".repeat(16) }));
         assert_eq!(
             h.sent(),
@@ -445,7 +455,7 @@ mod tests {
     fn reviewed_file_routes_reach_the_engine_unchanged() {
         for relayed in [false, true] {
             let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [1; 16] }));
-            files_send(h.rt(), P, vec![abs("/tmp/test")], Some(relayed)).unwrap();
+            files_send(h.rt(), P, vec![abs("/tmp/test")], Some(relayed), None).unwrap();
             assert_eq!(
                 h.sent(),
                 vec![EngineCommand::SendFilesOnRoute {
@@ -455,6 +465,29 @@ mod tests {
                 }]
             );
         }
+    }
+
+    #[test]
+    fn reviewed_relay_preserves_controller_identity_and_session() {
+        let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [1; 16] }));
+        let via = RelayRoute {
+            controller: [7; 32],
+            session: "123".into(),
+        };
+        let send = |relayed| {
+            files_send(
+                h.rt(),
+                P,
+                vec![abs("/tmp/test")],
+                Some(relayed),
+                Some(via.clone()),
+            )
+        };
+        assert!(send(false).is_err());
+        send(true).unwrap();
+        assert!(
+            matches!(h.sent().as_slice(), [EngineCommand::SendFilesVia { via: r, .. }] if *r == via)
+        );
     }
 
     #[test]
@@ -470,7 +503,9 @@ mod tests {
             too_many,
         ] {
             assert_eq!(
-                files_send(h.rt(), P, paths, Some(true)).unwrap_err().code,
+                files_send(h.rt(), P, paths, Some(true), None)
+                    .unwrap_err()
+                    .code,
                 "argumen_tidak_valid"
             );
         }

@@ -16,7 +16,14 @@ pub(crate) fn state_unavailable() -> EngineError {
 pub(crate) fn state_json(state: &mut AppState) -> Result<Value, EngineError> {
     // Recompute from the original deadline on every delivery, including replay.
     state.refresh_answer_times(std::time::Instant::now());
-    to_json(state)
+    let mut value = to_json(state)?;
+    if let Some(view) = state.backends {
+        let keys = view.desktop.session.unsupported_return_keys();
+        if !keys.is_empty() {
+            value["backends"]["unsupported_return_keys"] = to_json(keys)?;
+        }
+    }
+    Ok(value)
 }
 
 /// Argumen ditolak di batas IPC (`argumen_tidak_valid`); engine tidak dipanggil.
@@ -29,7 +36,7 @@ pub(crate) fn unexpected() -> EngineError {
     EngineError::new(codes::NOT_AVAILABLE, "Unexpected response from the engine.")
 }
 
-pub(crate) fn to_json<T: Serialize>(value: &T) -> Result<Value, EngineError> {
+pub(crate) fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<Value, EngineError> {
     serde_json::to_value(value).map_err(|e| {
         EngineError::new(
             "galat_serialisasi",

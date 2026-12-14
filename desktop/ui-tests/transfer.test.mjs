@@ -2075,3 +2075,39 @@ test("a files-only clipboard requires file permissions, not just clipboard permi
   assert.match(txt(m.root.querySelector("[data-clip-status]")), /supports clipboard text/);
   m.panel.unmount();
 });
+
+test("manual file review pins the delivery route, controller, session and folder", async () => {
+  const via = {controller: X, session: "5"};
+  const m = await open(s => { s.me.controller = false; }, {pick_send_files: () => ["/example/review.pdf"]});
+  const select = () => one(m.root.querySelector('[data-zone="' + PC + '"]'), /^Select$/).click();
+  const send = m.root.querySelector('[data-action="send-files"]');
+  const sent = () => m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args);
+  const changed = () => {
+    m.panel.update(m.s);
+    assert.equal(send.getAttribute("aria-disabled"), "true");
+    send.click();
+    assert.deepEqual(sent(), []);
+    select();
+    assert.ok(!send.hasAttribute("aria-disabled"));
+  };
+  select();
+  m.root.querySelector('[data-action="pick-files"]').click();
+  await tick();
+  m.s.peers[0].online = false;
+  m.s.roster = [{id: PC, name: "Office PC", files_receive: true, via: {...via}}];
+  changed();
+  m.s.roster[0].via.session = "6";
+  changed();
+  m.s.roster[0].via.controller = MAC;
+  changed();
+  m.s.roster[0].receive_label = "New folder";
+  changed();
+  m.s.peers[0].online = true;
+  changed();
+  m.s.peers[0].online = false;
+  changed();
+  send.click();
+  await tick();
+  assert.deepEqual(sent(), [{peer: PC, paths: ["/example/review.pdf"], relayed: true, via: {controller: MAC, session: "6"}}]);
+  m.panel.unmount();
+});

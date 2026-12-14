@@ -194,6 +194,7 @@ impl Engine {
             }
         };
         let hello = self.hello_info(peer);
+        let sent_metadata = (hello.name.clone(), hello.receive_label.clone());
         let sent_caps = hello.caps;
         let sent_monitors = hello.monitors.clone();
         let sent_controller = hello.controller;
@@ -231,6 +232,8 @@ impl Engine {
             sent_caps,
             sent_monitors,
             sent_controller,
+            sent_metadata,
+            advertised_routes: Vec::new(),
             layout_sent: None,
         });
         self.update_power_guard();
@@ -322,7 +325,7 @@ impl Engine {
             }
             e.roster_sent = None;
         }
-        self.maybe_clear_target_roster();
+        self.refresh_target_roster();
         self.core.peers_dirty = true;
         self.update_power_guard();
         self.push_layout();
@@ -449,6 +452,27 @@ impl Engine {
 
     fn on_peer_msg(&mut self, peer: DeviceId, msg: Message) {
         match msg {
+            Message::PeerMetadata {
+                ref name,
+                ref receive_label,
+            } => {
+                let Some(e) = self.core.peers.get_mut(&peer) else {
+                    return;
+                };
+                let (Some(h), Some(live)) = (&mut e.last_hello, &e.live) else {
+                    return;
+                };
+                if !(live.sent_caps & h.caps).contains(Caps::PEER_METADATA)
+                    || (h.name == *name && h.receive_label == *receive_label)
+                {
+                    return;
+                }
+                h.name.clone_from(name);
+                h.receive_label.clone_from(receive_label);
+                self.call_hooks(|hooks, cx| hooks.on_message(cx, peer, &msg));
+                self.core.peers_dirty = true;
+                self.dirty();
+            }
             Message::MonitorsChanged { monitors } => {
                 if let Some(h) = self
                     .core
@@ -476,35 +500,46 @@ impl Engine {
                     .get_mut(&peer)
                     .and_then(|e| e.last_hello.as_mut())
                 {
+                    let control_changed = h.perms.control != perms.control;
                     h.perms = perms;
+                    if control_changed {
+                        self.entry_mut(peer).roster_sent = None;
+                    }
                 }
                 self.push_peer_params(peer);
                 if perms.control && !self.reconcile_layout(true) {
                     self.send_layout_sync_to(peer);
                 }
-                self.maybe_clear_target_roster();
+                self.refresh_target_roster();
                 self.core.peers_dirty = true;
                 self.dirty();
             }
             Message::Roster { peers } => {
-                let from_hub = self
-                    .core
-                    .peers
-                    .get(&peer)
-                    .and_then(|e| e.last_hello.as_ref())
-                    .is_some_and(|h| h.controller)
-                    && self.core.trust.get(&peer).is_some_and(|t| t.perms.control);
-                if from_hub {
-                    self.core.roster = peers
-                        .into_iter()
-                        .map(|r| RosterView {
-                            id: r.id,
-                            name: r.name,
-                            files_receive: r.files_receive,
-                            receive_label: r.receive_label,
-                        })
-                        .collect();
-                    self.dirty();
+                if self.core.trust.get(&peer).is_some_and(|t| t.perms.control) {
+                    if let Some(live) = self
+                        .core
+                        .peers
+                        .get_mut(&peer)
+                        .filter(|e| e.last_hello.as_ref().is_some_and(|h| h.controller))
+                        .and_then(|e| e.live.as_mut())
+                    {
+                        let via = api::RelayRoute {
+                            controller: peer,
+                            session: live.gen.to_string(),
+                        };
+                        live.advertised_routes = peers
+                            .into_iter()
+                            .filter(|r| r.id != self.core.id)
+                            .map(|r| RosterView {
+                                via: Some(via.clone()),
+                                id: r.id,
+                                name: r.name,
+                                files_receive: r.files_receive,
+                                receive_label: r.receive_label,
+                            })
+                            .collect();
+                        self.refresh_target_roster();
+                    }
                 }
             }
             Message::Identify { secs, labels } => {

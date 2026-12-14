@@ -73,7 +73,7 @@ test("Files, clipboard and Broadcast identify the same computers by ID after reo
   assert.deepEqual(calls(ipc, "broadcast_start")[0].members, [{ peer: B, monitor: 0 }]);
 });
 
-test("file review retains the chosen ID across direct and relayed routes, then blocks a missing destination", async (t) => {
+test("file review retains identity on reorder and requires reselection on a route change", async (t) => {
   const m = await mountPanel("transfer", { raw: twins() });
   t.after(() => m.panel.unmount());
   const s = m.raw.state;
@@ -82,9 +82,15 @@ test("file review retains the chosen ID across direct and relayed routes, then b
   fk(m.root, `z:${B}|pick`).click();
   m.drops[0](["/example/document.pdf"]);
   const send = fk(m.root, "send|confirm");
+  m.panel.update({ ...s, peers: s.peers.toReversed() });
+  assert.equal(fk(m.root, `z:${B}|pick`).getAttribute("aria-pressed"), "true");
   const relay = { ...s, peers: [s.peers[0]], roster: s.roster.toReversed() };
   for (const state of [relay, { ...s, peers: s.peers.toReversed() }, relay]) {
     m.panel.update(state);
+    assert.equal(send.getAttribute("aria-disabled"), "true");
+    send.click();
+    assert.deepEqual(calls(m.ipc, "files_send"), []);
+    fk(m.root, `z:${B}|pick`).click();
     assert.equal(send.textContent, `Send files to ${label(B)}`);
     assert.equal(fk(m.root, `z:${B}|pick`).getAttribute("aria-pressed"), "true");
     assert.equal(fk(m.root, `z:${A}|pick`).getAttribute("aria-pressed"), "false");

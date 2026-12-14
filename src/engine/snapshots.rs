@@ -33,7 +33,10 @@ impl Engine {
             let h = e.and_then(|e| e.last_hello.as_ref());
             peers.push(PeerView {
                 id: *id,
-                name: tp.name.clone(),
+                // Keep the persisted pairing name as fallback for older peers.
+                name: h
+                    .filter(|h| h.caps.contains(Caps::PEER_METADATA) && !h.name.trim().is_empty())
+                    .map_or_else(|| tp.name.clone(), |h| h.name.clone()),
                 online: live.is_some(),
                 pending_pair: tp.pending,
                 route: live.and_then(|_| self.core.net.active_route(*id)),
@@ -71,6 +74,7 @@ impl Engine {
         let pairing: PairingView = self.core.pairing.view(now, unix);
         let mut st = AppState::new(me, self.core.os_status, self.core.settings.clone());
         st.backends = self.core.cfg.desktop.map(|desktop| api::BackendView {
+            named_profile: !self.core.cfg.profile.is_empty(),
             desktop,
             radio: self.core.net.ble_view(),
             caps: self.local_caps(),

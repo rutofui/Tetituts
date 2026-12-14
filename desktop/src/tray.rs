@@ -294,7 +294,7 @@ pub fn desired_shortcut(state: &AppState) -> Option<String> {
 /// dan pintasan global tetap berjalan meski tray OS tidak tersedia.
 #[derive(Default)]
 pub struct AppSyncState {
-    autostart: Mutex<Option<bool>>,
+    autostart: Mutex<LoginSync>,
     shortcut: Mutex<ShortcutRegistration>,
 }
 
@@ -428,7 +428,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 
 pub fn on_state<R: Runtime>(app: &AppHandle<R>, state: &AppState) {
     if let Some(sync) = app.try_state::<AppSyncState>() {
-        apply_autostart(app, &sync, state.settings.autostart);
+        apply_autostart(app, &sync, state);
         apply_shortcut(app, &sync, state);
     }
     let Some(ctl) = app.try_state::<TrayCtl<R>>() else {
@@ -493,23 +493,111 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
     }
 }
 
-fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, want: bool) {
-    let mut last = sync.autostart.lock().unwrap_or_else(|e| e.into_inner());
-    if *last == Some(want) {
-        return;
+/// One OS entry launches the default profile without command-line arguments.
+/// Changes in a named profile must never touch that entry.
+#[derive(Default)]
+struct LoginSync {
+    applied: Option<bool>,
+    retry: Option<(bool, std::time::Instant)>,
+    ui_ready: bool,
+    reported: bool,
+}
+
+impl LoginSync {
+    fn take_failure(&mut self) -> bool {
+        if !self.ui_ready || self.retry.is_none() || self.reported {
+            return false;
+        }
+        self.reported = true;
+        true
     }
-    // Tanpa plugin (tes runtime tiruan) tidak ada yang diterapkan dan tidak dicatat.
+
+    fn reconcile<E>(
+        &mut self,
+        named: bool,
+        want: bool,
+        now: std::time::Instant,
+        apply: impl FnOnce(bool) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if named {
+            return Ok(());
+        }
+        if self.retry.is_some_and(|(failed, _)| failed != want) {
+            self.retry = None;
+            self.reported = false;
+        }
+        if self.applied == Some(want) {
+            return Ok(());
+        }
+        if self.retry.is_some_and(|(_, until)| now < until) {
+            return Ok(());
+        }
+        match apply(want) {
+            Ok(()) => {
+                self.applied = Some(want);
+                self.retry = None;
+                self.reported = false;
+                Ok(())
+            }
+            Err(e) => {
+                self.retry = Some((want, now + std::time::Duration::from_secs(30)));
+                Err(e)
+            }
+        }
+    }
+}
+
+// A state can arrive before the main WebView has subscribed to notices.
+impl AppSyncState {
+    pub(crate) fn login_ui_ready(&self, rt: &Rt) {
+        let mut login = self.autostart.lock().unwrap_or_else(|e| e.into_inner());
+        login.ui_ready = true;
+        if login.take_failure() {
+            drop(login);
+            login_notice(rt);
+        }
+    }
+}
+
+fn login_notice(rt: &Rt) {
+    rt.notice("autostart_failed", "Could not apply launch at sign-in. Check your system’s startup permissions and retry in Settings.");
+}
+
+fn apply_autostart<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, state: &AppState) {
     let Some(mgr) = app.try_state::<tauri_plugin_autostart::AutoLaunchManager>() else {
         return;
     };
-    // Dicatat walau gagal: satu percobaan per perubahan nilai, tanpa banjir log tiap state.
-    *last = Some(want);
-    if mgr.is_enabled().is_ok_and(|now| now == want) {
-        return;
-    }
-    let r = if want { mgr.enable() } else { mgr.disable() };
-    if let Err(e) = r {
+    let result = sync
+        .autostart
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reconcile(
+            state.backends.is_some_and(|view| view.named_profile),
+            state.settings.autostart,
+            std::time::Instant::now(),
+            |want| {
+                if mgr.is_enabled().is_ok_and(|now| now == want) {
+                    return Ok(());
+                }
+                if want {
+                    mgr.enable()
+                } else {
+                    mgr.disable()
+                }
+            },
+        );
+    if let Err(e) = result {
         eprintln!("Tetituts: could not change startup settings: {e}");
+        if let Some(rt) = app.try_state::<Rt>() {
+            if sync
+                .autostart
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take_failure()
+            {
+                login_notice(&rt);
+            }
+        }
     }
 }
 
@@ -978,6 +1066,34 @@ mod tests {
             status_text(&state),
             "Controlling Office PC · ID 333333333333"
         );
+    }
+
+    #[test]
+    fn only_default_profile_manages_login_and_failures_can_retry() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let mut sync = LoginSync::default();
+        let never = |_| -> Result<(), ()> { panic!("unexpected OS change") };
+        sync.reconcile(true, true, now, never).unwrap();
+        sync.reconcile(false, true, now, |v| {
+            assert!(v);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        sync.reconcile(true, false, now, never).unwrap();
+        assert!(sync.reconcile(false, false, now, |_| Err(())).is_err());
+        assert!(!sync.take_failure());
+        sync.ui_ready = true;
+        assert!(sync.take_failure());
+        assert!(!sync.take_failure());
+        sync.reconcile(false, false, now, never).unwrap();
+        sync.reconcile(false, false, now + Duration::from_secs(31), |v| {
+            assert!(!v);
+            Ok::<_, ()>(())
+        })
+        .unwrap();
+        sync.reconcile(false, false, now + Duration::from_secs(32), never)
+            .unwrap();
     }
 
     #[test]
