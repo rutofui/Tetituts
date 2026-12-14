@@ -352,6 +352,47 @@ impl Identity {
     }
 }
 
+/// Metadata hasil pemindaian awal sebelum berkas dibuka untuk hashing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ScannedMeta {
+    size: u64,
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl ScannedMeta {
+    fn of(md: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            size: md.len(),
+            mtime: md.modified().ok(),
+            #[cfg(unix)]
+            dev: md.dev(),
+            #[cfg(unix)]
+            ino: md.ino(),
+        }
+    }
+
+    fn matches(&self, identity: &Identity) -> bool {
+        #[cfg(unix)]
+        let same_node = self.dev == identity.dev && self.ino == identity.ino;
+        #[cfg(not(unix))]
+        let same_node = true;
+        same_node && self.size == identity.size && self.mtime == identity.mtime
+    }
+}
+
+#[derive(Debug)]
+struct ScannedItem {
+    path: PathBuf,
+    /// `None` untuk direktori.
+    meta: Option<ScannedMeta>,
+}
+
 #[derive(Debug)]
 struct SourceItem {
     path: PathBuf,
@@ -464,7 +505,7 @@ fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
 struct Walker<'a> {
     check: &'a mut dyn FnMut(u32, u64) -> io::Result<()>,
     entries: Vec<ManifestEntry>,
-    items: Vec<SourceItem>,
+    items: Vec<ScannedItem>,
     skipped: Vec<PathBuf>,
     path_bytes: usize,
 }
@@ -477,7 +518,7 @@ impl Walker<'_> {
         kind: EntryKind,
         size: u64,
         abs: PathBuf,
-        identity: Option<Identity>,
+        meta: Option<ScannedMeta>,
     ) -> io::Result<()> {
         if self.entries.len() >= MAX_ENTRIES {
             return Err(invalid_input(format!(
@@ -509,10 +550,7 @@ impl Walker<'_> {
             kind,
             size,
         });
-        self.items.push(SourceItem {
-            path: abs,
-            identity,
-        });
+        self.items.push(ScannedItem { path: abs, meta });
         Ok(())
     }
 
@@ -523,16 +561,14 @@ impl Walker<'_> {
         (self.check)(u32::from(depth == 1), 0)?;
         let ft = md.file_type();
         if ft.is_file() {
-            let file = open_nofollow(&abs)?;
-            let opened = file.metadata()?;
-            if !opened.is_file()
-                || opened.len() != md.len()
-                || opened.modified().ok() != md.modified().ok()
-            {
-                return Err(source_changed(&abs));
-            }
-            let identity = Identity::of(&opened, &file)?;
-            self.push(&rel, depth, EntryKind::File, md.len(), abs, Some(identity))
+            self.push(
+                &rel,
+                depth,
+                EntryKind::File,
+                md.len(),
+                abs,
+                Some(ScannedMeta::of(&md)),
+            )
         } else if ft.is_dir() {
             self.push(&rel, depth, EntryKind::Directory, 0, abs.clone(), None)?;
             let mut names = Vec::new();
@@ -660,25 +696,87 @@ pub(crate) fn build_manifest_checked(
     }
     let Walker {
         entries,
-        items,
+        items: scanned,
         skipped,
         ..
     } = walker;
     let manifest =
         validate(entries).map_err(|e| invalid_input(format!("Invalid manifest: {e:?}")))?;
-    let set = SourceSet { items, skipped };
 
+    let mut items = Vec::with_capacity(scanned.len());
     let mut hashes = Vec::new();
     let mut buffer = vec![0u8; 64 * 1024];
-    for (index, entry) in manifest.entries().iter().enumerate() {
+    for (entry, scanned_item) in manifest.entries().iter().zip(scanned) {
         if entry.kind != EntryKind::File {
+            items.push(SourceItem {
+                path: scanned_item.path,
+                identity: None,
+            });
             continue;
         }
-        hashes.push(hash_source(&set, index, &mut buffer, check)?);
+        let expected = scanned_item
+            .meta
+            .as_ref()
+            .ok_or_else(|| invalid_input("The entry is not a file".to_owned()))?;
+        let (digest, identity) =
+            hash_scanned_source(&scanned_item.path, expected, &mut buffer, check)?;
+        hashes.push(digest);
+        items.push(SourceItem {
+            path: scanned_item.path,
+            identity: Some(identity),
+        });
     }
+    let set = SourceSet { items, skipped };
     Ok((manifest, hashes, set))
 }
 
+fn open_scanned(path: &Path, expected: &ScannedMeta) -> io::Result<(File, Identity)> {
+    #[cfg(not(unix))]
+    {
+        match fs::symlink_metadata(path) {
+            Ok(md) if md.file_type().is_symlink() => return Err(source_changed(path)),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(source_changed(path)),
+            Err(e) => return Err(e),
+        }
+    }
+    let file = match open_nofollow(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(source_changed(path)),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => {
+            return Err(source_changed(path))
+        }
+        Err(e) => return Err(e),
+    };
+    let md = file.metadata()?;
+    if !md.is_file() {
+        return Err(source_changed(path));
+    }
+    let identity = Identity::of(&md, &file)?;
+    if !expected.matches(&identity) {
+        return Err(source_changed(path));
+    }
+    Ok((file, identity))
+}
+
+fn hash_scanned_source(
+    path: &Path,
+    expected: &ScannedMeta,
+    buffer: &mut [u8],
+    check: &mut dyn FnMut(u32, u64) -> io::Result<()>,
+) -> io::Result<([u8; 32], Identity)> {
+    check(0, 0)?;
+    let (mut file, identity) = open_scanned(path, expected)?;
+    let digest = hash_blocks(&mut file, identity.size, path, buffer, check)?;
+    check(0, 0)?;
+    if Identity::of(&file.metadata()?, &file)? != identity {
+        return Err(source_changed(path));
+    }
+    Ok((digest, identity))
+}
+
+#[cfg(test)]
 fn hash_source(
     set: &SourceSet,
     index: usize,

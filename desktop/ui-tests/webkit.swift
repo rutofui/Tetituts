@@ -117,7 +117,7 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
     do {
         try waitUntil { !view.isLoading && view.url != nil }
         let end = Date().addingTimeInterval(10)
-        while try evaluate(view, "document.querySelector('[data-panel-picker]') && document.querySelector('[data-action=pairing-open]') ? 'ready' : ''") != "ready" {
+        while try evaluate(view, "document.querySelector('[data-panel-picker]') && document.querySelector('[data-local]:not([hidden])') && document.querySelector('[data-action=add-first]')?.getClientRects().length && document.querySelector('[data-action=pairing-open]') && !document.querySelector('#dev-add')?.hidden ? 'ready' : ''") != "ready" {
             if Date() > end { throw URLError(.timedOut) }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }

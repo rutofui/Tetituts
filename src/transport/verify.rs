@@ -22,6 +22,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+// Contract D-07 pins `ring` as the core crypto provider; rustls 0.23.48 deprecated
+// `ring::default_provider` in favor of post-quantum aws-lc-rs.
+#[allow(deprecated)]
 fn algorithms() -> WebPkiSupportedAlgorithms {
     rustls::crypto::ring::default_provider().signature_verification_algorithms
 }
