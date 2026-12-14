@@ -1,66 +1,18 @@
-# Validasi UI dan UX serta keputusan rilis
+# Panduan uji UI dan UX
 
-[Rencana implementasi UI dan UX](README.md) · [Mockup gabungan](mockup-ui-ux.html) · [Perilaku yang dituju](ALUR.md)
+Periksa tiga hal secara terpisah. Apakah antarmuka memanggil perintah yang benar? Apakah pengguna memahami akibatnya? Apakah input atau berkas benar-benar sampai ke komputer tujuan? Gunakan tes otomatis, uji pengguna dan uji perangkat untuk menjawab masing-masing pertanyaan.
 
-Ada tiga pertanyaan yang perlu dijawab secara terpisah. Apakah tindakan antarmuka memanggil perintah yang benar? Apakah pengguna memahami akibatnya? Apakah input atau berkas benar-benar sampai ke komputer tujuan? Tes otomatis, uji pengguna dan uji perangkat memberikan bukti untuk masing-masing pertanyaan.
-
-[Pemeriksaan implementasi](#pemeriksaan-implementasi) · [Kondisi awal](#kondisi-awal) · [Matriks penerimaan](#matriks-penerimaan) · [Regresi visual](#regresi-visual) · [Uji pengguna](#uji-pengguna) · [Aksesibilitas](#pemeriksaan-aksesibilitas) · [Pengujian otomatis](#pengujian-otomatis) · [Uji perangkat](#uji-perangkat-dan-pemulihan)
-
-## Pemeriksaan implementasi
-
-Pada 13 Desember 2026 di macOS, `HEAD` dan `origin/main` sama-sama menunjuk `d95dc03`. Hasil berikut mencakup perubahan lokal UI/UX di atas revisi tersebut. Sebelum perubahan, 458 tes UI lulus.
-
-| Pemeriksaan | Hasil | Cakupan |
-|---|---|---|
-| Node | 490 lulus | Termasuk [Home](../../desktop/ui-tests/home.test.mjs), [peran dan penerima](../../desktop/ui-tests/session.test.mjs), pairing, pengaturan, tata letak, clipboard, transfer, Broadcast dan respons yang terlambat. |
-| WKWebView | 8 dari 8 kombinasi lulus | Empat menu, delapan panel, navigasi pada jendela sempit, fokus, lebar konten, pengguliran dan pemisahan pilihan komputer dari tujuan input. |
-| Tauri dengan `dev-hooks` | 32 tindakan lulus, tanpa galat konsol | [Uji mandiri WebView](../../desktop/ui/selftest.js) pada build desktop dengan IPC simulasi. |
-| Rust desktop | 141 lulus, 1 diabaikan | Termasuk perintah tray dan kemampuan build standar. Uji serah terima installer bertanda tangan memerlukan paket QA dan kunci sementara. |
-| Rust di akar repo | 1.172 lulus, 1 diabaikan | Semua target pengujian pada host ini. Uji transfer 1 GiB disediakan khusus untuk konduktor. |
-
-**Bukti tampilan Home** — [Pengujian WebKit](../../desktop/ui-tests/webkit.swift) memuat aset aplikasi dari direktori UI. Nama, status serta susunan komputer berasal dari data sintetis. Dalam contoh ini, komputer lokal mengendalikan Office PC. Saat ruang sangat sempit, daftar perangkat menggantikan ilustrasi.
-
-| Jendela | Terang 100% | Gelap 100% | Terang 200% | Gelap 200% |
-|---|---|---|---|---|
-| 1140 × 800 | [PNG](bukti/implementasi/1140x800-1x-light.png) | [PNG](bukti/implementasi/1140x800-1x-dark.png) | [PNG](bukti/implementasi/1140x800-2x-light.png) | [PNG](bukti/implementasi/1140x800-2x-dark.png) |
-| 520 × 560 | [PNG](bukti/implementasi/520x560-1x-light.png) | [PNG](bukti/implementasi/520x560-1x-dark.png) | [PNG](bukti/implementasi/520x560-2x-light.png) | [PNG](bukti/implementasi/520x560-2x-dark.png) |
-
-**Batas validasi** — Lanjutkan ke pilot terisolasi sebelum rilis. Skenario V1–V5 baru tercakup sebagian. U1–U6, pembaca layar, izin macOS, paket Windows dan Linux, perpindahan input fisik dua arah, tujuan aktual clipboard dan file, serta pemulihan versi masih perlu dibuktikan. Pengujian ini tidak mengubah status dukungan platform.
-
-## Kondisi awal
-
-Pada 13 Desember 2026 di macOS, revisi `92f7291`, **457 dari 457 tes Node** dan **8 dari 8 kombinasi WebKit** lulus. Kombinasi tersebut mencakup 520 × 560 dan 1140 × 800, terang dan gelap, 100% dan 200%. Pemeriksaan WebKit saat ini menguji pembukaan panel, ruang isi, lebar dan fokus awal. Hasil ini menjadi acuan regresi. Pengujian manusia, pembaca layar, paket Windows dan perpindahan input fisik masih memerlukan pengukuran tersendiri.
-
-**Catatan reproduksi WebKit.** Delapan kombinasi lulus di direktori proyek dan pada salinan bersih revisi acuan di bawah direktori pengguna. Saat salinan sumber berada di direktori sementara macOS, [pemuat aset uji](../../desktop/ui-tests/webkit.swift) membandingkan awalan `/private/var` dengan `/var` setelah normalisasi dan menolak halaman. Pengulangan itu dihentikan setelah penyebab layar kosong teridentifikasi. Jalankan dari akar proyek, dengan hanya hasil uji di direktori sementara. Saat memperbarui pengujian pada P3, normalisasikan kedua jalur secara konsisten dan uji bahwa akses di luar direktori UI tetap ditolak.
-
-### Pemeriksaan prototipe gabungan
-
-Pada 13 Desember 2026, HTML gabungan dijalankan secara lokal di WKWebView macOS tanpa profil persisten. Setiap lebar menjalankan rangkaian 72 klik sintetis dengan 24 pemeriksaan perilaku. Seluruh pemeriksaan lulus di lebar 320, 360, 390, 520, 586, 685, 728, 801, 880 dan 1140 piksel CSS. Pemeriksaan lebar konten mendeteksi navigasi yang melampaui ruangnya pada 586 dan 685 piksel. Setelah jaraknya disesuaikan, pengulangan tidak mendeteksi luapan horizontal lebih dari dua piksel pada navigasi, bilah sesi, judul, area isi dan dialog.
-
-Rangkaian mencakup pemilihan tanpa perpindahan kendali, perpindahan eksplisit, pemulihan dari halaman lain, penyimpanan dan pembatalan draf, penolakan pairing, jalur file saja, tujuan kiriman kosong, jeda clipboard, Broadcast penuh dan sebagian, kendali masuk, pointer bersama, koneksi terputus dan pengembalian data demo. Untuk pemeriksaan manual, ikuti [cara mencoba prototipe](DESAIN.md#cara-mencoba-prototipe). Hasil ini hanya berlaku untuk simulasi HTML. Semua V1–V5 pada aplikasi, U1–U6 dengan peserta, perpindahan input fisik, serta penerimaan clipboard dan berkas nyata masih perlu diuji.
-
-### Reproduksi temuan
-
-Mulai dari [data sintetis](../../fixtures/ipc/app_state.json) dengan [pemuatan WebKit terisolasi](../../desktop/ui-tests/webkit.swift) dan [IPC tiruan](../../desktop/ui/lib/ipc.js). Untuk dua gambar, gunakan jendela 1140 × 800 terang pada 100%. Gunakan nama A *Mac mini*, B *MacBook*. Sisakan satu peer B daring di LAN dengan monitor ditempatkan, izin kendali dua arah, `me.controller=true`, fokus lokal, `pointer_on=null`, tanpa transfer, kandidat atau perantara. Perintah jaringan dan pemeriksaan izin memakai jawaban simulasi.
-
-| Kasus | Perubahan masukan | Hasil versi acuan |
-|---|---|---|
-| [Kendali masuk](bukti/dua-arah-kendali.png) | Atur `controlled_by.peer` ke ID B dan `broadcast=false`. Buka Devices. | Dua tombol *Take control* aktif. Kartu meminta kendali B, sidebar meminta kendali lokal kembali. |
-| [Clipboard tanpa izin tujuan](bukti/clipboard-tanpa-izin.png) | Kosongkan `controlled_by`. Atur `clipboard.paused=false`, `status=idle`, `my_perms.clip_read=true` dan `their_perms.clip_write=false`. Buka Files. | *Sync enabled* terlihat, *Send to MacBook* tidak tersedia. |
-| Pengguna baru | Hapus semua peer, sediakan satu kandidat LAN, nonaktifkan peran pengendali. Klik *Pair with a nearby computer* saat daftar sudah terlihat. | Fokus pindah ke judul *Nearby devices*. Posisi daftar tidak berubah dan tidak ada permintaan pairing. |
-| Sorotan pada peta | Pertahankan `me.controller=true`, atur `focus.mode=remote` dan `focus.peer` ke ID B. Buka Layout. | [Logika kartu](../../desktop/ui/panels/layout.js) dan [gaya peta](../../desktop/ui/style/layout.css) memberi garis Clay kepada pengendali A. [Panduan merek](../brand/src/guide.py) menempatkan garis ini pada penerima B. |
-
-Pada P0, jadikan masukan tersebut sebagai data uji berulang. Buat pengujian perilaku yang diinginkan sebelum mengubah kode. Pastikan setiap tes baru mendeteksi masalah di versi acuan dan lulus dengan perbaikannya. Hindari mengunci reproduksi yang salah sebagai perilaku permanen.
+[Matriks penerimaan](#matriks-penerimaan) · [Regresi visual](#regresi-visual) · [Uji pengguna](#uji-pengguna) · [Aksesibilitas](#pemeriksaan-aksesibilitas) · [Pengujian otomatis](#pengujian-otomatis) · [Uji perangkat](#uji-perangkat-dan-pemulihan) · [Lembar keputusan](#lembar-keputusan) · [Arsip](#arsip)
 
 ## Matriks penerimaan
 
-Matriks memuat **32 skenario penerimaan** untuk [paket kerja](README.md#paket-kerja). Setiap kasus memeriksa tampilan dan akibatnya. Bila ada perintah, periksa jenis, jumlah, argumen, ID dan kondisi sesudahnya. Untuk tindakan yang harus ditahan, periksa bahwa tidak ada perintah berisiko yang terkirim.
+Matriks memuat **32 skenario penerimaan**. Setiap kasus memeriksa tampilan dan akibatnya. Bila ada perintah, periksa jenis, jumlah, argumen, ID dan kondisi sesudahnya. Untuk tindakan yang harus ditahan, periksa bahwa tidak ada perintah berisiko yang terkirim.
 
 ### Regresi visual
 
-Gunakan [mockup gabungan](mockup-ui-ux.html) untuk menyepakati komposisi dan interaksi. Ulangi V1–V5 pada WebView aplikasi dengan data sintetis. Untuk setiap pasangan gambar acuan dan kandidat, samakan keadaan, ukuran, tema, pembesaran, OS dan skala layar. Simpan gambar serta hasil pemeriksaan status dan fokus. Tinjau perubahan sebelum mengganti gambar acuan. Bedakan hasil simulasi dari bukti input fisik.
+Jalankan V1–V5 pada WebView aplikasi dengan [data sintetis](../fixtures/ipc/app_state.json). Untuk setiap pasangan gambar acuan dan kandidat, samakan keadaan, ukuran, tema, pembesaran, OS dan skala layar. Simpan gambar serta hasil pemeriksaan status dan fokus. Tinjau perubahan sebelum mengganti gambar acuan. Bedakan hasil simulasi dari bukti input fisik.
 
-Bandingkan keempat menu dengan [usulan visual MacBook](sumber-macbook/README.md) memakai [pemetaan keputusan](DESAIN.md#dari-usulan-ui-ke-keputusan-produk). Di halaman utama, peta dan status sesi harus lebih menonjol daripada tombol pairing setelah perangkat terhubung. Di daftar, periksa apakah jarak dan pemisah baris cukup untuk membedakan kelompok tanpa kartu bersarang atau bayangan bertumpuk.
+Di halaman utama, peta dan status sesi harus lebih menonjol daripada tombol pairing setelah perangkat terhubung. Di daftar, periksa apakah jarak dan pemisah baris cukup untuk membedakan kelompok tanpa kartu bersarang atau bayangan bertumpuk.
 
 | ID | Skenario | Lulus bila |
 |---|---|---|
@@ -131,7 +83,7 @@ Untuk U1–U5, bacakan tujuan tanpa menyebut menu atau label yang diharapkan. Ca
 
 Hitung keberhasilan tanpa bantuan sebagai jumlah peserta yang mencapai hasil dengan benar tanpa petunjuk dibagi semua peserta yang memulai tugas itu. Laporkan angka mentah per kelompok. Untuk U1–U5, tambahkan median waktu peserta yang berhasil beserta jumlahnya. Jangan menghapus percobaan gagal dari penyebut. Bandingkan waktu penyelesaian hanya untuk tugas dan konfigurasi yang setara. Bedakan waktu menemukan tombol pada U2 dari waktu teknis perangkat melepaskan input.
 
-**Keputusan.** Target ini perlu dikalibrasi setelah P0. Jika tugas tidak memenuhi target atau muncul kebingungan berulang, perbaiki bagian terkait dan uji ulang dengan peserta yang belum melihat solusi. Satu kejadian salah tujuan, pengiriman tanpa persetujuan, hak tambahan, kehilangan kendali atau kerusakan file menghentikan perluasan pilot. Jika peserta atau perangkat belum tersedia, catat tugas yang belum diuji secara terbuka.
+**Keputusan.** Sesuaikan target setelah mengukur hasil pada versi acuan. Jika tugas tidak memenuhi target atau muncul kebingungan berulang, perbaiki bagian terkait dan uji ulang dengan peserta yang belum melihat solusi. Satu kejadian salah tujuan, pengiriman tanpa persetujuan, hak tambahan, kehilangan kendali atau kerusakan file menghentikan perluasan pilot. Jika peserta atau perangkat belum tersedia, catat tugas yang belum diuji secara terbuka.
 
 ## Pemeriksaan aksesibilitas
 
@@ -147,14 +99,14 @@ Gunakan pedoman berikut sebagai acuan desain WebView. Hasil seluruh pemeriksaan 
 
 ### Pengujian otomatis
 
-Perluas tes UI menggunakan [harness proyek](../../desktop/ui-tests/harness.mjs). Gunakan `devices`, `onboarding` dan `connect` untuk A, `layout` dan `geometry` untuk W, `shell`, `pointer` dan `identity` untuk K dan N, `transfer` untuk S, `broadcast` untuk B, serta `settings` dan `selftest` untuk X. Tambahkan tes kecil untuk fungsi pemilih status. Gunakan perbandingan efek perintah antarbahasa untuk navigasi JS dan tray Rust.
+Perluas tes UI menggunakan [harness proyek](../desktop/ui-tests/harness.mjs). Gunakan `devices`, `onboarding` dan `connect` untuk A, `layout` dan `geometry` untuk W, `shell`, `pointer` dan `identity` untuk K dan N, `transfer` untuk S, `broadcast` untuk B, serta `settings` dan `selftest` untuk X. Tambahkan tes kecil untuk fungsi pemilih status. Gunakan perbandingan efek perintah antarbahasa untuk navigasi JS dan tray Rust.
 
-Untuk V1–V5, perluas [tes Layout](../../desktop/ui-tests/layout.test.mjs), [sesi](../../desktop/ui-tests/shell.test.mjs) dan [matriks WebKit](../../desktop/ui-tests/webkit.swift). Periksa penanda penerima, fokus dan pilihan secara independen saat ID penerima berubah tanpa perubahan peran. Simulasikan peralihan halaman dan periksa jumlah perintah IPC.
+Untuk V1–V5, perluas [tes Layout](../desktop/ui-tests/layout.test.mjs), [sesi](../desktop/ui-tests/shell.test.mjs) dan [matriks WebKit](../desktop/ui-tests/webkit.swift). Periksa penanda penerima, fokus dan pilihan secara independen saat ID penerima berubah tanpa perubahan peran. Simulasikan peralihan halaman dan periksa jumlah perintah IPC.
 
-Jalankan dari akar repo. Jalankan build `dev-hooks` dan build standar secara berurutan karena [build.rs](../../desktop/build.rs) membuat dan membersihkan berkas izin di direktori sumber yang sama. Pengujian paralel sempat membuat tes `dev_fixtures_exists_only_with_dev_hooks` membaca berkas milik build lain. Pengulangan berurutan lulus dan build standar terakhir sudah bebas dari kedua berkas izin pengujian.
+Jalankan perintah berikut dari akar repositori. Langkah Swift dan uji mandiri di bawah ini menggunakan macOS. Untuk Windows dan Linux, ikuti [langkah WebView di CI](../.github/workflows/ci.yml). Gunakan build standar untuk uji perangkat fisik. [Skrip build](../desktop/build.rs) memisahkan izin dan kapabilitas setiap build di `OUT_DIR`.
 
 ```sh
-node --test desktop/ui-tests/*.test.mjs
+node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
 swift desktop/ui-tests/webkit.swift "$(mktemp -d)"
 
 # Uji mandiri macOS dengan IPC tiruan di paket dev-hooks
@@ -170,21 +122,21 @@ cargo fmt --all -- --check
 cargo fmt --manifest-path desktop/Cargo.toml -- --check
 ```
 
-Cakup [pairing](../../tests/engine_pairing.rs), [kendali](../../tests/engine_control.rs), [pointer bersama](../../tests/engine_shared.rs), [Broadcast](../../tests/engine_broadcast.rs), [sharing](../../tests/engine_sharing.rs), [clipboard](../../src/clip_sync.rs) dan [snapshot IPC](../../tests/ipc_snapshot.rs) sesuai perubahan. Ikuti [panduan kontribusi](../../CONTRIBUTING.md) untuk adaptor OS. Setiap pekerjaan yang mengubah UI perlu laporan tanpa galat konsol dan tanpa aksi wajib yang hilang atau dilewati. Gunakan hanya data sintetis dalam artefak CI.
+Cakup [pairing](../tests/engine_pairing.rs), [kendali](../tests/engine_control.rs), [pointer bersama](../tests/engine_shared.rs), [Broadcast](../tests/engine_broadcast.rs), [sharing](../tests/engine_sharing.rs), [clipboard](../src/clip_sync.rs) dan [snapshot IPC](../tests/ipc_snapshot.rs) sesuai perubahan. Ikuti [panduan kontribusi](../CONTRIBUTING.md) untuk adaptor OS. Setiap pekerjaan yang mengubah UI perlu laporan tanpa galat konsol dan tanpa aksi wajib yang hilang atau dilewati. Gunakan hanya data sintetis dalam artefak CI.
 
-**Kinerja antarmuka.** Bandingkan jendela terbuka, tersembunyi, serta saat transfer berlangsung pada perangkat dan kondisi daya yang sama. Catat jumlah pembaruan DOM, CPU dan memori proses utama beserta WebView, waktu menuju tampilan yang bisa digunakan, dan jeda dari klik hingga perubahan visual. Ulangi dengan aliran snapshot hingga 10 Hz dan progres per tawaran hingga 4 Hz sesuai [kontrak event](../../src/engine/api.rs). Pastikan progres transfer tidak membuat ulang peta, menggeser fokus atau memulai permintaan jaringan. Selidiki kenaikan yang konsisten dibanding acuan. Ukur latensi input lintas komputer secara terpisah.
+**Kinerja antarmuka.** Bandingkan jendela terbuka, tersembunyi, serta saat transfer berlangsung pada perangkat dan kondisi daya yang sama. Catat jumlah pembaruan DOM, CPU dan memori proses utama beserta WebView, waktu menuju tampilan yang bisa digunakan, dan jeda dari klik hingga perubahan visual. Ulangi dengan aliran snapshot hingga 10 Hz dan progres per tawaran hingga 4 Hz sesuai [kontrak event](../src/engine/api.rs). Pastikan progres transfer tidak membuat ulang peta, menggeser fokus atau memulai permintaan jaringan. Selidiki kenaikan yang konsisten dibanding acuan. Ukur latensi input lintas komputer secara terpisah.
 
 ### Uji perangkat dan pemulihan
 
-1. Gunakan akun uji dengan clipboard sintetis dan dokumen kosong. Pakai [profil uji terpisah](../../desktop/src/profile.rs) dan port berbeda bila perlu. Profil aplikasi saja tidak memisahkan clipboard sistem atau perangkat input. Verifikasi executable, profil, versi, revisi dan hash paket. Izin harus dinilai untuk aplikasi yang benar-benar dijalankan. Pastikan ada jalan kembali lokal sebelum mengirim input. Hindari penggunaan clipboard harian, kode pairing, alamat, nama asli atau jalur sensitif dalam laporan.
-2. Uji **Mac mini ↔ MacBook**, lalu **Mac ↔ Windows x64** dalam kedua arah. Gunakan LAN dahulu lalu Tailscale jika tersedia. Catat jalur aktual, konfigurasi multi-monitor dan skala berbeda. Lakukan sepuluh perpindahan pulang-pergi per arah yang diuji. Verifikasi ketikan sintetis masuk tepat sekali, kursor kembali terlihat dan tidak ada tombol tertahan. Ikuti [GF-MAC2](../gerbang/GF-MAC2.md), [GF-WIN](../gerbang/GF-WIN.md), [GF-KEY](../gerbang/GF-KEY.md), [GF-LAN](../gerbang/GF-LAN.md) dan [GF-TS](../gerbang/GF-TS.md).
-3. Uji putus jaringan, kunci layar, tidur, bangun dan sambung ulang. Gunakan [prosedur pengukuran pemulihan](../gerbang/README.md#measuring-release-timing-ap) untuk batas terkoreksi ≤2 detik dalam skenario yang relevan. Rujuk [GF-PERF](../gerbang/GF-PERF.md) untuk pengukuran latensi dan ketidakpastian jam. Uji pembagian pointer pada dua mesin, lalu jaringan tiga komputer lengkap dan parsial sesuai [GF-POINTER](../gerbang/GF-POINTER.md).
+1. Gunakan akun uji dengan clipboard sintetis dan dokumen kosong. Pakai [profil uji terpisah](../desktop/src/profile.rs) dan port berbeda bila perlu. Profil aplikasi saja tidak memisahkan clipboard sistem atau perangkat input. Verifikasi executable, profil, versi, revisi dan hash paket. Izin harus dinilai untuk aplikasi yang benar-benar dijalankan. Pastikan ada jalan kembali lokal sebelum mengirim input. Hindari penggunaan clipboard harian, kode pairing, alamat, nama asli atau jalur sensitif dalam laporan.
+2. Uji **Mac mini ↔ MacBook**, lalu **Mac ↔ Windows x64** dalam kedua arah. Gunakan LAN dahulu lalu Tailscale jika tersedia. Catat jalur aktual, konfigurasi multi-monitor dan skala berbeda. Lakukan sepuluh perpindahan pulang-pergi per arah yang diuji. Verifikasi ketikan sintetis masuk tepat sekali, kursor kembali terlihat dan tidak ada tombol tertahan. Ikuti [GF-MAC2](gerbang/GF-MAC2.md), [GF-WIN](gerbang/GF-WIN.md), [GF-KEY](gerbang/GF-KEY.md), [GF-LAN](gerbang/GF-LAN.md) dan [GF-TS](gerbang/GF-TS.md).
+3. Uji putus jaringan, kunci layar, tidur, bangun dan sambung ulang. Gunakan [prosedur pengukuran pemulihan](gerbang/README.md#measuring-release-timing-ap) untuk batas terkoreksi ≤2 detik dalam skenario yang relevan. Rujuk [GF-PERF](gerbang/GF-PERF.md) untuk pengukuran latensi dan ketidakpastian jam. Uji pembagian pointer pada dua mesin, lalu jaringan tiga komputer lengkap dan parsial sesuai [GF-POINTER](gerbang/GF-POINTER.md).
 4. Uji dengan tiga komputer untuk clipboard multi-tujuan, salinan sebelum mulai atau selama jeda, pergantian fokus dan Broadcast sebagian. Periksa hash dan ukuran file, nama konflik dan hasil parsial di perangkat tujuan. Ikuti prosedur empat komputer untuk GF-LAN.9 bila mengklaim skenario itu.
-5. Untuk [GF-DIST](../gerbang/GF-DIST.md), bandingkan pemasangan baru, peningkatan dari profil terisi dan paket pemulihan yang kompatibel. Verifikasi pasangan, izin termasuk yang telah dicabut, tata letak, folder penerimaan, pintasan, autostart dan kemampuan membuka kembali dari tray. Pastikan perubahan status koneksi tidak dianggap perubahan kepercayaan. Jangan mengaktifkan `dev-hooks` pada paket distribusi.
+5. Untuk [GF-DIST](gerbang/GF-DIST.md), bandingkan pemasangan baru, peningkatan dari profil terisi dan paket pemulihan yang kompatibel. Verifikasi pasangan, izin termasuk yang telah dicabut, tata letak, folder penerimaan, pintasan, autostart dan kemampuan membuka kembali dari tray. Pastikan perubahan status koneksi tidak dianggap perubahan kepercayaan. Jangan mengaktifkan `dev-hooks` pada paket distribusi.
 
 ### Lembar keputusan
 
-Catat satu baris per skenario, revisi, arah, jalur dan kelompok peserta. Pisahkan hasil mockup, WebView dan perangkat fisik. Laporkan cakupan **32 skenario termasuk V1–V5** dan **6 tugas termasuk U6**. Tandai yang belum dijalankan. Untuk gerbang resmi gunakan [status dan format bukti repo](../gerbang/README.md). Hasil UI saja tidak mengubah [matriks dukungan](../matriks-kemampuan.md).
+Catat satu baris per skenario, revisi, arah, jalur dan kelompok peserta. Pisahkan hasil simulasi WebView dari hasil pengujian perangkat fisik. Laporkan cakupan **32 skenario termasuk V1–V5** dan **6 tugas termasuk U6**. Tandai yang belum dijalankan. Untuk gerbang resmi gunakan [status dan format bukti repo](gerbang/README.md). Hasil UI saja tidak mengubah [matriks dukungan](matriks-kemampuan.md).
 
 | Kasus dan revisi | Platform, arah dan kondisi | Hasil yang diharapkan | Hasil aktual dan ukuran | Status dan bukti yang disamarkan | Pemilik tindak lanjut |
 |---|---|---|---|---|---|
@@ -193,3 +145,11 @@ Catat satu baris per skenario, revisi, arah, jalur dan kelompok peserta. Pisahka
 | U1–U5 dan kasus teknis lain | | | | Belum diuji | |
 
 **Lanjutkan** bila skenario wajib untuk cakupan kandidat lulus, target pemahaman tercapai, tidak ada kegagalan kritis, dan paket pemulihan teruji. **Tahan** cakupan yang bukti fisik atau penggunaannya belum memadai. **Kembali ke susunan lama** bila muncul regresi kritis yang tidak dapat segera diatasi. Dokumentasikan perubahan, izin yang harus tetap berlaku, kasus regresi baru dan hasil pengujian ulang sebelum mengubah keputusan.
+
+## Arsip
+
+Tag `v0.1.33-alpha` menyimpan dokumen dan bukti pengujian terdahulu. Catat hasil baru di [lembar keputusan](#lembar-keputusan) beserta revisi yang diuji.
+
+- [Audit UI dan UX beserta tangkapan layar](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/audit-ui-ux)
+- [Audit 12 Desember 2026, rencana perbaikan dan bukti verifikasi](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/audit-2026-12-12)
+- [Rencana UX dan kedua prototipe](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/rencana-ux), [hasil uji awal](https://github.com/rutofui/Tetituts/blob/v0.1.33-alpha/docs/rencana-ux/VALIDASI.md) dan [tangkapan layar pembanding](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/rencana-ux/bukti)

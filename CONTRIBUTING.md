@@ -79,6 +79,8 @@ cargo test --locked --manifest-path platform/linux/Cargo.toml --all-features \
 
 ### Physical and performance checks
 
+Use the [UI and UX test guide](docs/uji-ui-ux.md) for acceptance scenarios, accessibility checks and user testing. The [archive](docs/uji-ui-ux.md#arsip) links to earlier audits, screenshots and prototypes.
+
 The full local suite includes four quantitative link tests for latency and socket queues. Shared GitHub runners can introduce scheduling delays that affect these measurements. The automatic CI run keeps the functional link tests enabled. To collect the four measurements in Actions, run **CI** manually with **Include link latency and queue measurements** checked.
 
 For input, clipboard, pairing, or transfer changes, test on two physical devices if available. Record the OS versions, connection type, direction, and result. Note where your verification used a simulated peer, cross-compilation, or a single machine. [Hardware test procedures](docs/gerbang/README.md).

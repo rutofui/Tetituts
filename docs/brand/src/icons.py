@@ -75,7 +75,6 @@ from PIL import Image
 
 png = lambda name: Image.open(sp / "iconpng" / f"{name}.png").convert("RGBA")
 icons = repo / "desktop" / "icons"
-png("win-32").save(icons / "32x32.png")
 png("win-32").save(icons / "icon.png")
 png("win-128").save(icons / "128x128.png")
 png("win-256").save(icons / "128x128@2x.png")
