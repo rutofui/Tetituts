@@ -466,7 +466,7 @@ impl XferPart {
                     && self
                         .meta
                         .get(&offer)
-                        .is_some_and(|m| m.purpose == Purpose::Drop)
+                        .is_some_and(|m| m.purpose != Purpose::Clipboard)
                 {
                     self.mgr.interrupted_publication(
                         offer,

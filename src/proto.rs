@@ -90,6 +90,8 @@ bitflags::bitflags! {
         /// peer berizin mana pun, bukan hanya dari pengendali.
         const CLIP_MESH        = 1 << 13;
         const PEER_METADATA    = 1 << 14;
+        /// Application-rendered file cursor over an open destination folder.
+        const FOLDER_DRAG      = 1 << 15;
     }
 }
 
@@ -312,6 +314,30 @@ pub enum EntryOutcome {
 
 // ---------------------------------------------------------------- pesan
 
+/// Coordinates are fractions of one destination monitor (0..=65535).
+/// No remote filesystem path or command crosses the link.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FolderGesture {
+    Enter {
+        #[serde(deserialize_with = "bounded::monitor_id")]
+        monitor: String,
+        count: u16,
+        x: u16,
+        y: u16,
+    },
+    Move {
+        x: u16,
+        y: u16,
+    },
+    Release {
+        x: u16,
+        y: u16,
+    },
+    Cancel,
+    Placed,
+    Rejected,
+}
+
 /// Urutan varian adalah bagian dari format kawat (indeks varian postcard);
 /// varian baru hanya boleh ditambahkan di akhir.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,6 +503,10 @@ pub enum Message {
         #[serde(deserialize_with = "bounded::label")]
         receive_label: String,
     },
+    FolderDrag {
+        offer: OfferId,
+        event: FolderGesture,
+    },
 }
 
 impl Message {
@@ -533,6 +563,12 @@ impl Message {
                 check_monitors("Hello.monitors", monitors)?;
                 check_str("Hello.receive_label", receive_label, MAX_LABEL_BYTES)
             }
+            Message::FolderDrag { event, .. } => match event {
+                FolderGesture::Enter { monitor, .. } => {
+                    check_str("FolderDrag.monitor", monitor, MAX_MONITOR_ID_BYTES)
+                }
+                _ => Ok(()),
+            },
             Message::PeerMetadata {
                 name,
                 receive_label,
@@ -1361,7 +1397,7 @@ mod tests {
         }
     }
 
-    /// Satu contoh untuk SETIAP varian `Message` (28), urut sesuai deklarasi.
+    /// Satu contoh untuk SETIAP varian `Message` (29), urut sesuai deklarasi.
     pub(crate) fn samples() -> Vec<Message> {
         vec![
             Message::Hello {
@@ -1523,6 +1559,15 @@ mod tests {
                 name: "Office".into(),
                 receive_label: "Downloads".into(),
             },
+            Message::FolderDrag {
+                offer: [3; 16],
+                event: FolderGesture::Enter {
+                    monitor: "left".into(),
+                    count: 2,
+                    x: 0,
+                    y: 32768,
+                },
+            },
         ]
     }
 
@@ -1623,7 +1668,7 @@ mod tests {
     fn samples_cover_all_variants() {
         // indeks varian postcard = byte pertama untuk varian < 128
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
-        assert_eq!(idx, (0..28).collect::<Vec<u8>>());
+        assert_eq!(idx, (0..29).collect::<Vec<u8>>());
     }
 
     #[test]
@@ -1919,6 +1964,7 @@ mod tests {
             Normal, // ClipPrepareProgress
             High,   // Holder
             Normal, // PeerMetadata
+            Normal, // FolderDrag
         ];
         let got: Vec<Priority> = samples().iter().map(|m| m.priority()).collect();
         assert_eq!(got, expect);

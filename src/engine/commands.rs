@@ -70,6 +70,7 @@ impl Engine {
                 auto_connect,
                 swap_ctrl_cmd,
             } => self.cmd_set_peer_options(peer, auto_connect, swap_ctrl_cmd),
+            Cmd::SetFileOptions { peer, files } => self.cmd_set_file_options(peer, files),
             Cmd::SetController(on) => self.cmd_set_controller(on),
             Cmd::GetLayout => self.cmd_get_layout(),
             Cmd::PreviewLayout { req, doc } => self.cmd_preview_layout(req, doc),
@@ -109,6 +110,18 @@ impl Engine {
                 paths,
                 relayed,
             } => self.send_on_route(peer, paths, Some(relayed), None),
+            Cmd::SendGesture { edge, offer, event } => self.send_gesture(*edge, offer, event),
+            Cmd::AnswerGesture { notice, folder } => self.answer_gesture(*notice, folder),
+            Cmd::SendDroppedFiles { edge, offer, paths } => self.send_drop(edge, offer, paths),
+            Cmd::SendEdgeFiles { edge, paths } => {
+                // Revalidate immediately before sending, on the same actor turn.
+                if edge.cross_screen || !self.build_state().file_edges().contains(&edge) {
+                    return Err(invalid(
+                        "The screen edge, connection or file permissions changed. Drag again.",
+                    ));
+                }
+                self.send_on_route(edge.peer, paths, Some(false), None)
+            }
             Cmd::SendFilesVia { peer, paths, via } => {
                 self.send_on_route(peer, paths, Some(true), Some(via))
             }

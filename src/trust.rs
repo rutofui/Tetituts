@@ -68,6 +68,7 @@ impl TrustedPeer {
             options: PeerOptions {
                 auto_connect: true,
                 swap_ctrl_cmd: false,
+                files: Default::default(),
             },
             addresses: Vec::new(),
             pending: false,
@@ -97,6 +98,7 @@ impl TrustedPeer {
             options: PeerOptions {
                 auto_connect: record.auto_connect,
                 swap_ctrl_cmd: record.swap_ctrl_cmd,
+                files: record.files,
             },
             addresses: record.addresses.clone(),
             pending: record.pending,
@@ -114,6 +116,7 @@ impl TrustedPeer {
             addresses: self.addresses.clone(),
             auto_connect: self.options.auto_connect,
             swap_ctrl_cmd: self.options.swap_ctrl_cmd,
+            files: self.options.files,
             pending: self.pending,
             added_at: self.added_at,
         }

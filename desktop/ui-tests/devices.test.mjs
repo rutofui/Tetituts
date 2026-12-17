@@ -1852,3 +1852,86 @@ test("a first control trial requires a real route and never generates input", as
   assert.equal(cmds(m, "focus_set").length, 0);
   m.panel.unmount();
 });
+
+test("file options apply to one peer and report the current screen edge", async () => {
+  const s = localState();
+  s.layout.routes = [{ from: ["self", "src"], to: [P3, "dst"], side: "right" }];
+  s.peers[0].my_perms.files_send = true;
+  s.peers[0].my_perms.files_receive = true;
+  s.peers[0].their_perms.files_receive = true;
+  const m = await open(s, { os: "windows" });
+  const row = () => q(m, `[data-peer="${P3}"]`);
+  const option = key => row().querySelector(`[data-option="${key}"]`);
+  assert.match(row().querySelector('[data-field="edge-hint"]').textContent, /right edge/);
+  const enable = key => {
+    const input = option(key);
+    assert.equal(input.checked, false);
+    input.checked = true;
+    input.dispatch("change");
+  };
+  enable("edge_send");
+  enable("accept_direct");
+  await tick();
+  assert.deepEqual(cmds(m, "peer_set_options").map(c => c.args), [
+    { peer: P3, files: { edge_send: true, cross_screen: false, allow_drop: false, accept_direct: false } },
+    { peer: P3, files: { edge_send: true, cross_screen: false, allow_drop: false, accept_direct: true } },
+  ]);
+  enable("cross_screen");
+  enable("allow_drop");
+  await tick();
+  assert.equal(option("edge_send").checked, false);
+  assert.deepEqual(cmds(m, "peer_set_options").at(-1).args.files,
+    { edge_send: false, cross_screen: true, allow_drop: true, accept_direct: true });
+  enable("edge_send");
+  await tick();
+  assert.equal(option("cross_screen").checked, false);
+  s.peers[0].options.files = { edge_send: true, allow_drop: true, accept_direct: true };
+  s.layout.routes = [];
+  m.panel.update(s);
+  assert.ok(option("edge_send").checked);
+  assert.match(row().querySelector('[data-field="edge-hint"]').textContent, /Place the displays/);
+  m.panel.unmount();
+  const other = await open(localState(), { os: "macos" });
+  assert.equal(qa(other, '[data-option="edge_send"]').length, 0);
+  assert.ok(qa(other, '[data-option="accept_direct"]').length);
+  other.panel.unmount();
+});
+
+test("Finder can send and receive cross-screen without enabling instant edge send", async () => {
+  const s = localState(), p = s.peers[0];
+  s.layout.routes = [{ from: ["self", "mac"], to: [P3, "win"], side: "left" }];
+  s.os_permissions = { ...s.os_permissions, accessibility: "denied" };
+  p.os = "windows";
+  p.my_perms.files_send = p.my_perms.files_receive = p.their_perms.files_receive = true;
+  p.caps = [...p.caps, "folder_drag"];
+  const m = await open(s, { os: "macos" });
+  const row = q(m, '[data-peer="' + P3 + '"]');
+  assert.match(row.querySelector('[data-field="edge-hint"]').textContent, /Finder.*left edge.*Explorer/);
+  assert.match(row.querySelector('[data-action="drag-permissions"]').textContent, /Review Mac permissions/);
+  assert.ok(!row.querySelector('[data-option="edge_send"]'));
+  for (const key of ["cross_screen", "allow_drop"]) {
+    const input = row.querySelector('[data-option="' + key + '"]');
+    assert.equal(input.checked, false);
+    input.checked = true;
+    input.dispatch("change");
+  }
+  await tick();
+  assert.deepEqual(cmds(m,"peer_set_options").at(-1).args.files,
+    { edge_send:false, cross_screen:true, allow_drop:true, accept_direct:false });
+  m.panel.unmount();
+});
+
+test("Windows explains when the connected Mac needs a newer build", async () => {
+  const s = localState(), p = s.peers[0];
+  p.os = "macos";
+  p.my_perms.files_send = p.their_perms.files_receive = true;
+  p.options.files = {cross_screen:true};
+  s.layout.routes = [{ from: ["self","windows"], to: [P3,"mac"], side: "right" }];
+  const m = await open(s, { os:"windows" });
+  const hint = () => q(m, '[data-peer="' + P3 + '"]').querySelector('[data-field="edge-hint"]').textContent;
+  assert.match(hint(), /compatible Tetituts/);
+  p.caps.push("folder_drag");
+  m.panel.update(s);
+  assert.match(hint(), /Explorer.*right edge.*Finder/);
+  m.panel.unmount();
+});

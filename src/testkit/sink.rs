@@ -90,12 +90,14 @@ impl State {
 /// `Motion` selalu didukung.
 pub struct RecordingSink {
     shared: Arc<Mutex<State>>,
+    drag: Arc<crate::ports::SharedDragSource>,
 }
 
 /// Pegangan bersama; tetap berlaku setelah sink dipindah ke `Box<dyn InputSink>`.
 #[derive(Clone)]
 pub struct SinkHandle {
     shared: Arc<Mutex<State>>,
+    pub drag: Arc<crate::ports::SharedDragSource>,
 }
 
 impl RecordingSink {
@@ -111,6 +113,7 @@ impl RecordingSink {
 
     pub fn with_caps(caps: SinkCaps) -> Self {
         Self {
+            drag: Arc::default(),
             shared: Arc::new(Mutex::new(State {
                 caps,
                 inputs: Vec::new(),
@@ -138,6 +141,7 @@ impl RecordingSink {
     pub fn handle(&self) -> SinkHandle {
         SinkHandle {
             shared: self.shared.clone(),
+            drag: self.drag.clone(),
         }
     }
 }
@@ -161,6 +165,10 @@ fn supported(caps: &SinkCaps, input: &Input) -> bool {
 }
 
 impl InputSink for RecordingSink {
+    fn shared_drag(&self) -> Option<&crate::ports::SharedDragSource> {
+        Some(&self.drag)
+    }
+
     fn caps(&self) -> SinkCaps {
         lock(&self.shared).caps
     }

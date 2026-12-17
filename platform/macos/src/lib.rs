@@ -24,6 +24,10 @@ pub mod cursor;
 pub mod display;
 #[cfg(target_os = "macos")]
 pub mod drag;
+#[cfg(any(target_os = "macos", test))]
+pub mod edge_drop;
+#[cfg(target_os = "macos")]
+pub mod folder_drop;
 #[cfg(target_os = "macos")]
 pub mod inject;
 #[cfg(target_os = "macos")]

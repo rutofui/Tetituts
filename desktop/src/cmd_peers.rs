@@ -49,14 +49,21 @@ pub fn peer_set_perms(
 pub fn peer_set_options(
     rt: tauri::State<'_, Rt>,
     peer: PeerArg,
-    auto_connect: bool,
-    swap_ctrl_cmd: bool,
+    auto_connect: Option<bool>,
+    swap_ctrl_cmd: Option<bool>,
+    files: Option<tetituts::engine::api::FileOptions>,
 ) -> Result<(), EngineError> {
-    rt.done(EngineCommand::SetPeerOptions {
-        peer: peer.device_id(),
-        auto_connect,
-        swap_ctrl_cmd,
-    })
+    let peer = peer.device_id();
+    let cmd = match (auto_connect, swap_ctrl_cmd, files) {
+        (Some(auto_connect), Some(swap_ctrl_cmd), None) => EngineCommand::SetPeerOptions {
+            peer,
+            auto_connect,
+            swap_ctrl_cmd,
+        },
+        (None, None, Some(files)) => EngineCommand::SetFileOptions { peer, files },
+        _ => return Err(crate::ipc::invalid("Choose one group of device options.")),
+    };
+    rt.done(cmd)
 }
 
 #[cfg(test)]
@@ -73,7 +80,7 @@ mod tests {
         peer_disconnect(h.rt(), P).unwrap();
         peer_forget(h.rt(), P).unwrap();
         peer_set_perms(h.rt(), P, Perms::default()).unwrap();
-        peer_set_options(h.rt(), P, true, false).unwrap();
+        peer_set_options(h.rt(), P, Some(true), Some(false), None).unwrap();
         let id = [0x11; 32];
         assert_eq!(
             h.sent(),

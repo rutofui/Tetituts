@@ -2760,6 +2760,7 @@ checksum = "d49e936b501e5c5bf01fda3a9452ff86dc3ea98ad5f283e1455153142d97518c"
 dependencies = [
  "bitflags",
  "block2",
+ "libc",
  "objc2",
  "objc2-core-foundation",
  "objc2-foundation",
@@ -4928,6 +4929,7 @@ name = "tetituts-platform-macos"
 version = "0.1.0"
 dependencies = [
  "block2",
+ "cc",
  "dispatch2",
  "objc2",
  "objc2-app-kit",
@@ -4946,6 +4948,7 @@ version = "0.1.0"
 dependencies = [
  "tetituts",
  "windows",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

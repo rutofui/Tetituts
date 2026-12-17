@@ -134,6 +134,9 @@
 .dev-check { display: flex; gap: 8px; align-items: baseline; padding-block: 3px; min-height: 24px; }
 .dev-check input { flex: none; }
 .dev-details .dev-hint, .dev-dialog .dev-hint { font-size: .9em; }
+.dev-file-options .dev-check { align-items: center; }
+.dev-file-options .dev-hint { margin: 2px 0 8px; }
+.dev-file-options [data-action="edge-layout"] { margin-bottom: 8px; }
 .dev-options { display: flex; flex-wrap: wrap; gap: 4px 16px; }
 .dev-options .dev-check { align-items: center; cursor: pointer; }
 .dev-details .dev-options { padding-block: 8px; border-block: 1px solid var(--line); }

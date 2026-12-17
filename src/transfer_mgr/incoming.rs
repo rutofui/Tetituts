@@ -294,7 +294,7 @@ impl TransferMgr {
             return;
         };
         if x.role != Role::In
-            || x.purpose != Purpose::Drop
+            || x.purpose == Purpose::Clipboard
             || !Arc::ptr_eq(cancel, &x.flags.cancel)
             || !matches!(x.phase, Phase::Publishing | Phase::Terminal)
             || matches!(x.terminal, Some(TransferState::Done { .. }))

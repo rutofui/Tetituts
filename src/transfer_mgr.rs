@@ -948,6 +948,7 @@ impl TransferMgr {
             .map(|x| TransferView {
                 review: (x.role == Role::In && x.phase == Phase::AwaitUser).then(|| {
                     crate::engine::api::OfferReview {
+                        drop_folder: None,
                         token: x.seq.to_string(),
                         entries: x.entries.iter().map(|e| (e.path.clone(), e.size)).collect(),
                     }

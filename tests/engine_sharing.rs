@@ -616,6 +616,481 @@ fn hub_restart_then_next_clipboard_is_delivered() {
 
 // ================================================================== berkas
 
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn cross_screen_file_drag_windows_back_to_the_mac_driving_the_pointer() {
+    use tetituts::engine::api::FileOptions;
+    use tetituts::proto::{FolderGesture as G, Os};
+    let (tx_w, rx_w) = std::sync::mpsc::sync_channel(16);
+    let (tx_m, rx_m) = std::sync::mpsc::sync_channel(16);
+    let start = |name, os, tx| {
+        let mut o = PeerOpts::new(name).controller().sharing();
+        o.os = Some(os);
+        o.folder_drag = Some(tx);
+        let p = TestPeer::start(o);
+        update_settings(&p, |s| {
+            s.shared_pointer = true;
+            s.auto_accept_files = os == Os::Macos;
+        });
+        p
+    };
+    let mac = start("mac", Os::Macos, tx_m);
+    let win = start("win", Os::Windows, tx_w);
+    pair_with(
+        &mac,
+        &win,
+        PairOpts {
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            ..Default::default()
+        },
+    );
+    wait_session(&mac, &win);
+    apply_layout(&mac, &[win.id]);
+    for (a, b) in [(&mac, &win), (&win, &mac)] {
+        a.call_ok(Cmd::SetFileOptions {
+            peer: b.id,
+            files: FileOptions {
+                cross_screen: true,
+                allow_drop: true,
+                ..Default::default()
+            },
+        });
+    }
+    let input = |input| {
+        mac.source.emit(Captured::Input {
+            input,
+            at: Instant::now(),
+        })
+    };
+    let motion = |dx| input(Input::Motion { dx, dy: 0 });
+    motion(20);
+    win.expect_state("Windows follows the Mac", |s| s.pointer_on == Some(mac.id));
+    mac.call_ok(Cmd::Focus(FocusTarget::Peer(win.id)));
+    let state = win.expect_state("Mac controls Windows", |s| {
+        s.pointer_on == Some(win.id)
+            && !s.file_edges().is_empty()
+            && s.shared_controllers.iter().any(|c| c.device == mac.id)
+    });
+    let edge = Box::new(state.file_edges().remove(0));
+    assert_eq!(edge.side, tetituts::layout_doc::SideName::Left);
+    let offer = edge.new_gesture().unwrap();
+    let send = |event| {
+        win.call_ok(Cmd::SendGesture {
+            edge: edge.clone(),
+            offer,
+            event,
+        })
+    };
+    let letter = Control::Button(1);
+    input(Input::Down(letter));
+    motion(-3000);
+    assert!(poll_until(WAIT, || win
+        .sink
+        .pointer()
+        .is_some_and(|p| p.0 == 0)
+        && win.sink.drag.bind().is_some()));
+    let drag = win.sink.drag.bind().unwrap();
+    send(G::Enter {
+        monitor: edge.target_monitor.clone(),
+        count: 1,
+        x: 60000,
+        y: 30000,
+    });
+    motion(-480);
+    let mut distance = 0;
+    assert!(poll_until(WAIT, || {
+        distance += drag.sample(false).unwrap().0;
+        distance == -480
+    }));
+    send(G::Move { x: 44000, y: 30000 });
+    input(Input::Up(letter));
+    assert!(poll_until(WAIT, || drag.sample(true).is_some()));
+    send(G::Release { x: 44000, y: 30000 });
+    assert!(matches!(
+        rx_m.recv_timeout(WAIT).unwrap().event,
+        G::Enter { .. }
+    ));
+    assert!(matches!(
+        rx_m.recv_timeout(WAIT).unwrap().event,
+        G::Move { .. }
+    ));
+    let notice = rx_m.recv_timeout(WAIT).unwrap();
+    assert!(matches!(notice.event, G::Release { .. }));
+    let scratch = TempDir::new("shared-drag");
+    let dest = scratch.path().join("finder");
+    fs::create_dir(&dest).unwrap();
+    let src = write_file(scratch.path(), "shared.txt", 4096, 41);
+    mac.call_ok(Cmd::AnswerGesture {
+        notice: Box::new(notice),
+        folder: Some(dest.clone()),
+    });
+    assert_eq!(rx_w.recv_timeout(WAIT).unwrap().event, G::Placed);
+    win.call_ok(Cmd::SendDroppedFiles {
+        edge,
+        offer,
+        paths: vec![src.clone()],
+    });
+    wait_done(&win, offer);
+    assert_same_file(&src, &dest.join("shared.txt"));
+    assert!(!recv_dir(&mac).join("shared.txt").exists());
+}
+
+#[test]
+fn cross_screen_file_drag_windows_to_macos() {
+    use tetituts::proto::Os;
+    check_folder_drag(Os::Windows, Os::Macos);
+}
+#[test]
+fn cross_screen_file_drag_macos_to_windows() {
+    use tetituts::proto::Os;
+    check_folder_drag(Os::Macos, Os::Windows);
+}
+#[test]
+fn cross_screen_file_drag_waits_for_a_local_folder_and_consumes_it_once() {
+    use tetituts::proto::Os;
+    check_folder_drag(Os::Windows, Os::Windows);
+}
+fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
+    use tetituts::engine::api::FileOptions;
+    use tetituts::proto::FolderGesture as G;
+    let (ta, ra) = std::sync::mpsc::sync_channel(32);
+    let (tb, rb) = std::sync::mpsc::sync_channel(32);
+    let mut source = PeerOpts::new("source").sharing();
+    let mut target = PeerOpts::new("target").sharing();
+    source.os = Some(from);
+    target.os = Some(to);
+    source.folder_drag = Some(ta);
+    target.folder_drag = Some(tb);
+    let a = TestPeer::start(source);
+    let b = TestPeer::start(target);
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            host_perms: Perms {
+                files_receive: true,
+                ..Default::default()
+            },
+            guest_perms: Perms {
+                files_send: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    );
+    wait_session(&a, &b);
+    apply_layout(&a, &[b.id]);
+    a.call_ok(Cmd::SetFileOptions {
+        peer: b.id,
+        files: FileOptions {
+            cross_screen: true,
+            ..Default::default()
+        },
+    });
+    let state = a.expect_state("eligible drag", |s| !s.file_edges().is_empty());
+    assert_eq!(
+        state.peers.iter().find(|p| p.id == b.id).unwrap().os,
+        Some(to)
+    );
+    assert_eq!(
+        b.state().peers.iter().find(|p| p.id == a.id).unwrap().os,
+        Some(from)
+    );
+    let edge = Box::new(state.file_edges().remove(0));
+    let enter = G::Enter {
+        monitor: edge.target_monitor.clone(),
+        count: 1,
+        x: 0,
+        y: 777,
+    };
+    let send = |id, event| {
+        a.call_ok(Cmd::SendGesture {
+            edge: edge.clone(),
+            offer: id,
+            event,
+        })
+    };
+    let wait = Duration::from_secs(4);
+    send([5; 16], enter.clone());
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Rejected);
+    let scratch = TempDir::new("selected-folder");
+    let dest = scratch.path().join("other");
+    fs::create_dir(&dest).unwrap();
+    let src = write_file(scratch.path(), "dragged.bin", 25000, 9);
+    b.call_ok(Cmd::SetFileOptions {
+        peer: a.id,
+        files: FileOptions {
+            allow_drop: true,
+            ..Default::default()
+        },
+    });
+    send([6; 16], enter.clone());
+    let n = rb.recv_timeout(wait).unwrap();
+    assert!(b
+        .call(Cmd::AnswerGesture {
+            notice: Box::new(n),
+            folder: Some(dest.clone())
+        })
+        .is_err());
+    send([6; 16], G::Cancel);
+    assert_eq!(rb.recv_timeout(wait).unwrap().event, G::Cancel);
+    let offer = edge.new_gesture().unwrap();
+    let commit = Cmd::SendDroppedFiles {
+        edge: edge.clone(),
+        offer,
+        paths: vec![src.clone()],
+    };
+    send(offer, enter);
+    send(offer, G::Move { x: 111, y: 222 });
+    send(offer, G::Release { x: 113, y: 223 });
+    assert!(a.call(commit.clone()).is_err());
+    assert!(matches!(
+        rb.recv_timeout(wait).unwrap().event,
+        G::Enter { .. }
+    ));
+    assert!(matches!(
+        rb.recv_timeout(wait).unwrap().event,
+        G::Move { .. }
+    ));
+    let released = rb.recv_timeout(wait).unwrap();
+    assert!(matches!(released.event, G::Release { .. }));
+    b.call_ok(Cmd::AnswerGesture {
+        notice: Box::new(released),
+        folder: Some(dest.clone()),
+    });
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Placed);
+    a.call_ok(commit.clone());
+    assert!(a.call(commit).is_err());
+    let incoming = wait_incoming(&b, &[], "review dropped file", offered);
+    assert_eq!(
+        incoming
+            .review
+            .as_ref()
+            .and_then(|r| r.drop_folder.as_deref()),
+        Some("other")
+    );
+    assert!(!dest.join("dragged.bin").exists());
+    answer(&b, incoming.offer, true);
+    wait_done(&a, offer);
+    assert_same_file(&src, &dest.join("dragged.bin"));
+    assert!(!recv_dir(&b).join("dragged.bin").exists());
+
+    // A rejected release must never fall through to the default directory.
+    let begin = |offer| {
+        send(
+            offer,
+            G::Enter {
+                monitor: edge.target_monitor.clone(),
+                count: 1,
+                x: 0,
+                y: 777,
+            },
+        );
+        send(offer, G::Release { x: 200, y: 333 });
+        assert!(matches!(
+            rb.recv_timeout(wait).unwrap().event,
+            G::Enter { .. }
+        ));
+        rb.recv_timeout(wait).unwrap()
+    };
+    let denied = edge.new_gesture().unwrap();
+    let n = begin(denied);
+    b.call_ok(Cmd::AnswerGesture {
+        notice: Box::new(n),
+        folder: None,
+    });
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Rejected);
+    assert!(a
+        .call(Cmd::SendDroppedFiles {
+            edge: edge.clone(),
+            offer: denied,
+            paths: vec![src.clone()]
+        })
+        .is_err());
+
+    let revoked = begin(edge.new_gesture().unwrap());
+    b.call_ok(Cmd::SetFileOptions {
+        peer: a.id,
+        files: Default::default(),
+    });
+    assert!(b
+        .call(Cmd::AnswerGesture {
+            notice: Box::new(revoked),
+            folder: Some(dest.clone())
+        })
+        .is_err());
+    b.call_ok(Cmd::SetFileOptions {
+        peer: a.id,
+        files: FileOptions {
+            allow_drop: true,
+            accept_direct: true,
+            ..Default::default()
+        },
+    });
+    let accepted = edge.new_gesture().unwrap();
+    let n = begin(accepted);
+    let second = scratch.path().join("second");
+    fs::create_dir(&second).unwrap();
+    b.call_ok(Cmd::AnswerGesture {
+        notice: Box::new(n),
+        folder: Some(second.clone()),
+    });
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Placed);
+    a.call_ok(Cmd::SendDroppedFiles {
+        edge,
+        offer: accepted,
+        paths: vec![src.clone()],
+    });
+    wait_done(&a, accepted);
+    assert_same_file(&src, &second.join("dragged.bin"));
+    assert!(!recv_dir(&b).join("dragged.bin").exists());
+}
+
+#[test]
+fn edge_send_needs_only_directional_file_permissions_for_a_folder() {
+    use tetituts::engine::api::FileOptions;
+    let a = TestPeer::start(PeerOpts::new("source").sharing());
+    let b = TestPeer::start(PeerOpts::new("destination").sharing());
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            host_perms: Perms {
+                files_receive: true,
+                ..Perms::default()
+            },
+            guest_perms: Perms {
+                files_send: true,
+                ..Perms::default()
+            },
+            ..PairOpts::default()
+        },
+    );
+    wait_session(&a, &b);
+    apply_layout(&a, &[b.id]);
+    a.call_ok(Cmd::SetFileOptions {
+        peer: b.id,
+        files: FileOptions {
+            edge_send: true,
+            accept_direct: false,
+            ..Default::default()
+        },
+    });
+    b.call_ok(Cmd::SetFileOptions {
+        peer: a.id,
+        files: FileOptions {
+            edge_send: false,
+            accept_direct: true,
+            ..Default::default()
+        },
+    });
+    let state = a.expect_state("file-only edge", |s| !s.file_edges().is_empty());
+    let edge = state.file_edges().remove(0);
+    let scratch = TempDir::new("edge-folder");
+    let folder = scratch.path().join("résumé");
+    fs::create_dir_all(folder.join("empty")).unwrap();
+    let one = write_file(&folder, "satu.bin", 4096, 2);
+    let two = write_file(scratch.path(), "dua.bin", 12, 3);
+    let Reply::Offer { offer } = a.call_ok(Cmd::SendEdgeFiles {
+        edge: Box::new(edge),
+        paths: vec![folder, two.clone()],
+    }) else {
+        panic!("missing edge offer")
+    };
+    wait_done(&a, offer);
+    assert_same_file(&one, &recv_dir(&b).join("résumé/satu.bin"));
+    assert_same_file(&two, &recv_dir(&b).join("dua.bin"));
+    assert!(recv_dir(&b).join("résumé/empty").is_dir());
+}
+
+#[test]
+fn edge_send_is_bound_to_one_direct_peer_and_requires_current_consent() {
+    use tetituts::engine::api::FileOptions;
+    let r = Rig::new();
+    assert!(r.a.state().file_edges().is_empty());
+    r.a.call_ok(Cmd::SetFileOptions {
+        peer: r.b.id,
+        files: FileOptions {
+            edge_send: true,
+            accept_direct: false,
+            ..Default::default()
+        },
+    });
+    let mut state =
+        r.a.expect_state("active edge to B", |s| !s.file_edges().is_empty());
+    let edges = state.file_edges();
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].peer, r.b.id);
+    assert_eq!((edges[0].start, edges[0].end), (0, 1080));
+    state.session_blocked = true;
+    assert!(state.file_edges().is_empty());
+    let src = write_file(r.scratch.path(), "edge.bin", 300_000, 3);
+    let cmd = Cmd::SendEdgeFiles {
+        edge: Box::new(edges[0].clone()),
+        paths: vec![src.clone()],
+    };
+    // Default reception still requires a decision.
+    r.a.call_ok(cmd.clone());
+    let first = wait_incoming(&r.b, &[], "edge offer", offered);
+    answer(&r.b, first.offer, false);
+    r.b.call_ok(Cmd::SetFileOptions {
+        peer: r.a.id,
+        files: FileOptions {
+            edge_send: false,
+            accept_direct: true,
+            ..Default::default()
+        },
+    });
+    let Reply::Offer { offer } = r.a.call_ok(cmd.clone()) else {
+        panic!("missing offer")
+    };
+    wait_done(&r.a, offer);
+    assert_same_file(&src, &recv_dir(&r.b).join("edge.bin"));
+    assert!(!recv_dir(&r.c).join("edge.bin").exists());
+    // Changing the layout must never redirect a queued drag.
+    apply_layout(&r.a, &[r.c.id, r.b.id]);
+    assert!(r.a.call(cmd.clone()).is_err());
+    r.a.call_ok(Cmd::SetPerms {
+        peer: r.b.id,
+        perms: Perms {
+            files_send: false,
+            ..all_perms()
+        },
+    });
+    assert!(r.a.call(cmd).is_err());
+    assert!(
+        !r.a.store
+            .persisted()
+            .peers
+            .iter()
+            .find(|p| p.id == r.b.id)
+            .unwrap()
+            .files
+            .edge_send
+    );
+}
+
+#[test]
+fn accepting_direct_files_from_the_hub_does_not_approve_relayed_files() {
+    use tetituts::engine::api::FileOptions;
+    let r = Rig::new();
+    r.c.call_ok(Cmd::SetFileOptions {
+        peer: r.a.id,
+        files: FileOptions {
+            edge_send: false,
+            accept_direct: true,
+            ..Default::default()
+        },
+    });
+    let src = write_file(r.scratch.path(), "forwarded.bin", 1024, 7);
+    send(&r.b, r.c.id, &[src]);
+    let incoming = wait_incoming(&r.c, &[], "relay needs approval", offered);
+    assert_eq!(incoming.origin.as_ref().unwrap().device, r.b.id);
+    answer(&r.c, incoming.offer, false);
+    assert!(!recv_dir(&r.c).join("forwarded.bin").exists());
+}
+
 #[test]
 fn file_hub_to_target_is_byte_exact() {
     let r = Rig::new();

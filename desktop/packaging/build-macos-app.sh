@@ -85,6 +85,7 @@ info = {
     "CFBundleVersion": "0.1.0",
     "LSMinimumSystemVersion": "11.0",
     "NSHighResolutionCapable": True,
+    "NSAppleEventsUsageDescription": "Tetituts asks Finder which local folder is under the file pointer when you drop files from another computer.",
     "NSLocalNetworkUsageDescription": "Tetituts discovers and connects to your other computers on the local network to share the mouse, keyboard, clipboard, and files.",
     "NSBonjourServices": ["_tetituts._tcp"],
     "NSBluetoothAlwaysUsageDescription": "Tetituts can connect to your other computers over Bluetooth when no network connection is available.",

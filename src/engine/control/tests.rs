@@ -1729,11 +1729,15 @@ fn requested_source_stop_is_not_fatal() {
 /// (`Suppress`).
 struct GuardSink {
     inner: HeldSink,
+    drag: Arc<crate::ports::SharedDragSource>,
     src: SourceHandle,
     bad: Arc<AtomicUsize>,
 }
 
 impl InputSink for GuardSink {
+    fn shared_drag(&self) -> Option<&crate::ports::SharedDragSource> {
+        Some(&self.drag)
+    }
     fn caps(&self) -> SinkCaps {
         self.inner.caps()
     }
@@ -1761,6 +1765,7 @@ impl InputSink for GuardSink {
 }
 
 struct Station {
+    drag: Arc<crate::ports::SharedDragSource>,
     id: DeviceId,
     ctl: Ctl,
     rx: Receiver<CtlIn>,
@@ -1817,7 +1822,9 @@ impl Mesh {
             let (mut inner, sink) = RecordingSink::pair();
             inner.set_monitors(&screen);
             let bad = Arc::new(AtomicUsize::new(0));
+            let drag = Arc::new(crate::ports::SharedDragSource::new());
             let guard = GuardSink {
+                drag: drag.clone(),
                 inner: HeldSink::new(inner),
                 src: src.clone(),
                 bad: bad.clone(),
@@ -1852,6 +1859,7 @@ impl Mesh {
                 }
             });
             st.push(Station {
+                drag,
                 id,
                 ctl,
                 rx,
@@ -2189,6 +2197,48 @@ fn follower_follows_after_a_holder_message() {
     m.motion(HOST, 50, 0);
     assert_eq!(m.holders(HOST), [Some(HOST)]);
     m.clean();
+}
+
+#[test]
+fn shared_file_drag_returns_to_the_controller_past_the_clamped_left_edge() {
+    // HOST = MacBook, B = Windows. First move the Mac's pointer onto Windows.
+    let mut m = Mesh::settled(2);
+    m.motion(B, 3000, 0);
+    assert_eq!(m.focus(HOST), FocusView::Peer(B));
+    assert_eq!(m.focus(B), FocusView::Local);
+    assert!(m.at(B).drag.bind().is_none());
+    m.motion(HOST, 500, 0);
+    m.input(HOST, Input::Down(Btn::Button(1)));
+    m.motion(HOST, -800, 0);
+    assert_eq!(m.at(B).sink.pointer().unwrap().0, 0);
+    // Explorer enters the strip here. Earlier movement must not be replayed.
+    let drag = m.at(B).drag.bind().unwrap();
+    assert_eq!(drag.sample(false), Some((0, 0)));
+    m.motion(HOST, -190, 31);
+    m.motion(HOST, -360, -1);
+    assert_eq!(m.at(B).sink.pointer().unwrap().0, 0);
+    assert_eq!(drag.sample(false), Some((-550, 30)));
+    assert_eq!(drag.sample(true), None, "still held");
+    m.motion(HOST, -12, 7);
+    m.input(HOST, Input::Up(Btn::Button(1)));
+    assert_eq!(drag.sample(true), Some((-12, 7)));
+    assert!(m.at(B).drag.bind().is_none());
+    assert_eq!(m.focus(B), FocusView::Local);
+    m.clean();
+}
+
+#[test]
+fn shared_file_drag_ignores_other_controllers_and_cancels_on_lease_loss() {
+    let mut m = Mesh::settled(3);
+    m.input(B, Input::Down(Btn::Button(1)));
+    let drag = m.at(HOST).drag.bind().unwrap();
+    m.motion(C, 25, 28);
+    m.motion(B, 42, 19);
+    assert_eq!(drag.sample(false), Some((42, 19)));
+    m.tgt_cmd(HOST, TgtCmd::PeerDown { peer: B, gen: 1 });
+    assert_eq!(drag.sample(true), None);
+    assert_eq!(drag.sample(false), None);
+    assert!(m.at(HOST).drag.bind().is_none());
 }
 
 #[test]

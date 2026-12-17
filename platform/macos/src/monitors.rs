@@ -139,7 +139,7 @@ pub fn sort_monitors(list: &mut [MonitorInfo]) {
     });
 }
 
-fn snapshot() -> io::Result<Vec<MonitorInfo>> {
+pub(crate) fn snapshot() -> io::Result<Vec<MonitorInfo>> {
     let main = display::main_display();
     let mut out = Vec::new();
     for id in active_displays()? {

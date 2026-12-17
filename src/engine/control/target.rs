@@ -230,6 +230,7 @@ impl Tgt {
     fn with_slot<R>(
         &mut self,
         peer: DeviceId,
+        button_up: bool,
         f: impl FnOnce(&mut TargetLease, &mut dyn FnMut(Input) -> io::Result<()>) -> R,
     ) -> Option<R> {
         let count = self.monitors.len();
@@ -241,7 +242,28 @@ impl Tgt {
         let mut apply = |input: Input| -> io::Result<()> {
             // Lease bersama tidak pernah Broadcast: 0xFFFF tidak sah di sini.
             let input = resolve_broadcast_input(input, None, count)?;
-            held.dispatch(sink.as_mut(), Owner::Shared(peer), input)?;
+            // Cancel BEFORE cleanup can deliver a synthetic OS button-up.
+            // An actual drop also requires a successfully dispatched Up.
+            const PRIMARY: InputControl = InputControl::Button(1);
+            if input == Input::Up(PRIMARY) && !button_up {
+                if let Some(drag) = sink.shared_drag() {
+                    drag.end(peer, false);
+                }
+            }
+            let dispatch = held.dispatch(sink.as_mut(), Owner::Shared(peer), input);
+            if input == Input::Up(PRIMARY) && button_up {
+                if let Some(drag) = sink.shared_drag() {
+                    drag.end(peer, dispatch.is_ok());
+                }
+            }
+            dispatch?;
+            if let Some(drag) = sink.shared_drag() {
+                match input {
+                    Input::Down(PRIMARY) => drag.press(peer),
+                    Input::Motion { dx, dy } if held.shared_held() => drag.motion(peer, dx, dy),
+                    _ => {}
+                }
+            }
             match input {
                 Input::Motion { dx, dy } => moved = Some((dx, dy)),
                 Input::MoveTo { .. } => moved = Some((0, 0)),
@@ -326,7 +348,7 @@ impl Tgt {
         peer: DeviceId,
         f: impl FnOnce(&mut TargetLease, &mut dyn FnMut(Input) -> io::Result<()>) -> Out,
     ) {
-        if let Some(out) = self.with_slot(peer, f) {
+        if let Some(out) = self.with_slot(peer, false, f) {
             self.deliver_shared(peer, out);
         }
     }
@@ -641,8 +663,14 @@ impl Tgt {
         };
         // Lease bersama peer ini; frame ber-id lain diabaikan mesinnya sendiri,
         // jadi frame yang sama aman diteruskan juga ke lease klasik di bawah.
-        if self.shared.get(&peer).is_some_and(|s| s.gen == gen) {
-            self.slot_op(peer, on_frame);
+        if let Some(slot) = self.shared.get(&peer).filter(|s| s.gen == gen) {
+            let button_up = matches!(frame, Frame::Input {
+                id, event: Input::Up(InputControl::Button(1)), ..
+            } if slot.lease.active_id() == Some(id)
+                && slot.lease.next_deadline().is_some_and(|deadline| now < deadline));
+            if let Some(out) = self.with_slot(peer, button_up, on_frame) {
+                self.deliver_shared(peer, out);
+            }
         }
         if self.lease.active_conn() != Some(gen) || self.owner != Some((peer, gen)) {
             return;
@@ -694,7 +722,7 @@ impl Tgt {
             .map(|(peer, _)| *peer)
             .collect();
         for peer in pending {
-            match self.with_slot(peer, |l, a| l.retry_releases(a)) {
+            match self.with_slot(peer, false, |l, a| l.retry_releases(a)) {
                 Some(Ok(out)) => self.deliver_shared(peer, out),
                 Some(Err(e)) => self.report_release_failed(e.kind()),
                 None => {}

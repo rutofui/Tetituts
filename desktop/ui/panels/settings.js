@@ -365,7 +365,8 @@ export function mount(root, ctx) {
     };
     const radio = backends.radio;
     hint("drag_native", !available.drag ? "" :
-      "Drop files on a device in Home or Sharing, then review and send. On the receiving computer, drag a saved item from Sharing to a folder to copy it.");
+      "Drop files on a device in Home or Sharing, then review and send. On the receiving computer, drag a saved item from Sharing to a folder to copy it." +
+      (["windows", "macos"].includes(backends.session) ? " For cross-screen dragging, open Workspace → Devices → Permissions and settings." : ""));
     hint("ble", !available.ble ? "" : backends.ble && !enabled.ble
       ? "Saving will disconnect Bluetooth sessions and stop discovery."
       : !backends.ble

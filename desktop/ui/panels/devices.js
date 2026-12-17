@@ -18,6 +18,7 @@ const CAPS = {
   file_send: "Sends files",
   broadcast_target: "Receives broadcasts",
   drag_source: "Drag from this device",
+  folder_drag: "Cross-screen file drag",
   drag_target: "Drop onto this device",
   layout_sync: "Layout sync",
   shared_pointer: "Shared pointer",
@@ -47,6 +48,7 @@ const HINT_CONTROLLER =
 const HINT_CONTROLLER_SHARED = "Shared pointer does not require the controller role. To switch to manual control, turn off shared pointer and enable “Control other devices” in Settings.";
 
 const allOpts = (o) => ({ auto_connect: !!o?.auto_connect, swap_ctrl_cmd: !!o?.swap_ctrl_cmd });
+const fileOptions = (o) => ({ files: { edge_send: !!o?.files?.edge_send, cross_screen: !!o?.files?.cross_screen, allow_drop: !!o?.files?.allow_drop, accept_direct: !!o?.files?.accept_direct } });
 const HOLD_MS = 1000; // Cegah klik untuk kode lama menyetujui kode baru.
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
@@ -70,6 +72,7 @@ export function mount(root, ctx) {
   // serializing writes for the same peer and group, independently of other peers.
   const pendingPerms = new Map();
   const pendingOpts = new Map();
+  const pendingFiles = new Map();
   const pendingLinks = new Map();
   function settle(map, id, now) {
     const edit = map.get(id);
@@ -321,6 +324,7 @@ export function mount(root, ctx) {
         forgetAsk = null;
         pendingPerms.delete(p.id);
         pendingOpts.delete(p.id);
+        pendingFiles.delete(p.id);
         render();
         run("peer_forget", { peer: p.id }, "Device forgotten.");
       }));
@@ -361,6 +365,57 @@ export function mount(root, ctx) {
     };
     os.append(check("Connect automatically", o.auto_connect, sendOpt, { "data-option": "auto_connect", class: "ui-switch", role: "switch" }));
     os.append(check("Swap Ctrl and Cmd", o.swap_ctrl_cmd, sendOpt, { "data-option": "swap_ctrl_cmd", class: "ui-switch", role: "switch" }));
+    if (!p.pending_pair) {
+      const { files } = pendingFiles.get(p.id)?.value ?? fileOptions(p.options);
+      const group = el("fieldset", { class: "dev-perms dev-file-options" });
+      group.append(el("legend", {}, "Quick file transfers"));
+      const toggle = (key, label, allowed) => {
+        const box = check(label, files[key], (value) => {
+          if (!attached(group)) return;
+          const current = pendingFiles.get(p.id)?.value?.files ?? files;
+          const next = { ...current, [key]: value };
+          if (value && (key === "edge_send" || key === "cross_screen")) {
+            const other = key === "edge_send" ? "cross_screen" : "edge_send";
+            next[other] = false;
+            const otherInput = group.querySelector('[data-option="' + other + '"]');
+            if (otherInput) otherInput.checked = false;
+          }
+          void savePeer(pendingFiles, p.id, { files: next });
+        }, { "data-option": key, class: "ui-switch", role: "switch" });
+        box.querySelector("input").disabled = !allowed && !files[key];
+        group.append(box);
+      };
+      const os = ctx.os ?? localOs();
+      if (os === "windows" || os === "macos") {
+        const mac = os === "macos";
+        toggle("cross_screen", `Drag files across screens to ${name}`, p.my_perms?.files_send);
+        if (!mac) toggle("edge_send", `Send files at the screen edge to ${name}`, p.my_perms?.files_send);
+        const sides = [...new Set((state.layout?.routes ?? [])
+          .filter(r => r.from[0] === "self" && r.to[0] === p.id).map(r => r.side))];
+        const reason = !p.my_perms?.files_send ? "Allow sending files above."
+          : !p.online ? "Connect this device directly to use its edge."
+          : !p.their_perms?.files_receive || !p.caps?.includes("file_receive") ? `Allow receiving files on ${name}.`
+          : !sides.length ? "Place the displays next to each other."
+          : (files.cross_screen || mac) && !p.caps?.includes("folder_drag") ? "Cross-screen drag needs a compatible Tetituts build on both devices (Windows or macOS)."
+          : files.cross_screen || mac ? `Drag from ${mac ? "Finder" : "Explorer"} past the ${sides.join(" or ")} edge. Hold until the copy pointer reaches an open ${p.os === "macos" ? "Finder" : p.os === "windows" ? "Explorer" : "local"} folder on ${name}, then release. Press Esc to cancel.`
+          : `Drag from Explorer to the ${sides.join(" or ")} edge to send immediately, before you release the mouse.${p.receive_label ? " Folder: " + p.receive_label : ""}`;
+        group.append(el("p", { class: "dev-hint", "data-field": "edge-hint" }, reason),
+          btn("edge-layout", "Arrange displays", () => ctx.show("layout", { device: p.id })));
+        toggle("allow_drop", `Let ${name} drop files into open folders`, p.my_perms?.files_receive);
+        group.append(el("p", { class: "dev-hint" }, mac
+          ? "Use empty space in a local Finder folder. Allow Accessibility on this Mac to receive drops and Input Monitoring to drag from Finder."
+          : "Enable this on the receiver. Drop in open local folders or on the Windows desktop. You can still review incoming files."));
+        if (mac && ["accessibility", "listen_events"].some(key =>
+          ["denied", "not_determined"].includes(state.os_permissions?.[key]))) {
+          group.append(btn("drag-permissions", "Review Mac permissions", () => ctx.show("onboarding")));
+        }
+      }
+      toggle("accept_direct", `Automatically accept direct file transfers from ${name}`, p.my_perms?.files_receive);
+      group.append(el("p", { class: "dev-hint" }, !p.my_perms?.files_receive ? "Allow receiving files above."
+        : state.settings?.auto_accept_files ? "Automatic acceptance is already on for all allowed devices in Settings."
+        : "This device can save files without asking, including manual sends and allowed drops into other folders."));
+      details.append(group);
+    }
     details.append(os, manage);
     const diagnostics = disclosure("diagnostics", "Connection details");
     if (p.last_error) diagnostics.append(el("p", { "data-field": "last_error" }, `Previous error · ${p.last_error}`));
@@ -709,6 +764,7 @@ export function mount(root, ctx) {
       if (approved && ev.ok && ev.peer) {
         pendingPerms.delete(ev.peer);
         pendingOpts.delete(ev.peer);
+        pendingFiles.delete(ev.peer);
         // A re-pair may still have the previous session's permissions in state.
         const current = state?.peers?.find(p => p.id === ev.peer)?.my_perms;
         const previous = current && allPerms(current);
@@ -905,7 +961,7 @@ export function mount(root, ctx) {
     hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
     const peers = state?.peers ?? [];
     const paired = new Set(peers.map(p => p.id));
-    for (const map of [pendingPerms, pendingOpts]) {
+    for (const map of [pendingPerms, pendingOpts, pendingFiles]) {
       for (const id of map.keys()) if (!paired.has(id)) map.delete(id);
     }
     if (!paired.has(forgetAsk)) forgetAsk = null;
@@ -985,13 +1041,14 @@ export function mount(root, ctx) {
     // Reconcile only with engine snapshots, never a local redraw of old data.
     for (const p of s?.peers ?? []) {
       if (pendingPerms.has(p.id)) settle(pendingPerms, p.id, allPerms(p.my_perms));
+      if (pendingFiles.has(p.id)) settle(pendingFiles, p.id, fileOptions(p.options));
       if (pendingOpts.has(p.id)) settle(pendingOpts, p.id, allOpts(p.options));
     }
     // A transfer can deliver ten snapshots per second. Keep the actual buttons,
     // checkboxes and disclosures under the pointer while their data is unchanged.
     const view = JSON.stringify([ctx.os, s?.me, s?.peers, s?.roster, s?.candidates, s?.pairing, winOpen(),
       s?.focus, s?.controlled_by, s?.shared_controllers, s?.pointer_on, s?.session_blocked,
-      s?.settings?.chord, s?.settings?.shared_pointer, s?.os_permissions, s?.layout, s?.support,
+      s?.settings?.chord, s?.settings?.shared_pointer, s?.settings?.auto_accept_files, s?.os_permissions, s?.layout, s?.support,
       !!(followup && pendingPerms.has(followup.id))]);
     if (view === lastView) return updateControl();
     lastView = view;
@@ -1015,6 +1072,7 @@ export function mount(root, ctx) {
       closeDialog();
       pendingPerms.clear();
       pendingOpts.clear();
+      pendingFiles.clear();
       pendingLinks.clear();
       root.replaceChildren();
     },

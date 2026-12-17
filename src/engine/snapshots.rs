@@ -22,7 +22,7 @@ impl Engine {
     }
 
     /// `AppState` penuh dari `Core` (`peers` dari `TrustStore` + `PeerEntry`).
-    fn build_state(&mut self) -> AppState {
+    pub(super) fn build_state(&mut self) -> AppState {
         let now = self.now();
         let unix = self.core.clock.unix_ms();
         let snap = self.core.trust.snapshot();
@@ -32,6 +32,9 @@ impl Engine {
             let live = e.and_then(|e| e.live.as_ref()).filter(|l| l.exposed);
             let h = e.and_then(|e| e.last_hello.as_ref());
             peers.push(PeerView {
+                edge_session: live
+                    .filter(|_| tp.options.files.edge_send || tp.options.files.cross_screen)
+                    .map(|l| l.gen),
                 id: *id,
                 // Keep the persisted pairing name as fallback for older peers.
                 name: crate::tailscale::sanitize_name(

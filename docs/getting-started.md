@@ -57,6 +57,25 @@ For manual file offers, choose the recipient explicitly before sending. Check pr
 
 To keep sharing when the window closes, use the macOS menu bar or Windows notification area. On a Linux desktop without a system tray, closing the window quits Tetituts.
 
+### Drag files between Windows and macOS
+
+1. Run this preview on both computers. For Windows to Mac use Explorer on A and Finder on B. Reverse the roles for Mac to Windows. Connect them directly, allow sending files on A and receiving them on B, then place their screens side by side in **Workspace → Arrange displays** on A. Choose **Apply**.
+2. In **Workspace → Devices → Permissions and settings → Quick file transfers**, enable **Drag files across screens to …** on A for B. On B, enable **Let … drop files into open folders** for A. Both switches start off. Turning on cross-screen drag turns off immediate edge sending for that direction.
+3. On the Mac, check **Settings → System permissions**. Allow Accessibility to identify the Finder folder under the pointer and Input Monitoring to track dragging from Finder. If macOS asks to let Tetituts control Finder, **Automation → Finder** lets Tetituts read the folder of the exact window you drop into when Accessibility omits the folder address. Reopen Tetituts if macOS requests it.
+4. Open a local folder in the receiving file manager. On A, use a local mouse or the shared pointer to drag a local file or folder through the shared edge. Keep the primary button held and continue moving past the edge. The original cursor stays on A. Follow the **+ Copy** pointer on B and release over empty space in the folder. Press **Esc** before release to cancel.
+5. Review the destination and accept on B unless direct transfers are already accepted automatically. Check **Sharing** for progress and conflicts. A keeps the originals.
+
+Repeat the setup with A and B reversed to enable both directions. Tetituts uses a separate file pointer on the adjacent display. Neither peer needs permission to control the other computer. Releases in other apps, virtual folders and network shares are unsupported. An unrecognized target cancels the copy. [Troubleshoot cross-screen dragging](troubleshooting.md#drag-between-windows-and-macos)
+
+### Send files at a screen edge on Windows
+
+1. In **Workspace → Arrange displays**, place the destination display against the appropriate side of this computer and choose **Apply**. The two computers need a direct connection and file permissions. Mouse and keyboard control is optional.
+2. On the sending PC, open **Workspace → Devices → Permissions and settings** for the receiver. Under **Quick file transfers**, enable **Send files at the screen edge**. Check the side and receiving folder. The switch is off by default and applies to all shared edges with that device.
+3. In Explorer, drag local files or folders into the thin strip along that edge. **The transfer request starts on contact, before you release the mouse.** Release there. The originals stay in place. Check progress or cancel in **Sharing**. Tetituts can stay in the notification area.
+4. On the receiving PC, accept the request. To skip future prompts from this specific computer, turn on **Automatically accept direct file transfers** for the sender in **Devices**. This covers manual direct sends too. The global **Accept files automatically** setting, if enabled, still applies to all permitted devices.
+
+This feature uses the receiver’s incoming folder. The experimental **Drag files between devices** switch below controls drops inside Tetituts independently. [Edge transfer troubleshooting](troubleshooting.md#send-at-a-screen-edge-on-windows)
+
 ## Experimental features
 
 Open **Settings → General → Experimental features**, choose the features you need and save. New profiles start with all three off. The available switches depend on the build, operating system and desktop session.

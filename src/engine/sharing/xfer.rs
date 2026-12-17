@@ -243,6 +243,7 @@ struct Meta {
     at: Instant,
     /// Masuk (berkas): folder tempat entri diterbitkan, dari pekerja penerima.
     saved_dir: Option<PathBuf>,
+    drop_dir: Option<PathBuf>,
 }
 
 impl Meta {
@@ -453,6 +454,14 @@ impl XferPart {
                     v.relay = m.relay;
                     if m.kind == Kind::In && m.purpose != Purpose::Clipboard {
                         v.saved_dir = m.saved_dir.clone();
+                        if let (Some(review), Some(dir)) = (&mut v.review, &m.drop_dir) {
+                            review.drop_folder = Some(
+                                dir.file_name()
+                                    .unwrap_or(dir.as_os_str())
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            );
+                        }
                         // A saved entry remains available even after cancellation or expiry.
                         // Linux tidak didukung: pengelola berkasnya hanya menerima nama jalur
                         // lewat `xdg-open`, yang dapat menjalankan berkas bila jalur ditukar.
@@ -570,6 +579,7 @@ impl XferPart {
         let now = cx.now();
         let mut auto = false;
         let mut offered = None;
+        let mut drop_dir = None;
         if let Message::TransferOffer {
             offer,
             origin,
@@ -579,8 +589,15 @@ impl XferPart {
             ..
         } = msg
         {
-            // Drag memerlukan binding gesture tersendiri, termasuk di kaki relay.
-            if *purpose == Purpose::Drag {
+            // A drag must be direct and bound to a one-shot, local folder choice.
+            if *purpose == Purpose::Drag
+                && origin.id == peer
+                && *destination == self.me.id
+                && self.available(*offer)
+            {
+                drop_dir = cx.take_drop_folder(peer, *offer);
+            }
+            if *purpose == Purpose::Drag && drop_dir.is_none() {
                 let _ = cx.send(
                     peer,
                     Message::TransferAnswer {
@@ -610,6 +627,14 @@ impl XferPart {
                     },
                 );
                 return;
+            }
+            // A relay is never allowed to borrow the sender's opt-in.
+            if !relay
+                && matches!(purpose, Purpose::Drop | Purpose::Drag)
+                && origin.id == peer
+                && cx.accepts_direct_files(peer)
+            {
+                auto = true;
             }
             if !relay && *purpose == Purpose::Clipboard {
                 if !clip_expects {
@@ -682,6 +707,11 @@ impl XferPart {
                     entries,
                     relay,
                 );
+                if let Some(dir) = drop_dir {
+                    if let Some(m) = self.meta.get_mut(&offer) {
+                        m.drop_dir = Some(dir);
+                    }
+                }
             }
         }
         if let Message::TransferOffer {
@@ -740,6 +770,7 @@ impl XferPart {
             gen: [gen, 0],
             at: cx.now(),
             saved_dir: None,
+            drop_dir: None,
         });
         if relay {
             // Diisi ulang bila tawaran ber-id sama datang lagi setelah `cleanup` mengosongkannya.
@@ -755,6 +786,19 @@ impl XferPart {
     pub fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) {
         let now = cx.now();
         let eff = match cmd {
+            EngineCommand::SendDroppedFiles { edge, offer, paths } => {
+                if self.available(*offer) {
+                    self.send_via(
+                        cx,
+                        edge.peer,
+                        *offer,
+                        edge.peer,
+                        paths.clone(),
+                        Purpose::Drag,
+                    );
+                }
+                return;
+            }
             EngineCommand::SendFiles { peer, paths } => {
                 self.send_files(cx, *peer, paths.clone());
                 return;
@@ -882,6 +926,7 @@ impl XferPart {
                 gen: [gen, 0],
                 at: now,
                 saved_dir: None,
+                drop_dir: None,
             },
         );
         let eff = self
@@ -973,7 +1018,7 @@ impl XferPart {
                 let file_offer = match &msg {
                     Message::TransferOffer {
                         offer,
-                        purpose: Purpose::Drop,
+                        purpose: Purpose::Drop | Purpose::Drag,
                         ..
                     } => Some(*offer),
                     _ => None,

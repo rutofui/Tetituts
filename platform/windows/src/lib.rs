@@ -28,6 +28,10 @@ pub mod cursor;
 #[cfg(windows)]
 pub mod drag;
 #[cfg(windows)]
+pub mod edge_drop;
+#[cfg(windows)]
+pub mod folder_drop;
+#[cfg(windows)]
 pub mod inject;
 #[cfg(windows)]
 pub mod monitors;
@@ -80,6 +84,10 @@ impl LazySink {
 
 #[cfg(windows)]
 impl tetituts::ports::InputSink for LazySink {
+    fn shared_drag(&self) -> Option<&tetituts::ports::SharedDragSource> {
+        Some(&edge_drop::SHARED)
+    }
+
     fn caps(&self) -> tetituts::ports::SinkCaps {
         tetituts::ports::SinkCaps {
             pointer_absolute: true,

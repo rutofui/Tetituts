@@ -107,6 +107,7 @@ extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
     static kCFRunLoopDefaultMode: *const c_void;
+    static kCFRunLoopCommonModes: *const c_void;
     fn CFMachPortCreateRunLoopSource(allocator: *const c_void, port: Ref, order: isize) -> Ref;
     fn CFRunLoopGetCurrent() -> Ref;
     fn CFRunLoopStop(runloop: Ref);
@@ -115,6 +116,82 @@ extern "C" {
     fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_after_source: bool) -> i32;
     fn CFMachPortInvalidate(port: Ref);
     fn CFRelease(value: *const c_void);
+}
+
+/// Observe only relative primary-button drag motion during an AppKit file
+/// gesture. Never post, modify or suppress events. All callbacks and teardown
+/// share the main run loop, which owns the gesture until the port is invalid.
+pub(crate) struct FileMotion {
+    port: Ref,
+    source: Ref,
+    gesture: Arc<crate::edge_drop::Gesture>,
+}
+impl FileMotion {
+    pub(crate) fn start(
+        gesture: Arc<crate::edge_drop::Gesture>,
+        _: objc2::MainThreadMarker,
+    ) -> Option<Self> {
+        extern "C" fn on_drag(_: Ref, kind: u32, event: Ref, context: Ref) -> Ref {
+            // SAFETY: source is removed before the Arc in FileMotion is dropped.
+            unsafe {
+                let g = &*context.cast::<crate::edge_drop::Gesture>();
+                if kind == 6 && !event.is_null() {
+                    if CGEventGetIntegerValueField(event, F_TAG) != TAG {
+                        g.motion(
+                            CGEventGetDoubleValueField(event, F_DX),
+                            CGEventGetDoubleValueField(event, F_DY),
+                        );
+                    }
+                } else {
+                    g.end(crate::edge_drop::Phase::Cancelled);
+                }
+            }
+            event
+        }
+        // SAFETY: kCGSessionEventTap, listen only, kCGEventLeftMouseDragged.
+        unsafe {
+            let port = CGEventTapCreate(
+                1,
+                0,
+                1,
+                1 << 6,
+                on_drag,
+                Arc::as_ptr(&gesture).cast_mut().cast(),
+            );
+            if port.is_null() {
+                return None;
+            }
+            let source = CFMachPortCreateRunLoopSource(std::ptr::null(), port, 0);
+            if source.is_null() {
+                CFMachPortInvalidate(port);
+                CFRelease(port);
+                return None;
+            }
+            CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
+            CGEventTapEnable(port, true);
+            let tap = Self {
+                port,
+                source,
+                gesture,
+            };
+            CGEventTapIsEnabled(port).then_some(tap)
+        }
+    }
+    pub(crate) fn finish(&self, phase: crate::edge_drop::Phase) {
+        self.gesture.end(phase);
+    }
+}
+impl Drop for FileMotion {
+    fn drop(&mut self) {
+        self.finish(crate::edge_drop::Phase::Cancelled);
+        unsafe {
+            CGEventTapEnable(self.port, false);
+            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), self.source, kCFRunLoopCommonModes);
+            CFMachPortInvalidate(self.port);
+            CFRelease(self.source);
+            CFRelease(self.port);
+        }
+    }
 }
 
 /// Izin pemantauan input saat ini, tanpa meminta atau memunculkan dialog.

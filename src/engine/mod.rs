@@ -47,6 +47,7 @@ pub mod sharing;
 mod capabilities;
 mod commands;
 mod control_events;
+mod folder_drag;
 mod hooks;
 mod layout;
 mod layout_profiles;
@@ -494,6 +495,7 @@ pub(crate) const HOOK_TICK: Duration = Duration::from_millis(250);
 
 /// Seluruh state aktor kecuali kait.
 pub(crate) struct Core {
+    drags: folder_drag::Drags,
     /// Revisi pengaturan untuk `AppState.settings_rev` dan pengaturan saat revisi terakhir.
     pub settings_rev: (u64, Option<Settings>),
     /// T2: tampilan berbagi terakhir dari kait (`transfers`, `clipboard`).
