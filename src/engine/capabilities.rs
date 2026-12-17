@@ -239,14 +239,19 @@ impl Engine {
             .core
             .peers
             .iter()
-            .filter(|(_, e)| {
-                e.live.as_ref().is_some_and(|l| {
-                    l.exposed
-                        && (l.sent_caps != caps
-                            || l.sent_controller != self.core.settings.controller)
-                })
+            .filter_map(|(&id, e)| {
+                let live = e.live.as_ref().filter(|l| l.exposed)?;
+                if live.sent_controller != self.core.settings.controller {
+                    return Some(id);
+                }
+                // Disabling shared pointer releases followers immediately. Defer
+                // this one Hello refresh until the classic controller lets go,
+                // so reconnecting does not drop its lease or release held keys.
+                let keep_control = !self.core.settings.shared_pointer
+                    && live.sent_caps == (caps | Caps::SHARED_POINTER)
+                    && self.core.incoming == Some((id, live.gen, LeasePurpose::Focus));
+                (live.sent_caps != caps && !keep_control).then_some(id)
             })
-            .map(|(id, _)| *id)
             .collect();
         for id in stale {
             self.end_session(id, None, CloseWhy::Local);

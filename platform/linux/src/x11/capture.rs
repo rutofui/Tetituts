@@ -559,10 +559,12 @@ impl Shared {
 
     /// Koneksi X putus: server sudah melepas grab; laporkan `Stopped(Fatal)`.
     pub(crate) fn lost(&self) {
+        // The timer reads stop and the fatal backlog under this lock. It must
+        // never see stop=true before the lost event has been queued.
+        let mut g = self.lock();
         if self.stop.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return; // berhenti atas permintaan
         }
-        let mut g = self.lock();
         g.stopped = true;
         g.lost = true;
         g.machine.set_observe();

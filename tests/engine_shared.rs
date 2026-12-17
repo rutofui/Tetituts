@@ -1079,6 +1079,10 @@ fn disabling_shared_releases_the_follower_during_classic_control() {
     type_on(b, key_up(shift));
     type_on(b, key(9));
     type_on(b, key_up(9));
+    // Wait for A to refresh its capabilities with B. Otherwise the test can
+    // finish before the same refresh interrupts C's classic control session.
+    assert!(poll_until(WAIT, || sees(b, a, false)));
+    assert!(is_remote(&c.state(), a.id), "{}", m.describe());
     type_on(c, key(8));
     type_on(c, key_up(8));
     assert!(wait_got(&a.sink, key_up(8)), "kendali klasik terputus");
@@ -1091,6 +1095,10 @@ fn disabling_shared_releases_the_follower_during_classic_control() {
         .collect();
     assert_eq!(shifts, [key(shift), key_up(shift)]);
     assert!(never(QUIET, || got(&a.sink).contains(&key(9))));
+    c.call_ok(Cmd::Focus(FocusTarget::Local));
+    assert!(poll_until(WAIT, || c.state().peers.iter().any(|v| {
+        v.id == a.id && v.online && !v.caps.contains(Caps::SHARED_POINTER)
+    })));
     m.clean();
 }
 
