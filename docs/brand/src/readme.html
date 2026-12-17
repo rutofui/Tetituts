@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Tetituts README banners</title>
+<style>
+  body { margin: 0; }
+  header {
+    width: 1640px;
+    height: 326px;
+    position: relative;
+    overflow: hidden;
+    border-radius: 38px;
+    display: flex;
+    align-items: center;
+    gap: 44px;
+    color: #292623;
+    background: radial-gradient(ellipse at 0 100%, #eee1d6, transparent 65%),
+                linear-gradient(105deg, #f7f3ed 26%, #ecded2 74%, #d8e1e1);
+    font: 700 155px/1 "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+    letter-spacing: -8px;
+  }
+  #banner-dark {
+    color: #f7eee7;
+    background: radial-gradient(ellipse at 0 100%, #47342c, transparent 63%),
+                linear-gradient(110deg, #272320 30%, #413632 68%, #253741);
+  }
+  img { width: 170px; height: 170px; margin-left: 92px; filter: drop-shadow(0 13px 18px #40211024); }
+  svg { position: absolute; inset: 0; }
+  .grid {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(currentColor 1.6px, transparent 1.8px) center / 24px 24px;
+    opacity: .16;
+    mask-image: linear-gradient(90deg, transparent 36%, black 65%);
+  }
+  .trail { stroke: #85533c; }
+  #banner-dark .trail { stroke: #efd1bc; }
+</style>
+<body>
+<svg width="0" height="0" aria-hidden="true">
+  <defs>
+    <linearGradient id="dune" x2="0.4" y2="1">
+      <stop stop-color="#fff1dd"/><stop offset=".58" stop-color="#d6a086"/><stop offset="1" stop-color="#975a40"/>
+    </linearGradient>
+    <linearGradient id="clay" x2=".8" y2=".4">
+      <stop stop-color="#efd3bd"/><stop offset=".49" stop-color="#bf8061"/><stop offset="1" stop-color="#723e2e"/>
+    </linearGradient>
+    <linearGradient id="sky" x2=".4" y2="1">
+      <stop stop-color="#c5d9de"/><stop offset="1" stop-color="#456579"/>
+    </linearGradient>
+    <linearGradient id="ridge" x2=".2" y2="1">
+      <stop stop-color="#6b90a4"/><stop offset="1" stop-color="#243c4b"/>
+    </linearGradient>
+    <g id="hills">
+      <path fill="url(#dune)" d="M736 330C925 315 985 148 1155 158S1379 319 1660 186V330Z"/>
+      <path fill="url(#clay)" d="M814 330C974 317 1024 199 1172 202S1403 335 1670 183V330Z"/>
+      <path fill="url(#sky)" d="M1080 330C1340 328 1405 52 1641 39V330Z"/>
+      <path fill="url(#ridge)" d="M1167 330C1400 326 1477 104 1641 108V330Z"/>
+      <path fill="#193343" opacity=".56" d="M1280 330C1434 312 1528 159 1642 175V330Z"/>
+    </g>
+  </defs>
+</svg>
+<template>
+  <span class="grid"></span>
+  <img alt="" src="../logo/tetituts-icon.svg">
+  Tetituts
+  <svg viewBox="0 0 1640 326" fill="none">
+    <use href="#hills"/>
+    <g class="trail" stroke-width="5">
+      <circle cx="873" cy="181" r="10"/>
+      <path stroke-linecap="round" stroke-dasharray="6 14" d="M903 167C974 125 992 52 1065 64C1143 77 1070 151 1048 105C1024 53 1161 10 1294 102"/>
+    </g>
+    <path d="M1326 76L1332 191L1360 161L1385 210L1409 198L1384 149L1425 144Z"
+      stroke="white" stroke-linejoin="round" stroke-width="8" fill="#292623"
+      style="filter:drop-shadow(0 7px 8px #2b1e1b55)" />
+  </svg>
+</template>
+<header id="banner-light"></header>
+<header id="banner-dark"></header>
+<script>
+  for (const header of document.querySelectorAll("header"))
+    header.append(document.querySelector("template").content.cloneNode(true));
+</script>

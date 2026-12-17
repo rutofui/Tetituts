@@ -9,6 +9,8 @@ Edit the source, then regenerate. Don't edit the outputs by hand.
 | `guide.py`, `guide.css` | Content and styling of the brand guide. |
 | `icons.py` | App icons (PNG, ICO, ICNS), the sidebar icon, the tray icon states, and the SVGs in `docs/brand/logo`. |
 | `shoot.cjs` | Drives Chrome to rasterize elements and to print the guide to PDF. |
+| `readme.html` | Light and dark README banners using the app icon. |
+| `workspace.cjs` | Workspace screenshots of the desktop UI with sample devices from the IPC fixtures. |
 
 ## Requirements
 
@@ -28,6 +30,10 @@ WORK=/tmp/tetituts-brand
 python docs/brand/src/icons.py "$WORK" . --html
 node docs/brand/src/shoot.cjs elements "$WORK/icons.html" "$WORK/iconpng"
 python docs/brand/src/icons.py "$WORK" .
+
+# GitHub README
+node docs/brand/src/shoot.cjs elements docs/brand/src/readme.html docs/brand
+node docs/brand/src/workspace.cjs
 
 # Brand guide: wallpapers first, then the HTML, then the PDF
 python docs/brand/src/guide.py "$WORK" . --walls

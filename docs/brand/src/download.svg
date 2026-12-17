@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="212" height="46" viewBox="0 0 212 46" role="img" aria-label="Download Tetituts">
+  <rect width="212" height="46" rx="11" fill="#456579"/>
+  <path d="M29 13v13m-6-6 6 6 6-6m-15 6v4q0 2 2 2h14q2 0 2-2v-4"
+    fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="121" y="29" text-anchor="middle" fill="white" font-family="Segoe UI,Arial,sans-serif" font-weight="600" font-size="16">Download Tetituts</text>
+</svg>
