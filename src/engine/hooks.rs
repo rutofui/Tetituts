@@ -80,6 +80,15 @@ impl HookHost for HostView<'_> {
             .unwrap_or_default();
         Some((mine, theirs))
     }
+    fn take_drop_folder(&mut self, peer: DeviceId, offer: OfferId) -> Option<std::path::PathBuf> {
+        self.core.take_folder(peer, offer)
+    }
+    fn accepts_direct_files(&self, peer: DeviceId) -> bool {
+        self.core
+            .trust
+            .get(&peer)
+            .is_some_and(|p| !p.pending && p.perms.files_receive && p.options.files.accept_direct)
+    }
     fn peers(&self) -> Vec<DeviceId> {
         self.core
             .peers

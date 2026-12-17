@@ -1172,6 +1172,7 @@ pub struct PeerOpts {
     /// Optional desktop profile for testing live adapter changes.
     pub desktop: Option<crate::engine::api::DesktopBackend>,
     pub ble_factory: Option<crate::engine::api::BleFactory>,
+    pub folder_drag: Option<std::sync::mpsc::SyncSender<crate::engine::api::DragNotice>>,
 }
 
 impl PeerOpts {
@@ -1204,6 +1205,7 @@ impl PeerOpts {
             ble: None,
             desktop: None,
             ble_factory: None,
+            folder_drag: None,
         }
     }
 
@@ -1387,6 +1389,7 @@ impl TestPeer {
         cfg.controller = opts.controller;
         cfg.desktop = opts.desktop;
         cfg.ble_factory = opts.ble_factory;
+        cfg.folder_drag = opts.folder_drag;
         if let Some(l) = opts.limits.clone() {
             cfg.limits = l;
         }
@@ -2156,6 +2159,7 @@ mod tests {
             addresses: vec!["10.0.0.1:1".into()],
             auto_connect: true,
             swap_ctrl_cmd: false,
+            files: Default::default(),
             pending: false,
             added_at: n as u64,
         }

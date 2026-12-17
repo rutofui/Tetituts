@@ -183,6 +183,7 @@ pub(super) fn build(
         .hooks
         .unwrap_or_else(|| Box::new(sharing::Sharing::new(id, &cfg, &settings)));
     let mut core = Core {
+        drags: Default::default(),
         settings_rev: (0, None),
         share: None,
         cfg,

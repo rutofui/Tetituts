@@ -148,11 +148,12 @@ test("pembatalan tanpa status palsu sampai backend berubah", async () => {
 });
 
 test("an answer belongs to the manifest currently in view", async () => {
-  const review = { token: "921", entries: [["docs/<file>.txt", 318]] };
+  const review = { token: "921", drop_folder: "Review folder", entries: [["docs/<file>.txt", 318]] };
   const m = await open(s => {
     s.transfers = [{ ...s.transfers[1], state: { type: "offered" }, review }];
   });
   assert.match(txt(m.root), /docs\/<file>\.txt/);
+  assert.match(txt(m.root), /Drop destination: Review folder/);
   one(m.root, /^Accept$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().find(c => c.cmd === "transfer_answer").args,
@@ -161,6 +162,7 @@ test("an answer belongs to the manifest currently in view", async () => {
   next.transfers[0].review = { token: "922", entries: [["replacement.txt", 318]] };
   m.panel.update(next);
   assert.match(txt(m.root), /replacement\.txt/);
+  assert.doesNotMatch(txt(m.root), /Drop destination/);
   one(m.root, /^Decline$/).click();
   await tick();
   assert.equal(m.ipc.calls().filter(c => c.cmd === "transfer_answer").at(-1).args.token, "922");
@@ -2130,4 +2132,17 @@ test("manual file review pins the delivery route, controller, session and folder
   await tick();
   assert.deepEqual(sent(), [{peer: PC, paths: ["/example/review.pdf"], relayed: true, via: {controller: MAC, session: "6"}}]);
   m.panel.unmount();
+});
+
+test("a positioned drop that misses its target cannot keep the previously selected PC", async () => {
+  for (const enabled of [true, false]) {
+    const m = await open(s => { s.settings.experimental.drag_native = enabled; });
+    fkEl(m, `z:${PC}|pick`).click();
+    m.doc.elementFromPoint = () => null;
+    m.drops[0](["/tmp/one.txt"], { x: 1, y: 2 });
+    assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
+    fkEl(m, "send|confirm").click();
+    assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+    m.panel.unmount();
+  }
 });

@@ -194,6 +194,7 @@ unsafe extern "system" fn raw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                 && (m.lLastX, m.lLastY) != (0, 0)
             {
                 let now = Instant::now();
+                crate::edge_drop::raw_delta(m.lLastX, m.lLastY);
                 with_ctx(|c| c.core.raw_motion(m.lLastX, m.lLastY, now));
             }
         }
@@ -201,12 +202,19 @@ unsafe extern "system" fn raw_wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
 }
 
-struct RawInputSink {
+// Windows permits one registration per process for the mouse. Capture
+// always has priority, the file-only listener only fills an empty slot.
+static RAW_OWNER: Mutex<usize> = Mutex::new(0);
+pub(crate) struct RawInputSink {
     hwnd: HWND,
 }
 
 impl RawInputSink {
-    fn install() -> Option<Self> {
+    pub(crate) fn install(fallback: bool) -> Option<Self> {
+        let mut owner = RAW_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+        if fallback && *owner != 0 {
+            return None;
+        }
         let class: Vec<u16> = "TetitutsCaptureRaw\0".encode_utf16().collect();
         unsafe {
             let hinst = GetModuleHandleW(null());
@@ -258,6 +266,7 @@ impl RawInputSink {
                 DestroyWindow(hwnd);
                 return None;
             }
+            *owner = hwnd as usize;
             Some(Self { hwnd })
         }
     }
@@ -272,7 +281,11 @@ impl Drop for RawInputSink {
                 dwFlags: RIDEV_REMOVE,
                 hwndTarget: null_mut(),
             };
-            let _ = RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            let mut owner = RAW_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+            if *owner == self.hwnd as usize {
+                let _ = RegisterRawInputDevices(&dev, 1, size_of::<RAWINPUTDEVICE>() as u32);
+                *owner = 0;
+            }
             DestroyWindow(self.hwnd);
         }
     }
@@ -676,7 +689,7 @@ fn run(
     let mut core = Core::new(tx, state, now);
     core.set_monitors(monitors::physical().unwrap_or_default());
     core.seed_mods(held_mods_mask());
-    let _raw = RawInputSink::install();
+    let _raw = RawInputSink::install(false);
     if _raw.is_some() {
         core.set_raw_input(true);
     }

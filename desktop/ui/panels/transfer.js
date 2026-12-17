@@ -259,7 +259,7 @@ export function mount(root, ctx) {
     if (dead || !Array.isArray(paths) || !paths.length) return;
     if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
     const hit = dropAt(position);
-    if (files.length || (navigate && root.hidden) || hit) selected = hit?.zone ?? null;
+    if (files.length || (navigate && (root.hidden || position)) || hit) selected = hit?.zone ?? null;
     files = [...paths];
     const z = recipients.find(matchesRoute);
     dropMsg = "";
@@ -616,6 +616,9 @@ export function mount(root, ctx) {
     let prog = null, line = null, estimate = null, deadline = null;
     if (needsAnswer(t) && Number.isFinite(t.total) && t.total >= 0) {
       summary.appendChild(text("p", { "data-size": "" }, `Size: ${fmtBytes(t.total)}`));
+    }
+    if (needsAnswer(t) && t.review?.drop_folder) {
+      summary.appendChild(text("p", { "data-drop-folder": "", dir: "auto" }, 'Drop destination: ' + t.review.drop_folder));
     }
     if (needsAnswer(t) && t.review?.entries?.length) {
       const entries = t.review.entries;

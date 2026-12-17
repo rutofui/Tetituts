@@ -77,6 +77,9 @@ impl Engine {
         // ponytail: hanya kegagalan izin; sumber yang mati karena sebab lain
         // tetap mengiklankan cap (kembali lewat chord/baki). Lacak "sumber
         // berjalan" bila itu ternyata terjadi di lapangan.
+        if c.cfg.folder_drag.is_some() && c.sharing {
+            caps |= Caps::FOLDER_DRAG;
+        }
         if shared_pointer_cap(c.settings.shared_pointer, sink, source) && !c.source_perm_lost {
             caps |= Caps::SHARED_POINTER;
         }
@@ -131,6 +134,9 @@ impl Engine {
                 let before = self.core.session_blocks.blocked();
                 self.core.session_blocks.update(event);
                 let blocked = self.core.session_blocks.blocked();
+                if blocked {
+                    self.core.drags = Default::default();
+                }
                 if before != blocked {
                     self.dirty();
                     self.ctl_cmd(CtlCmd::SetLocked(blocked));

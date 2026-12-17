@@ -275,7 +275,16 @@ impl XferPart {
             }
             return;
         }
-        let dir = self.receive_dir.clone();
+        let dir = if purpose == Purpose::Drag {
+            let Some(dir) = meta.drop_dir.clone() else {
+                let effects = self.mgr.cancel(cx.now(), offer);
+                self.run(cx, effects);
+                return;
+            };
+            dir
+        } else {
+            self.receive_dir.clone()
+        };
         if purpose != Purpose::Clipboard {
             run.reserved = run
                 .manifest

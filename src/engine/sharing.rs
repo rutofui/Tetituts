@@ -1003,6 +1003,7 @@ impl SharingHooks for Sharing {
                 self.xfer.on_command(cx, cmd);
             }
             EngineCommand::SendFiles { .. }
+            | EngineCommand::SendDroppedFiles { .. }
             | EngineCommand::SendFilesVia { .. }
             | EngineCommand::AnswerTransfer { .. }
             | EngineCommand::ResolveTransfer { .. } => self.xfer.on_command(cx, cmd),

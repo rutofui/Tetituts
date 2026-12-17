@@ -12,7 +12,9 @@
 
 mod capture_queue;
 mod fallback;
+mod shared_drag;
 pub use capture_queue::CaptureQueue;
+pub use shared_drag::{SharedDragSource, SharedMotion};
 
 use crate::lease::Input;
 use crate::proto::{ClipKind, MonitorInfo};
@@ -50,6 +52,11 @@ pub trait InputSink: Send {
     /// gerakan yang disuntikkan (capture mengabaikan event suntikan sendiri).
     /// `None` = tidak didukung/belum diketahui (bawaan).
     fn pointer(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// Optional bridge to the native file source on this desktop. Only
+    /// relative motion from the lease holding the primary button is eligible.
+    fn shared_drag(&self) -> Option<&SharedDragSource> {
         None
     }
 }

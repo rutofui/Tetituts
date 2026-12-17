@@ -40,6 +40,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod file_edge;
 pub use crate::layout_doc::hexid;
 pub use crate::layout_doc::{
     Conflict, DeviceRef, LayoutDoc, LayoutSyncMeta, MonitorRef, RouteView, SideName,
@@ -49,6 +50,7 @@ pub use crate::proto::{
     FocusTarget, FocusView, LeaseTiming, Limits, RouteClass, RouteKind, LEASE_FAST_DEFAULT,
     LEASE_SLOW_DEFAULT,
 };
+pub use file_edge::{DragNotice, FileEdge, FileOptions};
 
 /// Alias nama K-4: tampilan konflik = `layout_doc::Conflict`.
 pub type ConflictView = Conflict;
@@ -140,6 +142,7 @@ pub struct EngineConfig {
     /// the WebView user agent and the saved preferences for the next launch.
     pub desktop: Option<DesktopBackend>,
     pub ble_factory: Option<BleFactory>,
+    pub folder_drag: Option<mpsc::SyncSender<DragNotice>>,
     /// Kosong tanpa `dev-hooks`.
     pub hooks: DevHooks,
 }
@@ -167,6 +170,7 @@ impl EngineConfig {
             support: Vec::new(),
             desktop: None,
             ble_factory: None,
+            folder_drag: None,
             hooks: DevHooks::default(),
         }
     }
@@ -345,6 +349,8 @@ pub struct PeerRecord {
     /// Bawaan: mati.
     #[serde(default)]
     pub swap_ctrl_cmd: bool,
+    #[serde(default, skip_serializing_if = "FileOptions::disabled")]
+    pub files: FileOptions,
     /// Pairing belum selesai dikonfirmasi.
     #[serde(default)]
     pub pending: bool,
@@ -621,6 +627,10 @@ pub enum EngineCommand {
         auto_connect: bool,
         swap_ctrl_cmd: bool,
     },
+    SetFileOptions {
+        peer: DeviceId,
+        files: FileOptions,
+    },
     SetController(bool),
     /// `GetLayout` dan `ApplyLayout` dibalas `Reply::Layout`.
     GetLayout,
@@ -663,6 +673,26 @@ pub enum EngineCommand {
         peer: DeviceId,
         paths: Vec<PathBuf>,
         relayed: bool,
+    },
+    /// Local-only commands. No webview can provide a destination path.
+    SendGesture {
+        edge: Box<FileEdge>,
+        offer: OfferId,
+        event: crate::proto::FolderGesture,
+    },
+    AnswerGesture {
+        notice: Box<DragNotice>,
+        folder: Option<PathBuf>,
+    },
+    SendDroppedFiles {
+        edge: Box<FileEdge>,
+        offer: OfferId,
+        paths: Vec<PathBuf>,
+    },
+    /// Only the local native drag adapter creates this command.
+    SendEdgeFiles {
+        edge: Box<FileEdge>,
+        paths: Vec<PathBuf>,
     },
     /// Relay selected from a particular controller session, validated by the actor.
     SendFilesVia {
@@ -879,12 +909,17 @@ pub struct PeerRoute {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerOptions {
+    #[serde(default, skip_serializing_if = "FileOptions::disabled")]
+    pub files: FileOptions,
     pub auto_connect: bool,
     pub swap_ctrl_cmd: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerView {
+    /// Local connection generation. Never taken from a WebView or a peer.
+    #[serde(skip)]
+    pub edge_session: Option<u64>,
     #[serde(with = "hexid::id32")]
     pub id: DeviceId,
     pub name: String,
@@ -1034,6 +1069,8 @@ pub struct PartialTransfer {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OfferReview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drop_folder: Option<String>,
     pub token: String,
     pub entries: Vec<(String, u64)>,
 }
@@ -1462,6 +1499,12 @@ pub trait HookHost {
     fn route_class(&self, peer: DeviceId) -> Option<RouteClass>;
     fn emit(&mut self, ev: EngineEvent);
     fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)>;
+    fn take_drop_folder(&mut self, _peer: DeviceId, _offer: OfferId) -> Option<PathBuf> {
+        None
+    }
+    fn accepts_direct_files(&self, _peer: DeviceId) -> bool {
+        false
+    }
     fn peers(&self) -> Vec<DeviceId>;
     fn focus(&self) -> FocusView;
     fn is_controller(&self) -> bool;
@@ -1534,6 +1577,12 @@ impl<'a> HookCtx<'a> {
     /// (milik saya, milik lawan).
     pub fn perms(&self, peer: DeviceId) -> Option<(Perms, Perms)> {
         self.host.perms(peer)
+    }
+    pub(crate) fn take_drop_folder(&mut self, peer: DeviceId, offer: OfferId) -> Option<PathBuf> {
+        self.host.take_drop_folder(peer, offer)
+    }
+    pub fn accepts_direct_files(&self, peer: DeviceId) -> bool {
+        self.host.accepts_direct_files(peer)
     }
     pub fn peers(&self) -> Vec<DeviceId> {
         self.host.peers()

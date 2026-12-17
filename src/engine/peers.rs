@@ -187,6 +187,10 @@ impl Engine {
         let mut candidate = self.require_peer(&peer)?;
         let old = candidate.perms;
         candidate.perms = perms;
+        candidate.options.files.edge_send &= perms.files_send;
+        candidate.options.files.cross_screen &= perms.files_send;
+        candidate.options.files.allow_drop &= perms.files_receive;
+        candidate.options.files.accept_direct &= perms.files_receive;
         self.commit_peers(Some(candidate), None)
             .map_err(|e| storage_err(&e))?;
         self.apply_committed_perms(peer, old, perms);
@@ -195,6 +199,9 @@ impl Engine {
 
     /// SetPerms dan pairing ulang hanya boleh mengubah sesi setelah izin tersimpan.
     pub(super) fn apply_committed_perms(&mut self, peer: DeviceId, old: Perms, perms: Perms) {
+        if old.files_receive != perms.files_receive || old.files_send != perms.files_send {
+            self.core.drags.revoke(peer);
+        }
         if old.control && !perms.control {
             self.tgt_cmd(TgtCmd::EndPeer {
                 peer,
@@ -230,6 +237,28 @@ impl Engine {
         self.dirty();
     }
 
+    pub(super) fn cmd_set_file_options(
+        &mut self,
+        peer: DeviceId,
+        files: api::FileOptions,
+    ) -> Result<Reply, EngineError> {
+        let mut candidate = self.require_peer(&peer)?;
+        if candidate.pending
+            || (files.edge_send && files.cross_screen)
+            || ((files.edge_send || files.cross_screen) && !candidate.perms.files_send)
+            || (files.allow_drop && !candidate.perms.files_receive)
+            || (files.accept_direct && !candidate.perms.files_receive)
+        {
+            return Err(invalid("Allow the corresponding file permissions first."));
+        }
+        candidate.options.files = files;
+        self.commit_peers(Some(candidate), None)
+            .map_err(|e| storage_err(&e))?;
+        self.core.drags.revoke(peer);
+        self.dirty();
+        Ok(Reply::Done)
+    }
+
     pub(super) fn cmd_set_peer_options(
         &mut self,
         peer: DeviceId,
@@ -241,6 +270,7 @@ impl Engine {
         candidate.options = PeerOptions {
             auto_connect,
             swap_ctrl_cmd,
+            ..old
         };
         self.commit_peers(Some(candidate), None)
             .map_err(|e| storage_err(&e))?;

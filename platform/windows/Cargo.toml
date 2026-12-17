@@ -15,7 +15,15 @@ tetituts = { path = "../..", default-features = false }
 # Dependensi OS dideklarasikan sekarang agar manifest jarang berubah (WS-70 mengisi adaptor tanpa
 # menyentuh Cargo.toml). Hanya crate Rust murni: cek silang x86_64-pc-windows-gnu tanpa mingw.
 [target.'cfg(windows)'.dependencies]
+windows-core = "0.62"
 windows = { version = "0.62", features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_SystemServices",
+    "Win32_System_Variant",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_UI_Shell_Common",
@@ -43,7 +51,3 @@ windows-sys = { version = "0.61", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[target.'cfg(windows)'.dev-dependencies]
-# Inspect the Shell data object in tests without touching the clipboard.
-windows = { version = "0.62", features = ["Win32_Graphics_Gdi", "Win32_System_Com_StructuredStorage"] }

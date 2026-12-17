@@ -243,6 +243,7 @@ fn app_state() -> AppState {
     let mut st = AppState::new(me, os_permissions(), settings());
     st.peers = vec![
         PeerView {
+            edge_session: None,
             id: WIN,
             name: "Office PC".into(),
             online: true,
@@ -255,6 +256,7 @@ fn app_state() -> AppState {
             my_perms: perms(true, true, true),
             their_perms: perms(false, true, true),
             options: PeerOptions {
+                files: Default::default(),
                 auto_connect: true,
                 swap_ctrl_cmd: true,
             },
@@ -273,6 +275,7 @@ fn app_state() -> AppState {
             connecting: false,
         },
         PeerView {
+            edge_session: None,
             id: MAC,
             name: "Mac Mini".into(),
             online: false,
@@ -282,6 +285,7 @@ fn app_state() -> AppState {
             my_perms: perms(true, false, false),
             their_perms: perms(false, false, false),
             options: PeerOptions {
+                files: Default::default(),
                 auto_connect: false,
                 swap_ctrl_cmd: false,
             },

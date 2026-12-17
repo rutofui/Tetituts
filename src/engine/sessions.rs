@@ -265,6 +265,7 @@ impl Engine {
     ) -> Option<JoinHandle<()>> {
         let now = self.now();
         let live = self.core.peers.get_mut(&peer)?.live.take()?;
+        self.core.drags.revoke(peer);
         if let Some(b) = bye {
             let _ = live.mux.send_msg(Message::Bye { why: b });
         }
@@ -452,6 +453,7 @@ impl Engine {
 
     fn on_peer_msg(&mut self, peer: DeviceId, msg: Message) {
         match msg {
+            Message::FolderDrag { offer, event } => self.receive_gesture(peer, offer, event),
             Message::PeerMetadata {
                 ref name,
                 ref receive_label,

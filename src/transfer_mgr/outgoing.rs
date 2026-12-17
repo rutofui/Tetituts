@@ -262,7 +262,7 @@ impl TransferMgr {
         let mut out = Vec::new();
         if self.xfers.get(&offer).is_some_and(|x| {
             x.phase == Phase::Offered
-                && x.purpose == Purpose::Drop
+                && x.purpose != Purpose::Clipboard
                 && x.peer2.unwrap_or(x.peer) == peer
         }) {
             self.end(

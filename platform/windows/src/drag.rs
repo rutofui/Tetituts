@@ -102,7 +102,7 @@ impl Drag {
             .map_err(io::Error::other)
     }
 
-    fn data_object(&self, path: &Path) -> io::Result<IDataObject> {
+    pub(crate) fn data_object(&self, path: &Path) -> io::Result<IDataObject> {
         let name = HSTRING::from(shell_path(path)?);
         let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
         // SAFETY: the path lives through parsing. The returned absolute PIDL

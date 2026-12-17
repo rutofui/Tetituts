@@ -537,6 +537,12 @@ pub fn start<R: tauri::Runtime>(
     let dirs = ProfileDirs { receive, ..dirs };
     let mut cfg = engine_config(profile, &host_name(), &dirs);
     cfg.desktop = Some(desktop_backend(saved_settings.as_ref()));
+    #[cfg(any(windows, target_os = "macos"))]
+    let drag_rx = {
+        let (tx, rx) = std::sync::mpsc::sync_channel(128);
+        cfg.folder_drag = Some(tx);
+        rx
+    };
     #[cfg(feature = "ble")]
     {
         cfg.ble_factory = Some(platform_ble::transport);
@@ -606,6 +612,22 @@ pub fn start<R: tauri::Runtime>(
             .unwrap_or_else(|e| e.into_inner())
             .push((NOTICE_BLE, message));
     }
+    #[cfg(any(windows, target_os = "macos"))]
+    let bridge = {
+        let mut bridge = bridge;
+        match crate::edge_send::install(app, &rt, drag_rx) {
+            Ok(hook) => bridge.hooks.push(hook),
+            Err(err) => rt
+                .startup_notices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((
+                    "edge_send",
+                    format!("Screen edge transfer unavailable: {err}"),
+                )),
+        }
+        bridge
+    };
     app.manage(crate::tray::AppSyncState::default());
     let notice_app = app.clone();
     bridge

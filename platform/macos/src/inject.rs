@@ -789,6 +789,10 @@ impl Sink {
 }
 
 impl InputSink for Sink {
+    fn shared_drag(&self) -> Option<&tetituts::ports::SharedDragSource> {
+        Some(&crate::edge_drop::SHARED)
+    }
+
     fn caps(&self) -> SinkCaps {
         SinkCaps {
             pointer_absolute: true,

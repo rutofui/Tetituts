@@ -19,6 +19,8 @@ mod cmd_state;
 mod cmd_update;
 #[cfg(feature = "dev-hooks")]
 mod dev_hooks;
+#[cfg(any(windows, target_os = "macos"))]
+mod edge_send;
 mod hex_arg;
 mod identify;
 mod ipc;
@@ -595,6 +597,11 @@ mod tests {
         let peer = "aa".repeat(32);
         let ok = json!({ "peer": peer, "auto_connect": true, "swap_ctrl_cmd": false });
         assert_eq!(call("peer_set_options", ok).unwrap_err(), not_available());
+        let files = json!({ "peer": peer, "files": { "edge_send": true, "accept_direct": false } });
+        assert_eq!(
+            call("peer_set_options", files).unwrap_err(),
+            not_available()
+        );
         let camel = json!({ "peer": peer, "autoConnect": true, "swapCtrlCmd": false });
         let err = call("peer_set_options", camel).unwrap_err();
         assert_ne!(
