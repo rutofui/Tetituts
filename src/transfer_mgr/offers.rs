@@ -9,7 +9,7 @@ use super::{
 
 /// Borrow the wire payload until the offer has passed admission. The authenticated
 /// sender is separate from the origin reported in the message.
-pub(super) struct ReceivedOffer<'a> {
+pub(crate) struct ReceivedOffer<'a> {
     pub peer: DeviceId,
     pub id: OfferId,
     pub origin: &'a Origin,
@@ -19,7 +19,34 @@ pub(super) struct ReceivedOffer<'a> {
     pub hashes: &'a [[u8; 32]],
 }
 
-impl ReceivedOffer<'_> {
+impl<'a> ReceivedOffer<'a> {
+    pub(crate) fn from_message(peer: DeviceId, msg: &'a Message) -> Option<Self> {
+        let Message::TransferOffer {
+            offer,
+            origin,
+            destination,
+            purpose,
+            entries,
+            hashes,
+        } = msg
+        else {
+            return None;
+        };
+        Some(Self {
+            peer,
+            id: *offer,
+            origin,
+            destination: *destination,
+            purpose: *purpose,
+            entries,
+            hashes,
+        })
+    }
+
+    pub(crate) fn rejection(&self, why: RejectReason) -> Message {
+        answer(self.id, false, None, Some(why))
+    }
+
     fn validate(&self, limit: u64) -> Result<u64, RejectReason> {
         if self.entries.is_empty() {
             return Err(RejectReason::InvalidManifest);
@@ -41,24 +68,30 @@ impl ReceivedOffer<'_> {
 }
 
 impl TransferMgr {
-    pub(super) fn on_offer(
+    /// A local approval belongs only to this offer. It skips the prompt, never
+    /// the sender, permission, manifest or capacity checks.
+    pub(crate) fn on_offer(
         &mut self,
         now: Instant,
-        incoming: ReceivedOffer<'_>,
-        out: &mut Vec<Effect>,
-    ) {
-        if let Err(why) = self.admit_offer(now, &incoming, out) {
+        incoming: &ReceivedOffer<'_>,
+        preapproved: bool,
+    ) -> Vec<Effect> {
+        let mut out = Vec::new();
+        let auto_accept = self.auto_accept || preapproved;
+        if let Err(why) = self.admit_offer(now, incoming, auto_accept, &mut out) {
             out.push(Effect::Send {
                 peer: incoming.peer,
-                msg: answer(incoming.id, false, None, Some(why)),
+                msg: incoming.rejection(why),
             });
         }
+        out
     }
 
     fn admit_offer(
         &mut self,
         now: Instant,
         incoming: &ReceivedOffer<'_>,
+        auto_accept: bool,
         out: &mut Vec<Effect>,
     ) -> Result<(), RejectReason> {
         let ReceivedOffer {
@@ -101,7 +134,7 @@ impl TransferMgr {
             return Ok(());
         }
         let total = incoming.validate(limit)?;
-        let needs_prompt = role == Role::In && !self.auto_accept;
+        let needs_prompt = role == Role::In && !auto_accept;
         if !self.has_slot((purpose == Purpose::Clipboard).then_some(offer))
             || (needs_prompt && self.prompt_queue_full())
             || !self.make_room(peer, offer)
@@ -150,7 +183,7 @@ impl TransferMgr {
                 peer: destination,
                 msg: offer_msg(&self.xfers[&offer]),
             });
-        } else if self.auto_accept {
+        } else if auto_accept {
             self.accept_in(now, offer, out);
             return Ok(());
         }

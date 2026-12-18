@@ -38,10 +38,18 @@ export function clipboardSummary(state) {
   return clipboardScope(state).summary;
 }
 
+export function sharingName(state, id, origin) {
+  return deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`, [origin]);
+}
+
+export function routeName(state, peer, other) {
+  return peer?.name && deviceLabel(state, peer.device, peer.name, [peer, other]);
+}
+
 // Only the controller can relay a file offer. Prefer an online direct route
 // even when a relay route is also advertised for that device.
 export function fileRecipients(state) {
-  const nameOf = (id) => deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`);
+  const nameOf = id => sharingName(state, id);
   if (!state) return [];
   // An offline peer may still have a usable route via the controller.
   const roster = state.me?.controller ? [] : state.roster ?? [];

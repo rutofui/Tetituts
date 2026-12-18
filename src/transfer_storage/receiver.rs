@@ -323,11 +323,7 @@ impl Receiver {
                         PublishAction::Rename(new) => (new.as_str(), Some(new.clone())),
                         _ => (name.as_str(), None),
                     };
-                    if renamed.is_none()
-                        && target
-                            .get(..10)
-                            .is_some_and(|p| p.eq_ignore_ascii_case(".tetituts-"))
-                    {
+                    if renamed.is_none() && super::reserved_publish_name(target) {
                         PublishOutcome::Conflict
                     } else {
                         authorize()?;

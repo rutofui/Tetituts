@@ -1,10 +1,9 @@
 //! Dispatch incoming control messages and apply replies on the appropriate leg.
 
-use super::offers::ReceivedOffer;
 use super::{
     answer, done_from, reject_text, CancelReason, CleanupReason, DeviceId, Effect, EntryOutcome,
-    EntryResult, Instant, Message, OfferId, Phase, Purpose, RejectReason, Role, RouteClass,
-    TransferMgr, TransferState,
+    EntryResult, Instant, Message, OfferId, Phase, Purpose, ReceivedOffer, RejectReason, Role,
+    RouteClass, TransferMgr, TransferState,
 };
 
 fn cancel_text(why: CancelReason) -> &'static str {
@@ -21,28 +20,11 @@ fn cancel_text(why: CancelReason) -> &'static str {
 impl TransferMgr {
     /// Pesan kendali dari `peer` (hanya `Transfer*` ditangani; lainnya diabaikan).
     pub fn on_message(&mut self, now: Instant, peer: DeviceId, msg: &Message) -> Vec<Effect> {
+        if let Some(incoming) = ReceivedOffer::from_message(peer, msg) {
+            return self.on_offer(now, &incoming, false);
+        }
         let mut out = Vec::new();
         match msg {
-            Message::TransferOffer {
-                offer,
-                origin,
-                destination,
-                purpose,
-                entries,
-                hashes,
-            } => self.on_offer(
-                now,
-                ReceivedOffer {
-                    peer,
-                    id: *offer,
-                    origin,
-                    destination: *destination,
-                    purpose: *purpose,
-                    entries,
-                    hashes,
-                },
-                &mut out,
-            ),
             Message::TransferAnswer {
                 offer,
                 accept,

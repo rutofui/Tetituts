@@ -1,35 +1,24 @@
-import { listenerScope, preventRepeatedEnter } from "../lib/dom.js";
-import { deviceLabel } from "../lib/device-label.js";
-import { clipboardAccess, clipboardSummary, fileRecipients } from "../lib/sharing.js";
+import { listenerScope } from "../lib/dom.js";
+import { routeName, sharingName } from "../lib/sharing.js";
 import { transferStatus } from "../lib/transfer-status.js";
 import {
   createTransferTracker, fmtBytes, isActive, isTerminal, needsAction, needsAnswer, transferSignature,
 } from "../lib/transfers.js";
 import { invalidPublishName } from "../lib/validation.js";
+import { createClipboardSection } from "./transfer/clipboard.js";
+import { createFileSender } from "./transfer/send.js";
+import { errText, setText, shout, transferElements } from "./transfer/view.js";
 
 const TRANSFER_EVENT = "tetituts://transfer";
 
 const ANSWER_HOLD_MS = 8000;
 const RESOLVE_HOLD_MS = 5000;
 
-function errText(e) {
-  return (e && typeof e.message === "string" && e.message) || "Something went wrong.";
-}
-
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const subscriptions = listenerScope();
   let state = null;
-  let selected = null; // Recipient and route as reviewed, for either selection gesture.
-  let files = [];
-  let sending = false;
-  let picking = false;
-  let dragging = false;
-  let dragTarget = null;
-  let dragPosition;
-  let dropMsg = "";
   const tracker = createTransferTracker();
-  let recipients = [];
   const answers = new Map(); // offer -> pending answer or retry message, scoped to that offer
   const cancelling = new Set(); // offer yang permintaan batalnya sudah dikirim
   // offer -> tanda tangan konflik saat transfer_resolve dikirim. Balasan IPC hanya berarti
@@ -45,34 +34,10 @@ export function mount(root, ctx) {
   const seenStatus = new Map(); // offer -> teks status terakhir (untuk pengumuman)
   const mono = () => (typeof ctx.now === "function" ? ctx.now() : globalThis.performance.now());
   const cards = new Map(); // offer -> { li, sig, prog, line }: kartu dipakai ulang selama tanda tangannya sama
-  const sigs = { zones: null, clip: null, files: null, sending: false };
   let stallTimer = null;
   let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang panel/timer lagi
-  let clipMsg = "";
-  let pausing = null;
-  let sendingClip = false;
 
-  function h(tag, attrs, ...kids) {
-    const el = doc.createElement(tag);
-    for (const [k, v] of Object.entries(attrs ?? {})) if (v !== null && v !== undefined && v !== false) el.setAttribute(k, v === true ? "" : v);
-    for (const k of kids) {
-      if (k === null || k === undefined || k === false) continue;
-      if (typeof k === "string") { const s = doc.createElement("span"); s.textContent = k; el.appendChild(s); } else el.appendChild(k);
-    }
-    return el;
-  }
-  function text(tag, attrs, t) { const el = h(tag, attrs); el.textContent = t; return el; }
-  function btn(label, onClick, attrs) {
-    const b = text("button", { type: "button", ...(attrs ?? {}) }, label);
-    b.addEventListener("keydown", preventRepeatedEnter);
-    b.addEventListener("click", onClick);
-    return b;
-  }
-  // setText: idempoten (render tiap snapshot), NBSP penanda di akhir diabaikan. shout: pengumuman
-  // tindakan pengguna (dipanggil sebelum render); teks yang sama dengan sebelumnya diberi/dilepas
-  // NBSP di akhir supaya wilayah aria-live tetap berubah dan diumumkan ulang.
-  const setText = (el, t) => { if (el.textContent.replace(/\u00a0$/, "") !== t) el.textContent = t; };
-  const shout = (el, t) => { el.textContent = el.textContent === t ? `${t}\u00a0` : t; };
+  const { h, text, btn, title } = transferElements(doc);
   // Ganti anak hanya bila berbeda: elemen yang sama tidak dilepas (klik, dropdown, fokus aman).
   const sync = (box, kids) => {
     if (kids.length !== box.children.length || kids.some((k, i) => box.children[i] !== k)) box.replaceChildren(...kids);
@@ -80,30 +45,7 @@ export function mount(root, ctx) {
 
   // Kerangka tetap: judul dan wilayah aria-live dibuat sekali; render hanya mengganti isi kotak
   // dinamis, jadi pembaca layar melihat wilayah live yang sama antar snapshot.
-  const title = (id, icon, label, attrs) => text("h3", { id, class: "group-title", "data-icon": icon, ...attrs }, label);
-  const zoneBox = h("div", { role: "group", "aria-labelledby": "tr-recipient" });
   const heading = text("h2", {}, "Sharing");
-  const dropHint = text("span", { id: "tr-drop-hint" }, "");
-  const dropLive = text("p", { "aria-live": "polite", "data-drop-msg": "" }, "");
-  const fileNames = h("ul", { class: "send-files", "aria-label": "Files to send" });
-  const send = btn("Send files", sendFiles, { "data-action": "send-files", "data-fk": "send|confirm" });
-  const cancel = btn("Cancel sending", () => {
-    if (sending) return;
-    files = [];
-    selected = null;
-    dropMsg = "";
-    render();
-    pick.focus?.();
-  }, { "data-fk": "send|cancel" });
-  const reviewTitle = text("h4", { id: "tr-tinjau-judul" }, "");
-  const review = h("div", { "data-send-review": "", "data-fk": "send|review", tabindex: "-1", "aria-labelledby": "tr-tinjau-judul", role: "group" },
-    reviewTitle, fileNames, send, cancel);
-  const pick = btn("Choose files…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick", "aria-describedby": "tr-drop-hint" });
-  const dropTitle = text("strong", {}, "Drop files here");
-  const dropArea = h("div", { class: "file-drop" }, h("div", {}, dropTitle, dropHint), pick);
-  const secZones = h("section", { class: "panel-group", "aria-labelledby": "tr-zona-judul", "data-zones": "" },
-    title("tr-zona-judul", "files", "Send files"), dropArea,
-    text("h4", { id: "tr-recipient" }, "Recipient"), zoneBox, review, dropLive);
   const listBox = h("div", {});
   const listHeading = title("tr-daftar-judul", "history", "Transfers", { tabindex: "-1" });
   const clearDone = btn("Clear history", () => {
@@ -115,29 +57,14 @@ export function mount(root, ctx) {
     title("tr-action-title", "files", "Needs your attention"), actionList);
   const secTransfers = h("section", { class: "panel-group", "aria-labelledby": "tr-daftar-judul", "data-transfers": "" },
     h("div", { class: "transfer-head" }, listHeading, clearDone), listBox, announce);
-  const clipScope = text("p", { "data-clip-scope": "" }, "");
-  const clipStatus = text("p", { "aria-live": "polite", "data-clip-status": "" }, "");
-  const clipRoute = text("p", { "data-clip-route": "" }, "");
-  const clipBox = h("div", {});
-  const pause = btn("Pause sharing", toggleClipboard, { "data-fk": "c|pause" });
-  const clipLive = text("p", { "aria-live": "polite", "data-clip-msg": "" }, "");
-  const clipAuto = text("p", { class: "clip-auto" }, "New text may sync automatically to multiple devices, wherever your pointer is.");
-  const clipHelp = h("details", { class: "clip-help" },
-    text("summary", {}, "How sharing works"),
-    text("p", {}, "“Send to” requests a single transfer. It cannot recall earlier copies."),
-    text("p", {}, "Text already on the clipboard at launch or copied while paused requires an explicit send. Files need separate file permissions and may follow the controlled device."));
-  const secClip = h("section", { class: "panel-group", "aria-labelledby": "tr-clip-judul", "data-clipboard": "" },
-    h("div", { class: "transfer-head" }, title("tr-clip-judul", "clipboard", "Clipboard", { tabindex: "-1", "data-clipboard-title": "" }), pause),
-    h("div", { class: "clip-summary" }, clipStatus, clipRoute, clipScope, clipLive, clipAuto),
-    clipHelp, clipBox);
-  const grid = h("div", { class: "transfer-grid" }, secActions, secZones, secClip, secTransfers);
+  const sender = createFileSender(root, ctx, render);
+  const clipboard = createClipboardSection(root, ctx, render);
+  const grid = h("div", { class: "transfer-grid" }, secActions, sender.section, clipboard.section, secTransfers);
 
-  const nameOf = (id, origin) => deviceLabel(state, id, `device ${String(id ?? "").slice(0, 8)}`, [origin]);
-  const routeName = (p, other) => p?.name && deviceLabel(state, p.device, p.name, [p, other]);
-
-  // ---------------------------------------------------------------- data
+  // Only full snapshots carry recipient routes and clipboard confirmations.
   function ingestSnapshot(snapshot) {
-    recipients = fileRecipients(snapshot);
+    sender.ingest(snapshot);
+    clipboard.ingest(snapshot);
     ingest(tracker.snapshot(snapshot, mono()));
   }
 
@@ -151,11 +78,6 @@ export function mount(root, ctx) {
 
   function ingest(next) {
     state = next;
-    if (pausing && state?.clipboard?.paused === pausing.on) {
-      clearTimeout(pausing.timer);
-      pausing = null;
-      ctx.refreshClipboard?.();
-    }
     const live = new Set();
     for (const t of state?.transfers ?? []) {
       live.add(t.offer);
@@ -171,202 +93,6 @@ export function mount(root, ctx) {
     }
     for (const k of answers.keys()) if (!live.has(k)) clearAnswer(k);
     for (const [k, held] of [...resolving]) if (!live.has(k)) { clearTimeout(held.timer); resolving.delete(k); }
-    if (selected !== null && !recipients.some((z) => !z.why && matchesRoute(z))) {
-      selected = null;
-      dropMsg = "The target device is no longer available. Choose another device.";
-    }
-  }
-
-  // ---------------------------------------------------------------- zona drop
-  function say(msg) {
-    dropMsg = msg;
-    ctx.notify?.(msg);
-    shout(dropLive, msg);
-    render();
-  }
-
-  function recipientHint(recipients) {
-    return recipients.some((x) => !x.why)
-      ? "Select a target device to continue." : "Connect a device or check file permissions to continue.";
-  }
-
-  function showDrag(active) {
-    dragging = active;
-    const ready = dragging && !sending;
-    if (!ready) previewDrop();
-    if (ready) dropArea.setAttribute("data-dragging", "");
-    else dropArea.removeAttribute("data-dragging");
-    const instruction = files.length ? "Release to replace" : "Release to review";
-    setText(dropTitle, ready ? instruction : "Drop files here");
-  }
-
-  function matchesRoute(zone) {
-    return selected?.id === zone.id && selected.relayed === zone.relayed &&
-      selected.via?.controller === zone.via?.controller && selected.via?.session === zone.via?.session &&
-      selected.label === zone.label;
-  }
-
-  // Wry forwards WebView2 client pixels, AppKit points and GTK widget units.
-  // Only Windows needs conversion to the WebView's CSS coordinates.
-  function dropAt(position) {
-    if (!state?.settings?.experimental?.drag_native || sending || dead
-        || !Number.isFinite(position?.x) || !Number.isFinite(position?.y)) return null;
-    const scale = state.backends?.session === "windows" ? doc.defaultView?.devicePixelRatio || 1 : 1;
-    const node = doc.elementFromPoint?.(position.x / scale, position.y / scale)?.closest?.("[data-file-recipient]");
-    if (!node || node.closest("[hidden]")) return null;
-    const id = node.getAttribute("data-file-recipient");
-    // Dropping on a disabled device must also clear any previous selection.
-    return { node, zone: recipients.find(z => z.id === id && !z.why) };
-  }
-
-  function previewDrop(position) {
-    dragPosition = position;
-    const hit = dropAt(position);
-    const next = hit?.zone ? hit.node : null;
-    if (dragTarget === next) return;
-    dragTarget?.removeAttribute("data-file-hover");
-    dragTarget = next;
-    dragTarget?.setAttribute("data-file-hover", "");
-  }
-
-  function drawFiles() {
-    // Stale controls (including a second click) cannot remove a file from another batch.
-    if (sigs.files === files && sigs.sending === sending) return;
-    sigs.files = files;
-    sigs.sending = sending;
-    const batch = files;
-    const names = batch.map(path => path.replace(/^.*[\\/]/, "") || path);
-    const counts = new Map();
-    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
-    fileNames.replaceChildren(...batch.map((path, index) => {
-      const name = names[index];
-      const display = counts.get(name) > 1 ? path : name;
-      const remove = btn("×", () => {
-        if (dead || sending || files !== batch) return;
-        files = batch.filter((_, i) => i !== index);
-        if (!files.length) selected = null;
-        dropMsg = files.length ? `Removed ${name} from the selection. ${files.length} remaining.` : "Selection cleared.";
-        render();
-        const next = fileNames.children[Math.min(index, files.length - 1)]?.querySelector("button");
-        (next ?? pick).focus?.();
-      }, { "data-fk": `send|remove|${index}`, "data-action": "remove-file", "data-tooltip": "Remove from selection",
-        "aria-label": `Remove ${display} from selection, item ${index + 1} of ${batch.length}`, "aria-disabled": sending ? "true" : null });
-      return h("li", {}, text("bdi", { "data-tooltip": display === path ? null : path }, display), remove);
-    }));
-  }
-
-  function stage(paths, navigate, position) {
-    if (dead || !Array.isArray(paths) || !paths.length) return;
-    if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
-    const hit = dropAt(position);
-    if (files.length || (navigate && (root.hidden || position)) || hit) selected = hit?.zone ?? null;
-    files = [...paths];
-    const z = recipients.find(matchesRoute);
-    dropMsg = "";
-    if (navigate && root.hidden) ctx.show?.("transfer");
-    if (!z || z.why) shout(dropLive, recipientHint(recipients));
-    render();
-    if (root.hidden) ctx.notify?.("Files are ready for review.", { panel: "transfer", label: "Review files", review: true });
-    else if (!z || z.why) {
-      const available = [...zoneBox.querySelectorAll("button")].filter((b) => !b.hasAttribute("disabled"));
-      const firstRecipient = available.find((b) => b.getAttribute("data-fk")?.endsWith("|pick"));
-      (firstRecipient ?? available[0] ?? review).focus?.();
-    } else review.focus?.();
-  }
-
-  async function pickFiles() {
-    if (dead || picking || sending) return;
-    picking = true;
-    pick.setAttribute("aria-disabled", "true");
-    pick.setAttribute("aria-busy", "true");
-    const previous = files;
-    try {
-      const paths = await ctx.ipc.invoke("pick_send_files");
-      if (files === previous) stage(paths, false);
-    } catch (e) {
-      if (!dead) say(`Could not choose files. ${errText(e)}`);
-    } finally {
-      picking = false;
-      pick.removeAttribute("aria-busy");
-      render();
-    }
-  }
-
-  async function sendFiles() {
-    const z = recipients.find(matchesRoute);
-    if (sending || !files.length || !z || z.why) return;
-    const paths = files;
-    sending = true;
-    dropMsg = "";
-    render();
-    try {
-      await ctx.ipc.invoke("files_send", { peer: z.id, paths, relayed: !!z.relayed, ...(z.via && { via: z.via }) });
-      if (dead) return;
-      files = [];
-      selected = null;
-      dropMsg = `Requested transfer of ${paths.length} item${paths.length === 1 ? "" : "s"} to ${z.name}.`;
-    } catch (e) {
-      if (dead) return;
-      dropMsg = `Could not send files to ${z.name}. ${errText(e)}`;
-    } finally {
-      sending = false;
-    }
-    const returnFocus = !files.length && !root.hidden && review.contains(doc.activeElement);
-    shout(dropLive, dropMsg);
-    render();
-    if (returnFocus) pick.focus?.();
-  }
-
-  function drawZones() {
-    const z = recipients.find(matchesRoute);
-    drawFiles();
-    showDrag(dragging);
-    review.hidden = !files.length;
-    setText(pick, files.length ? "Replace files…" : "Choose files…");
-    setText(dropHint, files.length ? "New files replace this selection." : state?.settings?.experimental?.drag_native
-      ? "Drop on a device here or on Home to choose it. Review before sending." : "Review before sending.");
-    const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via " + (z.controller || "controller") : ""}` : " selected";
-    setText(reviewTitle, `Review ${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
-    setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
-    if (sending) send.setAttribute("aria-busy", "true");
-    else send.removeAttribute("aria-busy");
-    for (const [button, off] of [[pick, picking || sending], [send, sending || !z || !!z.why], [cancel, sending]]) {
-      if (off) button.setAttribute("aria-disabled", "true");
-      else button.removeAttribute("aria-disabled");
-    }
-    setText(dropLive, dropMsg || (files.length && !z ? recipientHint(recipients) : ""));
-    const sig = JSON.stringify([recipients, selected, sending]);
-    if (sig === sigs.zones) return;
-    sigs.zones = sig;
-    const kids = [];
-    if (!recipients.length) kids.push(h("div", { class: "recipient-empty" },
-      h("span", { class: "ui-empty-art", "aria-hidden": "true" }),
-      h("div", {}, text("p", {}, "Pair or connect a device to send files."),
-        btn("Open Devices", () => ctx.show?.("devices"), { class: "sharing-link", "data-fk": "z|devices" }))));
-    for (const z of recipients) {
-      const on = matchesRoute(z);
-      const li = h("div", { "data-zone": z.id, "data-file-recipient": z.id, class: `zone${on ? " zone-on" : ""}${z.why ? " zone-off" : ""}` });
-      const details = h("div", {}, text("strong", {}, z.name));
-      if (z.relayed) details.appendChild(text("span", {}, z.controller ? "Via controller · " + z.controller : "Via controller"));
-      if (z.label) details.appendChild(text("span", {}, `Destination folder: ${z.label}`));
-      if (z.why) details.appendChild(text("span", { class: "zone-why" }, z.why));
-      if (z.connect) details.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: z.id }),
-        { class: "sharing-link", "data-fk": `z:${z.id}|open`, "aria-label": `Open Devices to connect ${z.name}` }));
-      if (z.fix) details.appendChild(btn("Manage permissions", () => ctx.show?.("devices", { filesFor: z.id }),
-        { class: "sharing-link", "data-fk": `z:${z.id}|perms`, "aria-label": `Manage permissions for ${z.name}` }));
-      li.appendChild(details);
-      const label = on ? "Selected" : "Select";
-      li.appendChild(btn(label, () => {
-        if (dead || sending || z.why || sig !== sigs.zones) return;
-        selected = z;
-        dropMsg = "";
-        render();
-        // Sending requires a separate action after reviewing the destination and files.
-        if (files.length) review.focus?.();
-      }, { disabled: !!z.why || sending, "aria-label": `${label}: ${z.name}`, "aria-pressed": on ? "true" : "false", "data-fk": `z:${z.id}|pick` }));
-      kids.push(li);
-    }
-    zoneBox.replaceChildren(...kids);
   }
 
   // ---------------------------------------------------------------- daftar transfer
@@ -590,10 +316,10 @@ export function mount(root, ctx) {
 
   function renderTransfer(t, changes) {
     const li = h("li", { "data-transfer": t.offer, "data-state": t.state?.type ?? "", "data-fk": `t:${t.offer}`, tabindex: "-1" });
-    const via = nameOf(t.peer, t.origin);
+    const via = sharingName(state, t.peer, t.origin);
     // PeerName = { device, name } (KLARIFIKASI KEPUTUSAN-KONTRAK); asal dibandingkan lewat device.
     const direct = t.origin?.device === t.peer;
-    const from = t.origin?.name && !direct ? `, from ${routeName(t.origin)}` : "";
+    const from = t.origin?.name && !direct ? `, from ${routeName(state, t.origin)}` : "";
     const dir = t.direction === "receive"
       ? (direct ? `Receiving from ${via}` : `Receiving via ${via}${from}`)
       : `Sending via ${via}`;
@@ -709,7 +435,7 @@ export function mount(root, ctx) {
   function cardSig(t) {
     const { done, answer_in_ms, ...rest } = t; // eslint-disable-line no-unused-vars
     const answer = answers.get(t.offer);
-    return JSON.stringify([rest, state.settings?.experimental?.drag_native, nameOf(t.peer, t.origin), routeName(t.origin), notes.get(t.offer) ?? null,
+    return JSON.stringify([rest, state.settings?.experimental?.drag_native, sharingName(state, t.peer, t.origin), routeName(state, t.origin), notes.get(t.offer) ?? null,
       answer?.action, answer?.error, [...(choices.get(t.offer) ?? [])], cancelling.has(t.offer), resolving.has(t.offer)]);
   }
 
@@ -764,134 +490,6 @@ export function mount(root, ctx) {
     stallTimer?.unref?.();
   }
 
-  // ---------------------------------------------------------------- clipboard
-  async function toggleClipboard() {
-    if (dead || pausing || !state?.clipboard) return;
-    const on = !state.clipboard.paused;
-    const request = pausing = { on };
-    ctx.refreshClipboard?.();
-    clipMsg = "";
-    render();
-    const fail = message => {
-      if (dead || pausing !== request) return;
-      pausing = null;
-      ctx.refreshClipboard?.();
-      clipMsg = message;
-      if (root.hidden) ctx.notify?.(clipMsg);
-      render();
-    };
-    try {
-      await ctx.ipc.invoke("clipboard_pause", { on });
-      // An IPC reply can precede the snapshot. Keep sending blocked until
-      // the requested state is observed, including when switching views.
-      if (dead || pausing !== request) return;
-      request.timer = setTimeout(() => fail("Clipboard status did not change. Check sharing before copying sensitive text."), 5000);
-      request.timer.unref?.();
-    } catch (e) {
-      fail(`Could not ${on ? "pause" : "resume"} sharing. ${errText(e)}`);
-    }
-  }
-
-  function clipboardRow(p, sig) {
-    const access = clipboardAccess(p);
-    const name = nameOf(p.id);
-    const local = nameOf(state.me?.id);
-    const unavailable = p.pending_pair ? "Finish pairing first" : !p.online ? "Device disconnected"
-      : !access.text && !access.files ? "Clipboard sharing is unavailable on this device" : "";
-    const info = h("div", { class: "clip-info" });
-    const fixes = h("div", { class: "clip-fixes" });
-    const fix = (direction, label) => fixes.appendChild(btn(label, () => {
-      if (!dead && sig === sigs.clip) ctx.show?.("devices", { clipboardFor: p.id, direction });
-    }, { class: "sharing-link", "data-fk": `c|fix|${direction}|${p.id}`, "aria-label": `${label} for ${name}` }));
-    let outgoing = unavailable;
-    if (unavailable) {
-      info.appendChild(text("span", {}, unavailable));
-      if (!access.connected) fixes.appendChild(btn("Open Devices", () => ctx.show?.("devices", { device: p.id }),
-        { class: "sharing-link", "data-fk": `c|open|${p.id}`, "aria-label": `Open Devices to connect ${name}` }));
-    } else {
-      if (!p.my_perms?.clip_read) {
-        outgoing = `Allow ${name} to read this clipboard`;
-        fix("read", "Review read access");
-      } else if (!access.outgoing) outgoing = `On ${name}, allow ${local} to write to its clipboard`;
-      let incoming = "";
-      if (!p.my_perms?.clip_write) {
-        incoming = `Allow ${name} to write to this clipboard`;
-        fix("write", "Review write access");
-      } else if (!access.incoming) incoming = `On ${name}, allow ${local} to read its clipboard`;
-      if (!access.text) {
-        if (!outgoing && !p.my_perms?.files_send) outgoing = "Allow sending files in Workspace → Devices";
-        else if (!outgoing && !p.their_perms?.files_receive) outgoing = `Allow receiving files on ${name}`;
-        if (!incoming && !p.my_perms?.files_receive) incoming = "Allow receiving files in Workspace → Devices";
-        else if (!incoming && !p.their_perms?.files_send) incoming = `Allow sending files on ${name}`;
-      }
-      info.appendChild(h("div", { class: "clip-access" },
-        text("span", { "data-allowed": !outgoing }, `Send · ${outgoing || "Allowed"}`),
-        text("span", { "data-allowed": !incoming }, `Receive · ${incoming || "Allowed"}`)));
-      if (!access.text) info.appendChild(text("span", {}, "Text sharing unavailable. Files require separate permissions."));
-      else if (!access.mesh) info.appendChild(text("span", {}, "Automatic text sharing may require an update on this device."));
-    }
-    const why = state.clipboard?.paused ? "Sharing paused" : !state.clipboard ? "Checking status" : outgoing;
-    if (fixes.children.length) info.appendChild(fixes);
-    const sendClip = btn(`Send to ${name}`, async () => {
-      if (dead || sig !== sigs.clip || sendingClip || pausing) return;
-      if (why) {
-        clipMsg = `Could not send the clipboard to ${name}. ${why}.`;
-        shout(clipLive, clipMsg);
-        return;
-      }
-      sendingClip = true;
-      clipMsg = "";
-      render();
-      try {
-        await ctx.ipc.invoke("clipboard_send", { peer: p.id });
-      } catch (e) {
-        if (!dead) clipMsg = `Could not send to ${name}. ${errText(e)}`;
-      } finally {
-        sendingClip = false;
-        render();
-      }
-    }, { "data-fk": `c|send|${p.id}`, "aria-disabled": why || pausing || sendingClip ? "true" : null,
-      ...(why ? { "data-tooltip": why, "aria-label": `Send to ${name}, ${why}` } : {}) });
-    return h("div", { class: "clipboard-peer", "data-clip-peer": p.id },
-      h("div", { class: "transfer-head" }, text("strong", {}, name), sendClip), info);
-  }
-
-  function drawClipboard() {
-    const cb = state.clipboard;
-    const summary = clipboardSummary(state);
-    const operation = !cb || cb.paused ? "" : ({
-      idle: "",
-      sending: "Sending clipboard contents…",
-      unconfirmed: "Receipt not confirmed. Check the destination clipboard before sending again.",
-      receiving: "Preparing files. You can still use your local clipboard.",
-      applied: "Ready to paste",
-      too_large: "Clipboard contents are too large to send",
-      failed: "Clipboard sharing failed. Check permissions and compatibility on both devices.",
-    })[cb.status] ?? "Unknown sharing status";
-    setText(clipScope, operation ? summary : "");
-    clipScope.hidden = !operation;
-    setText(clipStatus, operation || summary);
-    const o = routeName(cb?.origin, cb?.recipient), r = routeName(cb?.recipient, cb?.origin);
-    setText(clipRoute, `${o ? `From: ${o}` : ""}${o && r ? ". " : ""}${r ? `Recipient: ${r}` : ""}`);
-    clipRoute.hidden = !operation || !(o || r);
-    setText(clipLive, pausing ? "Waiting for clipboard status…" : clipMsg);
-    clipAuto.hidden = !cb || cb.paused || !state.peers?.some(p => {
-      const access = clipboardAccess(p);
-      return access.connected && access.text && access.outgoing;
-    });
-    setText(pause, cb?.paused ? "Resume sharing" : "Pause sharing");
-    if (pausing) pause.setAttribute("aria-busy", "true");
-    else pause.removeAttribute("aria-busy");
-    if (!cb || pausing) pause.setAttribute("aria-disabled", "true");
-    else pause.removeAttribute("aria-disabled");
-    const sig = JSON.stringify([cb?.paused, !!pausing, sendingClip, nameOf(state.me?.id),
-      (state.peers ?? []).map(p => [p.id, nameOf(p.id), p.online, p.pending_pair, p.caps,
-        p.my_perms, p.their_perms])]);
-    if (sig === sigs.clip) return;
-    sigs.clip = sig;
-    clipBox.replaceChildren(...(state.peers ?? []).map(p => clipboardRow(p, sig)));
-  }
-
   // ---------------------------------------------------------------- render
   // Kotak yang tanda tangannya berubah dibangun ulang; fokus dipulihkan ke elemen setara (kunci data-fk, dengan
   // posisi kursor), atau ke kartu transfernya bila tombolnya hilang.
@@ -905,9 +503,9 @@ export function mount(root, ctx) {
     if (!state) root.replaceChildren(heading, text("p", {}, "Loading transfers…"));
     else {
       if (root.children[1] !== grid) root.replaceChildren(heading, grid);
-      drawZones();
+      sender.draw();
       drawTransfers();
-      drawClipboard();
+      clipboard.draw();
     }
     if (!key) return;
     const keyed = [...root.querySelectorAll("[data-fk]")];
@@ -918,7 +516,7 @@ export function mount(root, ctx) {
     if (key.startsWith("z:") && (!b || b.hasAttribute("disabled"))) {
       const prefix = key.split("|")[0] + "|";
       b = keyed.find(e => e.getAttribute("data-fk").startsWith(prefix) && !e.hasAttribute("disabled"))
-        ?? (review.hidden ? pick : review);
+        ?? sender.focusFallback();
     }
     // Bandingkan dengan fokus SEKARANG: node lama yang dipindah (urutan/anggota daftar berubah) kehilangan fokus.
     if (!b || doc.activeElement === b) return;
@@ -948,39 +546,29 @@ export function mount(root, ctx) {
     }, 0);
   }
   subscriptions.on(actionList, "focusin", revealDecision);
-  subscriptions.add(ctx.on_file_drop?.((paths, position) => stage(paths, true, position), showDrag, previewDrop));
   subscriptions.add(ctx.ipc.listen(TRANSFER_EVENT, onTransferEvent));
   const first = ctx.state?.get?.();
   if (first) ingestSnapshot(first);
   render();
 
   return {
-    toggleClipboard,
-    clipboardPending: () => !!pausing,
-    showPicker() {
-      if (dead || root.hidden || !state) return;
-      if (files.length) return review.focus?.();
-      if (picking || sending) return;
-      selected = null;
-      dropMsg = "";
-      render();
-      pick.focus?.();
-      return pickFiles();
-    },
+    toggleClipboard: clipboard.toggleClipboard,
+    clipboardPending: clipboard.pending,
+    showPicker: sender.showPicker,
     update(snapshot) {
       if (dead) return;
       if (snapshot) ingestSnapshot(snapshot);
       render();
-      if (dragging) previewDrop(dragPosition);
+      sender.refreshHover();
     },
     unmount() {
       if (dead) return;
       dead = true;
       subscriptions.clear();
-      previewDrop();
+      sender.unmount();
+      clipboard.unmount();
       clearTimeout(stallTimer);
       clearTimeout(focusTimer);
-      clearTimeout(pausing?.timer);
       for (const offer of answers.keys()) clearAnswer(offer);
       for (const held of resolving.values()) clearTimeout(held.timer);
       resolving.clear();

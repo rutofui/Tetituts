@@ -5,7 +5,7 @@ use super::test_support::*;
 use super::workers::{build_nfc, check_free_space};
 use super::*;
 use crate::engine::api::HookCtx;
-use crate::proto::EntryKindWire;
+use crate::proto::{EntryKindWire, RejectReason};
 use crate::testkit::net::tcp_connection_pair;
 use crate::testkit::TempDir;
 use crate::transfer_manifest::{self, EntryKind, ManifestEntry};
@@ -525,6 +525,47 @@ fn inbound_offer(offer: OfferId) -> Message {
 }
 
 #[test]
+fn clipboard_approval_applies_only_to_the_expected_offer() {
+    let tmp = TempDir::new("xfer-approval");
+    let mut h = MockHost::new();
+    h.add_peer(P, 1, false);
+    h.inline = false;
+    let mut x = part(tmp.path());
+    up(&mut x, &mut h, P);
+
+    let clip = [1; 16];
+    let mut msg = inbound_offer(clip);
+    if let Message::TransferOffer { purpose, .. } = &mut msg {
+        *purpose = Purpose::Clipboard;
+    }
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+    assert!(matches!(
+        h.sent.as_slice(),
+        [(
+            P,
+            Message::TransferAnswer {
+                accept: false,
+                why: Some(RejectReason::Declined),
+                ..
+            }
+        )]
+    ));
+    assert!(x.views().is_empty() && h.held.is_empty());
+
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, true);
+    assert_eq!(state_of(&x, clip), TransferState::Accepted);
+    assert!(matches!(x.take_bridges().as_slice(), [Bridge::Manifest(id)] if *id == clip));
+    let file = [2; 16];
+    x.on_message(&mut HookCtx::new(&mut h), P, &inbound_offer(file), false);
+    assert_eq!(state_of(&x, file), TransferState::Offered);
+    assert!(x
+        .views()
+        .iter()
+        .any(|v| v.offer == file && v.review.is_some()));
+    assert_eq!(h.held.len(), 1);
+}
+
+#[test]
 fn cancellation_between_atomic_save_and_worker_reply_keeps_local_results() {
     let tmp = TempDir::new("xfer-late-save");
     let mut h = MockHost::new();
@@ -614,7 +655,6 @@ fn ws4_generic_drag_declined_before_storage_and_relay() {
             h.add_peer(peer, 1, false);
             up(&mut x, &mut h, peer);
         }
-        x.auto_accept = auto;
         x.mgr.set_auto_accept(auto);
         for dst in [ME, Q] {
             let offer = [0x44; 16];
@@ -1244,6 +1284,46 @@ fn fase_tanpa_tenggat_dibatalkan_oleh_kait() {
     }
     assert_eq!(state(&x), TransferState::Cancelled);
     assert!(x.events.contains(&"phase_timeout"));
+}
+
+#[test]
+fn publishing_times_out_before_waiting_for_remote_completion() {
+    let tmp = TempDir::new("xfer-publish-timeout");
+    let (mut x, mut h, outgoing, _file) = offered(tmp.path());
+    let now = h.now;
+    let mut cx = HookCtx::new(&mut h);
+    x.on_message(
+        &mut cx,
+        P,
+        &Message::TransferVerified { offer: outgoing },
+        false,
+    );
+
+    // Simulate a receiver whose publication worker has not returned.
+    let incoming = [0x22; 16];
+    x.mgr.set_auto_accept(true);
+    let effects = x.mgr.on_message(now, P, &inbound_offer(incoming));
+    let attempt = effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::StartReceive { flags, .. } => Some(flags.attempt),
+            _ => None,
+        })
+        .unwrap();
+    x.mgr.receiver_ready(now, incoming, attempt, Ok(None));
+    x.mgr.receive_complete(now, incoming, attempt);
+    x.watch_phases(&mut cx, now);
+    x.watch_phases(&mut cx, now + PUBLISH_TIMEOUT - Duration::from_millis(1));
+    assert_eq!(state_of(&x, incoming), TransferState::Verified);
+    x.watch_phases(&mut cx, now + PUBLISH_TIMEOUT);
+    assert_eq!(
+        state_of(&x, incoming),
+        TransferState::Failed {
+            why: "expired".into()
+        }
+    );
+    assert_eq!(state_of(&x, outgoing), TransferState::Verified);
+    assert_eq!(x.watch.len(), 1);
 }
 
 #[test]

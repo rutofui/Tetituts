@@ -42,6 +42,8 @@ mod offers;
 mod outgoing;
 mod peers;
 
+pub(crate) use offers::ReceivedOffer;
+
 /// Selang minimum antar event progres per tawaran (4 Hz).
 pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Lama menunggu `TransferAnswer` (pengirim) atau keputusan pengguna (penerima).
@@ -471,6 +473,12 @@ impl Xfer {
             .iter()
             .find(|(i, _)| *i == idx)
             .map(|(_, n)| n.as_str())
+    }
+    fn direction(&self) -> TransferDirection {
+        match self.role {
+            Role::In => TransferDirection::Receive,
+            Role::Out | Role::Relay => TransferDirection::Send,
+        }
     }
     fn state(&self) -> TransferState {
         match self.phase {
@@ -940,11 +948,24 @@ impl TransferMgr {
         })
     }
 
-    /// Snapshot untuk `AppState.transfers`, urut kedatangan.
-    pub fn views(&self) -> Vec<TransferView> {
-        let mut xs: Vec<&Xfer> = self.xfers.values().collect();
+    fn in_order(&self, include: impl Fn(&Xfer) -> bool) -> impl Iterator<Item = &Xfer> {
+        let mut xs: Vec<_> = self.xfers.values().filter(|x| include(x)).collect();
         xs.sort_by_key(|x| x.seq);
         xs.into_iter()
+    }
+
+    /// The engine checks these deadlines every tick. Keep the same order as
+    /// views() without copying pending manifests, conflicts or saved filenames.
+    pub(crate) fn verified_offers(
+        &self,
+    ) -> impl Iterator<Item = (OfferId, TransferDirection)> + '_ {
+        self.in_order(|x| matches!(x.phase, Phase::Verified | Phase::Publishing))
+            .map(|x| (x.offer, x.direction()))
+    }
+
+    /// Snapshot untuk `AppState.transfers`, urut kedatangan.
+    pub fn views(&self) -> Vec<TransferView> {
+        self.in_order(|_| true)
             .map(|x| TransferView {
                 review: (x.role == Role::In && x.phase == Phase::AwaitUser).then(|| {
                     crate::engine::api::OfferReview {
@@ -955,11 +976,7 @@ impl TransferMgr {
                 }),
                 offer: x.offer,
                 peer: x.peer,
-                direction: if x.role == Role::In {
-                    TransferDirection::Receive
-                } else {
-                    TransferDirection::Send
-                },
+                direction: x.direction(),
                 label: x.label.clone(),
                 done: x.done,
                 total: x.total,

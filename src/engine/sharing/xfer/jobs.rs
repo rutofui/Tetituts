@@ -13,6 +13,12 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+/// Only ordinary file transfers may expose the saved folder in a view.
+pub(super) enum ReceiveDir {
+    Clipboard(PathBuf),
+    Files(PathBuf),
+}
+
 /// Hasil pekerja (`Box<dyn Any + Send>` di `on_job`). Semua membawa (offer, peer,
 /// generasi); yang terkait percobaan juga `attempt`.
 pub(super) enum Job {
@@ -26,8 +32,7 @@ pub(super) enum Job {
         peer: DeviceId,
         gen: u64,
         attempt: u64,
-        /// (penerima, folder cache papan klip, folder terbit berkas).
-        res: io::Result<(Receiver, Option<PathBuf>, Option<PathBuf>)>,
+        res: io::Result<(Receiver, ReceiveDir)>,
     },
     Dialed {
         offer: OfferId,
@@ -223,19 +228,21 @@ impl XferPart {
             } => {
                 if !self.fresh(cx, offer, peer, gen, attempt) {
                     self.ev("stale_receiver");
-                    if let Ok((r, _, _)) = res {
+                    if let Ok((r, _)) = res {
                         self.dispose(cx, offer, r);
                     }
                     return Ok(());
                 }
                 match res {
-                    Ok((receiver, dir, saved)) => {
-                        if let Some(run) = self.run.get_mut(&offer) {
-                            run.receiver = Some(receiver);
-                            run.cache_dir = dir;
-                        }
-                        if let (Some(m), Some(saved)) = (self.meta.get_mut(&offer), saved) {
-                            m.saved_dir = Some(saved);
+                    Ok((receiver, dir)) => {
+                        let run = self.run.get_mut(&offer).expect("fresh attempt");
+                        run.receiver = Some(receiver);
+                        match dir {
+                            ReceiveDir::Clipboard(cache) => run.cache_dir = Some(cache),
+                            ReceiveDir::Files(saved) => {
+                                let meta = self.meta.get_mut(&offer).expect("fresh offer");
+                                meta.saved_dir = Some(saved);
+                            }
                         }
                         self.receiver_ready(cx, offer, attempt);
                     }
@@ -480,20 +487,23 @@ impl XferPart {
                     self.ev("published_orphan");
                     return Ok(());
                 };
+                let clipboard = self.meta[&offer].purpose == Purpose::Clipboard;
+                // The receiver retains the original names through publication.
+                // Only clipboard success needs a list of paths for the OS.
+                let clip_entries = (clipboard && res.is_ok()).then(|| receiver.top_level());
                 run.receiver = Some(receiver);
-                let tops = run.tops.clone();
-                let dir = run.cache_dir.clone();
                 match res {
                     Ok(results) => {
-                        let clip = self.meta[&offer].purpose == Purpose::Clipboard;
-                        if clip {
+                        let clip_failed = if let Some(tops) = clip_entries {
+                            let dir = run.cache_dir.clone();
                             self.clip_result(offer, peer, &tops, dir, &results);
-                        }
-                        let clip_failed = clip
-                            && (results.len() != tops.len()
+                            results.len() != tops.len()
                                 || results
                                     .iter()
-                                    .any(|(_, o)| !matches!(o, PublishOutcome::Published { .. })));
+                                    .any(|(_, o)| !matches!(o, PublishOutcome::Published { .. }))
+                        } else {
+                            false
+                        };
                         let eff = if clip_failed {
                             self.mgr.publish_failed(now, offer, "io".into())
                         } else {
@@ -503,7 +513,6 @@ impl XferPart {
                     }
                     Err(e) => {
                         self.ev("publish_err");
-                        let clipboard = self.meta[&offer].purpose == Purpose::Clipboard;
                         if clipboard {
                             self.bridges.push(Bridge::Failed { from: peer, offer });
                         }

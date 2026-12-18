@@ -8,11 +8,11 @@ use crate::link::ControlBinding;
 use crate::proto::{DeviceId, OfferId, RouteClass};
 use crate::transfer_channel;
 use crate::transfer_manifest::{EntryKind, ValidatedManifest};
-use crate::transfer_mgr::{DataFailure, DataReject, JobFlags, PROGRESS_INTERVAL};
+use crate::transfer_mgr::{DataFailure, DataReject, JobFlags, TokenBucket, PROGRESS_INTERVAL};
 use crate::transport::{Connection, ShutdownHandle};
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// `authorize` pekerja: pembatalan mgr (batal/cabut izin/kedaluwarsa) dan umur sesi.
@@ -204,25 +204,14 @@ impl XferPart {
         cx.spawn(
             "xfer-send",
             Box::new(move |tx| {
-                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
-                let mut sent = 0u64;
+                let report = Reporter::new(tx.clone(), offer, peer, gen, attempt, base);
                 let res = transfer_channel::send_with(
                     conn,
                     &manifest,
                     |i, _| source.open(i),
                     transfer_channel::resume_from_wire(resume),
                     auth,
-                    |n| {
-                        let wait = bucket.lock().unwrap_or_else(|e| e.into_inner()).reserve(
-                            Instant::now(),
-                            n as u64,
-                            flags.is_throttled(),
-                        );
-                        pace_sleep(wait, &flags)?;
-                        sent += n as u64;
-                        report.at(base + sent);
-                        Ok(())
-                    },
+                    report.paced(bucket, flags),
                 );
                 tx.send(Box::new(Job::Sent {
                     offer,
@@ -254,15 +243,14 @@ impl XferPart {
         let gen = binding.generation();
         let (flags, attempt) = (start.flags.clone(), start.attempt);
         let pos = transfer_channel::resume_to_wire(receiver.position());
-        let mut done = run.manifest.as_ref().map_or(0, |m| bytes_before(m, pos));
+        let base = run.manifest.as_ref().map_or(0, |m| bytes_before(m, pos));
         let auth = authorizer(vec![binding], flags);
         cx.spawn(
             "xfer-receive",
             Box::new(move |tx| {
-                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
+                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt, base);
                 let res = transfer_channel::receive_with_progress(conn, &mut receiver, auth, |n| {
-                    done += n;
-                    report.at(done);
+                    report.advance(n)
                 });
                 tx.send(Box::new(Job::Received {
                     offer,
@@ -277,18 +265,16 @@ impl XferPart {
     }
 
     fn spawn_relay(&mut self, cx: &mut HookCtx<'_>, offer: OfferId, start: &Start) {
-        let (peer, to, entries) = {
-            let m = &self.meta[&offer];
-            (m.peer, m.peer2, m.entries.clone())
-        };
-        let (Some(to), Some(entries)) = (to, entries) else {
+        let meta = &self.meta[&offer];
+        let peer = meta.peer;
+        let (Some(to), Some(entries)) = (meta.peer2, meta.entries.as_deref()) else {
             return;
         };
         let (Some(b1), Some(b2)) = (cx.binding(peer), cx.binding(to)) else {
             self.ev("relay_no_session");
             return;
         };
-        let Ok(manifest) = manifest_of(&entries) else {
+        let Ok(manifest) = manifest_of(entries) else {
             self.fail(
                 cx,
                 offer,
@@ -309,31 +295,20 @@ impl XferPart {
         let gen = b1.generation();
         let (flags, attempt, resume) = (start.flags.clone(), start.attempt, start.resume);
         let base = bytes_before(&manifest, resume);
+        // The receiver's lease controls relay pacing. Progress belongs to the sender.
         let bucket = self.bucket(to);
         let auth = authorizer(vec![b1, b2], flags.clone());
         cx.spawn(
             "xfer-relay",
             Box::new(move |tx| {
-                let mut report = Reporter::new(tx.clone(), offer, peer, gen, attempt);
-                let mut moved = 0u64;
+                let report = Reporter::new(tx.clone(), offer, peer, gen, attempt, base);
                 let res = transfer_channel::relay_with(
                     from_conn,
                     to_conn,
                     &manifest,
                     transfer_channel::resume_from_wire(resume),
                     auth,
-                    |n| {
-                        // lease kaki penerima (`to`) menentukan `is_throttled`.
-                        let wait = bucket.lock().unwrap_or_else(|e| e.into_inner()).reserve(
-                            Instant::now(),
-                            n as u64,
-                            flags.is_throttled(),
-                        );
-                        pace_sleep(wait, &flags)?;
-                        moved += n as u64;
-                        report.at(base + moved);
-                        Ok(())
-                    },
+                    report.paced(bucket, flags),
                 );
                 tx.send(Box::new(Job::Relayed {
                     offer,
@@ -482,22 +457,44 @@ struct Reporter {
     peer: DeviceId,
     gen: u64,
     attempt: u64,
+    done: u64,
     last: Option<Instant>,
 }
 
 impl Reporter {
-    fn new(tx: JobTx, offer: OfferId, peer: DeviceId, gen: u64, attempt: u64) -> Self {
+    fn new(tx: JobTx, offer: OfferId, peer: DeviceId, gen: u64, attempt: u64, base: u64) -> Self {
         Reporter {
             tx,
             offer,
             peer,
             gen,
             attempt,
+            done: base,
             last: None,
         }
     }
 
-    fn at(&mut self, done: u64) {
+    /// Both outgoing paths reserve tokens before each chunk. Release the
+    /// shared bucket lock before waiting and count only uninterrupted waits.
+    fn paced(
+        mut self,
+        bucket: Arc<Mutex<TokenBucket>>,
+        flags: JobFlags,
+    ) -> impl FnMut(usize) -> io::Result<()> {
+        move |bytes| {
+            let wait = bucket.lock().unwrap_or_else(|e| e.into_inner()).reserve(
+                Instant::now(),
+                bytes as u64,
+                flags.is_throttled(),
+            );
+            pace_sleep(wait, &flags)?;
+            self.advance(bytes as u64);
+            Ok(())
+        }
+    }
+
+    fn advance(&mut self, bytes: u64) {
+        self.done += bytes;
         let now = Instant::now();
         if self
             .last
@@ -511,7 +508,45 @@ impl Reporter {
             peer: self.peer,
             gen: self.gen,
             attempt: self.attempt,
-            done,
+            done: self.done,
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paced_progress_includes_resume_offset_and_stops_on_cancel() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let flags = JobFlags {
+            cancel: Arc::new(AtomicBool::new(false)),
+            throttle: Arc::new(AtomicBool::new(true)),
+            attempt: 3,
+        };
+        let report = Reporter::new(
+            JobTx::new(tx, Arc::new(|| {})),
+            [1; 16],
+            [2; 32],
+            4,
+            flags.attempt,
+            91,
+        );
+        let mut pace = report.paced(Default::default(), flags.clone());
+        pace(9).unwrap();
+        let progress = rx.try_recv().unwrap().downcast::<Job>().unwrap();
+        assert!(matches!(
+            *progress,
+            Job::Progress {
+                gen: 4,
+                attempt: 3,
+                done: 100,
+                ..
+            }
+        ));
+        flags.cancel.store(true, Ordering::Release);
+        assert_eq!(pace(5).unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert!(rx.try_recv().is_err());
     }
 }

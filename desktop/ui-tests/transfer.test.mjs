@@ -40,9 +40,11 @@ async function open(mut, over = {}, extra = {}) {
 const withTransfer = (state, extra = {}) => (s) => { s.transfers = [{ ...s.transfers[0], state, ...extra }]; };
 
 test("tanpa akses __TAURI__ dan tanpa innerHTML", () => {
-  const src = fs.readFileSync(path.join(UI_DIR, "panels/transfer.js"), "utf8");
-  assert.ok(!/__TAURI__/.test(src));
-  assert.ok(!/innerHTML/.test(src));
+  const dir = path.join(UI_DIR, "panels", "transfer");
+  for (const file of [dir + ".js", ...fs.readdirSync(dir).filter(f => f.endsWith(".js")).map(f => path.join(dir, f))]) {
+    const src = fs.readFileSync(file, "utf8");
+    assert.doesNotMatch(src, /__TAURI__|innerHTML/, file);
+  }
 });
 
 const variants = [
@@ -2008,6 +2010,50 @@ test("clipboard navigation keeps its target while per-direction access changes",
   m.panel.update(m.s);
   assert.equal(m.root.querySelector("[data-clipboard-title]"), title);
   m.panel.unmount();
+});
+
+test("the automatic clipboard notice follows effective outgoing text access", async () => {
+  const m = await open();
+  const notice = m.root.querySelector('[class="clip-auto"]');
+  const peer = m.s.peers[0];
+  const check = visible => {
+    m.panel.update(m.s);
+    assert.equal(notice.hidden, !visible);
+  };
+  check(true);
+  peer.my_perms.clip_write = false;
+  check(true);
+  peer.their_perms.clip_write = false;
+  check(false);
+  peer.their_perms.clip_write = true;
+  peer.caps = ["clip_files"];
+  check(false);
+  peer.caps.push("clip_text");
+  check(true);
+  m.s.clipboard.paused = true;
+  check(false);
+  m.panel.unmount();
+});
+
+test("late picker and clipboard replies cannot affect an unmounted Sharing panel", async () => {
+  let finishPick, failPause;
+  let refreshes = 0;
+  const m = await open(undefined, {
+    pick_send_files: () => new Promise(resolve => { finishPick = resolve; }),
+    clipboard_pause: () => new Promise((_, reject) => { failPause = reject; }),
+  }, { refreshClipboard() { refreshes++; } });
+  const picking = m.panel.showPicker();
+  const pausing = m.panel.toggleClipboard();
+  assert.equal(refreshes, 1);
+  m.root.hidden = true;
+  m.panel.unmount();
+  finishPick(["/example/late.pdf"]);
+  failPause(new Error("Late failure"));
+  await Promise.all([picking, pausing]);
+  assert.equal(refreshes, 1);
+  assert.deepEqual(m.notes, []);
+  assert.equal(m.root.children.length, 0);
+  assert.equal(m.drops.length, 0);
 });
 
 test("Home and Sharing share one pause action and wait for an actual clipboard state", async () => {

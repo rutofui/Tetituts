@@ -24,15 +24,16 @@
 
 mod channel;
 mod jobs;
+mod offers;
 mod recovery;
 mod workers;
 
 use crate::engine::api::{
-    EngineCommand, EngineConfig, EngineEvent, HookCtx, JobTx, PeerName, Settings, TransferState,
-    TransferView,
+    EngineCommand, EngineConfig, EngineEvent, HookCtx, JobTx, PeerName, Settings,
+    TransferDirection, TransferState, TransferView,
 };
 use crate::proto::{
-    DeviceId, EntryWire, Limits, Message, OfferId, Origin, Perms, Purpose, RejectReason, RouteClass,
+    DeviceId, EntryWire, Limits, Message, OfferId, Origin, Perms, Purpose, RouteClass,
 };
 use crate::transfer_manifest::{SourceSet, ValidatedManifest};
 use crate::transfer_mgr::{DataFailure, Effect, JobFlags, PeerEnv, TokenBucket, TransferMgr};
@@ -233,12 +234,11 @@ struct Meta {
     peer2: Option<DeviceId>,
     purpose: Purpose,
     origin: Option<PeerName>,
-    relay: bool,
     /// Entri tawaran (hanya relay: manifest relay dibangun dari ini).
     entries: Option<Vec<EntryWire>>,
     /// Generasi sesi kendali tiap kaki saat tawaran terakhir dikonfirmasi di sesi itu
     /// (dibuat/dikirim/diterima ulang); TIDAK disamakan oleh `session`.
-    /// Percobaan yang berjalan memakai `Start.gen`.
+    /// Pekerja membawa generasi sesi saat mulai.
     gen: [u64; 2],
     at: Instant,
     /// Masuk (berkas): folder tempat entri diterbitkan, dari pekerja penerima.
@@ -248,7 +248,7 @@ struct Meta {
 
 impl Meta {
     fn involves(&self, p: DeviceId) -> bool {
-        self.peer == p || self.peer2 == Some(p)
+        self.leg(p).is_some()
     }
     fn leg(&self, p: DeviceId) -> Option<usize> {
         if self.peer == p {
@@ -284,7 +284,6 @@ struct Run {
     source: Option<Arc<SourceSet>>,
     receiver: Option<Receiver>,
     cache_dir: Option<PathBuf>,
-    tops: Vec<(u32, String)>,
     /// Pengirim: jawaban diproses (StartSend). Penerima: `TransferAnswer` terkirim.
     answered: bool,
     /// Pekerja kirim/terima/relay berjalan.
@@ -326,7 +325,6 @@ pub(crate) struct XferPart {
     me: Origin,
     mgr: TransferMgr,
     limits: Limits,
-    auto_accept: bool,
     receive_dir: PathBuf,
     cache_dir: PathBuf,
     /// Private per-profile receipt directory and locations opened in this lifetime.
@@ -335,8 +333,8 @@ pub(crate) struct XferPart {
     cache_quota: u64,
     cache: Arc<Mutex<Option<Cache>>>,
     last_sweep: Option<Instant>,
-    /// (jenis fase, sejak kapan) per tawaran yang sedang dipantau.
-    watch: HashMap<OfferId, (u8, Instant)>,
+    /// Arah dan awal fase Verified untuk setiap tawaran yang dipantau.
+    watch: HashMap<OfferId, (TransferDirection, Instant)>,
     sess: HashMap<DeviceId, Sess>,
     /// `PeerEnv` terakhir per peer (tetap ada setelah sesi putus): `SetPerms` untuk
     /// peer terputus diterapkan ke mgr dari sini (T5).
@@ -400,7 +398,6 @@ impl XferPart {
             },
             mgr,
             limits: cfg.limits.clone(),
-            auto_accept: settings.auto_accept_files,
             receive_dir,
             // `Cache::open` mengosongkan direktorinya: pakai subfolder khusus.
             cache_dir: cfg.cache_dir.join("clip-files"),
@@ -450,8 +447,8 @@ impl XferPart {
             .map(|mut v| {
                 if let Some(m) = self.meta.get(&v.offer) {
                     // B-2: relay di hub menampilkan asal sebenarnya (B) walau `peer == B`.
-                    v.origin = m.origin.clone().filter(|o| m.relay || o.device != v.peer);
-                    v.relay = m.relay;
+                    v.relay = m.kind == Kind::Relay;
+                    v.origin = m.origin.clone().filter(|o| v.relay || o.device != v.peer);
                     if m.kind == Kind::In && m.purpose != Purpose::Clipboard {
                         v.saved_dir = m.saved_dir.clone();
                         if let (Some(review), Some(dir)) = (&mut v.review, &m.drop_dir) {
@@ -565,222 +562,6 @@ impl XferPart {
         }
     }
 
-    // ------------------------------------------------------------ pesan
-
-    /// Pesan `Transfer*` dari `peer`. `clip_expects`: bagian clipboard menunggu
-    /// berkas untuk tawaran ini dari `peer` (hanya relevan untuk tawaran masuk).
-    pub fn on_message(
-        &mut self,
-        cx: &mut HookCtx<'_>,
-        peer: DeviceId,
-        msg: &Message,
-        clip_expects: bool,
-    ) {
-        let now = cx.now();
-        let mut auto = false;
-        let mut offered = None;
-        let mut drop_dir = None;
-        if let Message::TransferOffer {
-            offer,
-            origin,
-            destination,
-            purpose,
-            entries,
-            ..
-        } = msg
-        {
-            // A drag must be direct and bound to a one-shot, local folder choice.
-            if *purpose == Purpose::Drag
-                && origin.id == peer
-                && *destination == self.me.id
-                && self.available(*offer)
-            {
-                drop_dir = cx.take_drop_folder(peer, *offer);
-            }
-            if *purpose == Purpose::Drag && drop_dir.is_none() {
-                let _ = cx.send(
-                    peer,
-                    Message::TransferAnswer {
-                        offer: *offer,
-                        accept: false,
-                        resume: None,
-                        why: Some(RejectReason::Declined),
-                    },
-                );
-                return;
-            }
-            let relay = *destination != self.me.id;
-            if relay
-                && (!cx.is_controller()
-                    || !cx.perms(peer).is_some_and(|(ours, _)| ours.files_receive)
-                    || !cx
-                        .perms(*destination)
-                        .is_some_and(|(_, theirs)| theirs.control && theirs.files_receive))
-            {
-                let _ = cx.send(
-                    peer,
-                    Message::TransferAnswer {
-                        offer: *offer,
-                        accept: false,
-                        resume: None,
-                        why: Some(RejectReason::NoPermission),
-                    },
-                );
-                return;
-            }
-            // A relay is never allowed to borrow the sender's opt-in.
-            if !relay
-                && matches!(purpose, Purpose::Drop | Purpose::Drag)
-                && origin.id == peer
-                && cx.accepts_direct_files(peer)
-            {
-                auto = true;
-            }
-            if !relay && *purpose == Purpose::Clipboard {
-                if !clip_expects {
-                    // Tawaran clipboard-file tak terduga: tolak, jangan tanya pengguna.
-                    self.ev("clip_offer_unexpected");
-                    let _ = cx.send(
-                        peer,
-                        Message::TransferAnswer {
-                            offer: *offer,
-                            accept: false,
-                            resume: None,
-                            why: Some(RejectReason::Declined),
-                        },
-                    );
-                    return;
-                }
-                auto = true;
-            }
-            offered = Some((*offer, origin, *destination, *purpose, entries, relay));
-        }
-        if let Message::TransferAnswer {
-            offer,
-            accept: false,
-            ..
-        } = msg
-        {
-            // jawaban menolak -> koneksi terparkir `(offer, peer)` ditutup.
-            if let Some(pos) = self
-                .parked
-                .iter()
-                .position(|k| k.offer == *offer && k.peer == peer)
-            {
-                self.parked.remove(pos);
-                self.ev("park_declined_dropped");
-            }
-        }
-        // ID dipakai ulang setelah transfer sebelumnya berakhir (atau catatannya sudah
-        // dibuang): mgr memulai transfer baru, jadi metadata lama (purpose, asal, folder
-        // terbit) tidak boleh terbawa. Kelanjutan transfer yang belum berakhir tetap memakainya.
-        let had_live_offer = offered
-            .as_ref()
-            .and_then(|(offer, ..)| self.mgr.offer_record(offer))
-            .is_some_and(|(_, live)| live);
-        if auto {
-            self.mgr.set_auto_accept(true);
-        }
-        let eff = self.mgr.on_message(now, peer, msg);
-        if auto {
-            self.mgr.set_auto_accept(self.auto_accept);
-        }
-        // info tawaran dicatat hanya bila mgr benar-benar menyimpannya (tawaran
-        // yang ditolak tidak boleh memenuhi `META_MAX`). Efek baru dijalankan sesudah
-        // ini, jadi `start_*` selalu menemukan info-nya.
-        if let Some((offer, origin, destination, purpose, entries, relay)) = offered {
-            if let Some((_, live)) = self.mgr.offer_record(&offer).filter(|(p, _)| *p == peer) {
-                // Pergantian metadata hanya bila mgr benar-benar MEMBUAT transfer baru
-                // (sebelumnya berakhir/tidak ada, kini aktif untuk peer ini). Pengiriman
-                // ulang hasil berakhir (mis. `Done` setelah reconnect) mempertahankan
-                // metadata lama, termasuk folder terbit; metadata peer lain diganti.
-                if !had_live_offer && live {
-                    self.meta.remove(&offer);
-                }
-                self.remember(
-                    cx,
-                    peer,
-                    offer,
-                    origin,
-                    destination,
-                    purpose,
-                    entries,
-                    relay,
-                );
-                if let Some(dir) = drop_dir {
-                    if let Some(m) = self.meta.get_mut(&offer) {
-                        m.drop_dir = Some(dir);
-                    }
-                }
-            }
-        }
-        if let Message::TransferOffer {
-            offer,
-            purpose: Purpose::Clipboard,
-            ..
-        } = msg
-        {
-            if self.meta.get(offer).is_some_and(|m| m.peer == peer) {
-                self.bridges.push(Bridge::Manifest(*offer));
-            } else {
-                self.bridges.push(Bridge::Failed {
-                    from: peer,
-                    offer: *offer,
-                });
-            }
-        }
-        self.run(cx, eff);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn remember(
-        &mut self,
-        cx: &HookCtx<'_>,
-        peer: DeviceId,
-        offer: OfferId,
-        origin: &Origin,
-        destination: DeviceId,
-        purpose: Purpose,
-        entries: &[EntryWire],
-        relay: bool,
-    ) {
-        if self.meta.get(&offer).is_some_and(|m| m.peer != peer) {
-            return; // tawaran milik peer lain: mgr menolaknya
-        }
-
-        if self.meta.len() >= META_MAX && !self.meta.contains_key(&offer) {
-            self.prune(cx.now());
-            if self.meta.len() >= META_MAX {
-                return;
-            }
-        }
-        let gen = cx.binding(peer).map_or(0, |b| b.generation());
-        let m = self.meta.entry(offer).or_insert_with(|| Meta {
-            kind: if relay { Kind::Relay } else { Kind::In },
-            peer,
-            peer2: relay.then_some(destination),
-            purpose,
-            // B-2: relay menyimpan asal walau `origin.id == peer` (hub: peer = B).
-            origin: (relay || origin.id != peer).then(|| PeerName {
-                device: origin.id,
-                name: origin.name.clone(),
-            }),
-            relay,
-            entries: None,
-            gen: [gen, 0],
-            at: cx.now(),
-            saved_dir: None,
-            drop_dir: None,
-        });
-        if relay {
-            // Diisi ulang bila tawaran ber-id sama datang lagi setelah `cleanup` mengosongkannya.
-            m.entries.get_or_insert_with(|| entries.to_vec());
-        }
-        m.at = cx.now();
-        // tawaran dikonfirmasi ulang di sesi ini (kaki `peer` = kaki 0).
-        m.gen[0] = gen;
-    }
-
     // ------------------------------------------------------------ perintah
 
     pub fn on_command(&mut self, cx: &mut HookCtx<'_>, cmd: &EngineCommand) {
@@ -854,7 +635,6 @@ impl XferPart {
             }
             EngineCommand::CancelTransfer { offer } => self.mgr.cancel(now, *offer),
             EngineCommand::UpdateSettings(s) => {
-                self.auto_accept = s.auto_accept_files;
                 self.mgr.set_auto_accept(s.auto_accept_files);
                 self.mgr.set_name(s.name.clone());
                 if !s.receive_dir.as_os_str().is_empty() && s.receive_dir != self.receive_dir {
@@ -921,7 +701,6 @@ impl XferPart {
                 peer2: None,
                 purpose,
                 origin: None,
-                relay: false,
                 entries: None,
                 gen: [gen, 0],
                 at: now,
@@ -1229,36 +1008,30 @@ impl XferPart {
 
     /// batalkan fase yang terlalu lama tanpa tenggat di mgr.
     fn watch_phases(&mut self, cx: &mut HookCtx<'_>, now: Instant) {
-        use crate::engine::api::TransferDirection::{Receive, Send};
-        let mut expired: Vec<(OfferId, u8)> = Vec::new();
-        let mut seen: Vec<OfferId> = Vec::new();
-        for v in self.mgr.views() {
-            let (kind, limit) = match (v.direction, &v.state) {
-                (Receive, TransferState::Verified) => (2, PUBLISH_TIMEOUT),
-                (Send, TransferState::Verified) => (3, VERIFIED_TIMEOUT),
-                _ => continue,
+        use TransferDirection::{Receive, Send};
+        let mut expired = Vec::new();
+        let mut seen = Vec::new();
+        for (offer, direction) in self.mgr.verified_offers() {
+            let limit = match direction {
+                Receive => PUBLISH_TIMEOUT,
+                Send => VERIFIED_TIMEOUT,
             };
-            seen.push(v.offer);
-            let since = match self.watch.get(&v.offer) {
-                Some((k, t)) if *k == kind => *t,
-                _ => {
-                    self.watch.insert(v.offer, (kind, now));
-                    now
-                }
-            };
-            if now.saturating_duration_since(since) >= limit {
-                expired.push((v.offer, kind));
+            seen.push(offer);
+            let entry = self.watch.entry(offer).or_insert((direction, now));
+            if entry.0 != direction {
+                *entry = (direction, now);
+            }
+            if now.saturating_duration_since(entry.1) >= limit {
+                expired.push((offer, direction));
             }
         }
         self.watch.retain(|o, _| seen.contains(o));
-        for (offer, kind) in expired {
+        for (offer, direction) in expired {
             self.watch.remove(&offer);
             self.ev("phase_timeout");
-            let eff = match kind {
-                // Penerbitan macet: `Failed{expired}` + `TransferCancel{Error}` + Cleanup.
-                2 => self.mgr.publish_failed(now, offer, "expired".into()),
-                // Sender is still waiting for TransferDone.
-                _ => self.mgr.cancel(now, offer),
+            let eff = match direction {
+                Receive => self.mgr.publish_failed(now, offer, "expired".into()),
+                Send => self.mgr.cancel(now, offer),
             };
             self.run(cx, eff);
         }

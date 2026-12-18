@@ -1,6 +1,6 @@
 //! Manifest, receive, publication and cleanup workers.
 
-use super::jobs::Job;
+use super::jobs::{Job, ReceiveDir};
 use super::recovery::sweep_batch;
 use super::{nfc, Bridge, Start, XferPart};
 use crate::engine::api::HookCtx;
@@ -304,7 +304,7 @@ impl XferPart {
         cx.spawn(
             "xfer-receiver",
             Box::new(move |tx| {
-                let res = (|| -> io::Result<(Receiver, Option<PathBuf>, Option<PathBuf>)> {
+                let res = (|| {
                     if flags.is_cancelled() {
                         return Err(cancelled());
                     }
@@ -318,7 +318,7 @@ impl XferPart {
                         let dest = c.reserve(offer, manifest.total_file_bytes(), Instant::now())?;
                         drop(guard);
                         match Receiver::begin(&dest, manifest, hashes, MAX_TOTAL_BYTES) {
-                            Ok(r) => Ok((r, Some(dest), None)),
+                            Ok(r) => Ok((r, ReceiveDir::Clipboard(dest))),
                             Err(e) => {
                                 if let Some(c) =
                                     cache.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -343,7 +343,7 @@ impl XferPart {
                             MAX_TOTAL_BYTES,
                             |name, id| ledger.note(&dir, me, &dest, name, id()?),
                         )?;
-                        Ok((r, None, Some(dest)))
+                        Ok((r, ReceiveDir::Files(dest)))
                     }
                 })();
                 tx.send(Box::new(Job::ReceiverReady {
@@ -391,7 +391,6 @@ impl XferPart {
         };
         let generation = self.meta[&offer].gen[0];
         let attempt = run.start.as_ref().map_or(0, |s| s.attempt);
-        run.tops = receiver.top_level();
         let cancel = run
             .start
             .as_ref()
