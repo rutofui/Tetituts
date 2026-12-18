@@ -804,32 +804,6 @@ impl Drop for TcpRelay {
     }
 }
 
-// On Windows, shutdown does not reliably interrupt an already pending recv
-// on a half-closed connection. Short SO_RCVTIMEO reads can in turn report
-// WSA_IO_PENDING during the handshake. Wait for readiness without starting
-// a receive, so the pump can still observe cut/drop on an idle socket.
-#[cfg(windows)]
-fn relay_readable(src: &TcpStream) -> io::Result<bool> {
-    use std::os::windows::io::AsRawSocket;
-    use windows_sys::Win32::Networking::WinSock::{
-        WSAGetLastError, WSAPoll, POLLRDNORM, SOCKET_ERROR, WSAPOLLFD,
-    };
-    let mut fd = WSAPOLLFD {
-        fd: src.as_raw_socket() as _,
-        events: POLLRDNORM,
-        revents: 0,
-    };
-    // SAFETY: fd is a single writable descriptor and src owns the socket
-    // for the duration of the call. There is only one reader per direction.
-    match unsafe { WSAPoll(&mut fd, 1, 20) } {
-        SOCKET_ERROR => {
-            // SAFETY: read the error from this thread before another Winsock call.
-            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
-        }
-        ready => Ok(ready > 0),
-    }
-}
-
 fn pump(
     shared: &RelayShared,
     sockets: &[TcpStream; 2],
@@ -846,7 +820,8 @@ fn pump(
     let mut hard = false;
     while alive() {
         #[cfg(windows)]
-        match relay_readable(src) {
+        // A pending recv on a half-closed Windows socket may ignore shutdown.
+        match crate::transport::tcp_readable(src, 20) {
             Ok(false) => continue,
             Ok(true) => {}
             Err(_) => {

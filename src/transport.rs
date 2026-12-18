@@ -301,7 +301,15 @@ impl Connection {
             .checked_add(wait)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "wait too large"))?;
         self.io.deadline = if per_frame { until } else { until.min(saved) };
+        #[cfg(windows)]
+        {
+            self.io.polling = true;
+        }
         let result = self.read_step();
+        #[cfg(windows)]
+        {
+            self.io.polling = false;
+        }
         if !per_frame {
             self.io.deadline = saved;
         }
@@ -570,6 +578,8 @@ struct Io {
     timeout: Duration,
     deadline: Instant,
     per_frame: bool,
+    #[cfg(windows)]
+    polling: bool,
 }
 
 impl Io {
@@ -586,6 +596,8 @@ impl Io {
             timeout,
             deadline: Instant::now(),
             per_frame: false,
+            #[cfg(windows)]
+            polling: false,
         };
         io.restart()?;
         Ok(io)
@@ -678,11 +690,51 @@ fn normalize_timeout(error: io::Error) -> io::Error {
     }
 }
 
+// A short SO_RCVTIMEO can leave a Windows recv pending as the pairing
+// worker switches to sending a decision. Wait without issuing that recv.
+#[cfg(windows)]
+pub(crate) fn tcp_readable(socket: &TcpStream, timeout_ms: i32) -> io::Result<bool> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAGetLastError, WSAPoll, POLLRDNORM, SOCKET_ERROR, WSAPOLLFD,
+    };
+    let mut fd = WSAPOLLFD {
+        fd: socket.as_raw_socket() as _,
+        events: POLLRDNORM,
+        revents: 0,
+    };
+    // SAFETY: fd is a single writable descriptor and socket is live for
+    // the duration of the call. A single reader consumes readiness.
+    match unsafe { WSAPoll(&mut fd, 1, timeout_ms) } {
+        SOCKET_ERROR => {
+            // SAFETY: read the error before another Winsock call on this thread.
+            Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }))
+        }
+        ready => Ok(ready > 0),
+    }
+}
+
 impl Read for Io {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         let remaining = self.remaining()?;
         match &mut self.kind {
             IoKind::Tcp(socket) => {
+                // Poll below rustls so already buffered data is consumed
+                // immediately, even if the socket has no new bytes.
+                #[cfg(windows)]
+                if self.polling {
+                    let mut left = remaining;
+                    loop {
+                        let ms = left.as_nanos().div_ceil(1_000_000).min(i32::MAX as u128);
+                        if tcp_readable(socket, ms as i32)? {
+                            return socket.read(buffer).map_err(normalize_timeout);
+                        }
+                        left = self.deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Err(io::ErrorKind::TimedOut.into());
+                        }
+                    }
+                }
                 socket.set_read_timeout(Some(remaining))?;
                 socket.read(buffer).map_err(normalize_timeout)
             }
@@ -1678,6 +1730,31 @@ mod tests {
         // Tidak ditutup: pembacaan blocking biasa tetap jalan.
         assert_eq!(control.read_frame().unwrap(), b"next");
         handle.join().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn idle_polls_do_not_shorten_the_windows_receive_timeout_before_a_reply() {
+        let (mut client, mut server) = crate::testkit::net::tcp_connection_pair().unwrap();
+        fn socket(io: &Io) -> &TcpStream {
+            let IoKind::Tcp(socket) = &io.kind else {
+                unreachable!()
+            };
+            socket
+        }
+        // As with a pairing dialog, the peer is waiting for our decision.
+        // There must be no timed recv on an idle socket between polls.
+        socket(&client.io).set_read_timeout(Some(TIMEOUT)).unwrap();
+        for _ in 0..3 {
+            assert_eq!(client.poll_frame(Duration::from_millis(25)).unwrap(), None);
+            assert_eq!(socket(&client.io).read_timeout().unwrap(), Some(TIMEOUT));
+        }
+        write_plain(&mut server, &[0, 0]);
+        assert_eq!(client.poll_frame(Duration::from_millis(50)).unwrap(), None);
+        client.write_frame(b"decision").unwrap();
+        assert_eq!(server.read_frame().unwrap(), b"decision");
+        write_plain(&mut server, &[0, 1, b'x']);
+        assert_eq!(client.read_frame().unwrap(), b"x");
     }
 
     #[test]
