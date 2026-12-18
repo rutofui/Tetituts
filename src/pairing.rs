@@ -251,7 +251,8 @@ impl Session {
 pub struct PairingWindow {
     fp_self: [u8; 32],
     name: String,
-    /// Slot kandidat (lapisan lama). Tenggatnya selalu sama dengan `until`.
+    /// Tenggat awal slot = `until`. Hanya dialog aktif yang boleh punya
+    /// tenggat terpisah, tanpa memperpanjang penerimaan sesi baru.
     slot: Pairing,
     state: WindowState,
     opened_at: Option<Instant>,
@@ -310,7 +311,7 @@ impl PairingWindow {
     /// Tutup oleh pengguna: `Cancelled`; sesi yang belum confirm lokal dihentikan Busy.
     pub fn close(&mut self, now: Instant) {
         self.expire(now);
-        if matches!(self.state, WindowState::Open { .. }) {
+        if self.candidate.is_some() || matches!(self.state, WindowState::Open { .. }) {
             self.close_window(CloseReason::Cancelled);
         }
     }
@@ -429,6 +430,23 @@ impl PairingWindow {
         Ok(progress)
     }
 
+    /// Alur `pair/2` memberi waktu untuk membandingkan kode, lalu meninjau
+    /// permintaan. Tenggat baru hanya berlaku untuk kandidat yang masih aktif.
+    /// Tanpa pemanggilan ini (`pair/1`) tenggat tetap mengikuti jendela.
+    pub(crate) fn set_candidate_deadline(
+        &mut self,
+        id: InboundId,
+        now: Instant,
+        deadline: Instant,
+    ) -> bool {
+        self.expire(now);
+        if self.candidate != Some(id) || deadline <= now {
+            return false;
+        }
+        self.slot.deadline = Some(deadline);
+        true
+    }
+
     pub fn decide(&mut self, id: InboundId, accept: bool, now: Instant) -> Result<Progress, Abort> {
         self.begin(id, now)?;
         if self.sessions.get(&id).is_some_and(|s| s.local_confirmed) {
@@ -453,10 +471,7 @@ impl PairingWindow {
                 Err(abort) => abort,
                 Ok(_) => Abort::local(PairAbortReason::UserRejected),
             };
-            self.expire(now);
-            if matches!(self.state, WindowState::Open { .. }) {
-                self.close_window(CloseReason::Rejected);
-            }
+            self.close_window(CloseReason::Rejected);
             return Err(abort);
         }
         let fp = s.fp;
@@ -486,6 +501,30 @@ impl PairingWindow {
                 Err(abort)
             }
         }
+    }
+
+    pub(crate) fn confirming(&self) -> bool {
+        self.paired_by
+            .is_some_and(|id| self.sessions.contains_key(&id))
+    }
+
+    /// A late result for an earlier session must leave a newer window alone.
+    pub(crate) fn save_failed(&mut self, id: InboundId) {
+        if self.paired_by == Some(id)
+            && self.state == WindowState::Closed(Some(CloseReason::Paired))
+        {
+            self.state = WindowState::Closed(Some(CloseReason::Failed));
+        }
+    }
+
+    /// Pembatalan lokal sesudah izin berubah. Jangan keluarkan kepercayaan
+    /// sementara walau Confirm sudah bertukar. Jendela lain tetap utuh.
+    pub(crate) fn discard(&mut self, id: InboundId) {
+        if self.candidate == Some(id) || self.paired_by == Some(id) {
+            self.close_window(CloseReason::Cancelled);
+        }
+        self.queue.retain(|(q, _)| *q != id);
+        self.sessions.remove(&id);
     }
 
     /// Koneksi sesi putus. `Some` bila hasil pairing perlu disimpan.
@@ -531,6 +570,7 @@ impl PairingWindow {
             .values()
             .filter_map(|s| s.sas.deadline())
             .chain(window)
+            .chain(self.candidate.and(self.slot.deadline))
             .min()
     }
 
@@ -563,6 +603,11 @@ impl PairingWindow {
                 self.close_window(CloseReason::Expired);
             }
         }
+        if let Some(id) = self.candidate {
+            if !self.slot.is_open(now) {
+                self.terminate(id, Abort::local(PairAbortReason::Timeout));
+            }
+        }
     }
 
     /// Kuota 0 dan tidak ada lagi sesi yang pernah mengeluarkan `Nonce`.
@@ -591,12 +636,16 @@ impl PairingWindow {
 
     fn close_window(&mut self, reason: CloseReason) {
         self.state = WindowState::Closed(Some(reason));
-        self.slot.cancel();
-        self.candidate = None;
+        // Saat penerimaan berakhir, expire() memeriksa tenggat dialog
+        // tersendiri. Penutupan eksplisit tetap membatalkan dialog seketika.
+        if reason != CloseReason::Expired || self.candidate.is_none() {
+            self.slot.cancel();
+            self.candidate = None;
+        }
         let victims: Vec<(InboundId, Abort)> = self
             .sessions
             .iter()
-            .filter(|(_, s)| !s.local_confirmed)
+            .filter(|(id, s)| !s.local_confirmed && self.candidate != Some(**id))
             .filter_map(|(id, s)| {
                 let why = match reason {
                     // Sesi baru (belum Commit) dibiarkan; Commit-nya dijawab Busy.
@@ -651,7 +700,7 @@ impl PairingWindow {
             self.candidate = None;
             let rejected =
                 abort.is_some_and(|a| a.remote && a.why == PairAbortReason::UserRejected);
-            if rejected && matches!(self.state, WindowState::Open { .. }) {
+            if rejected {
                 // pairing ditolak pengguna (di sisi mana pun) menutup jendela.
                 self.close_window(CloseReason::Rejected);
             } else {
@@ -970,7 +1019,7 @@ mod tests {
         assert_eq!(win.next_deadline(), None);
         // Commit setelah 60 s -> Busy.
         let mut win = opened(t0);
-        let mut c = connect(&mut win, 1, t0).unwrap();
+        let c = connect(&mut win, 1, t0).unwrap();
         let err = win
             .step(c.id, c.commit.clone(), t0 + PAIRING_WINDOW)
             .unwrap_err();
@@ -982,9 +1031,9 @@ mod tests {
             connect(&mut win, 2, t0 + PAIRING_WINDOW).err(),
             Some(busy())
         );
-        // Kandidat tak diputuskan dihentikan saat 60 s.
+        // Tanpa tenggat dialog terpisah (pair/1), kandidat berhenti saat 60 s.
         let mut win = opened(t0);
-        c = to_candidate(&mut win, 1, t0);
+        let c = to_candidate(&mut win, 1, t0);
         assert!(win.poll(t0 + 59 * SEC).is_empty());
         assert_eq!(win.next_deadline(), Some(t0 + PAIRING_WINDOW));
         assert_eq!(
@@ -998,13 +1047,104 @@ mod tests {
         assert!(win.candidate().is_none());
         // Persetujuan setelah kedaluwarsa gagal.
         let mut win = opened(t0);
-        c = to_candidate(&mut win, 1, t0);
+        let c = to_candidate(&mut win, 1, t0);
         let err = win.decide(c.id, true, t0 + PAIRING_WINDOW).unwrap_err();
         assert_eq!(err, Abort::local(Why::Timeout));
         assert_eq!(
             win.state(t0),
             WindowState::Closed(Some(CloseReason::Expired))
         );
+    }
+
+    #[test]
+    fn only_the_dialog_survives_admission_expiry() {
+        let t0 = Instant::now();
+        let mut win = opened(t0);
+        let prompt = t0 + 59 * SEC;
+        let idle = connect(&mut win, 1, prompt).unwrap();
+        let stalled = connect(&mut win, 2, prompt).unwrap();
+        win.step(stalled.id, stalled.commit, prompt).unwrap();
+        let mut c = to_candidate(&mut win, 3, prompt);
+        let deadline = prompt + 120 * SEC;
+        assert!(!win.set_candidate_deadline(stalled.id, prompt, deadline));
+        assert!(win.set_candidate_deadline(c.id, prompt, deadline));
+        let closed = t0 + PAIRING_WINDOW;
+        assert_eq!(win.next_deadline(), Some(closed));
+        assert_eq!(
+            win.poll(closed),
+            vec![(stalled.id, Abort::local(Why::Timeout))]
+        );
+        assert_eq!(
+            win.state(closed),
+            WindowState::Closed(Some(CloseReason::Expired))
+        );
+        assert_eq!(win.next_deadline(), Some(deadline));
+        assert_eq!(win.open(closed), Err(OpenError::CandidateWaiting));
+        assert_eq!(connect(&mut win, 4, closed).err(), Some(busy()));
+        assert_eq!(win.step(idle.id, idle.commit, closed).unwrap_err(), busy());
+
+        // Pemrakarsa memilih fitur setelah penerimaan ditutup. Penjawab
+        // meninjau lebih lama daripada sisa waktu untuk membandingkan kode.
+        let review = closed + 90 * SEC;
+        let sent = c.out.decide(true, review).unwrap();
+        assert!(win.set_candidate_deadline(c.id, review, review + 120 * SEC));
+        assert!(win.poll(deadline).is_empty());
+        let confirmed = win.decide(c.id, true, deadline).unwrap();
+        let p = pump(&mut c, &mut win, sent.send, confirmed.send, deadline);
+        assert!(!p.win_paired.unwrap().pending && !p.out_paired.unwrap().pending);
+        assert_eq!(
+            win.state(deadline),
+            WindowState::Closed(Some(CloseReason::Paired))
+        );
+    }
+
+    #[test]
+    fn a_late_review_cannot_revive_an_expired_candidate() {
+        let t0 = Instant::now();
+        let mut win = opened(t0);
+        let c = to_candidate(&mut win, 1, t0);
+        let early = t0 + 5 * SEC;
+        assert!(win.set_candidate_deadline(c.id, t0, early));
+        assert_eq!(win.next_deadline(), Some(early));
+        let late = t0 + 120 * SEC;
+        assert!(!win.set_candidate_deadline(c.id, early, late));
+        assert_eq!(win.poll(early), vec![(c.id, Abort::local(Why::Timeout))]);
+        assert_eq!(attempts(&mut win, early), Some(2));
+        assert_eq!(win.next_deadline(), Some(t0 + PAIRING_WINDOW));
+
+        let next = to_candidate(&mut win, 2, early);
+        assert!(!win.set_candidate_deadline(c.id, early, late));
+        assert!(win.set_candidate_deadline(next.id, early, late));
+        assert_eq!(
+            win.decide(next.id, true, late).unwrap_err(),
+            Abort::local(Why::Timeout)
+        );
+        assert!(win.candidate().is_none());
+        assert!(win.poll(late).is_empty());
+        assert_eq!(win.next_deadline(), None);
+    }
+
+    #[test]
+    fn close_or_decline_still_cancels_an_extended_dialog() {
+        let t0 = Instant::now();
+        let now = t0 + PAIRING_WINDOW;
+        for reason in [CloseReason::Cancelled, CloseReason::Rejected] {
+            let mut win = opened(t0);
+            let c = to_candidate(&mut win, 1, t0);
+            assert!(win.set_candidate_deadline(c.id, t0, now + SEC));
+            if reason == CloseReason::Cancelled {
+                win.close(now);
+                assert_eq!(win.poll(now), vec![(c.id, busy())]);
+            } else {
+                assert_eq!(
+                    win.decide(c.id, false, now).unwrap_err(),
+                    Abort::local(Why::UserRejected)
+                );
+            }
+            assert_eq!(win.state(now), WindowState::Closed(Some(reason)));
+            assert!(win.candidate().is_none());
+            assert_eq!(win.disconnected(c.id, now), None);
+        }
     }
 
     #[test]

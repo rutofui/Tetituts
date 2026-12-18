@@ -3,7 +3,7 @@
 use crate::link::{ControlBinding, NbConnection, NbIo, DATA_BIND_CONTEXT, EXPORTER_CONTROL_BIND};
 use crate::pairing::fingerprint;
 use crate::ports::DuplexIo;
-use crate::proto::{DeviceId, OfferId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR};
+use crate::proto::{DeviceId, OfferId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_PAIR_V2};
 use ring::hmac;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::server::WebPkiClientVerifier;
@@ -31,7 +31,7 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub enum Channel {
     Control,
     Data,
-    /// Kanal pairing (ALPN `pair/1`): frame diizinkan setelah jabat tangan,
+    /// Kanal pairing (ALPN `pair/1` atau `pair/2`): frame diizinkan setelah jabat tangan,
     /// tanpa pengikatan data, `control_binding` atau `into_nonblocking`.
     Pair,
 }
@@ -49,7 +49,7 @@ impl Channel {
         match protocol {
             Some(ALPN_CONTROL) => Ok(Self::Control),
             Some(ALPN_DATA) => Ok(Self::Data),
-            Some(ALPN_PAIR) => Ok(Self::Pair),
+            Some(ALPN_PAIR | ALPN_PAIR_V2) => Ok(Self::Pair),
             _ => Err(invalid_data("missing Tetituts channel")),
         }
     }
@@ -274,6 +274,11 @@ impl Connection {
 
     pub fn channel(&self) -> Channel {
         self.channel
+    }
+
+    /// Hanya gunakan usulan izin jika kedua sisi menyepakati `pair/2`.
+    pub(crate) fn pairing_v2(&self) -> bool {
+        self.tls.alpn_protocol() == Some(ALPN_PAIR_V2)
     }
 
     /// Data frames are available only after binding to an authorized control connection.

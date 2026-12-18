@@ -29,6 +29,8 @@ pub const PROTO_VERSION: u16 = 2;
 pub const ALPN_CONTROL: &[u8] = b"tetituts/control/2";
 pub const ALPN_DATA: &[u8] = b"tetituts/data/1";
 pub const ALPN_PAIR: &[u8] = b"tetituts/pair/1";
+/// Pairing dengan dukungan usulan izin saat pengguna membandingkan kode.
+pub const ALPN_PAIR_V2: &[u8] = b"tetituts/pair/2";
 /// Pesan logis terakit (lewat `Part`).
 pub const MAX_MSG_BYTES: usize = 2 * 1024 * 1024;
 /// Potongan `Part` pada rute cepat; rute lambat memakai [`MAX_PART_BYTES_SLOW`].
@@ -36,7 +38,7 @@ pub const MAX_PART_BYTES: usize = 16 * 1024;
 pub const MAX_PART_BYTES_SLOW: usize = 2 * 1024;
 /// Satu `Message` dalam frame tag 6.
 pub const MAX_INLINE_MSG_BYTES: usize = 16 * 1024;
-/// Pesan di ALPN `pair/1` sebelum autentikasi.
+/// Pesan pairing sebelum autentikasi, untuk kedua versi ALPN.
 pub const MAX_PAIR_MSG_BYTES: usize = 512;
 /// Frame koneksi kendali (`src/transport.rs`).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;

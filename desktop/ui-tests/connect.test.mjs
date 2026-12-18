@@ -1147,6 +1147,11 @@ test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tamba
   stop.click();
   await tick();
   assert.equal(cmds(m, "pairing_close").length, 1);
+  m.panel.update({ ...s, pairing: { open_until: null, closed_reason: "expired", awaiting_decision: true } });
+  assert.ok(allow.hidden && stop.hidden);
+  assert.match(txt(me.querySelector('[data-role="pairing-open"]')), /pairing code/i);
+  allow.click();
+  assert.equal(cmds(m, "pairing_open").length, 1);
   // koneksi masuk mati
   s.pairing.open_until = null;
   s.me.listening = false;
@@ -1179,6 +1184,16 @@ test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu dia
   await pairNow();
   result({ why: "expired" });
   assert.match(txt(role(m, "error")), /pairing code expired.*Allow pairing.*new code/);
+  assert.equal(cmds(m, "diagnose").length, 0);
+
+  await pairNow();
+  result({ why: "access_changed" });
+  assert.match(txt(role(m, "error")), /Pairing stopped.*access/);
+  assert.equal(cmds(m, "diagnose").length, 0);
+
+  await pairNow();
+  result({ why: "gagal_simpan" });
+  assert.match(txt(role(m, "error")), /save the pairing.*storage/i);
   assert.equal(cmds(m, "diagnose").length, 0);
 
   await pairNow();

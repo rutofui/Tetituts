@@ -1,6 +1,7 @@
 //! Alur pairing sisi aktor. Pekerja jaringan melaporkan kemajuan lewat PairNetEvent.
 
 use super::*;
+use crate::pair_sas::PairMsg;
 
 /// Pemetaan `pairing::CloseReason` -> K-5 `PairingClosedReason` (kewajiban WS-11 m-3):
 /// `Expired->Expired`, `AttemptsExhausted->AttemptsExhausted`, `Paired->Paired`,
@@ -25,8 +26,8 @@ pub(crate) struct PairedPeer {
     /// Izin awal dari dialog (`ConfirmPairing.perms`), disimpan atomik bersama entri.
     pub perms: Perms,
     pub make_controller: bool,
-    /// `true` di pemrakarsa (`PairWith`).
-    pub initiator: bool,
+    /// The responder's exact window session. Outgoing pairings have none.
+    pub inbound: Option<InboundId>,
     /// Alamat yang berhasil di-dial (pemrakarsa) untuk `PeerRecord.addresses`.
     pub dialed: Option<RouteTarget>,
 }
@@ -41,6 +42,11 @@ pub(crate) enum PairingOut {
         code: String,
         fingerprint: String,
         initiator: bool,
+        supports_requests: bool,
+    },
+    Review {
+        attempt: u64,
+        request: Option<PairingRequest>,
     },
     /// Aktor menyimpan peer dan perubahan peran dalam satu transaksi
     /// sebelum memublikasikan kepercayaan baru.
@@ -65,6 +71,7 @@ struct InLink {
     /// Terisi saat kode ditampilkan (pengenal untuk UI).
     attempt: Option<u64>,
     awaiting_decision: bool,
+    review_started: bool,
     decision: Option<(Perms, bool)>,
     /// `PairingOut::Paired` sudah dikeluarkan.
     reported: bool,
@@ -86,6 +93,8 @@ struct OutLink {
 enum End {
     /// Putus sekarang (galat I/O, dibatalkan).
     Hard,
+    /// A newer local access decision overrides even a pending confirmation.
+    AccessChanged,
     /// Putus sekarang karena tenggat. Lawan hanya mengetahui EOF jika tidak ada Abort.
     TimedOut,
     /// TLS lawan menolak dengan `unknown_ca` saat jendela pemasangan tertutup.
@@ -106,7 +115,7 @@ impl End {
 
     fn close_link(&self, link: &PairLink) {
         match self {
-            Self::Hard | Self::TimedOut | Self::TargetClosed => link.close(),
+            Self::Hard | Self::AccessChanged | Self::TimedOut | Self::TargetClosed => link.close(),
             Self::Graceful => link.finish(),
             Self::Abort(abort) => match abort.to_send() {
                 Some(msg) => {
@@ -130,6 +139,7 @@ impl End {
                 ..
             }) => "rejected",
             Self::TargetClosed => "target_window_closed",
+            Self::AccessChanged => "access_changed",
             _ => "failed",
         }
     }
@@ -140,6 +150,14 @@ struct PairTimeouts {
     handshake: Duration,
     dialog: Duration,
     confirm: Duration,
+}
+
+impl PairTimeouts {
+    // Each person gets one local dialog budget. The computer waiting for
+    // that person's reply also allows one bounded round trip for delivery.
+    fn remote_decision(self) -> Duration {
+        self.dialog.saturating_add(self.confirm)
+    }
 }
 
 /// Mesin alur pairing: membungkus `PairingWindow` (penjawab) dan satu
@@ -155,8 +173,9 @@ struct PairTimeouts {
 ///   `PairLink::send` lalu `PairLink::read(tenggat)` kecuali sedang menunggu keputusan
 ///   pengguna (kode tampil) atau sesi `Done`.
 /// * Tenggat: sampai `Commit` (penjawab) = `handshake_timeout`; kode tampil -> keputusan
-///   = `pair_dialog_timeout`; setelah keputusan lokal -> `Confirm`/`ConfirmAck` =
-///   `pair_confirm_timeout`; habis -> tutup link dan `PairingWindow::disconnected`
+///   = `pair_dialog_timeout`. Pada pair/2, penjawab mendapat satu tenggat dialog
+///   baru saat menerima Confirm pertama. Setelahnya, pertukaran protokol
+///   memakai `pair_confirm_timeout`. Habis -> tutup link dan `PairingWindow::disconnected`
 ///   / `OutboundPairing::disconnected` (menghasilkan `Paired { pending: true }` bila
 ///   `Confirm` kedua sisi sudah bertukar).
 /// * `PairMsg`, `CandidateView`, `Progress`, `SasCode` TIDAK pernah di-log (Debug
@@ -323,6 +342,37 @@ impl PairingFlow {
         std::mem::take(&mut self.outbox)
     }
 
+    /// A user can dismiss the dialog and edit a peer while the other
+    /// computer is reviewing. Invalidate the specific attempt in either role.
+    pub fn cancel_access_change(&mut self, attempt: u64, now: Instant) -> Vec<PairingOut> {
+        self.clock = Some(now);
+        if self.outbound.as_ref().is_some_and(|o| o.attempt == attempt) {
+            self.end_outbound(End::AccessChanged);
+        } else if let Some(id) = self
+            .inbound
+            .iter()
+            .find_map(|(&id, link)| (link.attempt == Some(attempt)).then_some(id))
+        {
+            self.end_inbound(id, now, End::AccessChanged);
+        }
+        self.sync(now);
+        std::mem::take(&mut self.outbox)
+    }
+
+    /// A later, saved controller opt-out also overrides a pending opt-in.
+    /// Keep pairing and the independently chosen peer grants intact.
+    pub fn keep_controller_off(&mut self) {
+        let incoming = self.inbound.values_mut().map(|link| &mut link.decision);
+        let outgoing = self.outbound.iter_mut().map(|link| &mut link.decision);
+        for (_, make_controller) in incoming.chain(outgoing).flatten() {
+            *make_controller = false;
+        }
+    }
+
+    pub fn save_failed(&mut self, id: InboundId) {
+        self.window.save_failed(id);
+    }
+
     /// `ConfirmPairing`. `accept = false` -> `decide(false)` (Abort `UserRejected`).
     /// `attempt` tak dikenal -> `Err(argumen_tidak_valid)`.
     pub fn confirm(
@@ -331,10 +381,31 @@ impl PairingFlow {
         accept: bool,
         perms: Perms,
         make_controller: bool,
+        request: Option<PairingRequest>,
         now: Instant,
     ) -> Result<Vec<PairingOut>, EngineError> {
         self.clock = Some(now);
         let unknown = || EngineError::new(codes::INVALID_ARGUMENT, "Unknown pairing attempt.");
+        if request.is_some()
+            && !self.outbound.as_ref().is_some_and(|o| {
+                accept
+                    && o.attempt == attempt
+                    && o.awaiting_decision
+                    && o.link.as_ref().is_some_and(|l| l.supports_requests)
+            })
+        {
+            return Err(EngineError::new(
+                codes::INVALID_ARGUMENT,
+                "This pairing attempt cannot send an access request.",
+            ));
+        }
+        // Commands may be dequeued before the periodic tick. Do not let a
+        // stale click replace the dialog deadline with a fresh I/O deadline.
+        if self.outbound.as_ref().is_some_and(|o| {
+            o.attempt == attempt && o.awaiting_decision && o.deadline.is_some_and(|d| d <= now)
+        }) {
+            return Ok(self.tick(now));
+        }
         let decision = Some((perms, make_controller));
         let inbound_id = self
             .inbound
@@ -342,6 +413,9 @@ impl PairingFlow {
             .find(|(_, il)| il.attempt == Some(attempt) && il.awaiting_decision)
             .map(|(id, _)| *id);
         if let Some(id) = inbound_id {
+            if self.inbound[&id].deadline.is_some_and(|d| d <= now) {
+                return Ok(self.tick(now));
+            }
             match self.window.decide(id, accept, now) {
                 Ok(progress) => {
                     if let Some(il) = self.inbound.get_mut(&id) {
@@ -368,7 +442,7 @@ impl PairingFlow {
                         o.decision = decision;
                         o.awaiting_decision = false;
                     }
-                    self.on_outbound_progress(progress, now);
+                    self.on_outbound_progress(progress, request, now);
                 }
                 Some(Err(abort)) => self.end_outbound(End::Abort(abort)),
                 None => return Err(unknown()),
@@ -394,12 +468,18 @@ impl PairingFlow {
         for id in due {
             self.end_inbound(id, now, End::TimedOut);
         }
-        if self
+        if let Some(o) = self
             .outbound
             .as_ref()
-            .is_some_and(|o| o.deadline.is_some_and(|d| d <= now))
+            .filter(|o| o.deadline.is_some_and(|d| d <= now))
         {
-            self.end_outbound(End::TimedOut);
+            // The watch loop can still send an expiry reason while the
+            // initiator is comparing codes. Do not leave the receiver waiting.
+            self.end_outbound(if o.awaiting_decision {
+                End::Abort(Abort::local(PairAbortReason::Timeout))
+            } else {
+                End::TimedOut
+            });
         }
         self.sync(now);
         std::mem::take(&mut self.outbox)
@@ -421,6 +501,8 @@ impl PairingFlow {
     pub fn view(&mut self, now: Instant, unix_ms_now: u64) -> PairingView {
         self.clock = Some(now);
         self.sync(now);
+        let awaiting_decision = self.inbound.values().any(|il| il.awaiting_decision)
+            || self.outbound.as_ref().is_some_and(|o| o.awaiting_decision);
         match self.window.state(now) {
             WindowState::Open {
                 until,
@@ -432,11 +514,17 @@ impl PairingFlow {
                 ),
                 attempts_left,
                 closed_reason: None,
+                awaiting_decision,
             },
             WindowState::Closed(reason) => PairingView {
                 open_until: None,
                 attempts_left: 0,
-                closed_reason: reason.map(closed_reason),
+                // A local Confirm closes admission before the final ACK
+                // and the storage transaction. It cannot announce success yet.
+                closed_reason: reason
+                    .filter(|&r| r != CloseReason::Paired || !self.window.confirming())
+                    .map(closed_reason),
+                awaiting_decision,
             },
         }
     }
@@ -490,6 +578,7 @@ impl PairingFlow {
                         deadline: now.checked_add(self.timeouts.handshake),
                         attempt: None,
                         awaiting_decision: false,
+                        review_started: false,
                         decision: None,
                         reported: false,
                     },
@@ -538,6 +627,26 @@ impl PairingFlow {
     fn on_io(&mut self, link: PairLinkId, io: PairIo, now: Instant) {
         if let Some(&id) = self.by_link.get(&link) {
             match io {
+                PairIo::Review(request) => {
+                    let Some(il) = self.inbound.get_mut(&id) else {
+                        return;
+                    };
+                    if !il.awaiting_decision || !il.link.supports_requests || il.review_started {
+                        return;
+                    }
+                    let (Some(attempt), Some(deadline)) =
+                        (il.attempt, now.checked_add(self.timeouts.dialog))
+                    else {
+                        return;
+                    };
+                    // Hanya Confirm pertama pada dialog yang masih aktif.
+                    // Jangan pernah membuka kembali gerbang koneksi masuk.
+                    if self.window.set_candidate_deadline(id, now, deadline) {
+                        il.review_started = true;
+                        il.deadline = Some(deadline);
+                        self.outbox.push(PairingOut::Review { attempt, request });
+                    }
+                }
                 PairIo::Msg(msg) => match self.window.step(id, msg, now) {
                     Ok(progress) => self.on_inbound_progress(id, progress, now),
                     Err(abort) => self.end_inbound(id, now, End::Abort(abort)),
@@ -563,12 +672,13 @@ impl PairingFlow {
                     .and_then(|o| o.pairing.as_mut())
                     .map(|p| p.step(msg, now));
                 match outcome {
-                    Some(Ok(progress)) => self.on_outbound_progress(progress, now),
+                    Some(Ok(progress)) => self.on_outbound_progress(progress, None, now),
                     Some(Err(abort)) => self.end_outbound(End::Abort(abort)),
                     None => self.end_outbound(End::Hard),
                 }
             }
             PairIo::Failed(kind) => self.end_outbound(End::io_failure(kind)),
+            PairIo::Review(_) => self.end_outbound(End::Hard),
             PairIo::TargetClosed => self.end_outbound(End::TargetClosed),
         }
     }
@@ -584,7 +694,16 @@ impl PairingFlow {
             if let Some(il) = self.inbound.get_mut(&id) {
                 il.attempt = Some(attempt);
                 il.awaiting_decision = true;
-                il.deadline = now.checked_add(self.timeouts.dialog);
+                il.deadline = now.checked_add(if il.link.supports_requests {
+                    self.timeouts.remote_decision()
+                } else {
+                    self.timeouts.dialog
+                });
+                if il.link.supports_requests {
+                    if let Some(deadline) = il.deadline {
+                        self.window.set_candidate_deadline(id, now, deadline);
+                    }
+                }
             }
             self.outbox.push(PairingOut::Prompt {
                 attempt,
@@ -592,6 +711,10 @@ impl PairingFlow {
                 code: view.code.digits(),
                 fingerprint: fp_hex(&view.fingerprint),
                 initiator: view.initiator,
+                supports_requests: self
+                    .inbound
+                    .get(&id)
+                    .is_some_and(|il| il.link.supports_requests),
             });
         }
         let Some(il) = self.inbound.get_mut(&id) else {
@@ -605,7 +728,7 @@ impl PairingFlow {
             let decision = il.decision;
             il.reported = true;
             let attempt = attempt.unwrap_or_else(|| self.next_attempt());
-            self.emit_paired(attempt, paired, decision, false, None);
+            self.emit_paired(attempt, paired, decision, Some(id), None);
             self.end_inbound(id, now, End::Graceful);
             return;
         }
@@ -622,7 +745,12 @@ impl PairingFlow {
         il.link.read(timeout);
     }
 
-    fn on_outbound_progress(&mut self, progress: pairing::Progress, now: Instant) {
+    fn on_outbound_progress(
+        &mut self,
+        progress: pairing::Progress,
+        request: Option<PairingRequest>,
+        now: Instant,
+    ) {
         let pairing::Progress {
             send,
             prompt,
@@ -641,18 +769,23 @@ impl PairingFlow {
                 code: view.code.digits(),
                 fingerprint: fp_hex(&view.fingerprint),
                 initiator: view.initiator,
+                supports_requests: o.link.as_ref().is_some_and(|l| l.supports_requests),
             });
         }
         let Some(o) = self.outbound.as_mut() else {
             return;
         };
+        // On pair/2 the receiver can only review after this Confirm, even
+        // when no features are suggested. ConfirmAck still uses the I/O limit.
+        let awaiting_review = o.link.as_ref().is_some_and(|link| link.supports_requests)
+            && send.contains(&PairMsg::Confirm);
         if let (Some(link), false) = (&o.link, send.is_empty()) {
-            link.send(send);
+            link.send_with_request(send, request);
         }
         if let Some(paired) = paired {
             o.reported = true;
             let (decision, target) = (o.decision, o.target.clone());
-            self.emit_paired(attempt, paired, decision, true, target);
+            self.emit_paired(attempt, paired, decision, None, target);
             self.end_outbound(End::Graceful);
             return;
         }
@@ -662,7 +795,9 @@ impl PairingFlow {
             }
             return;
         }
-        let timeout = if o.decision.is_some() {
+        let timeout = if awaiting_review {
+            self.timeouts.remote_decision()
+        } else if o.decision.is_some() {
             self.timeouts.confirm
         } else {
             self.timeouts.handshake
@@ -678,7 +813,7 @@ impl PairingFlow {
         attempt: u64,
         paired: Paired,
         decision: Option<(Perms, bool)>,
-        initiator: bool,
+        inbound: Option<InboundId>,
         dialed: Option<RouteTarget>,
     ) {
         let (perms, make_controller) = decision.unwrap_or_default();
@@ -688,7 +823,7 @@ impl PairingFlow {
             paired,
             perms,
             make_controller,
-            initiator,
+            inbound,
             dialed,
         }));
         self.outbox.push(PairingOut::Result {
@@ -710,18 +845,24 @@ impl PairingFlow {
         self.outbox.push(PairingOut::Dirty);
     }
 
-    /// Akhiri satu sesi masuk. `PairingWindow::disconnected` SELALU dipanggil (membebaskan
-    /// slot dan menghasilkan `Paired { pending }` bila `Confirm` sudah bertukar).
+    /// Putus biasa setelah bertukar Confirm boleh menyimpan pending.
+    /// Perubahan akses eksplisit membuang sesi, termasuk keputusan lama.
     fn end_inbound(&mut self, id: InboundId, now: Instant, how: End) {
         let Some(il) = self.inbound.remove(&id) else {
             return;
         };
         self.by_link.remove(&il.link.id);
         how.close_link(&il.link);
-        match self.window.disconnected(id, now) {
+        let result = if matches!(how, End::AccessChanged) {
+            self.window.discard(id);
+            None
+        } else {
+            self.window.disconnected(id, now)
+        };
+        match result {
             Some(paired) => {
                 let attempt = il.attempt.unwrap_or_else(|| self.next_attempt());
-                self.emit_paired(attempt, paired, il.decision, false, None);
+                self.emit_paired(attempt, paired, il.decision, Some(id), None);
             }
             None if !il.reported => {
                 if let Some(attempt) = il.attempt {
@@ -740,8 +881,13 @@ impl PairingFlow {
         if let Some(link) = &o.link {
             how.close_link(link);
         }
-        match o.pairing.as_mut().and_then(OutboundPairing::disconnected) {
-            Some(paired) => self.emit_paired(o.attempt, paired, o.decision, true, o.target.take()),
+        let result = if matches!(how, End::AccessChanged) {
+            None
+        } else {
+            o.pairing.as_mut().and_then(OutboundPairing::disconnected)
+        };
+        match result {
+            Some(paired) => self.emit_paired(o.attempt, paired, o.decision, None, o.target.take()),
             None if !o.reported => self.emit_failed(
                 o.attempt,
                 how.reason(o.awaiting_decision || o.decision.is_some()),

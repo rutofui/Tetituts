@@ -17,7 +17,7 @@ pub(crate) struct PairLinkId(pub u64);
 enum PairCmd {
     /// Tulis satu frame `pair/1` per pesan, berurutan (`pair_sas::encode_pair` ->
     /// `Connection::write_frame`). Galat tulis -> `PairIo::Failed`.
-    Send(Vec<PairMsg>),
+    Send(Vec<PairMsg>, Option<PairingRequest>),
     /// Baca SATU frame dengan tenggat ini (`Connection::set_io_timeout` lalu
     /// `read_frame`), tolak frame > `MAX_PAIR_MSG_BYTES` sebelum
     /// `decode_pair`. Hasil: `PairIo::Msg` atau `PairIo::Failed`.
@@ -37,6 +37,8 @@ enum PairCmd {
 #[derive(Debug)]
 pub(crate) enum PairIo {
     Msg(PairMsg),
+    /// Display the suggestion while the original Confirm stays queued.
+    Review(Option<PairingRequest>),
     /// Baca/tulis/dekode gagal atau tenggat habis (koneksi sudah ditutup pekerja).
     Failed(io::ErrorKind),
     /// Lawan menolak sertifikat kita dengan alert `unknown_ca`: di `pair/1` artinya
@@ -47,6 +49,7 @@ pub(crate) enum PairIo {
 /// Pegangan aktor ke satu pekerja pairing.
 pub(crate) struct PairLink {
     pub id: PairLinkId,
+    pub supports_requests: bool,
     tx: Sender<PairCmd>,
     /// Diset `close()` sebelum pemutusan keras; pekerja tidak melapor setelahnya.
     closed: Arc<AtomicBool>,
@@ -64,7 +67,10 @@ impl std::fmt::Debug for PairLink {
 
 impl PairLink {
     pub fn send(&self, msgs: Vec<PairMsg>) -> bool {
-        self.tx.send(PairCmd::Send(msgs)).is_ok()
+        self.send_with_request(msgs, None)
+    }
+    pub fn send_with_request(&self, msgs: Vec<PairMsg>, request: Option<PairingRequest>) -> bool {
+        self.tx.send(PairCmd::Send(msgs, request)).is_ok()
     }
     pub fn read(&self, timeout: Duration) -> bool {
         self.tx.send(PairCmd::Read(timeout)).is_ok()
@@ -118,7 +124,7 @@ pub(crate) enum PairNetEvent {
 
 impl ListenCx {
     pub(super) fn accept_pairing(&self, conn: Connection, peer_cert: CertificateDer<'static>) {
-        if let Ok((link, exporter)) = start(conn, &self.link_ids, self.ev.clone()) {
+        if let Ok((link, exporter)) = start(conn, &self.link_ids, self.ev.clone(), true) {
             self.ev.net(NetEvent::Pair(PairNetEvent::Inbound {
                 link,
                 peer_cert,
@@ -157,7 +163,7 @@ impl Net {
         spawn_named("tetituts-pair-dial", move || {
             let result = cx.pair(&target).and_then(|(conn, peer_cert)| {
                 let (link, exporter) =
-                    start(conn, &ids, cx.ev.clone()).map_err(|e| dial_error_io(&e))?;
+                    start(conn, &ids, cx.ev.clone(), false).map_err(|e| dial_error_io(&e))?;
                 Ok(PairNetEvent::Outbound {
                     attempt,
                     link,
@@ -177,18 +183,25 @@ impl Net {
 
 /// Buka satu pekerja per koneksi pairing. Kedua arah dan semua transport
 /// menggunakan exporter dan penomoran yang sama.
-fn start(conn: Connection, ids: &AtomicU64, ev: EvTx) -> io::Result<(PairLink, [u8; 32])> {
+fn start(
+    conn: Connection,
+    ids: &AtomicU64,
+    ev: EvTx,
+    inbound: bool,
+) -> io::Result<(PairLink, [u8; 32])> {
     let exporter = conn.exporter(EXPORTER_PAIR, b"")?;
+    let supports_requests = conn.pairing_v2();
     let id = PairLinkId(ids.fetch_add(1, Ordering::Relaxed) + 1);
     let shutdown = conn.shutdown_handle().ok();
     let (tx, rx) = mpsc::channel();
     let closed = Arc::new(AtomicBool::new(false));
     let flag = closed.clone();
     spawn_named("tetituts-pair-io", move || {
-        pair_worker(id, conn, rx, ev, flag)
+        pair_worker(id, conn, rx, ev, flag, inbound)
     })?;
     let link = PairLink {
         id,
+        supports_requests,
         tx,
         closed,
         shutdown,
@@ -196,23 +209,72 @@ fn start(conn: Connection, ids: &AtomicU64, ev: EvTx) -> io::Result<(PairLink, [
     Ok((link, exporter))
 }
 
-/// Satu frame `pair/1`; lebih dari `MAX_PAIR_MSG_BYTES` ditolak sebelum decode.
-/// ponytail: lapisan frame (`transport`, beku) menyangga sampai 64 KiB lebih dulu;
-/// penolakan di sini mencegah decode/penyimpanan lebih lanjut, bukan penyanggaan awal (K30-18).
-fn read_pair(conn: &mut Connection, timeout: Duration) -> io::Result<PairMsg> {
-    conn.set_io_timeout(timeout)?;
-    let frame = conn.read_frame()?;
-    decode_pair_frame(&frame)
+// pair/2 permits one extra form of the initiator's Confirm frame. Keep the SAS
+// state machine and all pair/1 bytes unchanged. A bare Confirm means manual setup.
+fn encode_pair_frame(msg: &PairMsg, request: Option<PairingRequest>) -> io::Result<Vec<u8>> {
+    if let (PairMsg::Confirm, Some(request)) = (msg, request) {
+        return postcard::to_stdvec(&(msg, request)).map_err(io::Error::other);
+    }
+    encode_pair(msg)
 }
 
-fn decode_pair_frame(frame: &[u8]) -> io::Result<PairMsg> {
+fn read_pair(conn: &mut Connection, timeout: Duration, review: bool) -> io::Result<PairMsg> {
+    conn.set_io_timeout(timeout)?;
+    let frame = conn.read_frame()?;
+    decode_pair_frame(&frame, review).map(|(msg, _)| msg)
+}
+
+fn decode_pair_frame(frame: &[u8], review: bool) -> io::Result<(PairMsg, Option<PairingRequest>)> {
     if frame.len() > MAX_PAIR_MSG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "The pair/1 frame is too large",
+            "The pairing frame is too large",
         ));
     }
-    decode_pair(frame)
+    match decode_pair(frame) {
+        Ok(msg) => Ok((msg, None)),
+        Err(err) if review => {
+            let (msg, request): (PairMsg, PairingRequest) =
+                proto::decode_limited(frame, MAX_PAIR_MSG_BYTES)?;
+            if msg != PairMsg::Confirm || (request.control && request.shared_pointer) {
+                return Err(err);
+            }
+            Ok((msg, Some(request)))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_the_initiators_v2_confirm_can_carry_one_request() {
+    let request = PairingRequest {
+        control: true,
+        files: true,
+        ..PairingRequest::default()
+    };
+    let legacy = encode_pair(&PairMsg::Confirm).unwrap();
+    let mut frame = encode_pair_frame(&PairMsg::Confirm, Some(request)).unwrap();
+    assert_eq!(
+        decode_pair_frame(&legacy, true).unwrap(),
+        (PairMsg::Confirm, None)
+    );
+    assert_eq!(
+        decode_pair_frame(&frame, true).unwrap(),
+        (PairMsg::Confirm, Some(request))
+    );
+    assert!(decode_pair_frame(&frame, false).is_err());
+    assert!(decode_pair_frame(&frame[..frame.len() - 1], true).is_err());
+    frame.push(0);
+    assert!(decode_pair_frame(&frame, true).is_err());
+    let wrong_msg = postcard::to_stdvec(&(PairMsg::ConfirmAck, request)).unwrap();
+    assert!(decode_pair_frame(&wrong_msg, true).is_err());
+    let conflicting = PairingRequest {
+        shared_pointer: true,
+        ..request
+    };
+    let wrong_modes = encode_pair_frame(&PairMsg::Confirm, Some(conflicting)).unwrap();
+    assert!(decode_pair_frame(&wrong_modes, true).is_err());
 }
 
 /// Irama pengamat dialog: jeda antarpoll sekaligus kelambatan melayani `Send`/`Close`.
@@ -226,7 +288,9 @@ fn pair_worker(
     rx: Receiver<PairCmd>,
     ev: EvTx,
     closed: Arc<AtomicBool>,
+    inbound: bool,
 ) {
+    let review = inbound && conn.pairing_v2();
     let report = |io: PairIo| ev.net(NetEvent::Pair(PairNetEvent::Io { link: id, io }));
     let fail = |e: io::Error| {
         if !closed.load(Ordering::SeqCst) {
@@ -260,19 +324,27 @@ fn pair_worker(
         match cmd {
             None => match conn.poll_frame(PAIR_WATCH_SLICE) {
                 Ok(None) => {}
-                Ok(Some(frame)) => match decode_pair_frame(&frame) {
-                    Ok(msg @ PairMsg::Abort { .. }) => {
+                Ok(Some(frame)) => match decode_pair_frame(&frame, review) {
+                    Ok((msg @ PairMsg::Abort { .. }, _)) => {
                         watching = false;
                         if !report(PairIo::Msg(msg)) {
                             return;
                         }
                     }
-                    Ok(msg) => {
+                    Ok((msg, request)) => {
                         if held.len() >= PAIR_HELD_MAX {
                             return fail(io::Error::new(
                                 io::ErrorKind::InvalidData,
                                 "Too many pair/1 frames during the pairing dialog",
                             ));
+                        }
+                        // Never replace a request the receiver is already reviewing.
+                        if review
+                            && held.is_empty()
+                            && msg == PairMsg::Confirm
+                            && !report(PairIo::Review(request))
+                        {
+                            return;
                         }
                         held.push_back(msg);
                     }
@@ -282,9 +354,11 @@ fn pair_worker(
             },
             Some(PairCmd::Close) => return,
             Some(PairCmd::Watch) => watching = true,
-            Some(PairCmd::Send(msgs)) => {
+            Some(PairCmd::Send(msgs, request)) => {
                 for msg in msgs {
-                    if let Err(e) = encode_pair(&msg).and_then(|b| conn.write_frame(&b)) {
+                    if let Err(e) =
+                        encode_pair_frame(&msg, request).and_then(|b| conn.write_frame(&b))
+                    {
                         return fail(e);
                     }
                 }
@@ -293,7 +367,7 @@ fn pair_worker(
                 watching = false;
                 let result = match held.pop_front() {
                     Some(msg) => Ok(msg),
-                    None => read_pair(&mut conn, timeout),
+                    None => read_pair(&mut conn, timeout, review),
                 };
                 match result {
                     Ok(msg) => {

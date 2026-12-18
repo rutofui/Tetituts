@@ -1834,6 +1834,7 @@ pub fn confirm(peer: &TestPeer, attempt: u64, accept: bool, perms: Perms, make_c
         accept,
         perms,
         make_controller,
+        request: None,
     });
 }
 

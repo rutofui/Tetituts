@@ -360,6 +360,7 @@ fn app_state() -> AppState {
         open_until: Some(1_795_950_000_000),
         attempts_left: 2,
         closed_reason: None,
+        awaiting_decision: false,
     };
     st.support = vec![
         SupportCell {
@@ -414,6 +415,19 @@ fn events() -> Vec<(&'static str, EngineEvent)> {
                 code: "482913".into(),
                 fingerprint: "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890".into(),
                 initiator: false,
+                supports_requests: false,
+            },
+        ),
+        (
+            "pairing_review",
+            EngineEvent::PairingReview {
+                attempt: 3,
+                request: Some(PairingRequest {
+                    control: true,
+                    clipboard: true,
+                    files: true,
+                    shared_pointer: false,
+                }),
             },
         ),
         (
@@ -486,6 +500,7 @@ fn event_tag(e: &EngineEvent) -> &'static str {
     match e {
         EngineEvent::State(_) => "state",
         EngineEvent::PairingPrompt { .. } => "pairing_prompt",
+        EngineEvent::PairingReview { .. } => "pairing_review",
         EngineEvent::PairingResult { .. } => "pairing_result",
         EngineEvent::LayoutPreview { .. } => "layout_preview",
         EngineEvent::Transfer { .. } => "transfer",
@@ -625,7 +640,7 @@ fn snapshot_every_event_variant() {
         assert_eq!(*name, event_tag(ev));
         check_snapshot(&format!("event_{name}.json"), &render(ev));
     }
-    assert_eq!(evs.len(), 7, "satu snapshot per varian EngineEvent");
+    assert_eq!(evs.len(), 8, "satu snapshot per varian EngineEvent");
 }
 
 #[test]

@@ -72,6 +72,15 @@ export function mount(root, ctx) {
     text: " Apply saves this arrangement for the current displays. It returns when you reconnect them." });
   hint.append(profileHint);
   const header = h("div", { class: "layout-head" }, h("h2", { text: "Arrange displays" }), syncBadge);
+  const positionLabel = h("span", { id: "layout-position-label" });
+  const positions = ["Left", "Right", "Above", "Below"].map(label => {
+    const side = label.toLowerCase();
+    const b = btn(`position-${side}`, label);
+    b.addEventListener("click", () => positionPeer(side));
+    return { side, b };
+  });
+  const position = h("div", { class: "layout-position", role: "group", "aria-labelledby": "layout-position-label", hidden: true },
+    positionLabel, h("div", { class: "layout-sides" }, ...positions.map(p => p.b)));
   const group = h("select", { "aria-label": "Device to move", "data-move-device": true });
   const size = h("select", { "aria-label": "Move by", "data-move-step": true },
     ...[1, STEP, BIG_STEP].map(n => h("option", { value: String(n), text: `${n} px` })));
@@ -89,7 +98,7 @@ export function mount(root, ctx) {
   const save = h("div", { class: "layout-save" }, bCancel, bApply, bOverride);
   const toolbar = h("div", { class: "layout-toolbar" }, bIdentify, bAuto, status, save);
   const footer = h("div", { class: "layout-footer" }, noRoute, conflictList, unplaced, details);
-  root.replaceChildren(header, hint, map, legend, controls, toolbar, footer);
+  root.replaceChildren(header, hint, map, legend, position, controls, toolbar, footer);
 
   const say = (text, error = false) => {
     if (dead) return;
@@ -116,6 +125,55 @@ export function mount(root, ctx) {
   const monName = ([device, id]) => `${screenLabel(device, id)} (${nameOf(device)})`;
 
   const rectsNow = () => globalRects(draft);
+  // Offer one-click placement only when both screens match the current hardware.
+  // This describes the draft's geometry. Crossing routes still come from the engine.
+  function screenPair(rects) {
+    if (!loaded || !st?.me?.id || incoming || active.conflicts.length || shown.conflicts.length ||
+        !baseDetected || active.detected.length !== 2 || draft.devices.length !== 2 || rects.length !== 2 ||
+        draft.unplaced.length || draft.unplaced_monitors.length) return null;
+    const local = rects.find(r => deviceKey(r.device) === "self");
+    const other = rects.find(r => deviceKey(r.device) !== "self");
+    const remote = other && peer(other.device);
+    if (!local || !remote?.online || remote.pending_pair) return null;
+    for (const r of rects) {
+      const list = active.detected.find(d => deviceKey(d.device) === deviceKey(r.device))?.monitors;
+      if (list?.length !== 1 || list[0].id !== r.id || list[0].w !== r.w || list[0].h !== r.h ||
+          r.w <= 0 || r.h <= 0) return null;
+    }
+    let side = "";
+    if (other.y < local.y + local.h && local.y < other.y + other.h) {
+      if (other.x + other.w === local.x) side = "left";
+      if (other.x === local.x + local.w) side = "right";
+    } else if (other.x < local.x + local.w && local.x < other.x + other.w) {
+      if (other.y + other.h === local.y) side = "above";
+      if (other.y === local.y + local.h) side = "below";
+    }
+    return { local, other, side };
+  }
+  function updatePosition(rects) {
+    const pair = screenPair(rects);
+    const restoreFocus = !pair && position.contains(dom.activeElement);
+    position.hidden = !pair;
+    if (restoreFocus) (incoming ? bCancel : bAuto).focus?.();
+    if (!pair) return;
+    const label = `Where is ${nameOf(pair.other.device)} relative to this computer?`;
+    if (positionLabel.textContent !== label) positionLabel.textContent = label;
+    for (const { side, b } of positions) {
+      b.setAttribute("aria-pressed", String(side === pair.side));
+      b.setAttribute("aria-disabled", String(busy || !!drag));
+    }
+  }
+  function positionPeer(side) {
+    if (dead || busy || drag) return;
+    const pair = screenPair(rectsNow());
+    if (!pair || pair.side === side) return; // Keep a custom offset on the current edge.
+    const { local, other } = pair;
+    const x = local.x + (side === "left" ? -other.w : side === "right" ? local.w : Math.trunc((local.w - other.w) / 2));
+    const y = local.y + (side === "above" ? -other.h : side === "below" ? local.h : Math.trunc((local.h - other.h) / 2));
+    selectGroup(other.device);
+    setDraft(shift(draft, other.device, x - other.x, y - other.y));
+    sayDraft();
+  }
   function selectGroup(id) {
     selected = id;
     if (group.value !== selected) group.value = selected;
@@ -315,6 +373,7 @@ export function mount(root, ctx) {
     if (explicitFocus && cards[focusKey]) selected = cards[focusKey].getAttribute("data-device");
     updateLegend(devices, receiver);
     updateGroups(rects);
+    updatePosition(rects);
     if (cards[focusKey] !== dom.activeElement) cards[focusKey]?.focus?.();
 
     devList.replaceChildren(
@@ -809,6 +868,9 @@ export function mount(root, ctx) {
         const device = card.getAttribute("data-device");
         if (deviceKey(device) !== target) continue;
         selectGroup(device);
+        if (target !== "self" && !position.hidden) {
+          return positions.find(p => p.b.getAttribute("aria-pressed") === "true")?.b ?? positions[0].b;
+        }
         return card;
       }
       return trayBtns[`d:${target}`] ?? Object.entries(trayBtns).find(([key]) => key.startsWith(`m:${target}:`))?.[1] ?? null;
@@ -820,7 +882,7 @@ export function mount(root, ctx) {
       const signature = JSON.stringify([
         st?.me?.id, st?.me?.name, st?.me?.controller, st?.controlled_by, st?.session_blocked, st?.shared_controllers, st?.pointer_on,
         st?.settings?.shared_pointer, st?.focus,
-        st?.peers?.map(p => [p.id, p.name, p.online, p.connecting, p.monitors?.map(m => m.id)]), st?.roster?.map(p => [p.id, p.name]),
+        st?.peers?.map(p => [p.id, p.name, p.online, p.connecting, p.pending_pair, p.monitors?.map(m => m.id)]), st?.roster?.map(p => [p.id, p.name]),
       ]);
       const changed = signature !== lastPresentation;
       lastPresentation = signature;

@@ -30,8 +30,9 @@
 ## Quick start
 
 1. **Install the same version** on both computers and connect them to the same local network. On a Mac, allow Local Network access and check **Settings → System permissions** for input control.
-2. **Pair the computers** in **Workspace → Devices**. On the receiver, choose **Allow pairing on this computer**. On the other computer, choose **Pair**. Compare the six digits on both screens. Decline unexpected requests or mismatched codes. Select **Mouse & keyboard**, review the permissions, then choose **Codes match · Pair**.
-3. **Arrange your displays.** Enable **Control other devices** on the computer with your keyboard. In **Workspace → Arrange displays**, line up the screens as they sit on your desk and choose **Apply**. Move the pointer across the shared edge to switch computers.
+2. **Find the other computer.** On the computer you want to control, open **Home** and choose **Allow pairing for 60 seconds**. On the computer with your keyboard, choose **Find nearby computers**, then **Pair** next to the other computer’s name.
+3. **Compare the six digits** on both screens. Decline unexpected requests or mismatched codes. On the computer with your keyboard, select **Mouse & keyboard**, optionally add **Clipboard** or **Files**, then choose **Codes match · Pair**. On the other computer, review the request and choose **Codes match · Allow and pair**. [Pairing on older builds or with more devices](docs/getting-started.md#pair-computers)
+4. **Try the pointer.** Tetituts arranges the displays automatically. Move across the indicated edge and back. If the screens are on the wrong side, choose **Change position**, adjust the layout and select **Apply**.
 
 The outlined computer receives your input. Choose **Return to this computer** to bring control back. [Trouble connecting?](docs/troubleshooting.md#connect-two-computers)
 

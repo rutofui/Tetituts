@@ -9,7 +9,7 @@
 //! 2. Resumption mati di kedua sisi (`verify::server_config`/`client_config`),
 //!    sehingga pencabutan berlaku pada koneksi berikutnya.
 //! 3. Pin DER persis terhadap store SAAT INI, dibaca per jabat tangan.
-//! 4. ALPN `pair/1` menerima sertifikat tak dikenal hanya saat `PairAcceptGate`
+//! 4. ALPN `pair/1` dan `pair/2` menerima sertifikat tak dikenal hanya saat `PairAcceptGate`
 //!    terbuka (dibaca per jabat tangan oleh `verify::PairClientVerifier`, dicek
 //!    ulang di sini), satu sertifikat, <= `MAX_CERTIFICATE_BYTES`. ALPN absen
 //!    ditolak eksplisit oleh `accept_any` (rustls sendiri tidak menolaknya);
@@ -28,7 +28,7 @@ use super::verify::{
 use super::{handshake_io, Channel, Connection, Io, Result, Stream};
 use crate::identity::{Identity, SERVER_NAME};
 use crate::pairing::MAX_CERTIFICATE_BYTES;
-use crate::proto::{DeviceId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR};
+use crate::proto::{DeviceId, ALPN_CONTROL, ALPN_DATA, ALPN_PAIR, ALPN_PAIR_V2};
 use crate::trust::TrustStore;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::server::Acceptor;
@@ -62,17 +62,18 @@ enum Peer {
     Pairing(CertificateDer<'static>),
 }
 
-fn pick(offered: &[Vec<u8>]) -> Channel {
+fn pick(offered: &[Vec<u8>]) -> (Channel, &'static [u8]) {
     for alpn in offered {
         match alpn.as_slice() {
-            ALPN_CONTROL => return Channel::Control,
-            ALPN_DATA => return Channel::Data,
-            ALPN_PAIR => return Channel::Pair,
+            ALPN_CONTROL => return (Channel::Control, ALPN_CONTROL),
+            ALPN_DATA => return (Channel::Data, ALPN_DATA),
+            ALPN_PAIR_V2 => return (Channel::Pair, ALPN_PAIR_V2),
+            ALPN_PAIR => return (Channel::Pair, ALPN_PAIR),
             _ => {}
         }
     }
     // Tak dikenal: konfigurasi control; rustls menolak `no_application_protocol`.
-    Channel::Control
+    (Channel::Control, ALPN_CONTROL)
 }
 
 /// Terima satu koneksi masuk dan pilih kebijakan menurut ALPN. Aman dipanggil
@@ -130,7 +131,7 @@ fn negotiate(
         let _ = io.write_all(&ALERT_NO_APPLICATION_PROTOCOL);
         return Err(rustls::Error::NoApplicationProtocol.into());
     };
-    let expected = pick(&offered);
+    let (expected, protocol) = pick(&offered);
     let (cert, key) = (local.certificate().clone(), local.private_key());
     let config = match expected {
         Channel::Pair => {
@@ -138,14 +139,14 @@ fn negotiate(
                 pairing.clone(),
                 local.certificate().clone(),
             ));
-            server_config(cert, key, verifier, expected.protocol())?
+            server_config(cert, key, verifier, protocol)?
         }
         Channel::Control | Channel::Data => {
             let verifier = Arc::new(TrustClientVerifier::new(
                 trust.clone(),
                 local.certificate().clone(),
             ));
-            server_config(cert, key, verifier, expected.protocol())?
+            server_config(cert, key, verifier, protocol)?
         }
     };
     let connection = match accepted.into_connection(config) {
@@ -160,7 +161,7 @@ fn negotiate(
 
     // Pengaman berlapis pasca-jabat-tangan.
     let channel = Channel::from_protocol(tls.alpn_protocol())?;
-    if channel != expected {
+    if channel != expected || tls.alpn_protocol() != Some(protocol) {
         return Err(denied("negotiated ALPN differs from the selected policy"));
     }
     let chain = tls
@@ -234,7 +235,8 @@ pub fn connect_trusted(
     Ok(Connection::from_parts(tls, io, channel))
 }
 
-/// Pemrakarsa pairing: ALPN `pair/1`, menerima satu sertifikat server tak dikenal.
+/// Pemrakarsa pairing: tawarkan `pair/2` dan `pair/1` dalam satu jabat tangan
+/// sehingga server lama tetap bisa memilih `pair/1` tanpa percobaan kedua.
 /// Mengembalikan koneksi kanal `Pair` dan sertifikat lawan.
 pub fn connect_pairing(
     stream: impl Into<Stream>,
@@ -242,18 +244,21 @@ pub fn connect_pairing(
     timeout: Duration,
 ) -> Result<(Connection, CertificateDer<'static>)> {
     let verifier = Arc::new(PairServerVerifier::new(local.certificate().clone()));
-    let config = client_config(
+    let mut config = client_config(
         local.certificate().clone(),
         local.private_key(),
         verifier,
-        Channel::Pair.protocol(),
+        ALPN_PAIR_V2,
     )?;
+    Arc::make_mut(&mut config)
+        .alpn_protocols
+        .push(ALPN_PAIR.to_vec());
     let tls = ClientConnection::new(config, ServerName::try_from(SERVER_NAME)?)?;
     let mut tls: rustls::Connection = tls.into();
     let mut io = Io::new(stream.into(), timeout)?;
     handshake_io(&mut tls, &mut io)?;
     if Channel::from_protocol(tls.alpn_protocol())? != Channel::Pair {
-        return Err(denied("negotiated ALPN is not pair/1"));
+        return Err(denied("negotiated ALPN is not a pairing protocol"));
     }
     let chain = tls
         .peer_certificates()
@@ -541,9 +546,57 @@ mod tests {
         assert_eq!(server_cert.as_ref(), w.s.certificate().as_ref());
         assert_eq!(conn_c.channel(), Channel::Pair);
         assert_eq!(conn_s.channel(), Channel::Pair);
+        assert!(conn_c.pairing_v2() && conn_s.pairing_v2());
         let ex_c = conn_c.exporter(PAIR_EXPORTER, &[]).unwrap();
         assert_eq!(ex_c, conn_s.exporter(PAIR_EXPORTER, &[]).unwrap());
         assert_ne!(ex_c, [0; 32]);
+    }
+
+    #[test]
+    fn legacy_client_still_pairs_using_v1() {
+        let w = world();
+        let window = PairAcceptGate::default();
+        window.open();
+        let (addr, rx) = serve(&w.s, &TrustStore::new(), &window, 1);
+        let cfg = raw_config(vec![ALPN_PAIR.to_vec()], &w.a);
+        let client =
+            ClientConnection::new(cfg, ServerName::try_from(SERVER_NAME).unwrap()).unwrap();
+        let mut tls = client.into();
+        let mut io = Io::new(dial(addr).into(), T).unwrap();
+        handshake_io(&mut tls, &mut io).unwrap();
+        assert_eq!(tls.alpn_protocol(), Some(ALPN_PAIR));
+        let Ok(Accepted::Pairing { conn, .. }) = next(&rx) else {
+            panic!("expected a pairing connection");
+        };
+        assert!(!conn.pairing_v2());
+    }
+
+    #[test]
+    fn legacy_server_can_select_v1_without_a_second_connection() {
+        let w = world();
+        let window = PairAcceptGate::default();
+        window.open();
+        let verifier = Arc::new(PairClientVerifier::new(window, w.s.certificate().clone()));
+        let cfg = server_config(
+            w.s.certificate().clone(),
+            w.s.private_key(),
+            verifier,
+            ALPN_PAIR,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let mut io = Io::new(socket.into(), T).unwrap();
+            let mut tls = rustls::ServerConnection::new(cfg).unwrap().into();
+            handshake_io(&mut tls, &mut io).unwrap();
+            assert_eq!(tls.alpn_protocol(), Some(ALPN_PAIR));
+        });
+        let (conn, cert) = connect_pairing(dial(addr), &w.a, T).unwrap();
+        assert_eq!(&cert, w.s.certificate());
+        assert!(!conn.pairing_v2());
+        server.join().unwrap();
     }
 
     fn raw_config(alpn: Vec<Vec<u8>>, own: &Identity) -> Arc<ClientConfig> {

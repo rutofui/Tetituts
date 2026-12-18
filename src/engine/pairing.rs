@@ -77,7 +77,19 @@ impl Engine {
         accept: bool,
         perms: crate::proto::Perms,
         make_controller: bool,
+        request: Option<api::PairingRequest>,
     ) -> Result<Reply, EngineError> {
+        if let Some(r) = request {
+            if !accept
+                || (r.control
+                    && (r.shared_pointer || !(make_controller || self.core.settings.controller)))
+                || (r.shared_pointer && !perms.control)
+                || r.clipboard != perms.clip_read
+                || r.files != perms.files_send
+            {
+                return Err(invalid("Check the pairing request and local permissions."));
+            }
+        }
         let now = self.now();
         // Alamat Manual ke-9 ditolak, bukan mengusir yang lama: pairing
         // dibatalkan lewat jalur penolakan biasa lalu perintah ini gagal.
@@ -95,19 +107,41 @@ impl Engine {
             let outs = self
                 .core
                 .pairing
-                .confirm(attempt, false, perms, false, now)?;
+                .confirm(attempt, false, perms, false, None, now)?;
             self.apply_pairing(outs);
             return Err(engine_err(
                 err::MANUAL_FULL,
                 "This device already has 8 manual addresses. Remove one before adding another.",
             ));
         }
-        let outs = self
-            .core
-            .pairing
-            .confirm(attempt, accept, perms, make_controller, now)?;
+        let outs =
+            self.core
+                .pairing
+                .confirm(attempt, accept, perms, make_controller, request, now)?;
         self.apply_pairing(outs);
+        // Expiry and failed confirmations have already removed the attempt.
+        // A newly approved choice supersedes older links still waiting for
+        // an ACK, even if their reply arrives before this one is stored.
+        if let (true, Some(&peer)) = (accept, self.core.pair_peers.get(&attempt)) {
+            self.cancel_pairing_for(peer, Some(attempt));
+        }
         Ok(Reply::Done)
+    }
+
+    /// Setelah perubahan lokal tersimpan, keputusan lama untuk sidik jari
+    /// yang sama tidak boleh memulihkan izin atau entri yang sudah dihapus.
+    pub(super) fn cancel_pairing_for(&mut self, peer: DeviceId, keep: Option<u64>) {
+        let attempts: Vec<_> = self
+            .core
+            .pair_peers
+            .iter()
+            .filter_map(|(&attempt, &id)| (id == peer && Some(attempt) != keep).then_some(attempt))
+            .collect();
+        let now = self.now();
+        for attempt in attempts {
+            let outs = self.core.pairing.cancel_access_change(attempt, now);
+            self.apply_pairing(outs);
+        }
     }
 
     /// Terapkan keluaran `PairingFlow` secara berurutan.
@@ -122,6 +156,7 @@ impl Engine {
                     code,
                     fingerprint,
                     initiator,
+                    supports_requests,
                 } => {
                     if let Ok(id) = api::hexid::decode::<32>(&fingerprint) {
                         self.core.pair_peers.insert(attempt, id);
@@ -132,14 +167,24 @@ impl Engine {
                         code,
                         fingerprint,
                         initiator,
+                        supports_requests,
                     });
+                }
+                PairingOut::Review { attempt, request } => {
+                    let _ = self
+                        .core
+                        .out
+                        .send(EngineEvent::PairingReview { attempt, request });
                 }
                 PairingOut::Paired(p) => {
                     let attempt = p.attempt;
-                    if !p.initiator {
-                        self.core.gate.close();
-                    }
+                    // Admission already closed on Confirm. A later window
+                    // may have been opened while waiting for this ACK.
+                    let inbound = p.inbound;
                     if self.store_paired(p, now).is_err() {
+                        if let Some(id) = inbound {
+                            self.core.pairing.save_failed(id);
+                        }
                         save_failed = Some(attempt);
                     }
                 }
@@ -214,7 +259,7 @@ impl Engine {
         }
         // `add_manual` memutasi `net` sebelum simpan; dipulihkan bila simpan gagal.
         let routes_before = self.core.net.checkpoint_routes();
-        if let (true, Some(target)) = (p.initiator, &p.dialed) {
+        if let (None, Some(target)) = (p.inbound, &p.dialed) {
             let have = self.core.net.persisted_addresses(id);
             let manual = have
                 .iter()
@@ -248,7 +293,7 @@ impl Engine {
         e.pending_deadline = pending.then_some(now + PENDING_TTL);
         e.last_error = None;
         e.dial.hold = false;
-        e.dial.forced = p.initiator && e.live.is_none();
+        e.dial.forced = p.inbound.is_none() && e.live.is_none();
         e.dial.backoff.reset();
         if let Some(previous) = old {
             self.apply_committed_perms(id, previous.perms, p.perms);

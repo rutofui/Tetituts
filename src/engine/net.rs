@@ -56,8 +56,8 @@ pub(crate) use pairing_flow::{PairedPeer, PairingFlow, PairingOut};
 
 use super::api::{
     codes, BleStatus, BleView, CandidateSource, CandidateView, DataDialer, DiagStep, Endpoint,
-    EngineError, PairingClosedReason, PairingView, PeerRoute, TailscaleState, TailscaleView,
-    DEFAULT_PORT,
+    EngineError, PairingClosedReason, PairingRequest, PairingView, PeerRoute, TailscaleState,
+    TailscaleView, DEFAULT_PORT,
 };
 use super::EvTx;
 use crate::ble_link::{BleLink, LinkOpts, LinkRole};
@@ -139,10 +139,11 @@ pub struct NetTuning {
     pub backoff: BackoffCfg,
     /// Selang `LanBrowser::poll`.
     pub lan_poll: Duration,
-    /// Tenggat dialog pairing (SAS) sampai keputusan pengguna (pemanggil
-    /// wajib menegakkan; PairingWindow/OutboundPairing tidak bertenggat di fase itu).
+    /// Tenggat per keputusan pengguna. Pada pair/2, peninjauan permintaan
+    /// mendapat satu tenggat baru sejak Confirm pemrakarsa.
     pub pair_dialog_timeout: Duration,
-    /// Tenggat `Confirm`/`ConfirmAck` setelah keputusan lokal.
+    /// Tenggat `Confirm`/`ConfirmAck`, juga kelonggaran pengiriman saat
+    /// menunggu keputusan pengguna di komputer lain pada pair/2.
     pub pair_confirm_timeout: Duration,
     /// Tenggat jabat tangan TLS (dan pembuka data) di atas pipa BLE: rute
     /// lambat, jadi jauh lebih longgar daripada `handshake_timeout` (D-06 berlaku untuk IP).

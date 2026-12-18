@@ -48,6 +48,7 @@ impl Engine {
     ) -> io::Result<()> {
         let mut records = self.core.trust.to_records();
         if let Some(peer) = candidate.as_mut() {
+            peer.options.files = peer.options.files.for_permissions(peer.perms);
             peer.addresses = self.core.net.persisted_addresses(peer.id);
             match records.binary_search_by_key(&peer.id, |r| r.id) {
                 Ok(i) => records[i] = peer.to_record(),
@@ -164,6 +165,7 @@ impl Engine {
     /// Cabut seluruh state hidup peer yang kepercayaannya sudah dihapus: lease
     /// berakhir `Revoked`, sesi ditutup dengan `Bye`, rute dan entri dibuang.
     pub(super) fn remove_peer_state(&mut self, peer: DeviceId, bye: ByeReason) {
+        self.cancel_pairing_for(peer, None);
         self.tgt_cmd(TgtCmd::EndPeer {
             peer,
             why: EndReason::Revoked,
@@ -187,12 +189,11 @@ impl Engine {
         let mut candidate = self.require_peer(&peer)?;
         let old = candidate.perms;
         candidate.perms = perms;
-        candidate.options.files.edge_send &= perms.files_send;
-        candidate.options.files.cross_screen &= perms.files_send;
-        candidate.options.files.allow_drop &= perms.files_receive;
-        candidate.options.files.accept_direct &= perms.files_receive;
         self.commit_peers(Some(candidate), None)
             .map_err(|e| storage_err(&e))?;
+        if old != perms {
+            self.cancel_pairing_for(peer, None);
+        }
         self.apply_committed_perms(peer, old, perms);
         Ok(Reply::Done)
     }

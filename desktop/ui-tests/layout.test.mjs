@@ -509,6 +509,102 @@ const emitPreview = (m, req, routes) => m.ipc.emit(m.ipc.EVENTS.layout_preview, 
 /** Promise yang diselesaikan dari luar (layout_apply yang menunggu). */
 const deferred = () => { let resolve; const p = new Promise((r) => { resolve = r; }); return { p, resolve }; };
 
+function firstPair() {
+  const layout = twoDevs();
+  const [local, peer] = layout.doc.devices;
+  // Non-zero device and monitor offsets, different sizes and a custom vertical alignment.
+  Object.assign(local, { x: 100, y: -15, monitors: [{ id: "a", x: -85, y: 20, w: 101, h: 80 }] });
+  Object.assign(peer, { x: 109, y: 45, monitors: [{ id: "b", x: 7, y: -20, w: 60, h: 51 }] });
+  layout.routes[0].start = 25;
+  layout.routes[0].end = 76;
+  layout.detected = layout.doc.devices.map(({ device, monitors }) => ({ device, monitors: clone(monitors) }));
+  return { me: { id: "laptop", name: "Laptop" }, peers: [{ id: B, name: "Studio PC", online: true }], layout };
+}
+
+test("the two-screen shortcut previews each side, preserves the local display and only saves on Apply", async t => {
+  const state = firstPair();
+  const m = await boot({ reply: state.layout, state });
+  t.after(() => m.panel.unmount());
+  const side = key => button(m.root, "position-" + key);
+  const check = (key, x, y) => {
+    const screen = card(m.root, B, "b");
+    assert.equal(side(key).getAttribute("aria-pressed"), "true");
+    assert.deepEqual(["data-x", "data-y"].map(k => Number(screen.getAttribute(k))), [x, y]);
+  };
+  assert.equal(side("right").closest("[hidden]"), null);
+  assert.match(m.root.querySelector('[id="layout-position-label"]').textContent, /Studio PC relative to this computer/);
+  assert.ok(m.panel.showDevice(B) === side("right"));
+  side("right").click();
+  check("right", 116, 25);
+  assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+  side("above").click();
+  check("above", 35, -46);
+  side("below").click();
+  check("below", 35, 85);
+  side("right").click();
+  check("right", 116, 19);
+  button(m.root, "cancel").click();
+  check("right", 116, 25);
+  assert.deepEqual(drawn(m.root), state.layout.routes);
+  side("left").click();
+  check("left", -45, 19);
+  await tick(DEBOUNCE);
+  assert.equal(m.previews.length, 1);
+  assert.equal(m.applies.length, 0);
+  assert.deepEqual(drawn(m.root), [], "a placement cannot invent a crossing");
+  const preview = m.previews[0];
+  const expected = clone(state.layout.doc);
+  Object.assign(expected.devices[1], { x: -52, y: 39 });
+  assert.deepEqual(preview.doc, expected);
+  const routes = [{ ...state.layout.routes[0], side: "left", start: 19, end: 70 }];
+  emitPreview(m, preview.req, routes);
+  assert.deepEqual(drawn(m.root), routes);
+  button(m.root, "apply").click();
+  side("below").click();
+  await tick();
+  assert.deepEqual(m.applies, [{ base: state.layout.doc, base_detected: state.layout.detected, doc: expected }]);
+  check("left", -45, 19);
+  assert.ok(!m.ipc.calls().some(c => c.cmd === "focus_set"));
+});
+
+test("quick placement requires a confirmed online pair with two unambiguous detected screens", async t => {
+  const state = firstPair();
+  const m = await boot({ reply: state.layout, state });
+  t.after(() => m.panel.unmount());
+  const left = button(m.root, "position-left");
+  for (const change of [
+    s => { s.peers = []; },
+    s => { s.peers[0].online = false; },
+    s => { s.peers[0].pending_pair = true; },
+    s => { s.layout.detected.pop(); },
+    s => { s.layout.detected[1].monitors.push({ id: "extra", x: 60, y: 0, w: 200, h: 100 }); },
+    s => { s.layout.detected[0].monitors[0].id = "changed"; },
+    s => { s.layout.doc.unplaced.push("offline"); },
+    s => { s.layout.doc.unplaced_monitors.push({ device: B, id: "old" }); },
+    s => { s.layout.conflicts.push({ type: "device_unplaced", device: "other" }); },
+  ]) {
+    const next = clone(state);
+    change(next);
+    m.panel.update(next);
+    assert.ok(left.closest("[hidden]"), String(change));
+    left.click();
+    assert.equal(button(m.root, "apply").getAttribute("aria-disabled"), "true");
+    m.panel.update(state);
+    assert.equal(left.closest("[hidden]"), null);
+  }
+  left.click();
+  const newer = clone(state);
+  newer.layout.doc.devices[1].y++;
+  m.panel.update(newer);
+  assert.ok(left.closest("[hidden]"));
+  button(m.root, "position-below").click();
+  assert.equal(card(m.root, B, "b").getAttribute("data-x"), "-45");
+  button(m.root, "cancel").click();
+  assert.equal(left.closest("[hidden]"), null);
+  assert.equal(card(m.root, B, "b").getAttribute("data-y"), "26");
+  assert.equal(m.applies.length + m.previews.length, 0);
+});
+
 test("debounce 100 ms: belum ada pratinjau pada 50 ms, satu setelah 140 ms; dua panah berdekatan = satu pratinjau", async () => {
   const m = await boot({ reply: twoDevs() });
   up(m);

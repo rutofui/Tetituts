@@ -60,13 +60,13 @@ export async function runUiSelfTest(env) {
     }
   };
 
-  let raw;
+  let raw, pendingConfirmation;
   await step("fixtures", async () => {
     raw = await ipc.invoke("dev_fixtures"); // sebelum useFake: satu-satunya panggilan nyata
     const ok = !!raw?.state && Object.keys(raw?.events ?? {}).length > 0;
     if (ok) {
       const fake = fixtures.toFake(raw);
-      fake.handlers.pairing_confirm = () => undefined;
+      fake.handlers.pairing_confirm = () => pendingConfirmation;
       fake.handlers.transfer_resolve = () => undefined;
       ipc.useFake(fake);
     }
@@ -290,7 +290,7 @@ export async function runUiSelfTest(env) {
     if (!raw.events.event_pairing_prompt) return { ok: false, detail: "event_pairing_prompt fixture is missing" };
     doc.querySelector('[data-nav="settings"]').click();
     doc.querySelector('[data-view="connect"]').click();
-    ipc.emit(ipc.EVENTS.pairing, structuredClone(raw.events.event_pairing_prompt));
+    ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_prompt, supports_requests: true });
     await tick();
     const devices = doc.querySelector('[data-panel="devices"]');
     const dlg = devices.querySelector('[role="dialog"]');
@@ -298,14 +298,44 @@ export async function runUiSelfTest(env) {
     if (!dlg) return { ok: false, detail: "dialog did not render" };
     return { ok: !!isFocused(dlg), detail: isFocused(dlg) ? "dialog has focus" : "dialog lacks focus" };
   });
+  await step("pairing-review", async () => {
+    const review = raw.events.event_pairing_review;
+    if (!review) return { ok: false, detail: "event_pairing_review fixture is missing" };
+    const waiting = doc.querySelector('[role="dialog"]');
+    const accept = waiting.querySelector('[data-action="pair-accept"]');
+    ipc.emit(ipc.EVENTS.state, { ...structuredClone(raw.state),
+      pairing: { open_until: null, attempts_left: 0, closed_reason: "expired", awaiting_decision: true } });
+    const panel = doc.querySelector('[data-panel="devices"]');
+    if (panel.querySelector('[data-action="pairing-open"]') || !panel.contains(waiting)) {
+      return { ok: false, detail: "Admission expiry interrupted the open pairing dialog." };
+    }
+    if (!accept.disabled) return { ok: false, detail: "Pairing available before the request arrived." };
+    accept.click();
+    ipc.emit(ipc.EVENTS.pairing, structuredClone(review));
+    await tick();
+    const dlg = doc.querySelector('[role="dialog"]');
+    const selected = key => dlg.querySelector(`[data-dperm="${key}"]`).checked;
+    if (dlg.querySelector('[data-field="code"]').textContent !== raw.events.event_pairing_prompt.code ||
+        !["control", "clip_write", "files_receive"].every(selected) ||
+        ["broadcast", "clip_read", "files_send"].some(selected)) {
+      return { ok: false, detail: "The review changed the code or suggested the wrong permissions." };
+    }
+    dlg.querySelector('[data-preset="files"]').click();
+    const ok = !selected("files_receive") && selected("control") && selected("clip_write") &&
+      !ipc.calls().some(c => c.cmd === "pairing_confirm");
+    return { ok, detail: ok ? "Reduced a request before confirming." : "Review changed another grant or submitted without consent." };
+  });
   await step("pairing-confirm-permissions", async () => {
     const prompt = raw.events.event_pairing_prompt;
     const answers = () => ipc.calls().filter((c) => c.cmd === "pairing_confirm");
     const before = answers().length;
     for (const initiator of [false, true]) {
       const attempt = prompt.attempt + Number(initiator);
-      if (initiator) ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator });
+      if (initiator) ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator, supports_requests: true });
       const dlg = doc.querySelector('[role="dialog"]');
+      if (initiator) {
+        for (const key of ["control", "text", "files"]) dlg.querySelector(`[data-preset="${key}"]`).click();
+      }
       const accept = dlg.querySelector('[data-action="pair-accept"]');
       const controls = [...dlg.querySelectorAll("[data-dperm]")];
       const expected = controls.map((input) => input.checked);
@@ -316,6 +346,9 @@ export async function runUiSelfTest(env) {
       for (const input of controls) input.click();
       dlg.querySelector('[data-action="pair-accept"]').click();
       const sent = answers().at(-1)?.args;
+      if (initiator && Object.entries(raw.events.event_pairing_review.request).some(([key, value]) => sent.request?.[key] !== value)) {
+        return { ok: false, detail: "Selected features did not match the request sent for review." };
+      }
       const locked = controls.length === (initiator ? 7 : 6) && controls.every((input, i) => {
         const key = input.getAttribute("data-dperm");
         const value = key === "make_controller" ? sent.make_controller : sent.perms[key];
@@ -326,6 +359,90 @@ export async function runUiSelfTest(env) {
       if (doc.querySelector('[role="dialog"]')) return { ok: false, detail: "Close kept the pairing dialog open." };
     }
     return { ok: answers().length === before + 2, detail: "Checked both pairing roles and one confirmation per request." };
+  });
+  await step("pairing-repeat-review", async () => {
+    const s = structuredClone(raw.state);
+    const peer = s.peers[0];
+    Object.assign(peer.my_perms, { control: true, files_receive: false });
+    ipc.emit(ipc.EVENTS.state, s);
+    const prompt = raw.events.event_pairing_prompt;
+    const attempt = prompt.attempt + 2;
+    ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, initiator: false, supports_requests: true,
+      fingerprint: peer.id, name: peer.name });
+    if (!doc.querySelector('[data-action="pair-accept"]').disabled) {
+      return { ok: false, detail: "Saved access enabled confirmation before the request arrived." };
+    }
+    ipc.emit(ipc.EVENTS.pairing, { type: "pairing_review", attempt,
+      request: { control: false, shared_pointer: false, clipboard: false, files: true } });
+    await tick();
+    const dlg = doc.querySelector('[role="dialog"]');
+    const saved = dlg.querySelector('[data-field="saved"]');
+    const requested = dlg.querySelector('[data-field="requested"]');
+    const compared = saved?.textContent.includes("Mouse & keyboard") && requested?.textContent === "Receive files" &&
+      dlg.querySelector('[data-dperm="control"]').checked && !dlg.querySelector('[data-dperm="files_receive"]').checked;
+    dlg.querySelector('[data-preset="none"]').click();
+    dlg.querySelector('[data-preset="files"]').click();
+    dlg.querySelector('[data-action="pair-accept"]').click();
+    await tick();
+    const sent = ipc.calls().filter(c => c.cmd === "pairing_confirm" && c.args.attempt === attempt);
+    const perms = sent[0]?.args.perms;
+    const ok = compared && sent.length === 1 && perms?.files_receive && Object.values(perms).filter(Boolean).length === 1;
+    dlg.querySelector('[data-action="pair-close"]')?.click();
+    return { ok, detail: ok ? "Compared saved access with the request and allowed files only." : "Repeat pairing changed the user's selection." };
+  });
+  await step("pairing-after-approval", async () => {
+    const s = structuredClone(raw.state);
+    const peer = s.peers[0];
+    const attempt = raw.events.event_pairing_prompt.attempt + 2;
+    const saved = ipc.calls().find(c => c.cmd === "pairing_confirm" && c.args.attempt === attempt);
+    peer.my_perms = saved.args.perms;
+    s.me.controller = false;
+    s.controlled_by = null;
+    s.focus = { mode: "local" };
+    s.pairing = { open_until: null, attempts_left: 0, closed_reason: "paired" };
+    ipc.emit(ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: true, peer: peer.id });
+    ipc.emit(ipc.EVENTS.state, s);
+    await tick();
+    const panel = doc.querySelector('[data-panel="devices"]');
+    const next = panel.querySelector('[data-section="after-pairing"]');
+    if (next.hidden || !next.querySelector('[data-action="next-transfer"]') ||
+        !panel.querySelector('[data-hint="controller"]').closest("[hidden]") ||
+        !panel.querySelector('[data-role="macos-perm-banner"]').hidden) {
+      return { ok: false, detail: "File sharing was obscured by an unrelated input setup step." };
+    }
+    ipc.emit(ipc.EVENTS.state, { ...s, peers: s.peers.slice(1) });
+    await tick();
+    return { ok: next.hidden, detail: next.hidden ? "Files only led to Sharing and cleared on forget." : "Stale pairing guide after forgetting the device." };
+  });
+  await step("pairing-retry-after-close", async () => {
+    const prompt = raw.events.event_pairing_prompt;
+    const attempt = prompt.attempt + 3;
+    const panel = doc.querySelector('[data-panel="devices"]');
+    ipc.emit(ipc.EVENTS.pairing, { ...prompt, attempt, supports_requests: true });
+    ipc.emit(ipc.EVENTS.pairing, { ...raw.events.event_pairing_review, attempt });
+    await tick();
+    const dlg = panel.querySelector('[role="dialog"]');
+    dlg.querySelector('[data-preset="files"]').click();
+    let fail;
+    pendingConfirmation = new Promise((_, reject) => { fail = reject; });
+    dlg.querySelector('[data-action="pair-accept"]').click();
+    pendingConfirmation = undefined;
+    dlg.querySelector('[data-action="pair-close"]').click();
+    doc.querySelector('[data-nav="home"]').click();
+    const left = panel.hidden && !panel.querySelector('[role="dialog"]');
+    fail(new Error("Try again."));
+    await tick();
+    const answers = () => ipc.calls().filter(c => c.cmd === "pairing_confirm" && c.args.attempt === attempt);
+    const restored = left && !panel.hidden && isFocused(dlg) && answers().length === 1 &&
+      dlg.querySelector("[data-pair-error]").textContent === "Try again." &&
+      dlg.querySelector('[data-field="code"]').textContent === prompt.code &&
+      dlg.querySelector('[data-preset="files"]').getAttribute("aria-pressed") === "false";
+    dlg.querySelector('[data-action="pair-accept"]').click();
+    await tick();
+    const sent = answers();
+    const ok = restored && sent.length === 2 && sent[1].args.accept && sent[1].args.perms.clip_write && !sent[1].args.perms.files_receive;
+    ipc.emit(ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: false, why: "rejected" });
+    return { ok, detail: ok ? "Restored the same choices and waited for an explicit retry." : "A failed confirmation lost focus, permissions or the retry action." };
   });
   await step("same-name-permission-and-address-shortcuts", async () => {
     const s = structuredClone(raw.state);

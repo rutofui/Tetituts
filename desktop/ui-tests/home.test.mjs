@@ -7,7 +7,7 @@ import { controlReason, crossing } from "../ui/lib/control.js";
 async function boot(t, extra = {}) {
   const raw = readRawFixtures();
   const s = raw.state;
-  Object.assign(s, { transfers: [], focus: {mode: "local"}, controlled_by: null, pointer_on: null });
+  Object.assign(s, { transfers: [], focus: {mode: "local"}, controlled_by: null, pointer_on: null, pairing: {} });
   s.peers[0].their_perms.control = true;
   s.os_permissions.listen_events = "granted";
   const { ipc, fake } = await setupFake(raw);
@@ -41,6 +41,150 @@ test("Home and Devices share Workspace, with nested shortcuts back to the task",
   assert.ok(!el('[data-panel="devices"]').hidden);
   el("[data-back]").click();
   assert.ok(!home.hidden && el("[data-back]").hidden);
+});
+
+test("First use separates finding and receiving a request, with manual addresses under more options", async t => {
+  const { home, button, emit, calls, el } = await boot(t);
+  assert.ok(button("pairing-open").closest("[hidden]"));
+  emit({ peers: [], pairing: {} });
+  assert.equal(button("add-first").textContent, "Find nearby computers");
+  assert.equal(button("pairing-open").closest("[hidden]"), null);
+  assert.match(button("pairing-open").textContent, /60 seconds/);
+  assert.ok(button("pairing-close").hidden);
+  assert.equal(calls("pairing_open").length, 0);
+  const manual = button("manual-first");
+  const options = manual.closest("details");
+  assert.ok(options && !options.hasAttribute("open"));
+  assert.ok(options.contains(button("network-first")));
+  options.setAttribute("open", "");
+  manual.click();
+  assert.ok(home.hidden);
+  assert.ok(el('[data-field="host"]').closest("details").hasAttribute("open"));
+  assert.equal(calls("pair_with").length, 0);
+});
+
+test("Home waits for the pairing window state and shares in-flight opens and closes with Devices", async t => {
+  const { shell, s, doc, home, button, emit, calls, el } = await boot(t, { pairing_open() {}, pairing_close() {} });
+  const update = open_until => emit({ peers: [], pairing: { open_until } });
+  update(null);
+  const allow = button("pairing-open"), close = button("pairing-close");
+  const devices = el('[data-panel="devices"]');
+  allow.focus = () => { doc.activeElement = allow; };
+  close.focus = () => { doc.activeElement = close; };
+  allow.focus();
+  allow.click();
+  allow.click();
+  update(null);
+  assert.equal(allow.getAttribute("aria-disabled"), "true");
+  assert.ok(close.hidden);
+  const other = devices.querySelector('[data-action="pairing-open"]');
+  assert.equal(other.getAttribute("aria-disabled"), "true");
+  other.click();
+  assert.equal(calls("pairing_open").length, 1);
+  update(Date.now() + 60_000);
+  assert.ok(allow.hidden && button("add-first").hidden && button("pairing-active").hidden);
+  assert.ok(!close.hidden && !close.hasAttribute("aria-disabled"));
+  assert.equal(doc.activeElement, close);
+  assert.ok(home.querySelector('[role="status"]').textContent.includes(s.me.name));
+  assert.match(home.querySelector('[role="timer"]').textContent, /\d+ s left/);
+  let prevented = false;
+  close.dispatch("keydown", { key: "Enter", repeat: true, preventDefault() { prevented = true; } });
+  assert.ok(prevented);
+  assert.equal(calls("pairing_close").length, 0);
+  close.click();
+  close.click();
+  assert.equal(calls("pairing_close").length, 1);
+  update(null);
+  assert.equal(doc.activeElement, allow);
+  assert.ok(!allow.hidden && close.hidden && !allow.hasAttribute("aria-disabled"));
+  assert.equal(calls("pairing_confirm").length, 0);
+  emit({ pairing: { open_until: Date.now() + 60_000 } });
+  assert.ok(!button("pairing-active").hidden && allow.closest("[hidden]"));
+  button("pairing-active").click();
+  assert.ok(!devices.hidden);
+  shell.ctx.back();
+  update(null);
+});
+
+test("The Home guide's Devices route works with existing peers and when both windows are open", async t => {
+  const { s, home, emit, button, el, calls } = await boot(t);
+  const devices = el('[data-view="devices"]');
+  const add = el('[data-action="add-device"]');
+  const pair = () => el('[data-panel="devices"]').querySelector('[data-action="pair"]');
+  assert.ok(button("add-first").closest("[hidden]"));
+  devices.click();
+  assert.ok(pair().closest("[hidden]"));
+  assert.equal(add.textContent, "Add device");
+  add.click();
+  assert.equal(pair().closest("[hidden]"), null);
+  add.click();
+
+  el('[data-view="home"]').click();
+  emit({ peers: [], pairing: { open_until: Date.now() + 60_000 } });
+  const guide = home.querySelector('[role="status"]').textContent;
+  assert.match(guide, /Find nearby computers or open Devices.*Add device if shown.*Pair next to/);
+  assert.ok(guide.includes(s.me.name));
+  assert.ok(button("add-first").hidden);
+  devices.click();
+  assert.ok(add.hidden);
+  assert.equal(pair().closest("[hidden]"), null);
+  assert.ok(!pair().disabled);
+  assert.equal(calls("pairing_close").length + calls("pair_with").length, 0);
+});
+
+test("A failed first pairing window can be retried, and expiration never reopens it", async t => {
+  let failures = 1;
+  const { el, home, button, calls, emit } = await boot(t, {
+    pairing_open() { if (failures-- > 0) throw new Error("Cannot receive requests yet"); },
+  });
+  t.mock.timers.enable({ apis: ["Date", "setInterval"], now: Date.now() });
+  emit({ peers: [], pairing: {} });
+  const allow = button("pairing-open");
+  allow.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(el("[data-notice]").textContent, /Cannot receive requests yet/);
+  assert.ok(!allow.hidden && !allow.hasAttribute("aria-disabled"));
+  allow.click();
+  assert.equal(el("[data-notice]").textContent, "");
+  emit({ peers: [], pairing: { open_until: Date.now() + 2000 } });
+  t.mock.timers.tick(1000);
+  assert.equal(home.querySelector('[role="timer"]').textContent, "1 s left");
+  t.mock.timers.tick(1000);
+  assert.ok(!allow.hidden && button("pairing-close").hidden);
+  assert.match(home.querySelector('[role="status"]').textContent, /expired/);
+  assert.equal(calls("pairing_open").length, 2);
+  assert.equal(calls("pairing_close").length, 0);
+});
+
+test("An unavailable listener blocks incoming pairing and links directly to its setting", async t => {
+  const { doc, s, button, home, emit, el, calls } = await boot(t);
+  emit({ peers: [], pairing: {}, me: { ...s.me, listening: false } });
+  const allow = button("pairing-open");
+  assert.ok(allow.disabled && !button("add-first").disabled);
+  assert.match(home.querySelector('[role="status"]').textContent, /Accept incoming connections/);
+  allow.click();
+  assert.equal(calls("pairing_open").length, 0);
+  const setting = el('[data-field="listening"]');
+  setting.focus = () => { doc.activeElement = setting; };
+  button("pairing-settings").click();
+  assert.equal(doc.activeElement, setting);
+  assert.ok(!el('[data-panel="settings"]').hidden);
+  assert.equal(calls("set_listening").length, 0);
+  emit({ peers: [], pairing: {} });
+  assert.ok(!allow.disabled && button("pairing-settings").hidden);
+});
+
+test("an active code review outlives admission without offering to open a new window", async t => {
+  const { home, button, calls, emit, el } = await boot(t);
+  const incoming = { peers: [], pairing: { open_until: null, closed_reason: "expired", awaiting_decision: true } };
+  emit(incoming);
+  assert.match(home.querySelector('[role="status"]').textContent, /pairing code/i);
+  assert.ok(button("pairing-open").hidden && button("pairing-close").hidden);
+  assert.ok(!el('[id="dev-h-win"]').closest("section").querySelector('[data-action="pairing-open"]'));
+  button("pairing-open").click();
+  assert.equal(calls("pairing_open").length, 0);
+  emit({ peers: [], pairing: { ...incoming.pairing, awaiting_decision: false } });
+  assert.ok(!button("pairing-open").hidden);
 });
 
 test("Workspace and Arrange displays agree on saved computers, with no routing to an unknown device", async t => {
@@ -206,7 +350,7 @@ test("Connection labels follow live transport, ignore stale routes and preserve 
   assert.equal(status.textContent, "Connected");
 });
 
-test("Losing the last paired device while inspecting brings focus to Add device", async t => {
+test("Losing the last paired device while inspecting brings focus to Find nearby computers", async t => {
   const { doc, peer, emit, select, button } = await boot(t);
   select(peer.id).click();
   const add = button("add-first");

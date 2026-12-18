@@ -101,7 +101,9 @@ impl Bridge {
                             }
                             EV_PAIRING
                         }
-                        EngineEvent::PairingResult { .. } => EV_PAIRING,
+                        EngineEvent::PairingReview { .. } | EngineEvent::PairingResult { .. } => {
+                            EV_PAIRING
+                        }
                         EngineEvent::LayoutPreview { .. } => EV_LAYOUT_PREVIEW,
                         EngineEvent::Transfer { .. } => EV_TRANSFER,
                         EngineEvent::Diagnosis { .. } => EV_DIAGNOSIS,
@@ -845,12 +847,18 @@ mod tests {
             code: "123456".into(),
             fingerprint: "ab".into(),
             initiator: false,
+            supports_requests: true,
+        })
+        .unwrap();
+        tx.send(EngineEvent::PairingReview {
+            attempt: 2,
+            request: None,
         })
         .unwrap();
         drop(tx);
         bridge.spawn().unwrap().join().unwrap();
         assert_eq!(shown.load(Ordering::SeqCst), 1, "hanya PairingPrompt");
-        assert_eq!(*events.lock().unwrap(), vec![EV_PAIRING, EV_PAIRING]);
+        assert_eq!(*events.lock().unwrap(), vec![EV_PAIRING; 3]);
     }
 
     #[test]

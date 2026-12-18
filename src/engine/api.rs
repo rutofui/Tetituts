@@ -590,6 +590,17 @@ impl From<BroadcastModeView> for Mode {
     }
 }
 
+/// Suggested uses sent by the initiator. These are never permission grants.
+/// Clipboard text and file offers go from initiator to receiver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairingRequest {
+    pub control: bool,
+    pub clipboard: bool,
+    pub files: bool,
+    pub shared_pointer: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
     AcquireLifecycle,
@@ -608,6 +619,7 @@ pub enum EngineCommand {
         accept: bool,
         perms: Perms,
         make_controller: bool,
+        request: Option<PairingRequest>,
     },
     Connect {
         peer: DeviceId,
@@ -1210,6 +1222,9 @@ pub struct PairingView {
     pub open_until: Option<u64>,
     pub attempts_left: u8,
     pub closed_reason: Option<PairingClosedReason>,
+    /// A local code dialog can remain active after admission closes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_decision: bool,
 }
 
 /// Snapshot penuh yang diterbitkan engine (dibatasi <= 10 Hz).
@@ -1292,6 +1307,7 @@ impl AppState {
                 open_until: None,
                 attempts_left: 0,
                 closed_reason: None,
+                awaiting_decision: false,
             },
             settings,
             support: Vec::new(),
@@ -1317,6 +1333,13 @@ pub enum EngineEvent {
         code: String,
         fingerprint: String,
         initiator: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        supports_requests: bool,
+    },
+    /// Same attempt and code. None means the initiator chose manual setup.
+    PairingReview {
+        attempt: u64,
+        request: Option<PairingRequest>,
     },
     PairingResult {
         attempt: u64,

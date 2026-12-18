@@ -1,6 +1,6 @@
 import { element, listenerScope, preventRepeatedEnter } from "../lib/dom.js";
 import { deviceLabel } from "../lib/device-label.js";
-import { PAIR_EXPIRED, pairingRequests } from "../lib/pairing.js";
+import { PAIR_ACCESS_CHANGED, PAIR_EXPIRED, PAIR_REVIEW, PAIR_SAVE_FAILED, pairingRequests } from "../lib/pairing.js";
 import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
 import { DEFAULT_PORT, isIpLiteral, parseManual, sortAddresses, validBleId } from "../lib/addresses.js";
 import { createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
@@ -290,6 +290,8 @@ export function mount(root, ctx) {
       if (ev.ok) return;
       if (ev.why === "target_window_closed") return setText(errorTarget, PAIR_CLOSED);
       if (ev.why === "expired") return setText(errorTarget, PAIR_EXPIRED);
+      if (ev.why === "access_changed") return setText(errorTarget, PAIR_ACCESS_CHANGED);
+      if (ev.why === "gagal_simpan") return setText(errorTarget, PAIR_SAVE_FAILED);
       if (ev.why === "rejected") return setText(errorTarget, "Pairing was declined.");
       setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");
       if (address) diagnose(address).catch(() => {});
@@ -552,19 +554,20 @@ export function mount(root, ctx) {
     const s = current;
     const until = s?.pairing?.open_until;
     const open = until != null && until > Date.now();
+    const reviewing = !!s?.pairing?.awaiting_decision;
     const listening = s?.me?.listening !== false;
     const swap = doc.activeElement === (open ? allowBtn : stopBtn);
     setText(meName, s?.me?.name);
-    const ready = open ? `Ready to pair. On the other computer, select Pair next to ${s?.me?.name || "this computer’s name"}.` : "";
+    const ready = reviewing ? PAIR_REVIEW : open ? `Ready to pair. On the other computer, select Pair next to ${s?.me?.name || "this computer’s name"}.` : "";
     if (meOpen.textContent !== ready || meOpen.hidden !== !ready) setText(meOpen, ready);
-    meHint.hidden = open || !listening;
-    meOff.hidden = settingsBtn.hidden = open || listening;
-    allowBtn.hidden = open;
-    stopBtn.hidden = !open;
+    meHint.hidden = reviewing || open || !listening;
+    meOff.hidden = settingsBtn.hidden = reviewing || open || listening;
+    allowBtn.hidden = reviewing || open;
+    stopBtn.hidden = reviewing || !open;
     pairing.syncWindow(open);
     if (listening) allowBtn.removeAttribute("disabled");
     else allowBtn.setAttribute("disabled", "");
-    if (swap) (open ? stopBtn : allowBtn).focus?.();
+    if (swap && !reviewing) (open ? stopBtn : allowBtn).focus?.();
     // Jendela berakhir tanpa snapshot baru: render ulang saat waktunya habis.
     clearTimeout(openTimer);
     openTimer = null;

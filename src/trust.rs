@@ -98,7 +98,9 @@ impl TrustedPeer {
             options: PeerOptions {
                 auto_connect: record.auto_connect,
                 swap_ctrl_cmd: record.swap_ctrl_cmd,
-                files: record.files,
+                // Older versions could retain options after pairing without
+                // file access. Discard those options before any later grant.
+                files: record.files.for_permissions(record.perms),
             },
             addresses: record.addresses.clone(),
             pending: record.pending,
@@ -345,6 +347,21 @@ mod tests {
             Perms::default()
         )
         .is_ok());
+    }
+
+    #[test]
+    fn loading_an_old_record_drops_file_options_without_corresponding_grants() {
+        let mut record = peer("laptop").to_record();
+        record.files.accept_direct = true;
+        record.files.allow_drop = true;
+        record.files.edge_send = true;
+        record.perms.files_send = true;
+        let p = TrustedPeer::from_record(&record).unwrap();
+        assert!(p.options.files.edge_send);
+        assert!(!p.options.files.accept_direct && !p.options.files.allow_drop);
+        record.perms.files_send = false;
+        let p = TrustedPeer::from_record(&record).unwrap();
+        assert_eq!(p.options.files, Default::default());
     }
 
     #[test]

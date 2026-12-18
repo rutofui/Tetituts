@@ -90,7 +90,7 @@ pub struct TrayView {
     pub status: String,
     pub glyph: TrayGlyph,
     recovery: Option<Recovery>,
-    pub pairing_open: bool,
+    pub pairing_label: &'static str,
     pub pairing_enabled: bool,
     pub pause_checked: bool,
 }
@@ -253,22 +253,29 @@ fn recovery(state: &AppState) -> Option<Recovery> {
     }
 }
 
-pub fn pair_label(open: bool) -> &'static str {
-    if open {
+const ALLOW_PAIRING: &str = "Allow pairing (60 seconds)";
+
+fn can_open_pairing(state: &AppState) -> bool {
+    state.me.listening && state.pairing.open_until.is_none() && !state.pairing.awaiting_decision
+}
+
+fn pair_label(state: &AppState) -> &'static str {
+    if state.pairing.awaiting_decision {
+        "Pairing in progress"
+    } else if state.pairing.open_until.is_some() {
         "Pairing is open"
     } else {
-        "Allow pairing (60 seconds)"
+        ALLOW_PAIRING
     }
 }
 
 pub fn view(state: &AppState) -> TrayView {
-    let pairing_open = state.pairing.open_until.is_some();
     TrayView {
         status: status_text(state),
         glyph: glyph(state),
         recovery: recovery(state),
-        pairing_open,
-        pairing_enabled: !pairing_open && state.me.listening,
+        pairing_label: pair_label(state),
+        pairing_enabled: can_open_pairing(state),
         pause_checked: state.clipboard.paused,
     }
 }
@@ -381,7 +388,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let status = MenuItem::with_id(app, "status", "Not connected", false, None::<&str>)?;
     let show = MenuItem::with_id(app, ID_SHOW, "Open Tetituts", true, None::<&str>)?;
     let recover = MenuItem::with_id(app, ID_RECOVER, LOCAL_LABEL, false, None::<&str>)?;
-    let pair = MenuItem::with_id(app, ID_PAIR, pair_label(false), true, None::<&str>)?;
+    let pair = MenuItem::with_id(app, ID_PAIR, ALLOW_PAIRING, true, None::<&str>)?;
     // Tanpa kait berbagi menu jeda nonaktif: sama dengan penjaga perintah berbagi.
     let sharing = app.try_state::<Rt>().is_some_and(|rt| rt.sharing);
     let pause = CheckMenuItem::with_id(
@@ -489,7 +496,7 @@ fn apply_view<R: Runtime>(app: &AppHandle<R>, v: &TrayView) {
             "recovery action",
             ctl.recover.set_enabled(v.recovery.is_some()),
         );
-        log("pairing", ctl.pair.set_text(pair_label(v.pairing_open)));
+        log("pairing", ctl.pair.set_text(v.pairing_label));
         log("pairing", ctl.pair.set_enabled(v.pairing_enabled));
         log("pause", ctl.pause.set_checked(v.pause_checked));
     }
@@ -890,7 +897,15 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
                 engine(app, action.label(), action.command());
             }
         }
-        ID_PAIR => engine(app, "open pairing", EngineCommand::OpenPairing),
+        ID_PAIR => {
+            if app
+                .try_state::<Rt>()
+                .and_then(|rt| rt.read_state(can_open_pairing))
+                == Some(true)
+            {
+                engine(app, "open pairing", EngineCommand::OpenPairing);
+            }
+        }
         ID_PAUSE => toggle_pause(app),
         ID_QUIT => app.exit(0),
         _ => {}
@@ -1123,7 +1138,8 @@ mod tests {
         let mut s = fixture();
         let v = view(&s);
         assert_eq!(v.recovery, None);
-        assert!(v.pairing_enabled && !v.pairing_open && !v.pause_checked);
+        assert!(v.pairing_enabled && !v.pause_checked);
+        assert_eq!(v.pairing_label, "Allow pairing (60 seconds)");
 
         s.controlled_by = Some(ControlledBy {
             peer: peer_id(&s, "Mac Mini"),
@@ -1141,11 +1157,17 @@ mod tests {
         s.pairing.open_until = Some(1);
         s.clipboard.paused = true;
         let v = view(&s);
-        assert!(v.pairing_open && !v.pairing_enabled && v.pause_checked);
-        assert_eq!(pair_label(true), "Pairing is open");
-        assert_eq!(pair_label(false), "Allow pairing (60 seconds)");
+        assert!(!v.pairing_enabled && v.pause_checked);
+        assert_eq!(v.pairing_label, "Pairing is open");
 
+        s.pairing.awaiting_decision = true;
+        assert_eq!(view(&s).pairing_label, "Pairing in progress");
         s.pairing.open_until = None;
+        let v = view(&s);
+        assert_eq!(v.pairing_label, "Pairing in progress");
+        assert!(!v.pairing_enabled);
+        s.pairing.awaiting_decision = false;
+        assert!(view(&s).pairing_enabled);
         s.me.listening = false;
         assert!(!view(&s).pairing_enabled);
     }

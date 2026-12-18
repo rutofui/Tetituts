@@ -2,7 +2,7 @@ import * as ipc from "./lib/ipc.js";
 import * as state from "./lib/state.js";
 import { availableBackends, localOs } from "./lib/support.js";
 
-import { controlRequests } from "./lib/control.js";
+import { controlRequests, macInputNeeds, macInputRoles } from "./lib/control.js";
 import { mountNavigation, parentMenu } from "./lib/navigation.js";
 import { deviceLabel } from "./lib/device-label.js";
 import { mountFeedback } from "./lib/feedback.js";
@@ -205,6 +205,7 @@ export async function start(doc = globalThis.document) {
       else el.setAttribute("hidden", "");
     }
     navigation.select(name, !!history.length);
+    if (name === "onboarding") mounted.onboarding?.setInputRoles(opts.inputRoles);
     // The window may have been resized while the map was hidden.
     if (changed && name === "home") mounted.home?.resize();
     if (main && changed) main.scrollTop = 0;
@@ -241,6 +242,10 @@ export async function start(doc = globalThis.document) {
         }
       } else if (name === "settings" && opts.network) {
         dest = dest.querySelector('[data-field="port"]') ?? dest;
+      } else if (name === "settings" && opts.listening) {
+        dest = dest.querySelector('[data-field="listening"]') ?? dest;
+      } else if (name === "settings" && opts.sharedPointer) {
+        dest = dest.querySelector('[data-field="shared_pointer"]') ?? dest;
       } else if (name === "settings" && opts.control) {
         dest = dest.querySelector('[data-field="controller"]') ?? dest;
       } else if (name === "settings" && opts.update) {
@@ -281,9 +286,7 @@ export async function start(doc = globalThis.document) {
     if (onboardingNav) {
       const isMac = (ctx.os ?? localOs()) === "macos";
       const p = s?.os_permissions;
-      const needPerm = isMac && p && ["accessibility", "listen_events", "post_events"].some(
-        (k) => p[k] === "denied" || p[k] === "not_determined",
-      );
+      const needPerm = isMac && macInputNeeds(p, macInputRoles(s)).label;
       // Di Windows/Linux tanpa izin yang perlu ditindaklanjuti, menu ini hanya berisi
       // "Tidak berlaku": sembunyikan agar navigasi tidak menambah pilihan kosong.
       const { ble } = availableBackends(s?.support, ctx.os, s?.backends);

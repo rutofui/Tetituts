@@ -271,6 +271,10 @@ const FIXTURES: &[(&str, &str)] = &[
         include_str!("../../fixtures/ipc/event_pairing_prompt.json"),
     ),
     (
+        "event_pairing_review",
+        include_str!("../../fixtures/ipc/event_pairing_review.json"),
+    ),
+    (
         "event_pairing_result",
         include_str!("../../fixtures/ipc/event_pairing_result.json"),
     ),
