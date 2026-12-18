@@ -29,7 +29,7 @@ enum PairCmd {
     /// berlanjut (EOF/galat tetap dilaporkan) sampai `Read` atau `Abort`.
     /// `Send`/`Close` tetap dilayani selama mengamati.
     Watch,
-    /// Tutup (`Connection` di-drop) lalu thread berhenti. Tanpa balasan.
+    /// Selesaikan pengiriman dan tutup koneksi. Tanpa balasan.
     Close,
 }
 
@@ -352,7 +352,7 @@ fn pair_worker(
                 },
                 Err(e) => return fail(e),
             },
-            Some(PairCmd::Close) => return,
+            Some(PairCmd::Close) => return conn.finish_pairing(),
             Some(PairCmd::Watch) => watching = true,
             Some(PairCmd::Send(msgs, request)) => {
                 for msg in msgs {

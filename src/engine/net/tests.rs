@@ -1406,6 +1406,37 @@ fn pairing_flow_pairs_two_devices_end_to_end() {
 }
 
 #[test]
+fn pairing_rejection_survives_an_unread_confirmation() {
+    use std::io::Read;
+    let mut receiver = Side::new(loopback());
+    let initiator = Side::new(loopback());
+    let addr = receiver.listen();
+    receiver.gate.open_until(Instant::now() + WAIT);
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut socket = tcp.try_clone().unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let (mut conn, _) = connect_pairing(tcp, &initiator.id, WAIT).unwrap();
+    let Some(NetEvent::Pair(PairNetEvent::Inbound { link, .. })) = next_net(&receiver.rx, WAIT)
+    else {
+        panic!("missing incoming pairing");
+    };
+
+    // The sender accepts just as the receiver declines. Keep Confirm queued
+    // in the receiver's TCP buffer while its worker sends the final Abort.
+    conn.write_frame(&encode_pair(&PairMsg::Confirm).unwrap())
+        .unwrap();
+    let rejection = PairMsg::Abort {
+        why: PairAbortReason::UserRejected,
+    };
+    assert!(link.send(vec![rejection.clone()]));
+    link.finish();
+    drop(link);
+    assert_eq!(conn.read_frame().unwrap(), encode_pair(&rejection).unwrap());
+    // A reset here can discard the Abort on a slower reader.
+    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+}
+
+#[test]
 fn pairing_flow_reports_rejection_by_the_responder() {
     let mut p = Pair::start(loopback());
     p.run(Some(false), Some(true), |p| {

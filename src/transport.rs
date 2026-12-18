@@ -281,6 +281,15 @@ impl Connection {
         self.tls.alpn_protocol() == Some(ALPN_PAIR_V2)
     }
 
+    /// Saat kedua pihak memutuskan bersamaan, Confirm yang belum dibaca
+    /// dapat memicu RST saat soket ditutup dan menghilangkan Abort terakhir.
+    pub(crate) fn finish_pairing(mut self) {
+        debug_assert_eq!(self.channel, Channel::Pair);
+        if matches!(self.io.kind, IoKind::Tcp(_)) {
+            self.io.close_gracefully();
+        }
+    }
+
     /// Data frames are available only after binding to an authorized control connection.
     pub fn read_frame(&mut self) -> io::Result<Vec<u8>> {
         self.require_ready()?;
@@ -654,10 +663,9 @@ impl Io {
         }
     }
 
-    /// Tutup sisi server yang menolak tanpa membuang alert TLS: flush, tutup
+    /// Tutup tanpa membuang alert TLS atau frame terakhir: flush, tutup
     /// sisi tulis, kuras baca sampai EOF (maksimal ~250 ms atau sisa tenggat),
     /// baru tutup penuh. Tanpa ini RST TCP dapat menghapus alert di peer.
-    /// Dipakai `multi.rs`.
     fn close_gracefully(&mut self) {
         let _ = self.flush();
         if let IoKind::Tcp(socket) = &mut self.kind {
