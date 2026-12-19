@@ -8,15 +8,15 @@ const ERROR_ALREADY_EXISTS: i32 = 183;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_SHARING_VIOLATION: i32 = 32;
 
-/// Jeda (ms) antar percobaan ulang pindah satu entri: total 1550 ms, 5 percobaan ulang.
+/// Delays in milliseconds for five retries of one move, totaling 1550 ms.
 const MOVE_RETRY_DELAYS_MS: [u64; 5] = [50, 100, 200, 400, 800];
 
-/// Anggaran total jeda coba ulang per panggilan `publish`, untuk SEMUA entri bersama:
-/// banyak entri yang terkunci tidak menahan utas `xfer-publish` N × 1,55 s.
+/// All entries in one `publish` call share this delay budget. Multiple locked entries cannot stall
+/// `xfer-publish` for N × 1.55 seconds.
 pub(super) const MOVE_RETRY_BUDGET_MS: u64 = 2000;
 
-/// Jeda sebelum percobaan ulang ke-`attempt` (0-based), dipotong ke sisa `budget` lalu
-/// dikurangkan darinya; `None` = berhenti (jadwal atau anggaran habis).
+/// Delay before zero-based retry `attempt`, capped by and deducted from `budget`. Return `None`
+/// when the schedule or budget runs out.
 fn take_retry_delay(attempt: usize, budget: &mut u64) -> Option<u64> {
     let ms = (*MOVE_RETRY_DELAYS_MS.get(attempt)?).min(*budget);
     if ms == 0 {
@@ -26,33 +26,33 @@ fn take_retry_delay(attempt: usize, budget: &mut u64) -> Option<u64> {
     Some(ms)
 }
 
-/// Galat pindah yang lazim sesaat (pemindai AV/pengindeks memegang berkas):
-/// dicoba ulang, dan bila menetap data TETAP di staging (tidak dihapus).
+/// Retry transient move failures such as an antivirus scanner or indexer holding a file. Keep the
+/// data staged if the error persists.
 fn is_transient_code(code: i32) -> bool {
     matches!(code, ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
 }
 
-/// Kode galat Win32 "nama tujuan sudah ada" untuk `MoveFileExW` tanpa menimpa.
+/// Win32 destination-exists codes from `MoveFileExW` without replacement.
 fn is_exists_code(code: i32) -> bool {
     matches!(code, ERROR_FILE_EXISTS | ERROR_ALREADY_EXISTS)
 }
 
-/// Galat pindah yang membiarkan entri tetap di staging (`Conflict`, dapat dicoba lagi);
-/// kode lain berarti entri dihapus (`Failed`).
+/// Move errors that keep an entry staged as a retryable `Conflict`. Other errors remove the entry
+/// and report `Failed`.
 pub(super) fn keeps_staged_code(code: i32) -> bool {
     is_exists_code(code) || is_transient_code(code)
 }
 
-/// Jalur manifest ('/') menjadi jalur relatif per komponen di bawah `base`.
+/// Resolve a slash-separated manifest path component by component under `base`.
 pub(super) fn join_manifest(base: &Path, path: &str) -> PathBuf {
     let mut out = base.to_path_buf();
     out.extend(path.split('/'));
     out
 }
 
-/// Jalur UTF-16 siap `MoveFileExW`: jalur panjang (>= 240 unit) diberi awalan
-/// `\\?\` (UNC: `\\?\UNC\`) agar tidak terkena batas MAX_PATH. Jalur yang sudah
-/// berawalan `\\?\` atau `\\.\` dan jalur pendek tidak diubah. Hasil berakhir NUL.
+/// Build a NUL-terminated UTF-16 path for `MoveFileExW`. Prefix paths of at least 240 units with
+/// `\\?\` or `\\?\UNC\` for UNC to avoid MAX_PATH. Leave short paths and existing `\\?\` or `\\.\`
+/// prefixes unchanged.
 pub(super) fn wide_path(path: &[u16]) -> Vec<u16> {
     let units = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
     let bs = u16::from(b'\\');
@@ -105,12 +105,13 @@ mod tests {
 
     #[test]
     fn transient_move_codes_are_retried_and_never_mean_delete() {
-        // ACCESS_DENIED / SHARING_VIOLATION: sesaat (dicoba ulang, lalu tetap di staging).
+        // Retry ACCESS_DENIED and SHARING_VIOLATION and keep the entry staged if they persist.
         assert!(is_transient_code(5) && is_transient_code(32));
-        // Kode "ada" ditangani sebagai Conflict, bukan galat sesaat; sisanya fatal.
+        // Existing names cause Conflict without transient retries. Other errors are fatal.
         assert!(!is_transient_code(80) && !is_transient_code(183));
         assert!(!is_transient_code(2) && !is_transient_code(3) && !is_transient_code(112));
-        // Keputusan publish: ada/sesaat → tetap di staging; galat lain → hapus.
+        // Keep entries staged for occupied names or transient errors. Remove them on other
+        // failures.
         for code in [5, 32, 80, 183] {
             assert!(keeps_staged_code(code), "{code}");
         }
@@ -130,17 +131,17 @@ mod tests {
     #[test]
     fn retry_budget_is_shared_by_all_entries_of_one_publish() {
         let mut budget = MOVE_RETRY_BUDGET_MS;
-        // entri pertama yang terkunci: jadwal penuh (1550 ms)
+        // The first locked entry consumes the full 1550 ms schedule.
         let first: Vec<u64> = (0..)
             .map_while(|a| take_retry_delay(a, &mut budget))
             .collect();
         assert_eq!(first, MOVE_RETRY_DELAYS_MS);
-        // entri kedua: hanya sisa anggaran (450 ms), jeda terakhir dipotong
+        // The second entry gets the remaining 450 ms with a shortened final delay.
         let second: Vec<u64> = (0..)
             .map_while(|a| take_retry_delay(a, &mut budget))
             .collect();
         assert_eq!(second, [50, 100, 200, 100]);
-        // entri berikutnya: tanpa jeda sama sekali; total tidak pernah melewati anggaran
+        // Later entries get no delay. Total delay stays within budget.
         assert_eq!(take_retry_delay(0, &mut budget), None);
         assert_eq!(budget, 0);
     }

@@ -104,7 +104,7 @@ fn resumes_in_sequence_and_publishes_one_verified_tree() {
     assert_eq!(fs::read_dir(path).unwrap().count(), 3);
 }
 
-/// berkas yang diterima di macOS membawa xattr `com.apple.quarantine`.
+/// macOS attaches the `com.apple.quarantine` extended attribute to received files.
 #[cfg(target_os = "macos")]
 #[test]
 fn received_files_are_quarantined_on_macos() {
@@ -313,7 +313,7 @@ fn ok() -> io::Result<()> {
     Ok(())
 }
 
-/// Menulis tiap berkas (urut manifest, ukuran tidak nol) dalam satu potongan.
+/// Write each nonempty file in one chunk in manifest order.
 fn feed(receiver: &mut Receiver, contents: &[&[u8]]) {
     for content in contents {
         let position = receiver.position().unwrap();
@@ -397,7 +397,7 @@ fn publishes_empty_nested_and_unicode_entries_one_by_one() {
     );
     assert!(path.join("folder-kosong").is_dir());
     assert_eq!(names(&path).len(), 3);
-    // Panggilan ulang tidak menyentuh apa pun; publish lama tidak lagi boleh.
+    // Another call does nothing. Whole-transfer publication is now unavailable.
     assert!(receiver.publish_entries(&[], ok).unwrap().is_empty());
     assert_eq!(
         receiver.publish("x").unwrap_err().kind(),
@@ -414,7 +414,7 @@ fn directory_only_and_empty_file_manifests_are_complete_immediately() {
     let mut receiver = Receiver::begin(&path, offer, vec![hash(b"")], 0).unwrap();
     assert_eq!(receiver.position(), None);
     assert!(receiver.is_complete());
-    // Direktori tingkat atas implisit `d` berindeks entri pertama di bawahnya.
+    // Implicit top-level directory `d` takes the index of its first child.
     assert_eq!(
         receiver.top_level(),
         vec![(0, "d".to_owned()), (1, "z".to_owned())]
@@ -515,7 +515,7 @@ fn conflict_then_rename() {
 fn conflict_then_skip() {
     let (_temporary, path) = destination();
     let mut receiver = conflict_receiver(&path);
-    // Rename ke nama yang juga terpakai tetap konflik.
+    // Renaming to another occupied name still conflicts.
     assert_eq!(
         receiver
             .publish_entries(&[(1, PublishAction::Rename("one".into()))], ok)
@@ -576,7 +576,7 @@ fn revoked_authorization_stops_publication() {
     assert_eq!(receiver.pending(), vec![1, 2]);
     assert!(path.join("a").exists());
     assert!(!path.join("b").exists());
-    // Izin dipulihkan: panggilan ulang hanya menyentuh sisanya.
+    // Restoring permission lets a retry process only the remaining entries.
     let results = receiver.publish_entries(&[], ok).unwrap();
     assert_eq!(results.iter().map(|r| r.0).collect::<Vec<_>>(), vec![1, 2]);
     assert_no_staging(&path);
@@ -594,7 +594,7 @@ fn revoked_authorization_stops_publication() {
         }
     });
     assert!(result.is_err());
-    // a sudah ada (konflik di panggilan pertama), authorize ke-2 menolak b.
+    // Existing a conflicts on the first call. The second authorization denies b.
     receiver.cancel().unwrap();
     assert_no_staging(&path);
     assert_eq!(names(&path), vec!["a", "b", "c"]);
@@ -655,8 +655,9 @@ fn invalid_requests_are_rejected_without_effect() {
     assert_eq!(authorized, 0);
     assert_eq!(receiver.pending(), vec![0, 1]);
     assert!(receiver.outcomes().is_empty());
-    assert_eq!(names(&path).len(), 1); // hanya staging
-                                       // Publish lama masih boleh karena tidak ada yang diterbitkan.
+    assert_eq!(names(&path).len(), 1); // Staging only
+                                       // Whole-transfer publication remains available because
+                                       // nothing was published.
     receiver.publish("whole").unwrap();
     assert_eq!(
         receiver.publish_entries(&[], ok).unwrap_err().kind(),
@@ -664,7 +665,7 @@ fn invalid_requests_are_rejected_without_effect() {
     );
     assert_eq!(names(&path), vec!["whole"]);
 
-    // Belum lengkap atau sudah gagal: ditolak.
+    // Reject incomplete or failed transfers.
     let offer = manifest(&[("f", EntryKind::File, 4)]);
     let mut receiver = Receiver::begin(&path, offer, vec![hash(b"data")], 4).unwrap();
     assert_eq!(
@@ -751,11 +752,11 @@ fn prepares_receive_directories() {
     receiver.publish_entries(&[], ok).unwrap();
     assert!(prepared.join("hello").exists());
     assert_no_staging(&prepared);
-    // Dipakai ulang; mode longgar milik sendiri diperketat.
+    // Reuse an owned directory and tighten loose permissions.
     set(&prepared, 0o755);
     assert_eq!(prepare_receive_dir(&shared).unwrap(), prepared);
     assert_eq!(mode(&prepared), 0o700);
-    // Jalur lewat symlink dikanonikalisasi.
+    // Canonicalize a path through a symlink.
     let link = path.join("link");
     symlink(&private, &link).unwrap();
     assert_eq!(prepare_receive_dir(&link).unwrap(), private);
@@ -798,14 +799,14 @@ fn cache_open_clears_leftovers_and_is_private() {
         0o700
     );
     assert_eq!(cache.usage(), 0);
-    // Direktori baru (dengan induk yang belum ada) dibuat 0700.
+    // Create a new directory with missing parents using mode 0700.
     let deep = path.join("x/y/cache2");
     Cache::open(&deep, 1).unwrap();
     assert_eq!(
         fs::metadata(&deep).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    // Symlink ditolak.
+    // Reject symlinks.
     let outside = path.join("outside");
     fs::create_dir(&outside).unwrap();
     symlink(&outside, path.join("cache-link")).unwrap();
@@ -849,23 +850,23 @@ fn cache_grace_period_and_age_limits() {
     let secs = Duration::from_secs;
     let dir = cache.reserve(key(1), 60, t0).unwrap();
     cache.release(key(1), t0 + secs(100));
-    // Kuota tertekan: reserve 60 lagi hanya muat bila key(1) digusur.
+    // Reserving another 60 bytes requires evicting key(1).
     let blocked = cache.reserve(key(2), 60, t0 + secs(100) + secs(599));
     assert_eq!(blocked.unwrap_err().kind(), ErrorKind::QuotaExceeded);
     assert!(cache.contains(key(1)) && dir.exists());
     cache.sweep(t0 + secs(100) + secs(599)).unwrap();
     assert!(cache.contains(key(1)));
-    // Tanpa tekanan kuota dan usia < 24 jam: tetap ada setelah tenggang.
+    // Without quota pressure, keep entries younger than 24 hours past their grace period.
     cache.sweep(t0 + secs(100) + secs(601)).unwrap();
     assert!(cache.contains(key(1)));
-    // Kuota tertekan setelah tenggang: tergusur.
+    // Quota pressure triggers eviction after the grace period.
     cache
         .reserve(key(2), 60, t0 + secs(100) + secs(601))
         .unwrap();
     assert!(!cache.contains(key(1)) && !dir.exists());
     assert_eq!(cache.usage(), 60);
 
-    // Usia > 24 jam: entri lepas yang tenggangnya lewat dihapus.
+    // Remove a released entry older than 24 hours whose grace period has ended.
     cache.release(key(2), t0 + secs(1000));
     let created = t0 + secs(701);
     cache.sweep(created + CACHE_MAX_AGE).unwrap();
@@ -873,7 +874,7 @@ fn cache_grace_period_and_age_limits() {
     cache.sweep(created + CACHE_MAX_AGE + secs(1)).unwrap();
     assert!(!cache.contains(key(2)));
 
-    // Batas mutlak juga untuk entri yang masih dirujuk.
+    // The absolute age limit also applies to referenced entries.
     let held = cache.reserve(key(3), 10, t0).unwrap();
     cache.sweep(t0 + CACHE_MAX_AGE).unwrap();
     assert!(cache.contains(key(3)));
@@ -893,7 +894,7 @@ fn cache_quota_evicts_oldest_released_only() {
         cache.reserve(key(9), 101, t0).unwrap_err().kind(),
         ErrorKind::QuotaExceeded
     );
-    // Dirujuk atau belum lewat tenggang: tidak boleh digusur.
+    // Protect referenced entries and those within their grace period from quota eviction.
     assert_eq!(
         cache
             .reserve(key(3), 40, t0 + secs(5))
@@ -904,16 +905,17 @@ fn cache_quota_evicts_oldest_released_only() {
     cache.release(key(2), t0 + secs(10));
     cache.release(key(1), t0 + secs(20));
     let later = t0 + secs(20) + CACHE_GRACE;
-    // key(2) lewat tenggang paling dulu tetapi key(1) lebih tua: key(1) digusur dulu.
+    // The grace period for key(2) ends first, but key(1) is older and goes first.
     cache.reserve(key(3), 40, later).unwrap();
     assert!(!cache.contains(key(1)));
     assert!(cache.contains(key(2)) && cache.contains(key(3)));
     assert_eq!(cache.usage(), 80);
-    // Butuh 50: key(2) ikut digusur; key(3) masih dirujuk dan tetap.
+    // Freeing 50 bytes also evicts key(2). The reference keeps key(3) alive.
     cache.reserve(key(4), 50, later).unwrap();
     assert!(!cache.contains(key(2)) && cache.contains(key(3)));
     assert_eq!(cache.usage(), 90);
-    // Melebihi walau semua kandidat digusur: ditolak, entri dirujuk utuh.
+    // Reject an oversized reservation even after all candidates are evicted. Keep referenced
+    // entries intact.
     assert!(cache.reserve(key(5), 61, later).is_err());
     assert!(cache.contains(key(3)) && cache.contains(key(4)));
 }
@@ -933,14 +935,14 @@ fn cache_revoke_and_retain() {
     assert!(cache.path(key(1)).is_none());
     cache.revoke(key(1)).unwrap();
 
-    // Retain membatalkan pelepasan: tidak digusur karena kuota.
+    // Retain cancels release and prevents quota eviction.
     let dir = cache.reserve(key(2), 100, t0).unwrap();
     cache.release(key(2), t0);
     cache.retain(key(2));
     let later = t0 + secs(5000);
     assert!(cache.reserve(key(3), 1, later).is_err());
     assert!(cache.contains(key(2)) && dir.exists());
-    // Lepas lagi: tenggang dihitung dari pelepasan baru.
+    // A new release starts a fresh grace period.
     cache.release(key(2), later);
     assert!(cache.reserve(key(3), 1, later + secs(599)).is_err());
     cache.reserve(key(3), 1, later + secs(600)).unwrap();

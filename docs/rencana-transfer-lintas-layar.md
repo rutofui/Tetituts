@@ -1,113 +1,127 @@
-# Rencana transfer file lintas layar Tetituts
+<a id="rencana-transfer-file-lintas-layar-tetituts"></a>
+# Tetituts cross-screen file transfer plan
 
-**Tujuan utama** — Menyalin file langsung dari Explorer ke Finder atau sebaliknya dalam satu gerakan. File asal tetap di komputer pengirim.
+The goal is to copy files directly from Explorer to Finder or back in one gesture, leaving the originals on the sending computer.
 
-## Versi uji Windows dan macOS
+<a id="versi-uji-windows-dan-macos"></a>
+## Windows and macOS test builds
 
-1. Gunakan versi uji yang sama di kedua komputer dan hubungkan secara langsung. Di komputer pengirim, buka **Workspace → Arrange displays**, tempelkan layar tujuan pada sisi yang sesuai, lalu klik **Apply**.
-2. Di masing-masing komputer, buka **Workspace → Devices → Permissions and settings** untuk perangkat pasangannya. Izinkan pengiriman di A dan penerimaan di B. Izin Tetituts untuk kendali jarak jauh tidak diperlukan.
-3. Di **Quick file transfers**, aktifkan **Drag files across screens to …** di A dan **Let … drop files into open folders** di B. Untuk kedua arah, aktifkan keduanya di kedua komputer beserta izin kirim dan terima. Di Windows, mode ini mematikan pengiriman instan di tepi untuk arah yang sama.
-4. Di Mac, periksa **Settings → System permissions**. **Accessibility** diperlukan untuk memeriksa folder Finder dan **Input Monitoring** untuk mengikuti gerakan seret dari Finder. Jika Accessibility tidak menyediakan lokasi folder, **Automation → Tetituts → Finder** memungkinkan pembacaan lokasi berdasarkan ID jendela Finder di titik lepas. Jika ID ambigu atau lokasi berubah, kiriman dibatalkan. Buka ulang aplikasi jika macOS memintanya.
-5. Buka folder lokal di B. Gunakan mouse lokal atau pointer bersama untuk menyeret file dari A melewati batas sambil menahan tombol kiri. Lanjutkan gerakan dengan mouse yang sama meskipun kursor asli berhenti di tepi A. Ikuti penunjuk **+ Copy** di B, lalu lepas di ruang kosong dalam folder tujuan. Tekan **Esc** sebelum melepas untuk membatalkan.
-6. Di B, periksa nama folder dan pilih **Accept**. Penerimaan otomatis bersifat opsional dan juga mencakup kiriman manual langsung dari perangkat itu. Periksa pengaturan penerimaan otomatis global dan lihat progres serta konflik nama di **Sharing**.
+1. Run the same test build on both computers and connect them directly. On the sender, open **Workspace → Arrange displays**, place the destination display against the correct side and choose **Apply**.
+2. On each computer, open **Workspace → Devices → Permissions and settings** for its partner. Allow sending on A and receiving on B. This gesture does not require Tetituts remote control permission.
+3. In **Quick file transfers**, enable **Drag files across screens to …** on A and **Let … drop files into open folders** on B. For both directions, enable both options and both file permissions on each computer. On Windows this mode disables immediate edge sending in the same direction.
+4. On the Mac, check **Settings → System permissions**. **Accessibility** identifies Finder folders and **Input Monitoring** tracks drags from Finder. When Accessibility omits the location, **Automation → Tetituts → Finder** allows lookup by the Finder window ID at the drop point. An ambiguous ID or a changed location cancels the transfer. Reopen the app if macOS asks.
+5. Open a local folder on B. Using a local mouse or the shared pointer, hold the primary button and drag a file from A across the boundary. Keep moving the same mouse even when the original cursor stops at A’s edge. Follow the **+ Copy** pointer on B and release over empty space in the destination folder. Press **Esc** before release to cancel.
+6. On B, check the folder name and select **Accept**. Optional automatic acceptance also covers direct manual offers from that computer. Check the global acceptance setting. Track progress and resolve name conflicts in **Sharing**.
 
-Penunjuk khusus ini bekerja di satu layar tujuan yang berbatasan langsung. Tampilkan jendela tujuan di depan sebelum mulai menyeret. Tulisan **+ Copy** juga dapat terlihat di atas aplikasi lain. Titik lepas ditentukan oleh ujung panah. Jika jendela lain menutupi Finder atau Explorer, kiriman dibatalkan. Hindari pintasan, paket aplikasi, folder virtual, jaringan, dan panel samping. Lokasi yang tidak dikenali membatalkan kiriman tanpa memakai folder unduhan bawaan.
+The special pointer works on one directly adjacent destination display. Bring the destination window to the front before dragging. **+ Copy** can appear over other apps. The arrow tip determines the drop point. A window covering Finder or Explorer cancels the transfer. Avoid shortcuts, application bundles, virtual folders, network shares and sidebars. An unrecognized location cancels the transfer without falling back to Downloads.
 
-Jika koneksi putus saat file sedang disalin, biarkan kedua aplikasi tetap terbuka dan sambungkan kembali sebelum masa tunggu habis (bawaan 120 detik). Tetituts melanjutkan penyalinan dari data yang sudah diterima di folder pilihan. Jika file sudah tersimpan, pengirim meminta hasilnya lagi. Periksa **Sharing** sebelum mengulangi gerakan agar tidak mengirim salinan kedua. Jika koneksi putus sebelum penerima menyetujui tawaran, ulangi gerakan setelah tersambung kembali.
+If disconnected during copying, leave both apps open and reconnect within the waiting period (120 seconds by default). Tetituts resumes using data received in the selected folder. If the file has already been saved, the sender asks for the result again. Check **Sharing** before repeating the gesture to avoid a second copy. If disconnected before approval, repeat the gesture after reconnecting.
 
-### Cara kerja dan cakupan pengujian
+<a id="cara-kerja-dan-cakupan-pengujian"></a>
+### Implementation and test coverage
 
-[Adaptor Windows](../platform/windows/src/edge_drop.rs) menangkap pilihan Explorer dan mengikuti gerakan mouse. [Penghubung desktop](../desktop/src/edge_send/across.rs) meneruskan posisi relatif ke monitor tetangga. [Adaptor tujuan](../platform/windows/src/folder_drop.rs) memeriksa jendela Shell dan objek pada titik lepas. [Adaptor Mac](../platform/macos/src/edge_drop/native.rs) menerima drag file dari Finder. [Pemeriksaan Finder](../platform/macos/src/folder_drop/finder.rs) mencari folder berdasarkan titik lepas menggunakan Accessibility. Jalur folder tetap di B. [Mesin](../src/engine/folder_drag.rs) memeriksa izin, sesi, batas waktu, dan ID gerakan. Tawaran langsung dengan tujuan `Purpose::Drag` memerlukan persetujuan folder sekali pakai untuk pasangan dan sesi tersebut. Kemampuan ini memakai `FOLDER_DRAG` terpisah dari eksperimen seret native di bawah.
+The [Windows adapter](../platform/windows/src/edge_drop.rs) captures the Explorer selection and follows the mouse. The [desktop bridge](../desktop/src/edge_send/across.rs) forwards relative positions to the adjacent monitor. The [destination adapter](../platform/windows/src/folder_drop.rs) checks the Shell window and object under the drop point. The [Mac adapter](../platform/macos/src/edge_drop/native.rs) accepts file drags from Finder. The [Finder lookup](../platform/macos/src/folder_drop/finder.rs) uses Accessibility to identify the folder at the drop point. Its path stays on B. The [engine](../src/engine/folder_drag.rs) checks permissions, session, deadline and gesture ID. A direct `Purpose::Drag` offer needs one-time folder approval bound to that peer and session. This path uses `FOLDER_DRAG`, separate from the native dragging experiment below.
 
-Uji otomatis mencakup simulasi OLE, koordinat Retina, pembatalan dan dua mesin Tetituts dengan identitas OS Windows dan macOS dalam kedua arah. Pada uji fisik Windows 11 → macOS lewat Tailscale, trackpad Mac menggerakkan penunjuk bersama dari Explorer ke folder Finder yang terlihat. Berkas tiba dengan SHA-256 yang sama. Saat aplikasi lain menutupi Finder, kiriman dibatalkan. Arah sebaliknya, beberapa tab, dan variasi skala layar masih perlu diuji secara fisik. Kecepatan 100× belum diukur.
+Automated tests cover simulated OLE, Retina coordinates, cancellation and two engines identifying as Windows and macOS in both directions. In a physical Windows 11 → macOS check over Tailscale, the Mac trackpad moved the shared pointer from Explorer into a visible Finder folder. The file arrived with a matching SHA-256. Covering Finder with another app canceled the transfer. The reverse direction, multiple tabs and display scaling variations still need physical testing. The 100× target remains unmeasured.
 
-## Mode kirim saat menyentuh tepi
+<a id="mode-kirim-saat-menyentuh-tepi"></a>
+## Send at the screen edge
 
-Gunakan mode ini untuk mengirim langsung ke folder penerimaan B. Pengaturan berlaku untuk semua segmen yang berbatasan dengan PC tersebut.
+This mode sends directly to B’s incoming folder. The setting applies to every segment adjoining that PC.
 
-1. Di PC A, buka **Workspace → Arrange displays**, tempatkan layar B menempel di sisi yang sesuai, lalu klik **Apply**.
-2. Di **Workspace → Devices**, buka **Permissions and settings** untuk B. Izinkan A mengirim file. Di B, izinkan penerimaan dari A. Kedua PC harus terhubung langsung.
-3. Di A, aktifkan **Quick file transfers → Send files at the screen edge to …**. Periksa petunjuk sisi layar dan tujuan. Opsi drag di menu eksperimen tidak diperlukan.
-4. Di Explorer, seret file lokal ke garis tipis di tepi yang mengarah ke B. Permintaan dimulai begitu menyentuh garis. Lepaskan mouse di sana. Gunakan **Sharing** untuk melihat progres atau membatalkan.
-5. Di B, klik **Accept**. Jika kedua komputer milik sendiri, opsi **Automatically accept direct file transfers from …** untuk A juga mencakup kiriman manual langsung dari A. Opsi global di Settings tetap berlaku jika sudah aktif.
+1. On A, open **Workspace → Arrange displays**, place B against the correct side and choose **Apply**.
+2. In **Workspace → Devices**, open **Permissions and settings** for B. Allow A to send files. On B, allow receipt from A. Connect the PCs directly.
+3. On A, enable **Quick file transfers → Send files at the screen edge to …**. Check the indicated edge and destination. The experimental drag setting is independent.
+4. In Explorer, drag a local file to the thin line on the edge toward B. Touching the line starts the request. Release there. Use **Sharing** to check progress or cancel.
+5. On B, choose **Accept**. If you own both PCs, **Automatically accept direct file transfers from …** for A also covers manual direct transfers from A. The global Settings option still applies if enabled.
 
-### Hasil pengujian lokal
+<a id="hasil-pengujian-lokal"></a>
+### Local results
 
-- Pada Windows, pengujian COM memakai objek data asli dari Shell dan simulasi tombol tertahan. Permintaan dibuat satu kali pada saat objek memasuki area penerima. Pelepasan berikutnya tidak mengirim ulang. Permintaan yang hanya mengizinkan pemindahan ditolak.
-- Dua mesin Tetituts pada satu PC berhasil mentransfer satu folder Unicode, subfolder kosong, dan satu file lain sekaligus dengan izin satu arah khusus file. Isi file diterima utuh. Skenario lain mencakup penolakan penerima, perubahan tata letak, pencabutan izin, dan kiriman melalui perantara.
-- Pengujian terpisah pada jalur transfer biasa memverifikasi kecocokan hash file 1 GiB. Uji tersebut tidak mengukur kecepatan gerakan di tepi layar.
-- Interaksi Explorer dengan mouse fisik pada dua PC, waktu respons, dan faktor percepatan 100× belum diukur.
+- Windows COM tests used real Shell data objects and simulated a held button. Entering the drop zone produced one request. Releasing afterward produced no second request. Move-only operations were rejected.
+- Two engines on one PC transferred a Unicode folder, an empty subfolder and another file together with one-way file permissions only. Contents arrived intact. Other scenarios covered refusal, layout changes, permission revocation and relayed offers.
+- A separate ordinary transfer test verified the hash of a 1 GiB file. It did not measure the edge gesture.
+- Physical Explorer interaction on two PCs, response time and the proposed 100× speedup remain unmeasured.
 
-### Verifikasi pada dua PC
+<a id="verifikasi-pada-dua-pc"></a>
+### Verification on two PCs
 
-- Mulai dengan satu file kecil. Ulangi dengan pilihan beberapa file serta folder bernama Unicode. Periksa isi, lokasi, struktur direktori dan file asli. Uji dari jendela yang diminimalkan dan dari tray.
-- Seret sepanjang tepi sambil menahan tombol, lalu lepaskan. Pastikan hanya ada satu tawaran. Sentuh bagian kosong, pojok, dan sisi yang menuju PC dengan izin nonaktif. Tidak boleh muncul tawaran.
-- Ulangi dengan penerimaan otomatis khusus A. Coba kiriman dari perangkat ketiga melalui A. Penerimaan otomatis khusus A tidak boleh menyetujui kiriman perantara.
-- Uji saat koneksi putus, izin berubah, atau susunan layar diganti. Pastikan tawaran lama tidak berpindah ke PC lain. Ulangi dengan beberapa monitor dan DPI berbeda.
+- Start with one small file. Repeat with multiple files and a Unicode folder name. Check contents, location, directory structure and originals. Test with the window minimized and from the tray.
+- Drag along the edge with the button down, then release. Expect exactly one offer. Empty segments, corners and sides facing a PC without permission must produce none.
+- Repeat with automatic acceptance limited to A. Try an offer from a third computer relayed through A. A’s automatic approval must not cover it.
+- Disconnect, change permissions or rearrange screens. An outstanding offer must never switch to a different PC. Repeat with multiple monitors and mixed DPI.
 
-## Perilaku yang direncanakan
+<a id="perilaku-yang-direncanakan"></a>
+## Proposed behavior
 
-Di **Workspace → Arrange displays**, gunakan susunan layar yang sudah ada. Klik batas A → B sekali untuk memilih perilaku. Tampilkan nama PC, arah panah, folder penerimaan dan status izin. Pengaturan berlaku per arah. Pilihan berikut saling eksklusif pada satu batas.
+Use the existing layout in **Workspace → Arrange displays**. Select the A → B edge once to choose a behavior. Show the PC name, direction arrow, incoming folder and permission status. Configure each direction separately with one mode per edge.
 
-| Mode usulan | Saat mencapai tepi | Kapan file disimpan |
+| Proposed mode | On reaching the edge | When files are saved |
 |---|---|---|
-| **Seret lintas layar** | Ikon file ikut berpindah ke layar B selama mouse ditahan. | Setelah pengguna melepas di folder yang menerima file dan transfer terverifikasi. |
-| **Kirim saat menyentuh tepi** | Mulai satu pengiriman ke B saat file menyentuh segmen aktif, tanpa menunggu mouse dilepas. Tampilkan “Mengirim 3 file ke Laptop · Unduhan” dan tombol **Batal**. | Di folder penerimaan B setelah persetujuan dan verifikasi. |
-| **Nonaktif** | Perilaku mouse biasa tetap berlaku. | Kiriman manual tetap tersedia. |
+| **Drag across screens** | The file icon follows the held mouse onto B. | After release over a receptive folder and successful verification. |
+| **Send at the edge** | Start one send immediately on contact with the active segment. Show “Sending 3 files to Laptop · Downloads” and **Cancel**. | In B’s incoming folder after approval and verification. |
+| **Off** | Ordinary mouse behavior continues. | Manual transfers remain available. |
 
-Untuk dua PC milik sendiri, B dapat mengizinkan **Terima otomatis dari A ke folder ini** sekali saja. Tanpa izin ini, A tetap langsung mengajukan kiriman dan B mendapat pilihan Terima atau Tolak. Pertahankan preferensi lama pengguna, jelaskan cakupan izin global yang sudah ada, dan jangan mengaktifkannya otomatis. Pencabutan izin berlaku segera.
+For two personally owned PCs, B could authorize **Automatically accept from A into this folder** once. Otherwise A immediately proposes the transfer and B can accept or decline. Preserve existing preferences, explain the scope of any global grant and never enable it automatically. Apply revocations immediately.
 
-Saat mendekati batas, tampilkan nama PC tujuan sebelum pemicu aktif jika waktu memungkinkan. Pengguna yang sering menyentuh tepi tanpa sengaja dapat memilih waktu tahan 300 mdtk. Mode instan menggunakan 0 mdtk. **Jangan mengalihkan seret lintas layar yang gagal menjadi pengiriman otomatis.** Tawarkan mode tepi untuk percobaan berikutnya.
+Show the destination name before triggering when possible. Offer a 300 ms dwell for accidental edge contact and 0 ms for instant mode. **Never convert a failed cross-screen drag into an automatic send.** Offer edge sending for the next attempt.
 
-## Temuan sebelum implementasi
+<a id="temuan-sebelum-implementasi"></a>
+## Findings before implementation
 
-Keluhan awalnya file sudah muncul, tetapi tujuan atau pengiriman gagal. Penyebab pada kedua PC pengguna belum dapat dipastikan. Ada tiga titik yang dapat dibedakan.
+The original report described files appearing but targeting or sending failing. The cause on the two affected PCs was unconfirmed. Distinguish three stages.
 
-1. **Pemilihan tujuan.** Dalam simulasi Home, file muncul tanpa PC terpilih ketika penargetan eksperimental mati atau posisi lepas meleset. Di Sharing, jika A dipilih sebelum ada file dan posisi lepas ke B tidak dikenali, tombol bisa tetap bertuliskan “Send files to A”. Simulasi tidak mengirim file. Lihat [dropAt, stage dan sendFiles](../desktop/ui/panels/transfer.js).
-2. **Pengiriman.** Izin kirim dan terima, koneksi, pilihan file lokal, rute, sesi perantara dan folder dapat berubah. [Pemeriksaan penerima](../desktop/ui/lib/sharing.js), [izin file lokal](../desktop/src/app_rt.rs) dan [pemeriksaan rute](../src/engine/hooks.rs) bekerja pada tahap berbeda. Balasan berupa ID tawaran belum membuktikan file tersimpan.
-3. **Lintas layar.** [Implementasi Windows](../platform/windows/src/drag.rs) memulai seret lokal dari file yang sudah disimpan. [Router](../src/router.rs) menjaga perpindahan saat tombol ditahan. [Mesin transfer](../src/engine/sharing/xfer.rs) semula menolak `Purpose::Drag`. Mengaktifkan opsi eksperimental belum menyediakan satu gerakan lintas PC.
+1. **Target selection.** In simulated Home, files appeared without a selected PC if experimental targeting was off or the drop missed. In Sharing, selecting A before adding files and then missing B could leave “Send files to A” visible. The simulation sent no files. See [dropAt, stage and sendFiles](../desktop/ui/panels/transfer.js).
+2. **Delivery.** File permissions, connection, local selection, route, relay session and folder can change. [Recipient checks](../desktop/ui/lib/sharing.js), [local access](../desktop/src/app_rt.rs) and [route checks](../src/engine/hooks.rs) run at different stages. An offer ID alone does not establish that a file was saved.
+3. **Screen crossing.** The [Windows implementation](../platform/windows/src/drag.rs) starts a local drag from saved files. The [router](../src/router.rs) guards transitions with a held button. The [transfer engine](../src/engine/sharing/xfer.rs) originally rejected `Purpose::Drag`. The experimental switch alone could not provide a single cross-PC gesture.
 
-## Urutan pekerjaan
+<a id="urutan-pekerjaan"></a>
+## Work sequence
 
-### 1. Perbaiki tujuan dan buktikan kemampuan Explorer
+<a id="1-perbaiki-tujuan-dan-buktikan-kemampuan-explorer"></a>
+### 1. Correct targeting and verify Explorer behavior
 
-- Reproduksi dengan dua PC dan satu file lokal kecil. Catat tahap terakhir yang berhasil dari deteksi file, pemilihan PC, validasi, pembuatan tawaran, persetujuan, pengiriman, verifikasi hingga penyimpanan. Hubungkan kejadian dengan ID tindakan dan ID tawaran. Hindari nama dan jalur lengkap dalam log diagnostik.
-- Saat drop baru tidak mengenai tujuan yang sah, hapus tujuan lama dan simpan daftar file. Jika ada satu PC yang memenuhi syarat, tampilkan tombol **Kirim ke Laptop**. Jika ada beberapa, tampilkan tombol bernama untuk setiap PC beserta pembeda nama ganda. Satu klik memilih sekaligus mengonfirmasi tujuan yang terlihat. Drop biasa di dalam aplikasi tetap memerlukan tindakan kirim eksplisit.
-- Tampilkan alasan di tempat pengguna menjatuhkan file. Misalnya **Laptop belum mengizinkan penerimaan** atau **Folder Laptop berubah ke Unduhan**. Berikan tindakan spesifik untuk menyambungkan ulang, memperbaiki izin atau menyetujui tujuan baru. Pertahankan pilihan yang masih sah. Jika hak baca kedaluwarsa atau file berubah, minta pilih ulang. Saat jawaban hilang, cocokkan status tawaran sebelum mencoba lagi.
-- Uji [prototipe Explorer](../platform/windows/examples/drag_probe.rs) dengan mouse fisik. Pastikan daftar file lokal dan folder dapat dibaca ketika tombol masih ditekan. Uji juga apakah seret di A dapat diakhiri tanpa memindahkan file, memicu drop lokal kedua atau meninggalkan tombol tertahan. Jika hanya pelepasan yang andal, beri label **Lepas di tepi untuk mengirim** sampai pemicu sentuh terbukti.
+- Reproduce on two PCs with one small local file. Record the last successful stage from detection, selection, validation, offer, approval, transfer and verification through publication. Correlate events by action and offer IDs. Keep names and full paths out of diagnostic logs.
+- On an invalid new drop, clear the old destination and keep the files. For a single eligible PC, show **Send to Laptop**. For several, show one named button per PC and distinguish duplicates. One click selects and confirms the displayed destination. An ordinary in-app drop still needs an explicit send.
+- Explain the reason at the drop point, for example **Laptop has not allowed incoming files** or **Laptop’s folder changed to Downloads**. Offer reconnection, permission repair or confirmation of the new destination. Preserve valid choices. Request reselection if read access expires or files change. Reconcile offer status before retrying after a lost reply.
+- Test the [Explorer prototype](../platform/windows/examples/drag_probe.rs) with a physical mouse. Verify local file and folder lists are readable while held. End the drag on A without moving files, triggering a second local drop or leaving a button pressed. If only release is reliable, label it **Release at the edge to send** until contact triggering is proven.
 
-**Syarat selesai** — Tujuan lama tidak pernah terbawa setelah drop meleset. Kegagalan dapat ditelusuri ke satu tahap. Hasil eksperimen Explorer dicatat terpisah dari simulasi antarmuka.
+**Completion criteria.** A missed drop never retains a stale target. Failures can be traced to a stage. Report Explorer experiments separately from UI simulations.
 
-### 2. Kirim saat menyentuh tepi
+<a id="2-kirim-saat-menyentuh-tepi"></a>
+### 2. Trigger on edge contact
 
-- Gunakan segmen [DirectedEdge](../src/layout.rs) dari tata letak aktif. Cocokkan monitor asal, sisi, posisi sepanjang sisi dan ID PC tetangga. Abaikan sisi kosong, celah, layar lain pada PC yang sama dan pertemuan sudut yang ambigu. Jangan memilih berdasarkan PC terakhir atau posisi fokus.
-- Pada Windows, uji zona OLE `IDropTarget` pada segmen aktif dengan dukungan skala DPI campuran. Pastikan klik biasa, taskbar, perpindahan kursor dan seret jendela tetap normal. Terima hanya pilihan file lokal yang sah dari operasi seret dengan tombol fisik. Abaikan teks, tautan dan format yang belum didukung.
-- Saat pemicu tercapai, kunci satu ID gerakan ke satu PC, versi tata letak, koneksi langsung, izin dan identitas folder penerimaan. Validasi ulang saat mesin menerima permintaan. Jika informasi tujuan berubah, hentikan dan jelaskan. Perangkat lama yang tidak dapat memastikan tujuan tetap memakai konfirmasi manual.
-- Gunakan jalur transfer file biasa dengan sumber pilihan yang disahkan oleh kode native. Jalankan pemindaian, perhitungan hash dan jaringan di luar callback mouse. Cegah tawaran kedua akibat gerakan bolak-balik, pengulangan event atau pelepasan setelah pemicu. Setelah aktif, akhiri seret sumber dengan aman. Tombol **Batal** menghentikan pekerjaan yang belum selesai. Beri tahu jika sebagian file sudah tersimpan.
-- Perlihatkan status menyiapkan, menunggu B, mengirim dan tersimpan. Setelah selesai, beri tindakan **Buka folder** pada B. Jika koneksi putus, gunakan mekanisme lanjutkan transfer langsung yang sudah ada selama masih sah. Jangan mengirim ulang otomatis ketika hasil belum jelas.
+- Match the active [DirectedEdge](../src/layout.rs) by source monitor, side, position and adjacent PC ID. Ignore empty sides, gaps, other displays on the same PC and ambiguous corners. Never infer the target from recent selection or focus.
+- Test OLE `IDropTarget` zones on active Windows segments with mixed DPI. Preserve clicks, taskbar interaction, pointer movement and window dragging. Accept only valid local file selections from physical-button drags. Ignore text, links and unsupported formats.
+- Bind one gesture ID to one PC, layout revision, direct session, permission set and receiving folder identity. Revalidate at engine admission. Stop and explain changed destinations. Keep manual confirmation for older peers that cannot confirm the destination.
+- Use the ordinary transfer path with native authorization for source selections. Keep scanning, hashing and network work outside mouse callbacks. Prevent duplicate offers from movement, repeated events or release. End the source drag safely. **Cancel** stops unfinished work. Report any files already saved.
+- Show preparation, waiting for B, sending and saved states. Offer **Open folder** on B after completion. Use existing direct transfer resume when still valid. Never automatically resend an uncertain result.
 
-**Syarat selesai** — Pada pasangan yang sudah dikonfigurasi untuk penerimaan otomatis, satu gerakan dari Explorer memulai tepat satu transfer tanpa jendela Tetituts terbuka, tanpa klik tambahan, dan tanpa pemberian izin kendali keyboard hanya untuk mengirim file.
+**Completion criteria.** With automatic acceptance configured, one Explorer gesture starts exactly one transfer with no open Tetituts window, extra click or keyboard-control grant.
 
-### 3. Eksperimen lanjutan untuk seret native Windows
+<a id="3-eksperimen-lanjutan-untuk-seret-native-windows"></a>
+### 3. Further native Windows dragging experiments
 
-1. **Buktikan sisi penerima.** Uji Explorer sebagai target dengan `DoDragDrop`, `FileGroupDescriptorW` dan `FileContents` melalui `IStream`. Buktikan bahwa mouse tetap terasa tersambung, posisi masuk cocok dengan tepi, dan pelepasan ke dua subfolder berbeda menghasilkan file di folder yang dipilih. Uji folder bertingkat dan file besar secara terpisah. Ikuti [catatan eksperimen Windows](spike-drag-windows.md).
-2. **Hubungkan sesi.** Negosiasikan `DRAG_SOURCE` dan `DRAG_TARGET` hanya untuk arah yang didukung. Sumber memulai sesi setelah gerakan file lokal terbukti dan izin kendali serta transfer sesuai. B mengonfirmasi kesiapan sebelum kursor berpindah. Batasi pengecualian tombol tertahan pada sesi terverifikasi itu saja. Jangan membuka penerimaan `Purpose::Drag` secara umum.
-3. **Simpan sesuai pelepasan.** Sistem operasi B menentukan folder dari tindakan lokal pengguna. A tidak menentukan jalur tulis di B. Gunakan penyimpanan sementara privat dan verifikasi integritas sebelum hasil akhir terlihat. Uji apakah mekanisme file virtual Explorer memenuhi jaminan ini. Jika tidak, pertahankan mode tepi dan tunda dukungan arah tersebut. Jangan menimpa file diam-diam.
-4. **Pulihkan kendali.** Escape sebelum pelepasan, drop di area kosong, koneksi putus, pergantian tata letak atau pencabutan izin harus mengakhiri sesi pada kedua sisi. Bersihkan data sementara, lepaskan tombol dan pulihkan kursor. Sesudah pelepasan yang sah, tampilkan hasil transfer atau kegagalan sesuai jumlah yang benar-benar tersimpan.
+1. **Verify the receiver.** Try Explorer as a target using `DoDragDrop`, `FileGroupDescriptorW` and `FileContents` via `IStream`. Check continuity, entry alignment and correct publication in two different subfolders. Test nested folders and large files separately. Follow the [Windows experiment notes](spike-drag-windows.md).
+2. **Connect sessions.** Negotiate `DRAG_SOURCE` and `DRAG_TARGET` only for supported directions. Start after confirming the local drag and control and file permissions. B must signal readiness before crossing. Limit held-button exceptions to that verified session. Keep general `Purpose::Drag` admission closed.
+3. **Save at the drop location.** B’s OS determines the destination from the local action. A cannot set B’s write path. Use private staging and verify integrity before publication. Check whether Explorer virtual files satisfy those guarantees. Otherwise retain edge mode and defer that direction. Never overwrite silently.
+4. **Recover control.** Escape before release, an invalid drop, disconnection, layout change or permission revocation must end the session on both sides. Clear temporary data, release buttons and restore the cursor. After a valid drop report success or failure based on actual saved counts.
 
-**Syarat selesai** — Uji dua arah dengan mouse fisik. Jalankan sekurangnya 10 pengulangan per skenario sesuai [GF-DRAG](gerbang/GF-DRAG.md). Bukti Windows → Windows dicatat sendiri. Persyaratan rilis lintas sistem operasi tetap memerlukan arah lintas OS yang lulus.
+**Completion criteria.** Test both directions with a physical mouse, at least ten repetitions per scenario under [GF-DRAG](gerbang/GF-DRAG.md). Keep Windows → Windows evidence separate. Cross-platform release requirements still need passing cross-OS directions.
 
-## Mengukur target 100×
+<a id="mengukur-target-100"></a>
+## Measuring the 100× target
 
-Ukur waktu yang dihabiskan pengguna dan waktu sampai file tersimpan secara terpisah. Gunakan dua PC, tata letak, jaringan, kebijakan penerimaan, posisi awal kursor dan kumpulan file yang sama. Mulai dari file yang sudah dipilih di Explorer, Tetituts berjalan di latar belakang, kedua PC terhubung. Pisahkan konfigurasi awal dari transfer harian.
+Separate interaction time from time to publication. Hold PCs, layout, network, acceptance policy, cursor start and files constant. Begin with files selected in Explorer, Tetituts in the background and both PCs connected. Separate setup from routine use.
 
-- **Waktu interaksi** dihitung sejak tindakan pertama untuk mengirim sampai tindakan terakhir yang diperlukan dari pengguna. Catat pula waktu hingga mesin menerima permintaan. Bandingkan alur Send files saat ini dengan setiap mode baru, 30 kali per skenario dalam urutan bergantian. Hitung percepatan dari median waktu lama dibagi median waktu baru. Hanya nyatakan 100× jika rasionya mencapai 100 pada pekerjaan yang setara. Laporkan kegagalan terpisah dan jangan menghitung pengiriman gagal sebagai keberhasilan cepat.
-- **Sasaran penggunaan harian** adalah satu gerakan, nol klik tambahan pada pasangan yang telah menyetujui penerimaan otomatis dan nol perpindahan ke jendela Tetituts. Target p95 dari sentuhan tepi hingga indikator lokal muncul ≤ 100 ms pada mode instan. Ukur waktu hingga byte pertama dan hingga file tersimpan secara terpisah.
-- **Kecepatan data** diuji dengan satu file kecil, 1.000 file kecil dalam folder bertingkat, dan satu file 1 GiB melalui LAN kabel lalu Wi-Fi. Catat durasi pemindaian, hash, persetujuan, pengiriman dan penyimpanan, serta laju MiB/detik. Optimalkan tahap yang terbukti paling lambat. Pertahankan verifikasi dan batas [GF-PERF](gerbang/GF-PERF.md) untuk respons input saat transfer besar.
-- **Keandalan** diuji dengan sedikitnya 100 kiriman rutin per arah pada dua PC fisik. Target awal minimal 99 berhasil dari 100, dengan nol salah tujuan, nol duplikat, nol perubahan file sumber dan nol keberhasilan palsu. Satu kesalahan tujuan atau kehilangan data menghentikan peluncuran mode terkait.
+- **Interaction time** runs from the first sending action through the last required user action. Also record engine admission time. Alternate the existing Send files flow with each new mode for 30 trials per scenario. Divide the old median by the new median. Claim 100× only at a ratio of at least 100 for equivalent work. Report failures separately and exclude them from successful timings.
+- **Daily use** targets one gesture, no extra clicks on preapproved pairs and no switch to Tetituts. Target p95 ≤100 ms from edge contact to local feedback in instant mode. Measure first byte and publication separately.
+- **Throughput** covers one small file, 1,000 small files in nested folders and one 1 GiB file on wired LAN and Wi-Fi. Record scanning, hashing, approval, transfer, publication and MiB/s. Optimize the measured bottleneck. Retain verification and [GF-PERF](gerbang/GF-PERF.md) input responsiveness limits.
+- **Reliability** requires at least 100 routine sends per direction on two physical PCs. Initially aim for at least 99 successes per 100, zero misdelivery, duplicates, source changes or false successes. Halt rollout for any misdelivery or data loss.
 
-Sertakan dua PC bernama sama, tiga PC dengan tepi terbagi, skala 100–200%, perubahan monitor, mouse biasa dan pointer bersama, nama Unicode, folder kosong, nama bentrok, disk penuh, izin dicabut dan pemutusan jaringan. Bandingkan isi dan struktur hasil dengan sumber. Uji bahwa menonaktifkan fitur mengembalikan perilaku sebelumnya.
+Include two identically named PCs, three PCs sharing a divided edge, 100–200% scaling, monitor changes, ordinary and shared pointers, Unicode names, empty folders, name conflicts, full disks, revoked permissions and network loss. Compare contents and structure. Verify that disabling the feature restores previous behavior.
 
-## Bukti sebelum implementasi
+<a id="bukti-sebelum-implementasi"></a>
+## Pre-implementation evidence
 
-Pada revisi `00100cc`, 141 pengujian antarmuka Home, transfer dan model transfer lulus. Simulasi tambahan memperlihatkan kondisi tujuan kosong dan tujuan lama yang dijelaskan di atas. Pengujian tersebut memakai antarmuka simulasi. Belum ada pengukuran percepatan atau pengujian gerakan fisik lintas dua PC untuk rencana ini.
+At `00100cc`, 141 Home, transfer and transfer-model UI tests passed. Additional simulations exposed the empty and stale destinations described above. Those tests used simulated interfaces. At that point there were no speed measurements or physical two-PC gesture results for this plan.

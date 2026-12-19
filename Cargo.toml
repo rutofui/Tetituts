@@ -5,16 +5,16 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# Dependensi inti sampai G-5 (A-4, didaftar WS-00). Daftar akhir:
-#   murni (selalu):    serde, postcard, serde_json, bitflags, sha2, getrandom, rustix (unix),
-#                      windows-sys (windows: penerima transfer)
-#   fitur `net`:       mdns-sd, rcgen, ring, rustls, subtle, zeroize, mio (os-poll, net), socket2
-# Tambahan dependensi pada paket inti setelah G-0b hanya lewat prosedur perubahan kontrak.
+# Core dependencies through G-5 (A-4, recorded in WS-00).
+#   Always enabled: serde, postcard, serde_json, bitflags, sha2, getrandom, rustix (Unix),
+#                   windows-sys (Windows transfer receiver)
+#   With net: mdns-sd, rcgen, ring, rustls, subtle, zeroize, mio (os-poll, net), socket2
+# Adding core dependencies after G-0b requires the contract change process.
 
 [features]
 default = ["net"]
-# Transport TLS, discovery, pairing, sesi, engine. Tanpa fitur ini inti
-# tidak menarik ring/rustls/mio sehingga dapat dicek silang tanpa kompiler C.
+# TLS transport, discovery, pairing, sessions and engine. Without net, the core
+# omits ring, rustls and mio and can be cross-checked without a C compiler.
 net = [
     "dep:mdns-sd",
     "dep:rcgen",
@@ -26,9 +26,9 @@ net = [
     "dep:socket2",
     "windows-sys/Win32_Networking_WinSock",
 ]
-# Perangkat uji (`tetituts::testkit`): hanya untuk tes, contoh, dan build uji.
+# Test utilities for tests, examples and test builds only.
 testkit = []
-# Kait uji. Bawaan mati; build distribusi tidak pernah menyalakannya.
+# Test hooks are off by default and excluded from distribution builds.
 dev-hooks = ["testkit"]
 
 [dependencies]
@@ -52,7 +52,7 @@ socket2 = { version = "0.6", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 
 [target.'cfg(windows)'.dependencies]
-# Penerima transfer Windows: staging, pindah tanpa-menimpa, penolakan reparse point.
+# Windows receiver staging, no-replace moves and reparse point rejection.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security_Authorization",

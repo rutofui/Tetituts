@@ -12,8 +12,8 @@ path = "src/lib.rs"
 [dependencies]
 tetituts = { path = "../..", default-features = false }
 
-# Dependensi OS dideklarasikan sekarang agar manifest jarang berubah (WS-70 mengisi adaptor tanpa
-# menyentuh Cargo.toml). Hanya crate Rust murni: cek silang x86_64-pc-windows-gnu tanpa mingw.
+# Declare OS dependencies up front so WS-70 can fill in the adapter without manifest changes.
+# Pure Rust dependencies allow cross-checking x86_64-pc-windows-gnu without MinGW.
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
 windows = { version = "0.62", features = [

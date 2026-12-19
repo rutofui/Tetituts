@@ -1,25 +1,26 @@
-//! Transport multi-peer: `accept_any`, `connect_trusted`, `connect_pairing`.
+//! Multi-peer transport via `accept_any`, `connect_trusted` and `connect_pairing`.
 //!
-//! Aturan D-07 dan tempat penegakannya:
-//! 1. Hanya peer di `TrustStore` hidup yang diterima di ALPN control/data;
-//!    sertifikat tak dikenal atau store kosong -> alert `unknown_ca`. Ditegakkan
-//!    di dalam jabat tangan oleh `verify::TrustClientVerifier` (dan
-//!    `TrustedServerVerifier` di sisi pendial), lalu diperiksa ULANG pasca-jabat-tangan
-//!    di sini (`accept_any`, `connect_trusted`).
-//! 2. Resumption mati di kedua sisi (`verify::server_config`/`client_config`),
-//!    sehingga pencabutan berlaku pada koneksi berikutnya.
-//! 3. Pin DER persis terhadap store SAAT INI, dibaca per jabat tangan.
-//! 4. ALPN `pair/1` dan `pair/2` menerima sertifikat tak dikenal hanya saat `PairAcceptGate`
-//!    terbuka (dibaca per jabat tangan oleh `verify::PairClientVerifier`, dicek
-//!    ulang di sini), satu sertifikat, <= `MAX_CERTIFICATE_BYTES`. ALPN absen
-//!    ditolak eksplisit oleh `accept_any` (rustls sendiri tidak menolaknya);
-//!    ALPN tak dikenal ditolak rustls (`no_application_protocol`).
+//! D-07 enforcement points
 //!
-//! Server yang menolak menutup lewat `Io::close_gracefully` agar alert TLS
-//! tidak hilang karena RST TCP. Di TLS 1.3 klien menganggap jabat tangan selesai
-//! sebelum server memverifikasi sertifikat klien: penolakan tiba pada bacaan
-//! pertama sesudahnya (lihat `docs/kontrak/rustls-d07.md`, "Keterbatasan");
-//! `is_unknown_ca` mengenali alert itu.
+//! 1. Control and data ALPN require a peer in the live `TrustStore`. An empty
+//!    store or unknown certificate results in `unknown_ca`. Both
+//!    `verify::TrustClientVerifier` and the dialer's `TrustedServerVerifier`
+//!    check during the handshake. `accept_any` and `connect_trusted` check again
+//!    after it completes.
+//! 2. Both `verify::server_config` and `client_config` disable resumption so
+//!    revocation applies to the next connection.
+//! 3. Each handshake pins the exact DER bytes against the current store.
+//! 4. The `pair/1` and `pair/2` protocols accept one unfamiliar certificate up to
+//!    `MAX_CERTIFICATE_BYTES` only while `PairAcceptGate` is open.
+//!    `verify::PairClientVerifier` checks the gate at each handshake and this
+//!    module rechecks it. Rustls rejects unknown ALPN with
+//!    `no_application_protocol`. `accept_any` explicitly rejects missing ALPN.
+//!
+//! On rejection the server uses `Io::close_gracefully` to avoid losing the TLS
+//! alert to a TCP reset. A TLS 1.3 client considers its handshake complete before
+//! the server verifies its certificate. Rejection arrives on the next read.
+//! See the limitations in `docs/kontrak/rustls-d07.md`. The helper
+//! `is_unknown_ca` recognizes that alert.
 
 use super::verify::{
     client_config, server_config, PairAcceptGate, PairClientVerifier, PairServerVerifier,
@@ -37,16 +38,16 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Rekaman TLS alert fatal `no_application_protocol` (120) dalam teks polos.
-/// rustls tidak menolak ClientHello tanpa ekstensi ALPN dan tidak punya penulis
-/// alert tanpa jalur galat, jadi ditulis langsung (docs/kontrak/rustls-d07.md).
+/// Plaintext TLS fatal alert record for `no_application_protocol` (120). Rustls accepts a
+/// ClientHello without ALPN and offers no alert writer outside an error path. Write the record
+/// directly as documented in docs/kontrak/rustls-d07.md.
 const ALERT_NO_APPLICATION_PROTOCOL: [u8; 7] = [21, 3, 3, 0, 2, 2, 120];
 
-/// Hasil `accept_any`.
+/// Result of `accept_any`.
 pub enum Accepted {
-    /// Peer di store (kanal Control atau Data).
+    /// Trusted peer on a Control or Data channel.
     Trusted { conn: Connection, peer: DeviceId },
-    /// Pemrakarsa pairing (kanal Pair), sertifikat BELUM tepercaya.
+    /// Pairing initiator on the Pair channel. The certificate is still untrusted.
     Pairing {
         conn: Connection,
         peer_cert: CertificateDer<'static>,
@@ -72,12 +73,13 @@ fn pick(offered: &[Vec<u8>]) -> (Channel, &'static [u8]) {
             _ => {}
         }
     }
-    // Tak dikenal: konfigurasi control; rustls menolak `no_application_protocol`.
+    // Use the control configuration for unknown protocols so rustls rejects them with
+    // `no_application_protocol`.
     (Channel::Control, ALPN_CONTROL)
 }
 
-/// Terima satu koneksi masuk dan pilih kebijakan menurut ALPN. Aman dipanggil
-/// serentak dari banyak thread; tidak ada keadaan global.
+/// Accept one inbound connection and select policy by ALPN. No global state is shared, so multiple
+/// threads can call this concurrently.
 pub fn accept_any(
     stream: impl Into<Stream>,
     local: &Identity,
@@ -85,7 +87,7 @@ pub fn accept_any(
     pairing: &PairAcceptGate,
     timeout: Duration,
 ) -> Result<Accepted> {
-    // Tenggat penyiapan absolut dimulai di sini.
+    // The absolute setup deadline starts here.
     let mut io = Io::new(stream.into(), timeout)?;
     match negotiate(&mut io, local, trust, pairing) {
         Ok((tls, channel, peer)) => {
@@ -159,7 +161,7 @@ fn negotiate(
     let mut tls: rustls::Connection = connection.into();
     handshake_io(&mut tls, io)?;
 
-    // Pengaman berlapis pasca-jabat-tangan.
+    // Additional checks after the handshake.
     let channel = Channel::from_protocol(tls.alpn_protocol())?;
     if channel != expected || tls.alpn_protocol() != Some(protocol) {
         return Err(denied("negotiated ALPN differs from the selected policy"));
@@ -193,9 +195,9 @@ fn negotiate(
     Ok((tls, channel, peer))
 }
 
-/// Dial peer tepercaya di kanal `channel` (Control atau Data). Sertifikat server
-/// harus persis entri store untuk `peer` saat ini. Catatan TLS 1.3: jika server
-/// menolak sertifikat KITA, galat baru muncul pada bacaan pertama (`is_unknown_ca`).
+/// Dial a trusted peer on Control or Data. The server certificate must exactly match the current
+/// store entry for `peer`. With TLS 1.3, a server rejection of our certificate surfaces on the
+/// first read (`is_unknown_ca`).
 pub fn connect_trusted(
     stream: impl Into<Stream>,
     local: &Identity,
@@ -235,9 +237,8 @@ pub fn connect_trusted(
     Ok(Connection::from_parts(tls, io, channel))
 }
 
-/// Pemrakarsa pairing: tawarkan `pair/2` dan `pair/1` dalam satu jabat tangan
-/// sehingga server lama tetap bisa memilih `pair/1` tanpa percobaan kedua.
-/// Mengembalikan koneksi kanal `Pair` dan sertifikat lawan.
+/// Offer `pair/2` and `pair/1` in one handshake so older servers can select `pair/1` without a
+/// retry. Return the `Pair` connection and peer certificate.
 pub fn connect_pairing(
     stream: impl Into<Stream>,
     local: &Identity,
@@ -273,7 +274,7 @@ pub fn connect_pairing(
     Ok((Connection::from_parts(tls, io, Channel::Pair), cert))
 }
 
-/// Galat rustls pertama dalam rantai galat (menembus `io::Error::get_ref` dan `source`).
+/// Find the first rustls error by following `io::Error::get_ref` and `source`.
 fn find_rustls<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a rustls::Error> {
     let mut current = Some(err);
     while let Some(error) = current {
@@ -293,9 +294,9 @@ fn find_rustls<'a>(err: &'a (dyn std::error::Error + 'static)) -> Option<&'a rus
     None
 }
 
-/// True bila rantai galat memuat alert `unknown_ca` yang DITERIMA dari peer
-/// (peer menolak sertifikat kita). Di TLS 1.3 alert ini tiba pada bacaan pertama
-/// setelah jabat tangan (klien menganggap jabat tangan selesai lebih dulu).
+/// True if the chain includes an `unknown_ca` alert received from the peer rejecting our
+/// certificate. In TLS 1.3, the client finishes its handshake before the alert arrives on the
+/// first read.
 pub fn is_unknown_ca(err: &(dyn std::error::Error + 'static)) -> bool {
     matches!(
         find_rustls(err),
@@ -327,8 +328,8 @@ mod tests {
         TrustedPeer::new(id.certificate().clone(), "peer", Perms::default()).unwrap()
     }
 
-    /// Server loopback: `n` koneksi, masing-masing ditangani thread pekerja
-    /// sendiri yang memanggil `accept_any`; hasil dikirim ke saluran.
+    /// Loopback server for `n` connections. Each worker calls `accept_any` and sends its result
+    /// through a channel.
     fn serve(
         s: &Arc<Identity>,
         store: &TrustStore,
@@ -366,7 +367,7 @@ mod tests {
         }
     }
 
-    /// Galat pertama yang dilihat klien: galat connect, atau galat bacaan pertama.
+    /// First client error during connection or the first read.
     fn client_rejection(r: Result<Connection>) -> BoxErr {
         match r {
             Err(e) => e,
@@ -462,7 +463,7 @@ mod tests {
                     let e = client_rejection(r);
                     assert!(is_unknown_ca(&*e), "{channel:?}: {e}");
                 } else {
-                    // Kanal data belum terikat: alert dibaca lewat klien mentah.
+                    // Read the alert with a raw client because the data channel is still unbound.
                     let verifier =
                         Arc::new(TrustedServerVerifier::new(w.client_store.clone(), sid));
                     let cfg = client_config(
@@ -610,8 +611,8 @@ mod tests {
         Arc::new(cfg)
     }
 
-    /// Jalankan jabat tangan klien mentah lalu satu putaran I/O lagi (alert TLS 1.3
-    /// tiba sesudah jabat tangan klien selesai). Mengembalikan galat pertama.
+    /// Perform a raw client handshake and one extra I/O round to catch TLS 1.3 alerts sent after
+    /// the client finishes. Return the first error.
     fn raw_client(cfg: Arc<ClientConfig>, addr: SocketAddr) -> Option<io::Error> {
         let mut tcp = dial(addr);
         tcp.set_read_timeout(Some(T)).unwrap();
@@ -661,7 +662,7 @@ mod tests {
         let mut seen = Vec::new();
         tcp.set_read_timeout(Some(T)).unwrap();
         let _ = tcp.read_to_end(&mut seen);
-        // Tertutup sebelum ClientHello selesai: galat, bukan panic.
+        // Closing during ClientHello must return an error without panicking.
         drop(dial(addr));
         let _ = err_of(next(&rx));
     }
@@ -686,7 +687,7 @@ mod tests {
         };
         assert_eq!(server_rustls(&e), Some(&unknown_issuer()));
         assert!(next(&rx).is_err());
-        // Kanal pair tidak boleh lewat connect_trusted (galat sebelum jaringan).
+        // Reject the Pair channel in connect_trusted before any network I/O.
         let (addr, _rx) = serve(&w.s, &w.server_store, &PairAcceptGate::default(), 1);
         let r = connect_trusted(dial(addr), &w.a, &w.client_store, [0; 32], Channel::Pair, T);
         assert!(r.is_err());

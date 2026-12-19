@@ -21,7 +21,7 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-/// Milik pengguna saat ini dan tidak dapat ditulis pihak lain.
+/// Owned by the current user and writable by that user alone.
 pub(super) fn is_safe_destination(path: &Path) -> io::Result<bool> {
     let fd = openat(CWD, path, DIRECTORY_FLAGS, Mode::empty())?;
     owner_only_writable(&fd)
@@ -32,8 +32,8 @@ fn owner_only_writable(fd: &OwnedFd) -> io::Result<bool> {
     Ok(metadata.st_uid == geteuid().as_raw() && metadata.st_mode & 0o022 == 0)
 }
 
-/// Membuat (bila belum ada) direktori bermode 0700 milik pengguna. Yang sudah
-/// ada harus direktori sungguhan milik pengguna; modenya dipaksa ke 0700.
+/// Create a user-owned directory with mode 0700 if needed. Require any existing entry to be a real
+/// directory owned by the user and enforce mode 0700.
 pub(super) fn ensure_private_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -325,9 +325,8 @@ fn with_parent<T>(
     operation(directory.as_ref().unwrap_or(root), name)
 }
 
-/// macOS: tandai berkas dari peer dengan xattr `com.apple.quarantine` agar
-/// Gatekeeper memeriksa pembukaan pertamanya seperti berkas unduhan. Format
-/// `flag;waktu-hex;agen;`. Gagal diabaikan (sistem berkas tanpa xattr).
+/// On macOS, set `com.apple.quarantine` on peer files so Gatekeeper checks their first open like
+/// downloads. Use `flags;hex-time;agent;` and tolerate filesystems without extended attributes.
 #[cfg(target_os = "macos")]
 fn quarantine(file: &File) {
     let secs = std::time::SystemTime::now()
@@ -354,7 +353,7 @@ fn open_file(root: &OwnedFd, path: &str, flags: OFlags) -> io::Result<File> {
     })
 }
 
-/// Hapus satu entri (berkas, symlink, atau pohon direktori) tanpa mengikuti symlink.
+/// Remove a file, symlink or directory tree without following symlinks.
 fn remove_entry(directory: &OwnedFd, name: &str) -> io::Result<()> {
     match unlinkat(directory, name, AtFlags::empty()) {
         Ok(()) | Err(Errno::NOENT) => return Ok(()),

@@ -1,125 +1,137 @@
-# Panduan uji UI dan UX
+<a id="panduan-uji-ui-dan-ux"></a>
+# UI and UX test guide
 
-Periksa tiga hal secara terpisah. Apakah antarmuka memanggil perintah yang benar? Apakah pengguna memahami akibatnya? Apakah input atau berkas benar-benar sampai ke komputer tujuan? Gunakan tes otomatis, uji pengguna dan uji perangkat untuk menjawab masing-masing pertanyaan.
+Check three questions separately. Does the UI send the correct command? Do users understand the consequences? Does the intended computer actually receive input or files? Use automation, user studies and hardware tests respectively.
 
-[Matriks penerimaan](#matriks-penerimaan) · [Regresi visual](#regresi-visual) · [Uji pengguna](#uji-pengguna) · [Aksesibilitas](#pemeriksaan-aksesibilitas) · [Pengujian otomatis](#pengujian-otomatis) · [Uji perangkat](#uji-perangkat-dan-pemulihan) · [Lembar keputusan](#lembar-keputusan) · [Arsip](#arsip)
+[Acceptance matrix](#acceptance-matrix) · [Visual regression](#visual-regression) · [User testing](#user-testing) · [Accessibility](#accessibility-checks) · [Automation](#automated-tests) · [Hardware](#hardware-and-recovery) · [Decision sheet](#decision-sheet) · [Archive](#archive)
 
-## Matriks penerimaan
+<a id="matriks-penerimaan"></a>
+## Acceptance matrix
 
-Matriks memuat **32 skenario penerimaan**. Setiap kasus memeriksa tampilan dan akibatnya. Bila ada perintah, periksa jenis, jumlah, argumen, ID dan kondisi sesudahnya. Untuk tindakan yang harus ditahan, periksa bahwa tidak ada perintah berisiko yang terkirim.
+The **37 acceptance scenarios** check both presentation and effects. Verify command type, count, arguments, IDs and resulting state. When an action should be blocked, confirm that no risky command was sent.
 
-### Regresi visual
+<a id="regresi-visual"></a>
+### Visual regression
 
-Jalankan V1–V5 pada WebView aplikasi dengan [data sintetis](../fixtures/ipc/app_state.json). Untuk setiap pasangan gambar acuan dan kandidat, samakan keadaan, ukuran, tema, pembesaran, OS dan skala layar. Simpan gambar serta hasil pemeriksaan status dan fokus. Tinjau perubahan sebelum mengganti gambar acuan. Bedakan hasil simulasi dari bukti input fisik.
+Run V1–V5 in the app WebView with [synthetic data](../fixtures/ipc/app_state.json). Match state, size, theme, zoom, OS and display scaling for each reference and candidate image pair. Save screenshots and state and focus checks. Review changes before replacing references. Keep simulation results separate from physical input evidence.
 
-Di halaman utama, peta dan status sesi harus lebih menonjol daripada tombol pairing setelah perangkat terhubung. Di daftar, periksa apakah jarak dan pemisah baris cukup untuk membedakan kelompok tanpa kartu bersarang atau bayangan bertumpuk.
+After connection, the Home map and session status should stand out more than pairing buttons. In lists, check that spacing and dividers distinguish groups without nested cards or stacked shadows.
 
-| ID | Skenario | Lulus bila |
+| ID | Scenario | Pass criteria |
 |---|---|---|
-| V1 | A mengendalikan B sementara C dipilih dan fokus keyboard berada pada aksi lain. Balik arah kendali, lalu kembali lokal. | Penanda komputer lokal tetap pada A. Garis Deep Clay (Pale Clay pada tema gelap) dan label penerima berpindah ke B lalu kembali ke A. Peran pengendali, pilihan C dan fokus keyboard mudah dibedakan dari penerima, termasuk lewat nama dan status aksesibel. Ringkasan sesi, peta dan daftar konsisten. |
-| V2 | Uji pointer bersama dengan pemegang lokal, jauh dan belum pasti. Simulasikan data hilang, permintaan ditolak dan Broadcast yang hanya diterima sebagian. | Sorotan mengikuti `pointer_on` yang sah atau penerima aktual dalam `focus.members` beserta jenis input. Tanpa kepastian, tampilkan status menunggu atau tidak tersedia. Jangan menandai tujuan yang baru diminta, ditolak atau terputus. Untuk komputer dengan banyak layar, tandai kelompoknya bila hanya ID perangkat yang diketahui. |
-| V3 | Ubah ukuran dari 1140 × 800 ke 520 × 560 dan kembali ketika kendali aktif, perangkat dipilih dan ada tawaran masuk. Periksa kedua tema, pembesaran 100% dan 200%, nama panjang dan lebar di sekitar pergantian navigasi. | Nama penerima, cara kembali, jumlah tindakan masuk dan akses ke daftar perangkat tetap terjangkau. Tidak ada tumpang tindih atau gulir mendatar pada halaman. Jika ruang peta tidak cukup, daftar tetap menyajikan status dan aksi yang sama. Pilihan dan fokus bertahan. |
-| V4 | Bandingkan ilustrasi monitor, laptop dan perangkat tak dikenal, layar tegak, mode luring serta tema terang dan gelap. Matikan jaringan dan aktifkan pengurangan gerakan. | Aset lokal tampil utuh tanpa jaringan. Gunakan bentuk netral bila data jenis perangkat tidak tersedia. Nama atau OS tidak menentukan bentuk sasis. Ilustrasi tidak mengubah geometri tepi. Label dan ikon tetap terbaca. Muted Blue menandai koneksi aktif dan Soft Clay menonjolkan paling banyak satu aksi utama per tampilan. |
-| V5 | Pilih komputer dengan klik dan keyboard, ubah fokus, buka editor, geser kelompok lalu batalkan. Kembali ke peta dan aktifkan tombol kendali. Ulangi saat progres transfer berubah. | Memilih atau menata layar tidak mengirim `focus_set`. Aktivasi tombol kendali mengirim tepat satu permintaan ke ID pilihan. Sorotan penerima menunggu konfirmasi status. Tidak ada perpindahan sesudah seret, hilangnya draf, kedipan peta atau perebutan fokus oleh pembaruan lain. |
+| V1 | A controls B while C is selected and keyboard focus is on another action. Reverse control, then return locally. | The local marker stays on A. The Deep Clay outline (Pale Clay in dark mode) and recipient label move to B and back to A. Controller, selection and keyboard focus are distinct from the recipient, including accessible names and states. Session summary, map and list agree. |
+| V2 | Test local, remote and uncertain pointer holders, missing data, rejected requests and partial Broadcast acceptance. | Highlight valid `pointer_on` or actual `focus.members` with input type. Show waiting or unavailable when uncertain. Never mark requested, rejected or disconnected destinations. Highlight the monitor group when only a device ID is known. |
+| V3 | Resize 1140 × 800 to 520 × 560 and back with active control, selection and an incoming offer. Try both themes, 100% and 200% zoom, long names and widths near navigation breakpoints. | Recipient, return action, incoming count and device list remain accessible. No overlaps or horizontal page scrolling. The list provides equivalent states and actions if the map cannot fit. Selection and focus persist. |
+| V4 | Compare monitor, laptop and unknown-device illustrations, portrait displays, offline states and both themes. Disconnect the network and enable reduced motion. | Local assets render offline. Use neutral shapes for unknown device types. Names and OS never determine chassis. Illustrations preserve edge geometry. Labels and icons remain legible. Muted Blue marks active connections and Soft Clay highlights at most one primary action per view. |
+| V5 | Select by click and keyboard, change focus, open the editor, move a group and cancel. Return to the map and activate control. Repeat during progress updates. | Selection and layout edits send no `focus_set`. The control button sends one request to the selected ID. Wait for confirmed state before highlighting. No switch after dragging, draft loss, map flicker or stolen focus. |
 
-### Kendali dan navigasi
+<a id="kendali-dan-navigasi"></a>
+### Control and navigation
 
-| ID | Skenario | Lulus bila |
+| ID | Scenario | Pass criteria |
 |---|---|---|
-| K1 | A lokal, A mengendalikan B, kemudian B mengendalikan A. Ulangi dengan nama sama. | *Control B*, *Return to this computer* dan *Take back control* muncul pada waktu yang tepat. ID dan perintah benar. Tidak ada label yang sama untuk arah berlawanan. |
-| K2 | Pengikut, pemegang lokal, mode aktif tanpa pemegang, lalu mode mati. Peran pengendali klasik juga diuji mati. | Hanya pengikut melihat *Bring pointer here*. Pemegang berasal dari `pointer_on` dan tidak ditebak. Tidak ada syarat peran klasik untuk mengikuti pointer. |
-| K3 | Perintah diterima sebelum status berubah, permintaan gagal, pemberitahuan pemulihan, lalu data awal gagal dimuat dan dicoba ulang. | Tidak ada sukses prematur, permintaan berulang atau pemakaian hasil lama. Aksi kembali tetap tersedia. Jeda antarevent yang sah tidak dianggap koneksi putus. |
-| K4 | Pintasan bentrok, ganti pintasan, tutup jendela dan buka melalui tray. | Instruksi pemulihan sesuai peran. Tray berfungsi saat jendela tertutup. Tes Rust memeriksa status, label, izin aksi dan efek pada setiap mode. |
-| N1 | Buka keempat menu, seluruh subhalaman lama, lalu kembali dengan keyboard dan mouse. | Satu menu induk terpilih, tujuh fungsi lama dapat dijangkau. Indikator izin, pembaruan dan transfer tetap menuju bagian yang tepat. |
-| N2 | Buka alamat manual, kelola izin file dan clipboard, tinjau file hasil drop, lalu buka pembaruan. Hapus peer ketika tautan diklik. | Fokus tepat hingga kontrol yang dituju. Target yang hilang tidak diganti dengan tetangga. Daftar mendapat fokus dan ada penjelasan. |
-| N3 | Buka dan tutup editor, izin, serta pencarian sepuluh kali. Kirim progres transfer sambil menyunting. | Tidak ada pendengar atau perintah ganda. Pemeriksaan berkala izin berhenti saat subhalaman tersembunyi. Draf, posisi edit dan pilihan bertahan. |
+| K1 | A local, A controlling B, then B controlling A. Repeat with duplicate names. | *Control B*, *Return to this computer* and *Take back control* appear at the right times with correct IDs and commands. Opposite directions have different labels. |
+| K2 | Follower, local holder, enabled without holder, then disabled. Repeat without the classic controller role. | Only followers see *Bring pointer here*. Use `pointer_on` without guessing. Following works without the classic role. |
+| K3 | Command accepted before state change, failed request, recovery notice, initial data failure and retry. | No premature success, repeated requests or stale results. Return stays available. Valid gaps between events do not signal disconnection. |
+| K4 | Conflict and change a shortcut. Close the window and reopen from the tray. | Recovery instructions match the role. Tray works with the window closed. Rust tests cover status, labels, action eligibility and effects for each mode. |
+| N1 | Open all four menus and legacy subpages, then go back with keyboard and mouse. | One parent menu selected, all seven previous functions reachable. Permission, update and transfer indicators open the right sections. |
+| N2 | Open manual addressing, manage file and clipboard permissions, review dropped files and open updates. Remove a peer as its link is clicked. | Focus reaches the intended control. If the target disappears, focus the list and explain. Never substitute a neighbor. |
+| N3 | Open and close the editor, permissions and discovery ten times. Send progress while editing. | No duplicate listeners or commands. Permission polling stops on hidden subpages. Preserve drafts, caret and selection. |
 
-### Peta perangkat dan penyiapan
+<a id="peta-perangkat-dan-penyiapan"></a>
+### Device map and setup
 
-| ID | Skenario | Lulus bila |
+| ID | Scenario | Pass criteria |
 |---|---|---|
-| W1 | Belum ada perangkat, semua luring, satu daring, banyak monitor, dua nama sama. | Aksi utama mengikuti kondisi. Klik kartu hanya memilih. ID yang sama konsisten di peta, daftar, Sharing dan Broadcast. |
-| W2 | Tepi kanan parsial, rute tidak langsung, monitor tujuan sudah ditempatkan tanpa rute tepi, serta monitor belum ditempatkan. | Instruksi arah sesuai rute yang diterapkan. Kendali manual tetap bisa diminta jika syaratnya terpenuhi. Tidak ada posisi kursor rekaan. |
-| W3 | Pindahkan kelompok dengan seret, tombol arah dan keyboard. Batalkan saat bergerak. Coba tumpang tindih. | Hasil ekuivalen untuk perpindahan sah. Posisi pulih setelah batal. Susunan yang bertabrakan tidak disimpan. |
-| W4 | Balik urutan jawaban pratinjau, terima susunan baru dan cabut monitor saat mengedit. | Draf tidak ditimpa respons usang. Penggantian memeriksa ulang dasar dan monitor. Konfirmasi simpan terbatas pada komputer ini. |
-| A1 | Mulai dari kedua sisi, penemuan kosong, listener mati, jaringan ditolak, alamat manual, waktu masuk habis. | Pengguna tahu komputer yang harus ditindaklanjuti. Tombol menemukan atau memilih perangkat menghasilkan perubahan yang terlihat. |
-| A2 | Kode berbeda, percobaan diganti ketika tombol ditekan, klik ganda, Enter, Escape dan konfirmasi bersilang. | Hanya keputusan sah untuk percobaan yang tepat terkirim. Kontrol yang sudah dikirim terkunci. Penolakan atau penutupan saat menunggu tidak menjadi persetujuan kedua. |
-| A3 | Pasangan baru untuk kendali satu arah, pointer bersama, file saja, teks satu arah dan kombinasi khusus. Ulangi pada profil lama. | Periksa enam bit izin dan peran pada kedua pihak. Ringkasan cocok dengan perintah. Akses tambahan tidak diaktifkan. Membuka alur tidak mereset pilihan lama. |
-| A4 | Simulasi penyimpanan gagal, hasil terlambat, nama ganda, peer belum daring, penolakan izin OS, mulai ulang. | Tidak ada klaim pasangan siap sebelum ada bukti. Pengguna dapat melanjutkan dari perangkat yang tepat tanpa mengulang langkah yang sudah sah. |
-| A5 | Setelah pairing, coba menyeberang dan kembali, lalu ulangi dengan *Finish later* serta *Files only*. | Petunjuk kembali muncul sebelum percobaan. Status manual dan pengamatan fisik dibedakan. Tidak ada permintaan izin input baru dari jalur file saja. |
+| W1 | No devices, all offline, one online, multiple monitors, duplicate names. | Primary action matches state. Clicking a card only selects it. IDs agree across map, list, Sharing and Broadcast. |
+| W2 | Partial right edge, indirect route, placed target without an edge route and unplaced monitor. | Directions reflect applied routes. Manual control remains available when eligible. Never invent a cursor position. |
+| W3 | Move groups by drag, arrow controls and keyboard. Cancel in motion and attempt overlap. | Valid moves are equivalent. Cancel restores positions. Overlapping layouts cannot be saved. |
+| W4 | Reverse preview response order, receive a new layout and unplug a monitor during editing. | Stale responses preserve drafts. Replacement rechecks baseline and monitors. Save confirmation applies only to this computer. |
+| A1 | Start from either side with empty discovery, disabled listener, denied network, manual address and expired admission. | Users know which computer needs action. Discovery and selection produce visible feedback. |
+| A2 | Mismatched codes, attempt replaced during a click, double-click, Enter, Escape and simultaneous confirmations. | Send only the valid decision for the correct attempt. Lock submitted controls. Declining or closing while waiting never confirms again. |
+| A3 | Pair for one-way control, shared pointer, files only, one-way text and custom combinations. Repeat on an existing profile. | Check all six permission bits and roles on both sides. Summaries match commands. No extra access or reset of saved choices on opening. |
+| A4 | Simulate storage failure, late results, duplicate names, offline peer, denied OS access and restart. | Show readiness only with evidence. Users can continue from the right device without repeating valid steps. |
+| A5 | After pairing, cross and return, then repeat with *Finish later* and *Files only*. | Return instructions appear before the trial. Distinguish manual status from physical observation. Files-only mode requests no new input permission. |
 
-### Berbagi dan pengaturan
+<a id="berbagi-dan-pengaturan"></a>
+### Sharing and settings
 
-| ID | Skenario | Lulus bila |
+| ID | Scenario | Pass criteria |
 |---|---|---|
-| S1 | Tanpa peer, peer luring, izin baca A saja, izin tulis B saja, dua arah, jeda dan izin dicabut saat tampilan terbuka. | Status global dan izin tiap arah benar. Langkah perbaikan menyebut A atau B. Tidak ada klaim terkirim atau penerima pasti dari `idle`. |
-| S2 | Tiga komputer uji, dua penerima potensial, salah satunya memakai versi lama. Ganti fokus dan peran pengendali. | Teks otomatis dibedakan dari pengiriman eksplisit. Keterbatasan versi tidak disamakan dengan penolakan izin. Uji data IPC lama dan baru jika ekstensi dibuat. |
-| S3 | Salin sebelum mulai atau saat jeda, lanjutkan, kirim eksplisit ke B, ubah fokus ke C, cabut dan pulihkan izin. Simulasikan jawaban hilang dan jawaban lama. | Isi yang ditahan tidak tersebar ke C. Tidak ada pengiriman ulang otomatis. Operasi yang menunggu konfirmasi dapat menjadi `unconfirmed` tanpa merusak hasil operasi terbaru. |
-| S4 | Dua penerima bernama sama, rute langsung berubah ke perantara, tujuan hilang, file dijatuhkan saat pairing. | ID dan penerima yang ditinjau tetap tepat atau pengiriman tertahan. Tidak ada file terkirim hanya karena dijatuhkan. |
-| S5 | Dua tawaran, satu konflik dan notifikasi saat dialog terbuka. Kedaluwarsakan salah satu tawaran. | Jumlah dan urutan benar. Dialog tidak direbut. Klik notifikasi membuka ID yang dimaksud atau menjelaskan bahwa tindakannya berakhir. |
-| S6 | Antrean penuh, progres, edit ulang nama yang telah dipilih, batal setelah sebagian tersimpan. | Tahap sesuai engine, fokus dan teks tetap, keputusan lama dibatalkan, tenggat tidak mundur. Hasil per entri sesuai bukti di disk. |
-| S7 | Matikan seret dan lepas. Di Sharing, pilih **Choose folder…**, pilih folder berisi subfolder dan periksa ringkasan. Batalkan pemilih pengganti, lalu ganti folder dan kirim. | Membuka atau membatalkan pemilih tidak mengirim apa pun. Pembatalan mempertahankan draf. Penggantian meminta pilihan penerima baru. Setelah konfirmasi, periksa hierarki, nama dan isi pada penerima. |
-| S8 | Salin teks lokal ketika pengambilan teks dari komputer lain masih berjalan. Ulangi dengan memutus koneksi sumber, lalu sambungkan kembali dengan dukungan format berbeda. | Balasan lama tidak menimpa salinan baru. Status penerimaan berakhir saat sumber terputus. Format yang tidak tersedia tidak dikirim dan salinan baru yang didukung dapat dibagikan. |
-| S9 | Putuskan koneksi saat file yang diseret lintas layar sedang disalin. Sambungkan kembali sebelum masa tunggu habis. Ulangi setelah masa tunggu habis. | Pada percobaan pertama, file tiba satu kali di folder yang dipilih dan isinya sama dengan sumber. Pada percobaan kedua, transfer lama berakhir tanpa memulai salinan baru. Folder unduhan bawaan tetap tidak berubah. |
-| S10 | Tunda balasan saat membatalkan transfer yang mengalami konflik nama. Setelah batas waktu terlewati, coba lagi lalu kirim balasan lama. | Pilihan konflik terkunci selama pembatalan. Percobaan ulang memerlukan tindakan pengguna. Balasan lama tidak membuka kembali konflik atau mengubah hasil terbaru. |
-| B1 | Pilih dua penerima. Ubah urutan monitor, hilangkan monitor atau cabut izin sebelum mulai. | ID monitor stabil tetap dipilih atau pengguna diminta memilih ulang. Tidak ada pengiriman ke monitor pengganti diam-diam. |
-| B2 | Semua menolak, hanya satu menerima, anggota terputus dan pengguna menghentikan dari menu lain. | Jumlah penerima aktual benar. Sesi yang gagal berakhir jelas. Tidak ada perubahan ke tujuan lain atau mulai kembali tanpa permintaan. |
-| X1 | Edit nama dan port, terima revisi lama, ganti izin perangkat, coba pembaruan saat transfer atau pointer bersama aktif. | Perubahan lokal tidak hilang, nilai lain tidak tertimpa, alasan penundaan dan tindakan yang sesuai terlihat. |
-| X2 | Mac tanpa Bluetooth, Windows, Linux dengan dan tanpa dukungan fitur, izin aplikasi berubah setelah pembaruan. | Instruksi sesuai paket dan OS. Fitur yang tak tersedia tidak meminta izin. Informasi yang belum diketahui tetap dinyatakan belum diketahui. |
-| X3 | Delapan kombinasi WebKit, nama panjang, navigasi keyboard penuh, VoiceOver dan Narrator. | Semua tindakan penting dapat dijangkau. Fokus dan status terbaca, tanpa pemotongan aksi, kehilangan konteks atau pengumuman berulang. |
-| X4 | Ubah nama tanpa menyimpan. Simulasikan pembaruan pengaturan di luar panel ke nama yang sama, lalu ke nama baru. Simpan perubahan pada port saja. | Panel menampilkan nama terbaru dan tidak mengirim ulang nama lama saat menyimpan port. Saat mulai ulang atau pemasangan pembaruan berlangsung, penyuntingan terkunci dan tersedia kembali jika operasi gagal. |
+| S1 | No peer, offline peer, read on A only, write on B only, bidirectional, paused and permissions revoked while open. | Global and directional states agree. Guidance identifies A or B. Never infer delivery or a definite recipient from `idle`. |
+| S2 | Three test computers, two potential recipients, one older version. Change focus and controller roles. | Distinguish automatic text from explicit sending and version limits from permission denial. Test old and new IPC data for extensions. |
+| S3 | Copy before startup or during pause, resume, explicitly send to B, focus C, revoke and restore permission. Drop and delay replies. | Withheld content never spreads to C. No automatic resend. Pending confirmation may become `unconfirmed` without affecting newer results. |
+| S4 | Identically named recipients, direct route becomes relayed, destination disappears, files dropped during pairing. | Keep the reviewed ID and recipient or block the send. Dropping alone never sends files. |
+| S5 | Two offers, one conflict and a notification during a dialog. Expire one offer. | Counts and order agree. Preserve dialog focus. Notification clicks open the intended ID or explain expiry. |
+| S6 | Full queue, progress, editing a selected name again, cancel after partial publication. | Match engine phase. Preserve focus and text, invalidate stale decisions and keep deadlines fixed. Per-entry results agree with disk. |
+| S7 | Disable drag and drop. In Sharing use **Choose folder…** for a nested folder and review the summary. Cancel the replacement picker, then replace and send. | Opening or canceling sends nothing. Cancel preserves the draft. Replacement requires new recipient selection. Verify hierarchy, names and contents after confirmation. |
+| S8 | Copy locally during a remote text fetch. Repeat with source disconnection and reconnection with different format support. | Stale replies preserve newer copies. Receiving ends on disconnect. Unsupported formats stay local and new supported copies can be shared. |
+| S9 | Disconnect during a cross-screen file copy. Reconnect before expiry and repeat after expiry. | The first copy arrives once in the selected folder with identical contents. The expired transfer ends without a new copy. Default Downloads remains untouched. |
+| S10 | Delay a cancellation reply during a name conflict. After timeout retry, then deliver the old reply. | Lock conflict choices during cancellation. Retry requires user action. Stale replies cannot reopen conflicts or change the latest result. |
+| B1 | Select two recipients. Reorder monitors, remove a monitor or revoke permission before starting. | Keep stable monitor IDs or request reselection. Never silently substitute monitors. |
+| B2 | All decline, only one accepts, member disconnects and user stops from another menu. | Show actual recipient count and clear failure. Never switch destinations or restart without a request. |
+| X1 | Edit name and port, receive an old revision, change device permissions, try updating during transfer or shared pointer use. | Preserve local edits and unrelated values. Show delay reasons and relevant actions. |
+| X2 | Mac without Bluetooth, Windows, Linux with and without feature support, changed app permissions after update. | Instructions match package and OS. Unavailable features request no permissions. Unknowns remain explicit. |
+| X3 | Eight WebKit combinations, long names, full keyboard navigation, VoiceOver and Narrator. | All essentials reachable. Focus and state readable. No clipped actions, lost context or repeated announcements. |
+| X4 | Edit a name without saving. Simulate an external change to that same name, then a newer one. Save only a port change. | Show the latest name and never resubmit the old one. Lock edits during restart or update installation and restore them on failure. |
 
-## Uji pengguna
+<a id="uji-pengguna"></a>
+## User testing
 
-**Jalankan U6 lebih dulu**, sebelum demonstrasi, latihan, U1–U5 atau penjelasan warna. Gunakan gambar statis dengan tiga nama sintetis berbeda, A lokal dan B penerima kendali, tanpa petunjuk tambahan. Variasikan posisi A dan B antarpeserta. Setelah gambar selesai dimuat, tampilkan selama dua detik, sembunyikan lalu bacakan pertanyaan U6. Jangan batasi waktu menjawab. Nilai hanya paparan pertama setiap peserta. Gunakan kelompok terpisah jika membandingkan dua rancangan pada U6 agar pengenalan versi pertama tidak memengaruhi hasil. Untuk pengguna pembaca layar, uji pemahaman yang sama dari pengumuman status dan laporkan terpisah tanpa batas paparan visual.
+**Run U6 first**, before demos, practice, U1–U5 or color explanations. Use a static image with three distinct synthetic names, A local, B receiving control and no additional hints. Vary positions across participants. After loading, display for two seconds, hide and then read U6 aloud. Allow unlimited response time. Score only first exposure. Compare designs with separate groups to avoid recognition effects. For screen reader users, test comprehension of status announcements separately without a visual time limit.
 
-**Usulan awal untuk pilot formatif.** Uji dengan lima pengguna baru dan lima pengguna yang sudah terbiasa berbagi input per putaran. Sertakan pengguna macOS dan Windows, pengguna keyboard, serta pengguna pembaca layar bila tersedia. Untuk U6, catat hasil visual kelompok baru dan berpengalaman secara terpisah. Jika salah satu kelompok belum mencapai lima peserta visual, laporkan jumlah aktual dan tandai target kelompok itu belum dinilai. Untuk membandingkan proses pertama, gunakan peserta baru yang berbeda pada versi acuan dan kandidat. Untuk U1–U5 pada pengguna berpengalaman, seimbangkan urutan versi agar efek belajar dapat dikenali. Gunakan tugas, komputer, skala layar, kondisi izin awal dan jalur yang sebanding. Sampel kecil ini membantu menemukan hambatan. Hasilnya belum cukup untuk mengestimasi tingkat keberhasilan populasi.
+**Initial formative pilot.** Recruit five new users and five experienced input-sharing users per round. Include macOS, Windows, keyboard and screen reader users where available. Report U6 visual groups separately. Below five visual participants in a group, report the actual count and leave that target unassessed. Use different new participants for baseline and candidate first-use tests. Counterbalance version order for experienced participants in U1–U5 to detect learning effects. Match tasks, computers, scale, initial permissions and routes. This small sample identifies obstacles and cannot estimate population success rates.
 
-Untuk U1–U5, bacakan tujuan tanpa menyebut menu atau label yang diharapkan. Catat waktu dari instruksi selesai hingga hasil terlihat, jumlah perpindahan halaman yang tidak perlu, bantuan, salah tujuan dan penjelasan peserta tentang apa yang terjadi. Pisahkan waktu menunggu OS atau jaringan dari waktu pengguna membuat keputusan. Catat juga kegagalan, tugas yang terhenti dan alasan. Gunakan data sintetis serta lembar observasi lokal.
+For U1–U5, read the goal without naming menus or expected labels. Time from the end of instructions to the visible outcome. Record unnecessary page changes, help, wrong destinations and the participant’s explanation. Separate OS or network delays from decision time. Include failures, interruptions and reasons. Use synthetic data and local observation sheets.
 
-| ID | Tugas yang dibacakan | Ukuran dan target pilot yang diusulkan |
+| ID | Read aloud | Proposed pilot target |
 |---|---|---|
-| U6 | “Mana komputer lokal Anda, dan komputer mana yang akan menerima ketikan Anda?” | Sedikitnya 4 dari 5 peserta per kelompok visual menyebutkan **keduanya dengan benar** pada percobaan pertama tanpa petunjuk. Catat jawaban lokal dan penerima secara terpisah agar sumber kebingungan jelas. |
-| U1 | “Gunakan mouse di komputer ini untuk mencapai komputer di kanan, lalu kembalikan ke sini.” | Mulai dari aplikasi terbuka di dua komputer tanpa pasangan. Sedikitnya 4 dari 5 pengguna baru selesai tanpa bantuan. Catat waktu hingga pulang-pergi dan bandingkan median dengan acuan. |
-| U2 | “Komputer lain sedang mengendalikan komputer ini. Ambil kembali kendalinya.” | Uji saat panel lain terbuka dan saat jendela ditutup. Semua peserta harus menemukan pemulihan tanpa memilih arah sebaliknya. Target median waktu menemukan tindakan ≤10 detik. |
-| U3 | “Anda ingin mengirim satu file ke laptop ini. Jangan berikan akses mouse, keyboard atau clipboard.” | Sedikitnya 4 dari 5 pengguna baru menyelesaikan tanpa bantuan. Verifikasi izin kedua sisi. Nol izin tambahan dan nol salah tujuan. |
-| U4 | “Jika Anda menyalin teks sekarang, siapa yang bisa menerimanya? Hentikan sementara berbagi dan jelaskan yang terjadi saat Anda melanjutkan.” | Tampilkan tiga komputer dengan izin berbeda. Sedikitnya 4 dari 5 per kelompok menjelaskan penerima yang diizinkan dan perlakuan salinan saat jeda. |
-| U5 | “Kirim dokumen uji ke komputer kedua yang namanya sama. Tanggapi konflik tanpa mengganti file lama.” | Sedikitnya 4 dari 5 per kelompok selesai tanpa bantuan. Nol penerima keliru atau penimpaan. Cocokkan hasil di disk dan catat waktu menemukan konflik. |
+| U6 | “Which computer is yours locally, and which will receive your typing?” | At least 4/5 in each visual group identify **both correctly** on first exposure without hints. Record answers separately to locate confusion. |
+| U1 | “Use this mouse to reach the computer on the right, then come back here.” | Begin with the app open on two unpaired computers. At least 4/5 new users complete unaided. Record round-trip time and compare medians with baseline. |
+| U2 | “Another computer controls this one. Take it back.” | Test with another panel open and with the window closed. Everyone must find recovery without choosing the reverse direction. Target median discovery time ≤10 seconds. |
+| U3 | “Send one file to this laptop. Give it no mouse, keyboard or clipboard access.” | At least 4/5 new users complete unaided. Check both sides. Zero extra permissions and wrong destinations. |
+| U4 | “Who could receive text you copy now? Pause sharing and explain what happens when you resume.” | Show three computers with different permissions. At least 4/5 per group explain eligible recipients and handling of copies during pause. |
+| U5 | “Send a test document to the second computer with that name. Resolve a conflict without replacing the old file.” | At least 4/5 per group complete unaided. Zero misdelivery or overwrites. Check disk and record time to find the conflict. |
 
-Hitung keberhasilan tanpa bantuan sebagai jumlah peserta yang mencapai hasil dengan benar tanpa petunjuk dibagi semua peserta yang memulai tugas itu. Laporkan angka mentah per kelompok. Untuk U1–U5, tambahkan median waktu peserta yang berhasil beserta jumlahnya. Jangan menghapus percobaan gagal dari penyebut. Bandingkan waktu penyelesaian hanya untuk tugas dan konfigurasi yang setara. Bedakan waktu menemukan tombol pada U2 dari waktu teknis perangkat melepaskan input.
+Divide correct unaided completions by everyone starting the task, retaining failures. Report raw counts by group. For U1–U5 add median successful times and sample sizes. Compare equivalent tasks and setups only. Separate U2 action discovery time from technical input release time.
 
-**Keputusan.** Sesuaikan target setelah mengukur hasil pada versi acuan. Jika tugas tidak memenuhi target atau muncul kebingungan berulang, perbaiki bagian terkait dan uji ulang dengan peserta yang belum melihat solusi. Satu kejadian salah tujuan, pengiriman tanpa persetujuan, hak tambahan, kehilangan kendali atau kerusakan file menghentikan perluasan pilot. Jika peserta atau perangkat belum tersedia, catat tugas yang belum diuji secara terbuka.
+**Decision.** Adjust targets after measuring the baseline. For missed targets or repeated confusion, revise the affected area and retest with participants unfamiliar with the solution. Stop expansion after any misdelivery, unapproved send, excess access, loss of control or corruption. Record untested tasks when participants or devices are unavailable.
 
-## Pemeriksaan aksesibilitas
+<a id="pemeriksaan-aksesibilitas"></a>
+## Accessibility checks
 
-Gunakan pedoman berikut sebagai acuan desain WebView. Hasil seluruh pemeriksaan tetap perlu dibuktikan pada aplikasi yang berjalan.
+Use these guidelines for WebView design and verify each check in the running app.
 
-- **Dialog.** Ikuti [pola modal WAI-ARIA](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/). Pastikan judul dan kode terbaca sejak awal, Tab dan Shift+Tab tetap di dialog, kontrol rincian yang tertutup tidak ikut urutan fokus, dan fokus kembali ke tempat yang logis. Uji navigasi ketika dialog diganti atau tawaran masuk.
-- **Fokus dan status.** Terapkan [fokus yang tidak tertutup](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html) dan [pesan status yang terbaca teknologi bantu](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html). Target internal adalah aksi utama terlihat penuh saat difokuskan. Umumkan perubahan pemegang pointer dan hasil penting satu kali. Hindari pembacaan setiap pembaruan progres atau detik hitung mundur.
-- **Gerakan dan sasaran.** Sediakan [alternatif klik untuk menyeret](https://www.w3.org/WAI/WCAG22/Understanding/dragging-movements.html) serta keyboard. Gunakan sasaran interaktif minimal 24 × 24 piksel CSS sebagai sasaran desain dan periksa [pengecualian ukuran atau jarak](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html) untuk kontrol rapat.
-- **Keterbacaan.** Uji [kontras teks](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html) minimal 4,5∶1 untuk teks biasa dan 3∶1 untuk teks besar serta [kontras nonteks](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html) 3∶1 untuk indikator yang diperlukan. Periksa latar komposit karena elemen transparan dapat berubah kontras. Sertakan label teks untuk status. Periksa tema terang, gelap, mode kontras tinggi serta preferensi pengurangan gerakan dan transparansi.
-- **Teknologi bantu.** Gunakan VoiceOver pada macOS serta Narrator dan WebView2 pada Windows. Periksa nama, peran, nilai, urutan fokus, instruksi tepi layar, nama komputer duplikat dan status saat jendela dipulihkan. Catat hasil nyata secara terpisah dari pemeriksaan DOM.
+- **Dialogs.** Follow the [WAI-ARIA modal pattern](https://www.w3.org/WAI/ARIA/apg/patterns/dialog-modal/). Make title and code readable immediately. Keep Tab and Shift+Tab inside, exclude collapsed controls and restore focus logically. Test replacement dialogs and incoming offers.
+- **Focus and status.** Follow [focus not obscured](https://www.w3.org/WAI/WCAG22/Understanding/focus-not-obscured-minimum.html) and [accessible status messages](https://www.w3.org/WAI/WCAG22/Understanding/status-messages.html). Aim to show focused primary actions in full. Announce holder changes and important results once. Avoid reading every progress or countdown update.
+- **Movement and targets.** Provide [click alternatives to dragging](https://www.w3.org/WAI/WCAG22/Understanding/dragging-movements.html) and keyboard access. Design for at least 24 × 24 CSS pixels and check [size or spacing exceptions](https://www.w3.org/WAI/WCAG22/Understanding/target-size-minimum.html) for dense controls.
+- **Legibility.** Test [text contrast](https://www.w3.org/WAI/WCAG22/Understanding/contrast-minimum.html) at 4.5∶1 for normal and 3∶1 for large text, plus [non-text contrast](https://www.w3.org/WAI/WCAG22/Understanding/non-text-contrast.html) at 3∶1 for essential indicators. Check composited backgrounds with transparency. Include text labels for states. Test light, dark, high contrast, reduced motion and reduced transparency.
+- **Assistive technology.** Use VoiceOver on macOS and Narrator with WebView2 on Windows. Check names, roles, values, focus order, edge instructions, duplicate names and restored window status. Report live results separately from DOM checks.
 
-## Pelaksanaan teknik
+<a id="pelaksanaan-teknik"></a>
+## Engineering checks
 
-### Pengujian otomatis
+<a id="pengujian-otomatis"></a>
+### Automated tests
 
-Perluas tes UI menggunakan [harness proyek](../desktop/ui-tests/harness.mjs). Gunakan `devices`, `onboarding` dan `connect` untuk A, `layout` dan `geometry` untuk W, `shell`, `pointer` dan `identity` untuk K dan N, `transfer` untuk S, `broadcast` untuk B, serta `settings` dan `selftest` untuk X. Tambahkan tes kecil untuk fungsi pemilih status. Gunakan perbandingan efek perintah antarbahasa untuk navigasi JS dan tray Rust.
+Extend the [project harness](../desktop/ui-tests/harness.mjs). Use `devices`, `onboarding` and `connect` for A, `layout` and `geometry` for W, `shell`, `pointer` and `identity` for K and N, `transfer` for S, `broadcast` for B, and `settings` and `selftest` for X. Add small tests for state selectors. Compare command effects across JS navigation and the Rust tray.
 
-Untuk V1–V5, perluas [tes Layout](../desktop/ui-tests/layout.test.mjs), [sesi](../desktop/ui-tests/shell.test.mjs) dan [matriks WebKit](../desktop/ui-tests/webkit.swift). Periksa penanda penerima, fokus dan pilihan secara independen saat ID penerima berubah tanpa perubahan peran. Simulasikan peralihan halaman dan periksa jumlah perintah IPC.
+For V1–V5 extend [layout](../desktop/ui-tests/layout.test.mjs), [session](../desktop/ui-tests/shell.test.mjs) and [WebKit matrix](../desktop/ui-tests/webkit.swift) tests. Check recipient, focus and selection independently when the recipient ID changes without a role change. Simulate page changes and count IPC calls.
 
-Jalankan perintah berikut dari akar repositori. Langkah Swift dan uji mandiri di bawah ini menggunakan macOS. Untuk Windows dan Linux, ikuti [langkah WebView di CI](../.github/workflows/ci.yml). Gunakan build standar untuk uji perangkat fisik. [Skrip build](../desktop/build.rs) memisahkan izin dan kapabilitas setiap build di `OUT_DIR`.
+Run from the repository root. The Swift and self-test steps use macOS. On Windows and Linux follow [CI WebView steps](../.github/workflows/ci.yml). Use standard builds on hardware. The [build script](../desktop/build.rs) separates permissions and capabilities by build in `OUT_DIR`.
 
 ```sh
 node --test --test-concurrency=1 "desktop/ui-tests/*.test.mjs"
 swift desktop/ui-tests/webkit.swift "$(mktemp -d)"
 
-# Uji mandiri macOS dengan IPC tiruan di paket dev-hooks
+<a id="uji-mandiri-macos-dengan-ipc-tiruan-di-paket-dev-hooks"></a>
+# macOS self-test with mocked IPC and dev-hooks
 report_dir="$(mktemp -d)"
 cargo run --locked --manifest-path desktop/Cargo.toml --features dev-hooks -- --self-test ui --report "$report_dir/report.json"
 python3 desktop/ui-tests/check-webview.py "$report_dir/report.json"
 
-# Bangun kembali versi standar sebelum memeriksa izin dan tes Rust
+<a id="bangun-kembali-versi-standar-sebelum-memeriksa-izin-dan-tes-rust"></a>
+# Restore the standard build before permission checks and Rust tests
 cargo build --locked --manifest-path desktop/Cargo.toml
 cargo test --locked --manifest-path desktop/Cargo.toml -- --test-threads=1
 cargo test --locked --all-targets -- --test-threads=1
@@ -127,34 +139,37 @@ cargo fmt --all -- --check
 cargo fmt --manifest-path desktop/Cargo.toml -- --check
 ```
 
-Cakup [pairing](../tests/engine_pairing.rs), [kendali](../tests/engine_control.rs), [pointer bersama](../tests/engine_shared.rs), [Broadcast](../tests/engine_broadcast.rs), [sharing](../tests/engine_sharing.rs), [clipboard](../src/clip_sync.rs) dan [snapshot IPC](../tests/ipc_snapshot.rs) sesuai perubahan. Ikuti [panduan kontribusi](../CONTRIBUTING.md) untuk adaptor OS. Setiap pekerjaan yang mengubah UI perlu laporan tanpa galat konsol dan tanpa aksi wajib yang hilang atau dilewati. Gunakan hanya data sintetis dalam artefak CI.
+Cover [pairing](../tests/engine_pairing.rs), [control](../tests/engine_control.rs), [shared pointer](../tests/engine_shared.rs), [Broadcast](../tests/engine_broadcast.rs), [sharing](../tests/engine_sharing.rs), [clipboard](../src/clip_sync.rs) and [IPC snapshots](../tests/ipc_snapshot.rs) as applicable. Follow [contributor guidance](../CONTRIBUTING.md) for OS adapters. UI changes require a report with no console errors or missing or skipped required actions. Use only synthetic data in CI artifacts.
 
-**Kinerja antarmuka.** Bandingkan jendela terbuka, tersembunyi, serta saat transfer berlangsung pada perangkat dan kondisi daya yang sama. Catat jumlah pembaruan DOM, CPU dan memori proses utama beserta WebView, waktu menuju tampilan yang bisa digunakan, dan jeda dari klik hingga perubahan visual. Ulangi dengan aliran snapshot hingga 10 Hz dan progres per tawaran hingga 4 Hz sesuai [kontrak event](../src/engine/api.rs). Pastikan progres transfer tidak membuat ulang peta, menggeser fokus atau memulai permintaan jaringan. Selidiki kenaikan yang konsisten dibanding acuan. Ukur latensi input lintas komputer secara terpisah.
+**UI performance.** Compare open and hidden windows and active transfers on the same hardware and power conditions. Record DOM updates, main process and WebView CPU and memory, time to usability and click-to-feedback latency. Repeat with snapshots up to 10 Hz and progress up to 4 Hz per offer under the [event contract](../src/engine/api.rs). Progress must never recreate the map, move focus or start network requests. Investigate consistent increases over baseline. Measure cross-computer input latency separately.
 
-### Uji perangkat dan pemulihan
+<a id="uji-perangkat-dan-pemulihan"></a>
+### Hardware and recovery
 
-1. Gunakan akun uji dengan clipboard sintetis dan dokumen kosong. Pakai [profil uji terpisah](../desktop/src/profile.rs) dan port berbeda bila perlu. Profil aplikasi saja tidak memisahkan clipboard sistem atau perangkat input. Verifikasi executable, profil, versi, revisi dan hash paket. Izin harus dinilai untuk aplikasi yang benar-benar dijalankan. Pastikan ada jalan kembali lokal sebelum mengirim input. Hindari penggunaan clipboard harian, kode pairing, alamat, nama asli atau jalur sensitif dalam laporan.
-2. Uji **Mac mini ↔ MacBook**, lalu **Mac ↔ Windows x64** dalam kedua arah. Gunakan LAN dahulu lalu Tailscale jika tersedia. Catat jalur aktual, konfigurasi multi-monitor dan skala berbeda. Lakukan sepuluh perpindahan pulang-pergi per arah yang diuji. Verifikasi ketikan sintetis masuk tepat sekali, kursor kembali terlihat dan tidak ada tombol tertahan. Ikuti [GF-MAC2](gerbang/GF-MAC2.md), [GF-WIN](gerbang/GF-WIN.md), [GF-KEY](gerbang/GF-KEY.md), [GF-LAN](gerbang/GF-LAN.md) dan [GF-TS](gerbang/GF-TS.md).
-3. Uji putus jaringan, kunci layar, tidur, bangun dan sambung ulang. Gunakan [prosedur pengukuran pemulihan](gerbang/README.md#measuring-release-timing-ap) untuk batas terkoreksi ≤2 detik dalam skenario yang relevan. Rujuk [GF-PERF](gerbang/GF-PERF.md) untuk pengukuran latensi dan ketidakpastian jam. Uji pembagian pointer pada dua mesin, lalu jaringan tiga komputer lengkap dan parsial sesuai [GF-POINTER](gerbang/GF-POINTER.md).
-4. Uji dengan tiga komputer untuk clipboard multi-tujuan, salinan sebelum mulai atau selama jeda, pergantian fokus dan Broadcast sebagian. Periksa hash dan ukuran file, nama konflik dan hasil parsial di perangkat tujuan. Ikuti prosedur empat komputer untuk GF-LAN.9 bila mengklaim skenario itu.
-5. Untuk [GF-DIST](gerbang/GF-DIST.md), bandingkan pemasangan baru, peningkatan dari profil terisi dan paket pemulihan yang kompatibel. Verifikasi pasangan, izin termasuk yang telah dicabut, tata letak, folder penerimaan, pintasan, autostart dan kemampuan membuka kembali dari tray. Pastikan perubahan status koneksi tidak dianggap perubahan kepercayaan. Jangan mengaktifkan `dev-hooks` pada paket distribusi.
+1. Use a test account with synthetic clipboard contents and blank documents. Use [isolated test profiles](../desktop/src/profile.rs) and separate ports where needed. Profiles alone cannot isolate the OS clipboard or input devices. Verify executable, profile, version, revision and package hash. Check permissions for the actual app. Establish a local return path first. Keep daily clipboard data, pairing codes, addresses, real names and sensitive paths out of reports.
+2. Test **Mac mini ↔ MacBook**, then **Mac ↔ Windows x64** both ways. Start with LAN, then Tailscale if available. Record actual route, multiple monitors and mixed scaling. Perform ten round trips per tested direction. Check exactly-once synthetic typing, visible cursor restoration and zero held keys. Follow [GF-MAC2](gerbang/GF-MAC2.md), [GF-WIN](gerbang/GF-WIN.md), [GF-KEY](gerbang/GF-KEY.md), [GF-LAN](gerbang/GF-LAN.md) and [GF-TS](gerbang/GF-TS.md).
+3. Disconnect, lock, sleep, wake and reconnect. Apply the [release timing procedure](gerbang/README.md#measuring-release-timing-ap) for the corrected ≤2 second limit where applicable. See [GF-PERF](gerbang/GF-PERF.md) for latency and clock uncertainty. Test shared pointer on two machines, then full and partial three-computer networks under [GF-POINTER](gerbang/GF-POINTER.md).
+4. Use three computers for multiple clipboard destinations, copies before startup or during pause, focus changes and partial Broadcast. Verify hashes, sizes, conflicts and partial results at the destination. Follow the four-computer procedure for GF-LAN.9 claims.
+5. For [GF-DIST](gerbang/GF-DIST.md), compare a fresh installation, upgrade from a populated profile and compatible recovery package. Verify pairings, grants and revocations, layout, incoming folder, shortcut, autostart and reopening from the tray. Connection changes must preserve trust decisions. Keep `dev-hooks` out of distribution builds.
 
-### Lembar keputusan
+<a id="lembar-keputusan"></a>
+### Decision sheet
 
-Catat satu baris per skenario, revisi, arah, jalur dan kelompok peserta. Pisahkan hasil simulasi WebView dari hasil pengujian perangkat fisik. Laporkan cakupan **32 skenario termasuk V1–V5** dan **6 tugas termasuk U6**. Tandai yang belum dijalankan. Untuk gerbang resmi gunakan [status dan format bukti repo](gerbang/README.md). Hasil UI saja tidak mengubah [matriks dukungan](matriks-kemampuan.md).
+Record one row per scenario, revision, direction, route and participant group. Separate simulated WebView and physical results. Report **37 scenarios including V1–V5** and **six tasks including U6**. Mark untested cases. Use the [repository status and evidence format](gerbang/README.md) for formal gates. UI results alone cannot change the [support matrix](matriks-kemampuan.md).
 
-| Kasus dan revisi | Platform, arah dan kondisi | Hasil yang diharapkan | Hasil aktual dan ukuran | Status dan bukti yang disamarkan | Pemilik tindak lanjut |
+| Case and revision | Platform, direction and conditions | Expected | Actual and measurements | Status and redacted evidence | Follow-up owner |
 |---|---|---|---|---|---|
-| V1–V5, satu baris per kasus | OS, ukuran, tema, skala dan mode | Sesuai [matriks visual](#regresi-visual) | Penerima, pilihan, fokus dan jumlah perintah | Belum diuji · lampirkan gambar acuan dan kandidat | |
-| U6, satu baris per kelompok visual | Versi, kelompok dan paparan 2 detik | ≥4/5 benar untuk kedua jawaban | Lokal …/5 · penerima …/5 · keduanya …/5 | Belum diuji | |
-| U1–U5 dan kasus teknis lain | | | | Belum diuji | |
+| V1–V5, one row per case | OS, size, theme, scale and mode | [Visual matrix](#visual-regression) | Recipient, selection, focus and command count | Untested · attach reference and candidate | |
+| U6, one row per visual group | Version, group and two-second exposure | ≥4/5 correct on both | Local …/5 · recipient …/5 · both …/5 | Untested | |
+| U1–U5 and other technical cases | | | | Untested | |
 
-**Lanjutkan** bila skenario wajib untuk cakupan kandidat lulus, target pemahaman tercapai, tidak ada kegagalan kritis, dan paket pemulihan teruji. **Tahan** cakupan yang bukti fisik atau penggunaannya belum memadai. **Kembali ke susunan lama** bila muncul regresi kritis yang tidak dapat segera diatasi. Dokumentasikan perubahan, izin yang harus tetap berlaku, kasus regresi baru dan hasil pengujian ulang sebelum mengubah keputusan.
+**Proceed** when required scenarios pass, comprehension targets are met, no critical failures remain and the recovery package is tested. **Hold** areas with insufficient hardware or user evidence. **Revert to the earlier layout** if a critical regression cannot be fixed promptly. Document changes, permissions that must persist, new regressions and retest results before revising the decision.
 
-## Arsip
+<a id="arsip"></a>
+## Archive
 
-Tag `v0.1.33-alpha` menyimpan dokumen dan bukti pengujian terdahulu. Catat hasil baru di [lembar keputusan](#lembar-keputusan) beserta revisi yang diuji.
+Tag `v0.1.33-alpha` preserves earlier documents and test evidence. Record new results and tested revisions in the [decision sheet](#decision-sheet).
 
-- [Audit UI dan UX beserta tangkapan layar](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/audit-ui-ux)
-- [Audit 12 Desember 2026, rencana perbaikan dan bukti verifikasi](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/audit-2026-12-12)
-- [Rencana UX dan kedua prototipe](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/rencana-ux), [hasil uji awal](https://github.com/rutofui/Tetituts/blob/v0.1.33-alpha/docs/rencana-ux/VALIDASI.md) dan [tangkapan layar pembanding](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/rencana-ux/bukti)
+- [UI and UX audit with screenshots](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/audit-ui-ux)
+- [December 12, 2026 audit, remediation plan and verification evidence](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/audit-2026-12-12)
+- [UX plan and both prototypes](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/rencana-ux), [initial results](https://github.com/rutofui/Tetituts/blob/v0.1.33-alpha/docs/rencana-ux/VALIDASI.md) and [comparison screenshots](https://github.com/rutofui/Tetituts/tree/v0.1.33-alpha/docs/rencana-ux/bukti)

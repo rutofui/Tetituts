@@ -1,10 +1,9 @@
-//! Verifier dan konfigurasi rustls untuk koneksi tepercaya dan pemasangan.
+//! Rustls verifiers and configuration for trusted connections and pairing.
 //!
-//! Semua verifier bersifat kustom (tidak pernah membangun `WebPkiClientVerifier`,
-//! F-12) dan membaca keadaan HIDUP (`TrustStore`, `PairAcceptGate`) pada setiap
-//! jabat tangan, sehingga pencabutan dan penutupan jendela berlaku seketika untuk
-//! koneksi berikutnya. Resumption dimatikan di kedua sisi oleh pembangun konfigurasi.
-//! API dan keterbatasan: `docs/kontrak/rustls-d07.md`.
+//! Custom verifiers (F-12) read the live `TrustStore` and `PairAcceptGate`
+//! on each handshake. Revocation and window closure apply to the next
+//! connection. The builders disable resumption on both ends and never build
+//! a `WebPkiClientVerifier`. See `docs/kontrak/rustls-d07.md` for API limits.
 
 use super::Result;
 use crate::pairing::MAX_CERTIFICATE_BYTES;
@@ -37,15 +36,13 @@ fn bad_encoding() -> Error {
     Error::InvalidCertificate(CertificateError::BadEncoding)
 }
 
-/// Gerbang penerimaan sertifikat tak dikenal di ALPN `pair/1` (lapisan transport).
-/// Klon berbagi keadaan yang sama; dibaca verifier PER JABAT TANGAN (menutup race
-/// antara ClientHello dan Certificate).
+/// Transport gate for unknown certificates on ALPN `pair/1`. Clones share state. The verifier
+/// checks it on each handshake to cover changes between ClientHello and Certificate.
 ///
-/// BUKAN `PairingWindow` milik WS-11 (60 s, 3 percobaan): gerbang ini hanya
-/// bendera transport. Engine WAJIB menyinkronkannya dengan status jendela
-/// buka dengan `open_until(tenggat jendela)` saat jendela dibuka, dan
-/// `close()` saat jendela kedaluwarsa, percobaan habis, atau pemasangan sukses.
-/// `open_until` menutup sendiri saat tenggat lewat sebagai jaring pengaman.
+/// This transport flag tracks the WS-11 `PairingWindow`, which enforces 60 seconds and three
+/// attempts. The engine must call `open_until` with the window deadline on opening and `close()`
+/// on expiration, exhausted attempts or successful pairing. As a safeguard, `open_until` closes
+/// automatically at the deadline.
 #[derive(Clone, Debug, Default)]
 pub struct PairAcceptGate {
     state: Arc<Mutex<GateState>>,
@@ -64,12 +61,12 @@ impl PairAcceptGate {
         *self.state.lock().unwrap_or_else(PoisonError::into_inner) = state;
     }
 
-    /// Buka tanpa tenggat; pemanggil wajib `close()`. Utamakan `open_until`.
+    /// Open indefinitely. The caller must invoke `close()`. Prefer `open_until`.
     pub fn open(&self) {
         self.set(GateState::Open);
     }
 
-    /// Buka sampai `deadline` (eksklusif); setelahnya `is_open()` = false.
+    /// Open until the exclusive `deadline`, when `is_open()` becomes false.
     pub fn open_until(&self, deadline: Instant) {
         self.set(GateState::Until(deadline));
     }
@@ -87,9 +84,8 @@ impl PairAcceptGate {
     }
 }
 
-/// Verifier klien untuk ALPN control/data: DER sertifikat klien harus persis entri
-/// store hidup. Store kosong atau sertifikat tak dikenal -> `UnknownIssuer`
-/// (alert `unknown_ca`).
+/// Verify client certificates on control and data channels against exact DER in the live store. An
+/// empty store or unknown certificate yields `UnknownIssuer` and the `unknown_ca` alert.
 pub(crate) struct TrustClientVerifier {
     trust: TrustStore,
     own: CertificateDer<'static>,
@@ -159,8 +155,8 @@ impl ClientCertVerifier for TrustClientVerifier {
     }
 }
 
-/// Verifier klien untuk ALPN pair: sertifikat tak dikenal diterima hanya saat
-/// jendela terbuka; satu sertifikat, <= `MAX_CERTIFICATE_BYTES`, bukan sertifikat sendiri.
+/// During pairing, accept an unknown client certificate only while the window is open. Require
+/// exactly one certificate up to `MAX_CERTIFICATE_BYTES` and reject our own.
 pub(crate) struct PairClientVerifier {
     window: PairAcceptGate,
     own: CertificateDer<'static>,
@@ -235,8 +231,8 @@ impl ClientCertVerifier for PairClientVerifier {
     }
 }
 
-/// Verifier server untuk pendial kendali/data: sertifikat server harus PERSIS DER
-/// entri store untuk `peer` SAAT INI. `server_name` diabaikan.
+/// Control and data dialers require the server's exact DER bytes from the current store entry for
+/// `peer`. Ignore `server_name`.
 pub(crate) struct TrustedServerVerifier {
     trust: TrustStore,
     peer: DeviceId,
@@ -302,8 +298,8 @@ impl ServerCertVerifier for TrustedServerVerifier {
     }
 }
 
-/// Verifier server untuk pemrakarsa pair: menerima satu sertifikat tak dikenal
-/// (<= `MAX_CERTIFICATE_BYTES`, bukan sertifikat sendiri); tanda tangan tetap diverifikasi.
+/// A pairing initiator accepts one unknown server certificate up to `MAX_CERTIFICATE_BYTES`,
+/// rejects its own certificate and still verifies signatures.
 pub(crate) struct PairServerVerifier {
     own: CertificateDer<'static>,
     algs: WebPkiSupportedAlgorithms,
@@ -367,7 +363,7 @@ impl ServerCertVerifier for PairServerVerifier {
     }
 }
 
-/// Konfigurasi server: TLS 1.3 saja, satu ALPN, resumption mati.
+/// Server configuration with TLS 1.3 only, one ALPN and resumption disabled.
 pub(crate) fn server_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -383,7 +379,7 @@ pub(crate) fn server_config(
     Ok(Arc::new(cfg))
 }
 
-/// Konfigurasi klien: TLS 1.3 saja, satu ALPN, resumption mati.
+/// Client configuration with TLS 1.3 only, one ALPN and resumption disabled.
 pub(crate) fn client_config(
     cert: CertificateDer<'static>,
     key: PrivateKeyDer<'static>,
@@ -425,7 +421,7 @@ mod tests {
         }
     }
 
-    /// Memindahkan semua byte tertunda `from` -> `to`; true bila ada kemajuan.
+    /// Transfer pending bytes from `from` to `to` and report whether progress was made.
     fn transfer(from: &mut Connection, to: &mut Connection, to_err: &mut Option<Error>) -> bool {
         let mut buf = Vec::new();
         while from.wants_write() {
@@ -520,7 +516,7 @@ mod tests {
         .unwrap()
     }
 
-    /// Store yang saling mengenal: server mengenal klien, klien mengenal server.
+    /// Each side's store contains the other peer.
     fn world() -> (Identity, Identity, TrustStore, TrustStore) {
         let s = Identity::generate().unwrap();
         let a = Identity::generate().unwrap();
@@ -693,7 +689,7 @@ mod tests {
         let s = Identity::generate().unwrap();
         let w = PairAcceptGate::default();
         w.open();
-        // Klien menyajikan sertifikat milik server sendiri.
+        // The client presents the server's own certificate.
         let sc = pair_server(&s, &w);
         let v = Arc::new(PairServerVerifier::new(
             Identity::generate().unwrap().certificate().clone(),
@@ -707,7 +703,8 @@ mod tests {
             ))
         );
 
-        // Verifier langsung: terlalu besar -> BadEncoding; sendiri -> ditolak.
+        // Direct verifier checks return BadEncoding for excessive size and reject our own
+        // certificate.
         let pv = PairClientVerifier::new(w.clone(), s.certificate().clone());
         let big = CertificateDer::from(vec![0u8; MAX_CERTIFICATE_BYTES + 1]);
         assert_eq!(
@@ -744,7 +741,7 @@ mod tests {
                 .err(),
             Some(unknown_issuer())
         );
-        // Sertifikat sendiri ditolak walau (keliru) ada di store.
+        // Reject our own certificate even if added to the store by mistake.
         assert_eq!(
             v.verify_client_cert(s.certificate(), &[], now).err(),
             Some(unknown_issuer())
@@ -770,7 +767,7 @@ mod tests {
     fn tanda_tangan_palsu_ditolak() {
         let (s, a, ss, cs) = world();
         let b = Identity::generate().unwrap();
-        // Sertifikat A (tepercaya) dengan kunci B.
+        // Trusted certificate A with key B.
         let key_b = rustls::crypto::ring::sign::any_supported_type(&b.private_key()).unwrap();
         let forged = Arc::new(CertifiedKey::new(vec![a.certificate().clone()], key_b));
         let v = Arc::new(TrustedServerVerifier::new(cs.clone(), id_of(&s)));
@@ -801,22 +798,22 @@ mod tests {
     #[test]
     fn server_bukan_peer_yang_diharapkan_ditolak() {
         let (s, a, ss, cs) = world();
-        // Server lain, juga ada di store klien sebagai peer lain.
+        // Another server in the client's store under a different peer.
         let other = Identity::generate().unwrap();
         cs.insert(peer_of(&other));
         ss.insert(peer_of(&a));
         let sc_other = trust_server(&other, &ss, ALPN_CONTROL);
-        // Klien mengharapkan `s`, tetapi yang dijawab `other`.
+        // The client expects `s` but `other` responds.
         let out = handshake(&trust_client(&a, &cs, id_of(&s), ALPN_CONTROL), &sc_other);
         assert_eq!(out.cerr, Some(unknown_issuer()));
         assert!(!out.established());
-        // Mengharapkan `other` -> lolos.
+        // Expecting `other` succeeds.
         let out = handshake(
             &trust_client(&a, &cs, id_of(&other), ALPN_CONTROL),
             &sc_other,
         );
         assert!(out.established(), "{:?} {:?}", out.cerr, out.serr);
-        // Peer yang diharapkan dicabut dari store klien -> ditolak.
+        // Removing the expected peer from the client store causes rejection.
         cs.remove(&id_of(&other));
         let out = handshake(
             &trust_client(&a, &cs, id_of(&other), ALPN_CONTROL),

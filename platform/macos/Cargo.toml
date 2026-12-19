@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 [features]
 default = []
-# Kait uji: pustaka selftest dan biner tetituts-selftest. Bawaan mati.
+# Optional test hooks for the self-test library and tetituts-selftest binary.
 dev-hooks = []
 
 [[bin]]
@@ -27,8 +27,8 @@ serde_json = "1"
 [target.'cfg(target_os = "macos")'.build-dependencies]
 cc = "1"
 
-# Dependensi OS dideklarasikan sekarang agar manifest jarang berubah (WS-20/WS-21 mengisi
-# adaptor tanpa menyentuh Cargo.toml). Fitur dipilih eksplisit supaya build tidak menarik seluruh AppKit.
+# Declare OS dependencies early to keep the WS-20 and WS-21 adapter manifest stable.
+# Select features explicitly to avoid pulling in all of AppKit.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 block2 = "0.6"
@@ -112,5 +112,5 @@ objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGRemoteOperation",
     "CGSession",
 ] }
-# Penjaga aktivitas (power::Guard, IOPMAssertion).
+# Activity guard (power::Guard, IOPMAssertion).
 objc2-io-kit = { version = "0.3", default-features = false, features = ["std", "pwr_mgt"] }

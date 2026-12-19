@@ -21,22 +21,19 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_WRITE_THROUGH,
 };
 
-// Batas yang tersisa, belum terbukti di Windows nyata (GF-WIN.9):
-// - Windows tidak punya `openat`: operasi bernama lewat jalur penuh. TOCTOU
-//   dikurangi dengan menahan handle direktori tujuan dan staging TANPA
-//   `FILE_SHARE_DELETE`, sehingga keduanya (dan induknya) tak bisa diganti nama
-//   atau dihapus selama transaksi. Komponen jalur dicek reparse point SETELAH
-//   handle ditahan. Isi staging (subdirektori) tidak dikunci: proses lokal
-//   berhak sama dipercaya (asumsi modul ini), seperti di Unix.
-// - Saat `publish` (pindah seluruh staging) handle staging dilepas sebentar.
-// - ACL tujuan tidak diperiksa/diperketat (lihat `private::ensure_private_dir`).
-// - Direktori tujuan dan setiap komponen jalurnya diperiksa terhadap atribut
-//   FILE_ATTRIBUTE_REPARSE_POINT.
+// Remaining limitations awaiting physical Windows validation (GF-WIN.9). Windows lacks `openat`,
+// so named operations use full paths. To reduce races, hold destination and staging directory
+// handles without `FILE_SHARE_DELETE` throughout the transaction to prevent rename or removal of
+// these directories and their parents. Check the destination and each path component for
+// FILE_ATTRIBUTE_REPARSE_POINT after pinning. Staging subdirectories remain unlocked. As on Unix,
+// this module trusts local processes with the same privileges. Whole-tree `publish` briefly
+// releases the staging handle. Destination ACLs are neither checked nor tightened (see
+// `private::ensure_private_dir`).
 
-/// Pindah tanpa menimpa (tanpa `MOVEFILE_REPLACE_EXISTING`, tanpa
-/// `MOVEFILE_COPY_ALLOWED`: tidak pernah salin-lalu-hapus lintas volume).
+/// Move without overwriting or copying across volumes. Omit `MOVEFILE_REPLACE_EXISTING` and
+/// `MOVEFILE_COPY_ALLOWED`.
 fn move_no_replace(from: &Path, to: &Path) -> io::Result<()> {
-    // Pra-cek: pindah direktori ke nama yang ada tidak selalu memberi kode "ada".
+    // Check first because moving a directory onto an existing name can return other errors.
     match fs::symlink_metadata(to) {
         Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -62,7 +59,7 @@ pub fn move_durable(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
         Ok(wide_path(&units))
     };
     let (from, to) = (wide(from)?, wide(to)?);
-    // SAFETY: kedua buffer berakhir NUL dan hidup selama panggilan.
+    // SAFETY: Both buffers are NUL-terminated and live for the call.
     let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
@@ -70,8 +67,8 @@ pub fn move_durable(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Buka direktori untuk ditahan: tidak mengikuti reparse point, tanpa berbagi
-/// hapus/ganti nama; atributnya diperiksa lewat handle (bukan lewat nama).
+/// Pin the directory without following reparse points or sharing deletion and rename rights.
+/// Inspect attributes through the handle.
 fn pin_directory(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
         .read(true)
@@ -92,7 +89,7 @@ fn pin_directory(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Tolak bila jalur atau komponen mana pun (kecuali awalan drive/akar) reparse point.
+/// Reject reparse points in the path or any component except the drive prefix and root.
 fn reject_reparse_components(path: &Path) -> io::Result<()> {
     let mut current = PathBuf::new();
     for component in path.components() {
@@ -116,7 +113,7 @@ fn reject_reparse_components(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Hapus satu entri tanpa mengikuti reparse point (link dihapus, targetnya tidak).
+/// Delete one entry without following reparse points. Remove the link and leave its target intact.
 fn remove_entry(path: &Path) -> io::Result<()> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -206,7 +203,7 @@ pub(crate) fn remove_recorded_stage(
 
 pub(super) struct Stage {
     destination: PathBuf,
-    // Penahan (tidak dibaca): menjaga tujuan/staging dari rename/hapus.
+    // Hold these handles to prevent destination or staging renames and deletions.
     _destination_pin: File,
     dir: PathBuf,
     pin: Option<File>,
@@ -279,7 +276,7 @@ impl Stage {
             return Err(input("destination must be an absolute path"));
         }
         let destination_pin = pin_directory(destination)?;
-        // Setelah penahanan: komponen induk tak bisa lagi diganti.
+        // After pinning, parent components cannot be replaced.
         reject_reparse_components(destination)?;
 
         let dir = destination.join(&name);
@@ -328,7 +325,7 @@ impl Stage {
         if name.eq_ignore_ascii_case(&self.name) {
             return Err(ErrorKind::AlreadyExists.into());
         }
-        // Memindahkan direktori yang handlenya ditahan gagal: lepas dulu.
+        // Release the directory handle before moving it or the move will fail.
         self.pin = None;
         let mut budget = MOVE_RETRY_BUDGET_MS;
         let destination = self.destination.join(name);
@@ -339,7 +336,7 @@ impl Stage {
                 Ok(())
             }
             Err(error) => {
-                // Nama terpakai: transfer tetap tersedia untuk nama lain.
+                // An occupied name leaves the transfer available for a different name.
                 self.pin = pin_directory(&self.dir).ok();
                 Err(error)
             }
@@ -347,7 +344,7 @@ impl Stage {
     }
 }
 
-/// Buka berkas staging tanpa mengikuti reparse point; handle diperiksa.
+/// Open the staged file without following reparse points and verify the handle.
 fn open_file(path: &Path, create_new: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options

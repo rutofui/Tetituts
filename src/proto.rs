@@ -1,51 +1,51 @@
-//! Pesan protokol kendali v2, tag kawat K-1, dan tipe kontrak murni bersama
-//! (konfigurasi rute/lease, fokus). Modul murni (tanpa fitur `net`).
+//! Version 2 control messages, K-1 wire tags and shared routing, lease and focus
+//! types. This module works without the `net` feature.
 //!
-//! Format kawat koneksi kendali: `[u32 panjang BE][u8 tag][isi]`, panjang ≤ 64 KiB.
-//! Tag 1–5 = frame lease (`control_session`), 6 = `Msg` (satu [`Message`]
-//! ter-encode postcard, ≤ 16 KiB), 7 = `Part` (potongan pesan logis besar).
+//! Control frames use `[u32 big-endian length][u8 tag][body]` with a 64 KiB
+//! limit. Tags 1–5 carry lease frames (`control_session`), 6 carries a `Msg`
+//! (one postcard-encoded [`Message`] up to 16 KiB), and 7 carries a `Part`
+//! of a larger logical message.
 //!
-//! Nama dan tipe bidang publik tidak berubah tanpa prosedur perubahan
-//! kontrak. Batas bidang (`MAX_*` di bawah) ditegakkan decoder SEBELUM memori
-//! dipesan (lihat "Batas sebelum alokasi" di K-2).
+//! Changes to public field names and types require the contract change process.
+//! The decoder checks the `MAX_*` limits before allocation as required by K-2.
 //!
-//! Nama publik tag K-1: [`FrameTag`] (tag frame 1-7) dan [`InputKind`] (jenis muatan
-//! input 0-6); dua ruang angka berbeda. `RouteClass`, `RouteKind`, `Limits`,
-//! `LeaseTiming` dan `LEASE_*_DEFAULT` juga tipe kontrak beku di sini (dipakai
-//! `RouteBook` WS-16), begitu pula `FocusView`/`FocusTarget` (dipakai `Router`
-//! WS-13). `engine::api` me-re-export semuanya dengan nama lama.
+//! K-1 defines separate number spaces for [`FrameTag`] (1–7) and [`InputKind`]
+//! (0–6). Frozen types also include `RouteClass`, `RouteKind`, `Limits`,
+//! `LeaseTiming` and `LEASE_*_DEFAULT` for the WS-16 `RouteBook`, plus
+//! `FocusView` and `FocusTarget` for the WS-13 `Router`. The original names
+//! remain available through `engine::api`.
 //!
-//! Modul `crate::layout_doc::hexid` (`id32`, `id32_opt`, `id32_vec`, `id32_set`,
-//! `id32_map`) yang dipakai `#[serde(with = ...)]` di sini adalah bagian kontrak
-//! beku K-5/K-6 (tidak dipindah).
+//! The `#[serde(with = ...)]` helpers in `crate::layout_doc::hexid`
+//! (`id32`, `id32_opt`, `id32_vec`, `id32_set`, `id32_map`) retain their
+//! frozen K-5/K-6 location.
 
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::time::Duration;
 
-// ---------------------------------------------------------------- konstanta
+// ---------------------------------------------------------------- constants
 
 pub const PROTO_VERSION: u16 = 2;
 pub const ALPN_CONTROL: &[u8] = b"tetituts/control/2";
 pub const ALPN_DATA: &[u8] = b"tetituts/data/1";
 pub const ALPN_PAIR: &[u8] = b"tetituts/pair/1";
-/// Pairing dengan dukungan usulan izin saat pengguna membandingkan kode.
+/// Pairing with a permission proposal during code comparison.
 pub const ALPN_PAIR_V2: &[u8] = b"tetituts/pair/2";
-/// Pesan logis terakit (lewat `Part`).
+/// Logical message reassembled from `Part` frames.
 pub const MAX_MSG_BYTES: usize = 2 * 1024 * 1024;
-/// Potongan `Part` pada rute cepat; rute lambat memakai [`MAX_PART_BYTES_SLOW`].
+/// Fast route `Part` chunk size. Slow routes use [`MAX_PART_BYTES_SLOW`].
 pub const MAX_PART_BYTES: usize = 16 * 1024;
 pub const MAX_PART_BYTES_SLOW: usize = 2 * 1024;
-/// Satu `Message` dalam frame tag 6.
+/// One `Message` in a tag 6 frame.
 pub const MAX_INLINE_MSG_BYTES: usize = 16 * 1024;
-/// Pesan pairing sebelum autentikasi, untuk kedua versi ALPN.
+/// Pre-authentication pairing message for both ALPN versions.
 pub const MAX_PAIR_MSG_BYTES: usize = 512;
-/// Frame koneksi kendali (`src/transport.rs`).
+/// Control connection frame (`src/transport.rs`).
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
-/// Aliran `Part` serentak per koneksi.
+/// Concurrent `Part` streams per connection.
 pub const MAX_PART_STREAMS: usize = 4;
 
-// Batas bidang (byte UTF-8 untuk string, jumlah elemen untuk koleksi).
+// Field limits count UTF-8 bytes for strings and elements for collections.
 pub const MAX_NAME_BYTES: usize = 63;
 pub const MAX_LABEL_BYTES: usize = 63;
 pub const MAX_MONITOR_ID_BYTES: usize = 64;
@@ -54,22 +54,22 @@ pub const MAX_ROSTER: usize = 64;
 pub const MAX_LAYOUT_DEVICES: usize = MAX_ROSTER;
 pub const MAX_LAYOUT_UNPLACED_MONITORS: usize = MAX_LAYOUT_DEVICES * MAX_MONITORS;
 pub const MAX_IDENTIFY_LABELS: usize = MAX_MONITORS;
-/// Teks clipboard (sama dengan `clipboard::MAX_TEXT_BYTES`).
+/// Clipboard text limit, matching `clipboard::MAX_TEXT_BYTES`.
 pub const MAX_CLIP_TEXT_BYTES: usize = 1024 * 1024;
-/// Entri tawaran / hasil transfer (sama dengan `transfer_manifest::MAX_ENTRIES`).
+/// Offer or transfer result entries, matching `transfer_manifest::MAX_ENTRIES`.
 pub const MAX_TRANSFER_ENTRIES: usize = 10_000;
-/// Path relatif satu entri (sama dengan `transfer_manifest::MAX_PATH_BYTES`).
+/// Relative entry path, matching `transfer_manifest::MAX_PATH_BYTES`.
 pub const MAX_ENTRY_PATH_BYTES: usize = 4_096;
-/// Nama baru satu entri (sama dengan `transfer_manifest::MAX_COMPONENT_BYTES`).
+/// New entry name, matching `transfer_manifest::MAX_COMPONENT_BYTES`.
 pub const MAX_RENAMED_BYTES: usize = 255;
 
-// ---------------------------------------------------------------- identitas
+// ---------------------------------------------------------------- identity
 
-/// SHA-256 sertifikat perangkat.
+/// SHA-256 digest of the device certificate.
 pub type DeviceId = [u8; 32];
 pub type OfferId = [u8; 16];
 
-// ---------------------------------------------------------------- kemampuan
+// ---------------------------------------------------------------- capabilities
 
 bitflags::bitflags! {
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,10 +86,10 @@ bitflags::bitflags! {
         const DRAG_TARGET      = 1 << 9;
         const LAYOUT_SYNC      = 1 << 10;
         const CLIP_PREPARE_PROGRESS = 1 << 11;
-        /// Mode pointer bersama: satu kursor terlihat di seluruh perangkat.
+        /// Shared pointer mode with one cursor visible across devices.
         const SHARED_POINTER   = 1 << 12;
-        /// Clipboard tanpa hub: menerima pengumuman teks dan kiriman eksplisit dari
-        /// peer berizin mana pun, bukan hanya dari pengendali.
+        /// Hubless clipboard accepts text announcements and explicit sends from any authorized
+        /// peer, including peers outside the controller role.
         const CLIP_MESH        = 1 << 13;
         const PEER_METADATA    = 1 << 14;
         /// Application-rendered file cursor over an open destination folder.
@@ -111,10 +111,9 @@ pub enum Priority {
     Normal,
 }
 
-// ---------------------------------------------------------------- bidang bersama
+// ---------------------------------------------------------------- shared fields
 
-/// `x, y, w, h`: satu ruang logis yang konsisten antarmonitor satu perangkat,
-/// tanpa tumpang tindih.
+/// `x, y, w, h` use a single logical space for all monitors on a device without overlap.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MonitorInfo {
     /// ≤ [`MAX_MONITOR_ID_BYTES`].
@@ -128,8 +127,8 @@ pub struct MonitorInfo {
     pub primary: bool,
 }
 
-/// Yang SAYA izinkan untuk peer ini. Penegakan selalu lokal; di kawat hanya
-/// informasi untuk UI lawan.
+/// Permissions I grant this peer. Enforcement is always local. The wire copy informs the peer's
+/// UI.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Perms {
     pub control: bool,
@@ -140,7 +139,7 @@ pub struct Perms {
     pub files_receive: bool,
 }
 
-/// Perangkat asal; metadata tampilan, BUKAN dasar otorisasi.
+/// Origin device for display only. Never use it for authorization.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Origin {
     pub id: DeviceId,
@@ -156,12 +155,12 @@ pub struct RosterEntry {
     #[serde(deserialize_with = "bounded::name")]
     pub name: String,
     pub files_receive: bool,
-    /// ≤ [`MAX_LABEL_BYTES`], nama folder saja.
+    /// Folder name only, up to [`MAX_LABEL_BYTES`].
     #[serde(deserialize_with = "bounded::label")]
     pub receive_label: String,
 }
 
-// ---------------------------------------------------------------- alasan
+// ---------------------------------------------------------------- reasons
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -179,8 +178,8 @@ pub enum LeasePurpose {
     Broadcast {
         monitor: u16,
     },
-    /// Pointer bersama: "masukan saya diteruskan ke kamu, si pemegang pointer".
-    /// Tanpa penempatan masuk. Hanya dikirim ke peer `Caps::SHARED_POINTER`.
+    /// Forward my input to the current pointer holder without an entry position. Only peers with
+    /// `Caps::SHARED_POINTER` receive this message.
     Follow,
 }
 
@@ -207,7 +206,7 @@ pub enum EndReason {
     Error,
 }
 
-/// `0` = tidak diketahui tanpa membaca isi.
+/// `0` means the size is unknown without reading the contents.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClipKind {
@@ -240,11 +239,11 @@ pub enum EntryKindWire {
     Directory,
 }
 
-/// Bentuk kawat `transfer_manifest::ManifestEntry` (divalidasi ulang penerima
-/// dengan `transfer_manifest::validate`).
+/// Wire representation of `transfer_manifest::ManifestEntry`. The receiver runs
+/// `transfer_manifest::validate` again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EntryWire {
-    /// Path relatif ber-`/`, ≤ [`MAX_ENTRY_PATH_BYTES`].
+    /// Relative path with `/` separators, up to [`MAX_ENTRY_PATH_BYTES`].
     #[serde(deserialize_with = "bounded::entry_path")]
     pub path: String,
     pub kind: EntryKindWire,
@@ -273,7 +272,7 @@ pub enum CancelReason {
     Error,
 }
 
-/// Bentuk kawat `layout_doc::LayoutMonitor`.
+/// Wire representation of `layout_doc::LayoutMonitor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutMonitorWire {
     #[serde(deserialize_with = "bounded::monitor_id")]
@@ -284,7 +283,7 @@ pub struct LayoutMonitorWire {
     pub h: u32,
 }
 
-/// Bentuk kawat `layout_doc::LayoutDevice`.
+/// Wire representation of `layout_doc::LayoutDevice`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayoutDeviceWire {
     pub device: DeviceId,
@@ -294,7 +293,7 @@ pub struct LayoutDeviceWire {
     pub monitors: Vec<LayoutMonitorWire>,
 }
 
-/// Bentuk kawat `layout_doc::UnplacedMonitor`.
+/// Wire representation of `layout_doc::UnplacedMonitor`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnplacedMonitorWire {
     pub device: DeviceId,
@@ -314,7 +313,7 @@ pub enum EntryOutcome {
     Failed,
 }
 
-// ---------------------------------------------------------------- pesan
+// ---------------------------------------------------------------- messages
 
 /// Coordinates are fractions of one destination monitor (0..=65535).
 /// No remote filesystem path or command crosses the link.
@@ -340,11 +339,10 @@ pub enum FolderGesture {
     Rejected,
 }
 
-/// Urutan varian adalah bagian dari format kawat (indeks varian postcard);
-/// varian baru hanya boleh ditambahkan di akhir.
+/// Postcard uses variant indices on the wire. Append new variants only at the end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Message {
-    /// Pesan pertama dari kedua sisi; versi berbeda → `Bye { VersionMismatch }`.
+    /// First message on both sides. Different versions trigger `Bye { VersionMismatch }`.
     Hello {
         version: u16,
         #[serde(deserialize_with = "bounded::name")]
@@ -366,7 +364,7 @@ pub enum Message {
     PermsChanged {
         perms: Perms,
     },
-    /// Hub → tujuan. ≤ [`MAX_ROSTER`].
+    /// Hub to target, up to [`MAX_ROSTER`] entries.
     Roster {
         #[serde(deserialize_with = "bounded::roster")]
         peers: Vec<RosterEntry>,
@@ -391,7 +389,7 @@ pub enum Message {
         id: [u8; 16],
         why: EndReason,
     },
-    /// `labels`: (indeks monitor, nomor tampil), ≤ [`MAX_IDENTIFY_LABELS`].
+    /// `labels` pairs each monitor index with its display number, up to [`MAX_IDENTIFY_LABELS`].
     Identify {
         secs: u8,
         #[serde(deserialize_with = "bounded::identify_labels")]
@@ -410,8 +408,8 @@ pub enum Message {
         #[serde(deserialize_with = "bounded::clip_text")]
         text: String,
     },
-    /// `version` diberi pengirim, monoton per sesi kendali. `explicit`: kirim
-    /// eksplisit dari hub; hanya pengendali yang boleh.
+    /// The sender assigns a monotonic `version` per control session. Only the controller may set
+    /// `explicit` for a manual send from the hub.
     ClipOffer {
         version: u64,
         origin: Origin,
@@ -423,13 +421,13 @@ pub enum Message {
         applied: bool,
     },
 
-    /// Hub meminta sumber menyiapkan berkas clipboard.
+    /// The hub asks the source to prepare clipboard files.
     TransferRequest {
         offer: OfferId,
         version: u64,
         destination: DeviceId,
     },
-    /// `entries` dan `hashes` ≤ [`MAX_TRANSFER_ENTRIES`].
+    /// Both `entries` and `hashes` are limited to [`MAX_TRANSFER_ENTRIES`].
     TransferOffer {
         offer: OfferId,
         origin: Origin,
@@ -440,7 +438,7 @@ pub enum Message {
         #[serde(deserialize_with = "bounded::hashes")]
         hashes: Vec<[u8; 32]>,
     },
-    /// `resume` = `Receiver::position()`; `None` = semua byte terverifikasi.
+    /// `resume` holds `Receiver::position()`. `None` means all bytes have been verified.
     TransferAnswer {
         offer: OfferId,
         accept: bool,
@@ -451,16 +449,15 @@ pub enum Message {
         offer: OfferId,
         why: CancelReason,
     },
-    /// Seluruh isi terverifikasi di staging.
+    /// All staged content has been verified.
     TransferVerified {
         offer: OfferId,
     },
-    /// (indeks entri tingkat atas di manifest, hasil), ≤ [`MAX_TRANSFER_ENTRIES`].
+    /// Pair each top-level manifest index with its outcome, up to [`MAX_TRANSFER_ENTRIES`].
     ///
-    /// `renamed` bersifat informatif. Kasus terburuk (10.000 × 255 B) melebihi
-    /// [`MAX_MSG_BYTES`], jadi pengirim WAJIB menyusun pesan ini lewat
-    /// [`transfer_done_bounded`] (membuang `renamed` dari entri paling belakang
-    /// sampai muat); penerima tidak boleh mengandalkan `renamed` selalu ada.
+    /// The optional `renamed` information can exceed [`MAX_MSG_BYTES`] at 10,000 × 255 bytes.
+    /// Senders must use [`transfer_done_bounded`] to drop trailing names until the message fits.
+    /// Receivers must tolerate missing names.
     TransferDone {
         offer: OfferId,
         #[serde(deserialize_with = "bounded::outcomes")]
@@ -474,7 +471,7 @@ pub enum Message {
         offer: OfferId,
         dropped: bool,
     },
-    /// Sinkronisasi tata letak antarsesi kendali (`Caps::LAYOUT_SYNC`).
+    /// Synchronize layouts across control sessions (`Caps::LAYOUT_SYNC`).
     LayoutSync {
         revision: u64,
         updated_at_ms: u64,
@@ -492,8 +489,7 @@ pub enum Message {
         entries_seen: u32,
         bytes_hashed: u64,
     },
-    /// Pointer bersama (`Caps::SHARED_POINTER`): keyakinan pengirim tentang
-    /// siapa pemegang pointer. `epoch` lebih tinggi menang.
+    /// The sender's view of the pointer holder (`Caps::SHARED_POINTER`). Higher `epoch` wins.
     Holder {
         holder: Option<DeviceId>,
         epoch: u64,
@@ -512,9 +508,8 @@ pub enum Message {
 }
 
 impl Message {
-    /// Tinggi: `LeaseRequest`, `LeaseDenied`, `LeaseEnded`, `Ping`, `Pong`, `Bye`,
-    /// `Holder`.
-    /// Lainnya Normal.
+    /// High priority covers `LeaseRequest`, `LeaseDenied`, `LeaseEnded`, `Ping`, `Pong`, `Bye` and
+    /// `Holder`. All other messages use Normal.
     pub fn priority(&self) -> Priority {
         match self {
             Message::LeaseRequest { .. }
@@ -528,7 +523,7 @@ impl Message {
         }
     }
 
-    /// Hanya pesan ini yang boleh datang lewat `Part` (tag 7).
+    /// Only these messages may arrive in `Part` frames (tag 7).
     pub fn allowed_in_part(&self) -> bool {
         matches!(
             self,
@@ -541,18 +536,15 @@ impl Message {
         )
     }
 
-    /// Memeriksa SEMUA batas bidang yang ditegakkan decoder (`bounded::*`:
-    /// panjang string dalam byte, jumlah elemen koleksi, termasuk bidang
-    /// bersarang seperti `MonitorInfo::id`, `Origin::name`, `EntryWire::path`
-    /// dan `EntryOutcome::Published::renamed`). Pesan yang lolos `validate`
-    /// tidak akan ditolak decoder penerima karena batas bidang (K-D2, M-5).
-    /// Ukuran total (`MAX_INLINE_MSG_BYTES`/`MAX_MSG_BYTES`) diperiksa
-    /// terpisah oleh [`encode_msg_frame`] dan [`PartWriter`].
+    /// Check every decoder field limit in `bounded::*`, including string byte lengths, collection
+    /// counts and nested fields such as `MonitorInfo::id`, `Origin::name`, `EntryWire::path` and
+    /// `EntryOutcome::Published::renamed`. Passing `validate` guarantees the receiving decoder
+    /// accepts the field sizes (K-D2, M-5). [`encode_msg_frame`] and [`PartWriter`] separately
+    /// enforce `MAX_INLINE_MSG_BYTES` and `MAX_MSG_BYTES`.
     ///
-    /// Galat: `ErrorKind::InvalidInput` (kesalahan pengirim, bukan data masuk).
-    /// [`encode_msg_frame`] dan [`PartWriter::with_chunk`] memanggilnya;
-    /// [`encode`] generik TIDAK (infallible, dipakai juga untuk uji/pesan
-    /// sengaja berlebih). Mux juga memvalidasi sebelum memilih frame.
+    /// Return `ErrorKind::InvalidInput` for a sender error. [`encode_msg_frame`],
+    /// [`PartWriter::with_chunk`] and the mux validate before framing. Generic [`encode`] is
+    /// infallible and allows deliberately oversized test messages.
     pub fn validate(&self) -> io::Result<()> {
         match self {
             Message::Hello {
@@ -662,8 +654,8 @@ impl Message {
                 }
                 Ok(())
             }
-            // Tanpa bidang berbatas (daftar eksplisit: varian baru memaksa
-            // keputusan di sini).
+            // Variants without bounded fields. Explicit matching forces a decision for each new
+            // variant.
             Message::PermsChanged { .. }
             | Message::Ping { .. }
             | Message::Pong { .. }
@@ -724,17 +716,15 @@ fn varint_len(mut v: u64) -> usize {
     n
 }
 
-/// Susun `TransferDone` yang PASTI muat di [`MAX_MSG_BYTES`] (K-D1). Bentuk K-2
-/// tidak berubah; `renamed` bersifat informatif. Bila hasil encode melebihi
-/// batas, `renamed` entri PALING BELAKANG dibuang (jadi `None`) satu per satu
-/// sampai muat; entri awal mempertahankan `renamed`. Pesan yang sudah muat tidak
-/// diubah sama sekali. Biaya O(n): ukuran dihitung per entri, tanpa encode ulang.
+/// Build a `TransferDone` within [`MAX_MSG_BYTES`] without changing the K-2 format (K-D1).
+/// Preserve messages that already fit. Otherwise clear optional `renamed` fields from the end
+/// until the message fits, retaining earlier names. Counting bytes per entry avoids re-encoding
+/// and keeps cost linear.
 ///
-/// Pengirim `TransferDone` WAJIB memakai helper ini; penerima tidak boleh
-/// mengandalkan `renamed` selalu ada. Jumlah entri > [`MAX_TRANSFER_ENTRIES`]
-/// bukan urusan helper ini (ditolak [`Message::validate`]).
+/// Senders must use this helper for `TransferDone`. Receivers must tolerate absent `renamed`
+/// values. [`Message::validate`] separately rejects counts above [`MAX_TRANSFER_ENTRIES`].
 pub fn transfer_done_bounded(offer: OfferId, mut entries: Vec<(u32, EntryOutcome)>) -> Message {
-    // Kerangka tanpa entri; prefiks jumlah 0 (1 byte) diganti varint jumlah asli.
+    // Replace the empty envelope's one-byte zero count with the actual count as a varint.
     let empty = Message::TransferDone {
         offer,
         entries: Vec::new(),
@@ -750,7 +740,7 @@ pub fn transfer_done_bounded(offer: OfferId, mut entries: Vec<(u32, EntryOutcome
         for (_, outcome) in entries.iter_mut().rev() {
             if let EntryOutcome::Published { renamed } = outcome {
                 if let Some(r) = renamed.take() {
-                    // tag Option (1 byte) tetap; panjang varint + isi hilang.
+                    // Keep the one-byte Option tag and remove the length varint and payload.
                     total -= varint_len(r.len() as u64) + r.len();
                     if total <= MAX_MSG_BYTES {
                         break;
@@ -762,25 +752,19 @@ pub fn transfer_done_bounded(offer: OfferId, mut entries: Vec<(u32, EntryOutcome
     Message::TransferDone { offer, entries }
 }
 
-// ---------------------------------------------------------------- batas decoder
+// ---------------------------------------------------------------- decoder limits
 
-/// Deserializer berbatas untuk dipakai lewat `#[serde(deserialize_with = ...)]`.
+/// Bounded deserializers for `#[serde(deserialize_with = ...)]`.
 ///
-/// Desain ("batas sebelum alokasi", F-18):
-/// - **String**: dibaca lewat visitor `visit_str`/`visit_borrowed_str`; panjang
-///   dibandingkan dengan batas bidang SEBELUM `String` dibuat. (postcard sendiri
-///   sudah menolak panjang di atas sisa byte sebelum menyerahkan irisan.)
-/// - **Koleksi**: visitor tidak memanggil `Vec::with_capacity(size_hint)` (itu
-///   yang dilakukan serde: sampai 1 MiB per koleksi). Prefiks jumlah dari
-///   `size_hint` ditolak bila > batas bidang sebelum apa pun dialokasikan;
-///   Jumlah terklaim > sisa byte juga ditolak sebelum alokasi: postcard
-///   (Slice flavor) mengembalikan `size_hint() == None` persis saat itu, dan di
-///   format biner itu diperlakukan sebagai galat (tiap elemen >= 1 byte; format
-///   terbaca-manusia seperti JSON tidak punya hint dan hanya kena batas jumlah).
-///   Elemen lalu ditambahkan satu per satu, sehingga memori yang dipesan selalu
-///   sebanding dengan elemen yang benar-benar terbaca dari input (tiap elemen
-///   memakan >= 1 byte; prefiks jumlah palsu, mis. `u32::MAX`, gagal di elemen
-///   pertama yang tak ada tanpa alokasi berarti).
+/// Check limits before allocation (F-18). String visitors `visit_str` and `visit_borrowed_str`
+/// check byte length before creating a `String`. Postcard already checks the remaining input
+/// before returning a slice. Collection visitors reject excessive counts from `size_hint` before
+/// allocation. Postcard's Slice flavor returns `None` if the count exceeds the remaining bytes.
+/// Reject this in binary formats because each element takes at least one byte. Human-readable
+/// formats such as JSON can omit the hint and use the count limit alone. Avoid serde's
+/// `Vec::with_capacity(size_hint)` allocation of up to 1 MiB per collection. Appending one element
+/// at a time ties memory use to actual input. Even a false `u32::MAX` prefix fails at the first
+/// missing element without significant allocation.
 pub mod bounded {
     use serde::de::{self, Deserialize, Deserializer, SeqAccess, Visitor};
     use std::fmt;
@@ -809,7 +793,7 @@ pub mod bounded {
         }
     }
 
-    /// `String` dengan panjang <= `max` byte.
+    /// `String` of up to `max` bytes.
     pub fn string_max<'de, D: Deserializer<'de>>(d: D, max: usize) -> Result<String, D::Error> {
         d.deserialize_str(StrVisitor(max))
     }
@@ -832,7 +816,7 @@ pub mod bounded {
         }
     }
 
-    /// `Option<String>` dengan panjang <= `max` byte.
+    /// `Option<String>` of up to `max` bytes when present.
     pub fn opt_string_max<'de, D: Deserializer<'de>>(
         d: D,
         max: usize,
@@ -840,7 +824,7 @@ pub mod bounded {
         d.deserialize_option(OptStrVisitor(max))
     }
 
-    /// (batas, format biner?, tipe elemen)
+    /// Limit, binary flag and element type.
     struct VecVisitor<T>(usize, bool, PhantomData<T>);
 
     impl<'de, T: Deserialize<'de>> Visitor<'de> for VecVisitor<T> {
@@ -851,14 +835,14 @@ pub mod bounded {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<T>, A::Error> {
             match seq.size_hint() {
                 Some(n) if n > self.0 => return Err(de::Error::invalid_length(n, &self)),
-                // postcard memberi `None` bila jumlah terklaim > sisa byte; tiap
-                // elemen memakan >= 1 byte, jadi di format biner itu pasti palsu.
+                // Postcard returns `None` when the declared count exceeds the remaining bytes.
+                // Each binary element must occupy at least one byte.
                 None if self.1 => {
                     return Err(de::Error::custom("sequence length exceeds remaining input"))
                 }
                 _ => {}
             }
-            // Sengaja tanpa `with_capacity`: tumbuh sesuai elemen yang terbaca.
+            // Grow only as elements arrive. Avoid `with_capacity`.
             let mut out = Vec::new();
             while let Some(item) = seq.next_element()? {
                 if out.len() >= self.0 {
@@ -870,7 +854,7 @@ pub mod bounded {
         }
     }
 
-    /// `Vec<T>` dengan paling banyak `max` elemen, tanpa prealokasi.
+    /// `Vec<T>` with up to `max` elements and no preallocation.
     pub fn vec_max<'de, D, T>(d: D, max: usize) -> Result<Vec<T>, D::Error>
     where
         D: Deserializer<'de>,
@@ -928,8 +912,8 @@ pub(crate) fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-/// Decode satu nilai postcard dari `bytes` yang harus habis tepat; input
-/// lebih dari `max` ditolak SEBELUM decode. Semua galat berupa `InvalidData`.
+/// Decode exactly one postcard value consuming all of `bytes`. Reject lengths above `max` before
+/// decoding. All errors are `InvalidData`.
 pub(crate) fn decode_limited<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     max: usize,
@@ -948,25 +932,24 @@ pub(crate) fn decode_limited<T: serde::de::DeserializeOwned>(
     Ok(value)
 }
 
-/// Encode postcard. Tidak memeriksa batas bidang maupun ukuran (infallible);
-/// jalur kirim wajib memanggil [`Message::validate`] dan memeriksa ukuran.
+/// Infallible postcard encoding without field or size checks. Senders must call
+/// [`Message::validate`] and check the encoded size.
 pub fn encode(msg: &Message) -> Vec<u8> {
     postcard::to_stdvec(msg).expect("Message serialization is infallible")
 }
 
-/// Menolak: input > [`MAX_MSG_BYTES`], byte sisa, varian tak dikenal, string
-/// atau koleksi di atas batas bidang, data terpotong. Galat selalu
-/// `ErrorKind::InvalidData`.
+/// Reject input above [`MAX_MSG_BYTES`], trailing bytes, unknown variants, oversized strings or
+/// collections and truncated data. All errors are `ErrorKind::InvalidData`.
 pub fn decode(bytes: &[u8]) -> io::Result<Message> {
     decode_limited(bytes, MAX_MSG_BYTES)
 }
 
 // ---------------------------------------------------------------- frame tag 6 / 7
 
-/// Isi frame tag 6 (`Msg`): satu pesan terenkode, <= [`MAX_INLINE_MSG_BYTES`].
-/// Galat bila lebih besar (kirim lewat [`PartWriter`]).
+/// A tag 6 (`Msg`) body contains one encoded message up to [`MAX_INLINE_MSG_BYTES`]. Use
+/// [`PartWriter`] for larger messages.
 ///
-/// Memanggil [`Message::validate`] lebih dulu (galat `InvalidInput`).
+/// Call [`Message::validate`] first and report `InvalidInput` on failure.
 pub fn encode_msg_frame(msg: &Message) -> io::Result<Vec<u8>> {
     msg.validate()?;
     let bytes = encode(msg);
@@ -979,15 +962,15 @@ pub fn encode_msg_frame(msg: &Message) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Isi frame tag 6; menolak > [`MAX_INLINE_MSG_BYTES`] sebelum decode.
+/// Reject tag 6 bodies above [`MAX_INLINE_MSG_BYTES`] before decoding.
 pub fn decode_msg_frame(body: &[u8]) -> io::Result<Message> {
     decode_limited(body, MAX_INLINE_MSG_BYTES)
 }
 
-/// Panjang kepala frame `Part`: aliran, indeks, panjang_total (u32 BE masing-masing).
+/// `Part` header length for stream, index and total length, each a big-endian u32.
 pub const PART_HEADER_BYTES: usize = 12;
 
-/// Isi frame tag 7 yang sudah dipisah.
+/// Parsed tag 7 frame body.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartFrame<'a> {
     pub stream: u32,
@@ -996,7 +979,7 @@ pub struct PartFrame<'a> {
     pub chunk: &'a [u8],
 }
 
-/// Susun isi frame tag 7. Galat bila `chunk` kosong atau > [`MAX_PART_BYTES`].
+/// Build a tag 7 frame body. Reject an empty `chunk` or one larger than [`MAX_PART_BYTES`].
 pub fn encode_part(stream: u32, index: u32, total_len: u32, chunk: &[u8]) -> io::Result<Vec<u8>> {
     if chunk.is_empty() || chunk.len() > MAX_PART_BYTES {
         return Err(invalid("part chunk size out of range"));
@@ -1009,8 +992,7 @@ pub fn encode_part(stream: u32, index: u32, total_len: u32, chunk: &[u8]) -> io:
     Ok(out)
 }
 
-/// Pisahkan isi frame tag 7. Menolak kepala terpotong, potongan kosong, dan
-/// potongan > [`MAX_PART_BYTES`].
+/// Parse a tag 7 body. Reject truncated headers, empty chunks and chunks above [`MAX_PART_BYTES`].
 pub fn decode_part(body: &[u8]) -> io::Result<PartFrame<'_>> {
     if body.len() <= PART_HEADER_BYTES {
         return Err(invalid("part frame too short"));
@@ -1028,13 +1010,12 @@ pub fn decode_part(body: &[u8]) -> io::Result<PartFrame<'_>> {
     })
 }
 
-/// Memecah satu `Message` terenkode menjadi isi frame tag 7 berurutan
-/// (indeks 0, 1, 2, ...). Iterator menghasilkan `Vec<u8>` siap dibungkus frame.
+/// Split one encoded `Message` into consecutive tag 7 bodies indexed from zero. Each iterator item
+/// is a `Vec<u8>` ready for framing.
 ///
-/// `new` menolak: pesan yang `!allowed_in_part()`, hasil encode kosong atau
-/// lebih dari [`MAX_MSG_BYTES`] (mis. `TransferDone` 10.000 entri dengan `renamed`
-/// terpanjang), ukuran potongan 0 atau > [`MAX_PART_BYTES`], dan pesan yang gagal
-/// [`Message::validate`] (`InvalidInput`).
+/// `new` rejects messages that fail `allowed_in_part()` or [`Message::validate`], empty encodings,
+/// encodings over [`MAX_MSG_BYTES`] and chunk sizes outside 1..=[`MAX_PART_BYTES`]. An example is
+/// `TransferDone` with 10,000 maximum-length new names. Validation failures return `InvalidInput`.
 #[derive(Debug)]
 pub struct PartWriter {
     stream: u32,
@@ -1045,12 +1026,12 @@ pub struct PartWriter {
 }
 
 impl PartWriter {
-    /// Potongan [`MAX_PART_BYTES`] (rute cepat).
+    /// Fast route chunks of [`MAX_PART_BYTES`].
     pub fn new(stream: u32, msg: &Message) -> io::Result<Self> {
         Self::with_chunk(stream, msg, MAX_PART_BYTES)
     }
 
-    /// Rute lambat: [`MAX_PART_BYTES_SLOW`].
+    /// Slow route chunks of [`MAX_PART_BYTES_SLOW`].
     pub fn new_slow(stream: u32, msg: &Message) -> io::Result<Self> {
         Self::with_chunk(stream, msg, MAX_PART_BYTES_SLOW)
     }
@@ -1066,8 +1047,7 @@ impl PartWriter {
         Self::from_validated(stream, encode(msg), chunk)
     }
 
-    /// Payload yang sudah divalidasi dan boleh dikirim sebagai `Part`.
-    /// Pemanggil sudah memeriksa ukuran potongan.
+    /// Validated payload eligible for `Part`. The caller has checked the chunk size.
     pub(crate) fn from_validated(stream: u32, data: Vec<u8>, chunk: usize) -> io::Result<Self> {
         debug_assert!((1..=MAX_PART_BYTES).contains(&chunk));
         if data.is_empty() || data.len() > MAX_MSG_BYTES {
@@ -1085,7 +1065,7 @@ impl PartWriter {
         })
     }
 
-    /// Panjang total pesan terenkode.
+    /// Total encoded message length.
     pub fn total_len(&self) -> usize {
         self.data.len()
     }
@@ -1098,7 +1078,7 @@ impl Iterator for PartWriter {
             return None;
         }
         let end = (self.offset + self.chunk).min(self.data.len());
-        // total <= MAX_MSG_BYTES < u32::MAX; chunk valid: encode_part tak gagal.
+        // A valid chunk and total <= MAX_MSG_BYTES < u32::MAX guarantee encode_part succeeds.
         let frame = encode_part(
             self.stream,
             self.index,
@@ -1119,22 +1099,14 @@ struct PartStream {
     buf: Vec<u8>,
 }
 
-/// Perakit `Part` untuk SATU koneksi (aliran serentak dibatasi per koneksi).
+/// Reassemble `Part` messages for one connection with a per-connection stream limit.
 ///
-/// `push(body)` menerima isi frame tag 7 dan mengembalikan `Ok(Some(msg))` saat
-/// pesan lengkap, `Ok(None)` bila masih menunggu. Semua galat `InvalidData`
-/// dan merupakan pelanggaran protokol: pemanggil menutup koneksi. Aturan:
-/// - potongan pertama sebuah aliran harus berindeks 0; lalu berurutan tepat
-///   (+1); indeks lompat, ulang, atau mundur ditolak;
-/// - `panjang_total` 0 atau > [`MAX_MSG_BYTES`] ditolak, dan harus sama di semua
-///   potongan aliran itu;
-/// - aliran baru ketika sudah ada [`MAX_PART_STREAMS`] aliran terbuka ditolak;
-/// - total byte yang tiba tidak boleh melebihi `panjang_total`; saat sama,
-///   pesan didecode (`decode`, batas bidang berlaku) dan aliran ditutup (id
-///   boleh dipakai ulang);
-/// - memori hanya bertambah sesuai potongan yang benar-benar tiba (tidak
-///   pernah `with_capacity(panjang_total)`);
-/// - pesan yang `!allowed_in_part()` ditolak.
+/// `push(body)` accepts tag 7 bodies. It returns `Ok(Some(msg))` on completion and `Ok(None)`
+/// while waiting. Close the connection on any `InvalidData` protocol error. Each stream starts at
+/// index zero and increments by exactly one. Its declared total must stay constant within
+/// 1..=[`MAX_MSG_BYTES`]. Reject new streams at [`MAX_PART_STREAMS`] and payloads exceeding the
+/// declared total. Grow memory only for received chunks. At the exact total, decode with field
+/// limits, reject messages disallowed by `allowed_in_part()` and free the stream ID for reuse.
 #[derive(Debug, Default)]
 pub struct PartReader {
     streams: std::collections::HashMap<u32, PartStream>,
@@ -1145,7 +1117,7 @@ impl PartReader {
         Self::default()
     }
 
-    /// Jumlah aliran yang sedang terbuka.
+    /// Number of open streams.
     pub fn open_streams(&self) -> usize {
         self.streams.len()
     }
@@ -1200,9 +1172,9 @@ impl PartReader {
     }
 }
 
-// ---------------------------------------------------------------- tipe kontrak beku
+// ---------------------------------------------------------------- frozen contract types
 
-/// Kelas rute: parameter lease, ukuran `Part`, batas file.
+/// Route class determines lease parameters, `Part` size and file limits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteClass {
@@ -1210,21 +1182,21 @@ pub enum RouteClass {
     Slow,
 }
 
-/// Batas operasional engine.
+/// Engine operating limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Limits {
-    /// Ukuran maksimum satu file di rute cepat (LAN/loopback).
+    /// Maximum file size on fast routes (LAN and loopback).
     pub max_file_bytes_fast: u64,
-    /// Ukuran maksimum satu file di rute lambat (Tailscale relay, BLE); awal 5 MiB.
+    /// Maximum file size on slow routes (Tailscale relay and BLE), initially 5 MiB.
     pub max_file_bytes_slow: u64,
-    /// Transfer bersamaan: 2.
+    /// Two concurrent transfers.
     pub max_concurrent_transfers: u32,
-    /// Kuota cache privat clipboard-file: 2 GiB.
+    /// Private clipboard file cache quota of 2 GiB.
     pub cache_quota_bytes: u64,
-    /// Staging transfer `Suspended` dipertahankan (detik): 120.
+    /// Keep `Suspended` transfer staging for 120 seconds.
     pub suspend_retain_secs: u64,
-    /// Teks clipboard maksimum (byte).
+    /// Maximum clipboard text size in bytes.
     pub max_clip_text_bytes: u64,
 }
 
@@ -1250,7 +1222,7 @@ impl Limits {
     }
 }
 
-/// Masa lease, heartbeat, tenggat grant.
+/// Lease duration, heartbeat interval and grant deadline.
 pub type LeaseTiming = (Duration, Duration, Duration);
 
 /// LAN/loopback: 750 ms, 200 ms, 500 ms.
@@ -1259,15 +1231,15 @@ pub const LEASE_FAST_DEFAULT: LeaseTiming = (
     Duration::from_millis(200),
     Duration::from_millis(500),
 );
-/// Rute lambat: 1500 ms, 400 ms, 1500 ms.
+/// Slow routes use 1500 ms, 400 ms and 1500 ms respectively.
 pub const LEASE_SLOW_DEFAULT: LeaseTiming = (
     Duration::from_millis(1500),
     Duration::from_millis(400),
     Duration::from_millis(1500),
 );
 
-/// Jenis rute aktif ke peer (penentu [`RouteClass`], D-04). IPC:
-/// `"lan" | "tailscale" | "ble" | "loopback"`.
+/// Active peer route determining [`RouteClass`] (D-04). IPC uses `"lan" | "tailscale" | "ble" |
+/// "loopback"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteKind {
@@ -1277,10 +1249,9 @@ pub enum RouteKind {
     Loopback,
 }
 
-// ---------------------------------------------------------------- fokus
+// ---------------------------------------------------------------- focus
 
-/// Status fokus router dan fokus bagi kait (`SharingHooks`). Tidak
-/// melintasi IPC; tampilan IPC-nya `engine::api::FocusState`.
+/// Router focus and hook view (`SharingHooks`). IPC uses `engine::api::FocusState` separately.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FocusView {
     Local,
@@ -1288,20 +1259,21 @@ pub enum FocusView {
     Broadcast { members: Vec<DeviceId> },
 }
 
-/// Sasaran perintah fokus (`EngineCommand::Focus`, masukan router). IPC:
-/// `{ "type": "local" }` atau `{ "type": "peer", "peer": "<hex>" }`.
+/// Router target for `EngineCommand::Focus`. IPC uses `{ "type": "local" }` or `{ "type": "peer",
+/// "peer": "<hex>" }`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "peer", rename_all = "snake_case")]
 pub enum FocusTarget {
     Local,
-    // `layout_doc::hexid` (id32, id32_opt, id32_vec, id32_set, id32_map) = kontrak beku K-5/K-6.
+    // The `layout_doc::hexid` helpers (id32, id32_opt, id32_vec, id32_set, id32_map) implement the
+    // frozen K-5/K-6 contract.
     Peer(#[serde(with = "crate::layout_doc::hexid::id32")] DeviceId),
 }
 
-// ---------------------------------------------------------------- tag kawat
+// ---------------------------------------------------------------- wire tags
 
-/// Tag frame (byte pertama tiap frame koneksi kendali, K-1). Ruang angka 1-7;
-/// BERBEDA dari [`InputKind`] (jenis muatan input, 0-6).
+/// First byte of a control frame (K-1). Frame tags 1–7 occupy a separate namespace from
+/// [`InputKind`] payload kinds 0–6.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameTag {
@@ -1310,9 +1282,9 @@ pub enum FrameTag {
     Response = 3,
     Input = 4,
     End = 5,
-    /// Ditangani `Msg` (satu pesan terenkode), lihat [`encode_msg_frame`].
+    /// `Msg` carries one encoded message. See [`encode_msg_frame`].
     Msg = 6,
-    /// Ditangani `Part` (potongan pesan besar), lihat [`encode_part`].
+    /// `Part` carries a chunk of a large message. See [`encode_part`].
     Part = 7,
 }
 
@@ -1323,7 +1295,7 @@ impl FrameTag {
 }
 
 impl TryFrom<u8> for FrameTag {
-    /// Nilai byte yang tak dikenal.
+    /// Unknown byte value.
     type Error = u8;
     fn try_from(v: u8) -> Result<Self, u8> {
         Ok(match v {
@@ -1339,8 +1311,8 @@ impl TryFrom<u8> for FrameTag {
     }
 }
 
-/// Jenis muatan frame `Input` (byte pertama muatan, K-1). Ruang angka 0-6;
-/// BERBEDA dari [`FrameTag`] (tag frame, 1-7).
+/// First byte of an `Input` payload (K-1). Kinds 0–6 occupy a separate namespace from [`FrameTag`]
+/// values 1–7.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum InputKind {
@@ -1360,7 +1332,7 @@ impl InputKind {
 }
 
 impl TryFrom<u8> for InputKind {
-    /// Nilai byte yang tak dikenal.
+    /// Unknown byte value.
     type Error = u8;
     fn try_from(v: u8) -> Result<Self, u8> {
         Ok(match v {
@@ -1399,7 +1371,7 @@ mod tests {
         }
     }
 
-    /// Satu contoh untuk SETIAP varian `Message` (29), urut sesuai deklarasi.
+    /// One example for each `Message` variant in declaration order.
     pub(crate) fn samples() -> Vec<Message> {
         vec![
             Message::Hello {
@@ -1668,7 +1640,7 @@ mod tests {
 
     #[test]
     fn samples_cover_all_variants() {
-        // indeks varian postcard = byte pertama untuk varian < 128
+        // The first byte is the postcard variant index below 128.
         let idx: Vec<u8> = samples().iter().map(|m| encode(m)[0]).collect();
         assert_eq!(idx, (0..29).collect::<Vec<u8>>());
     }
@@ -1714,7 +1686,7 @@ mod tests {
         assert!(decode(&[127]).is_err());
         assert!(decode(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]).is_err());
         assert!(decode(&[]).is_err());
-        // enum bersarang tak dikenal: Bye { why = 99 }
+        // Unknown nested variant Bye { why = 99 }.
         assert!(decode(&[6, 99]).is_err());
     }
 
@@ -1735,7 +1707,7 @@ mod tests {
         }
     }
 
-    /// Roster (varian 3) dengan prefiks jumlah `n` lalu `pad` byte nol.
+    /// Roster (variant 3) with count prefix `n` followed by `pad` zero bytes.
     fn roster_with_count(n: u64, pad: usize) -> Vec<u8> {
         let mut b = vec![3u8];
         varint(n, &mut b);
@@ -1754,7 +1726,8 @@ mod tests {
             assert!(decode(&roster_with_count(n, 64)).is_err(), "n={n}");
             assert!(decode(&roster_with_count(n, 0)).is_err(), "n={n}");
         }
-        // Di batas dan sisa byte nol: ditolak karena elemen tak valid/terpotong, bukan panik
+        // At the count limit, an invalid or truncated element in the zero padding must fail
+        // without panic.
         assert!(decode(&roster_with_count(MAX_ROSTER as u64, 10)).is_err());
     }
 
@@ -1806,11 +1779,11 @@ mod tests {
         assert!(decode(&encode(&hello("a".repeat(63), "b".repeat(63)))).is_ok());
         assert!(decode(&encode(&hello("a".repeat(64), String::new()))).is_err());
         assert!(decode(&encode(&hello(String::new(), "b".repeat(64)))).is_err());
-        // id monitor 65
+        // 65-byte monitor ID
         let mut m = mon(0);
         m.id = "i".repeat(65);
         assert!(decode(&encode(&Message::MonitorsChanged { monitors: vec![m] })).is_err());
-        // teks clipboard di batas / di atas
+        // Clipboard text at and above the limit
         let clip = |n: usize| Message::ClipData {
             version: 1,
             text: "t".repeat(n),
@@ -1883,7 +1856,7 @@ mod tests {
 
     #[test]
     fn truncated_element_rejected() {
-        // Roster dengan 2 elemen terdeklarasi, hanya 1 lengkap
+        // Roster declares two elements but only one is complete.
         let m = Message::Roster {
             peers: vec![
                 RosterEntry {
@@ -1902,7 +1875,7 @@ mod tests {
 
     #[test]
     fn caps_unknown_bits_behavior() {
-        // Hello kosong: [0, ver=2, name len 0, os=0, caps=0, controller, monitors 0, ...]
+        // Empty Hello [0, ver=2, name len 0, os=0, caps=0, controller, monitors 0, ...]
         let m = Message::Hello {
             version: 2,
             name: String::new(),
@@ -1916,9 +1889,9 @@ mod tests {
         let mut b = encode(&m);
         assert_eq!(&b[..5], &[0, 2, 0, 0, 0]);
         let mut caps = Vec::new();
-        varint(1 << 20, &mut caps); // bit tak dikenal
+        varint(1 << 20, &mut caps); // Unknown bit
         b.splice(4..5, caps);
-        // bitflags 2 mempertahankan bit tak dikenal (kompatibel ke depan).
+        // bitflags 2 preserves unknown bits for forward compatibility.
         match decode(&b).unwrap() {
             Message::Hello { caps, .. } => assert_eq!(caps.bits(), 1 << 20),
             other => panic!("{other:?}"),
@@ -1927,8 +1900,7 @@ mod tests {
 
     #[test]
     fn bounded_works_with_json_too() {
-        // JSON tidak punya size_hint: harus tetap diterima di bawah batas dan
-        // ditolak di atasnya.
+        // JSON lacks size_hint. Accept counts within the limit and reject larger counts.
         let ok = Message::Identify {
             secs: 1,
             labels: (0..32).map(|i| (i, i)).collect(),
@@ -1982,7 +1954,7 @@ mod tests {
         assert_eq!(ok, vec![3, 13, 14, 17, 21, 24]);
     }
 
-    // ------------------------------------------------------------ frame Msg / Part
+    // ------------------------------------------------------------ Msg / Part frames
 
     #[test]
     fn msg_frame_over_16k_rejected() {
@@ -1994,7 +1966,7 @@ mod tests {
         let b = encode(&m);
         assert!(b.len() > MAX_INLINE_MSG_BYTES);
         assert!(decode_msg_frame(&b).is_err());
-        // tepat di batas diterima
+        // Accept the exact limit.
         let mut bytes = encode(&Message::ClipData {
             version: 1,
             text: String::new(),
@@ -2028,7 +2000,7 @@ mod tests {
         assert!(encode(&m).len() > MAX_INLINE_MSG_BYTES);
         for chunk in [MAX_PART_BYTES, MAX_PART_BYTES_SLOW, 1000, 1] {
             if chunk == 1 {
-                continue; // terlalu banyak frame untuk uji unit
+                continue; // Too many frames for a unit test.
             }
             assert_eq!(through_parts(&m, chunk), m);
         }
@@ -2052,8 +2024,8 @@ mod tests {
         let m = big_done(1);
         assert!(PartWriter::with_chunk(1, &m, 0).is_err());
         assert!(PartWriter::with_chunk(1, &m, MAX_PART_BYTES + 1).is_err());
-        // melampaui MAX_MSG_BYTES: tes pesan 1 MiB teks x3 tidak mungkin (batas bidang);
-        // pakai TransferOffer dengan 10.000 path 4096 byte.
+        // To exceed MAX_MSG_BYTES, use a TransferOffer with 10,000 paths of 4096 bytes each. Field
+        // limits rule out using three 1 MiB text values.
         let huge = Message::TransferOffer {
             offer: [0; 16],
             origin: origin(),
@@ -2076,8 +2048,8 @@ mod tests {
 
     #[test]
     fn worst_case_transfer_done_exceeds_msg_limit() {
-        // 10.000 entri dengan renamed 255 byte melebihi MAX_MSG_BYTES; pengirim
-        // memakai `transfer_done_bounded` (K-D1, diuji di tests/proto_bounds.rs).
+        // 10,000 entries with 255-byte new names exceed MAX_MSG_BYTES. Senders use
+        // `transfer_done_bounded` (K-D1, tested in tests/proto_bounds.rs).
         let m = Message::TransferDone {
             offer: [0; 16],
             entries: vec![
@@ -2135,14 +2107,14 @@ mod tests {
     fn out_of_order_parts_rejected() {
         let fr = done_frames(1, 2000, 1000);
         assert!(fr.len() > 3);
-        // indeks lompat
+        // Skipped index
         let mut r = PartReader::new();
         assert!(r.push(&fr[0]).unwrap().is_none());
         assert!(r.push(&fr[2]).is_err());
-        // aliran baru tidak mulai dari 0
+        // First index above zero
         let mut r = PartReader::new();
         assert!(r.push(&fr[1]).is_err());
-        // ulang
+        // Duplicate index
         let mut r = PartReader::new();
         r.push(&fr[0]).unwrap();
         assert!(r.push(&fr[0]).is_err());
@@ -2156,7 +2128,7 @@ mod tests {
         }
         assert_eq!(r.open_streams(), MAX_PART_STREAMS);
         assert!(r.push(&done_frames(99, 2000, 1000)[0]).is_err());
-        // aliran yang ada tetap bisa lanjut dan selesai; lalu slot bebas
+        // Existing streams can finish and release their slots.
         let fr = done_frames(0, 2000, 1000);
         let mut got = None;
         for f in &fr[1..] {
@@ -2176,12 +2148,12 @@ mod tests {
         assert!(r.push(&frame(1, 0, u32::MAX, b"x")).is_err());
         assert!(r.push(&frame(1, 0, 0, b"x")).is_err());
         assert_eq!(r.open_streams(), 0);
-        // total berubah di tengah aliran
+        // Total changes midstream
         let fr = done_frames(1, 2000, 1000);
         let p0 = decode_part(&fr[0]).unwrap();
         r.push(&fr[0]).unwrap();
         assert!(r.push(&frame(1, 1, p0.total_len + 1, &[0u8; 10])).is_err());
-        // data melebihi total
+        // Data exceeds the declared total
         let mut r = PartReader::new();
         assert!(r.push(&frame(2, 0, 5, b"abcdef")).is_err());
     }
@@ -2196,7 +2168,7 @@ mod tests {
 
     #[test]
     fn disallowed_message_via_part_rejected() {
-        // Ping lewat Part: dirakit manual
+        // Manually assembled Ping in Part frames
         let bytes = encode(&Message::Ping { n: 5 });
         let mut r = PartReader::new();
         assert!(r.push(&frame(1, 0, bytes.len() as u32, &bytes)).is_err());
@@ -2208,7 +2180,7 @@ mod tests {
         let junk = vec![0xFFu8; 100];
         let mut r = PartReader::new();
         assert!(r.push(&frame(1, 0, 100, &junk)).is_err());
-        // Roster valid dengan sisa byte
+        // Valid Roster with trailing bytes
         let mut b = encode(&Message::Roster { peers: vec![] });
         b.push(0);
         assert!(r.push(&frame(2, 0, b.len() as u32, &b)).is_err());

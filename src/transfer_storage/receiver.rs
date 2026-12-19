@@ -202,12 +202,12 @@ impl Receiver {
         self.stage.publish(name)
     }
 
-    /// Entri tingkat atas manifest: (indeks, nama), urut manifest.
+    /// Top-level manifest indices and names in manifest order.
     pub fn top_level(&self) -> Vec<(u32, String)> {
         self.tops.clone()
     }
 
-    /// Indeks entri tingkat atas yang masih di staging (belum berstatus akhir).
+    /// Indices of top-level entries still staged without a final outcome.
     pub fn pending(&self) -> Vec<u32> {
         self.tops
             .iter()
@@ -216,7 +216,7 @@ impl Receiver {
             .collect()
     }
 
-    /// Semua hasil akhir (terbit, dilewati, gagal) sejauh ini, urut indeks.
+    /// Final outcomes so far (published, skipped or failed), ordered by index.
     pub fn outcomes(&self) -> Vec<(u32, PublishOutcome)> {
         self.done
             .iter()
@@ -224,21 +224,17 @@ impl Receiver {
             .collect()
     }
 
-    /// Terbitkan per entri tingkat atas dengan rename tanpa-menimpa. Hanya bila
-    /// transfer lengkap, tidak gagal, dan `publish` belum dipakai (selain itu
-    /// `InvalidInput`). Indeks tak dikenal atau nama `Rename` tidak sah ditolak
-    /// (`InvalidInput`) sebelum menyentuh apa pun; aksi untuk entri yang sudah
-    /// berstatus akhir diabaikan. Hanya entri baru yang memakai `Keep` secara
-    /// default. Konflik memerlukan aksi eksplisit pada percobaan berikutnya.
-    /// `authorize` dipanggil sebelum tiap rename/hapus; `Err` menghentikan
-    /// panggilan (yang sudah terbit tetap terbit dan tercatat di `outcomes`).
-    /// `Conflict` (nama terpakai atau nama cadangan `.tetituts-`) bukan status
-    /// akhir: entri tetap di staging. Volume tanpa rename eksklusif mengembalikan
-    /// `Unsupported`, dan entri tetap pending. Galat I/O lain = `Failed` (pohon staging
-    /// entri dihapus). Setelah semua entri berstatus akhir staging dihapus.
-    /// Kembalian: hasil entri yang disentuh panggilan ini, urut manifest.
-    /// Di Windows, entri sibuk juga tetap di staging sebagai konflik.
-    /// Symlink atau junction di staging dihapus sebagai link dan berstatus Failed.
+    /// Publish top-level entries individually with exclusive rename. Require a complete, valid
+    /// transfer that has never used `publish`. Reject invalid state, unknown indices and invalid
+    /// `Rename` names with `InvalidInput` before making changes. Ignore actions on finalized
+    /// entries. Only new entries default to `Keep`. Conflicts require an explicit retry action.
+    /// Call `authorize` before each rename or deletion. An error stops the call and preserves
+    /// published entries in `outcomes`. Occupied or reserved `.tetituts-` names stay staged as
+    /// `Conflict`. Volumes lacking exclusive rename return `Unsupported` and leave entries
+    /// pending. Other I/O errors produce `Failed` and remove the affected staging tree. Remove
+    /// staging once all outcomes are final. Return outcomes touched by this call in manifest
+    /// order. On Windows, busy entries also stay staged as conflicts. Remove staged symlinks and
+    /// junctions as links and mark them Failed.
     pub fn publish_entries(
         &mut self,
         actions: &[(u32, PublishAction)],

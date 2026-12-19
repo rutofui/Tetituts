@@ -1,18 +1,15 @@
-//! `BlockingDuplex`: adaptor `DuplexIo` non-blocking -> `Read`/`Write` blocking
-//! bertenggat lewat `set_waker` + condvar (WS-10 sub-tugas 6; dipakai `Connection`
-//! di atas kanal logis BLE dan pasangan memori).
+//! `BlockingDuplex` adapts nonblocking `DuplexIo` to blocking `Read` and `Write`
+//! with deadlines via `set_waker` and a condition variable (WS-10, task 6).
+//! `Connection` uses it for logical BLE channels and in-memory pairs.
 //!
-//! Desain anti-wakeup-hilang: waker hanya menaikkan penghitung `epoch` di mutex
-//! kecil `Notify` (terpisah dari mutex aliran) lalu `notify_all`. Pembaca/penulis
-//! membaca `epoch` SEBELUM memanggil `try_*` dan hanya menunggu bila `epoch`
-//! belum berubah, jadi waker yang berjalan di dalam `try_*` (thread sama) atau
-//! di thread lain kapan saja tidak pernah hilang, dan waker tidak pernah
-//! mengunci mutex aliran (tanpa deadlock).
+//! The waker increments `epoch` under a dedicated `Notify` mutex and calls
+//! `notify_all`. Readers and writers sample `epoch` before `try_*` and wait only
+//! if it is unchanged. This preserves notifications even during a same-thread
+//! callback inside `try_*`. The waker never acquires the stream mutex.
 //!
-//! Semantik setelah `DuplexShutdown::shutdown()`: `read` -> `Ok(0)` (EOF),
-//! `write` -> `BrokenPipe`; penunggu dibangunkan. `shutdown` idempoten.
-//! `into_inner` setelah shutdown -> `BrokenPipe`. Waker yang terpasang tetap ada
-//! pada aliran yang dikembalikan; pemilik baru wajib memanggil `set_waker`.
+//! `DuplexShutdown::shutdown()` is idempotent and wakes waiters. Subsequent
+//! reads return `Ok(0)` (EOF), while writes and `into_inner` return `BrokenPipe`.
+//! A returned stream retains its waker, so the new owner must call `set_waker`.
 
 use crate::ports::DuplexIo;
 use std::io::{self, Read, Write};
@@ -41,13 +38,13 @@ impl Shared {
         self.cv.notify_all();
     }
 
-    /// `(epoch, closed)` saat ini.
+    /// Current `(epoch, closed)` pair.
     fn snapshot(&self) -> (u64, bool) {
         let n = lock(&self.notify);
         (n.epoch, n.closed)
     }
 
-    /// Tunggu sampai `epoch` berubah dari `seen`, ditutup, atau tenggat.
+    /// Wait for `epoch` to differ from `seen`, closure or the deadline.
     fn wait(&self, seen: u64, deadline: Option<Instant>) -> io::Result<()> {
         let mut n = lock(&self.notify);
         while n.epoch == seen && !n.closed {
@@ -75,7 +72,7 @@ pub struct BlockingDuplex {
     deadline: Option<Instant>,
 }
 
-/// Pegangan pemutus yang dapat diklon dan dikirim ke thread lain.
+/// Cloneable shutdown handle that can move between threads.
 #[derive(Clone)]
 pub struct DuplexShutdown {
     shared: Arc<Shared>,
@@ -95,15 +92,15 @@ impl BlockingDuplex {
             }
         }));
         *lock(&shared.stream) = Some(io);
-        // Aliran bisa sudah siap sebelum waker dipasang; epoch awal 0 aman karena
-        // tiap operasi selalu mencoba `try_*` dulu.
+        // The stream may be ready before waker registration. An initial epoch of zero is safe
+        // because every operation tries `try_*` first.
         Self {
             shared,
             deadline: None,
         }
     }
 
-    /// Tenggat absolut untuk baca/tulis berikutnya; `None` = tanpa tenggat.
+    /// Absolute deadline for the next read or write. `None` disables the deadline.
     pub fn set_deadline(&mut self, deadline: Option<Instant>) {
         self.deadline = deadline;
     }
@@ -114,9 +111,8 @@ impl BlockingDuplex {
         }
     }
 
-    /// Kembalikan aliran non-blocking (untuk `NbIo::Generic`). Waker lama tidak
-    /// lagi dipakai; pemilik baru wajib memanggil `set_waker` sendiri. Setelah
-    /// shutdown -> `BrokenPipe`.
+    /// Return the nonblocking stream for `NbIo::Generic`. The new owner must register its own
+    /// waker with `set_waker`. Return `BrokenPipe` after shutdown.
     pub fn into_inner(self) -> io::Result<Box<dyn DuplexIo>> {
         if self.shared.snapshot().1 {
             return Err(io::Error::new(
@@ -157,7 +153,7 @@ impl BlockingDuplex {
 }
 
 impl DuplexShutdown {
-    /// Idempoten; boleh dari thread mana pun.
+    /// Idempotent and safe to call from any thread.
     pub fn shutdown(&self) {
         {
             let mut n = lock(&self.shared.notify);
@@ -180,7 +176,7 @@ impl Read for BlockingDuplex {
             return Ok(0);
         }
         match self.run(|s| s.try_read(buf)) {
-            // Setelah shutdown lokal, baca = EOF.
+            // Reads return EOF after local shutdown.
             Err(e) if e.kind() == io::ErrorKind::BrokenPipe && self.shared.snapshot().1 => Ok(0),
             other => other,
         }
@@ -244,7 +240,7 @@ mod tests {
         let el = start.elapsed();
         assert!(el >= Duration::from_millis(140), "{el:?}");
         assert!(el < Duration::from_secs(10), "{el:?}");
-        // tenggat sudah lewat sebelum mulai
+        // Deadline already expired at entry.
         b.set_deadline(Some(Instant::now() - Duration::from_millis(1)));
         assert_eq!(
             b.read(&mut buf).unwrap_err().kind(),
@@ -303,7 +299,7 @@ mod tests {
 
     #[test]
     fn bulk_transfer_both_directions_intact() {
-        const LEN: usize = 300 * 1024; // kelipatan 100 bukan wajib; chunks menangani sisa
+        const LEN: usize = 300 * 1024; // chunks handles any remainder.
         let (mut a, mut b) = pair(DuplexOpts {
             mtu: Some(20),
             capacity: 1024,
@@ -314,8 +310,8 @@ mod tests {
         let da = pattern(LEN, 1);
         let db = pattern(LEN, 2);
         let (ea, eb) = (db.clone(), da.clone());
-        // Lockstep per potongan 100 byte (tulis lalu baca persis 100): kedua arah
-        // aktif serentak dan penyangga terbatas tak pernah saling mengunci.
+        // Each side writes and then reads exactly 100 bytes per step. Both directions progress
+        // concurrently without deadlocking the bounded buffers.
         let side = |mut s: BlockingDuplex, send: Vec<u8>, expect: Vec<u8>| {
             thread::spawn(move || {
                 let mut got = Vec::with_capacity(expect.len());
@@ -401,7 +397,7 @@ mod tests {
         let t = thread::spawn(move || {
             thread::sleep(Duration::from_millis(100));
             h.shutdown();
-            h.shutdown(); // idempoten
+            h.shutdown(); // Idempotent
         });
         let mut buf = [0u8; 8];
         assert_eq!(b.read(&mut buf).unwrap(), 0);
@@ -428,7 +424,7 @@ mod tests {
         let (mut a, b) = pair(DuplexOpts::default());
         let h = b.shutdown_handle();
         let mut raw = b.into_inner().unwrap();
-        h.shutdown(); // sudah tak berefek pada aliran
+        h.shutdown(); // No longer affects the stream.
         a.write_all(b"hi").unwrap();
         let mut buf = [0u8; 8];
         assert_eq!(raw.try_read(&mut buf).unwrap(), 2);
