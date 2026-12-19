@@ -42,9 +42,10 @@ impl Edges {
     // Only one attempt can be live. Its record is always the newest.
     fn finish(&mut self, outcome: EdgeOutcome, now: Instant) -> Option<Attempt> {
         let a = self.current.take()?;
-        let last = self.history.back_mut().unwrap();
-        last.outcome = outcome;
-        last.elapsed_ms = millis(now.saturating_duration_since(a.started));
+        if let Some(last) = self.history.back_mut() {
+            last.outcome = outcome;
+            last.elapsed_ms = millis(now.saturating_duration_since(a.started));
+        }
         Some(a)
     }
 
@@ -73,12 +74,17 @@ impl Edges {
 
     pub(super) fn tick(&mut self, now: Instant, ev: &EvTx) {
         if self.deadline().is_some_and(|d| now >= d) {
-            let reason = match self.current.as_ref().unwrap().status {
-                EdgeStatus::Held => EdgeFailure::Held,
-                EdgeStatus::Offline => EdgeFailure::Offline,
-                EdgeStatus::Mode => EdgeFailure::Mode,
-                EdgeStatus::Display => EdgeFailure::Display,
-                EdgeStatus::Requested(_) | EdgeStatus::Disarmed => unreachable!(),
+            // This thread also carries live input, so a broken invariant
+            // must drop the attempt instead of stopping the controller.
+            let reason = match self.current.as_ref().map(|a| a.status) {
+                Some(EdgeStatus::Held) => EdgeFailure::Held,
+                Some(EdgeStatus::Offline) => EdgeFailure::Offline,
+                Some(EdgeStatus::Mode) => EdgeFailure::Mode,
+                Some(EdgeStatus::Display) => EdgeFailure::Display,
+                Some(EdgeStatus::Requested(_) | EdgeStatus::Disarmed) | None => {
+                    self.cancel(now);
+                    return;
+                }
             };
             self.resolve(Some(reason), false, now, ev);
         }

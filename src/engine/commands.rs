@@ -48,7 +48,8 @@ impl Engine {
             ));
         }
         match cmd {
-            Cmd::GetEdgeAttempts => unreachable!("controller replies directly"),
+            // `handle_call` forwards this to the control thread first.
+            Cmd::GetEdgeAttempts => Err(invalid("Edge diagnostics are unavailable here.")),
             Cmd::ReleaseLifecycle(epoch) if self.lifecycle.permits(epoch) => {
                 self.unfence();
                 Ok(Reply::Done)
