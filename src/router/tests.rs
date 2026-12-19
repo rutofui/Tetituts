@@ -1231,3 +1231,33 @@ fn shared_only_blocks_non_shared_peers_and_allows_shared_ones() {
     rig.pointer(100 + 500, 50 + 300);
     assert_eq!(requests(&rig.push_right(500))[0].0, B);
 }
+
+#[test]
+fn lost_up_reconciliation_requires_a_clean_local_probe() {
+    let mut rig = Rig::observe();
+    let key = Control::Key(4);
+    rig.input(Input::Down(key));
+    rig.held.set_error(true);
+    assert!(requests(&rig.push_right(200)).is_empty());
+    assert!(rig.r.visible_held.contains(&key));
+    rig.held.set_error(false);
+    rig.held.set_held(true);
+    assert!(requests(&rig.push_right(200)).is_empty());
+    assert!(rig.r.visible_held.contains(&key));
+
+    rig.send(RouterIn::Focus(FocusTarget::Peer(B)));
+    let out = rig.r.tick(rig.now + GRANT, &rig.held);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        RouterOut::Unavailable {
+            reason: UnavailableReason::Held,
+            ..
+        }
+    )));
+    rig.held.set_held(false);
+    rig.now += GRANT;
+    let out = rig.push_right(200);
+    assert_eq!(requests(&out).len(), 1);
+    assert!(sends(&out).is_empty());
+    assert!(rig.r.visible_held.is_empty());
+}

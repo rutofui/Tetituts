@@ -3278,3 +3278,56 @@ fn broadcast_outcomes_to_a_shared_peer_stay_classic() {
     assert!(quiet(&mut belief, FOLLOW));
     assert!(!belief.usable(B));
 }
+
+fn shared_return_after_lost_up(own_mouse: bool) {
+    let mut mesh = Mesh::new(2);
+    for id in [HOST, B] {
+        mesh.cmd(id, CtlCmd::SharedOnly(false));
+    }
+    let pointer = |x| Captured::Pointer {
+        x,
+        y: 540,
+        at: Instant::now(),
+    };
+    mesh.motion(B, -10, 0);
+    mesh.emit(B, pointer(60));
+    mesh.emit(B, pointer(0));
+    assert_eq!(mesh.focus(B), FocusView::Peer(HOST));
+
+    // The local tap saw the press but lost its release. Only the OS probe
+    // knows the button is up. Neither peer should receive a synthetic Up.
+    mesh.input(HOST, Input::Down(Btn::Button(1)));
+    mesh.at(HOST).src.set_any_held(false);
+    if own_mouse {
+        mesh.emit(HOST, pointer(1800));
+        mesh.emit(HOST, pointer(1919));
+    } else {
+        mesh.motion(B, -80, 0);
+        mesh.motion(B, 100, 0);
+    }
+    assert_eq!(
+        mesh.seen(B, HOST, |msg| matches!(
+            msg,
+            Message::LeaseRequest {
+                purpose: LeasePurpose::Focus
+            }
+        )),
+        1
+    );
+    assert_eq!(mesh.focus(HOST), FocusView::Peer(B));
+    assert!(matches!(
+        mesh.at(B).sink.inputs()[..],
+        [Input::MoveTo { x: 0, .. }]
+    ));
+    mesh.clean();
+}
+
+#[test]
+fn field_lost_up_own() {
+    shared_return_after_lost_up(true);
+}
+
+#[test]
+fn field_lost_up_follower() {
+    shared_return_after_lost_up(false);
+}

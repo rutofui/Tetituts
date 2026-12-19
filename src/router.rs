@@ -827,6 +827,18 @@ impl Router {
                 .any(|c| !matches!(c, Control::Button(_)))
     }
 
+    // Only reconcile at a local edge, before requesting a lease. The OS can
+    // contradict a lost Up, but a failed probe can never prove a release.
+    // No Up is generated and the remote control ledger is untouched.
+    fn edge_blocked(&mut self, held: &dyn HeldProbe) -> bool {
+        debug_assert!(self.is_local());
+        if matches!(held.any_held(), Ok(false)) {
+            self.visible_held.clear();
+            return false;
+        }
+        self.blocked_visible(&AssumeHeld)
+    }
+
     fn source_unavailable(&self) -> Option<UnavailableReason> {
         match self.method {
             Method::None => Some(UnavailableReason::NoSource),
@@ -1055,10 +1067,10 @@ impl Router {
         let Some(Target::Peer { to, cursor }) = self.edge_target(e, along(e.edge.side(), g)) else {
             return;
         };
-        if self.blocked_visible(held) {
+        let edge = e.edge.clone();
+        if self.edge_blocked(held) {
             return;
         }
-        let edge = e.edge.clone();
         self.home = Some((x, y));
         self.state = self.launch_focus(to, cursor, Some(edge), false, now, out);
     }
@@ -1381,7 +1393,7 @@ impl Router {
         self.activation = Some(activation);
         self.home = Some((x, y));
         self.last_pos = Some((x, y));
-        if self.blocked_visible(held) {
+        if self.edge_blocked(held) {
             self.state = State::Switching(Switching {
                 phase: Phase::Free(Action::Focus {
                     to,
