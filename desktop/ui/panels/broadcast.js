@@ -1,6 +1,7 @@
 import { deviceLabel } from "../lib/device-label.js";
 import { displayIndex } from "../lib/displays.js";
 import { broadcastReceivers, sessionView } from "../lib/session.js";
+import { matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
 import { preventRepeatedEnter } from "../lib/dom.js";
 
 const MODES = [
@@ -239,7 +240,8 @@ export function mount(root, ctx) {
   ctrlHint.append(openSettings);
   const body = el("div");
   const msgLive = el("p", "", { "aria-live": "polite", "data-role": "message" });
-  const frame = [el("h2", "Broadcast"), stateLive, ctrlHint, body, msgLive];
+  const support = el("span", "", { "data-role": "support", "data-support": "broadcast" });
+  const frame = [el("h2", "Broadcast"), support, stateLive, ctrlHint, body, msgLive];
   const setText = (e, t) => { if (e.textContent.replace(/\u00a0$/, "") !== t) e.textContent = t; };
   let lastSig = null;
   let dead = false; // N3-1: IPC yang selesai setelah unmount tidak boleh memasang kerangka lagi
@@ -262,6 +264,9 @@ export function mount(root, ctx) {
   }
 
   function draw() {
+    renderSupportLabel(support, supportFor(state?.support, {
+      os: matrixOs(state?.backends, ctx.os), role: "controller", feature: "broadcast",
+    }));
     if (root.children[0] !== frame[0]) root.replaceChildren(...frame);
     const receivers = active() ? broadcastReceivers(state) : new Set();
     const count = receivers.size;

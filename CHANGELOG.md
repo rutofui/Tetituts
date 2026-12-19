@@ -7,10 +7,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 ## [Unreleased]
 
 ### Changed
+- **Alpha scope.** Core testing covers mouse and keyboard control, clipboard text and file transfers on macOS and Windows x64 over LAN. [Physical validation remains pending](docs/matriks-kemampuan.md). Shared pointer, Broadcast, Bluetooth LE, Wayland and drag and drop are experimental and unverified on physical devices.
 - **First-time pairing** starts on Home. Select multiple features on one computer and review the request on the other. Older builds and repeat pairings still support manual permission choices.
 - **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.
 
 ### Fixed
+- **Switching controllers** refreshes the connection immediately so the next permissions check no longer interrupts newly acquired focus.
 - **Pairing again** respects newer permission changes, forgotten devices and controller settings, even when the final reply arrives late. Removing file access clears the device’s quick transfer options for that direction.
 - **Pairing guidance** keeps the current code active after admission closes, follows the screen holding the shared pointer and shows Mac input permissions for the selected role.
 - **Pairing confirmation** restores the code and your choices if you close the waiting dialog and the app then fails to submit your confirmation.

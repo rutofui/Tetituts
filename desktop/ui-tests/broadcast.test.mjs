@@ -42,6 +42,22 @@ async function idle({ ok = false } = {}) {
   m.panel.update(raw.state);
   return { m, raw };
 }
+test("Broadcast reports physical verification separately from input capture", async () => {
+  const { m, raw } = await idle();
+  const badge = m.root.querySelector('[data-support="broadcast"]');
+  assert.equal(badge.textContent, "Experimental");
+  assert.equal(badge.getAttribute("aria-label"), "Experimental. Unverified on physical devices.");
+  assert.equal(badge.getAttribute("tabindex"), "0");
+  const cell = { os: "windows", role: "controller", route: "lan", status: "passed" };
+  const state = { ...raw.state, backends: { session: "windows" } };
+  m.panel.update({ ...state, support: [{ ...cell, feature: "capture" }] });
+  assert.equal(badge.textContent, "Experimental");
+  m.panel.update({ ...state, support: [{ ...cell, feature: "broadcast" }] });
+  assert.equal(badge.hidden, true);
+  assert.equal(badge.getAttribute("tabindex"), null);
+  m.panel.unmount();
+});
+
 const pick = (m, id, on = true) => { const b = row(m.root, id).querySelector("input"); b.checked = on; b.dispatch("change"); };
 
 test("render dari fixture: anggota, monitor, mode, tombol", async () => {
