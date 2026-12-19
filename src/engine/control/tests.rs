@@ -3530,3 +3530,49 @@ fn edge_notice_for_lost_shared_handoff_keeps_automatic_follow_quiet() {
         .iter()
         .any(|e| matches!(e, CtlEvent::EdgeFailed(_))));
 }
+
+fn direct_reversal(mouse: DeviceId) {
+    let mut m = Mesh::new(2);
+    for id in [HOST, B] {
+        m.cmd(id, CtlCmd::SharedOnly(false));
+    }
+    for x in [60, 0] {
+        m.emit(
+            B,
+            Captured::Pointer {
+                x,
+                y: 540,
+                at: Instant::now(),
+            },
+        );
+    }
+    assert_eq!(m.focus(B), FocusView::Peer(HOST));
+    assert_eq!(m.focus(HOST), FocusView::Local);
+    // Stay clamped at the entry pixel. A single small sample could be noise.
+    m.motion(mouse, 4, 0);
+    if mouse == HOST {
+        m.emit(
+            HOST,
+            Captured::Pointer {
+                x: 1919,
+                y: 540,
+                at: Instant::now(),
+            },
+        );
+    }
+    assert_eq!(m.focus(HOST), FocusView::Local);
+    m.motion(mouse, 4, 0);
+    assert_eq!(m.focus(HOST), FocusView::Peer(B));
+    assert_eq!(m.focus(B), FocusView::Local);
+    m.clean();
+}
+
+#[test]
+fn direct_reversal_on_holder() {
+    direct_reversal(HOST);
+}
+
+#[test]
+fn direct_reversal_on_follower() {
+    direct_reversal(B);
+}

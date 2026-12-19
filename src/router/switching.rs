@@ -142,6 +142,7 @@ impl Router {
         self.state = State::Local;
         self.home = None;
         self.armed = false;
+        self.entry_motion = None;
         self.stale.clear();
         self.motion_acc = (0, 0);
         if let Some(p) = at {

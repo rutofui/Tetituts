@@ -520,6 +520,8 @@ pub struct Router {
     /// Penyangga histeresis: lintas baru hanya setelah kursor pernah menjauh
     /// dari tepi sejak kembali lokal atau gagal pindah.
     armed: bool,
+    // Raw motion since shared entry. Pointer position echoes must not count twice.
+    entry_motion: Option<Pt>,
     /// Posisi OS tempat kursor berangkat (untuk `Release.at` bila tidak ada
     /// posisi lain).
     home: Option<(i32, i32)>,
@@ -595,6 +597,7 @@ impl Router {
             last_pos: None,
             motion_acc: (0, 0),
             armed: true,
+            entry_motion: None,
             home: None,
             poll_at: None,
         }
@@ -758,11 +761,12 @@ impl Router {
                     self.last_pos = Some((x, y));
                     if (dx, dy) == (0, 0) {
                         // `MoveTo` masuk (pointer baru diserahkan ke sini):
-                        // penempatan saja, bukan dorongan. Seperti kembali
-                        // lokal, tepi baru aktif lagi setelah ditinggalkan.
+                        // penempatan saja, bukan dorongan.
                         self.motion_acc = (0, 0);
                         self.armed = !self.at_any_edge();
+                        self.entry_motion = (!self.armed).then_some((0, 0));
                     } else {
+                        self.note_entry_motion((i64::from(dx), i64::from(dy)));
                         self.motion_acc.0 = self.motion_acc.0.saturating_add(i64::from(dx));
                         self.motion_acc.1 = self.motion_acc.1.saturating_add(i64::from(dy));
                         // Dorongan pengikut hanya menyeberang ke peer BERSAMA:
@@ -994,6 +998,7 @@ impl Router {
         }
         if !self.at_any_edge() {
             self.armed = true;
+            self.entry_motion = None;
         }
         self.try_cross_observe(delta, now, held, out);
     }
@@ -1051,6 +1056,19 @@ impl Router {
             .any(|e| e.src_dev == self.self_hex && e.src_rect == lm.rect && on_edge(&e.edge, g))
     }
 
+    fn note_entry_motion(&mut self, delta: Pt) {
+        if let Some(acc) = self.entry_motion.as_mut() {
+            let add = |prev: i64, d: i64| {
+                if d != 0 && d.signum() != prev.signum() {
+                    d
+                } else {
+                    prev.saturating_add(d)
+                }
+            };
+            *acc = (add(acc.0, delta.0), add(acc.1, delta.1));
+        }
+    }
+
     fn try_cross_observe(
         &mut self,
         delta: Pt,
@@ -1058,7 +1076,10 @@ impl Router {
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
     ) {
-        if !self.armed || !matches!(self.state, State::Local) || self.method != Method::Observe {
+        if (!self.armed && self.entry_motion.is_none())
+            || !matches!(self.state, State::Local)
+            || self.method != Method::Observe
+        {
             return;
         }
         let Some((x, y)) = self.last_pos else { return };
@@ -1094,6 +1115,15 @@ impl Router {
             return;
         };
         let e = &self.edges[i];
+        if let Some(motion) = self.entry_motion {
+            // Ignore small residual movement on arrival, but accept a deliberate
+            // reversal even when the OS keeps reporting the same boundary pixel.
+            if outward(e.edge.side(), motion) < 8 {
+                return;
+            }
+            self.armed = true;
+            self.entry_motion = None;
+        }
         let Some(Target::Peer { to, cursor }) = self.edge_target(e, along(e.edge.side(), g)) else {
             let why = if !self.peers.contains_key(&e.dst_dev) {
                 EdgeStatus::Offline
@@ -1183,6 +1213,7 @@ impl Router {
                         let d = (i64::from(dx), i64::from(dy));
                         self.motion_acc.0 = self.motion_acc.0.saturating_add(d.0);
                         self.motion_acc.1 = self.motion_acc.1.saturating_add(d.1);
+                        self.note_entry_motion(d);
                         self.try_cross_observe(d, now, held, out);
                     }
                 }
