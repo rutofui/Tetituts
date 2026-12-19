@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 ### Fixed
 - **Shared pointer** can cross straight back from the entry pixel with a deliberate outward push.
 - **Screen edges** recover from a missed key or mouse button release once the system confirms that nothing is held.
+- **Screen edges on macOS** no longer stay blocked by a key that macOS still lists as pressed after its release was lost. A key counts as held only while it shows recent key activity, and a modifier only while its flag is set.
 - **Switching controllers** refreshes the connection immediately so the next permissions check no longer interrupts newly acquired focus.
 - **Device switching** now reports that the destination is offline when its connection drops before control is granted. Previously the pointer returned to this computer without a message.
 - **Pairing again** respects newer permission changes, forgotten devices and controller settings, even when the final reply arrives late. Removing file access clears the device’s quick transfer options for that direction.

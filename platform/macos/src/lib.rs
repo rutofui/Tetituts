@@ -11,6 +11,8 @@
 
 #[cfg(any(target_os = "macos", test))]
 mod event_flags;
+#[cfg(any(target_os = "macos", test))]
+mod held;
 pub mod keymap;
 pub mod repeat;
 
