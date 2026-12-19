@@ -41,6 +41,8 @@
 
 pub mod api;
 pub mod control;
+pub mod diagnostics;
+use diagnostics::Event as Diagnostic;
 pub mod net;
 pub mod sharing;
 
@@ -330,13 +332,20 @@ pub(crate) enum Ev {
 /// Pengirim ke aktor. Murah di-klon; dipegang semua thread pembantu.
 #[derive(Clone)]
 pub(crate) struct EvTx {
+    diagnostics: diagnostics::Diagnostics,
     tx: SyncSender<Ev>,
 }
 
 impl EvTx {
     pub fn channel() -> (EvTx, Receiver<Ev>) {
         let (tx, rx) = mpsc::sync_channel(EV_CAPACITY);
-        (EvTx { tx }, rx)
+        (
+            EvTx {
+                tx,
+                diagnostics: Default::default(),
+            },
+            rx,
+        )
     }
 
     /// Blocking bila kanal penuh. `false` bila aktor sudah berhenti.
@@ -363,6 +372,7 @@ impl EvTx {
     }
 
     pub fn ctl(&self, ev: CtlEvent) -> bool {
+        self.diagnostics.control(&ev);
         self.send(Ev::Ctl(ev))
     }
     pub fn session(&self, up: SessionUp) -> bool {

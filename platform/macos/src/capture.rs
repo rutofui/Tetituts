@@ -658,7 +658,9 @@ impl Decoder {
 
 // ------------------------------------------------------------ tap
 
+use tetituts::ports::TapObserver;
 struct Shared {
+    log: TapObserver,
     state: Mutex<CaptureSettings>,
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
     suppress_since: Mutex<Option<Instant>>,
@@ -670,8 +672,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Arc<Shared> {
+    fn new(log: TapObserver) -> Arc<Shared> {
         Arc::new(Shared {
+            log,
             state: Mutex::new(CaptureSettings::default()),
             suppress_since: Mutex::new(None),
             cancel: AtomicBool::new(false),
@@ -926,11 +929,13 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     if kind >= 0xffff_fffe {
         // Tap dimatikan sistem (timeout/input pengguna). Dalam Suppress: jangan nyalakan
         // lagi, minta turun ke Observe. Dalam Observe: nyalakan lagi.
+        (cb.shared.log)(false);
         match tap_disabled_action(cb.suppress) {
             TapAction::Reenable => {
                 cb.owners.local.retain(Physical::held);
                 cb.owners.remote.retain(Physical::held);
                 unsafe { CGEventTapEnable(cb.tap, true) };
+                (cb.shared.log)(true);
             }
             TapAction::Demote => {
                 *lock(&cb.shared.suppress_since) = None;
@@ -1295,7 +1300,9 @@ impl Engine {
             // dinyalakan ulang kapan saja.
             if let Some(tap) = &self.tap {
                 if !tap.enabled() {
+                    (self.shared.log)(false);
                     unsafe { CGEventTapEnable(tap.port, true) };
+                    (self.shared.log)(true);
                 }
             }
         }
@@ -1505,18 +1512,23 @@ fn run(
 // ------------------------------------------------------------ Source / Control
 
 pub struct Source {
-    _private: (),
+    log: TapObserver,
 }
 
 impl Source {
     /// KONSTRUKTOR BEKU. Tidak memeriksa izin dan tidak memasang tap
     /// (itu terjadi di `start`).
     pub fn new() -> io::Result<Source> {
-        Ok(Source { _private: () })
+        Ok(Source {
+            log: Arc::new(|_| {}),
+        })
     }
 }
 
 impl InputSource for Source {
+    fn set_tap_observer(&mut self, log: TapObserver) {
+        self.log = log;
+    }
     fn caps(&self) -> SourceCaps {
         SourceCaps {
             pointer_observe: true,
@@ -1531,7 +1543,7 @@ impl InputSource for Source {
                 "Input Monitoring permission has not been granted",
             ));
         }
-        let shared = Shared::new();
+        let shared = Shared::new(self.log.clone());
         let (ready_tx, ready_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
@@ -1591,7 +1603,7 @@ impl Control {
     fn detached() -> Control {
         let (tx, _rx) = mpsc::channel(); // penerima dilepas: utas dianggap sudah berhenti
         Control {
-            shared: Shared::new(),
+            shared: Shared::new(Arc::new(|_| {})),
             cmds: Mutex::new(tx),
             thread: Mutex::new(None),
         }

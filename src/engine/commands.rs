@@ -23,6 +23,9 @@ impl Engine {
             }
         }
         let result = self.dispatch(cmd);
+        if result.is_err() {
+            self.core.cfg.diagnostics.record(Diagnostic::CommandFailed);
+        }
         let _ = reply.send(result);
     }
 
@@ -159,12 +162,16 @@ impl Engine {
         if request_id.is_some() {
             self.core.pending_focus_request = request_id;
         }
+        if matches!(target, api::FocusTarget::Local) {
+            self.core.cfg.diagnostics.record(Diagnostic::BringHere);
+        }
         self.ctl_cmd(CtlCmd::Focus(target, request_id));
         Ok(Reply::Done)
     }
 
     fn cmd_take_over(&mut self) -> Result<Reply, EngineError> {
         self.core.takeover_until = Some(self.now() + self.core.env_takeover_pause);
+        self.core.cfg.diagnostics.record(Diagnostic::TakeOver);
         self.ctl_cmd(CtlCmd::TakeOver);
         self.tgt_cmd(TgtCmd::End {
             why: EndReason::Takeover,

@@ -85,6 +85,7 @@ impl Bridge {
             .name("tetituts-events".into())
             .spawn(move || {
                 while let Ok(event) = events.recv() {
+                    rt.diagnostics.observe(&event);
                     let name = match &event {
                         EngineEvent::State(state) => {
                             rt.publish_state(state.clone());
@@ -241,7 +242,7 @@ fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> 
 /// `os_permissions_*` memegang adaptor yang sama.
 pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
     let Parts {
-        cfg,
+        mut cfg,
         identity,
         adapters,
         store,
@@ -275,8 +276,11 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
     // kosong, atau kait uji), jadi perintah berbagi selalu diteruskan ke engine. `Rt` dengan
     // `sharing: false` (Notice `belum_tersedia`) kini hanya dibuat oleh runtime uji.
     let sharing = true;
+    let diagnostics = crate::diagnostics::Log::start(profile_dir.join("logs"));
+    cfg.diagnostics = diagnostics.sender.clone();
     let (engine, events) = start_with(cfg, identity, adapters, store, env)?;
     let rt = Rt {
+        diagnostics,
         engine,
         last_state: Arc::new(Mutex::new(None)),
         perms,
@@ -288,6 +292,7 @@ pub fn build(parts: Parts) -> io::Result<(Rt, Bridge)> {
     };
     // Salinan untuk thread jembatan (semua bidang berbagi state yang sama).
     let bridge_rt = Rt {
+        diagnostics: rt.diagnostics.clone(),
         engine: rt.engine.clone(),
         last_state: rt.last_state.clone(),
         perms: rt.perms.clone(),
@@ -912,6 +917,7 @@ mod tests {
             profile_dir: Default::default(),
             sharing: false,
             selections: Default::default(),
+            diagnostics: Default::default(),
             startup_notices: Default::default(),
         };
         let (tx, rx) = std::sync::mpsc::channel();

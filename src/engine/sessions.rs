@@ -219,6 +219,11 @@ impl Engine {
                 return;
             }
         };
+        self.core.cfg.diagnostics.record(Diagnostic::Session {
+            peer,
+            up: true,
+            class,
+        });
         self.entry_mut(peer).live = Some(LiveSession {
             gen,
             mux,
@@ -247,6 +252,7 @@ impl Engine {
         kind: io::ErrorKind,
     ) {
         let now = self.now();
+        self.core.cfg.diagnostics.record(Diagnostic::Error(kind));
         self.core.net.note_disconnected(peer, dialed);
         let e = self.entry_mut(peer);
         e.last_error = Some(format!("could not establish the session ({kind:?})"));
@@ -265,6 +271,11 @@ impl Engine {
     ) -> Option<JoinHandle<()>> {
         let now = self.now();
         let live = self.core.peers.get_mut(&peer)?.live.take()?;
+        self.core.cfg.diagnostics.record(Diagnostic::Session {
+            peer,
+            up: false,
+            class: live.class,
+        });
         self.core.drags.revoke(peer);
         if let Some(b) = bye {
             let _ = live.mux.send_msg(Message::Bye { why: b });

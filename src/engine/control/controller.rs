@@ -122,6 +122,7 @@ impl Ctl {
         Ctl {
             self_id,
             fence: None,
+            edges: edges::Edges::new(ev.diagnostics.clone()),
             ev,
             me,
             tgt,
@@ -130,7 +131,6 @@ impl Ctl {
             source: Arc::new(Mutex::new(source)),
             source_caps,
             router: Router::new(self_id, source_caps),
-            edges: edges::Edges::default(),
             capture: None,
             want_source: false,
             starting: false,

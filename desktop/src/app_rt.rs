@@ -48,6 +48,7 @@ pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
 /// State Tauri runtime desktop. Dibangun `runtime::start`, didaftarkan dengan
 /// `app.manage(rt)`.
 pub struct Rt {
+    pub diagnostics: crate::diagnostics::Log,
     pub engine: EngineHandle,
     /// `AppState` terakhir dari `EngineEvent::State` (diperbarui jembatan event).
     pub last_state: Arc<Mutex<Option<AppState>>>,
@@ -140,6 +141,7 @@ impl Rt {
             code,
             message: message.into(),
         };
+        self.diagnostics.observe(&event);
         if let Ok(payload) = serde_json::to_value(&event) {
             (self.emit)(EV_NOTICE, payload);
         }

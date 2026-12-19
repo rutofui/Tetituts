@@ -743,6 +743,11 @@ fn apply_shortcut<R: Runtime>(app: &AppHandle<R>, sync: &AppSyncState, state: &A
                             && reg.active.as_ref() == Some(&chord)
                         {
                             drop(reg);
+                            if let Some(rt) = app.try_state::<Rt>() {
+                                rt.diagnostics
+                                    .sender
+                                    .record(tetituts::engine::diagnostics::Event::Shortcut);
+                            }
                             take_over(app);
                         }
                     })

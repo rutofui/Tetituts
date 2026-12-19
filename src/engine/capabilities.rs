@@ -193,6 +193,10 @@ impl Engine {
         }
         let st = self.core.permissions.status();
         if st != self.core.os_status {
+            self.core
+                .cfg
+                .diagnostics
+                .record(Diagnostic::Permissions(st));
             self.core.os_status = st;
             self.dirty();
             let granted = |s: PermState| matches!(s, PermState::Granted | PermState::NotApplicable);

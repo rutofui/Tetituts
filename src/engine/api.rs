@@ -126,6 +126,7 @@ pub type BleFactory = fn() -> io::Result<Box<dyn crate::ports::BleTransport>>;
 
 #[derive(Clone, Debug)]
 pub struct EngineConfig {
+    pub diagnostics: super::diagnostics::Diagnostics,
     pub name: String,
     pub port: u16,
     pub profile: String,
@@ -159,6 +160,7 @@ impl EngineConfig {
         cache_dir: PathBuf,
     ) -> Self {
         EngineConfig {
+            diagnostics: Default::default(),
             name: name.into(),
             port,
             profile: profile.into(),
@@ -292,12 +294,18 @@ pub struct Settings {
     pub chord: Chord,
     pub clipboard_paused: bool,
     pub auto_accept_files: bool,
+    #[serde(skip_serializing_if = "is_true")]
+    pub diagnostics: bool,
     pub autostart: bool,
     pub experimental: Experimental,
     /// Mode pointer bersama: satu kursor terlihat di seluruh perangkat.
     /// Tidak diserialkan selagi mati agar berkas/fixture lama tetap identik.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared_pointer: bool,
+}
+
+fn is_true(on: &bool) -> bool {
+    *on
 }
 
 impl Settings {
@@ -315,6 +323,7 @@ impl Settings {
             chord: Chord::default(),
             clipboard_paused: false,
             auto_accept_files: false,
+            diagnostics: true,
             autostart: false,
             experimental: Experimental::default(),
             shared_pointer: false,

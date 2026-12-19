@@ -19,6 +19,7 @@ mod cmd_state;
 mod cmd_update;
 #[cfg(feature = "dev-hooks")]
 mod dev_hooks;
+mod diagnostics;
 #[cfg(any(windows, target_os = "macos"))]
 mod edge_send;
 mod hex_arg;
@@ -495,6 +496,7 @@ mod tests {
             profile_dir: std::path::PathBuf::new(),
             sharing: true,
             selections: Default::default(),
+            diagnostics: Default::default(),
             startup_notices: Default::default(),
         }
     }

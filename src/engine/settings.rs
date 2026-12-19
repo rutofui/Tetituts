@@ -183,6 +183,7 @@ impl Engine {
 
     pub(super) fn apply_committed_settings(&mut self, new: Settings) -> Result<(), EngineError> {
         let old = std::mem::replace(&mut self.core.settings, new.clone());
+        self.core.cfg.diagnostics.configure(&new);
         if new.name != old.name {
             self.core.pairing.set_name(new.name.clone());
             let advert = advert_name(&new.name, &self.core.cfg.profile);

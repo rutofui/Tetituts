@@ -301,6 +301,8 @@ pub enum ChordAction {
     StopBroadcast,
 }
 
+pub type TapObserver = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForceReason {
     SecureInput,
@@ -358,6 +360,7 @@ pub enum Captured {
 /// tidak boleh dibuang. Bila backlog esensial melewati ambang, adaptor turun ke
 /// `Observe` dan melapor `ForceLocal(ForceReason::Overflow)`.
 pub trait InputSource: Send {
+    fn set_tap_observer(&mut self, _observer: TapObserver) {}
     /// `SourceCaps` semua `false` = tidak ada sumber (lihat [`SourceCaps`]).
     fn caps(&self) -> SourceCaps;
     /// Boleh memblokir sampai dialog izin selesai (Wayland/portal); engine

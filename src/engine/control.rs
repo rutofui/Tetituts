@@ -290,7 +290,7 @@ pub(crate) enum TgtCmd {
 // ------------------------------------------------------------------ event thread -> aktor
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum LeaseOutcome {
+pub enum LeaseOutcome {
     Granted,
     Denied(DenyReason),
     Expired,
@@ -298,7 +298,7 @@ pub(crate) enum LeaseOutcome {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SourceState {
+pub enum SourceState {
     Recovering,
     Recovered,
     /// `start` berhasil (kemampuan sumber).

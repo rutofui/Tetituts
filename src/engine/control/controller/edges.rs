@@ -2,6 +2,7 @@
 //! create an attempt, even when they use the same peer or connection.
 use super::*;
 use crate::engine::api::{EdgeAttempt, EdgeMode, EdgeOrigin, EdgeOutcome, EdgeState, HolderRole};
+use crate::engine::diagnostics::{Diagnostics, Event};
 use crate::layout::DirectedEdge;
 use crate::layout_doc::hexid;
 use crate::router::{EdgeStatus, LeaseEvent};
@@ -14,6 +15,16 @@ fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
 }
 
+fn block_reason(status: EdgeStatus) -> Option<EdgeFailure> {
+    match status {
+        EdgeStatus::Held => Some(EdgeFailure::Held),
+        EdgeStatus::Offline => Some(EdgeFailure::Offline),
+        EdgeStatus::Mode => Some(EdgeFailure::Mode),
+        EdgeStatus::Display => Some(EdgeFailure::Display),
+        EdgeStatus::Requested(_) | EdgeStatus::Disarmed => None,
+    }
+}
+
 struct Attempt {
     started: Instant,
     edge: DirectedEdge,
@@ -23,6 +34,7 @@ struct Attempt {
 
 #[derive(Default)]
 pub(super) struct Edges {
+    log: Diagnostics,
     current: Option<Attempt>,
     epoch: Option<Instant>,
     history: VecDeque<EdgeAttempt>,
@@ -32,6 +44,13 @@ pub(super) struct Edges {
 }
 
 impl Edges {
+    pub(super) fn new(log: Diagnostics) -> Self {
+        Self {
+            log,
+            ..Self::default()
+        }
+    }
+
     fn record(&mut self, record: EdgeAttempt) {
         if self.history.len() == HISTORY_LIMIT {
             self.history.pop_front();
@@ -42,6 +61,10 @@ impl Edges {
     // Only one attempt can be live. Its record is always the newest.
     fn finish(&mut self, outcome: EdgeOutcome, now: Instant) -> Option<Attempt> {
         let a = self.current.take()?;
+        self.log.record(Event::Edge {
+            outcome,
+            blocked: None,
+        });
         if let Some(last) = self.history.back_mut() {
             last.outcome = outcome;
             last.elapsed_ms = millis(now.saturating_duration_since(a.started));
@@ -76,15 +99,9 @@ impl Edges {
         if self.deadline().is_some_and(|d| now >= d) {
             // This thread also carries live input, so a broken invariant
             // must drop the attempt instead of stopping the controller.
-            let reason = match self.current.as_ref().map(|a| a.status) {
-                Some(EdgeStatus::Held) => EdgeFailure::Held,
-                Some(EdgeStatus::Offline) => EdgeFailure::Offline,
-                Some(EdgeStatus::Mode) => EdgeFailure::Mode,
-                Some(EdgeStatus::Display) => EdgeFailure::Display,
-                Some(EdgeStatus::Requested(_) | EdgeStatus::Disarmed) | None => {
-                    self.cancel(now);
-                    return;
-                }
+            let Some(reason) = self.current.as_ref().and_then(|a| block_reason(a.status)) else {
+                self.cancel(now);
+                return;
             };
             self.resolve(Some(reason), false, now, ev);
         }
@@ -94,6 +111,10 @@ impl Edges {
         if let Some((_, edge)) = self.following.take() {
             if let (Some(record), Some(start)) = (self.history.back_mut(), self.epoch) {
                 record.outcome = EdgeOutcome::Failed { reason };
+                self.log.record(Event::Edge {
+                    outcome: record.outcome,
+                    blocked: None,
+                });
                 record.elapsed_ms =
                     millis(now.saturating_duration_since(start)).saturating_sub(record.offset_ms);
             }
@@ -208,6 +229,8 @@ impl Ctl {
         {
             return;
         }
+        let blocked = push.as_ref().and_then(|(_, status)| block_reason(*status));
+        self.edges.log.record(Event::Edge { outcome, blocked });
         self.edges.record(EdgeAttempt {
             offset_ms,
             origin,

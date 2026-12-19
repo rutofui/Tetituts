@@ -40,6 +40,7 @@ export function displayFolder(path, os) {
 // Nilai tersimpan satu kontrol, dalam bentuk yang sama dengan read().
 function savedValue(field, src) {
   const s = src ?? {};
+  if (field === "diagnostics") return s.diagnostics !== false;
   if (field === "receive_dir") return s.receive_dir ?? "";
   if (field === "name") return s.name ?? "";
   if (field === "port") return String(s.port ?? "");

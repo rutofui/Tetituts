@@ -172,6 +172,10 @@ export function mount(root, ctx) {
 
   const extras = el("div", { class: "settings-extras" });
   form.append(extras);
+  const diagnostics = group("info", "Diagnostics", extras);
+  line(diagnostics, "diagnostics", "Keep a local diagnostics log", "checkbox");
+  diagnostics.append(el("p", { class: "settings-hint" },
+    "Event codes stay on this computer. The log uses up to 2 MiB and excludes input, names and addresses."));
   const updates = group("update", "App updates", extras);
   updates.setAttribute("data-app-updates", "");
   updates.setAttribute("tabindex", "-1");
@@ -318,6 +322,7 @@ export function mount(root, ctx) {
     for (const m of MODS) if (mine(`chord_${m}`)) controls[`chord_${m}`].checked = !!s.chord?.[m];
     if (mine("chord_key")) controls.chord_key.value = s.chord?.key ?? "";
     showShortcut();
+    if (mine("diagnostics")) controls.diagnostics.checked = s.diagnostics !== false;
     if (mine("auto_accept_files")) controls.auto_accept_files.checked = !!s.auto_accept_files;
     if (mine("autostart")) controls.autostart.checked = !!s.autostart;
     for (const [k] of EXPERIMENTAL) if (mine(`exp_${k}`)) controls[`exp_${k}`].checked = !!s.experimental?.[k];

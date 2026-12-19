@@ -34,6 +34,15 @@ async function linuxWithWayland() {
   return m;
 }
 
+test("diagnostics defaults on and saves an explicit opt-out", async () => {
+  const m = await open();
+  assert.equal(field(m, "diagnostics").checked, true);
+  edit(m, "diagnostics", false);
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.deepEqual(setCalls(m)[0].args.patch.diagnostics, { before: true, after: false });
+});
+
 test("memuat dari settings_get", async () => {
   const m = await open();
   assert.equal(field(m, "name").value, "MacBook Ahmad");

@@ -22,6 +22,7 @@ pub struct SettingsPatch {
     pub receive_dir: Option<SettingEdit<PathBuf>>,
     pub chord: Option<SettingEdit<Chord>>,
     pub auto_accept_files: Option<SettingEdit<bool>>,
+    pub diagnostics: Option<SettingEdit<bool>>,
     pub autostart: Option<SettingEdit<bool>>,
     pub shared_pointer: Option<SettingEdit<bool>>,
     pub exp_drag_native: Option<SettingEdit<bool>>,
@@ -52,6 +53,7 @@ impl SettingsPatch {
         apply(&mut s.receive_dir, self.receive_dir)?;
         apply(&mut s.chord, self.chord)?;
         apply(&mut s.auto_accept_files, self.auto_accept_files)?;
+        apply(&mut s.diagnostics, self.diagnostics)?;
         apply(&mut s.autostart, self.autostart)?;
         apply(&mut s.shared_pointer, self.shared_pointer)?;
         apply(&mut s.experimental.drag_native, self.exp_drag_native)?;

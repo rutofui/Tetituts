@@ -1,6 +1,7 @@
 //! Input source lifecycle, captured events and recovery after a failed release.
 
 use super::*;
+use crate::engine::diagnostics::Event;
 use crate::router::HeldProbe;
 
 /// Antrean `SyncSender<Captured>` yang diberikan ke `InputSource::start`.
@@ -377,7 +378,9 @@ impl Ctl {
                     self.act(acts, q);
                 }
             }
+            Captured::ForceLocal(reason) => self.ev.diagnostics.record(Event::ForceLocal(*reason)),
             Captured::Chord(_) => {
+                self.ev.diagnostics.record(Event::Shortcut);
                 // C2: chord darurat selagi fokus bukan lokal.
                 self.claim_after |= self.router.focus() != FocusView::Local;
             }
@@ -405,5 +408,7 @@ impl Ctl {
             .as_ref()
             .ok_or_else(|| io::Error::other("capture stopped"))?
             .set_mode(mode)
+            .inspect(|_| self.ev.diagnostics.record(Event::Mode(mode)))
+            .inspect_err(|e| self.ev.diagnostics.record(Event::Error(e.kind())))
     }
 }
