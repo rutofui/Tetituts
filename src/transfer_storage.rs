@@ -63,8 +63,8 @@ pub struct ReceivePosition {
 
 pub const MAX_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Keputusan untuk satu entri tingkat atas saat `Receiver::publish_entries`.
-/// `Keep` = terbitkan dengan nama aslinya (juga dipakai untuk `EntryAction::Retry`).
+/// Decision for a top-level entry in `Receiver::publish_entries`. `Keep` publishes under the
+/// original name and also implements `EntryAction::Retry`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishAction {
     Keep,
@@ -72,8 +72,8 @@ pub enum PublishAction {
     Skip,
 }
 
-/// Hasil satu entri tingkat atas dari `Receiver::publish_entries`.
-/// `Conflict` bukan status akhir: entri tetap di staging sampai diputuskan.
+/// Outcome for one top-level entry from `Receiver::publish_entries`. A `Conflict` stays staged
+/// until resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
     Published { renamed: Option<String> },
@@ -88,9 +88,9 @@ fn reserved_publish_name(name: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
 
-/// Nama terbitan (`PublishAction::Rename`) yang sah: satu komponen menurut aturan
-/// manifest, bukan `.`/`..`, dan bukan awalan cadangan `.tetituts-`. Murni (semua
-/// platform), dipakai `Receiver::publish_entries` dan `TransferMgr::resolve`.
+/// A valid `PublishAction::Rename` name is one manifest component excluding `.`, `..` and the
+/// reserved `.tetituts-` prefix. This pure check is shared by `Receiver::publish_entries` and
+/// `TransferMgr::resolve` on all platforms.
 pub fn validate_publish_name(name: &str) -> io::Result<()> {
     use crate::transfer_manifest::{validate, EntryKind, ManifestEntry};
     let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "invalid publication name");
@@ -106,14 +106,12 @@ pub fn validate_publish_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Menyiapkan folder penerimaan. Jalur dikanonikalisasi dan harus berupa
-/// direktori yang ada. Bila direktori itu milik pengguna saat ini dan tidak dapat
-/// ditulis grup/lainnya (`mode & 0o022 == 0`), jalur kanoniknya dikembalikan apa
-/// adanya. Bila tidak, dipakai (atau dibuat) subfolder `Tetituts` bermode 0700:
-/// subfolder yang sudah ada harus direktori sungguhan (bukan symlink) milik
-/// pengguna (mode longgar di-chmod ke 0700), selain itu `PermissionDenied`.
-/// Hasilnya diterima `Receiver::begin`. Non-Unix (selain Linux/macOS): hanya
-/// kanonikalisasi dan pemeriksaan direktori; tidak ada pemeriksaan kepemilikan.
+/// Canonicalize the receiving path and require an existing directory. On Linux and macOS, use it
+/// directly if the current user owns it and `mode & 0o022 == 0`. Otherwise create or reuse a
+/// `Tetituts` subdirectory with mode 0700. Any existing child must be a real directory owned by
+/// the user. Reject symlinks and ownership mismatches with `PermissionDenied` and tighten loose
+/// permissions to 0700. Other platforms only canonicalize and check for a directory. The result is
+/// suitable for `Receiver::begin`.
 pub fn prepare_receive_dir(path: &Path) -> io::Result<PathBuf> {
     let canonical = path.canonicalize()?;
     if !canonical.is_dir() {

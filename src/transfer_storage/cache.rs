@@ -8,9 +8,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Masa tenggang minimum setelah referensi clipboard dilepas.
+/// Minimum grace period after releasing the clipboard reference.
 pub const CACHE_GRACE: Duration = Duration::from_secs(600);
-/// Usia maksimum mutlak entri cache (juga untuk entri yang masih dirujuk).
+/// Absolute cache entry lifetime, even while referenced.
 pub const CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 struct CacheEntry {
@@ -20,29 +20,19 @@ struct CacheEntry {
     released: Option<Instant>,
 }
 
-/// Cache privat untuk copy/paste file, berkuota. Aturan:
-/// - `open` menyiapkan direktori privat dan menghapus sisa isi proses sebelumnya.
-///   Linux dan macOS memakai mode 0700. Di Windows, direktori baru dibuat dengan
-///   DACL privat.
-/// - `reserve(key, bytes, now)` membuat subdirektori privat bernama hex `key`
-///   dan menghitung `bytes` terhadap kuota. Kunci ganda: `AlreadyExists`. Bila total
-///   melebihi kuota, dijalankan penggusuran (entri lepas yang masa tenggangnya
-///   lewat, tertua dulu, dan batas usia mutlak); bila tetap melebihi: galat
-///   `QuotaExceeded` "cache quota exceeded". Jalur hasilnya dipakai sebagai
-///   `destination` `Receiver::begin`.
-/// - `release(key, now)`: referensi clipboard dilepas; entri boleh dihapus paling
-///   cepat `now + CACHE_GRACE` (rilis berulang tidak memundurkan/memajukan tenggat
-///   pertama). `retain(key)` membatalkan pelepasan.
-/// - `revoke(key)`: hapus segera apa pun statusnya (pencabutan izin).
-/// - `sweep(now)`: (1) entri APA PUN, termasuk yang masih dirujuk, dengan usia
-///   (sejak `reserve`) lebih dari `CACHE_MAX_AGE` dihapus (batas mutlak); (2) bila
-///   total melebihi kuota, entri lepas yang tenggangnya lewat (`now >= released +
-///   CACHE_GRACE`) dihapus tertua dulu sampai total <= kuota. Entri lepas tidak
-///   pernah dihapus sebelum tenggangnya lewat kecuali oleh `revoke`, dan entri yang
-///   masih dirujuk tidak pernah digusur karena kuota.
-/// - Pemakaian (`usage`) = jumlah `bytes` yang dipesan.
+/// Private clipboard file cache with a byte quota. `open` prepares the directory and clears
+/// leftovers from the previous process. Linux and macOS use mode 0700. Windows creates directories
+/// with a private DACL. `reserve(key, bytes, now)` creates a private subdirectory named by the hex
+/// key for `Receiver::begin`. Duplicate keys return `AlreadyExists`. Usage is the sum of reserved
+/// bytes. If eviction cannot free enough space, return `QuotaExceeded` ("cache quota exceeded").
+/// `release(key, now)` starts the grace period. Repeated releases preserve the first deadline of
+/// `now + CACHE_GRACE`. `retain(key)` cancels release. `revoke(key)` immediately removes an entry
+/// when permissions are withdrawn. `sweep(now)` first removes any entry older than `CACHE_MAX_AGE`
+/// since reservation, even if referenced. If usage still exceeds quota, evict released entries
+/// oldest first once `now >= released + CACHE_GRACE`. Quota pressure alone never removes
+/// referenced entries or shortens the grace period.
 ///
-/// Tersedia di Linux, macOS, dan Windows. Di platform lain `open` mengembalikan `Unsupported`.
+/// Available on Linux, macOS and Windows. Elsewhere `open` returns `Unsupported`.
 pub struct Cache {
     dir: PathBuf,
     quota: u64,
@@ -65,7 +55,8 @@ impl Cache {
                 std::fs::remove_dir_all(path)?;
             } else {
                 let removed = std::fs::remove_file(&path);
-                // Di Windows, tautan direktori/junction melaporkan is_dir() == false tetapi harus dihapus dengan remove_dir.
+                // Windows directory links and junctions require remove_dir even when is_dir() is
+                // false.
                 #[cfg(windows)]
                 let removed = removed.or_else(|e| std::fs::remove_dir(&path).map_err(|_| e));
                 removed?;
@@ -158,9 +149,8 @@ impl Cache {
         Ok(())
     }
 
-    /// Hapus entri melewati batas usia, lalu gusur entri lepas (tenggang lewat,
-    /// tertua dulu) sampai `usage + extra <= quota`. Galat pertama dikembalikan
-    /// setelah semua kandidat dicoba.
+    /// Remove expired entries, then evict eligible released entries oldest first until `usage +
+    /// extra <= quota`. Try all candidates before returning the first error.
     fn evict(&mut self, now: Instant, extra: u64) -> io::Result<()> {
         let mut first_error = None;
         let mut note = |result: io::Result<()>| {

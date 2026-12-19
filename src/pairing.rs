@@ -115,16 +115,16 @@ impl Pairing {
     }
 }
 
-/// Percobaan maksimum per jendela.
+/// Maximum attempts per window.
 pub const MAX_ATTEMPTS: u8 = 3;
-/// Sesi `pair/1` masuk serentak per jendela; lebih dari ini -> Abort Busy.
+/// Concurrent inbound `pair/1` sessions per window. Excess sessions abort with Busy.
 pub const MAX_INBOUND_SESSIONS: usize = 8;
 
-/// Pengenal sesi masuk; monoton, tidak pernah dipakai ulang dalam satu `PairingWindow`.
+/// Inbound session ID. Each `PairingWindow` allocates increasing IDs without reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct InboundId(pub u64);
 
-/// Sebab jendela tertutup (untuk UI, F-8).
+/// Reason the window closed, for the UI (F-8).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CloseReason {
     Expired,
@@ -132,8 +132,8 @@ pub enum CloseReason {
     Rejected,
     AttemptsExhausted,
     Cancelled,
-    /// Jendela sempat ditutup `Paired`, tetapi sesi itu berakhir tanpa hasil
-    /// (putus sebelum `Confirm` lawan, atau Abort lawan selain tolak).
+    /// The window closed as `Paired` but the session produced no result. The peer disconnected
+    /// before sending `Confirm` or aborted for a reason other than rejection.
     Failed,
 }
 
@@ -152,7 +152,7 @@ impl CloseReason {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowState {
-    /// `None` = belum pernah dibuka.
+    /// `None` until the window first opens.
     Closed(Option<CloseReason>),
     Open {
         until: Instant,
@@ -160,38 +160,38 @@ pub enum WindowState {
     },
 }
 
-/// Kandidat yang menunggu keputusan pengguna lokal.
+/// Candidate awaiting the local user's decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateView {
     pub name: String,
     pub code: SasCode,
     pub fingerprint: [u8; 32],
-    /// `true` di sisi pemrakarsa ([`OutboundPairing`]).
+    /// `true` on the initiating side ([`OutboundPairing`]).
     pub initiator: bool,
 }
 
-/// Hasil pairing: simpan `peer_cert` (DER persis) sebagai entri kepercayaan.
+/// Pairing outcome. Store the exact DER bytes of `peer_cert` in the trust entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paired {
     pub peer_cert: CertificateDer<'static>,
     pub fingerprint: [u8; 32],
     pub name: String,
-    /// `true` bila koneksi putus sebelum `Confirm`+`ConfirmAck` lawan lengkap.
+    /// `true` if the connection dropped before both peer `Confirm` and `ConfirmAck` arrived.
     pub pending: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
-    /// Pesan yang harus dikirim ke lawan, berurutan.
+    /// Messages to send to the peer in order.
     pub send: Vec<PairMsg>,
-    /// Terisi pada langkah yang membuat kode tersedia.
+    /// Set on the step that makes the code available.
     pub prompt: Option<CandidateView>,
     pub paired: Option<Paired>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
-    /// Ada kandidat menunggu keputusan lokal; jendela tidak dibuka ulang.
+    /// A candidate awaits a local decision. Keep the existing window.
     CandidateWaiting,
 }
 
@@ -213,7 +213,7 @@ struct Session {
 }
 
 impl Session {
-    /// `Nonce` sudah dikeluarkan (percobaan sudah dibebankan).
+    /// Sending `Nonce` consumed one attempt.
     fn charged(&self) -> bool {
         self.sas.phase() != SasPhase::AwaitCommit
     }
@@ -245,22 +245,22 @@ impl Session {
     }
 }
 
-/// Jendela pemasangan sisi penjawab. Tidak pernah membuka diri sendiri:
-/// `state`/`poll`/`step`/`accept`/`disconnected` hanya menutup.
+/// Responder's pairing window. Only explicit user action opens it. `state`, `poll`, `step`,
+/// `accept` and `disconnected` can only close it.
 pub struct PairingWindow {
     fp_self: [u8; 32],
     name: String,
-    /// Tenggat awal slot = `until`. Hanya dialog aktif yang boleh punya
-    /// tenggat terpisah, tanpa memperpanjang penerimaan sesi baru.
+    /// Each slot starts with deadline `until`. Only an active dialog can have its own deadline,
+    /// which never extends admission for new sessions.
     slot: Pairing,
     state: WindowState,
     opened_at: Option<Instant>,
     sessions: BTreeMap<InboundId, Session>,
     next_id: u64,
     candidate: Option<InboundId>,
-    /// Sesi yang menutup jendela `Paired` (untuk relabel bila gagal).
+    /// Track the session that closed the window as `Paired` so failure can update the label.
     paired_by: Option<InboundId>,
-    /// Penghentian menunggu diambil `poll`.
+    /// Aborts waiting for `poll`.
     queue: Vec<(InboundId, Abort)>,
 }
 
@@ -281,8 +281,8 @@ impl PairingWindow {
         }
     }
 
-    /// Aksi lokal eksplisit. Jendela baru (60 s, kuota 3); sesi lama yang belum
-    /// confirm lokal dihentikan Busy (lewat `poll`).
+    /// Explicit local action opens a 60-second window with three attempts. Old sessions without
+    /// local confirmation receive Busy through `poll`.
     pub fn open(&mut self, now: Instant) -> Result<(), OpenError> {
         self.expire(now);
         if self.candidate.is_some() {
@@ -307,7 +307,7 @@ impl PairingWindow {
         Ok(())
     }
 
-    /// Tutup oleh pengguna: `Cancelled`; sesi yang belum confirm lokal dihentikan Busy.
+    /// User closure sets `Cancelled` and aborts sessions without local confirmation with Busy.
     pub fn close(&mut self, now: Instant) {
         self.expire(now);
         if self.candidate.is_some() || matches!(self.state, WindowState::Open { .. }) {
@@ -321,8 +321,8 @@ impl PairingWindow {
         self.state
     }
 
-    /// Sesi `pair/1` masuk baru, setelah jabat tangan TLS dan sebelum pesan apa pun.
-    /// Tidak membebani kuota.
+    /// Register an incoming `pair/1` session after TLS and before any messages. This costs no
+    /// attempts.
     pub fn accept(
         &mut self,
         peer_cert: CertificateDer<'static>,
@@ -353,7 +353,7 @@ impl PairingWindow {
         }
         let sas = SasResponder::new(exporter, self.fp_self, fp, self.name.clone(), rng)
             .map_err(|_| proto_abort())?;
-        // Salinan DER persis tanpa kapasitas berlebih.
+        // Copy the exact DER bytes without spare capacity.
         let cert: CertificateDer<'static> = peer_cert.as_ref().to_vec().into();
         let id = InboundId(self.next_id);
         self.next_id += 1;
@@ -373,7 +373,7 @@ impl PairingWindow {
 
     pub fn step(&mut self, id: InboundId, msg: PairMsg, now: Instant) -> Result<Progress, Abort> {
         self.begin(id, now)?;
-        // Kuota: hanya `Commit` pertama yang sah membebani, di panggilan ini.
+        // Only the first valid `Commit` consumes an attempt in this call.
         let awaiting_commit = self.sessions[&id].sas.phase() == SasPhase::AwaitCommit;
         if awaiting_commit {
             let allowed = matches!(
@@ -429,9 +429,8 @@ impl PairingWindow {
         Ok(progress)
     }
 
-    /// Alur `pair/2` memberi waktu untuk membandingkan kode, lalu meninjau
-    /// permintaan. Tenggat baru hanya berlaku untuk kandidat yang masih aktif.
-    /// Tanpa pemanggilan ini (`pair/1`) tenggat tetap mengikuti jendela.
+    /// `pair/2` allows time to compare codes and then review the request. Only the active
+    /// candidate receives the new deadline. Without this call, `pair/1` keeps the window deadline.
     pub(crate) fn set_candidate_deadline(
         &mut self,
         id: InboundId,
@@ -449,8 +448,8 @@ impl PairingWindow {
     pub fn decide(&mut self, id: InboundId, accept: bool, now: Instant) -> Result<Progress, Abort> {
         self.begin(id, now)?;
         if self.sessions.get(&id).is_some_and(|s| s.local_confirmed) {
-            // Keputusan ulang setelah confirm: tolak tanpa membuang sesi, agar
-            // putus sesudahnya tetap menghasilkan `Paired { pending }`.
+            // Reject a repeated decision after confirmation while preserving the session so a
+            // later disconnect can still produce `Paired { pending }`.
             return Err(proto_abort());
         }
         if self.candidate != Some(id) {
@@ -482,7 +481,7 @@ impl PairingWindow {
             }
             return Err(Abort::local(PairAbortReason::Timeout));
         }
-        // Jendela ditutup `Paired` SEBELUM Confirm dilepas; sesi ini kebal.
+        // Close as `Paired` before sending Confirm. This session survives closure.
         let s = self.sessions.get_mut(&id).expect("present");
         s.local_confirmed = true;
         self.candidate = None;
@@ -516,8 +515,8 @@ impl PairingWindow {
         }
     }
 
-    /// Pembatalan lokal sesudah izin berubah. Jangan keluarkan kepercayaan
-    /// sementara walau Confirm sudah bertukar. Jendela lain tetap utuh.
+    /// Cancel locally after permissions change. Withhold pending trust even if both sides
+    /// confirmed. Leave other windows intact.
     pub(crate) fn discard(&mut self, id: InboundId) {
         if self.candidate == Some(id) || self.paired_by == Some(id) {
             self.close_window(CloseReason::Cancelled);
@@ -526,7 +525,7 @@ impl PairingWindow {
         self.sessions.remove(&id);
     }
 
-    /// Koneksi sesi putus. `Some` bila hasil pairing perlu disimpan.
+    /// Handle a disconnect. Return `Some` when the pairing result needs saving.
     pub fn disconnected(&mut self, id: InboundId, now: Instant) -> Option<Paired> {
         self.expire(now);
         self.queue.retain(|(q, _)| *q != id);
@@ -545,7 +544,7 @@ impl PairingWindow {
         paired
     }
 
-    /// Proses tenggat; ambil dan kosongkan antrean penghentian.
+    /// Process deadlines and drain queued aborts.
     pub fn poll(&mut self, now: Instant) -> Vec<(InboundId, Abort)> {
         self.expire(now);
         let timed_out: Vec<(InboundId, Abort)> = self
@@ -580,8 +579,8 @@ impl PairingWindow {
 
     // ---- internal ----
 
-    /// Awal `step`/`decide`: id dikenal, kedaluwarsa diproses; bila sesi ini
-    /// dihentikan oleh kedaluwarsa, kembalikan penghentiannya langsung.
+    /// Before `step` or `decide`, validate the ID and process expiration. Return this session's
+    /// abort immediately if it expired.
     fn begin(&mut self, id: InboundId, now: Instant) -> Result<(), Abort> {
         if !self.sessions.contains_key(&id) {
             return Err(proto_abort());
@@ -609,13 +608,13 @@ impl PairingWindow {
         }
     }
 
-    /// Kuota 0 dan tidak ada lagi sesi yang pernah mengeluarkan `Nonce`.
+    /// The quota is exhausted and no remaining session has sent `Nonce`.
     fn check_exhausted(&mut self) {
         if let WindowState::Open {
             attempts_left: 0, ..
         } = self.state
         {
-            // Sesi confirm-lokal dari jendela lama tidak menahan penutupan (m-1).
+            // Locally confirmed sessions from earlier windows cannot keep this one open (m-1).
             if !self
                 .sessions
                 .values()
@@ -635,8 +634,8 @@ impl PairingWindow {
 
     fn close_window(&mut self, reason: CloseReason) {
         self.state = WindowState::Closed(Some(reason));
-        // Saat penerimaan berakhir, expire() memeriksa tenggat dialog
-        // tersendiri. Penutupan eksplisit tetap membatalkan dialog seketika.
+        // When admission ends, expire() checks each dialog deadline separately. Explicit closure
+        // still cancels dialogs immediately.
         if reason != CloseReason::Expired || self.candidate.is_none() {
             self.slot.cancel();
             self.candidate = None;
@@ -647,7 +646,7 @@ impl PairingWindow {
             .filter(|(id, s)| !s.local_confirmed && self.candidate != Some(**id))
             .filter_map(|(id, s)| {
                 let why = match reason {
-                    // Sesi baru (belum Commit) dibiarkan; Commit-nya dijawab Busy.
+                    // Keep sessions awaiting Commit and reply Busy when Commit arrives.
                     CloseReason::Expired => s.charged().then_some(PairAbortReason::Timeout)?,
                     CloseReason::AttemptsExhausted => return None,
                     _ => PairAbortReason::Busy,
@@ -661,8 +660,8 @@ impl PairingWindow {
         }
     }
 
-    /// Sesi penutup `Paired` berakhir tanpa hasil: `Rejected` bila lawan
-    /// menolak, selain itu `Failed` (UI tidak boleh menampilkan "paired").
+    /// The session that closed the window as `Paired` produced no result. Show `Rejected` for peer
+    /// rejection and `Failed` otherwise. Clear the paired indication.
     fn relabel_if_failed(&mut self, id: InboundId, s: &Session, abort: Option<&Abort>) {
         if self.paired_by != Some(id)
             || self.state != WindowState::Closed(Some(CloseReason::Paired))
@@ -681,7 +680,7 @@ impl PairingWindow {
         }));
     }
 
-    /// Hentikan sesi dan antre penghentiannya untuk `poll`.
+    /// Abort the session and queue the result for `poll`.
     fn terminate(&mut self, id: InboundId, abort: Abort) {
         if self.sessions.contains_key(&id) {
             self.end_session(id, None);
@@ -689,7 +688,7 @@ impl PairingWindow {
         }
     }
 
-    /// Buang sesi (terminal); bebaskan slot kandidat tanpa memperpanjang jendela.
+    /// Discard a terminal session and free the candidate slot without extending the window.
     fn end_session(&mut self, id: InboundId, abort: Option<&Abort>) {
         let Some(s) = self.sessions.remove(&id) else {
             return;
@@ -700,7 +699,7 @@ impl PairingWindow {
             let rejected =
                 abort.is_some_and(|a| a.remote && a.why == PairAbortReason::UserRejected);
             if rejected {
-                // pairing ditolak pengguna (di sisi mana pun) menutup jendela.
+                // Rejection by either user closes the window.
                 self.close_window(CloseReason::Rejected);
             } else {
                 self.reset_slot();
@@ -710,11 +709,10 @@ impl PairingWindow {
     }
 }
 
-/// Pairing keluar (pemrakarsa), terikat pada satu koneksi keluar.
+/// Initiator bound to a single outbound connection.
 ///
-/// Tidak memegang tenggat sendiri (menunggu `Nonce`, keputusan pengguna, dan
-/// `ConfirmAck` tidak dibatasi waktu di sini): pemanggil wajib menutup
-/// koneksi pada tenggat jabat tangan/dialog lalu memanggil `disconnected`.
+/// The caller enforces handshake and dialog deadlines by closing the connection and calling
+/// `disconnected`. This type imposes no timeout on `Nonce`, the user decision or `ConfirmAck`.
 pub struct OutboundPairing {
     sas: SasInitiator,
     cert: CertificateDer<'static>,
@@ -723,7 +721,7 @@ pub struct OutboundPairing {
 }
 
 impl OutboundPairing {
-    /// Mengembalikan sesi dan `Commit` yang harus dikirim pertama.
+    /// Return the session and the initial `Commit` to send.
     pub fn new(
         peer_cert: CertificateDer<'static>,
         exporter: [u8; 32],
@@ -909,7 +907,7 @@ mod tests {
         }
     }
 
-    /// Jalankan sampai kedua sisi punya kode (kandidat di jendela).
+    /// Advance until both sides have a code and the window has a candidate.
     fn to_candidate(win: &mut PairingWindow, tag: u8, t: Instant) -> Conn {
         let mut c = connect(win, tag, t).unwrap();
         let p = start(&mut c, win, t);
@@ -931,7 +929,7 @@ mod tests {
         assert_eq!(ov.fingerprint, fingerprint(&window_cert()));
         assert_eq!(win.candidate().unwrap(), (c.id, wv));
         assert_eq!(c.out.candidate().unwrap(), ov);
-        // Penjawab setuju, lalu pemrakarsa.
+        // Responder approves first, followed by the initiator.
         let d = win.decide(c.id, true, t0).unwrap();
         assert_eq!(
             win.state(t0),
@@ -948,7 +946,7 @@ mod tests {
         assert_eq!(wp.fingerprint, fingerprint(&fake_cert(1)));
         assert_eq!(wp.name, "perangkat-1");
         assert_eq!(op.name, "tujuan");
-        // Sudah dilaporkan: putus sesudahnya tidak melapor ulang.
+        // The result was already reported. A later disconnect must not repeat it.
         assert_eq!(win.disconnected(c.id, t0), None);
         assert_eq!(c.out.disconnected(), None);
     }
@@ -956,7 +954,7 @@ mod tests {
     #[test]
     fn user_rejection_closes_window_rejected_without_pairing() {
         let t0 = Instant::now();
-        // Penjawab menolak.
+        // Responder rejects.
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
         let abort = win.decide(c.id, false, t0).unwrap_err();
@@ -970,7 +968,7 @@ mod tests {
         assert_eq!(p.out_err, Some(Abort::remote(Why::UserRejected)));
         assert!(p.out_paired.is_none() && p.win_paired.is_none());
         assert_eq!(c.out.disconnected(), None);
-        // Penjawab sudah setuju, pemrakarsa menolak.
+        // Responder approved but the initiator rejects.
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
         let d = win.decide(c.id, true, t0).unwrap();
@@ -989,8 +987,8 @@ mod tests {
             WindowState::Closed(Some(CloseReason::Rejected))
         );
         assert_eq!(win.disconnected(c.id, t0), None);
-        // Pemrakarsa menolak sebelum penjawab memutuskan: kandidat dilepas dan
-        // jendela tertutup `Rejected` (ditolak pengguna di sisi mana pun).
+        // Initiator rejects before the responder decides. Release the candidate and close as
+        // `Rejected` for rejection on either side.
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
         let abort = c.out.decide(false, t0).unwrap_err();
@@ -1016,7 +1014,7 @@ mod tests {
             WindowState::Closed(Some(CloseReason::Expired))
         );
         assert_eq!(win.next_deadline(), None);
-        // Commit setelah 60 s -> Busy.
+        // Commit after 60 seconds returns Busy.
         let mut win = opened(t0);
         let c = connect(&mut win, 1, t0).unwrap();
         let err = win
@@ -1024,13 +1022,13 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, busy());
         assert_eq!(attempts(&mut win, t0), None);
-        // accept setelah 60 s -> Busy.
+        // Accept after 60 seconds returns Busy.
         let mut win = opened(t0);
         assert_eq!(
             connect(&mut win, 2, t0 + PAIRING_WINDOW).err(),
             Some(busy())
         );
-        // Tanpa tenggat dialog terpisah (pair/1), kandidat berhenti saat 60 s.
+        // Without a separate dialog deadline, the pair/1 candidate expires at 60 seconds.
         let mut win = opened(t0);
         let c = to_candidate(&mut win, 1, t0);
         assert!(win.poll(t0 + 59 * SEC).is_empty());
@@ -1044,7 +1042,7 @@ mod tests {
             WindowState::Closed(Some(CloseReason::Expired))
         );
         assert!(win.candidate().is_none());
-        // Persetujuan setelah kedaluwarsa gagal.
+        // Approval fails after expiration.
         let mut win = opened(t0);
         let c = to_candidate(&mut win, 1, t0);
         let err = win.decide(c.id, true, t0 + PAIRING_WINDOW).unwrap_err();
@@ -1082,8 +1080,8 @@ mod tests {
         assert_eq!(connect(&mut win, 4, closed).err(), Some(busy()));
         assert_eq!(win.step(idle.id, idle.commit, closed).unwrap_err(), busy());
 
-        // Pemrakarsa memilih fitur setelah penerimaan ditutup. Penjawab
-        // meninjau lebih lama daripada sisa waktu untuk membandingkan kode.
+        // The initiator chooses features after admission closes. The responder's review takes
+        // longer than the time left for comparing codes.
         let review = closed + 90 * SEC;
         let sent = c.out.decide(true, review).unwrap();
         assert!(win.set_candidate_deadline(c.id, review, review + 120 * SEC));
@@ -1150,12 +1148,12 @@ mod tests {
     fn fourth_attempt_is_refused_without_charge() {
         let t0 = Instant::now();
         let mut win = opened(t0);
-        // Sesi ke-4 dan ke-5 sudah diterima sebelum kuota habis.
+        // Sessions four and five entered before the quota ran out.
         let mut late = [
             connect(&mut win, 40, t0).unwrap(),
             connect(&mut win, 41, t0).unwrap(),
         ];
-        // 3 percobaan: Mismatch, Mismatch, Timeout.
+        // Three attempts end in Mismatch, Mismatch and Timeout.
         for tag in 1..=3u8 {
             let mut c = connect(&mut win, tag, t0).unwrap();
             let commit = c.commit.clone();
@@ -1206,7 +1204,7 @@ mod tests {
         assert_eq!(attempts(&mut win, t0), Some(2));
         assert_eq!(win.disconnected(c.id, t0), None);
         assert_eq!(attempts(&mut win, t0), Some(2));
-        // Commit tak sah (versi salah) tidak membebani.
+        // An invalid Commit with the wrong version costs no attempt.
         let c = connect(&mut win, 3, t0).unwrap();
         let bad = PairMsg::Commit {
             version: 99,
@@ -1215,7 +1213,7 @@ mod tests {
         };
         assert!(win.step(c.id, bad, t0).is_err());
         assert_eq!(attempts(&mut win, t0), Some(2));
-        // Pesan selain Commit di awal sesi tidak membebani dan membuang sesi.
+        // Any other initial message discards the session without charging an attempt.
         let c = connect(&mut win, 4, t0).unwrap();
         assert!(win.step(c.id, PairMsg::Confirm, t0).is_err());
         assert_eq!(attempts(&mut win, t0), Some(2));
@@ -1257,7 +1255,8 @@ mod tests {
             assert_eq!(nonces, MAX_ATTEMPTS as usize, "order {order}");
             assert_eq!(attempts(&mut win, t0), Some(0));
         }
-        // Sesi berurutan sampai kandidat: hanya satu Nonce, sisanya Busy.
+        // Advance sessions in order until a candidate appears. Only one gets Nonce and the rest
+        // get Busy.
         let mut win = opened(t0);
         let mut conns: Vec<Conn> = (1..=4).map(|t| connect(&mut win, t, t0).unwrap()).collect();
         let mut nonces = 0;
@@ -1269,7 +1268,7 @@ mod tests {
                 .filter(|m| matches!(m, PairMsg::Nonce { .. }))
                 .count();
         }
-        // Setelah kandidat pertama muncul, Commit berikutnya Busy tanpa beban.
+        // Once a candidate exists, further Commit messages receive Busy at no cost.
         assert_eq!(nonces, 1);
         assert_eq!(attempts(&mut win, t0), Some(2));
         assert!(win.candidate().is_some());
@@ -1292,8 +1291,8 @@ mod tests {
         let err = win.step(c2.id, reveals[1][0].clone(), t0).unwrap_err();
         assert_eq!(err, busy());
         assert_eq!(win.candidate(), Some((c1.id, first)));
-        assert_eq!(attempts(&mut win, t0), Some(1)); // beban sesi ke-2 tetap
-                                                     // Kandidat pertama tetap dapat disetujui.
+        assert_eq!(attempts(&mut win, t0), Some(1)); // The charge for session two remains.
+                                                     // The first candidate can still be approved.
         let d = win.decide(c1.id, true, t0).unwrap();
         assert_eq!(d.send, vec![PairMsg::Confirm]);
         assert_eq!(
@@ -1305,8 +1304,8 @@ mod tests {
     #[test]
     fn disconnect_between_confirms_yields_pending_only_for_the_confirmed_side() {
         let t0 = Instant::now();
-        // `pending` hanya setelah confirm lokal DAN Confirm lawan diterima.
-        // Pemrakarsa confirm (sampai), penjawab confirm (Confirm+Ack tak sampai), putus.
+        // `pending` requires both confirmations. Deliver the initiator's Confirm, drop the
+        // responder's Confirm and Ack, then disconnect.
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
         let o = c.out.decide(true, t0).unwrap();
@@ -1316,7 +1315,8 @@ mod tests {
         assert!(pending.pending);
         assert_eq!(pending.peer_cert, fake_cert(1));
         assert_eq!(c.out.disconnected(), None);
-        // Cermin: penjawab confirm (sampai), pemrakarsa confirm (tak sampai), putus.
+        // Reverse the roles. Deliver the responder's Confirm and drop the initiator's before
+        // disconnecting.
         let mut win = opened(t0);
         c = to_candidate(&mut win, 1, t0);
         let d = win.decide(c.id, true, t0).unwrap();
@@ -1326,14 +1326,14 @@ mod tests {
         let pending = c.out.disconnected().unwrap();
         assert!(pending.pending);
         assert_eq!(pending.peer_cert, window_cert());
-        // Confirm lokal saja, Confirm lawan tak pernah tiba: tidak ada entri.
+        // Local confirmation alone creates no entry if peer Confirm never arrives.
         let mut win = opened(t0);
         c = to_candidate(&mut win, 1, t0);
         win.decide(c.id, true, t0).unwrap();
         assert_eq!(win.disconnected(c.id, t0), None);
         c.out.decide(true, t0).unwrap();
         assert_eq!(c.out.disconnected(), None);
-        // Keputusan ulang setelah confirm ditolak tanpa membuang sesi.
+        // Reject a repeated decision after confirmation without discarding the session.
         let mut win = opened(t0);
         c = to_candidate(&mut win, 1, t0);
         let o = c.out.decide(true, t0).unwrap();
@@ -1342,7 +1342,7 @@ mod tests {
         assert_eq!(win.decide(c.id, true, t0).unwrap_err(), proto_abort());
         assert_eq!(win.decide(c.id, false, t0).unwrap_err(), proto_abort());
         assert!(win.disconnected(c.id, t0).unwrap().pending);
-        // Kandidat putus sebelum memutuskan: slot bebas, jendela tetap terbuka.
+        // A disconnect before the decision frees the slot and leaves the window open.
         let mut win = opened(t0);
         let c = to_candidate(&mut win, 1, t0);
         assert_eq!(win.disconnected(c.id, t0), None);
@@ -1351,7 +1351,7 @@ mod tests {
         win.open(t0 + SEC).unwrap();
     }
 
-    /// Satu percobaan gagal Mismatch (Commit sah, Reveal rusak).
+    /// One Mismatch after a valid Commit and corrupt Reveal.
     fn fail_attempt(win: &mut PairingWindow, tag: u8, t: Instant) {
         let mut c = connect(win, tag, t).unwrap();
         let commit = c.commit.clone();
@@ -1367,7 +1367,8 @@ mod tests {
 
     #[test]
     fn old_confirmed_session_does_not_block_attempts_exhausted() {
-        // m-1: jendela 1 disetujui lokal, lawan diam; jendela 2 habis 3 percobaan.
+        // m-1. Local approval in window one with a silent peer. Window two uses all three
+        // attempts.
         let t0 = Instant::now();
         let mut win = opened(t0);
         let old = to_candidate(&mut win, 1, t0);
@@ -1384,7 +1385,7 @@ mod tests {
 
     #[test]
     fn paired_close_reason_is_relabelled_when_pairing_fails() {
-        // m-2: setuju lokal lalu lawan putus sebelum Confirm -> Failed.
+        // m-2. A peer disconnect after local approval but before Confirm yields Failed.
         let t0 = Instant::now();
         let mut win = opened(t0);
         let c = to_candidate(&mut win, 1, t0);
@@ -1394,7 +1395,7 @@ mod tests {
             win.state(t0),
             WindowState::Closed(Some(CloseReason::Failed))
         );
-        // Abort lawan selain tolak -> Failed.
+        // Peer aborts other than rejection yield Failed.
         let mut win = opened(t0);
         let c = to_candidate(&mut win, 1, t0);
         win.decide(c.id, true, t0).unwrap();
@@ -1407,7 +1408,7 @@ mod tests {
             win.state(t0),
             WindowState::Closed(Some(CloseReason::Failed))
         );
-        // Pending (Confirm lawan sudah diterima) tetap Paired.
+        // Pending trust after receiving peer Confirm keeps the Paired label.
         let mut win = opened(t0);
         let mut c = to_candidate(&mut win, 1, t0);
         let o = c.out.decide(true, t0).unwrap();
@@ -1422,7 +1423,7 @@ mod tests {
 
     #[test]
     fn debug_output_hides_the_code() {
-        // m-4: kode SAS tidak muncul di Debug.
+        // m-4. Debug output omits the SAS code.
         let t0 = Instant::now();
         let mut win = opened(t0);
         to_candidate(&mut win, 1, t0);
@@ -1459,7 +1460,7 @@ mod tests {
                     .unwrap_err(),
                 proto()
             );
-            // Sesi lama: Commit tetap ditolak (Busy, lalu sesi dibuang).
+            // An old session still receives Busy for Commit and is then discarded.
             assert!(opened_once.step(c.id, c.commit.clone(), now).is_err());
         }
     }
@@ -1474,9 +1475,9 @@ mod tests {
         assert_eq!(win.open(t0 + SEC), Err(OpenError::CandidateWaiting));
         assert_eq!(win.candidate().unwrap(), before);
         assert_eq!(win.state(t0 + SEC), state);
-        // Candidate masih bisa disetujui.
+        // The candidate can still be approved.
         assert!(win.decide(c.id, true, t0 + SEC).is_ok());
-        // Tanpa kandidat: jendela baru (kuota dan 60 s baru); sesi lama Busy.
+        // Without a candidate, reopen for 60 seconds with fresh quota. Old sessions receive Busy.
         let mut win = opened(t0);
         let c = connect(&mut win, 1, t0).unwrap();
         win.step(c.id, c.commit.clone(), t0).unwrap();
@@ -1508,7 +1509,7 @@ mod tests {
         assert!(win.poll(t0 + REVEAL).is_empty());
         assert_eq!(attempts(&mut win, t0 + REVEAL), Some(2));
         assert_eq!(win.disconnected(c.id, t0 + REVEAL), None);
-        // Reveal terlambat lewat step juga Timeout.
+        // A late Reveal through step also yields Timeout.
         let mut win = opened(t0);
         let mut c = connect(&mut win, 1, t0).unwrap();
         let nonce = win.step(c.id, c.commit.clone(), t0).unwrap().send;
@@ -1523,7 +1524,7 @@ mod tests {
     fn outbound_pairing_does_not_touch_any_window() {
         let t0 = Instant::now();
         let mut ours = new_window();
-        // Perangkat kita memasangkan diri ke jendela lain (perangkat 0xA0).
+        // Our device pairs with another window on device 0xA0.
         let mut theirs = opened(t0);
         let mut c = to_candidate(&mut theirs, 1, t0);
         assert_eq!(ours.state(t0), WindowState::Closed(None));
@@ -1551,7 +1552,7 @@ mod tests {
         assert_eq!(win.step(ghost, PairMsg::Confirm, t0).unwrap_err(), proto());
         assert_eq!(win.decide(ghost, true, t0).unwrap_err(), proto());
         assert_eq!(win.disconnected(ghost, t0), None);
-        // close -> Cancelled; sesi dihentikan lewat poll.
+        // Closing sets Cancelled. Poll delivers the abort.
         let c = connect(&mut win, 1, t0).unwrap();
         let fresh = connect(&mut win, 2, t0).unwrap();
         win.step(c.id, c.commit.clone(), t0).unwrap();
@@ -1564,7 +1565,7 @@ mod tests {
         assert!(dead.contains(&(c.id, Why::Busy)) && dead.contains(&(fresh.id, Why::Busy)));
         assert!(win.poll(t0).is_empty());
         assert_eq!(win.step(c.id, PairMsg::Confirm, t0).unwrap_err(), proto());
-        // Sesi dibatasi MAX_INBOUND_SESSIONS (termasuk yang menunggu poll).
+        // MAX_INBOUND_SESSIONS includes sessions awaiting poll.
         let mut win = opened(t0);
         for t in 1..=MAX_INBOUND_SESSIONS as u8 {
             connect(&mut win, t, t0).unwrap();
@@ -1590,10 +1591,10 @@ mod tests {
         {
             assert!(encode_pair(m).unwrap().len() <= 512);
         }
-        // `pump` memeriksa tiap pesan juga; selesaikan lewat pump.
+        // Finish through `pump` so it checks every message.
         all = pump(&mut c, &mut win, o.send, d.send, t0);
         assert!(all.win_paired.is_some() && all.out_paired.is_some());
-        // Nama terpanjang (63 byte) tetap lolos.
+        // A name at the 63-byte limit still passes.
         let mut long = PairingWindow::new(fingerprint(&window_cert()), "n".repeat(200));
         long.open(t0).unwrap();
         let mut c = connect(&mut long, 2, t0).unwrap();

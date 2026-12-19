@@ -127,7 +127,7 @@ pub enum PairAbortReason {
     Protocol,
 }
 
-/// Pesan pairing (ALPN `pair/1`). Rumus dan urutan pesan: D-08.
+/// Pairing message for ALPN `pair/1`. D-08 defines the formulas and message order.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PairMsg {
     Commit {
@@ -154,8 +154,8 @@ pub enum PairMsg {
     },
 }
 
-/// Encode postcard. Galat bila hasil > [`MAX_PAIR_MSG_BYTES`] atau `name` > 63 byte
-/// (pesan yang decoder lawan pasti tolak tidak boleh dikirim).
+/// Encode with postcard. Reject output over [`MAX_PAIR_MSG_BYTES`] or a `name` over 63 bytes
+/// before sending it to the peer.
 pub fn encode_pair(msg: &PairMsg) -> io::Result<Vec<u8>> {
     if let PairMsg::Commit { name, .. } | PairMsg::Nonce { name, .. } = msg {
         if name.len() > MAX_NAME_BYTES {
@@ -169,25 +169,25 @@ pub fn encode_pair(msg: &PairMsg) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Menolak: > [`MAX_PAIR_MSG_BYTES`] (sebelum decode), byte sisa, varian tak
-/// dikenal, `name` > 63 byte, data terpotong.
+/// Reject input over [`MAX_PAIR_MSG_BYTES`] before decoding. Also reject trailing bytes, unknown
+/// variants, names over 63 bytes and truncated input.
 pub fn decode_pair(bytes: &[u8]) -> io::Result<PairMsg> {
     proto::decode_limited(bytes, MAX_PAIR_MSG_BYTES)
 }
 
-/// Versi protokol di `Commit`/`Nonce` (sama dengan [`proto::PROTO_VERSION`]).
+/// Protocol version in `Commit` and `Nonce`, equal to [`proto::PROTO_VERSION`].
 pub const PAIR_VERSION: u16 = proto::PROTO_VERSION;
-/// Label exporter TLS untuk `E` (konteks kosong; 32 byte). WS-30 memanggil
+/// TLS exporter label for `E` with an empty context and 32 bytes of output. WS-30 calls
 /// `Connection::exporter(EXPORTER_PAIR, b"")`.
 pub const EXPORTER_PAIR: &[u8] = b"EXPORTER-Tetituts-Pair-v1";
-/// Label komitmen (ASCII, tanpa terminator).
+/// ASCII commitment label without a terminator.
 pub const COMMIT_LABEL: &[u8] = b"tetituts-pair-commit-v1";
-/// Label kode SAS (ASCII, tanpa terminator).
+/// ASCII SAS label without a terminator.
 pub const SAS_LABEL: &[u8] = b"tetituts-pair-sas-v1";
-/// Tenggat `Nonce` terkirim -> `Reveal` diterima (penjawab).
+/// Responder's deadline from sending `Nonce` to receiving `Reveal`.
 pub const REVEAL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Nonce 32 byte acak.
+/// Random 32-byte nonce.
 pub type PairNonce = [u8; 32];
 
 /// `SHA-256(COMMIT_LABEL || E || fp_i || fp_r || N_i)`.
@@ -206,8 +206,8 @@ pub fn commitment(
     h.finalize().into()
 }
 
-/// `d = SHA-256(SAS_LABEL || E || fp_i || fp_r || N_i || N_r)`;
-/// kode = `u64_be(d[0..8]) mod 1_000_000`.
+/// Compute `d = SHA-256(SAS_LABEL || E || fp_i || fp_r || N_i || N_r)` and use `u64_be(d[0..8])
+/// mod 1_000_000` as the code.
 pub fn sas_code(
     exporter: &[u8; 32],
     fp_i: &[u8; 32],
@@ -227,8 +227,8 @@ pub fn sas_code(
     SasCode((head % 1_000_000) as u32)
 }
 
-/// Kode 6 digit (0..=999_999). `Display` = 6 digit dengan nol di depan;
-/// `Debug` disamarkan (`SasCode(******)`) agar tidak bocor ke log.
+/// Six-digit code (0..=999_999). `Display` pads with leading zeros. `Debug` masks the code as
+/// `SasCode(******)` to keep it out of logs.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SasCode(u32);
 
@@ -239,11 +239,11 @@ impl std::fmt::Debug for SasCode {
 }
 
 impl SasCode {
-    /// Nilai numerik (< 1_000_000).
+    /// Numeric value (< 1_000_000).
     pub fn value(self) -> u32 {
         self.0
     }
-    /// Teks 6 digit, mis. `"029303"`.
+    /// Six digits as text, e.g. `"029303"`.
     pub fn digits(self) -> String {
         format!("{:06}", self.0)
     }
@@ -255,12 +255,12 @@ impl std::fmt::Display for SasCode {
     }
 }
 
-/// Sumber nonce. Produksi: [`OsNonces`]; tes: `testkit::ws11::FixedNonces`.
+/// Nonce source. Production uses [`OsNonces`] and tests use `testkit::ws11::FixedNonces`.
 pub trait NonceSource {
     fn nonce(&mut self) -> io::Result<PairNonce>;
 }
 
-/// Nonce dari OS (`getrandom`).
+/// OS nonces from `getrandom`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OsNonces;
 
@@ -272,9 +272,8 @@ impl NonceSource for OsNonces {
     }
 }
 
-/// Penghentian sesi pairing. `remote == true`: lawan yang mengirim
-/// `PairMsg::Abort` (jangan dibalas). `remote == false`: keputusan lokal;
-/// pemanggil mengirim [`Abort::to_send`] lalu menutup koneksi.
+/// End a pairing session. When `remote` is true the peer sent `PairMsg::Abort` and expects no
+/// reply. For a local decision, the caller sends [`Abort::to_send`] before closing the connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Abort {
     pub why: PairAbortReason,
@@ -288,38 +287,39 @@ impl Abort {
     pub fn remote(why: PairAbortReason) -> Self {
         Abort { why, remote: true }
     }
-    /// Pesan yang dikirim ke lawan (hanya untuk penghentian lokal).
+    /// Message to send to the peer for a local abort only.
     pub fn to_send(&self) -> Option<PairMsg> {
         (!self.remote).then_some(PairMsg::Abort { why: self.why })
     }
 }
 
-/// Tahap sesi SAS (sama untuk kedua peran).
+/// SAS session phase shared by both roles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SasPhase {
-    /// Pemrakarsa: `Commit` terkirim, menunggu `Nonce`.
+    /// Initiator sent `Commit` and awaits `Nonce`.
     AwaitNonce,
-    /// Penjawab: menunggu `Commit`.
+    /// Responder awaits `Commit`.
     AwaitCommit,
-    /// Penjawab: `Nonce` terkirim, menunggu `Reveal` (tenggat [`REVEAL_TIMEOUT`]).
+    /// Responder sent `Nonce` and awaits `Reveal` within [`REVEAL_TIMEOUT`].
     AwaitReveal,
-    /// Kode tersedia; menunggu keputusan lokal dan/atau `Confirm`/`ConfirmAck` lawan.
+    /// The code is ready. Await the local decision or outstanding peer `Confirm` and `ConfirmAck`
+    /// messages.
     Compare,
-    /// Kedua `Confirm` dan `ConfirmAck` lawan diterima, `Confirm` lokal terkirim.
+    /// Both peer messages (`Confirm` and `ConfirmAck`) arrived and we sent our `Confirm`.
     Done,
-    /// Terminal: sesi dihentikan.
+    /// Terminal state after abort.
     Aborted(Abort),
 }
 
-/// Status konfirmasi untuk hasil `Paired { pending }`.
+/// Confirmation status for the `Paired { pending }` outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirmation {
-    /// Pengguna lokal belum menerima (atau sesi dihentikan): TIDAK dipasangkan.
+    /// No pairing until both sides confirm, or after an abort.
     None,
-    /// `Confirm` lokal terkirim, tetapi `Confirm` + `ConfirmAck` lawan belum
-    /// keduanya diterima: bila koneksi putus -> `Paired { pending: true }`.
+    /// Both sides confirmed. A disconnect before the peer's `ConfirmAck` yields `Paired { pending:
+    /// true }`.
     Pending,
-    /// Lengkap: `Paired { pending: false }`.
+    /// Complete pairing with `Paired { pending: false }`.
     Complete,
 }
 
@@ -329,7 +329,7 @@ enum Role {
     Responder,
 }
 
-/// Mesin status bersama kedua peran.
+/// State machine shared by both roles.
 struct Core {
     role: Role,
     exporter: [u8; 32],
@@ -337,7 +337,7 @@ struct Core {
     fp_peer: [u8; 32],
     name: String,
     n_self: PairNonce,
-    /// Penjawab: commit pemrakarsa.
+    /// The responder stores the initiator's commitment.
     commit_peer: Option<[u8; 32]>,
     peer_name: Option<String>,
     phase: SasPhase,
@@ -393,7 +393,7 @@ impl Core {
         })
     }
 
-    /// (fp_i, fp_r) menurut peran.
+    /// Order (fp_i, fp_r) by role.
     fn fps(&self) -> (&[u8; 32], &[u8; 32]) {
         match self.role {
             Role::Initiator => (&self.fp_self, &self.fp_peer),
@@ -425,7 +425,7 @@ impl Core {
     fn step(&mut self, msg: PairMsg, now: Instant) -> Result<Vec<PairMsg>, Abort> {
         match self.phase {
             SasPhase::Aborted(a) => return Err(a),
-            // Sesi selesai tidak berubah (fase dan confirmation() tetap).
+            // Preserve both the phase and confirmation() of a completed session.
             SasPhase::Done => return Err(protocol()),
             _ => {}
         }
@@ -461,7 +461,7 @@ impl Core {
                 self.check_peer(version, &name)?;
                 self.commit_peer = Some(commit);
                 self.peer_name = Some(crate::tailscale::sanitize_name(&name));
-                // Gagal tertutup bila `now` ekstrem: tenggat = now (langsung Timeout).
+                // Fail closed on overflow by setting the deadline to now for an immediate timeout.
                 self.deadline = Some(now.checked_add(REVEAL_TIMEOUT).unwrap_or(now));
                 self.phase = SasPhase::AwaitReveal;
                 Ok(vec![PairMsg::Nonce {
@@ -511,8 +511,8 @@ impl Core {
         match self.phase {
             SasPhase::Aborted(a) => return Err(a),
             SasPhase::Done => return Err(protocol()),
-            // Keputusan ulang setelah confirm lokal: ditolak, sesi TIDAK berubah
-            // (kesalahan UI lokal tidak boleh menggugurkan `Pending`).
+            // Reject repeated decisions after local confirmation without changing the session. A
+            // local UI error must preserve `Pending`.
             SasPhase::Compare if self.local_confirmed => return Err(protocol()),
             SasPhase::Compare => {}
             _ => return Err(self.fail(PairAbortReason::Protocol)),
@@ -549,14 +549,14 @@ impl Core {
         match self.phase {
             SasPhase::Done => Confirmation::Complete,
             SasPhase::Aborted(_) => Confirmation::None,
-            // simpan (menunggu) hanya setelah confirm lokal DAN Confirm lawan.
+            // Persist pending trust only after both local and peer confirmation.
             _ if self.local_confirmed && self.peer_confirmed => Confirmation::Pending,
             _ => Confirmation::None,
         }
     }
 
     fn debug(&self, f: &mut std::fmt::Formatter<'_>, name: &str) -> std::fmt::Result {
-        // Tanpa nonce, E, fingerprint, atau kode.
+        // Omit nonces, E, fingerprints and the code.
         f.debug_struct(name)
             .field("phase", &self.phase)
             .field("local_confirmed", &self.local_confirmed)
@@ -565,15 +565,14 @@ impl Core {
     }
 }
 
-/// Pemrakarsa (yang men-dial, `PairWith`).
+/// Initiator of the outgoing `PairWith` connection.
 pub struct SasInitiator {
     core: Core,
 }
 
 impl SasInitiator {
-    /// Membuat sesi dan pesan pertama (`Commit`). `fp_self` = fp_i,
-    /// `fp_peer` = fp_r. Galat `InvalidInput` bila `fp_self == fp_peer` atau
-    /// `name` > 63 byte; galat rng diteruskan.
+    /// Create a session and its initial `Commit`. `fp_self` is fp_i and `fp_peer` is fp_r. Return
+    /// `InvalidInput` for equal fingerprints or names over 63 bytes. Propagate RNG errors.
     pub fn new(
         exporter: [u8; 32],
         fp_self: [u8; 32],
@@ -598,14 +597,14 @@ impl std::fmt::Debug for SasInitiator {
     }
 }
 
-/// Penjawab (jendela terbuka). TIDAK membebankan kuota sendiri: pemanggil
-/// (`PairingWindow`) membebankan percobaan sebelum `Nonce` dilepas.
+/// Responder with an open window. The caller (`PairingWindow`) charges the attempt before
+/// releasing `Nonce`.
 pub struct SasResponder {
     core: Core,
 }
 
 impl SasResponder {
-    /// `fp_self` = fp_r, `fp_peer` = fp_i. `N_r` diambil dari `rng` di sini.
+    /// `fp_self` is fp_r and `fp_peer` is fp_i. Draw `N_r` from `rng` here.
     pub fn new(
         exporter: [u8; 32],
         fp_self: [u8; 32],
@@ -625,26 +624,24 @@ impl std::fmt::Debug for SasResponder {
     }
 }
 
-/// Antarmuka bersama kedua peran.
+/// Common interface for both roles.
 pub trait SasSession {
-    /// Proses satu pesan lawan pada waktu monoton `now`. `Err` = terminal
-    /// (semua panggilan berikutnya mengembalikan `Err` yang sama). Pengecualian:
-    /// di fase `Done` pesan apa pun -> `Err(local Protocol)` tanpa mengubah
-    /// sesi (fase tetap `Done`, `confirmation()` tetap `Complete`).
+    /// Process one peer message at monotonic time `now`. A terminal error repeats on all
+    /// subsequent calls. In `Done`, any message returns a local protocol error while the phase
+    /// stays `Done` and `confirmation()` stays `Complete`.
     fn step(&mut self, msg: PairMsg, now: Instant) -> Result<Vec<PairMsg>, Abort>;
-    /// Keputusan pengguna lokal (hanya di `Compare`, sekali).
-    /// `true` -> `[Confirm]` (+ `ConfirmAck` bila `Confirm` lawan sudah tiba);
-    /// `false` -> `Err(Abort::local(UserRejected))`.
+    /// Record one local decision in `Compare`. Approval sends `Confirm` and also `ConfirmAck` if
+    /// the peer already confirmed. Rejection returns `Err(Abort::local(UserRejected))`.
     fn decide(&mut self, accept: bool) -> Result<Vec<PairMsg>, Abort>;
-    /// Periksa tenggat tanpa pesan (penjawab: `Reveal` terlambat -> Timeout).
+    /// Check deadlines without receiving a message. A late `Reveal` times out the responder.
     fn poll(&mut self, now: Instant) -> Result<(), Abort>;
-    /// Tenggat berikutnya (penjawab di `AwaitReveal`).
+    /// Next deadline for a responder in `AwaitReveal`.
     fn deadline(&self) -> Option<Instant>;
-    /// Kode; `Some` hanya setelah input kode lengkap dan terverifikasi
-    /// (pemrakarsa: setelah `Nonce`; penjawab: setelah `Reveal` cocok), dan
-    /// hanya di `Compare`/`Done` (`None` setelah `Aborted`).
+    /// Return the code only in `Compare` or `Done` once the required inputs are verified. The
+    /// initiator needs `Nonce` and the responder needs a matching `Reveal`. Return `None` after
+    /// `Aborted`.
     fn code(&self) -> Option<SasCode>;
-    /// Nama tampilan lawan (dari `Commit`/`Nonce`); metadata, bukan otorisasi.
+    /// Peer display name from `Commit` or `Nonce`. Never use this metadata for authorization.
     fn peer_name(&self) -> Option<&str>;
     fn phase(&self) -> SasPhase;
     fn confirmation(&self) -> Confirmation;
@@ -762,7 +759,7 @@ mod tests {
         let mut b = encode_pair(&PairMsg::Confirm).unwrap();
         b.resize(MAX_PAIR_MSG_BYTES + 1, 0);
         assert!(decode_pair(&b).is_err());
-        // tepat 512 byte tapi bukan pesan valid: tetap ditolak (sisa byte)
+        // Reject an invalid 512-byte message with trailing bytes even at the exact limit.
         b.truncate(MAX_PAIR_MSG_BYTES);
         assert!(decode_pair(&b).is_err());
         assert!(decode_pair(&vec![0u8; 100_000]).is_err());
@@ -776,7 +773,7 @@ mod tests {
             commit: [0; 32],
         };
         assert!(encode_pair(&m).is_err());
-        // bytes mentah (encode tanpa pemeriksaan)
+        // Raw bytes encoded without validation.
         let raw = postcard::to_stdvec(&m).unwrap();
         assert!(decode_pair(&raw).is_err());
         let ok = PairMsg::Commit {
@@ -789,7 +786,7 @@ mod tests {
 
     #[test]
     fn huge_fake_name_len_rejected() {
-        // varian Commit (0), version 2, panjang name u32::MAX, lalu sedikit byte
+        // Commit variant (0), version 2, name length u32::MAX and a short payload.
         let mut b = vec![0u8, 2];
         b.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
         b.extend_from_slice(&[b'a'; 100]);
@@ -803,7 +800,7 @@ mod tests {
         assert!(decode_pair(&[]).is_err());
     }
 
-    // ---------------- protokol SAS ----------------
+    // ---------------- SAS protocol ----------------
 
     const COMMIT_K2: &str = "2250131786ef2633f290cc1e0defa8bf8b6d78b670b7e2ed03b69b92b8aa979a";
 
@@ -827,8 +824,8 @@ mod tests {
         t0: Instant,
     }
 
-    /// Sesi I/R baru dengan E=seq32(0), fp_i=seq32(32), fp_r=seq32(64),
-    /// N_i=seq32(96), N_r diberikan; belum ada pesan yang dipertukarkan.
+    /// Fresh I/R sessions with E=seq32(0), fp_i=seq32(32), fp_r=seq32(64), N_i=seq32(96) and the
+    /// supplied N_r. No messages exchanged yet.
     fn fresh(n_r: PairNonce) -> (SasInitiator, PairMsg, SasResponder) {
         let e = seq32(0);
         let (i, commit) = SasInitiator::new(
@@ -850,7 +847,7 @@ mod tests {
         (i, commit, r)
     }
 
-    /// Jalankan sampai kedua sisi di Compare.
+    /// Advance both sides to Compare.
     fn to_compare(n_r: PairNonce) -> Pair {
         let (mut i, commit, mut r) = fresh(n_r);
         let t0 = Instant::now();
@@ -913,14 +910,14 @@ mod tests {
 
     #[test]
     fn mitm_codes_differ_and_cannot_be_chosen() {
-        // Dua sesi TLS berbeda: E/fp berbeda.
+        // The two TLS sessions have distinct exporters and fingerprints.
         let (e1, fi, fm1) = (seq32(0), seq32(32), seq32(64)); // I <-> M
         let (e2, fm2, fr) = (seq32(10), seq32(70), seq32(100)); // M <-> R
         let n_i = seq32(96);
         let n_r = seq32(130);
-        let n_mi = seq32(160); // nonce yang M komit ke R lebih dulu
+        let n_mi = seq32(160); // Nonce M already committed to R
 
-        // Sisi M<->R: M bertindak sebagai pemrakarsa dengan nonce tetap.
+        // On M↔R, M initiates with a fixed nonce.
         let (mut m_to_r, c2) =
             SasInitiator::new(e2, fm2, fr, "m".into(), &mut FixedNonces::new([n_mi])).unwrap();
         let mut r =
@@ -931,8 +928,8 @@ mod tests {
         r.step(reveal_m[0].clone(), t).unwrap();
         let code_r = r.code().unwrap();
 
-        // Sisi I<->M: untuk tiap pilihan N_m' (berpengetahuan N_r dan N_mi),
-        // I bernonce tetap N_i tersembunyi sampai Nonce dikirim M.
+        // On I↔M, for each choice of N_m' given N_r and N_mi, I's fixed N_i stays hidden until M
+        // sends Nonce.
         let mut matches = 0u32;
         let mut first_code = None;
         for k in 0u32..2000 {
@@ -958,8 +955,8 @@ mod tests {
                 matches += 1;
             }
         }
-        // Dengan nonce tetap kedua kode berbeda; di 2000 percobaan ekspektasi
-        // kecocokan ~0,002 (10^-6 per percobaan).
+        // These fixed nonces yield different codes. Expect about 0.002 matches across 2,000 trials
+        // at 10^-6 per trial.
         assert_ne!(first_code.unwrap(), code_r);
         eprintln!("mitm: {matches}/2000 pilihan menyamai kode sisi lain");
         assert!(matches <= 2, "terlalu banyak kecocokan: {matches}");
@@ -983,7 +980,7 @@ mod tests {
         assert!(matches!(commit, PairMsg::Commit { .. }));
         assert!(!contains(&commit), "Commit membocorkan N_i");
         assert!(!format!("{i0:?}").contains("96"), "Debug membocorkan");
-        // Semua pesan selain Nonce yang sah: tidak ada yang menghasilkan keluaran.
+        // No message other than a valid Nonce produces output.
         let t = Instant::now();
         let bad = [
             PairMsg::Reveal { nonce: [0; 32] },
@@ -1011,7 +1008,7 @@ mod tests {
             .unwrap();
             assert!(i.step(m, t).is_err());
         }
-        // Nonce sah baru melepaskan N_i.
+        // Only a valid Nonce releases N_i.
         let (mut i, _) = SasInitiator::new(
             seq32(0),
             seq32(32),
@@ -1050,11 +1047,11 @@ mod tests {
 
     #[test]
     fn replayed_commit_from_other_session_is_mismatch() {
-        // Commit sah dari sesi E_a diputar ke penjawab sesi E_b.
+        // Replay a valid Commit from session E_a to the responder in session E_b.
         let (_, commit_a, _) = fresh(seq32(128));
         let n_i = seq32(96);
         let mut r_b = SasResponder::new(
-            seq32(1), // E berbeda
+            seq32(1), // Different E
             seq32(64),
             seq32(32),
             "desktop".into(),
@@ -1063,7 +1060,7 @@ mod tests {
         .unwrap();
         let t = Instant::now();
         r_b.step(commit_a, t).unwrap();
-        // Pemrakarsa jujur sesi A membuka N_i yang sama.
+        // The honest initiator in session A reveals the same N_i.
         let e = r_b.step(PairMsg::Reveal { nonce: n_i }, t).unwrap_err();
         assert_eq!(e, proto_err(PairAbortReason::Mismatch));
     }
@@ -1071,25 +1068,25 @@ mod tests {
     #[test]
     fn out_of_order_is_protocol() {
         let t = Instant::now();
-        // Reveal sebelum Commit (penjawab)
+        // Reveal before Commit at the responder
         let (_, _, mut r) = fresh(seq32(128));
         assert_eq!(
             r.step(PairMsg::Reveal { nonce: [0; 32] }, t).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Reveal sebelum Nonce (pemrakarsa)
+        // Reveal before Nonce at the initiator
         let (mut i, _, _) = fresh(seq32(128));
         assert_eq!(
             i.step(PairMsg::Reveal { nonce: [0; 32] }, t).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Commit ke pemrakarsa
+        // Commit sent to the initiator
         let (mut i, commit, _) = fresh(seq32(128));
         assert_eq!(
             i.step(commit.clone(), t).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Nonce ke penjawab
+        // Nonce sent to the responder
         let (_, _, mut r) = fresh(seq32(128));
         let nonce = PairMsg::Nonce {
             version: PAIR_VERSION,
@@ -1100,7 +1097,7 @@ mod tests {
             r.step(nonce, t).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Confirm sebelum kode tersedia (kedua peran)
+        // Confirm before the code is ready in either role
         let (mut i, commit, mut r) = fresh(seq32(128));
         assert_eq!(
             i.step(PairMsg::Confirm, t).unwrap_err(),
@@ -1116,14 +1113,14 @@ mod tests {
     #[test]
     fn repeated_messages_are_protocol() {
         let t = Instant::now();
-        // Commit ganda
+        // Duplicate Commit
         let (_, commit, mut r) = fresh(seq32(128));
         r.step(commit.clone(), t).unwrap();
         assert_eq!(
             r.step(commit, t).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Nonce ganda dan Reveal ganda
+        // Duplicate Nonce and Reveal
         let (mut i, commit, mut r) = fresh(seq32(128));
         let nonce = r.step(commit, t).unwrap().remove(0);
         let reveal = i.step(nonce.clone(), t).unwrap().remove(0);
@@ -1136,14 +1133,15 @@ mod tests {
             r.step(reveal, t).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Confirm ganda
+        // Duplicate Confirm
         let mut p = to_compare(seq32(128));
         p.r.step(PairMsg::Confirm, p.t0).unwrap();
         assert_eq!(
             p.r.step(PairMsg::Confirm, p.t0).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // ConfirmAck ganda: pertama sah, kedua di Done -> Protocol (tetap Done)
+        // The first ConfirmAck succeeds. The duplicate returns Protocol and leaves the session in
+        // Done.
         let mut p = to_compare(seq32(128));
         p.i.decide(true).unwrap();
         p.i.step(PairMsg::Confirm, p.t0).unwrap();
@@ -1195,7 +1193,7 @@ mod tests {
     #[test]
     fn reveal_timeout_boundary() {
         let ms = Duration::from_millis;
-        // 1 ms sebelum tenggat: lolos
+        // One millisecond before the deadline succeeds.
         let (mut i, commit, mut r) = fresh(seq32(128));
         let t0 = Instant::now();
         assert_eq!(r.deadline(), None);
@@ -1205,7 +1203,7 @@ mod tests {
         r.step(reveal.clone(), t0 + REVEAL_TIMEOUT - ms(1)).unwrap();
         assert_eq!(r.phase(), SasPhase::Compare);
         assert_eq!(r.deadline(), None);
-        // tepat di tenggat dan sesudahnya: Timeout
+        // At or after the deadline, expect Timeout.
         for late in [ms(0), ms(1), ms(500)] {
             let (mut i, commit, mut r) = fresh(seq32(128));
             let nonce = r.step(commit, t0).unwrap().remove(0);
@@ -1220,14 +1218,14 @@ mod tests {
     fn poll_timeout() {
         let (_, commit, mut r) = fresh(seq32(128));
         let t0 = Instant::now();
-        r.poll(t0 + REVEAL_TIMEOUT * 10).unwrap(); // belum ada tenggat
+        r.poll(t0 + REVEAL_TIMEOUT * 10).unwrap(); // No deadline yet
         r.step(commit, t0).unwrap();
         r.poll(t0 + REVEAL_TIMEOUT - Duration::from_millis(1))
             .unwrap();
         let e = r.poll(t0 + REVEAL_TIMEOUT).unwrap_err();
         assert_eq!(e, proto_err(PairAbortReason::Timeout));
         assert_eq!(r.deadline(), None);
-        // terminal, Abort sama
+        // Terminal state returns the same Abort.
         assert_eq!(r.poll(t0).unwrap_err(), e);
         assert_eq!(r.decide(true).unwrap_err(), e);
         assert_eq!(r.step(PairMsg::Confirm, t0).unwrap_err(), e);
@@ -1235,11 +1233,11 @@ mod tests {
 
     #[test]
     fn confirm_either_order_completes() {
-        // Lokal (I) duluan
+        // The local initiator confirms first.
         let mut p = to_compare(seq32(128));
         let a = p.i.decide(true).unwrap();
         assert_eq!(a, vec![PairMsg::Confirm]);
-        // belum ada Confirm lawan -> belum Pending.
+        // Still awaiting peer Confirm, so the session is not yet Pending.
         assert_eq!(p.i.confirmation(), Confirmation::None);
         assert_eq!(p.r.confirmation(), Confirmation::None);
         let r_out = p.r.step(a[0].clone(), p.t0).unwrap();
@@ -1258,7 +1256,7 @@ mod tests {
         assert_eq!(p.r.phase(), SasPhase::Done);
         assert!(p.i.code().is_some() && p.r.code().is_some());
 
-        // Serempak: keduanya confirm sebelum menerima apa pun
+        // Both sides confirm before either receives a message.
         let mut p = to_compare(seq32(128));
         let a = p.i.decide(true).unwrap();
         let b = p.r.decide(true).unwrap();
@@ -1276,18 +1274,18 @@ mod tests {
 
     #[test]
     fn disconnect_between_confirms_is_pending_vs_none() {
-        // Confirm lokal saja (Confirm lawan belum diterima): None.
+        // Local confirmation alone leaves the status at None.
         let mut p = to_compare(seq32(128));
-        p.i.decide(true).unwrap(); // Confirm tidak sampai
+        p.i.decide(true).unwrap(); // Confirm never arrives.
         assert_eq!(p.i.confirmation(), Confirmation::None);
         assert_eq!(p.r.confirmation(), Confirmation::None);
-        // Confirm lokal + Confirm lawan, ConfirmAck belum: Pending.
+        // Both sides confirmed. The missing ConfirmAck leaves the session Pending.
         let mut p = to_compare(seq32(128));
         p.i.decide(true).unwrap();
         p.r.decide(true).unwrap();
         p.i.step(PairMsg::Confirm, p.t0).unwrap();
         assert_eq!(p.i.confirmation(), Confirmation::Pending);
-        // Urutan terbalik: Confirm lawan lebih dulu, lalu confirm lokal: Pending.
+        // Reverse the order. Peer Confirm followed by local confirmation also yields Pending.
         let mut p = to_compare(seq32(128));
         p.r.step(PairMsg::Confirm, p.t0).unwrap();
         assert_eq!(p.r.confirmation(), Confirmation::None);
@@ -1297,20 +1295,20 @@ mod tests {
 
     #[test]
     fn unconditional_confirm_ack_is_protocol() {
-        // Tanpa apa pun
+        // Neither side has confirmed.
         let mut p = to_compare(seq32(128));
         assert_eq!(
             p.i.step(PairMsg::ConfirmAck, p.t0).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Confirm lokal ada, Confirm lawan belum
+        // Local confirmation only
         let mut p = to_compare(seq32(128));
         p.i.decide(true).unwrap();
         assert_eq!(
             p.i.step(PairMsg::ConfirmAck, p.t0).unwrap_err(),
             proto_err(PairAbortReason::Protocol)
         );
-        // Confirm lawan ada, lokal belum
+        // Peer confirmation only
         let mut p = to_compare(seq32(128));
         p.i.step(PairMsg::Confirm, p.t0).unwrap();
         assert_eq!(
@@ -1354,7 +1352,7 @@ mod tests {
         );
         assert_eq!(p.i.confirmation(), Confirmation::None);
         assert_eq!(p.i.decide(true).unwrap_err(), e);
-        // decide ulang setelah confirm -> Protocol, sesi tidak berubah
+        // Calling decide again after confirmation returns Protocol and preserves the session.
         let mut p = to_compare(seq32(128));
         p.i.step(PairMsg::Confirm, p.t0).unwrap();
         p.i.decide(true).unwrap();
@@ -1366,7 +1364,7 @@ mod tests {
         }
         p.i.step(PairMsg::ConfirmAck, p.t0).unwrap();
         assert_eq!(p.i.confirmation(), Confirmation::Complete);
-        // decide di luar Compare
+        // Calling decide outside Compare
         let (mut i, _, mut r) = fresh(seq32(128));
         assert_eq!(
             i.decide(true).unwrap_err(),
@@ -1421,7 +1419,7 @@ mod tests {
         }
         assert_eq!(i.code(), None);
         assert_eq!(i.deadline(), None);
-        // Abort lawan di AwaitCommit dan AwaitReveal; code() None di Compare->Abort
+        // Peer aborts in AwaitCommit and AwaitReveal. Aborting from Compare clears code().
         assert_eq!(r.step(abort, t).unwrap_err(), e);
         let mut p = to_compare(seq32(128));
         assert!(p.i.code().is_some());
@@ -1438,12 +1436,12 @@ mod tests {
     #[test]
     fn constructor_validation() {
         let mut rng = FixedNonces::new([seq32(0), seq32(1)]);
-        // fp sama
+        // Equal fingerprints
         let e = SasInitiator::new(seq32(0), seq32(5), seq32(5), "a".into(), &mut rng).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
         let e = SasResponder::new(seq32(0), seq32(5), seq32(5), "a".into(), &mut rng).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
-        // nama 64 byte ditolak, 63 diterima
+        // Reject 64-byte names and accept 63-byte names.
         let e =
             SasInitiator::new(seq32(0), seq32(5), seq32(6), "a".repeat(64), &mut rng).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
@@ -1453,7 +1451,7 @@ mod tests {
         let (_, m) =
             SasInitiator::new(seq32(0), seq32(5), seq32(6), "a".repeat(63), &mut rng).unwrap();
         encode_pair(&m).unwrap();
-        // galat rng diteruskan
+        // Propagate RNG errors.
         let mut empty = FixedNonces::new([]);
         assert!(SasInitiator::new(seq32(0), seq32(5), seq32(6), "a".into(), &mut empty).is_err());
         assert!(SasResponder::new(seq32(0), seq32(5), seq32(6), "a".into(), &mut empty).is_err());
@@ -1481,8 +1479,8 @@ mod tests {
 
     #[test]
     fn all_outputs_fit_512() {
-        // Nama 63 byte multibyte maksimum (63 byte) di kedua sisi.
-        let name = "é".repeat(31); // 62 byte
+        // Both sides use multibyte names at the 63-byte limit.
+        let name = "é".repeat(31); // 62 bytes
         let e = seq32(0);
         let mut check = |m: &PairMsg| {
             let b = encode_pair(m).unwrap();

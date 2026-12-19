@@ -15,7 +15,8 @@ use std::io;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Satu peer tepercaya. `id` = `pairing::fingerprint(cert)` (SHA-256 DER), selalu konsisten.
+/// Trusted peer whose `id` always equals `pairing::fingerprint(cert)`, the SHA-256 of the DER
+/// bytes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(into = "PeerRecord", try_from = "PeerRecord")]
 pub struct TrustedPeer {
@@ -25,9 +26,9 @@ pub struct TrustedPeer {
     pub perms: Perms,
     pub options: PeerOptions,
     pub addresses: Vec<String>,
-    /// Pairing belum dikonfirmasi. Peer `pending` TETAP diterima di kendali/data.
+    /// Pairing awaits confirmation. Control and data channels still accept `pending` peers.
     pub pending: bool,
-    /// Detik sejak epoch Unix.
+    /// Seconds since the Unix epoch.
     pub added_at: u64,
 }
 
@@ -46,8 +47,9 @@ fn check_cert_len(len: usize, kind: io::ErrorKind) -> io::Result<()> {
 }
 
 impl TrustedPeer {
-    /// Peer baru dari sertifikat DER; `id` diturunkan dari sidik jari sertifikat.
-    /// Bawaan: `auto_connect` hidup, `swap_ctrl_cmd` mati, tanpa alamat, tidak `pending`.
+    /// Create a peer from DER and derive `id` from the certificate fingerprint. Enable
+    /// `auto_connect`, disable `swap_ctrl_cmd`, leave addresses empty and clear `pending` by
+    /// default.
     pub fn new(
         cert: CertificateDer<'static>,
         name: impl Into<String>,
@@ -74,8 +76,8 @@ impl TrustedPeer {
         })
     }
 
-    /// Dari entri `peers.json`. Menolak (`InvalidData`) Base64 rusak, ukuran sertifikat
-    /// di luar `1..=MAX_CERTIFICATE_BYTES`, atau `id` yang tidak sama dengan sidik jari.
+    /// Read a `peers.json` entry. Return `InvalidData` for malformed Base64, certificate sizes
+    /// outside `1..=MAX_CERTIFICATE_BYTES` or a fingerprint that differs from `id`.
     pub fn from_record(record: &PeerRecord) -> io::Result<Self> {
         if record.cert_b64.len() > MAX_CERTIFICATE_BYTES.div_ceil(3) * 4 {
             return Err(bad_data("ukuran base64 sertifikat melebihi batas"));
@@ -106,7 +108,7 @@ impl TrustedPeer {
         })
     }
 
-    /// Ke entri `peers.json` (`cert_b64` = Base64 standar dengan padding).
+    /// Convert to a `peers.json` entry with standard padded Base64 in `cert_b64`.
     pub fn to_record(&self) -> PeerRecord {
         PeerRecord {
             id: self.id,
@@ -138,7 +140,7 @@ impl TryFrom<PeerRecord> for TrustedPeer {
 
 const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-/// Base64 standar (RFC 4648 bagian 4) dengan padding.
+/// Standard padded Base64 (RFC 4648 section 4).
 fn b64_encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -164,8 +166,8 @@ fn b64_encode(data: &[u8]) -> String {
     out
 }
 
-/// Decode ketat: panjang kelipatan 4, hanya alfabet standar, padding hanya di akhir
-/// (paling banyak dua), dan bit sisa harus nol (bentuk kanonik).
+/// Require a multiple of four characters from the standard alphabet, at most two trailing padding
+/// characters and zero unused bits for canonical encoding.
 fn b64_decode(text: &str) -> io::Result<Vec<u8>> {
     let src = text.as_bytes();
     if !src.len().is_multiple_of(4) {
@@ -202,10 +204,10 @@ fn b64_decode(text: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Tampilan baca tak berubah (copy-on-write); murah diklon dan dibagi antar-thread.
+/// Immutable copy-on-write snapshot, cheap to clone and share across threads.
 pub type TrustSnapshot = Arc<BTreeMap<DeviceId, TrustedPeer>>;
 
-/// Pegangan bersama ke store hidup. Klon berbagi isi yang sama.
+/// Shared handle to the live store. Clones see the same contents.
 #[derive(Clone, Default)]
 pub struct TrustStore {
     inner: Arc<RwLock<TrustSnapshot>>,
@@ -216,7 +218,7 @@ impl TrustStore {
         Self::default()
     }
 
-    /// Dari entri `peers.json`; menolak entri rusak dan id ganda (`InvalidData`).
+    /// Load `peers.json` entries. Reject corrupt entries and duplicate IDs with `InvalidData`.
     pub fn from_records(records: &[PeerRecord]) -> io::Result<Self> {
         let mut map = BTreeMap::new();
         for r in records {
@@ -230,7 +232,7 @@ impl TrustStore {
         })
     }
 
-    /// Entri untuk persistensi, berurutan menurut id.
+    /// Entries for persistence in ID order.
     pub fn to_records(&self) -> Vec<PeerRecord> {
         self.snapshot()
             .values()
@@ -238,7 +240,7 @@ impl TrustStore {
             .collect()
     }
 
-    /// Tampilan saat ini; tidak berubah oleh perubahan store sesudahnya.
+    /// Snapshot unaffected by later store changes.
     pub fn snapshot(&self) -> TrustSnapshot {
         Arc::clone(&self.inner.read().unwrap_or_else(PoisonError::into_inner))
     }
@@ -251,8 +253,8 @@ impl TrustStore {
         self.snapshot().contains_key(id)
     }
 
-    /// Pin DER persis terhadap isi store SAAT INI (termasuk `pending`).
-    /// `Some(id)` hanya bila DER sama persis byte demi byte.
+    /// Match DER against the current store, including `pending` entries. Return `Some(id)` only
+    /// for a byte-for-byte match.
     pub fn trusted_cert(&self, der: &[u8]) -> Option<DeviceId> {
         if der.is_empty() || der.len() > MAX_CERTIFICATE_BYTES {
             return None;
@@ -263,13 +265,13 @@ impl TrustStore {
         (peer.cert.as_ref() == der).then_some(id)
     }
 
-    /// Ganti/tambah entri; mengembalikan entri lama dengan id sama.
+    /// Insert or replace an entry and return the previous entry with the same ID.
     pub fn insert(&self, peer: TrustedPeer) -> Option<TrustedPeer> {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         Arc::make_mut(&mut guard).insert(peer.id, peer)
     }
 
-    /// Cabut peer; berlaku seketika untuk jabat tangan berikutnya.
+    /// Revoke a peer immediately for subsequent handshakes.
     pub fn remove(&self, id: &DeviceId) -> Option<TrustedPeer> {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         if !guard.contains_key(id) {
@@ -278,9 +280,9 @@ impl TrustStore {
         Arc::make_mut(&mut guard).remove(id)
     }
 
-    /// Ubah satu entri secara atomik. `NotFound` bila tak ada. Bila `f` mengubah `id`
-    /// atau `cert`, seluruh perubahan dibatalkan dan hasilnya `InvalidInput`.
-    /// `f` berjalan dengan kunci tulis dipegang: jangan memanggil store ini dari dalamnya.
+    /// Update one entry atomically or return `NotFound`. If `f` changes `id` or `cert`, discard
+    /// the entire update and return `InvalidInput`. The write lock is held while `f` runs. Calling
+    /// this store again from `f` would deadlock.
     pub fn update(&self, id: &DeviceId, f: impl FnOnce(&mut TrustedPeer)) -> io::Result<()> {
         let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         let mut peer = guard
@@ -584,7 +586,7 @@ mod tests {
                 for _ in 0..300 {
                     let snap = s.snapshot();
                     for p in &ps {
-                        // entri yang terlihat selalu utuh dan terpin benar
+                        // Readers always see a complete entry with the correct pin.
                         if let Some(e) = snap.get(&p.id) {
                             assert_eq!(e.cert, p.cert);
                         }

@@ -240,9 +240,9 @@ pub fn validate(entries: Vec<ManifestEntry>) -> Result<ValidatedManifest, Manife
     })
 }
 
-/// Karakter pengarah teks (bidi) dan pemisah baris/paragraf: dapat menyamarkan ekstensi
-/// nama berkas (mis. `a\u{202E}gpj.exe` tampil sebagai `aexe.jpg`). ZWJ/ZWNJ tetap boleh
-/// (dipakai emoji dan aksara tertentu).
+/// Bidirectional controls and line or paragraph separators can disguise a file extension. For
+/// example, `a\u{202E}gpj.exe` can appear as `aexe.jpg`. Allow ZWJ and ZWNJ for emoji and scripts
+/// that need them.
 fn is_bidi_or_separator(c: char) -> bool {
     matches!(
         c,
@@ -290,12 +290,12 @@ fn validate_component(component: &str, path: &str) -> Result<(), ManifestError> 
 }
 
 // ---------------------------------------------------------------------------
-// Pembangun manifest dari jalur lokal
+// Build a manifest from local paths.
 // ---------------------------------------------------------------------------
 
-/// Galat "sumber berubah": berkas sumber tidak lagi sama dengan yang dipindai
-/// (ukuran, waktu ubah, nomor inode/berkas), hilang, atau menjadi tautan simbolis.
-/// Dibungkus `io::Error` berjenis `InvalidData`; kenali dengan [`is_source_changed`].
+/// The source disappeared, became a symlink or changed size, modification time or file identity
+/// since the scan. This is wrapped in an `io::Error` of kind `InvalidData`. Use
+/// [`is_source_changed`] to recognize it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceChanged {
     pub path: PathBuf,
@@ -318,13 +318,13 @@ fn source_changed(path: &Path) -> io::Error {
     )
 }
 
-/// Benar bila `err` dibuat oleh pemeriksaan identitas sumber ([`SourceChanged`]).
+/// True for an error from the source identity check ([`SourceChanged`]).
 pub fn is_source_changed(err: &io::Error) -> bool {
     err.get_ref()
         .is_some_and(|inner| inner.downcast_ref::<SourceChanged>().is_some())
 }
 
-/// Identitas berkas biasa: ukuran, waktu ubah, dan (Unix) nomor perangkat/inode.
+/// Regular file identity includes size, modification time and, on Unix, device and inode numbers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Identity {
     size: u64,
@@ -375,7 +375,7 @@ impl Identity {
     }
 }
 
-/// Metadata hasil pemindaian awal sebelum berkas dibuka untuk hashing.
+/// Initial scan metadata before opening the file for hashing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ScannedMeta {
     size: u64,
@@ -412,19 +412,19 @@ impl ScannedMeta {
 #[derive(Debug)]
 struct ScannedItem {
     path: PathBuf,
-    /// `None` untuk direktori.
+    /// `None` for directories.
     meta: Option<ScannedMeta>,
 }
 
 #[derive(Debug)]
 struct SourceItem {
     path: PathBuf,
-    /// `None` untuk direktori.
+    /// `None` for directories.
     identity: Option<Identity>,
 }
 
-/// Peta indeks manifest -> jalur absolut dan identitas berkas saat dipindai.
-/// Tidak menahan handle apa pun; berkas dibuka satu per satu lewat [`SourceSet::open`].
+/// Map manifest indices to absolute paths and file identities from the scan. [`SourceSet::open`]
+/// opens one file at a time. This map retains no handles.
 #[derive(Debug)]
 pub struct SourceSet {
     items: Vec<SourceItem>,
@@ -432,7 +432,7 @@ pub struct SourceSet {
 }
 
 impl SourceSet {
-    /// Jumlah entri (sama dengan `ValidatedManifest::entries().len()`).
+    /// Entry count, equal to `ValidatedManifest::entries().len()`.
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -441,20 +441,19 @@ impl SourceSet {
         self.items.is_empty()
     }
 
-    /// Jalur absolut entri `index`, atau `None` bila di luar jangkauan.
+    /// Absolute path for entry `index` or `None` if out of range.
     pub fn path(&self, index: usize) -> Option<&Path> {
         self.items.get(index).map(|item| item.path.as_path())
     }
 
-    /// Tautan simbolis dan berkas khusus yang dilewati saat pemindaian.
+    /// Symlinks and special files skipped during the scan.
     pub fn skipped(&self) -> &[PathBuf] {
         &self.skipped
     }
 
-    /// Membuka berkas entri `index` tanpa mengikuti tautan, mencocokkan identitas
-    /// lewat metadata handle, dan mengembalikan handle di awal berkas.
-    /// Direktori atau indeks tak dikenal -> `InvalidInput`; ketidakcocokan, berkas
-    /// hilang, atau berubah menjadi tautan -> galat [`SourceChanged`].
+    /// Open file `index` without following links, verify its identity through handle metadata and
+    /// return the handle at the start of the file. Directories and unknown indices yield
+    /// `InvalidInput`. Missing files, links and identity mismatches yield [`SourceChanged`].
     pub fn open(&self, index: usize) -> io::Result<File> {
         let item = self
             .items
@@ -478,8 +477,8 @@ fn invalid_data(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
-/// Buka tanpa mengikuti tautan (Unix: `O_NOFOLLOW`; `O_NONBLOCK` agar fifo yang
-/// menyelinap tidak memblokir `open`; tidak berpengaruh pada berkas biasa).
+/// On Unix, O_NOFOLLOW rejects links. O_NONBLOCK prevents a substituted FIFO from blocking open
+/// and has no effect on regular files.
 fn open_nofollow(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -500,7 +499,7 @@ fn open_nofollow(path: &Path) -> io::Result<File> {
 fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
     #[cfg(not(unix))]
     {
-        // Tanpa O_NOFOLLOW: tolak tautan lewat metadata jalur sebelum membuka.
+        // Without O_NOFOLLOW, check path metadata for links before opening.
         match fs::symlink_metadata(path) {
             Ok(md) if md.file_type().is_symlink() => return Err(source_changed(path)),
             Ok(_) => {}
@@ -524,7 +523,7 @@ fn open_checked(path: &Path, expected: &Identity) -> io::Result<File> {
     Ok(file)
 }
 
-/// Batas yang ditegakkan selama penjelajahan.
+/// Limits enforced during traversal.
 struct Walker<'a> {
     check: &'a mut dyn FnMut(u32, u64) -> io::Result<()>,
     entries: Vec<ManifestEntry>,
@@ -577,7 +576,7 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// Memproses satu jalur (tanpa mengikuti tautan). `rel` adalah jalur manifest.
+    /// Process one path without following links. `rel` is the manifest path.
     fn visit(&mut self, abs: PathBuf, rel: String, depth: usize) -> io::Result<()> {
         (self.check)(0, 0)?;
         let md = fs::symlink_metadata(&abs)?;
@@ -628,7 +627,7 @@ impl Walker<'_> {
             }
             Ok(())
         } else {
-            // Tautan simbolis dan berkas khusus (fifo, soket, perangkat).
+            // Symlinks and special files such as FIFOs, sockets and devices.
             if self.skipped.len() >= MAX_ENTRIES {
                 return Err(invalid_input("Too many skipped files".into()));
             }
@@ -649,24 +648,18 @@ fn os_bytes(s: &std::ffi::OsStr) -> Vec<u8> {
     s.to_string_lossy().into_owned().into_bytes()
 }
 
-/// Membangun manifest dan SHA-256 tiap berkas dari jalur lokal.
+/// Build a manifest and per-file SHA-256 digests from local paths.
 ///
-/// - Tiap jalur masukan menjadi entri tingkat atas bernama basename-nya (UTF-8
-///   wajib -> `InvalidData`; basename ganda atau tanpa basename -> `InvalidInput`).
-/// - Folder dijelajah rekursif tanpa mengikuti tautan, urut nama (byte), entri
-///   direktori sebelum isinya. Tautan simbolis (juga di tingkat atas) dan berkas
-///   khusus dilewati dan dicatat di [`SourceSet::skipped`].
-/// - Batas (jumlah entri, kedalaman, panjang path, total path, komponen) ditegakkan
-///   selama penjelajahan, lalu [`validate`] dijalankan, SEBELUM berkas dibaca;
-///   galat batas = `InvalidInput`.
-/// - `hashes` mengikuti `Receiver::begin`: SATU digest per BERKAS (termasuk berkas
-///   kosong; direktori tidak punya digest), berurutan sesuai urutan entri berkas
-///   di manifest. Jadi `hashes.len()` = jumlah entri `EntryKind::File`, bukan
-///   jumlah entri.
-/// - Hash mengalir (buffer 64 KiB), satu berkas terbuka pada satu waktu. Bila
-///   identitas berkas (ukuran, mtime, dev/ino) berubah antara pemindaian, sebelum,
-///   dan sesudah hashing, atau jumlah byte terbaca != ukuran -> [`SourceChanged`].
-/// - `SourceSet::open(i)` memakai identitas hasil pemindaian ini.
+/// Each input becomes a top-level entry named after its basename. Invalid UTF-8 yields
+/// `InvalidData`. Missing or duplicate basenames yield `InvalidInput`. Walk directories
+/// recursively in bytewise name order, parents first. Record skipped symlinks (including top-level
+/// links) and special files in [`SourceSet::skipped`]. Enforce entry, depth, path length,
+/// aggregate path and component limits during traversal, then run [`validate`] before reading
+/// files. Limit failures yield `InvalidInput`. As required by `Receiver::begin`, `hashes` holds
+/// one digest per `EntryKind::File` in manifest order, including empty files and excluding
+/// directories. Stream one file at a time through a 64 KiB buffer. Report [`SourceChanged`] if
+/// size, mtime or device/inode changes between the scan and either side of hashing, or if the byte
+/// count differs from the size. `SourceSet::open(i)` uses the same scanned identity.
 pub fn build_manifest(
     paths: &[PathBuf],
 ) -> io::Result<(ValidatedManifest, Vec<[u8; 32]>, SourceSet)> {
@@ -960,7 +953,7 @@ mod tests {
             "a.",
             "a ",
             "bad?name",
-            // bidi/pemisah baris menyamarkan ekstensi.
+            // Bidirectional controls and line breaks can disguise extensions.
             "foto\u{202E}gpj.exe",
             "a\u{2066}b\u{2069}",
             "a\u{200F}b",
@@ -1077,7 +1070,7 @@ mod tests {
         assert_eq!(validate(many), Err(ManifestError::TooManyEntries));
     }
 
-    // ---- pembangun manifest dari berkas lokal ----
+    // ---- Building a manifest from local files ----
 
     use crate::testkit::ws15::{make_tree, sample_tree, TreeItem, EMOJI_NAME, NFC_NAME, NFD_NAME};
 
@@ -1122,7 +1115,7 @@ mod tests {
             ]
         );
         assert_eq!(m.total_file_bytes(), 8);
-        // Satu digest per berkas, bukan per entri.
+        // Count one digest per file, excluding directories.
         assert_eq!(hashes, vec![sha(b"dalam"), sha(b""), sha(b"zzz")]);
         assert_eq!(set.len(), m.entries().len());
         assert_eq!(
@@ -1131,7 +1124,7 @@ mod tests {
         );
         assert!(set.path(99).is_none());
         assert!(set.skipped().is_empty());
-        assert!(set.open(0).is_err()); // direktori
+        assert!(set.open(0).is_err()); // Directory
         assert_eq!(
             set.open(99).unwrap_err().kind(),
             io::ErrorKind::InvalidInput
@@ -1172,7 +1165,7 @@ mod tests {
                 "{expected} di {paths:?}"
             );
         }
-        // Urut byte per saudara: a < emoji < isi.txt < kosong.bin < nfc < nfd.
+        // Bytewise sibling order is a < emoji < isi.txt < kosong.bin < nfc < nfd.
         let top: Vec<&str> = paths
             .iter()
             .copied()
@@ -1181,7 +1174,7 @@ mod tests {
         let mut sorted = top.clone();
         sorted.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
         assert_eq!(top, sorted);
-        // Ayah selalu sebelum isi.
+        // Parents always precede their contents.
         for (i, p) in paths.iter().enumerate() {
             if let Some((parent, _)) = p.rsplit_once('/') {
                 assert!(paths[..i].contains(&parent), "{parent} sebelum {p}");
@@ -1273,12 +1266,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bad = tmp.path().join(std::ffi::OsStr::from_bytes(b"bad\xff.txt"));
         if fs::write(&bad, b"x").is_err() {
-            return; // APFS menolak nama bukan UTF-8; tes hanya bermakna di sistem berkas lain.
+            return; // APFS rejects non-UTF-8 names, so this test needs a different filesystem.
         }
         let err = build_manifest(&[bad]).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert!(err.to_string().contains("bad"), "{err}");
-        // Juga di dalam folder.
+        // Check nested names as well.
         let dir = tmp.path().join("d");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join(std::ffi::OsStr::from_bytes(b"x\xfe")), b"x").unwrap();
@@ -1296,7 +1289,7 @@ mod tests {
 
     #[cfg(unix)]
     fn cannot_read(root: &Path) -> bool {
-        fs::File::open(root.join("000-tak-terbaca")).is_ok() // misal berjalan sebagai root
+        fs::File::open(root.join("000-tak-terbaca")).is_ok() // For example, when running as root
     }
 
     #[cfg(unix)]
@@ -1312,7 +1305,7 @@ mod tests {
         }
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("f"), b"x").unwrap();
-        // "r" (1) + MAX_DEPTH dirs + "f" melebihi MAX_DEPTH.
+        // "r" (1) + MAX_DEPTH directories + "f" exceeds MAX_DEPTH.
         let err = build_manifest(std::slice::from_ref(&root)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
         assert!(err.to_string().contains("depth"), "{err}");
@@ -1333,7 +1326,7 @@ mod tests {
         let err = build_manifest(std::slice::from_ref(&root)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
         assert!(err.to_string().contains("Too many entries"), "{err}");
-        // Tanpa berkas tak terbaca dan tepat di batas: lolos.
+        // With no unreadable files, the exact limit succeeds.
         use std::os::unix::fs::PermissionsExt;
         let bad = root.join("000-tak-terbaca");
         fs::set_permissions(&bad, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1347,7 +1340,7 @@ mod tests {
     #[test]
     fn limits_component_and_path_bytes() {
         let tmp = tempfile::tempdir().unwrap();
-        // Komponen 255 byte lolos di sistem berkas lazim; 256 ditolak sebelum dibuka.
+        // Common filesystems allow 255-byte components. Reject 256 bytes before opening.
         let ok = tmp.path().join("x".repeat(MAX_COMPONENT_BYTES));
         if fs::write(&ok, b"1").is_ok() {
             assert!(build_manifest(&[ok]).is_ok());
@@ -1380,7 +1373,7 @@ mod tests {
         let mut s = String::new();
         std::io::Read::read_to_string(&mut set.open(0).unwrap(), &mut s).unwrap();
         assert_eq!(s, "abc");
-        // Dapat dibuka berulang kali.
+        // Repeated opens are allowed.
         assert!(set.open(0).is_ok());
     }
 
@@ -1416,7 +1409,7 @@ mod tests {
     fn source_changed_when_replaced_with_same_size_and_content() {
         let (tmp, f, set) = one_file(b"abc");
         let old = fs::metadata(&f).unwrap().modified().unwrap();
-        // Berkas pengganti dibuat selagi yang lama masih ada: inode pasti berbeda.
+        // Create the replacement while the old file still exists to guarantee a distinct inode.
         let replacement = tmp.path().join("ganti.tmp");
         fs::write(&replacement, b"abc").unwrap();
         fs::OpenOptions::new()
@@ -1426,7 +1419,7 @@ mod tests {
             .set_modified(old)
             .unwrap();
         fs::rename(&replacement, &f).unwrap();
-        // Ukuran, isi, dan mtime sama; hanya inode yang berbeda.
+        // Same size, contents and mtime. Only the inode differs.
         assert!(is_source_changed(&set.open(0).unwrap_err()));
     }
 
@@ -1445,7 +1438,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn build_fails_when_source_replaced_by_symlink_after_scan() {
-        // open_checked dipakai juga saat hashing: simulasikan lewat SourceSet.
+        // Hashing also uses open_checked. Exercise it through SourceSet.
         let (tmp, f, set) = one_file(b"abc");
         fs::remove_file(&f).unwrap();
         std::os::unix::fs::symlink(tmp.path(), &f).unwrap();

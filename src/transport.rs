@@ -31,8 +31,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub enum Channel {
     Control,
     Data,
-    /// Kanal pairing (ALPN `pair/1` atau `pair/2`): frame diizinkan setelah jabat tangan,
-    /// tanpa pengikatan data, `control_binding` atau `into_nonblocking`.
+    /// Pairing channel (ALPN `pair/1` or `pair/2`). Frames are allowed after the handshake. Data
+    /// binding, `control_binding` and `into_nonblocking` are unavailable.
     Pair,
 }
 
@@ -100,7 +100,7 @@ impl Credentials {
         socket: TcpStream,
         timeout: Duration,
     ) -> Result<Connection> {
-        // Tenggat penyiapan absolut dimulai di sini.
+        // The absolute setup deadline starts here.
         let mut io = Io::new(Stream::Tcp(socket), timeout)?;
         handshake_io(&mut tls, &mut io)?;
         let certificate = tls.peer_certificates().and_then(|chain| chain.first());
@@ -116,7 +116,7 @@ impl Credentials {
     }
 }
 
-/// Aliran bawah koneksi: soket TCP atau aliran dupleks non-blocking.
+/// Underlying TCP socket or nonblocking duplex stream.
 pub enum Stream {
     Tcp(TcpStream),
     Duplex(Box<dyn DuplexIo>),
@@ -134,13 +134,13 @@ impl From<Box<dyn DuplexIo>> for Stream {
     }
 }
 
-/// Jalankan jabat tangan TLS sampai selesai di atas `io` (tenggat `io`).
-/// Alert TLS yang tertunda ditulis sebelum galat dikembalikan.
+/// Complete the TLS handshake over `io` using its deadline. Flush pending TLS alerts before
+/// returning an error.
 fn handshake_io(tls: &mut rustls::Connection, io: &mut Io) -> io::Result<()> {
     while tls.is_handshaking() {
         if let Err(error) = tls.complete_io(io) {
-            // `complete_io` sudah menulis alert saat galat protokol; pastikan
-            // sisa antrean tertulis (abaikan galat tulis).
+            // On protocol errors `complete_io` already writes the alert. Try to flush any
+            // remaining bytes and ignore write failures.
             while tls.wants_write() {
                 match tls.write_tls(io) {
                     Ok(0) | Err(_) => break,
@@ -155,7 +155,7 @@ fn handshake_io(tls: &mut rustls::Connection, io: &mut Io) -> io::Result<()> {
 
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Penghitung generasi sesi global, monoton, mulai dari 1.
+/// Global monotonic session generation counter starting at one.
 fn next_generation() -> u64 {
     NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
 }
@@ -169,8 +169,8 @@ pub struct Connection {
     bound_control: Option<Weak<()>>,
     /// Opener sent (dialer) or read (acceptor) on a data connection; one use.
     data_offer: Option<OfferId>,
-    /// Byte frame yang sudah terbaca tetapi belum utuh (header + muatan); dipakai
-    /// bersama oleh `read_frame` dan `poll_frame` agar tenggat tidak membuang byte.
+    /// Preserve partial frame headers and payloads across deadlines. Both `read_frame` and
+    /// `poll_frame` use this buffer.
     partial: Vec<u8>,
     failed: bool,
 }
@@ -196,10 +196,9 @@ impl ShutdownHandle {
 }
 
 impl Connection {
-    /// Koneksi siap pakai setelah jabat tangan; pemanggil sudah memeriksa
-    /// sertifikat peer dan ALPN. Control dan Pair memakai tenggat per frame
-    /// sejak sekarang; Data tetap pada anggaran penyiapan absolut `io` sampai
-    /// `bind_data_with` sukses atau `set_io_timeout`.
+    /// The caller has checked the peer certificate and ALPN after the handshake. Control and Pair
+    /// now use per-frame deadlines. Data keeps the absolute setup budget from `io` through binding
+    /// until `set_io_timeout` changes it.
     fn from_parts(tls: rustls::Connection, mut io: Io, channel: Channel) -> Self {
         io.per_frame = channel != Channel::Data;
         Self {
@@ -214,11 +213,10 @@ impl Connection {
         }
     }
 
-    /// Pegangan untuk memutus koneksi dari thread lain (membangunkan pembaca yang
-    /// menunggu). Berlaku untuk `Connection` blocking. Setelah `into_nonblocking`,
-    /// pegangan untuk aliran dupleks menjadi no-op (aliran sudah dipindah ke mux),
-    /// sedangkan untuk TCP klon soket masih mematikan aliran; jangan bergantung
-    /// pada keduanya: pembatalan koneksi non-blocking memakai `MuxHandle::close`.
+    /// Interrupt a blocking `Connection` from another thread and wake a waiting reader. After
+    /// `into_nonblocking` the duplex stream moves to the mux and its handle becomes inert. A TCP
+    /// socket clone can still shut down the stream. Always cancel nonblocking connections through
+    /// `MuxHandle::close`.
     pub fn shutdown_handle(&self) -> io::Result<ShutdownHandle> {
         match &self.io.kind {
             IoKind::Tcp(socket) => socket.try_clone().map(ShutdownKind::Tcp),
@@ -227,11 +225,10 @@ impl Connection {
         .map(ShutdownHandle)
     }
 
-    /// Ubah koneksi kendali menjadi `NbConnection` untuk mux non-blocking.
-    /// Hanya kanal Control yang hidup. Token umur sesi pindah ke
-    /// `NbConnection::lifetime`; ini SATU-SATUNYA tempat produksi yang membuat
-    /// token umur dan memanggil `control_binding` (generasi dari penghitung
-    /// global monoton mulai 1).
+    /// Convert a live Control channel to an `NbConnection` for the nonblocking mux. Transfer the
+    /// session token to `NbConnection::lifetime`. This is the only production path that creates
+    /// the lifetime token and calls `control_binding`. Generations come from a global monotonic
+    /// counter starting at one.
     pub fn into_nonblocking(mut self) -> io::Result<NbConnection> {
         if self.failed {
             return Err(io::Error::new(
@@ -245,7 +242,7 @@ impl Connection {
                 "only a control connection can go non-blocking",
             ));
         }
-        // Byte parsial tidak ikut pindah ke NbConnection: jangan dibuang diam-diam.
+        // NbConnection cannot take partial bytes. Prevent silent loss.
         if !self.partial.is_empty() {
             return Err(invalid_data("partial frame pending"));
         }
@@ -276,13 +273,13 @@ impl Connection {
         self.channel
     }
 
-    /// Hanya gunakan usulan izin jika kedua sisi menyepakati `pair/2`.
+    /// Use proposed permissions only when both sides negotiate `pair/2`.
     pub(crate) fn pairing_v2(&self) -> bool {
         self.tls.alpn_protocol() == Some(ALPN_PAIR_V2)
     }
 
-    /// Saat kedua pihak memutuskan bersamaan, Confirm yang belum dibaca
-    /// dapat memicu RST saat soket ditutup dan menghilangkan Abort terakhir.
+    /// If both users decide simultaneously, an unread Confirm can cause a reset on close and
+    /// discard the final Abort.
     pub(crate) fn finish_pairing(mut self) {
         debug_assert_eq!(self.channel, Channel::Pair);
         if matches!(self.io.kind, IoKind::Tcp(_)) {
@@ -297,11 +294,10 @@ impl Connection {
         self.finish_io(result)
     }
 
-    /// Baca NON-DESTRUKTIF: tunggu paling lama `wait` untuk satu frame utuh.
-    /// `Ok(None)` bila belum ada frame utuh; koneksi tetap hidup dan byte parsial
-    /// disimpan untuk pembacaan berikutnya (`poll_frame`/`read_frame`). EOF atau
-    /// galat nyata (frame tak valid, soket putus) menutup koneksi seperti
-    /// `read_frame`. Tenggat absolut penyiapan (bila masih berlaku) tetap galat.
+    /// Wait up to `wait` for a full frame. `Ok(None)` keeps the connection open and preserves
+    /// partial bytes for `poll_frame` or `read_frame`. EOF, invalid frames and socket failures
+    /// close the connection as in `read_frame`. An expired absolute setup deadline remains an
+    /// error.
     pub fn poll_frame(&mut self, wait: Duration) -> io::Result<Option<Vec<u8>>> {
         self.require_ready()?;
         let saved = self.io.deadline;
@@ -368,8 +364,8 @@ impl Connection {
         ))
     }
 
-    /// `DeviceId` (sidik jari sertifikat) peer koneksi ini. Dipakai pendengar
-    /// untuk memilih `ControlBinding` koneksi data yang baru diterima.
+    /// Peer `DeviceId` derived from its certificate fingerprint. The listener uses it to select a
+    /// `ControlBinding` for a new data connection.
     pub fn peer_device(&self) -> io::Result<DeviceId> {
         self.tls
             .peer_certificates()
@@ -378,21 +374,16 @@ impl Connection {
             .ok_or_else(|| invalid_data("missing peer certificate"))
     }
 
-    /// Ganti tenggat I/O per frame untuk operasi berikutnya (setelah
-    /// koneksi data terikat, anggaran penyiapan 2 detik diganti nilai kelas
-    /// rute, cepat 30 detik, lambat 120 detik). Nol ditolak `InvalidInput`.
-    /// Sejak panggilan ini sukses, tenggat berlaku per frame: dihitung ulang di
-    /// awal setiap baca/tulis frame. Sebelumnya (kanal Data setelah
-    /// `bind_data_with`) berlaku SATU tenggat absolut sejak `accept`/`connect`
-    /// yang tidak di-restart per frame. Tenggat habis muncul sebagai `TimedOut`
-    /// (galat tenggat TCP dinormalkan).
+    /// Set the timeout for subsequent frame I/O. After data binding, replace the two-second setup
+    /// budget with 30 seconds on fast routes or 120 seconds on slow routes. Zero yields
+    /// `InvalidInput`. Each frame read or write starts a fresh deadline once this call succeeds.
+    /// Until then, even after `bind_data_with`, Data uses one absolute deadline from `accept` or
+    /// `connect`. Normalize TCP timeout errors to `TimedOut`.
     ///
-    /// Koneksi data yang BELUM terikat ditolak `InvalidInput`: sebelum
-    /// `bind_data_with` sukses berlaku anggaran penyiapan D-06 (2 detik), dan
-    /// pemanggil tidak boleh memperpanjangnya.
-    /// Koneksi yang sudah gagal ditolak `BrokenPipe`. Pada koneksi kendali
-    /// nilai diterima (tidak dipakai jalur kait; mux WS-12 memakai
-    /// `into_nonblocking` dan tenggatnya sendiri).
+    /// An unbound data channel returns `InvalidInput` so the caller cannot extend the two-second
+    /// D-06 setup budget before `bind_data_with` succeeds. A failed connection returns
+    /// `BrokenPipe`. Control accepts the value, although the WS-12 mux uses `into_nonblocking` and
+    /// its own deadlines.
     pub fn set_io_timeout(&mut self, timeout: Duration) -> io::Result<()> {
         if self.failed {
             return Err(io::Error::new(
@@ -548,7 +539,7 @@ impl Connection {
         self.read_step()
     }
 
-    /// Satu usaha baca frame dengan tenggat `io` saat ini; byte parsial bertahan di `partial`.
+    /// Attempt one frame read with the current `io` deadline. Keep partial bytes in `partial`.
     fn read_step(&mut self) -> io::Result<Vec<u8>> {
         match &mut self.tls {
             rustls::Connection::Client(tls) => read_frame_resumable(
@@ -580,8 +571,8 @@ enum IoKind {
     Duplex(BlockingDuplex),
 }
 
-/// Aliran bertenggat absolut. `Io::new` memulai tenggat; tenggat hanya
-/// dimulai ulang per frame bila `per_frame` menyala.
+/// Stream with an absolute deadline set by `Io::new`. Only `per_frame` mode restarts it for each
+/// frame.
 struct Io {
     kind: IoKind,
     timeout: Duration,
@@ -656,16 +647,16 @@ impl Io {
     fn shutdown_write(&self) {
         match &self.kind {
             IoKind::Tcp(socket) => {
-                // Tutup hanya sisi tulis agar frame keluar yang sudah terkirim tidak dibatalkan RST di Windows.
+                // Close only the write side so a Windows reset cannot discard sent frames.
                 let _ = socket.shutdown(Shutdown::Write);
             }
             IoKind::Duplex(duplex) => duplex.shutdown_handle().shutdown(),
         }
     }
 
-    /// Tutup tanpa membuang alert TLS atau frame terakhir: flush, tutup
-    /// sisi tulis, kuras baca sampai EOF (maksimal ~250 ms atau sisa tenggat),
-    /// baru tutup penuh. Tanpa ini RST TCP dapat menghapus alert di peer.
+    /// Flush, shut down writes, then drain reads to EOF before fully closing. Limit the drain to
+    /// about 250 ms or the remaining deadline, whichever is shorter. This prevents TCP resets from
+    /// discarding TLS alerts or the final frame.
     fn close_gracefully(&mut self) {
         let _ = self.flush();
         if let IoKind::Tcp(socket) = &mut self.kind {
@@ -786,8 +777,8 @@ fn read_frame(input: &mut impl Read) -> io::Result<Vec<u8>> {
     read_frame_resumable(input, &mut Vec::new())
 }
 
-/// Baca satu frame; byte yang sudah masuk disimpan di `partial` sehingga galat
-/// (mis. tenggat) tidak membuangnya dan pemanggilan berikutnya melanjutkan.
+/// Read one frame and keep received bytes in `partial` so a later read can resume after errors
+/// such as a timeout.
 fn read_frame_resumable(input: &mut impl Read, partial: &mut Vec<u8>) -> io::Result<Vec<u8>> {
     loop {
         let need = match partial.get(..4) {
@@ -1698,7 +1689,7 @@ mod tests {
         }
     }
 
-    /// Tulis byte mentah (frame sebagian) lewat TLS, tanpa pembungkus frame.
+    /// Write raw partial frame bytes over TLS without a frame wrapper.
     fn write_plain(connection: &mut Connection, bytes: &[u8]) {
         let Connection { tls, io, .. } = connection;
         let result = match tls {
@@ -1735,7 +1726,7 @@ mod tests {
         }
         go.send(()).unwrap();
         assert_eq!(poll_until(&mut control).unwrap(), b"late");
-        // Tidak ditutup: pembacaan blocking biasa tetap jalan.
+        // The connection stays open and regular blocking reads still work.
         assert_eq!(control.read_frame().unwrap(), b"next");
         handle.join().unwrap();
     }
@@ -1802,7 +1793,7 @@ mod tests {
         let (go, go_rx) = std::sync::mpsc::channel::<()>();
         let handle = thread::spawn(move || {
             let mut control = accept(&server, &listener);
-            // Header 5 byte + 2 byte muatan, sisanya menyusul.
+            // Five header bytes and two payload bytes arrive first, followed by the rest.
             write_plain(&mut control, &[0, 0, 0, 5, b'a', b'b']);
             sent.send(()).unwrap();
             go_rx.recv().unwrap();
@@ -1819,11 +1810,11 @@ mod tests {
         }
         go.send(()).unwrap();
         assert_eq!(poll_until(&mut control).unwrap(), b"abcde");
-        // Header sebagian (2 dari 4 byte) juga bertahan.
+        // A partial header (two of four bytes) also survives.
         sent_rx.recv().unwrap();
         assert_eq!(control.poll_frame(Duration::from_millis(30)).unwrap(), None);
         go.send(()).unwrap();
-        // Dilanjutkan oleh pembacaan blocking biasa.
+        // Resume with an ordinary blocking read.
         assert_eq!(control.read_frame().unwrap(), b"z");
         handle.join().unwrap();
     }
