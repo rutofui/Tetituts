@@ -2,7 +2,7 @@ import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { EVENTS } from "../lib/ipc.js";
 import { element, listenerScope } from "../lib/dom.js";
 import { createSettingsDraft, displayFolder, patchKey } from "../lib/settings.js";
-import { supportFor, localOs, matrixOs, availableBackends, renderSupportLabel, bleProblem, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
+import { supportFor, localOs, matrixOs, availableBackends, renderSupportLabel, bleProblem, LABEL_UNVERIFIED, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
 
 export { chordValid, validateSettings } from "../lib/settings.js";
 
@@ -97,7 +97,7 @@ export function mount(root, ctx) {
 
   const control = group("input", "Mouse and keyboard");
   line(control, "controller", "Control other devices", "checkbox", true);
-  const pointer = line(control, "shared_pointer", "Share one pointer across devices", "checkbox");
+  const pointer = line(control, "shared_pointer", "Share one pointer across devices", "checkbox", os !== "linux");
   // Linux belum mengiklankan cap pointer bersama (engine mengabaikan setelannya di sana).
   const sharedOff = os === "linux";
   const pointerNote = el("p", { class: "settings-hint", "data-role": "shared-pointer-note", id: "settings-shared_pointer-note" },
@@ -109,7 +109,9 @@ export function mount(root, ctx) {
     help.append(el("summary", { "aria-label": "Learn more about sharing one pointer" }, "Learn more"), pointerNote);
     pointer.append(help);
   }
-  controls.shared_pointer.setAttribute("aria-describedby", "settings-shared_pointer-note");
+  controls.shared_pointer.setAttribute("aria-describedby", sharedOff
+    ? "settings-shared_pointer-note"
+    : "settings-support-shared_pointer settings-shared_pointer-note");
   const modLabels = modifierLabels(os);
   const shortcut = el("details", { class: "settings-shortcut" });
   const shortcutSummary = el("summary");
@@ -420,6 +422,8 @@ export function mount(root, ctx) {
     const available = availableBackends(support, os, backends);
     const local = matrixOs(backends, os);
     const labels = {
+      // GF-POINTER is tracked separately from the capture and injection cells.
+      shared_pointer: LABEL_UNVERIFIED,
       controller: supportFor(support, { os: local, role: "controller", feature: "capture", route: "lan" }),
       auto_accept_files: supportFor(support, { os: local, feature: "file_transfer", route: "lan" }),
       drag_native: available.drag ? supportFor(support, { os: local, feature: "drop_zone", route: "lan" }) : LABEL_NOT_DONE,

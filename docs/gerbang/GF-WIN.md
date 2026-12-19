@@ -51,7 +51,7 @@ W → P means W is the controller and P is the target. In P → W, swap the role
 - **GF-WIN.3. SendInput (P → W).** Control W from P. Type 200 random characters in Notepad. Test click, double-click, and scroll, with 1/120-tick increments and correct direction. Verify absolute `MoveTo` at four corners and the center of the virtual desktop, starting with a single monitor. Require each key exactly once, absolute position error ≤ 1 px at every point (use a cursor reading tool or screenshots with pixel markers), and correct Shift, Ctrl, Alt, and Win modifiers, including left and right variants.
 - **GF-WIN.4. Emergency shortcut, system hook removal, and input release.**
   - **a.** Press Ctrl+Alt+Shift+Escape during control with Ctrl and a mouse button held. Verify return to local control at W, release of all session keys and buttons on P, and record the time.
-  - **b.** Select **Take control** on P.
+  - **b.** Select **Take back control** on P.
   - **c.** Terminate the process on W in Task Manager while Ctrl and a mouse button are held. Verify that P releases both, and record the time.
   - **d.** Disable W's network adapter without closing the app. Verify the same release and time.
   - **e.** Run W under high CPU load during capture. The hook should stay active. If Windows removes it under `LowLevelHooksTimeout`, verify `ForceLocal` and local input recovery. Record what occurs. The adapter detects removal with `GetLastInputInfo` compared to the last callback under T-7 and does not inject a tagged probe. Also run GF-WIN.2d.
@@ -91,7 +91,7 @@ W → P means W is the controller and P is the target. In P → W, swap the role
 | DPI scales and monitor arrangement | Percent and diagram | 5 |
 | Missing or duplicate keystrokes out of 200, in both directions | Count | 2, 3 |
 | Absolute position error at four corners and center of each monitor | Pixels | 3, 5 |
-| Release and return to local control after emergency shortcut, Take control, process termination, network disconnection, sleep, lock, and Modern Standby. Record raw and +200 ms timing under AP. | ms | 4, 8 |
+| Release and return to local control after emergency shortcut, Take back control, process termination, network disconnection, sleep, lock, and Modern Standby. Record raw and +200 ms timing under AP. | ms | 4, 8 |
 | Characters received by target during Broadcast (a) and (b) | Count | 11 |
 | Stale inputs applied after the lease ended | Count, target 0 | 4, 8 |
 | Input outcome and error messages for elevated windows | Text | 6 |
@@ -103,7 +103,7 @@ W → P means W is the controller and P is the target. In P → W, swap the role
 - Step 0 uses a build without test hooks, confirms the native adapter, and verifies its capabilities.
 - GF-WIN.2 and .3 have zero missing or duplicate key events, zero leakage to the controller's local apps, absolute pointer error ≤ 1 px, and correct modifier behavior.
 - In the additional GF-WIN.2 cases, the system cursor becomes visible again after termination during suppression and relaunch. Target pointer distances match across 100%, 150%, and 200% controller scaling. Record the outcomes of (c) and (d), with local input recovery required.
-- GF-WIN.4 and .8 release all session keys and buttons and return the controller to local input under AP within measured time + 200 ms ≤ 2 seconds in every trial. There must be zero stale inputs after lease invalidation. The emergency shortcut and Take control must work. System hook removal must trigger `ForceLocal` and recover local input. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- GF-WIN.4 and .8 release all session keys and buttons and return the controller to local input under AP within measured time + 200 ms ≤ 2 seconds in every trial. There must be zero stale inputs after lease invalidation. The emergency shortcut and Take back control must work. System hook removal must trigger `ForceLocal` and recover local input. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
 - GF-WIN.5 (X-WIN-DPI) shows no pointer jumps across different DPI scales, position error ≤ 1 px per monitor, no logical overlaps, and zero crashes on scale or monitor changes. In layouts (a)–(d), the pointer crosses along the full shared edges and the editor shows no gaps. Record a missing adjacency only for a documented three-monitor contact cycle. It alone neither fails nor advances the cell.
 - GF-WIN.6 (X-WIN-UIPI) reports all 20 dispatch failures for 20 keystrokes sent to an elevated window. Require zero silent losses, stuck keys, or crashes. Afterward, send 50 characters to a non-elevated window and verify zero missing or duplicate keys. This validates handling of the UIPI limitation. Record “Input into elevated windows: unsupported by UIPI” in Evidence for `windows/target/inject/lan` and `X-WIN-UIPI`.
 - GF-WIN.7, .9, and .10 (X-WIN-RECEIVER) produce matching hashes, no partial files, no overwrite without consent, and no writes outside the destination. Reject destination reparse points. Files held by another process must stay in staging as `Conflict` and publish on a successful retry after release. The OneDrive Known Folder Move case must succeed. The Windows receive folder lacks a private DACL, documented in `kecocokan-port.md`, and the gate makes no private DACL claim.

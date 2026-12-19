@@ -58,7 +58,7 @@ L → P means L controls P. In P → L, swap roles.
 - **GF-X11.4. Modifiers and key repeat.** Hold Shift, Ctrl, Alt, or Super while crossing the edge, then release. Check for zero stuck keys on both devices. Key repeat must follow the target's system delay and repeat rate and stop on `Up`. Record `xset q` and `xinput` observations after the test and verify that no buttons or keys remain held.
 - **GF-X11.5. Input release.**
   - **a.** While controlling P with Ctrl and a mouse button held, press the default emergency shortcut Ctrl+Alt+Shift+Escape. Verify that L returns to local control and P releases all held input. Measure timing.
-  - **b.** Choose **Take control** on the target.
+  - **b.** Choose **Take back control** on the target.
   - **c.** Terminate the process on L with `kill -9` while Ctrl and the mouse button are held. Verify that P releases all held input and the X server frees the grab when the client exits, restoring local input on L. Measure timing.
   - **d.** Disconnect L from the network with the app still open. Verify the same release and recovery.
   - **e.** Exercise an unresponsive X path, for example with `kill -STOP` on the app process or under heavy load. Record whether recovery follows the design (grab release or `ForceLocal`) and whether local input remains usable.
@@ -81,7 +81,7 @@ L → P means L controls P. In P → L, swap roles.
 | Absolute position error at four corners and center | Pixels | 3, 6 |
 | Held keys and buttons after the test | Count, target 0 | 4, 5 |
 | Echoes from the app's injection at idle and under load, whether capture saw the other process's injection, and whether media keys in `Suppress` reached P (a known limit) | Count and yes/no | 2 |
-| Release and return to local control after emergency shortcut, Take control, process termination, network disconnection, unresponsive X, sleep, or lock. Record raw and +200 ms under AP. | ms | 5, 9 |
+| Release and return to local control after emergency shortcut, Take back control, process termination, network disconnection, unresponsive X, sleep, or lock. Record raw and +200 ms under AP. | ms | 5, 9 |
 | RandR identification, per-monitor position error, and `xrandr` changes | Table | 6 |
 | Characters received per target in Broadcast (a) and (b) | Count | 11 |
 | Stale inputs applied after lease expiry | Count, target 0 | 5, 9 |
@@ -92,7 +92,7 @@ L → P means L controls P. In P → L, swap roles.
 
 - Step 0 verifies a build without test hooks, a native X11 adapter, populated capabilities, and an X11 session.
 - GF-X11.2–.4 have zero missing or duplicate keystrokes, no local leakage, absolute position error ≤ 1 px, and zero stuck keys. In GF-X11.2, require zero echoes from the app's own injection while idle or under CPU load, capture of injection from a different process outside the marker window, and detection of the emergency shortcut with the grab active. Record echoes that occur only under load as XTEST limitation (iii) and leave affected cells pending.
-- GF-X11.5 and .9 release every session key and button and return the controller to local control with measured time + 200 ms ≤ 2 seconds under AP in each trial. Require zero stale inputs after lease invalidation, a working emergency shortcut and Take control, and recovery of local input on L after an X crash or stall. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- GF-X11.5 and .9 release every session key and button and return the controller to local control with measured time + 200 ms ≤ 2 seconds under AP in each trial. Require zero stale inputs after lease invalidation, a working emergency shortcut and Take back control, and recovery of local input on L after an X crash or stall. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
 - GF-X11.6 highlights the correct monitor for every output, matches `xrandr --listmonitors`, and verifies `MoveTo` corner error ≤ 1 px on each monitor. Require zero crossings outside active segments, layout updates within 5 seconds after changing resolution or position with `xrandr`, and zero crashes during output reconnection. With no second monitor, mark the multi-monitor test `not-implemented` and leave `linux/target/inject/lan` pending.
 - GF-X11.7, .8, and .10 require identical text without feedback, matching file hashes, and zero partial files. Every file manager targeted in the GF-X11.8 results sheet must paste files with matching hashes in both directions. Name each verified manager in Evidence for `linux/both/clipboard_files/lan`. Record failures for additional tested file managers as limitations.
 - GF-X11.11 requires P to receive 100/100 characters and C none in (a), both targets to receive identical 100/100 in (b), and zero stuck keys in (c).

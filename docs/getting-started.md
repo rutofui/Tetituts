@@ -4,7 +4,7 @@
 
 ## Download and verify
 
-Use the **same version on every computer**. Open [GitHub Releases](https://github.com/rutofui/Tetituts/releases) and find **Choose your download** in the release notes. These are early test builds. Some input, clipboard and transfer scenarios still need [testing on physical devices](matriks-kemampuan.md).
+Use the **same version on every computer**. Open [GitHub Releases](https://github.com/rutofui/Tetituts/releases) and find **Choose your download** in the release notes. The unsigned alpha focuses on mouse and keyboard control, clipboard text and file transfers over a LAN between macOS and Windows x64 computers. [Physical validation is pending](matriks-kemampuan.md), including for these core features. Linux support is experimental.
 
 Download the installer and `SHA256SUMS.txt` from the same release. In the download folder, run the command for your platform, substituting the actual filename for `<file>`. Compare the result with the matching line in the checksum file before installing.
 
@@ -57,7 +57,7 @@ Cross a connected edge to switch computers, or select the computer on **Home** a
 
 ## Shared pointer
 
-On macOS and Windows you can use a single visible cursor. Any participating mouse or trackpad moves it, and each keyboard types on the computer that shows it. This mode is off by default and works independently of the classic controller role.
+**Experimental.** On macOS and Windows you can use a single visible cursor. Any participating mouse or trackpad moves it, and each keyboard types on the computer that shows it. This mode is off by default and works independently of the classic controller role.
 
 1. Pair each participating computer with every other one and allow control in both directions.
 2. Turn on **Settings → General → Share one pointer across devices** on each computer.
@@ -94,7 +94,9 @@ This feature uses the receiver’s incoming folder. The experimental **Drag file
 
 ## Experimental features
 
-Open **Settings → General → Experimental features**, choose the features you need and save. New profiles start with all three off. The available switches depend on the build, operating system and desktop session.
+Shared pointer, Broadcast, Bluetooth LE, Wayland and drag and drop are unverified on physical devices. [Shared pointer](#shared-pointer) lets multiple computers move one cursor. **Broadcast** sends keyboard or mouse input to selected computers at once. Check the recipients before starting.
+
+For the following three options, open **Settings → General → Experimental features**, choose the features you need and save. New profiles start with all three off. The available switches depend on the build, operating system and desktop session.
 
 - **Bluetooth LE** on macOS, Windows and Linux. Enable it on both computers, allow Bluetooth access and open the receiver’s pairing window. Choose **Settings → Network → Bluetooth → Find devices** on the other computer. Compare the six digits before pairing. Saving the switch starts or stops Bluetooth without a restart.
 - **Drag files between devices** on macOS, Windows, X11 and Wayland. Drop files or folders onto a computer in **Home** or **Sharing**, check the destination and choose **Send files**. The receiver can enable the same switch and drag a saved item from **Sharing** into a local folder to make a copy. These are separate gestures.

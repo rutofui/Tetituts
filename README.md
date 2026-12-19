@@ -13,7 +13,7 @@
 <p align="center">
   <a href="https://github.com/rutofui/Tetituts/releases"><img src="docs/brand/src/download.svg" alt="Download Tetituts from GitHub Releases" width="212" height="46"></a><br>
   macOS · Windows x64 · Linux&nbsp;(experimental)<br>
-  <sub>Unsigned alpha builds · <a href="docs/getting-started.md#download-and-verify">Verify your download</a></sub>
+  <sub>Unsigned alpha builds · Physical validation pending · <a href="docs/getting-started.md#download-and-verify">Verify your download</a></sub>
 </p>
 
 <p align="center">
@@ -38,12 +38,17 @@ The outlined computer receives your input. Choose **Return to this computer** to
 
 ## Features
 
-- **Mouse and keyboard.** Move across a screen edge or pick a computer in Home.
-- **One shared pointer.** On macOS and Windows, let any paired mouse move the same cursor. Each keyboard types where the cursor is. [Set up a shared pointer](docs/getting-started.md#shared-pointer)
-- **Display layouts.** Save separate arrangements for a laptop on its own, a dock, or multiple monitors. Tetituts remembers where each screen belongs when you reconnect.
+### Core alpha features
+
+Start with two Macs or Windows x64 PCs on the same LAN. These are the primary test scenarios. [Physical validation is still pending](docs/matriks-kemampuan.md).
+
+- **Mouse and keyboard.** Find computers nearby or connect by address. Cross a screen edge or choose a computer in Home. Save display layouts for different desks.
 - **Clipboard.** Copy text on one computer and paste it on another. Choose which devices can send or receive text.
-- **Files and folders.** Choose a recipient, review the offer and track progress in **Sharing**. You can also [enable drag and drop](docs/getting-started.md#experimental-features).
-- **Connections.** Discover nearby computers on your LAN, enter an address, or use your existing Tailscale network. Bluetooth LE is experimental.
+- **Files and folders.** Choose a recipient, review the offer and track progress in **Sharing**.
+
+### Experimental features
+
+[Shared pointer](docs/getting-started.md#shared-pointer), Broadcast, Bluetooth LE, Wayland and [drag and drop](docs/getting-started.md#experimental-features) are unverified on physical devices. Linux support is experimental. For testing over an existing Tailscale network, check the [route-specific limits](docs/matriks-kemampuan.md).
 
 ## Compatibility
 

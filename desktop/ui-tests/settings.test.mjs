@@ -559,7 +559,11 @@ test("pointer bersama: mati bila bidang tak ada, berlabel dan berketerangan, ter
   assert.equal(cb.checked, false);
   assert.equal(q(m, 'label[for="settings-shared_pointer"]').textContent, "Share one pointer across devices");
   const note = q(m, '[data-role="shared-pointer-note"]');
-  assert.equal(cb.getAttribute("aria-describedby"), note.getAttribute("id"));
+  const badge = q(m, '[data-support="shared_pointer"]');
+  assert.equal(badge.textContent, "Experimental");
+  assert.equal(badge.getAttribute("aria-label"), "Experimental. Unverified on physical devices.");
+  assert.equal(badge.getAttribute("tabindex"), "0");
+  assert.equal(cb.getAttribute("aria-describedby"), [badge.getAttribute("id"), note.getAttribute("id")].join(" "));
   assert.match(note.textContent, /^Only one cursor stays visible/);
   assert.match(note.textContent, /every device, pair every device with every other, and allow control in both directions\.$/);
   assert.ok(!cb.hasAttribute("disabled"));

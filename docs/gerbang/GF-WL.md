@@ -64,7 +64,7 @@ Complete all steps on GNOME and then on KDE, with separate results. L → P uses
 - **GF-WL.4. Release and permission denial.**
   - **a.** Decline InputCapture access. Expect `Stopped(PermissionLost)`, a reason in the UI, and no trapped input.
   - **b.** Revoke permission or end the session from compositor settings during capture. Expect `ForceLocal(CompositorReleased)` or `Stopped` and recovery of local input.
-  - **c.** Test the app's default emergency shortcut Ctrl+Alt+Shift+Escape. If it fails on a compositor, verify and document the compositor's own exit command and **Take control** on the target.
+  - **c.** Test the app's default emergency shortcut Ctrl+Alt+Shift+Escape. If it fails on a compositor, verify and document the compositor's own exit command and **Take back control** on the target.
   - **d.** Hold Ctrl and a mouse button while disconnecting. Test termination of L and network disconnection of L. Time P's release of all held input.
   - **e.** Activate in quick succession and verify that a release for an old activation is ignored.
   - **f.** Test `ForceLocal(CompositorReleased)` by pressing the compositor's shortcut, for example Escape, locking the screen, and receiving `Deactivated` or `Disabled` during capture. Verify that `Enable` succeeds again afterward.
@@ -114,7 +114,7 @@ Complete all steps on GNOME and then on KDE, with separate results. L → P uses
 | Missing or duplicate key events out of 200 in both directions | Count | 2, 6 |
 | Edge activation, manual focus, and Broadcast behavior | Text | 2, 3 |
 | Absolute cursor position error, when `POINTER_ABSOLUTE` is reported | Pixels | 6 |
-| Release and return to local control for the shortcut or compositor stop, Take control, process termination, network disconnection, sleep, and lock. Record raw and +200 ms timings under AP with `wev` or a test page. | ms | 4, 8 |
+| Release and return to local control for the shortcut or compositor stop, Take back control, process termination, network disconnection, sleep, and lock. Record raw and +200 ms timings under AP with `wev` or a test page. | ms | 4, 8 |
 | Characters delivered per target in manual focus and Broadcast (a), (b), and (c) | Count | 3 |
 | Successful edge crossings after a monitor change and input forwarded via an obsolete barrier | Count/10 and count | 5 |
 | Stale input applied after lease expiry | Count, target 0 | 4, 8 |
