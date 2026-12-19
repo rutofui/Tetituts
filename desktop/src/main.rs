@@ -4,6 +4,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use diagnostics::report as cmd_diagnostics;
 use tauri::Manager;
 
 mod app_rt;
@@ -47,6 +48,8 @@ macro_rules! app_handler {
     ($($extra:path),*) => {
         tauri::generate_handler![
             cmd_state::app_state,
+            cmd_diagnostics::copy_diagnostics,
+            cmd_diagnostics::open_log_folder,
             cmd_state::set_listening,
             cmd_state::set_controller,
             cmd_state::os_permissions_status,

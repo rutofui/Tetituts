@@ -52,6 +52,14 @@ impl Engine {
         }
         match cmd {
             // `handle_call` forwards this to the control thread first.
+            Cmd::CopyDiagnostics(report) => {
+                let clipboard = &mut self.core.clipboard;
+                let token = clipboard.change_token();
+                clipboard.write_text(&report, token).map_err(|_| {
+                    engine_err(api::codes::NOT_AVAILABLE, "Could not copy diagnostics.")
+                })?;
+                Ok(Reply::Done)
+            }
             Cmd::GetEdgeAttempts => Err(invalid("Edge diagnostics are unavailable here.")),
             Cmd::ReleaseLifecycle(epoch) if self.lifecycle.permits(epoch) => {
                 self.unfence();

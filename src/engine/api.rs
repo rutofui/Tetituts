@@ -618,6 +618,8 @@ pub struct PairingRequest {
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
     GetEdgeAttempts,
+    /// Local desktop action. Mark the write as ours so automatic sharing ignores it.
+    CopyDiagnostics(String),
     AcquireLifecycle,
     ReleaseLifecycle(u64),
     ShutdownLifecycle(u64),

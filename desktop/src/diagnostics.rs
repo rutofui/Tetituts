@@ -1,5 +1,7 @@
 //! The writer owns all file I/O. Only the closed event vocabulary reaches disk.
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+pub mod report;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,23 +23,64 @@ const LIMIT: u64 = 1024 * 1024;
 #[derive(Clone, Default)]
 pub struct Log {
     pub sender: Diagnostics,
+    history: Arc<Mutex<History>>,
 }
 
 impl Log {
     pub fn start(dir: PathBuf) -> Self {
         let (sender, events, dropped) = Diagnostics::channel();
+        let history = Arc::new(Mutex::new(History::default()));
+        let writer = history.clone();
         let _ = std::thread::Builder::new()
             .name("local-diagnostics".into())
             .spawn(move || {
-                write_events(&dir, events, &dropped);
+                write_events(&dir, events, &dropped, &writer);
             });
-        Self { sender }
+        Self { sender, history }
     }
     pub fn observe(&self, event: &EngineEvent) {
-        if let EngineEvent::Notice { code, .. } = event {
-            self.sender
-                .record(Event::Notice(NoticeCode::classify(code)));
+        match event {
+            EngineEvent::Notice { code, .. } => {
+                let code = NoticeCode::classify(code);
+                self.history
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .notice(code);
+                self.sender.record(Event::Notice(code));
+            }
+            EngineEvent::State(s) => {
+                let mut history = self.history.lock().unwrap_or_else(|e| e.into_inner());
+                for p in &s.peers {
+                    history.peers.number(p.id);
+                }
+            }
+            _ => {}
         }
+    }
+}
+
+#[derive(Default)]
+struct History {
+    peers: Peers,
+    notices: VecDeque<NoticeCode>,
+    // Mirror only lines this process wrote. Never trust arbitrary file contents.
+    tail: VecDeque<String>,
+}
+impl History {
+    fn notice(&mut self, code: NoticeCode) {
+        if self.notices.len() == 12 {
+            self.notices.pop_front();
+        }
+        self.notices.push_back(code);
+    }
+    fn save(history: &Mutex<Self>, dir: &Path, line: String) -> io::Result<()> {
+        append(dir, &line)?;
+        let mut h = history.lock().unwrap_or_else(|e| e.into_inner());
+        if h.tail.len() == 48 {
+            h.tail.pop_front();
+        }
+        h.tail.push_back(line);
+        Ok(())
     }
 }
 
@@ -45,16 +88,21 @@ fn write_events(
     dir: &Path,
     events: impl IntoIterator<Item = (SystemTime, Event)>,
     dropped: &std::sync::atomic::AtomicUsize,
+    history: &Mutex<History>,
 ) {
-    let mut peers = Peers::default();
     let mut failed = 0usize;
     for (at, event) in events {
         let n = dropped.swap(0, Ordering::Relaxed).saturating_add(failed);
         failed = 0;
-        if n > 0 && append(dir, &line(at, format!("dropped {n}"))).is_err() {
+        if n > 0 && History::save(history, dir, line(at, format!("dropped {n}"))).is_err() {
             failed = n;
         }
-        if append(dir, &line(at, peers.render(event))).is_err() {
+        let body = history
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .peers
+            .render(event);
+        if History::save(history, dir, line(at, body)).is_err() {
             failed = failed.saturating_add(1);
         }
     }

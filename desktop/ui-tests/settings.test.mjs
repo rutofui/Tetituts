@@ -34,6 +34,26 @@ async function linuxWithWayland() {
   return m;
 }
 
+test("diagnostics requires a click, confirms copying and handles folder errors privately", async () => {
+  const calls = [];
+  const m = await open({ctx: {os: "windows", ipc: {async invoke(cmd, args) {
+    if (cmd === "settings_get") return rawSettings();
+    if (cmd === "copy_diagnostics" || cmd === "open_log_folder") {
+      calls.push([cmd, args]);
+      if (calls.length > 1) throw new Error("private path");
+    }
+  }}}});
+  const status = q(m, '[data-role="diagnostics-status"]');
+  assert.deepEqual(calls, []);
+  for (const [cmd, expected] of [["copy_diagnostics", /copied to the clipboard/], ["open_log_folder", /Could not open/], ["copy_diagnostics", /Could not copy/]]) {
+    q(m, `[data-action="${cmd}"]`).click();
+    await tick();
+    assert.deepEqual(calls.at(-1), [cmd, {}]);
+    assert.match(status.textContent, expected);
+    assert.doesNotMatch(status.textContent, /private path/);
+  }
+});
+
 test("diagnostics defaults on and saves an explicit opt-out", async () => {
   const m = await open();
   assert.equal(field(m, "diagnostics").checked, true);

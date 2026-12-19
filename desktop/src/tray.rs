@@ -24,6 +24,7 @@ use tetituts::proto::{DeviceId, FocusTarget};
 pub const TRAY_ID: &str = "main";
 pub(crate) const MAIN_LABEL: &str = "main";
 
+const ID_DIAGNOSTICS: &str = "copy_diagnostics";
 const ID_SHOW: &str = "show";
 const ID_RECOVER: &str = "recover";
 const ID_PAIR: &str = "pair";
@@ -399,6 +400,8 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
         false,
         None::<&str>,
     )?;
+    let diagnostics =
+        MenuItem::with_id(app, ID_DIAGNOSTICS, "Copy diagnostics", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, ID_QUIT, "Quit", true, None::<&str>)?;
     let menu = Menu::with_items(
         app,
@@ -409,6 +412,7 @@ pub fn install<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
             &recover,
             &pair,
             &pause,
+            &diagnostics,
             &PredefinedMenuItem::separator(app)?,
             &quit,
         ],
@@ -910,6 +914,28 @@ fn on_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
             {
                 engine(app, "open pairing", EngineCommand::OpenPairing);
             }
+        }
+        ID_DIAGNOSTICS => {
+            let app = app.clone();
+            let _ = std::thread::Builder::new()
+                .name("copy-diagnostics".into())
+                .spawn(move || {
+                    use tauri_plugin_notification::NotificationExt;
+                    let copied = app
+                        .try_state::<Rt>()
+                        .is_some_and(|rt| crate::diagnostics::report::copy(&rt).is_ok());
+                    let message = if copied {
+                        "Diagnostics copied to the clipboard."
+                    } else {
+                        "Could not copy diagnostics. Try again in Settings."
+                    };
+                    let _ = app
+                        .notification()
+                        .builder()
+                        .title("Tetituts")
+                        .body(message)
+                        .show();
+                });
         }
         ID_PAUSE => toggle_pause(app),
         ID_QUIT => app.exit(0),
