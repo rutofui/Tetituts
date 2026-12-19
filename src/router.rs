@@ -476,10 +476,21 @@ enum Crossing {
     Peer { to: DeviceId, cursor: Pt },
 }
 
+/// Result of the physical control probe at an edge, before reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalHeld {
+    NotSampled,
+    Clear,
+    Held,
+    Error,
+}
+
 /// One outward push, consumed by the controller alongside the router batch.
 /// A contact that cannot issue a lease still needs a dwell timer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EdgeStatus {
+    Disarmed,
     Held,
     Offline,
     Mode,
@@ -500,6 +511,9 @@ pub struct Router {
     geometry: Option<Geometry>,
     edges: Vec<Edge>,
     pub(crate) edge_push: Option<(DirectedEdge, EdgeStatus)>,
+    pub(crate) outside_push: bool,
+    /// Pre-reconciliation count and result of the single physical probe.
+    edge_probe: Option<(usize, PhysicalHeld)>,
     barrier_rev: u32,
     barriers_cur: Vec<Barrier>,
     barrier_edges: Vec<usize>,
@@ -583,6 +597,8 @@ impl Router {
             geometry: None,
             edges: Vec::new(),
             edge_push: None,
+            outside_push: false,
+            edge_probe: None,
             barrier_rev: 0,
             barriers_cur: Vec::new(),
             barrier_edges: Vec::new(),
@@ -722,6 +738,8 @@ impl Router {
     ) -> Vec<RouterOut> {
         let mut out = Vec::new();
         self.edge_push = None;
+        self.outside_push = false;
+        self.edge_probe = None;
         self.poll(now, &AssumeHeld, &mut out);
         match input {
             RouterIn::Captured(c) => self.on_captured(c, now, held, &mut out),
@@ -850,7 +868,13 @@ impl Router {
     // No Up is generated and the remote control ledger is untouched.
     fn edge_blocked(&mut self, held: &dyn HeldProbe) -> bool {
         debug_assert!(self.is_local());
-        if matches!(held.any_held(), Ok(false)) {
+        let physical = match held.any_held() {
+            Ok(false) => PhysicalHeld::Clear,
+            Ok(true) => PhysicalHeld::Held,
+            Err(_) => PhysicalHeld::Error,
+        };
+        self.edge_probe = Some((self.visible_held.len(), physical));
+        if physical == PhysicalHeld::Clear {
             self.visible_held.clear();
             return false;
         }
@@ -1076,10 +1100,7 @@ impl Router {
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
     ) {
-        if (!self.armed && self.entry_motion.is_none())
-            || !matches!(self.state, State::Local)
-            || self.method != Method::Observe
-        {
+        if !matches!(self.state, State::Local) || self.method != Method::Observe {
             return;
         }
         let Some((x, y)) = self.last_pos else { return };
@@ -1111,14 +1132,24 @@ impl Router {
                 })
             }) {
                 self.edge_push = Some((edge.clone(), EdgeStatus::Offline));
+            } else {
+                let r = lm.rect;
+                self.outside_push = (g.0 == r.x && delta.0 < 0)
+                    || (g.0 == r.x + r.width - 1 && delta.0 > 0)
+                    || (g.1 == r.y && delta.1 < 0)
+                    || (g.1 == r.y + r.height - 1 && delta.1 > 0);
             }
             return;
         };
         let e = &self.edges[i];
-        if let Some(motion) = self.entry_motion {
+        if !self.armed {
             // Ignore small residual movement on arrival, but accept a deliberate
             // reversal even when the OS keeps reporting the same boundary pixel.
-            if outward(e.edge.side(), motion) < 8 {
+            if self
+                .entry_motion
+                .is_none_or(|motion| outward(e.edge.side(), motion) < 8)
+            {
+                self.edge_push = Some((e.edge.clone(), EdgeStatus::Disarmed));
                 return;
             }
             self.armed = true;
@@ -1143,6 +1174,14 @@ impl Router {
         self.home = Some((x, y));
         self.state = self.launch_focus(to, cursor, Some(edge.clone()), false, now, out);
         self.edge_push = Some((edge, EdgeStatus::Requested(self.last_req)));
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn edge_context(&self) -> (bool, usize, PhysicalHeld) {
+        let (count, probe) = self
+            .edge_probe
+            .unwrap_or((self.visible_held.len(), PhysicalHeld::NotSampled));
+        (self.armed, count, probe)
     }
 
     #[cfg(feature = "net")]

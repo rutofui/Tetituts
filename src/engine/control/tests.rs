@@ -3576,3 +3576,109 @@ fn direct_reversal_on_holder() {
 fn direct_reversal_on_follower() {
     direct_reversal(B);
 }
+
+#[test]
+fn edge_history_bounds_and_redacts_held_attempts() {
+    use crate::engine::api::*;
+    let mut r = Rig::new(&[B]);
+    r.src.set_any_held(true);
+    r.emit(Input::Down(Btn::Key(53)));
+    for _ in 0..66 {
+        r.push_edge();
+        r.advance(ms(500));
+    }
+    let records = r.ctl.edge_attempts(r.clock.now());
+    assert_eq!(records.len(), 64);
+    assert_eq!(records[0].offset_ms, 1000);
+    assert_eq!(
+        serde_json::to_value(records[63]).unwrap(),
+        serde_json::json!({
+            "offset_ms": 32500, "origin": "physical", "mode": "classic", "holder": "none",
+            "state": "local", "armed": true, "segment_matched": true, "outward": true,
+            "tracked_held": 1, "physical_held": "held", "generation": 1,
+            "outcome": { "type": "failed", "reason": "held" }, "elapsed_ms": 500
+        })
+    );
+    r.src.set_any_held(false);
+    r.push_edge();
+    let records = r.ctl.edge_attempts(r.clock.now());
+    assert_eq!(records.len(), 64);
+    let last = records.last().unwrap();
+    assert_eq!(last.physical_held, PhysicalHeld::Clear);
+    assert_eq!(last.tracked_held, 1);
+    assert_eq!(last.outcome, EdgeOutcome::Entered);
+}
+
+#[test]
+fn edge_history_distinguishes_injected_shared_entry() {
+    use crate::engine::api::{EdgeMode, EdgeOrigin, EdgeOutcome, HolderRole};
+    let mut m = Mesh::settled(2);
+    m.motion(B, 3000, 0);
+    let now = m.clock.now();
+    let records = m.at(HOST).ctl.edge_attempts(now);
+    let entry = records.last().expect("missing shared entry");
+    assert_eq!(entry.origin, EdgeOrigin::Injected);
+    assert_eq!(entry.mode, Some(EdgeMode::Shared));
+    assert_eq!(entry.holder, HolderRole::Local);
+    assert_eq!(entry.outcome, EdgeOutcome::Entered);
+    m.clean();
+}
+
+#[test]
+fn edge_history_keeps_the_failure_when_a_shared_session_is_replaced() {
+    use crate::engine::api::EdgeOutcome;
+    let mut m = Mesh::settled(2);
+    m.motion(B, 3000, 0);
+    assert_eq!(m.focus(HOST), FocusView::Peer(B));
+    let mux = m.at(HOST).links[0].1.clone();
+    m.cmd(
+        HOST,
+        CtlCmd::PeerUp(PeerUp {
+            peer: B,
+            gen: 2,
+            mux,
+            class: RouteClass::Fast,
+            timing: LEASE_FAST_DEFAULT,
+            pointer_absolute: true,
+            swap_ctrl_cmd: false,
+            broadcast_approved: false,
+            monitors: Vec::new(),
+            shared: true,
+        }),
+    );
+    m.pump();
+    let now = m.clock.now();
+    let records = m.at(HOST).ctl.edge_attempts(now);
+    let entry = records.last().unwrap();
+    assert_eq!(entry.generation, Some(1));
+    assert_eq!(
+        entry.outcome,
+        EdgeOutcome::Failed {
+            reason: EdgeFailure::Offline
+        }
+    );
+    assert!(m
+        .at(HOST)
+        .events
+        .iter()
+        .any(|e| matches!(e, CtlEvent::EdgeFailed(EdgeFailure::Offline))));
+}
+
+#[test]
+fn edge_history_records_timeout_when_a_command_wakes_before_the_timer() {
+    use crate::engine::api::EdgeOutcome;
+    let mut r = Rig::new(&[B]);
+    r.node(B).hold = true;
+    r.push_edge();
+    r.clock.advance(ms(500));
+    r.cmd(CtlCmd::BroadcastStop);
+    let records = r.ctl.edge_attempts(r.clock.now());
+    assert_eq!(
+        records.last().unwrap().outcome,
+        EdgeOutcome::Failed {
+            reason: EdgeFailure::Timeout
+        }
+    );
+    r.pump();
+    assert_eq!(r.edge_failures(), [EdgeFailure::Timeout]);
+}

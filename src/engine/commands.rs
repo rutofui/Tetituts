@@ -7,6 +7,10 @@ impl Engine {
     /// pernah menyentuh kait.
     pub(super) fn handle_call(&mut self, call: Call) {
         let Call { cmd, reply } = call;
+        if cmd == Cmd::GetEdgeAttempts {
+            self.ctl_cmd(CtlCmd::EdgeAttempts(reply));
+            return;
+        }
         if cmd == Cmd::AcquireLifecycle {
             self.acquire_lifecycle(reply);
             return;
@@ -44,6 +48,7 @@ impl Engine {
             ));
         }
         match cmd {
+            Cmd::GetEdgeAttempts => unreachable!("controller replies directly"),
             Cmd::ReleaseLifecycle(epoch) if self.lifecycle.permits(epoch) => {
                 self.unfence();
                 Ok(Reply::Done)

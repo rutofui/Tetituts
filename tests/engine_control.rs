@@ -741,3 +741,24 @@ fn shared_pointer_cap_is_advertised_only_while_the_setting_is_on() {
         online_with_cap(s, false)
     });
 }
+
+#[test]
+fn edge_history_is_available_through_the_engine_handle() {
+    use tetituts::engine::api::{EdgeOutcome, Reply};
+    let f = fleet(1);
+    for x in [1800, 1919] {
+        f.controller.source.emit(Captured::Pointer {
+            x,
+            y: 500,
+            at: Instant::now(),
+        });
+    }
+    assert!(poll_until(TWO_SECONDS, || {
+        let Reply::EdgeAttempts { attempts } = f.controller.call_ok(Cmd::GetEdgeAttempts) else {
+            panic!("unexpected reply");
+        };
+        attempts
+            .last()
+            .is_some_and(|entry| entry.outcome == EdgeOutcome::Entered)
+    }));
+}

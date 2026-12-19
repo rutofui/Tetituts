@@ -162,6 +162,7 @@ pub(crate) struct PeerUp {
 
 /// Aktor -> thread pengendali.
 pub(crate) enum CtlCmd {
+    EdgeAttempts(super::api::ReplyTx),
     /// Collect a delayed InputCapture portal probe without waiting for a dialog.
     PollSource,
     Fence {
@@ -385,20 +386,7 @@ pub(crate) enum CtlEvent {
     Holder(Option<DeviceId>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EdgeFailure {
-    Held,
-    Offline,
-    Mode,
-    Display,
-    Denied(DenyReason),
-    Timeout,
-    Layout,
-    Suppress,
-    Park,
-    Relative,
-    Interrupted,
-}
+pub(crate) use super::api::EdgeFailure;
 
 // ------------------------------------------------------------------ handle dan kepemilikan
 

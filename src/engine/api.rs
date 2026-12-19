@@ -40,6 +40,8 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod edge;
+pub use edge::*;
 mod file_edge;
 pub use crate::layout_doc::hexid;
 pub use crate::layout_doc::{
@@ -452,6 +454,9 @@ pub struct DetectedMonitors {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Reply {
+    EdgeAttempts {
+        attempts: Vec<EdgeAttempt>,
+    },
     LifecyclePermit {
         epoch: u64,
     },
@@ -603,6 +608,7 @@ pub struct PairingRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum EngineCommand {
+    GetEdgeAttempts,
     AcquireLifecycle,
     ReleaseLifecycle(u64),
     ShutdownLifecycle(u64),

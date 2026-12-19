@@ -252,6 +252,11 @@ impl Ctl {
 
     fn on_cmd(&mut self, cmd: CtlCmd, now: Instant, q: &mut VecDeque<RouterIn>) {
         match cmd {
+            CtlCmd::EdgeAttempts(reply) => {
+                reply.send(Ok(crate::engine::api::Reply::EdgeAttempts {
+                    attempts: self.edge_attempts(now),
+                }));
+            }
             CtlCmd::PollSource => self.poll_source(),
             CtlCmd::Fence { epoch, until, ack } => {
                 let idle = now < until
@@ -632,9 +637,10 @@ impl Ctl {
                     RouterIn::BroadcastStart { members, mode } => Some((members.clone(), *mode)),
                     _ => None,
                 };
+                let injected = matches!(input, RouterIn::Injected { .. });
                 let cause = self.edges.cause(&input, now, &self.ev);
                 let outs = self.router.handle(input, now, probe(&self.capture));
-                self.edges.observe(&mut self.router, &self.peers, now);
+                self.observe_edge(injected, now);
                 if let Some((members, mode)) = start {
                     self.last_broadcast += 1;
                     let attempt = self.last_broadcast;
@@ -833,7 +839,7 @@ impl Ctl {
                 if cause.is_some() {
                     self.edges.resolve(cause, false, now, &self.ev);
                 } else {
-                    self.edges.cancel();
+                    self.edges.cancel(now);
                 }
             }
         }

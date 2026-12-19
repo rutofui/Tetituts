@@ -1,13 +1,21 @@
 //! One explicit edge handoff at a time. Background Follow attempts never
 //! create an attempt, even when they use the same peer or connection.
 use super::*;
+use crate::engine::api::{EdgeAttempt, EdgeMode, EdgeOrigin, EdgeOutcome, EdgeState, HolderRole};
 use crate::layout::DirectedEdge;
 use crate::layout_doc::hexid;
 use crate::router::{EdgeStatus, LeaseEvent};
 
 const COOLDOWN: Duration = Duration::from_secs(4);
 
+const HISTORY_LIMIT: usize = 64;
+
+fn millis(duration: Duration) -> u64 {
+    duration.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
 struct Attempt {
+    started: Instant,
     edge: DirectedEdge,
     status: EdgeStatus,
     deadline: Instant,
@@ -16,12 +24,30 @@ struct Attempt {
 #[derive(Default)]
 pub(super) struct Edges {
     current: Option<Attempt>,
+    epoch: Option<Instant>,
+    history: VecDeque<EdgeAttempt>,
     // A shared Focus remains a follower lease after the entry MoveTo.
     following: Option<(u64, DirectedEdge)>,
     recent: VecDeque<(DirectedEdge, Instant)>,
 }
 
 impl Edges {
+    fn record(&mut self, record: EdgeAttempt) {
+        if self.history.len() == HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(record);
+    }
+
+    // Only one attempt can be live. Its record is always the newest.
+    fn finish(&mut self, outcome: EdgeOutcome, now: Instant) -> Option<Attempt> {
+        let a = self.current.take()?;
+        let last = self.history.back_mut().unwrap();
+        last.outcome = outcome;
+        last.elapsed_ms = millis(now.saturating_duration_since(a.started));
+        Some(a)
+    }
+
     pub(super) fn requested(&self, req: u64) -> bool {
         self.current
             .as_ref()
@@ -47,15 +73,25 @@ impl Edges {
 
     pub(super) fn tick(&mut self, now: Instant, ev: &EvTx) {
         if self.deadline().is_some_and(|d| now >= d) {
-            let a = self.current.take().unwrap();
-            let reason = match a.status {
+            let reason = match self.current.as_ref().unwrap().status {
                 EdgeStatus::Held => EdgeFailure::Held,
                 EdgeStatus::Offline => EdgeFailure::Offline,
                 EdgeStatus::Mode => EdgeFailure::Mode,
                 EdgeStatus::Display => EdgeFailure::Display,
-                EdgeStatus::Requested(_) => unreachable!(),
+                EdgeStatus::Requested(_) | EdgeStatus::Disarmed => unreachable!(),
             };
-            self.notify(a.edge, reason, now, ev);
+            self.resolve(Some(reason), false, now, ev);
+        }
+    }
+
+    fn interrupt_follow(&mut self, reason: EdgeFailure, now: Instant, ev: &EvTx) {
+        if let Some((_, edge)) = self.following.take() {
+            if let (Some(record), Some(start)) = (self.history.back_mut(), self.epoch) {
+                record.outcome = EdgeOutcome::Failed { reason };
+                record.elapsed_ms =
+                    millis(now.saturating_duration_since(start)).saturating_sub(record.offset_ms);
+            }
+            self.notify(edge, reason, now, ev);
         }
     }
 
@@ -65,9 +101,21 @@ impl Edges {
         now: Instant,
         ev: &EvTx,
     ) -> Option<EdgeFailure> {
+        // Router::handle polls deadlines before consuming any input. A command
+        // can therefore observe expiry before the timer wakes the controller.
+        if self.pending() && self.current.as_ref().is_some_and(|a| now >= a.deadline) {
+            return Some(EdgeFailure::Timeout);
+        }
         match *input {
             RouterIn::LayoutApplied { .. } => Some(EdgeFailure::Layout),
-            RouterIn::PeerOffline { .. } => Some(EdgeFailure::Offline),
+            RouterIn::PeerOffline { peer } => {
+                if self.following.as_ref().is_some_and(|(_, edge)| {
+                    hexid::decode(&edge.destination().device).ok() == Some(peer)
+                }) {
+                    self.interrupt_follow(EdgeFailure::Offline, now, ev);
+                }
+                Some(EdgeFailure::Offline)
+            }
             RouterIn::Lease { req, event, .. } => {
                 if self.following.as_ref().is_some_and(|(id, _)| *id == req)
                     && !matches!(
@@ -75,8 +123,7 @@ impl Edges {
                         LeaseEvent::Granted | LeaseEvent::Ended(EndReason::Released)
                     )
                 {
-                    let (_, edge) = self.following.take().unwrap();
-                    self.notify(edge, EdgeFailure::Interrupted, now, ev);
+                    self.interrupt_follow(EdgeFailure::Interrupted, now, ev);
                 }
                 match event {
                     LeaseEvent::Denied(why) => Some(EdgeFailure::Denied(why)),
@@ -90,45 +137,116 @@ impl Edges {
             _ => None, // voluntary retreat or explicit return
         }
     }
+}
+
+impl Ctl {
+    pub(in crate::engine::control) fn edge_attempts(&self, now: Instant) -> Vec<EdgeAttempt> {
+        let mut records: Vec<_> = self.edges.history.iter().copied().collect();
+        if let (Some(a), Some(record)) = (&self.edges.current, records.last_mut()) {
+            record.elapsed_ms = millis(now.saturating_duration_since(a.started));
+        }
+        records
+    }
 
     // Consume the observation in the same batch as its lease request. A
     // stationary pointer must still wake the controller at the dwell deadline.
-    pub(super) fn observe(
-        &mut self,
-        router: &mut Router,
-        peers: &BTreeMap<DeviceId, PeerCtl>,
-        now: Instant,
-    ) {
-        if self.deadline().is_some()
-            && (!router.is_local()
+    pub(super) fn observe_edge(&mut self, injected: bool, now: Instant) {
+        if self.edges.deadline().is_some()
+            && (!self.router.is_local()
                 || self
+                    .edges
                     .current
                     .as_ref()
-                    .is_some_and(|a| !router.still_on(&a.edge)))
+                    .is_some_and(|a| !self.router.still_on(&a.edge)))
         {
-            self.current = None;
+            self.edges.cancel(now);
         }
-        let Some((edge, status)) = router.edge_push.take() else {
+        let push = self.router.edge_push.take();
+        if push.is_none() && !self.router.outside_push {
             return;
-        };
-        if self
-            .current
+        }
+        if let Some(a) = &self.edges.current {
+            if self.edges.pending()
+                || push
+                    .as_ref()
+                    .is_none_or(|(edge, status)| a.edge == *edge && a.status == *status)
+            {
+                return;
+            }
+            self.edges.cancel(now);
+        }
+        let peer = push
             .as_ref()
-            .is_some_and(|a| a.edge == edge && a.status == status)
+            .and_then(|(edge, _)| hexid::decode(&edge.destination().device).ok())
+            .and_then(|id| self.peers.get(&id));
+        let outcome = match push.as_ref().map(|(_, status)| status) {
+            None => EdgeOutcome::Unmatched,
+            Some(EdgeStatus::Disarmed) => EdgeOutcome::Disarmed,
+            Some(EdgeStatus::Requested(_)) => EdgeOutcome::Requested,
+            _ => EdgeOutcome::Blocked,
+        };
+        let (armed, tracked_held, physical_held) = self.router.edge_context();
+        let offset_ms = millis(now.saturating_duration_since(*self.edges.epoch.get_or_insert(now)));
+        let origin = if injected {
+            EdgeOrigin::Injected
+        } else {
+            EdgeOrigin::Physical
+        };
+        let diagnostic_only = matches!(outcome, EdgeOutcome::Unmatched | EdgeOutcome::Disarmed);
+        if diagnostic_only
+            && self.edges.history.back().is_some_and(|r| {
+                r.outcome == outcome
+                    && r.origin == origin
+                    && offset_ms.saturating_sub(r.offset_ms) < 500
+            })
         {
             return;
         }
-        let dwell = hexid::decode(&edge.destination().device)
-            .ok()
-            .and_then(|id| peers.get(&id))
-            .map_or(Duration::from_millis(500), |p| p.timing.2);
-        self.current = Some(Attempt {
-            edge,
-            status,
-            deadline: now + dwell,
+        self.edges.record(EdgeAttempt {
+            offset_ms,
+            origin,
+            mode: peer.map(|p| {
+                if self.shared && p.shared {
+                    EdgeMode::Shared
+                } else {
+                    EdgeMode::Classic
+                }
+            }),
+            holder: match self.belief.holder() {
+                None => HolderRole::None,
+                Some(id) if id == self.self_id => HolderRole::Local,
+                Some(_) => HolderRole::Remote,
+            },
+            state: if self.router.is_local() {
+                EdgeState::Local
+            } else {
+                EdgeState::Switching
+            },
+            armed,
+            segment_matched: push.is_some(),
+            outward: true,
+            tracked_held,
+            physical_held,
+            generation: peer.map(|p| p.gen),
+            outcome,
+            elapsed_ms: 0,
         });
+        if diagnostic_only {
+            return;
+        }
+        if let Some((edge, status)) = push {
+            let dwell = peer.map_or(Duration::from_millis(500), |p| p.timing.2);
+            self.edges.current = Some(Attempt {
+                started: now,
+                edge,
+                status,
+                deadline: now + dwell,
+            });
+        }
     }
+}
 
+impl Edges {
     pub(super) fn resolve(
         &mut self,
         result: Option<EdgeFailure>,
@@ -136,7 +254,12 @@ impl Edges {
         now: Instant,
         ev: &EvTx,
     ) {
-        let Some(a) = self.current.take() else { return };
+        let outcome = result.map_or(EdgeOutcome::Entered, |reason| EdgeOutcome::Failed {
+            reason,
+        });
+        let Some(a) = self.finish(outcome, now) else {
+            return;
+        };
         if let Some(reason) = result {
             self.notify(a.edge, reason, now, ev);
         } else {
@@ -153,8 +276,8 @@ impl Edges {
             .is_some_and(|a| matches!(a.status, EdgeStatus::Requested(_)))
     }
 
-    pub(super) fn cancel(&mut self) {
-        self.current = None;
+    pub(super) fn cancel(&mut self, now: Instant) {
+        self.finish(EdgeOutcome::Cancelled, now);
     }
 
     pub(super) fn leave(&mut self) {
