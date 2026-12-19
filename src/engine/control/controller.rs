@@ -1,6 +1,7 @@
 //! Thread pengendali. Memiliki router, sumber input dan lease keluar.
 
 mod capture;
+mod edges;
 mod lease;
 
 #[cfg(test)]
@@ -74,6 +75,7 @@ pub(super) struct Ctl {
     source: Arc<Mutex<Box<dyn InputSource>>>,
     pub(super) source_caps: SourceCaps,
     pub(super) router: Router,
+    edges: edges::Edges,
     capture: Option<Box<dyn CaptureControl>>,
     /// Pengguna menyalakan sumber (tetap benar setelah `Stopped`, untuk `RestartSource`).
     want_source: bool,
@@ -128,6 +130,7 @@ impl Ctl {
             source: Arc::new(Mutex::new(source)),
             source_caps,
             router: Router::new(self_id, source_caps),
+            edges: edges::Edges::default(),
             capture: None,
             want_source: false,
             starting: false,
@@ -159,6 +162,7 @@ impl Ctl {
             .values()
             .filter_map(|p| p.lease.next_deadline())
             .chain(self.router.next_deadline())
+            .chain(self.edges.deadline())
             .chain(self.belief.next_deadline())
             .chain(self.recovery.as_ref().and_then(|r| r.next))
             .min()
@@ -230,9 +234,10 @@ impl Ctl {
         }
         if self.router.next_deadline().is_some_and(|d| now >= d) {
             let outs = self.router.tick(now, probe(&self.capture));
-            self.apply(outs, &mut q, now);
+            self.apply(outs, &mut q, now, Some(EdgeFailure::Timeout));
             acted = true;
         }
+        self.edges.tick(now, &self.ev);
         if self.belief.next_deadline().is_some_and(|d| now >= d) {
             let acts = self.belief.tick(now);
             self.act(acts, &mut q);
@@ -627,7 +632,9 @@ impl Ctl {
                     RouterIn::BroadcastStart { members, mode } => Some((members.clone(), *mode)),
                     _ => None,
                 };
+                let cause = self.edges.cause(&input, now, &self.ev);
                 let outs = self.router.handle(input, now, probe(&self.capture));
+                self.edges.observe(&mut self.router, &self.peers, now);
                 if let Some((members, mode)) = start {
                     self.last_broadcast += 1;
                     let attempt = self.last_broadcast;
@@ -654,7 +661,7 @@ impl Ctl {
                         }
                     }
                 }
-                self.apply(outs, q, now);
+                self.apply(outs, q, now, cause);
             }
             self.drain_members(now, q);
             // C2/C3 (W1): klaim baru setelah router benar-benar `Local`.
@@ -684,7 +691,15 @@ impl Ctl {
         self.refresh_controlling();
     }
 
-    fn apply(&mut self, outs: Vec<RouterOut>, q: &mut VecDeque<RouterIn>, now: Instant) {
+    fn apply(
+        &mut self,
+        outs: Vec<RouterOut>,
+        q: &mut VecDeque<RouterIn>,
+        now: Instant,
+        mut cause: Option<EdgeFailure>,
+    ) {
+        let mut entered = None;
+        let mut entry = None;
         let mut capture_failure = None;
         for out in outs {
             // Pertahankan efek cleanup dari batch yang sama, termasuk EndLease.
@@ -695,8 +710,12 @@ impl Ctl {
                 RouterOut::RequestLease { peer, req, purpose } => {
                     self.request_lease(peer, req, purpose, now, q)
                 }
-                RouterOut::Send { peer, input } => self.send_input(peer, input, false, now, q),
-                RouterOut::SendEntry { peer, input } => self.send_input(peer, input, true, now, q),
+                RouterOut::Send { peer, input } => {
+                    self.send_input(peer, input, false, now, q);
+                }
+                RouterOut::SendEntry { peer, input } => {
+                    entry = Some(self.send_input(peer, input, true, now, q));
+                }
                 RouterOut::EndLease { peer, req } => self.end_lease(peer, req, now),
                 RouterOut::SetCapture(mode) => {
                     if mode == CaptureMode::Observe {
@@ -721,7 +740,10 @@ impl Ctl {
                                 .unwrap_or_else(Instant::now);
                             self.router.capture_confirmed(at);
                         }
-                        Err(e) => capture_failure = Some(e.kind()),
+                        Err(e) => {
+                            capture_failure = Some(e.kind());
+                            cause = Some(EdgeFailure::Suppress);
+                        }
                     }
                 }
                 RouterOut::SetBarriers { rev, barriers } => {
@@ -740,16 +762,21 @@ impl Ctl {
                     if self.source_caps.pointer_observe {
                         if let Some(c) = &self.capture {
                             capture_failure = c.park_cursor(x, y).err().map(|e| e.kind());
+                            if capture_failure.is_some() {
+                                cause = Some(EdgeFailure::Park);
+                            }
                         }
                     }
                 }
                 RouterOut::FocusChanged(view) => {
                     match &view {
                         FocusView::Local => {
+                            self.edges.leave();
                             lat(&self.latency, None, LatencyEvent::FocusLocal, 0);
                             self.belief.on_became_local(now);
                         }
                         FocusView::Peer(p) => {
+                            entered = Some(*p);
                             if self.is_shared(*p) {
                                 let focus = self
                                     .peers
@@ -775,7 +802,38 @@ impl Ctl {
                     self.members.insert(peer, (req, queue));
                 }
                 RouterOut::Unavailable { action, reason } => {
-                    self.ev.ctl(CtlEvent::Unavailable { action, reason });
+                    if self.edges.pending()
+                        && matches!(action, UnavailableAction::Focus(_))
+                        && matches!(
+                            reason,
+                            UnavailableReason::Held | UnavailableReason::PeerOffline
+                        )
+                    {
+                        cause = Some(if reason == UnavailableReason::Held {
+                            EdgeFailure::Held
+                        } else {
+                            EdgeFailure::Offline
+                        });
+                    } else {
+                        self.ev.ctl(CtlEvent::Unavailable { action, reason });
+                    }
+                }
+            }
+        }
+        if self.edges.pending() {
+            if let Some(peer) = entered {
+                let failure = match entry {
+                    Some(true) => None,
+                    Some(false) => Some(EdgeFailure::Interrupted),
+                    None => Some(EdgeFailure::Relative),
+                };
+                self.edges
+                    .resolve(failure, self.is_shared(peer), now, &self.ev);
+            } else if capture_failure.is_some() || self.router.is_local() {
+                if cause.is_some() {
+                    self.edges.resolve(cause, false, now, &self.ev);
+                } else {
+                    self.edges.cancel();
                 }
             }
         }

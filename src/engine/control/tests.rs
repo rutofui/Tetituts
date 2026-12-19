@@ -3263,7 +3263,7 @@ fn broadcast_outcomes_to_a_shared_peer_stay_classic() {
     belief.on_holder_msg(B, holder, now);
     let quiet = |belief: &mut Shared, purpose| {
         let expired = LeaseOutcome::Expired;
-        Ctl::report(&ev, belief, true, B, 1, (7, purpose), expired, now);
+        Ctl::report(&ev, belief, true, false, B, 1, (7, purpose), expired, now);
         match rx.try_recv() {
             Ok(Ev::Ctl(CtlEvent::LeaseOutcome { quiet, .. })) => quiet,
             _ => panic!("LeaseOutcome tidak dipancarkan"),
@@ -3330,4 +3330,203 @@ fn field_lost_up_own() {
 #[test]
 fn field_lost_up_follower() {
     shared_return_after_lost_up(false);
+}
+
+impl Rig {
+    fn point(&mut self, x: i32, y: i32) {
+        self.src.emit(Captured::Pointer {
+            x,
+            y,
+            at: self.clock.now(),
+        });
+        self.pump();
+    }
+
+    fn push_edge(&mut self) {
+        self.point(1950, 450);
+        self.point(2019, 450);
+    }
+
+    fn edge_failures(&self) -> Vec<EdgeFailure> {
+        self.events
+            .iter()
+            .filter_map(|e| match e {
+                CtlEvent::EdgeFailed(reason) => Some(*reason),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[test]
+fn edge_notice_dwell_cooldown_and_success_reset() {
+    let mut r = Rig::new(&[B]);
+    r.src.set_any_held(true);
+    r.push_edge();
+    r.advance(ms(499));
+    assert!(r.edge_failures().is_empty());
+    r.advance(ms(1));
+    assert_eq!(r.edge_failures(), [EdgeFailure::Held]);
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(r.edge_failures().len(), 1);
+    r.src.set_any_held(false);
+    r.push_edge();
+    assert_eq!(r.focus_now(), FocusView::Peer(B));
+    r.cmd(CtlCmd::ReturnLocal);
+    r.src.set_any_held(true);
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(r.edge_failures(), [EdgeFailure::Held; 2]);
+}
+
+#[test]
+fn edge_notice_only_while_pushing_a_connected_segment() {
+    let mut r = Rig::new(&[]);
+    let mut offline = mon(B, "b0", 1920, 300, 1280, 600);
+    offline.availability = Availability::Offline;
+    r.cmd(CtlCmd::LayoutApplied {
+        geometry: Geometry::new(vec![mon(HOST, "a0", 0, 0, 1920, 1080), offline]).unwrap(),
+        local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+        peer_monitors: BTreeMap::new(),
+    });
+    r.point(1800, 300);
+    r.point(2019, 300);
+    r.advance(ms(600));
+    r.push_edge();
+    r.point(1900, 450);
+    r.advance(ms(600));
+    assert!(r.edge_failures().is_empty());
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(r.edge_failures(), [EdgeFailure::Offline]);
+}
+
+#[test]
+fn edge_notice_covers_mode_display_and_missing_absolute_entry() {
+    for why in [
+        EdgeFailure::Mode,
+        EdgeFailure::Display,
+        EdgeFailure::Relative,
+    ] {
+        let mut r = Rig::new(&[B]);
+        match why {
+            EdgeFailure::Mode => r.cmd(CtlCmd::SharedOnly(true)),
+            EdgeFailure::Display => {
+                let mut cmd = layout_cmd();
+                if let CtlCmd::LayoutApplied { peer_monitors, .. } = &mut cmd {
+                    peer_monitors.clear();
+                }
+                r.cmd(cmd);
+            }
+            _ => r.cmd(CtlCmd::PeerParams {
+                peer: B,
+                gen: 1,
+                pointer_absolute: false,
+                swap_ctrl_cmd: false,
+                broadcast_approved: true,
+                monitors: Vec::new(),
+                shared: false,
+            }),
+        }
+        r.push_edge();
+        r.advance(ms(500));
+        assert_eq!(r.edge_failures(), [why]);
+    }
+}
+
+#[test]
+fn edge_notice_reports_failed_suppress_and_park_once() {
+    for park in [false, true] {
+        let mut r = Rig::new(&[B]);
+        r.src.reject_park(park);
+        r.src.reject_suppress(!park);
+        r.push_edge();
+        assert_eq!(
+            r.edge_failures(),
+            [if park {
+                EdgeFailure::Park
+            } else {
+                EdgeFailure::Suppress
+            }]
+        );
+        assert_eq!(r.focus_now(), FocusView::Local);
+        assert!(r.node(B).sink.inputs().is_empty());
+    }
+}
+
+#[test]
+fn edge_notice_reports_only_the_current_request_failure() {
+    for why in [
+        EdgeFailure::Timeout,
+        EdgeFailure::Offline,
+        EdgeFailure::Layout,
+        EdgeFailure::Denied(DenyReason::Busy),
+    ] {
+        let mut r = Rig::new(&[B]);
+        r.node(B).hold = true;
+        r.push_edge();
+        match why {
+            EdgeFailure::Timeout => r.advance(ms(500)),
+            EdgeFailure::Offline => r.cmd(CtlCmd::PeerDown { peer: B, gen: 1 }),
+            EdgeFailure::Layout => {
+                let mut cmd = layout_cmd();
+                if let CtlCmd::LayoutApplied { geometry, .. } = &mut cmd {
+                    *geometry = Geometry::new(vec![
+                        mon(HOST, "a0", 0, 0, 1920, 1080),
+                        mon(B, "b0", 1920, 50, 1920, 1080),
+                    ])
+                    .unwrap();
+                }
+                r.cmd(cmd);
+            }
+            _ => {
+                r.ctl.on_in(
+                    CtlIn::Lease {
+                        peer: B,
+                        gen: 1,
+                        item: LeaseItem::Msg(Message::LeaseDenied {
+                            why: DenyReason::Busy,
+                        }),
+                    },
+                    r.clock.now(),
+                );
+            }
+        }
+        r.pump();
+        assert_eq!(r.focus_now(), FocusView::Local);
+        assert_eq!(r.edge_failures(), [why]);
+        assert!(!r.events.iter().any(|e| matches!(
+            e,
+            CtlEvent::Unavailable { .. }
+                | CtlEvent::LeaseOutcome {
+                    quiet: false,
+                    outcome: LeaseOutcome::Denied(_) | LeaseOutcome::Expired,
+                    ..
+                }
+        )));
+    }
+}
+
+#[test]
+fn edge_notice_for_lost_shared_handoff_keeps_automatic_follow_quiet() {
+    let mut m = Mesh::settled(2);
+    m.motion(B, 3000, 0);
+    assert_eq!(m.focus(HOST), FocusView::Peer(B));
+    m.tgt_cmd(
+        B,
+        TgtCmd::End {
+            why: EndReason::Takeover,
+        },
+    );
+    assert!(m
+        .at(HOST)
+        .events
+        .iter()
+        .any(|e| matches!(e, CtlEvent::EdgeFailed(EdgeFailure::Interrupted))));
+    assert!(!m
+        .at(B)
+        .events
+        .iter()
+        .any(|e| matches!(e, CtlEvent::EdgeFailed(_))));
 }

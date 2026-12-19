@@ -345,6 +345,7 @@ pub(crate) enum TargetEvent {
 /// Thread -> aktor (`Ev::Ctl`).
 #[derive(Debug)]
 pub(crate) enum CtlEvent {
+    EdgeFailed(EdgeFailure),
     SinkCaps(SinkCaps),
     SourceCaps(SourceCaps),
     BroadcastStarted {
@@ -382,6 +383,21 @@ pub(crate) enum CtlEvent {
     Target(TargetEvent),
     /// Pemegang pointer bersama yang diyakini berubah (`None` = mode mati).
     Holder(Option<DeviceId>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EdgeFailure {
+    Held,
+    Offline,
+    Mode,
+    Display,
+    Denied(DenyReason),
+    Timeout,
+    Layout,
+    Suppress,
+    Park,
+    Relative,
+    Interrupted,
 }
 
 // ------------------------------------------------------------------ handle dan kepemilikan

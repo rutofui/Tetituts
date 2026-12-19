@@ -476,6 +476,17 @@ enum Crossing {
     Peer { to: DeviceId, cursor: Pt },
 }
 
+/// One outward push, consumed by the controller alongside the router batch.
+/// A contact that cannot issue a lease still needs a dwell timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EdgeStatus {
+    Held,
+    Offline,
+    Mode,
+    Display,
+    Requested(u64),
+}
+
 pub struct Router {
     self_id: DeviceId,
     self_hex: String,
@@ -488,6 +499,7 @@ pub struct Router {
     peer_monitors: BTreeMap<DeviceId, Vec<MonitorInfo>>,
     geometry: Option<Geometry>,
     edges: Vec<Edge>,
+    pub(crate) edge_push: Option<(DirectedEdge, EdgeStatus)>,
     barrier_rev: u32,
     barriers_cur: Vec<Barrier>,
     barrier_edges: Vec<usize>,
@@ -568,6 +580,7 @@ impl Router {
             peer_monitors: BTreeMap::new(),
             geometry: None,
             edges: Vec::new(),
+            edge_push: None,
             barrier_rev: 0,
             barriers_cur: Vec::new(),
             barrier_edges: Vec::new(),
@@ -705,6 +718,7 @@ impl Router {
         held: &dyn HeldProbe,
     ) -> Vec<RouterOut> {
         let mut out = Vec::new();
+        self.edge_push = None;
         self.poll(now, &AssumeHeld, &mut out);
         match input {
             RouterIn::Captured(c) => self.on_captured(c, now, held, &mut out),
@@ -1004,10 +1018,11 @@ impl Router {
         let still_at_edge = self.local_monitor_at(x, y).is_some_and(|lm| {
             let g = lm.layout_point(x, y);
             on_edge(edge, g)
-                && self
-                    .edges
-                    .iter()
-                    .any(|e| &e.edge == edge && e.src_rect == lm.rect)
+                && self.edges.iter().any(|e| {
+                    &e.edge == edge
+                        && e.src_rect == lm.rect
+                        && self.edge_target(e, along(edge.side(), g)).is_some()
+                })
         });
         if still_at_edge {
             return false;
@@ -1062,17 +1077,58 @@ impl Router {
                 best = Some((o, i));
             }
         }
-        let Some((_, i)) = best else { return };
+        let Some((_, i)) = best else {
+            if let Some(edge) = self.geometry.as_ref().and_then(|geo| {
+                geo.offline_contacts.iter().find(|e| {
+                    e.source().device == self.self_hex
+                        && on_edge(e, g)
+                        && outward(e.side(), delta) > 0
+                        && geo
+                            .monitors()
+                            .iter()
+                            .any(|m| &m.id == e.source() && m.rect == Some(lm.rect))
+                })
+            }) {
+                self.edge_push = Some((edge.clone(), EdgeStatus::Offline));
+            }
+            return;
+        };
         let e = &self.edges[i];
         let Some(Target::Peer { to, cursor }) = self.edge_target(e, along(e.edge.side(), g)) else {
+            let why = if !self.peers.contains_key(&e.dst_dev) {
+                EdgeStatus::Offline
+            } else if !self.reachable(&e.dst_dev) {
+                EdgeStatus::Mode
+            } else {
+                EdgeStatus::Display
+            };
+            self.edge_push = Some((e.edge.clone(), why));
             return;
         };
         let edge = e.edge.clone();
         if self.edge_blocked(held) {
+            self.edge_push = Some((edge, EdgeStatus::Held));
             return;
         }
         self.home = Some((x, y));
-        self.state = self.launch_focus(to, cursor, Some(edge), false, now, out);
+        self.state = self.launch_focus(to, cursor, Some(edge.clone()), false, now, out);
+        self.edge_push = Some((edge, EdgeStatus::Requested(self.last_req)));
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn still_on(&self, edge: &DirectedEdge) -> bool {
+        self.last_pos.is_some_and(|(x, y)| {
+            self.local_monitor_at(x, y).is_some_and(|lm| {
+                on_edge(edge, lm.layout_point(x, y))
+                    && self.geometry.as_ref().is_some_and(|geo| {
+                        (geo.routes().contains(edge) || geo.offline_contacts.contains(edge))
+                            && geo
+                                .monitors()
+                                .iter()
+                                .any(|m| &m.id == edge.source() && m.rect == Some(lm.rect))
+                    })
+            })
+        })
     }
 
     fn on_input(
@@ -1390,6 +1446,7 @@ impl Router {
             reject(out);
             return;
         };
+        let edge = e.edge.clone();
         self.activation = Some(activation);
         self.home = Some((x, y));
         self.last_pos = Some((x, y));
@@ -1404,6 +1461,7 @@ impl Router {
             });
         } else {
             self.state = self.launch_focus(to, cursor, None, false, now, out);
+            self.edge_push = Some((edge, EdgeStatus::Requested(self.last_req)));
         }
     }
 }

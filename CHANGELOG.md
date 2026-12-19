@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 ## [Unreleased]
 
 ### Changed
+- **Screen switching** explains blocked edges and failed handoffs. When the window is hidden, system notifications also report switching and control failures.
 - **Alpha scope.** Core testing covers mouse and keyboard control, clipboard text and file transfers on macOS and Windows x64 over LAN. [Physical validation remains pending](docs/matriks-kemampuan.md). Shared pointer, Broadcast, Bluetooth LE, Wayland and drag and drop are experimental and unverified on physical devices.
 - **First-time pairing** starts on Home. Select multiple features on one computer and review the request on the other. Older builds and repeat pairings still support manual permission choices.
 - **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.

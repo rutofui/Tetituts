@@ -148,6 +148,9 @@ pub enum LayoutError {
 pub struct Geometry {
     monitors: Vec<Monitor>,
     routes: Vec<DirectedEdge>,
+    // Contacts with a saved offline display are useful for feedback only.
+    // Never expose them as routes or install capture barriers for them.
+    pub(crate) offline_contacts: Vec<DirectedEdge>,
 }
 
 impl Geometry {
@@ -181,6 +184,7 @@ impl Geometry {
         });
 
         let mut routes = Vec::new();
+        let mut offline_contacts = Vec::new();
         // ponytail: pairwise scan for desktop monitor counts. Index bounds if maps grow.
         for (index, &(source, a)) in placed.iter().enumerate() {
             for &(destination, b) in &placed[index + 1..] {
@@ -192,10 +196,7 @@ impl Geometry {
                         destination.id.clone(),
                     ));
                 }
-                if source.id.device == destination.id.device
-                    || source.availability == Availability::Offline
-                    || destination.availability == Availability::Offline
-                {
+                if source.id.device == destination.id.device {
                     continue;
                 }
 
@@ -213,6 +214,13 @@ impl Geometry {
                     continue;
                 };
                 if let Some(segment) = segment {
+                    let routes = if source.availability == Availability::Offline
+                        || destination.availability == Availability::Offline
+                    {
+                        &mut offline_contacts
+                    } else {
+                        &mut routes
+                    };
                     routes.push(DirectedEdge {
                         source: source.id.clone(),
                         destination: destination.id.clone(),
@@ -241,7 +249,11 @@ impl Geometry {
                 &b.destination,
             ))
         });
-        Ok(Self { monitors, routes })
+        Ok(Self {
+            monitors,
+            routes,
+            offline_contacts,
+        })
     }
 
     /// Includes every input monitor in its original order.

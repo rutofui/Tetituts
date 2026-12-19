@@ -15,6 +15,7 @@ impl Ctl {
         ev: &EvTx,
         belief: &mut Shared,
         shared: bool,
+        edge_request: bool,
         peer: DeviceId,
         gen: u64,
         (req, purpose): (u64, LeasePurpose),
@@ -24,7 +25,8 @@ impl Ctl {
         // Lease Broadcast ke peer bersama tetap lease klasik: Notice dan
         // pengeluaran anggota jalan, keyakinan tidak disentuh.
         let shared = shared && !matches!(purpose, LeasePurpose::Broadcast { .. });
-        let quiet = purpose == LeasePurpose::Follow
+        let quiet = edge_request
+            || purpose == LeasePurpose::Follow
             || (shared && !matches!(outcome, LeaseOutcome::Denied(_)));
         ev.ctl(CtlEvent::LeaseOutcome {
             peer,
@@ -110,7 +112,17 @@ impl Ctl {
             {
                 return;
             }
-            Self::report(ev, belief, shared, peer, gen, cur, o, now);
+            Self::report(
+                ev,
+                belief,
+                shared,
+                self.edges.requested(cur.0),
+                peer,
+                gen,
+                cur,
+                o,
+                now,
+            );
         };
         for e in out.events {
             match e {
@@ -264,6 +276,7 @@ impl Ctl {
                 &self.ev,
                 &mut self.belief,
                 shared,
+                self.edges.requested(cur.0),
                 peer,
                 gen,
                 cur,
@@ -285,13 +298,13 @@ impl Ctl {
         entry: bool,
         now: Instant,
         q: &mut VecDeque<RouterIn>,
-    ) {
+    ) -> bool {
         let Some(p) = self.peers.get(&peer) else {
-            return;
+            return false;
         };
         // Lease sudah mati (router akan segera diberi tahu): jangan kirim.
         let Some(id) = p.lease.active_id() else {
-            return;
+            return false;
         };
         #[cfg(feature = "dev-hooks")]
         if let Some(log) = &self.latency {
@@ -302,13 +315,11 @@ impl Ctl {
                 last: n,
                 count: u64::from(n != 0),
             };
-            if matches!(
-                p.mux.send_traced_input(id, input, entry, trace),
-                Err(SendError::Overflow | SendError::Backpressure)
-            ) {
+            let result = p.mux.send_traced_input(id, input, entry, trace);
+            if matches!(result, Err(SendError::Overflow | SendError::Backpressure)) {
                 self.overflow(peer, now, q);
             }
-            return;
+            return result.is_ok();
         }
         let result = if entry {
             p.mux.send_entry_input(id, input)
@@ -319,6 +330,7 @@ impl Ctl {
             Err(SendError::Overflow | SendError::Backpressure) => self.overflow(peer, now, q),
             Ok(()) | Err(SendError::Closed) => {}
         }
+        result.is_ok()
     }
 
     /// Kuras antrean anggota Broadcast (aturan 6): anggota lambat dikeluarkan
@@ -417,6 +429,7 @@ impl Ctl {
                             &self.ev,
                             &mut self.belief,
                             shared,
+                            false,
                             peer,
                             gen,
                             cur,
