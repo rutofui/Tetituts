@@ -3,6 +3,22 @@ use tetituts::engine::api::{EdgeFailure, EdgeOutcome, Settings};
 use tetituts::proto::RouteClass;
 
 #[test]
+fn utc_milliseconds_cover_epoch_and_century_boundaries() {
+    for (ms, expected) in [
+        (-1, "1969-12-31T23:59:59.999Z"),
+        (0, "1970-01-01T00:00:00.000Z"),
+        (951_868_799_999, "2000-02-29T23:59:59.999Z"),
+        (978_307_199_999, "2000-12-31T23:59:59.999Z"),
+        (1_797_686_658_088, "2026-12-19T13:24:18.088Z"),
+        (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+        (i128::MIN, "0001-01-01T00:00:00.000Z"),
+        (i128::MAX, "9999-12-31T23:59:59.999Z"),
+    ] {
+        assert_eq!(utc(ms), expected);
+    }
+}
+
+#[test]
 fn rotation_keeps_only_two_complete_files() {
     let tmp = tempfile::tempdir().unwrap();
     for marker in ["a", "b", "c"] {
@@ -164,6 +180,7 @@ fn report_excludes_private_payloads() {
         "Timeout",
         "edge_failed",
         "bring_here",
+        "1970-01-01T00:00:00.000Z bring_here",
     ] {
         assert!(text.contains(field), "{field}");
     }

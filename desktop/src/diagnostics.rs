@@ -109,12 +109,50 @@ fn write_events(
     }
 }
 fn line(at: SystemTime, body: String) -> String {
-    format!(
-        "{} {body}\n",
-        at.duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    )
+    let ms = match at.duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_millis() as i128,
+        Err(e) => -(e.duration().as_nanos().div_ceil(1_000_000) as i128),
+    };
+    format!("{} {body}\n", utc(ms))
+}
+
+// Days since 0001-01-01, split into Gregorian cycles. The final day
+// of each leap cycle belongs to its last year, hence the two caps.
+fn utc(ms: i128) -> String {
+    let ms = ms.clamp(-62_135_596_800_000, 253_402_300_799_999);
+    let days = ms.div_euclid(86_400_000) + 719_162;
+    let centuries = ((days % 146_097) / 36_524).min(3);
+    let remainder = days % 146_097 - centuries * 36_524;
+    let years = ((remainder % 1461) / 365).min(3);
+    let year = 1 + days / 146_097 * 400 + centuries * 100 + remainder / 1461 * 4 + years;
+    let mut day = remainder % 1461 - years * 365 + 1;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let mut month = 1;
+    for length in [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+    ] {
+        if day <= length {
+            break;
+        }
+        month += 1;
+        day -= length;
+    }
+    let time = ms.rem_euclid(86_400_000);
+    let hour = time / 3_600_000;
+    let minute = time / 60_000 % 60;
+    let second = time / 1000 % 60;
+    let millis = time % 1000;
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 fn append(dir: &Path, line: &str) -> io::Result<()> {
