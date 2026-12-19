@@ -1,7 +1,7 @@
 # Brand sources
 
-Everything in `docs/brand` and every icon in `desktop/icons` is generated from the files here.
-Edit the source, then regenerate. Don't edit the outputs by hand.
+Edit the sources here to regenerate the app icons, README images and brand guide.
+The desktop bundle and sidebar share the 128×128 icon at `desktop/ui/tetituts.png`.
 
 | File | What it holds |
 |---|---|
@@ -22,6 +22,11 @@ Edit the source, then regenerate. Don't edit the outputs by hand.
 
 Run from the repository root. `WORK` is any scratch folder for intermediate files.
 The brand guide commands create the HTML and PDF locally in `docs/brand`.
+
+The README banners use the tracked `tetituts-icon.svg`. The first command below also
+generates `tetituts-icon-small.svg` and `tetituts-mark.svg` as local exports in
+`docs/brand/logo`. The [original GitHub social preview](https://github.com/rutofui/Tetituts/blob/v0.1.33-alpha/docs/brand/social-preview.png)
+is available from the `v0.1.33-alpha` tag.
 
 ```sh
 WORK=/tmp/tetituts-brand

@@ -15,7 +15,10 @@
 /.orchestrator/
 __pycache__/
 
-# Local design drafts and brand guide exports
+# Local design drafts and brand exports
 /work/
 /docs/brand/Tetituts Brand Guide.html
 /docs/brand/Tetituts Brand Guide.pdf
+/docs/brand/logo/tetituts-icon-small.svg
+/docs/brand/logo/tetituts-mark.svg
+/docs/brand/social-preview.png
