@@ -68,6 +68,32 @@ impl<'a> ReceivedOffer<'a> {
 }
 
 impl TransferMgr {
+    fn retained_reply(
+        &self,
+        now: Instant,
+        peer: DeviceId,
+        offer: OfferId,
+    ) -> Option<&super::RetainedReply> {
+        let retain = super::Duration::from_secs(self.limits.suspend_retain_secs);
+        self.terminals
+            .get(&(peer, offer))
+            .filter(|reply| now.saturating_duration_since(reply.at) < retain)
+    }
+
+    /// A drag's local folder grant was consumed by its original offer. Only a
+    /// live transfer or a retained reply can be handled without a new grant.
+    pub(crate) fn known_drag(&self, now: Instant, peer: DeviceId, offer: OfferId) -> bool {
+        // History rows can be evicted earlier than the protocol's reply cache.
+        self.retained_reply(now, peer, offer)
+            .is_some_and(|r| r.purpose == Purpose::Drag)
+            || self.xfers.get(&offer).is_some_and(|x| {
+                x.role == Role::In
+                    && x.peer == peer
+                    && x.purpose == Purpose::Drag
+                    && !x.is_terminal()
+            })
+    }
+
     /// A local approval belongs only to this offer. It skips the prompt, never
     /// the sender, permission, manifest or capacity checks.
     pub(crate) fn on_offer(
@@ -170,7 +196,8 @@ impl TransferMgr {
             conflict_deadline: None,
             claimed: [false; 2],
             retries: 0,
-            conflicts: Vec::new(),
+            retry_high_water: 0,
+            conflicts: Default::default(),
             outcomes: BTreeMap::new(),
             partial: None,
             last_emit: None,
@@ -212,8 +239,11 @@ impl TransferMgr {
             peer, id: offer, ..
         } = *incoming;
         if role == Role::In {
-            if let Some((record, _)) = self.terminals.get(&(peer, offer)) {
-                let msg = match record {
+            if let Some(reply) = self.retained_reply(now, peer, offer) {
+                if reply.purpose != incoming.purpose {
+                    return Err(RejectReason::Declined);
+                }
+                let msg = match &reply.record {
                     TerminalRecord::Done(msg) => msg.clone(),
                     TerminalRecord::Cancelled(why) => Message::TransferCancel { offer, why: *why },
                 };
@@ -224,10 +254,19 @@ impl TransferMgr {
         let Some(x) = self.xfers.get(&offer).filter(|x| !x.is_terminal()) else {
             return Ok(false);
         };
-        if x.role != role || x.peer != peer {
+        if x.role != role
+            || x.peer != peer
+            || x.purpose != incoming.purpose
+            || x.origin.id != incoming.origin.id
+            || x.destination != incoming.destination
+        {
             return Err(RejectReason::Declined);
         }
         if role == Role::In {
+            if x.deadline.is_some_and(|deadline| now >= deadline) {
+                out.extend(self.tick(now));
+                return Ok(true);
+            }
             match x.phase {
                 Phase::Accepted | Phase::Running | Phase::Suspended => {
                     self.resume_in(now, offer, incoming.entries, incoming.hashes, out)
@@ -304,7 +343,7 @@ impl TransferMgr {
             return;
         };
         x.phase = Phase::Preparing;
-        x.deadline = x.clipboard_deadline(now);
+        x.deadline = x.clipboard_deadline(now).or(Some(now + ANSWER_TIMEOUT));
         out.push(Effect::StartReceive {
             offer,
             peer,

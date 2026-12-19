@@ -346,16 +346,10 @@ impl Router {
             .filter(|(_, m)| !matches!(m.state, MemberState::Joined(_)) && now >= m.deadline)
             .map(|(p, _)| *p)
             .collect();
-        self.bcast_activate(&mut b, held, out, now);
         for p in expired {
-            // Yang sudah masuk lewat `bcast_activate` tidak kedaluwarsa lagi.
-            if b.members
-                .get(&p)
-                .is_some_and(|m| !matches!(m.state, MemberState::Joined(_)))
-            {
-                self.bcast_remove(&mut b, p, true, out);
-            }
+            self.bcast_remove(&mut b, p, true, out);
         }
+        self.bcast_activate(&mut b, held, out, now);
         b
     }
 

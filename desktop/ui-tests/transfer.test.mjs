@@ -684,6 +684,71 @@ test("pemilih berkas, pembatalan pemilih, dan kegagalan kirim mempertahankan dra
   assert.equal(review.hidden, false);
 });
 
+test("Choose folder reviews the contents before sending and keeps the exact selected path", async t => {
+  const path = String.raw`C:\Reports\Quarter 1`;
+  let finish;
+  const requests = [];
+  const m = await open(s => { s.settings.experimental.drag_native = false; }, {
+    pick_send_files: args => new Promise(resolve => { requests.push(args); finish = resolve; }),
+  });
+  t.after(() => m.panel.unmount());
+  const folder = one(m.root, /^Choose folder…$/);
+  const files = fkEl(m, "send|pick");
+  const send = fkEl(m, "send|confirm");
+  const sent = () => m.ipc.calls().filter(c => c.cmd === "files_send").map(c => c.args);
+  fkEl(m, `z:${PC}|pick`).click();
+  folder.click();
+  files.click();
+  folder.click();
+  assert.deepEqual(requests, [{ folder: true }]);
+  assert.equal(folder.getAttribute("aria-busy"), "true");
+  assert.equal(files.getAttribute("aria-disabled"), "true");
+  finish([path]);
+  await tick();
+  assert.equal(folder.getAttribute("aria-busy"), null);
+  assert.equal(files.getAttribute("aria-disabled"), null);
+  const review = m.root.querySelector("[data-send-review]");
+  assert.match(txt(review), /Review folder for Office PC.*Quarter 1/);
+  assert.match(txt(review), /subfolders/);
+  assert.equal(send.textContent, "Send folder to Office PC");
+  assert.deepEqual(sent(), []);
+
+  files.click();
+  send.click();
+  assert.deepEqual(sent(), [], "a replacement dialog must block sending the old draft");
+  assert.deepEqual(requests, [{ folder: true }, undefined]);
+  finish([]);
+  await tick();
+  assert.match(txt(review), /Review folder for Office PC.*Quarter 1/);
+  send.click();
+  send.click();
+  await tick();
+  assert.deepEqual(sent(), [{ peer: PC, relayed: false, paths: [path] }]);
+  assert.ok(review.hidden);
+});
+
+test("folder replacement requires a new recipient and a late picker cannot replace a drop", async t => {
+  let finish;
+  const m = await open(undefined, { pick_send_files: () => new Promise(resolve => { finish = resolve; }) });
+  t.after(() => m.panel.unmount());
+  const folder = m.root.querySelector('[data-action="pick-folder"]');
+  const review = m.root.querySelector("[data-send-review]");
+  await m.drops[0](["/example/old.txt"]);
+  fkEl(m, `z:${PC}|pick`).click();
+  folder.click();
+  finish(["/example/Research"]);
+  await tick();
+  assert.match(txt(review), /Review selected folder.*Research/);
+  assert.equal(fkEl(m, "send|confirm").getAttribute("aria-disabled"), "true");
+  folder.click();
+  await m.drops[0](["/example/latest.pdf"]);
+  finish(["/example/late"]);
+  await tick();
+  assert.match(txt(review), /Review 1 item selected.*latest\.pdf/);
+  assert.doesNotMatch(txt(review), /Review folder|Research|late\b/);
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "files_send").length, 0);
+});
+
 test("the picker describes review and warns that new files replace the draft", async () => {
   const m = await open(s => { s.peers = []; s.roster = []; });
   const picker = fkEl(m, "send|pick");
@@ -782,7 +847,7 @@ test("drop tanpa tujuan jelas diminta memilih; unmount melepas drop dan event", 
 
 test("clipboard pause, status, and labels", async () => {
   const m = await open((s) => { s.clipboard = { paused: false, status: "receiving" }; });
-  assert.match(txt(m.root.querySelector("[data-clip-status]")), /Preparing files\. You can still use your local clipboard/);
+  assert.match(txt(m.root.querySelector("[data-clip-status]")), /Preparing clipboard contents\. You can still use your local clipboard/);
   one(m.root, /^Pause sharing$/).click();
   await tick();
   assert.deepEqual(m.ipc.calls().filter((c) => c.cmd === "clipboard_pause").map((c) => c.args), [{ on: true }]);
@@ -1097,6 +1162,61 @@ test("N-4c: klik batal ganda sebelum backend menjawab hanya mengirim satu transf
   assert.match(txt(m.root), /Waiting for cancellation confirmation/);
   await tick();
   assert.equal(n, 1);
+});
+
+test("canceling freezes conflict actions even if an earlier resolution fails", async t => {
+  let failResolve, failCancel;
+  let attempts = 0;
+  const m = await open(withTransfer({ type: "conflict", entries: ["a.txt", "b.txt"] }, { direction: "receive" }), {
+    transfer_resolve: () => new Promise((_, reject) => { attempts++; failResolve = reject; }),
+    transfer_cancel: () => new Promise((_, reject) => { failCancel = reject; }),
+  });
+  t.after(() => m.panel.unmount());
+  one(m.root, /^Skip all$/).click();
+  one(m.root, /^Apply choices$/).click();
+  one(m.root, /^Cancel transfer$/).click();
+  failResolve(Error("obsolete resolution"));
+  await tick();
+  assert.match(txt(m.root), /Waiting for cancellation/);
+  assert.doesNotMatch(txt(m.root), /obsolete resolution/);
+  assert.ok(m.root.querySelector("input").hasAttribute("readonly"));
+  assert.equal(one(m.root, /^Apply choices$/).getAttribute("aria-disabled"), "true");
+  one(m.root, /^Retry all saves$/).click();
+  one(m.root, /^Apply choices$/).click();
+  assert.equal(attempts, 1);
+  failCancel(Error("cannot cancel"));
+  await tick();
+  assert.match(txt(m.root), /cannot cancel/);
+  assert.match(txt(m.root), /Choice: skip/);
+  assert.equal(one(m.root, /^Apply choices$/).getAttribute("aria-disabled"), null);
+});
+
+test("cancellation timeout permits a manual retry and ignores the old request and stale controls", async t => {
+  const pending = [];
+  const m = await open(withTransfer({ type: "running" }), {
+    transfer_cancel: () => new Promise((_, reject) => pending.push(reject)),
+  });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const old = one(m.root, /^Cancel transfer$/);
+  old.click();
+  t.mock.timers.tick(8000);
+  assert.match(txt(m.root), /Cancellation not confirmed/);
+  assert.equal(pending.length, 1);
+  old.click();
+  assert.equal(pending.length, 1);
+  one(m.root, /^Cancel transfer$/).click();
+  assert.equal(pending.length, 2);
+  pending[0](Error("old failure"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(txt(m.root), /Waiting for cancellation/);
+  assert.doesNotMatch(txt(m.root), /old failure/);
+  m.ipc.emit("tetituts://transfer", { offer: OFFER, state: { type: "cancelled" } });
+  pending[1](Error("late failure"));
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(8000);
+  assert.match(txt(m.root), /Canceled/);
+  assert.doesNotMatch(txt(m.root), /late failure|Cancellation not confirmed/);
 });
 
 test("N-5: laju macet hilang lewat timer tanpa snapshot kedua", async () => {
@@ -2035,6 +2155,96 @@ test("the automatic clipboard notice follows effective outgoing text access", as
   m.panel.unmount();
 });
 
+test("clipboard controls track local desktop access without blocking ordinary file transfers", async t => {
+  const m = await open(s => {
+    s.clipboard.status = "idle";
+    s.backends = { session: "wayland", caps: ["clip_text", "clip_mesh", "file_send"] };
+    s.peers[0].caps.push("clip_mesh");
+  });
+  t.after(() => m.panel.unmount());
+  const send = () => fkEl(m, `c|send|${PC}`);
+  const old = send();
+  const status = m.root.querySelector("[data-clip-status]");
+  const automatic = m.root.querySelector('[class="clip-auto"]');
+  const message = m.root.querySelector("[data-clip-msg]");
+  const sent = () => m.ipc.calls().filter(c => c.cmd === "clipboard_send");
+  assert.equal(old.getAttribute("aria-disabled"), null);
+  m.s.backends.caps = ["clip_mesh", "file_send"];
+  m.panel.update(m.s);
+  assert.match(status.textContent, /unavailable on this computer.*Wayland/);
+  assert.ok(automatic.hidden);
+  assert.equal(send().getAttribute("aria-disabled"), "true");
+  assert.ok(!fkEl(m, `z:${PC}|pick`).hasAttribute("disabled"));
+  old.click();
+  send().click();
+  assert.equal(sent().length, 0);
+  assert.match(message.textContent, /unavailable on this computer/);
+  m.s.backends.caps.push("clip_text");
+  m.panel.update(m.s);
+  assert.equal(message.textContent, "");
+  assert.match(status.textContent, /Allowed to receive text/);
+  assert.ok(!automatic.hidden);
+  send().click();
+  assert.equal(sent().length, 1);
+});
+
+test("manual clipboard sends require a shared format and a compatible role for older peers", async t => {
+  const m = await open(s => {
+    s.me.controller = false;
+    s.backends = { session: "windows", caps: ["clip_text", "clip_mesh"] };
+    s.peers[0].caps = ["clip_files", "clip_mesh"];
+  });
+  t.after(() => m.panel.unmount());
+  const send = () => fkEl(m, `c|send|${PC}`);
+  const sent = () => m.ipc.calls().filter(c => c.cmd === "clipboard_send");
+  assert.equal(send().getAttribute("aria-disabled"), "true");
+  send().click();
+  m.s.peers[0].caps = ["clip_text"];
+  m.panel.update(m.s);
+  assert.match(send().getAttribute("aria-label"), /controller/);
+  send().click();
+  assert.equal(sent().length, 0);
+  m.s.me.controller = true;
+  m.panel.update(m.s);
+  assert.equal(send().getAttribute("aria-disabled"), null);
+  m.s.me.controller = false;
+  m.s.peers[0].caps.push("clip_mesh");
+  m.s.backends.caps = ["clip_text"];
+  m.panel.update(m.s);
+  assert.equal(send().getAttribute("aria-disabled"), "true");
+  m.s.backends.caps.push("clip_mesh");
+  m.panel.update(m.s);
+  send().click();
+  assert.equal(sent().length, 1);
+});
+
+test("clipboard file permissions are directional and cannot block negotiated text", async t => {
+  const m = await open(s => {
+    s.backends = { session: "windows", caps: ["clip_mesh", "clip_text", "clip_files"] };
+    s.peers[0].caps = ["clip_mesh", "clip_text", "clip_files"];
+  });
+  t.after(() => m.panel.unmount());
+  const [peer] = m.s.peers;
+  const send = () => fkEl(m, `c|send|${PC}`);
+  const row = () => txt(m.root.querySelector(`[data-clip-peer="${PC}"]`));
+  for (const [perms, key, direction] of [
+    [peer.my_perms, "files_send", "Send"],
+    [peer.their_perms, "files_receive", "Send"],
+    [peer.my_perms, "files_receive", "Receive"],
+    [peer.their_perms, "files_send", "Receive"],
+  ]) {
+    perms[key] = false;
+    m.s.backends.caps = ["clip_mesh", "clip_text", "clip_files"];
+    m.panel.update(m.s);
+    assert.match(row(), new RegExp(direction + " · Text only"));
+    assert.equal(send().getAttribute("aria-disabled"), null);
+    m.s.backends.caps = ["clip_mesh", "clip_files"];
+    m.panel.update(m.s);
+    assert.equal(send().getAttribute("aria-disabled"), direction === "Send" ? "true" : null);
+    perms[key] = true;
+  }
+});
+
 test("late picker and clipboard replies cannot affect an unmounted Sharing panel", async () => {
   let finishPick, failPause;
   let refreshes = 0;
@@ -2054,6 +2264,41 @@ test("late picker and clipboard replies cannot affect an unmounted Sharing panel
   assert.deepEqual(m.notes, []);
   assert.equal(m.root.children.length, 0);
   assert.equal(m.drops.length, 0);
+});
+
+test("a stalled clipboard command permits a manual retry and ignores its late reply", async t => {
+  const pending = [];
+  const wait = () => new Promise((resolve, reject) => pending.push({ resolve, reject }));
+  const m = await open(s => { s.clipboard.status = "idle"; }, { clipboard_pause: wait, clipboard_send: wait });
+  t.after(() => m.panel.unmount());
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const info = () => txt(m.root.querySelector("[data-clip-msg]"));
+  const send = () => fkEl(m, `c|send|${PC}`);
+  const pause = () => fkEl(m, "c|pause");
+  send().click();
+  t.mock.timers.tick(8000);
+  assert.match(info(), /not confirmed.*Check the destination/);
+  assert.equal(pending.length, 1);
+  send().click();
+  pending[0].reject(Error("old send"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(send().getAttribute("aria-disabled"), "true");
+  assert.doesNotMatch(info(), /old send/);
+  pending[1].resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  pause().click();
+  t.mock.timers.tick(5000);
+  assert.match(info(), /Check sharing before copying sensitive text/);
+  assert.equal(pending.length, 3);
+  pause().click();
+  pending[2].reject(Error("old pause"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(info(), /Waiting for clipboard status/);
+  m.panel.update({ ...m.s, clipboard: { ...m.s.clipboard, paused: true } });
+  pending[3].resolve();
+  t.mock.timers.tick(8000);
+  assert.match(pause().textContent, /Resume sharing/);
+  assert.equal(info(), "");
 });
 
 test("Home and Sharing share one pause action and wait for an actual clipboard state", async () => {

@@ -20,6 +20,10 @@ WS-04 in wave 0b validated contracts K-1 through K-6 with a thin implementation 
 - [rustls API for D-07](rustls-d07.md) records the rustls 0.23.46 API evidence for D-07 and D-08 (A-5).
 - [Self-test report format](laporan-uji-diri.md) records the K-LAPORAN format from WS-03.
 
+## Manual file selection
+
+In Sharing, **Choose files…** calls `pick_send_files` with no arguments. **Choose folder…** passes `{ "folder": true }` to open the native single-folder picker. Both return an array of absolute paths. Cancel returns an empty array and keeps the current draft. The picker validates the whole selection before granting access to the exact paths for ten minutes. Only a separate `files_send` confirmation starts a transfer. A successful offer consumes the selection. If the engine rejects the command, the user can retry. Folder contents use the same manifest checks as dropped folders.
+
 ## Runnable evidence
 
 The tests cover link multiplexing in `link::tests`, slow-link leases in `tests/lease_slow_link.rs`, and data channel binding in `transport::tests`.

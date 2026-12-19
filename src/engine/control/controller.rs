@@ -132,22 +132,6 @@ impl PeerCtl {
     }
 }
 
-/// Masukan router yang berarti "pengguna/OS membatalkan", bukan tenggat.
-fn is_cancel(input: &RouterIn) -> bool {
-    matches!(
-        input,
-        RouterIn::Captured(
-            Captured::Chord(_)
-                | Captured::ForceLocal(_)
-                | Captured::Stopped(_)
-                | Captured::Pointer { .. }
-        ) | RouterIn::Focus(FocusTarget::Local)
-            | RouterIn::BroadcastStop
-            | RouterIn::PeerOffline { .. }
-            | RouterIn::LayoutApplied { .. }
-    )
-}
-
 #[derive(Clone, Copy)]
 enum RestoreCapture {
     Release {
@@ -213,10 +197,6 @@ pub(super) struct Ctl {
     last_broadcast: u64,
     pub(super) broadcast_attempt: Option<u64>,
     pending_focus: Option<(DeviceId, u64)>,
-    /// Lease `Focus` yang sudah `Granted` tetapi router belum `Remote`
-    /// (menunggu tuts dilepas): bila router membatalkannya karena tenggat,
-    /// aktor/UI diberi `Unavailable` (K30-42).
-    granted_wait: Option<(DeviceId, u64)>,
     #[cfg(feature = "dev-hooks")]
     routing_capture: u64,
     inputs: u64,
@@ -266,7 +246,6 @@ impl Ctl {
             last_broadcast: 0,
             broadcast_attempt: None,
             pending_focus: None,
-            granted_wait: None,
             #[cfg(feature = "dev-hooks")]
             routing_capture: 0,
             inputs: 0,
@@ -350,7 +329,7 @@ impl Ctl {
         }
         if self.router.next_deadline().is_some_and(|d| now >= d) {
             let outs = self.router.tick(now, probe(&self.capture));
-            self.apply(outs, false, &mut q, now);
+            self.apply(outs, &mut q, now);
             acted = true;
         }
         if self.belief.next_deadline().is_some_and(|d| now >= d) {
@@ -375,7 +354,6 @@ impl Ctl {
                     && !self.starting
                     && self.recovery.is_none()
                     && self.router.capture_mode() == CaptureMode::Observe
-                    && self.granted_wait.is_none()
                     && self.members.is_empty()
                     // The last belief survives disabling sharing or losing a
                     // peer. Neither can produce a new follow request.
@@ -1065,15 +1043,6 @@ impl Ctl {
     fn settle(&mut self, q: &mut VecDeque<RouterIn>, now: Instant) {
         loop {
             while let Some(input) = q.pop_front() {
-                let cancel = is_cancel(&input);
-                let granted = match &input {
-                    RouterIn::Lease {
-                        peer,
-                        req,
-                        event: RLease::Granted,
-                    } => Some((*peer, *req)),
-                    _ => None,
-                };
                 #[cfg(feature = "dev-hooks")]
                 {
                     self.routing_capture =
@@ -1114,10 +1083,7 @@ impl Ctl {
                         }
                     }
                 }
-                self.apply(outs, cancel, q, now);
-                if let Some((peer, req)) = granted {
-                    self.note_granted(peer, req);
-                }
+                self.apply(outs, q, now);
             }
             self.drain_members(now, q);
             // C2/C3 (W1): klaim baru setelah router benar-benar `Local`.
@@ -1147,25 +1113,7 @@ impl Ctl {
         self.refresh_controlling();
     }
 
-    fn note_granted(&mut self, peer: DeviceId, req: u64) {
-        let focus_lease = self
-            .peers
-            .get(&peer)
-            .and_then(|p| p.cur)
-            .is_some_and(|(r, purpose)| r == req && purpose == LeasePurpose::Focus);
-        let remote = matches!(self.router.focus(), FocusView::Peer(p) if p == peer);
-        if focus_lease && !remote {
-            self.granted_wait = Some((peer, req));
-        }
-    }
-
-    fn apply(
-        &mut self,
-        outs: Vec<RouterOut>,
-        cancel: bool,
-        q: &mut VecDeque<RouterIn>,
-        now: Instant,
-    ) {
+    fn apply(&mut self, outs: Vec<RouterOut>, q: &mut VecDeque<RouterIn>, now: Instant) {
         let mut capture_failure = None;
         for out in outs {
             // Pertahankan efek cleanup dari batch yang sama, termasuk EndLease.
@@ -1178,20 +1126,7 @@ impl Ctl {
                 }
                 RouterOut::Send { peer, input } => self.send_input(peer, input, false, now, q),
                 RouterOut::SendEntry { peer, input } => self.send_input(peer, input, true, now, q),
-                RouterOut::EndLease { peer, req } => {
-                    if self.granted_wait == Some((peer, req)) {
-                        self.granted_wait = None;
-                        if !cancel {
-                            // Perpindahan gagal karena tenggat setelah `Granted`
-                            // tertunda (tuts masih tertahan): beri tahu UI (K30-42).
-                            self.ev.ctl(CtlEvent::Unavailable {
-                                action: UnavailableAction::Focus(FocusTarget::Peer(peer)),
-                                reason: UnavailableReason::Held,
-                            });
-                        }
-                    }
-                    self.end_lease(peer, req, now);
-                }
+                RouterOut::EndLease { peer, req } => self.end_lease(peer, req, now),
                 RouterOut::SetCapture(mode) => {
                     if mode == CaptureMode::Observe {
                         lat(&self.latency, None, LatencyEvent::CaptureMode, 0);
@@ -1244,9 +1179,6 @@ impl Ctl {
                             self.belief.on_became_local(now);
                         }
                         FocusView::Peer(p) => {
-                            if self.granted_wait.is_some_and(|(gp, _)| gp == *p) {
-                                self.granted_wait = None;
-                            }
                             if self.is_shared(*p) {
                                 let focus = self
                                     .peers

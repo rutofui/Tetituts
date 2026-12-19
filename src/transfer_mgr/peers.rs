@@ -18,6 +18,16 @@ impl TransferMgr {
         let was = self.peers.insert(peer, env.clone());
         let was_connected = was.is_some_and(|e| e.connected);
         self.enforce_perms(now, Some(peer), &mut out);
+        // A connection change can arrive before the scheduled timeout. Do not
+        // replace an expired deadline with a new suspension or answer timeout.
+        if was_connected != env.connected
+            && self
+                .xfers
+                .values()
+                .any(|x| x.involves(peer) && x.deadline.is_some_and(|deadline| now >= deadline))
+        {
+            out.extend(self.tick(now));
+        }
         for x in self.xfers.values().filter(|x| !x.is_terminal()) {
             let egress = match x.role {
                 Role::Out => Some(x.peer),
@@ -112,15 +122,12 @@ impl TransferMgr {
             .collect();
         list.sort_unstable_by_key(|t| t.0);
         for (_, offer, role, phase) in list {
-            let relayed = role == Role::Relay
-                || (role == Role::Out
-                    && self
-                        .xfers
-                        .get(&offer)
-                        .is_some_and(|x| x.destination != peer));
+            let relayed = self.xfers[&offer].relayed();
             match (role, phase) {
-                // The sender reviewed a particular relay session. Never resume its
-                // offer (including queued or hashing work) on a replacement link.
+                // Once verified, local publication no longer depends on the link.
+                (Role::In, Phase::Verified | Phase::Publishing | Phase::Conflict) => {}
+                // A relayed offer belongs to one session, including queued and
+                // hashing work at the sender and unfinished staging at the receiver.
                 _ if relayed => self.end(
                     now,
                     offer,

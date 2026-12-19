@@ -1,6 +1,6 @@
 //! Apply worker results after checking the session and transfer attempt.
 
-use super::{Bridge, Kind, XferPart};
+use super::{Bridge, Kind, XferPart, VERIFIED_TIMEOUT};
 use crate::engine::api::{EngineEvent, HookCtx};
 use crate::proto::{DeviceId, OfferId, Purpose};
 use crate::transfer_manifest::{is_source_changed, SourceSet, ValidatedManifest};
@@ -345,6 +345,7 @@ impl XferPart {
                 match (res, live) {
                     (Ok(()), true) => {
                         self.mark_finished(offer);
+                        self.mgr.data_sent(offer, attempt, now + VERIFIED_TIMEOUT);
                         self.ev("sent_ok");
                     }
                     (Ok(()), false) => self.ev("sent_ok_stale"),
@@ -439,6 +440,7 @@ impl XferPart {
                 match (res, live) {
                     (Ok(_), true) => {
                         self.mark_finished(offer);
+                        self.mgr.data_sent(offer, attempt, now + VERIFIED_TIMEOUT);
                         self.ev("relayed_ok");
                     }
                     (Ok(_), false) => self.ev("relayed_ok"),

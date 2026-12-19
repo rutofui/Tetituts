@@ -238,7 +238,7 @@ impl Sharing {
                     name: String::new(),
                     peer_is_controller: Self::controller_of(cx, p, None),
                     generation: gen,
-                    mesh: cx.negotiated_caps(p).contains(Caps::CLIP_MESH),
+                    caps: cx.negotiated_caps(p),
                 };
                 reqs.extend(self.clip.session_up_k2(cx, p, clip_session.clone()));
                 Sess {
@@ -265,14 +265,14 @@ impl Sharing {
         };
         s.reported_controller = Some(controller);
         let ctrl = Self::controller_of(cx, peer, s.reported_controller);
-        let mesh = cx.negotiated_caps(peer).contains(Caps::CLIP_MESH);
+        let caps = cx.negotiated_caps(peer);
         if s.clip_session.name == name
             && s.clip_session.peer_is_controller == ctrl
-            && s.clip_session.mesh == mesh
+            && s.clip_session.caps == caps
         {
             return;
         }
-        s.clip_session.mesh = mesh;
+        s.clip_session.caps = caps;
         s.clip_session.name = name.to_owned();
         s.clip_session.peer_is_controller = ctrl;
         let clip_session = s.clip_session.clone();
@@ -1095,6 +1095,33 @@ mod tests {
     }
 
     #[test]
+    fn clipboard_regression_only_offers_negotiated_formats_after_reconnect() {
+        let dir = TempDir::new("clip-caps");
+        let mut s = sharing(dir.path());
+        let mut h = MockHost::new();
+        h.add_peer(P, 1, false);
+        h.peers.get_mut(&P).unwrap().caps = Caps::CLIP_MESH | Caps::CLIP_FILES;
+        let now = h.now;
+        s.tick(&mut HookCtx::new(&mut h), now);
+        h.clip.handle().external_set_text("text");
+        let send = EngineCommand::ClipboardSend { peer: P };
+        s.on_command(&mut HookCtx::new(&mut h), &send);
+        assert!(h.sent.is_empty());
+        assert_eq!(h.clip.handle().read_count(), 0);
+        assert_eq!(
+            s.clip.view().status,
+            crate::engine::api::ClipboardStatus::Failed
+        );
+        h.reconnect(P, 2);
+        h.peers.get_mut(&P).unwrap().caps = Caps::CLIP_MESH | Caps::CLIP_TEXT;
+        s.on_command(&mut HookCtx::new(&mut h), &send);
+        assert!(matches!(
+            h.sent.as_slice(),
+            [(P, Message::ClipOffer { explicit: true, .. })]
+        ));
+    }
+
+    #[test]
     fn ws4_k2_clipboard_slot_blocks_drop_until_release() {
         use crate::proto::{EntryKindWire, EntryWire, Origin};
 
@@ -1206,7 +1233,7 @@ mod tests {
         h.controller = true;
         h.inline = false;
         h.add_peer(P, 7, false);
-        h.peers.get_mut(&P).unwrap().caps = Caps::CLIP_PREPARE_PROGRESS;
+        h.peers.get_mut(&P).unwrap().caps |= Caps::CLIP_PREPARE_PROGRESS;
         let mut s = sharing(dir.path());
         s.reconcile(&mut HookCtx::new(&mut h));
         h.clip.handle().external_set_files(vec![file]);
@@ -1368,10 +1395,10 @@ mod tests {
                 h.add_peer(P, 1, false);
                 h.add_peer(target, 4, false);
                 if source_new {
-                    h.peers.get_mut(&P).unwrap().caps = Caps::CLIP_PREPARE_PROGRESS;
+                    h.peers.get_mut(&P).unwrap().caps |= Caps::CLIP_PREPARE_PROGRESS;
                 }
                 if target_new {
-                    h.peers.get_mut(&target).unwrap().caps = Caps::CLIP_PREPARE_PROGRESS;
+                    h.peers.get_mut(&target).unwrap().caps |= Caps::CLIP_PREPARE_PROGRESS;
                 }
                 let mut s = sharing(dir.path());
                 s.reconcile(&mut HookCtx::new(&mut h));

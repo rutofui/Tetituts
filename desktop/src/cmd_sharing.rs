@@ -39,33 +39,52 @@ pub(crate) fn require_sharing(rt: &Rt) -> Result<(), EngineError> {
     Err(EngineError::new(codes::NOT_AVAILABLE, NOT_INSTALLED))
 }
 
-/// Membuka pemilih berkas saja. Pengiriman menunggu konfirmasi terpisah di UI.
+/// Select files (default) or one folder. Sending still requires a separate review.
 #[tauri::command(async)]
 pub fn pick_send_files<R: tauri::Runtime>(
     window: tauri::WebviewWindow<R>,
     rt: tauri::State<'_, Rt>,
+    folder: Option<bool>,
 ) -> Result<Vec<String>, EngineError> {
     use tauri_plugin_dialog::DialogExt;
-    let files: Vec<String> = window
-        .dialog()
-        .file()
-        .set_parent(&window)
-        .blocking_pick_files()
-        .unwrap_or_default()
+    require_sharing(&rt)?;
+    let picker = window.dialog().file().set_parent(&window);
+    let selected = if folder == Some(true) {
+        picker.blocking_pick_folder().into_iter().collect()
+    } else {
+        picker.blocking_pick_files().unwrap_or_default()
+    };
+    register_selection(&rt, selected)
+}
+
+fn register_selection(
+    rt: &Rt,
+    selected: Vec<tauri_plugin_dialog::FilePath>,
+) -> Result<Vec<String>, EngineError> {
+    if selected.len() > MAX_PATHS {
+        return Err(invalid(format!("Select at most {MAX_PATHS} paths.")));
+    }
+    let paths: Vec<PathBuf> = selected
         .into_iter()
         .map(|file| {
-            let path = file
-                .into_path()
-                .map_err(|e| invalid(format!("Invalid file path: {e}")))?;
-            path.into_os_string()
-                .into_string()
-                .map_err(|_| invalid("The file name must be valid UTF-8."))
+            file.into_path()
+                .map_err(|e| invalid(format!("Invalid file path: {e}")))
         })
         .collect::<Result<_, _>>()?;
-    rt.selections
-        .lock()
-        .unwrap()
-        .add_files(&files.iter().map(PathBuf::from).collect::<Vec<_>>());
+    let mut files = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let text = path
+            .to_str()
+            .ok_or_else(|| invalid("The selected path must be valid UTF-8."))?;
+        check_abs_path("Selected path", text)?;
+        if !crate::app_rt::Selections::local(path) || path.file_name().is_none() {
+            return Err(invalid(
+                "Choose a local file or folder below the drive root.",
+            ));
+        }
+        files.push(text.to_owned());
+    }
+    rt.selections.lock().unwrap().add_files(&paths);
     Ok(files)
 }
 
@@ -448,6 +467,46 @@ mod tests {
             );
         }
         assert!(h.sent().is_empty(), "engine tidak boleh dipanggil");
+    }
+
+    #[test]
+    fn picked_folder_requires_review_and_grants_only_the_selected_path_once() {
+        let h = Harness::with_reply(|_| Ok(Reply::Offer { offer: [1; 16] }));
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().to_owned();
+        let child = path.join("child.txt");
+        std::fs::write(&child, "test").unwrap();
+        let selected = register_selection(&h.rt(), vec![path.clone().into()]).unwrap();
+        assert_eq!(selected, [path.to_str().unwrap()]);
+        assert!(register_selection(&h.rt(), vec![]).unwrap().is_empty());
+        assert!(files_send(h.rt(), P, vec![child.to_str().unwrap().into()], None, None).is_err());
+        assert!(h.sent().is_empty());
+        files_send(h.rt(), P, selected.clone(), Some(false), None).unwrap();
+        assert!(files_send(h.rt(), P, selected, Some(false), None).is_err());
+        assert_eq!(
+            h.sent(),
+            [EngineCommand::SendFilesOnRoute {
+                peer: [0x11; 32],
+                paths: vec![path],
+                relayed: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn invalid_selection_does_not_grant_the_rest_of_the_batch() {
+        let h = Harness::new();
+        let path = PathBuf::from(abs("/tmp/example"));
+        for invalid_path in [PathBuf::from("relative"), PathBuf::from(abs("/"))] {
+            let selected = vec![path.clone().into(), invalid_path.into()];
+            assert!(register_selection(&h.rt(), selected).is_err());
+            assert!(!h
+                .rt()
+                .selections
+                .lock()
+                .unwrap()
+                .take_files(std::slice::from_ref(&path)));
+        }
     }
 
     #[test]

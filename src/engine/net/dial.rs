@@ -1,11 +1,9 @@
 //! Sambungan keluar TCP dan BLE untuk kendali, pairing, dan data.
 
 use super::*;
+use crate::netdiag::tcp_candidates;
 use crate::transport::Stream;
 use std::net::ToSocketAddrs;
-
-/// Jumlah alamat hasil resolusi yang dicoba per target.
-const MAX_ADDRS_PER_TARGET: usize = 4;
 
 /// Galat jabat tangan kendali/data (`connect_trusted`): alert `unknown_ca` di sini
 /// belum datang dari server terverifikasi (penyerang di rute dapat mengirimnya
@@ -41,11 +39,7 @@ fn resolve(target: &RouteTarget, timeout: Duration) -> io::Result<Vec<SocketAddr
             let (tx, rx) = mpsc::sync_channel(1);
             spawn_named("tetituts-resolve", move || {
                 let _permit = permit;
-                let _ = tx.send(
-                    query
-                        .to_socket_addrs()
-                        .map(|it| it.take(MAX_ADDRS_PER_TARGET).collect::<Vec<_>>()),
-                );
+                let _ = tx.send(query.to_socket_addrs().map(tcp_candidates));
             })?;
             let addrs = rx
                 .recv_timeout(timeout)
@@ -65,10 +59,22 @@ fn resolve(target: &RouteTarget, timeout: Duration) -> io::Result<Vec<SocketAddr
 /// Resolusi + `connect_timeout`; soket diberi `TCP_NODELAY` (latensi input).
 /// ponytail: `TCP_NOTSENT_LOWAT` tidak dipasang (keputusan D2/K30-29); angka akhir GF-PERF.
 fn tcp_connect(target: &RouteTarget, timeout: Duration) -> io::Result<(TcpStream, SocketAddr)> {
-    let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
     let deadline = Instant::now() + timeout;
-    for addr in resolve(target, timeout)? {
-        let timeout = deadline.saturating_duration_since(Instant::now());
+    let addrs = resolve(target, timeout)?;
+    connect_resolved(&addrs, deadline, TcpStream::connect_timeout)
+}
+
+fn connect_resolved(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    mut connect: impl FnMut(&SocketAddr, Duration) -> io::Result<TcpStream>,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let mut last = io::Error::from(io::ErrorKind::AddrNotAvailable);
+    for (index, &addr) in addrs.iter().enumerate() {
+        // A silent first address must not consume the entire target timeout.
+        // A fast refusal leaves the unused time for the remaining addresses.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout = remaining / (addrs.len() - index) as u32;
         if timeout.is_zero() {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -76,7 +82,7 @@ fn tcp_connect(target: &RouteTarget, timeout: Duration) -> io::Result<(TcpStream
         // pendengar lokal (verifikasi sertifikat tetap berjalan seperti biasa).
         #[cfg(test)]
         let addr = test_remap::get(addr);
-        match TcpStream::connect_timeout(&addr, timeout) {
+        match connect(&addr, timeout) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 return Ok((stream, addr));
@@ -307,6 +313,38 @@ impl Net {
             conn.set_io_timeout(io_timeout)?;
             Ok(conn)
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_first_address_leaves_time_for_loopback_fallback() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let reachable = listener.local_addr().unwrap();
+        let silent = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], reachable.port()));
+        let budget = Duration::from_secs(2);
+        let mut tried = Vec::new();
+        let (stream, connected) = connect_resolved(
+            &[silent, reachable],
+            Instant::now() + budget,
+            |addr, timeout| {
+                tried.push(*addr);
+                if *addr == silent {
+                    assert!(timeout <= budget / 2);
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                TcpStream::connect_timeout(addr, timeout)
+            },
+        )
+        .unwrap();
+        assert_eq!(tried, [silent, reachable]);
+        assert_eq!(connected, reachable);
+        assert!(stream.nodelay().unwrap());
+        let result = connect_resolved(&[reachable], Instant::now(), |_, _| panic!("expired"));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }
 

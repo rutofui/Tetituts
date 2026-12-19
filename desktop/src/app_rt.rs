@@ -75,7 +75,7 @@ pub struct Selections {
 
 impl Selections {
     const TTL: std::time::Duration = std::time::Duration::from_secs(600);
-    fn local(path: &std::path::Path) -> bool {
+    pub(crate) fn local(path: &std::path::Path) -> bool {
         #[cfg(windows)]
         if !matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
         {

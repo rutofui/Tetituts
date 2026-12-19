@@ -274,6 +274,76 @@ fn duplicate_grants_do_not_capture_while_a_key_is_held() {
 }
 
 #[test]
+fn a_probe_that_clears_at_or_after_the_deadline_cannot_start_or_finish_focus() {
+    for delay in [GRANT, GRANT + HELD_POLL] {
+        for follow in [false, true] {
+            for granted in [false, true] {
+                let mut rig = shared_rig();
+                let start = if follow {
+                    RouterIn::Follow { peer: B }
+                } else {
+                    RouterIn::Focus(FocusTarget::Peer(B))
+                };
+                rig.held.set_held(!granted);
+                let sent = requests(&rig.send(start));
+                let expected = if granted {
+                    let req = sent[0].1;
+                    rig.held.set_held(true);
+                    assert!(rig.lease(B, req, LeaseEvent::Granted).is_empty());
+                    vec![(B, req)]
+                } else {
+                    assert!(sent.is_empty());
+                    vec![]
+                };
+                // No input event reached the router before the timer fired.
+                rig.held.set_held(false);
+                let out = rig.r.tick(rig.now + delay, &rig.held);
+                assert_eq!(ends(&out), expected);
+                assert!(requests(&out).is_empty() && sends(&out).is_empty());
+                assert!(captures(&out).is_empty() && rig.r.is_local());
+                assert_eq!(out.len(), expected.len() + usize::from(!follow));
+                if !follow {
+                    assert!(matches!(
+                        out.last(),
+                        Some(RouterOut::Unavailable {
+                            action: UnavailableAction::Focus(FocusTarget::Peer(B)),
+                            reason: UnavailableReason::Held,
+                        })
+                    ));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn broadcast_removes_expired_grants_before_admitting_members_on_a_timer() {
+    let mut rig = Rig::observe();
+    let mut slower = params(2);
+    slower.grant_timeout = GRANT * 2;
+    rig.send(RouterIn::PeerOnline {
+        peer: C,
+        params: slower,
+    });
+    let req = requests(&rig.send(RouterIn::BroadcastStart {
+        members: vec![(B, 0), (C, 0)],
+        mode: Mode::Both,
+    }));
+    rig.held.set_held(true);
+    for &(peer, id, _) in &req {
+        assert!(rig.lease(peer, id, LeaseEvent::Granted).is_empty());
+    }
+    rig.held.set_held(false);
+    let out = rig.r.tick(rig.now + GRANT, &rig.held);
+    assert_eq!(ends(&out), [(B, req[0].1)]);
+    assert_eq!(
+        focus_changes(&out),
+        [FocusView::Broadcast { members: vec![C] }]
+    );
+    assert_eq!(captures(&out), [CaptureMode::Suppress]);
+}
+
+#[test]
 fn broadcast_keeps_remaining_members_when_the_previous_peer_disconnects() {
     let mut rig = Rig::observe();
     let old = rig.enter_b(200);
@@ -548,6 +618,33 @@ fn stale_captured_input_before_entered_at_is_dropped() {
 }
 
 #[test]
+fn a_layout_change_during_manual_focus_uses_the_current_destination_bounds() {
+    let mut rig = Rig::observe();
+    let req = requests(&rig.send(RouterIn::Focus(FocusTarget::Peer(B))))[0].1;
+    // The old entry point (960, 540) no longer fits the smaller screen.
+    rig.send(RouterIn::LayoutApplied {
+        geometry: Geometry::new(vec![
+            mon(A, "a0", 0, 0, 1920, 1080),
+            mon(B, "b0", 1920, 0, 800, 600),
+        ])
+        .unwrap(),
+        local_monitors: vec![info("a0", 100, 50, 1920, 1080, true)],
+        peer_monitors: BTreeMap::from([(B, vec![info("b0", 0, 0, 800, 600, true)])]),
+    });
+    let position = |x| Input::MoveTo {
+        monitor: 0,
+        x: normalize(x, 800),
+        y: normalize(540, 600),
+    };
+    let entry = rig.lease(B, req, LeaseEvent::Granted);
+    assert_eq!(sends(&entry), [(B, position(799))]);
+    assert_eq!(
+        sends(&rig.input(Input::Motion { dx: -1, dy: 0 })),
+        [(B, position(798))]
+    );
+}
+
+#[test]
 fn on_layout_clamp_emits_moveto_for_pointer_absolute() {
     let mut rig = Rig::observe();
     rig.enter_b(950);
@@ -691,7 +788,10 @@ fn follow_failures_return_local_silently() {
     let mut rig = shared_rig();
     let req = requests(&rig.send(RouterIn::Follow { peer: B }))[0].1;
     rig.now += GRANT;
-    assert!(rig.r.tick(rig.now, &rig.held).is_empty());
+    let out = rig.r.tick(rig.now, &rig.held);
+    assert!(
+        matches!(out.as_slice(), [RouterOut::EndLease { peer: B, req: ended }] if *ended == req)
+    );
     assert!(rig.r.is_local());
     let late = rig.lease(B, req, LeaseEvent::Granted);
     assert_eq!(ends(&late), [(B, req)]);

@@ -37,7 +37,7 @@
 }
 .transfer-grid .file-drop > div { flex: 1 1 10rem; }
 .transfer-grid .file-drop span { display: block; color: var(--muted); font-size: var(--caption); }
-.transfer-grid [data-action="pick-files"] { background: var(--field); border-color: var(--field-line); }
+.transfer-grid .file-drop button { background: var(--field); border-color: var(--field-line); }
 .transfer-grid #tr-recipient { margin: 1rem 0 .25rem; font-size: var(--caption); color: var(--muted); }
 .transfer-grid .recipient-empty {
   display: flex;
@@ -103,6 +103,7 @@
   outline-offset: 3px;
 }
 [data-send-review] h4 { margin: 0 0 .35rem; }
+[data-send-review] #tr-folder-note { margin: .35rem 0 .65rem; font-size: var(--caption); }
 [data-panel="transfer"] .send-files {
   margin-bottom: .45rem;
   padding: 4px;
@@ -251,7 +252,7 @@ body:not(:has(.shell-session:not([hidden]))) .transfer-grid [data-transfers="pen
 }
 @media (max-width: 460px) {
   .transfer-grid .file-drop, .transfer-grid .clip-summary { padding: .7rem; }
-  .transfer-grid [data-action="pick-files"] { width: 100%; }
+  .transfer-grid .file-drop button { width: 100%; }
   .transfer-grid li[data-state="running"] .transfer-metrics { min-height: 2lh; align-content: start; }
 }
 @media (forced-colors: active) {

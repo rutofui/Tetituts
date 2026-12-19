@@ -164,12 +164,27 @@ impl Router {
             ..
         } = pending;
         let park_at = edge.and(self.home);
-        let surfaces = self.peer_surfaces(to);
-        // `follow` tidak menempatkan kursor, jadi tidak butuh monitor tujuan.
-        if !follow && surfaces.is_empty() {
-            out.push(RouterOut::EndLease { peer: to, req });
-            return self.fail_switch(out);
-        }
+        // A display can move or shrink while the grant is in flight. Use
+        // the same bounds for the initial placement and subsequent motion.
+        // Following a shared pointer never places it or requires a monitor.
+        let (cursor, entry) = if follow {
+            (cursor, None)
+        } else {
+            let surfaces = self.peer_surfaces(to);
+            let Some((cursor, surface)) = nearest_surface(&surfaces, cursor) else {
+                out.push(RouterOut::EndLease { peer: to, req });
+                return self.fail_switch(out);
+            };
+            let (x, y) = norm_in(&surface.rect, cursor);
+            (
+                cursor,
+                Some(Input::MoveTo {
+                    monitor: surface.index,
+                    x,
+                    y,
+                }),
+            )
+        };
         if self.capture == CaptureMode::Observe {
             out.push(RouterOut::SetCapture(CaptureMode::Suppress));
             self.capture = CaptureMode::Suppress;
@@ -179,18 +194,10 @@ impl Router {
         }
         self.set_focus(FocusView::Peer(to), out);
         self.motion_acc = (0, 0);
-        if !follow && self.peers.get(&to).is_none_or(|p| p.pointer_absolute) {
-            if let Some(s) = surfaces.iter().find(|s| contains(&s.rect, cursor)) {
-                let (x, y) = norm_in(&s.rect, cursor);
-                out.push(RouterOut::SendEntry {
-                    peer: to,
-                    input: Input::MoveTo {
-                        monitor: s.index,
-                        x,
-                        y,
-                    },
-                });
-            }
+        if let Some(input) =
+            entry.filter(|_| self.peers.get(&to).is_none_or(|p| p.pointer_absolute))
+        {
+            out.push(RouterOut::SendEntry { peer: to, input });
         }
         State::Remote(Remote {
             peer: to,
@@ -224,27 +231,29 @@ impl Router {
     ) -> State {
         let Switching { phase, deadline } = sw;
         match phase {
+            // A timer may wake after the OS has stopped reporting a held key.
+            // A clean probe cannot extend an expired handoff.
+            Phase::Free(action) if now >= deadline => {
+                let unavailable = match action {
+                    // `Follow` gagal diam-diam: pengendali mencoba lagi.
+                    Action::Focus { follow: true, .. } => None,
+                    Action::Focus { to, .. } => {
+                        Some(UnavailableAction::Focus(FocusTarget::Peer(to)))
+                    }
+                    Action::Broadcast { .. } => Some(UnavailableAction::Broadcast),
+                };
+                if let Some(action) = unavailable {
+                    out.push(RouterOut::Unavailable {
+                        action,
+                        reason: UnavailableReason::Held,
+                    });
+                }
+                self.fail_switch(out)
+            }
             Phase::Free(action) => {
                 // Sudah `Suppress` (A -> B): tuts milik sesi lama sudah dilepas,
                 // tidak ada yang perlu ditunggu.
                 if self.capture == CaptureMode::Observe && self.blocked_visible(held) {
-                    if now >= deadline {
-                        let unavailable = match &action {
-                            // `Follow` gagal diam-diam: pengendali mencoba lagi.
-                            Action::Focus { follow: true, .. } => None,
-                            Action::Focus { to, .. } => {
-                                Some(UnavailableAction::Focus(FocusTarget::Peer(*to)))
-                            }
-                            Action::Broadcast { .. } => Some(UnavailableAction::Broadcast),
-                        };
-                        if let Some(action) = unavailable {
-                            out.push(RouterOut::Unavailable {
-                                action,
-                                reason: UnavailableReason::Held,
-                            });
-                        }
-                        return self.fail_switch(out);
-                    }
                     return State::Switching(Switching {
                         phase: Phase::Free(action),
                         deadline,
@@ -262,19 +271,23 @@ impl Router {
             Phase::Ending { action, .. } if now >= deadline => {
                 self.advance_after_end(action, now, held, out)
             }
-            Phase::Granting(pending) if pending.granted && !self.blocked_visible(held) => {
-                self.enter_remote(pending, now, out)
-            }
             Phase::Granting(pending) if now >= deadline => {
-                // A late grant is handled by stray(). A deferred grant already
-                // holds the lease and must be ended before returning locally.
-                if pending.granted {
-                    out.push(RouterOut::EndLease {
-                        peer: pending.to,
-                        req: pending.req,
+                // A retry may still be queued behind a previous request when
+                // its own deadline expires. Cancel it before returning locally.
+                out.push(RouterOut::EndLease {
+                    peer: pending.to,
+                    req: pending.req,
+                });
+                if pending.granted && !pending.follow {
+                    out.push(RouterOut::Unavailable {
+                        action: UnavailableAction::Focus(FocusTarget::Peer(pending.to)),
+                        reason: UnavailableReason::Held,
                     });
                 }
                 self.fail_switch(out)
+            }
+            Phase::Granting(pending) if pending.granted && !self.blocked_visible(held) => {
+                self.enter_remote(pending, now, out)
             }
             phase => State::Switching(Switching { phase, deadline }),
         }
@@ -393,13 +406,7 @@ impl Router {
         match self.take() {
             State::Local => {}
             State::Switching(sw) => {
-                if let Phase::Granting(PendingFocus {
-                    to,
-                    req,
-                    granted: true,
-                    ..
-                }) = sw.phase
-                {
+                if let Phase::Granting(PendingFocus { to, req, .. }) = sw.phase {
                     if !matches!(how, Leave::LeaseEnded) {
                         out.push(RouterOut::EndLease { peer: to, req });
                     }

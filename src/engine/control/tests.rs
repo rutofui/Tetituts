@@ -1240,6 +1240,63 @@ fn target_ends_on_lock_and_when_0xffff_arrives_outside_broadcast() {
 }
 
 #[test]
+fn busy_request_cannot_change_which_lease_broadcast_revocation_releases() {
+    let broadcast = LeasePurpose::Broadcast { monitor: 0 };
+    for (active, rejected) in [
+        (broadcast, LeasePurpose::Focus),
+        (LeasePurpose::Focus, broadcast),
+    ] {
+        let mut rig = Rig::new(&[B, C]);
+        let now = rig.clock.now();
+        let other = rig.node(C)._tmux.clone();
+        let n = rig.node(B);
+        n.tgt.on_in(
+            TgtIn::Cmd(TgtCmd::PeerUp {
+                peer: C,
+                gen: 2,
+                mux: other,
+            }),
+            now,
+        );
+        let grant = |peer, gen, purpose| {
+            TgtIn::Cmd(TgtCmd::Grant {
+                peer,
+                gen,
+                purpose,
+                shared: false,
+            })
+        };
+        n.tgt.on_in(grant(HOST, n.gen, active), now);
+        let id = n.tgt.lease.active_id().unwrap();
+        n.tgt.on_in(
+            TgtIn::Lease {
+                peer: HOST,
+                gen: n.gen,
+                item: LeaseItem::Frame(Frame::Input {
+                    id,
+                    seq: 0,
+                    event: KEY,
+                }),
+            },
+            now,
+        );
+        n.tgt.on_in(grant(C, 2, rejected), now);
+        assert_eq!(n.tgt.lease.active_id(), Some(id));
+        n.tgt
+            .on_in(TgtIn::Cmd(TgtCmd::EndBroadcast { peer: HOST }), now);
+        if active == broadcast {
+            assert!(n.tgt.lease.active_id().is_none());
+            assert_eq!(n.sink.inputs(), [KEY, KEY_UP]);
+            rig.collect();
+            assert!(ended_with(rig.node(B), EndReason::Revoked));
+        } else {
+            assert_eq!(n.tgt.lease.active_id(), Some(id));
+            assert_eq!(n.sink.inputs(), [KEY]);
+        }
+    }
+}
+
+#[test]
 fn broadcast_failed_member_is_dropped_and_the_rest_continue_until_return_local() {
     let mut rig = Rig::new(&[B, C]);
     // C tidak pernah menjawab permintaan lease.
@@ -1384,6 +1441,83 @@ fn ws4_broadcast_failed_capture_keeps_all_cleanup() {
     for peer in [B, C] {
         assert!(ended_with(rig.node(peer), EndReason::Released));
         assert!(rig.node(peer).sink.inputs().is_empty());
+    }
+}
+
+#[test]
+fn cancelling_pending_focus_allows_immediate_retry_without_accepting_the_old_grant() {
+    let mut rig = Rig::new(&[B]);
+    rig.node(B).hold = true;
+    rig.focus(B);
+    assert_eq!(rig.node(B).held, [LeasePurpose::Focus]);
+    assert!(!rig.controller_idle());
+    rig.cmd(CtlCmd::Focus(FocusTarget::Local, None));
+    assert!(rig.controller_idle());
+
+    // The first grant is still in flight when the user tries again.
+    rig.focus(B);
+    assert!(!rig.controller_idle());
+    rig.release_held(B);
+    assert!(ended_with(rig.node(B), EndReason::Released));
+    assert_eq!(rig.node(B).held, [LeasePurpose::Focus]);
+    assert!(rig.node(B).sink.inputs().is_empty());
+    assert!(!rig.src.modes().contains(&CaptureMode::Suppress));
+    assert_eq!(rig.outcomes(LeaseOutcome::Granted), 0);
+    rig.release_held(B);
+    assert_eq!(rig.focus_now(), FocusView::Peer(B));
+    assert_eq!(rig.outcomes(LeaseOutcome::Granted), 1);
+}
+
+#[test]
+fn abandoned_focus_retry_cannot_start_after_the_router_deadline() {
+    let mut rig = Rig::new(&[B]);
+    rig.node(B).hold = true;
+    rig.focus(B);
+    rig.advance(LEASE_FAST_DEFAULT.2);
+    rig.focus(B);
+    assert!(!rig.controller_idle());
+    rig.advance(LEASE_FAST_DEFAULT.2);
+    assert!(rig.controller_idle());
+    rig.release_held(B);
+    assert!(rig.node(B).held.is_empty());
+    assert!(rig.node(B).sink.inputs().is_empty());
+    assert!(rig.controller_idle());
+}
+
+#[test]
+fn losing_a_grant_while_waiting_for_key_up_does_not_block_restart() {
+    for disconnect in [true, false] {
+        let mut rig = Rig::new(&[B]);
+        rig.node(B).hold = true;
+        rig.focus(B);
+        rig.emit(KEY);
+        rig.release_held(B);
+        assert_eq!(rig.outcomes(LeaseOutcome::Granted), 1);
+        assert!(!rig.controller_idle());
+        if disconnect {
+            rig.cmd(CtlCmd::PeerDown { peer: B, gen: 1 });
+        } else {
+            let now = rig.clock.now();
+            rig.node(B).tgt.on_in(
+                TgtIn::Cmd(TgtCmd::End {
+                    why: EndReason::Revoked,
+                }),
+                now,
+            );
+            rig.pump();
+        }
+        rig.emit(KEY_UP);
+        assert_eq!(rig.focus_now(), FocusView::Local);
+        assert!(rig.controller_idle());
+        assert!(!rig.src.modes().contains(&CaptureMode::Suppress));
+        assert!(rig.node(B).sink.inputs().is_empty());
+        assert!(!rig.events.iter().any(|e| matches!(
+            e,
+            CtlEvent::Unavailable {
+                reason: UnavailableReason::Held,
+                ..
+            }
+        )));
     }
 }
 
@@ -3035,6 +3169,32 @@ fn disabling_shared_retries_key_release_without_ending_classic_control() {
             shared: true,
         })
     );
+}
+
+#[test]
+fn shared_pointer_handoff_waits_for_a_failed_classic_key_release() {
+    let mut rig = Rig::new(&[B]);
+    rig.focus(B);
+    rig.emit(KEY);
+    let now = rig.clock.now();
+    let n = rig.node(B);
+    n.sink.fail_next_dispatch();
+    n.tgt.on_in(
+        TgtIn::Cmd(TgtCmd::End {
+            why: EndReason::Takeover,
+        }),
+        now,
+    );
+    let handoff = |tgt: &mut Tgt, at| {
+        let (ack, done) = mpsc::channel();
+        tgt.on_in(TgtIn::Cmd(TgtCmd::EndShared { ack }), at);
+        done.try_recv().unwrap()
+    };
+    assert_eq!(got(&n.sink), [KEY]);
+    assert!(!handoff(&mut n.tgt, now));
+    n.tgt.tick(now + RELEASE_RETRY);
+    assert_eq!(got(&n.sink), [KEY, KEY_UP]);
+    assert!(handoff(&mut n.tgt, now + RELEASE_RETRY));
 }
 
 #[test]

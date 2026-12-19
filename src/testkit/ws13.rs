@@ -1564,11 +1564,12 @@ mod router {
             assert!(rig.router.next_deadline().is_some(), "belum lewat tenggat");
             assert_eq!(rig.router.focus(), FocusView::Local);
             let out = rig.advance_ms(1);
-            assert!(out.sends().is_empty() && out.ends().is_empty());
+            assert!(out.sends().is_empty());
+            assert_eq!(out.ends(), [(DEV_B, req)]);
             assert_eq!(rig.router.next_deadline(), None);
             assert_local(&rig, "setelah tenggat");
             // Granted terlambat: EndLease, tanpa Suppress dan tanpa Send.
-            let out = rig.grant(DEV_B);
+            let out = rig.lease(DEV_B, req, LeaseEvent::Granted);
             assert_eq!(out.ends(), [(DEV_B, req)], "{detect:?}");
             assert!(out.captures().is_empty() && out.sends().is_empty());
             assert_local(&rig, "Granted terlambat");

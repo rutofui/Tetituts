@@ -55,9 +55,8 @@
 //! (digagalkan hanya bila sesi sumbernya masih hidup; selain itu dibuang tanpa pesan).
 //!
 //! # Caps
-//! `ClipCaps` lokal dibaca sekali di [`ClipSync::new`]. Bila kemampuan backend
-//! berubah (mis. sesi Wayland), engine membuat ulang `ClipSync` dan menyambung
-//! ulang peer agar `Hello.caps` dan penyaringan lokal memakai nilai baru.
+//! Engine menyegarkan `ClipCaps` lokal dan menyambung ulang peer saat kemampuan
+//! backend berubah. Nomor versi salinan tetap berlanjut saat sesi berganti.
 
 mod files;
 mod policy;
@@ -301,6 +300,7 @@ struct Fetch {
     source: Endpoint,
     session: u64,
     version: u64,
+    token: u64,
     since: Instant,
 }
 
@@ -534,6 +534,11 @@ impl ClipSync {
     }
 
     #[cfg(feature = "net")]
+    pub(crate) fn set_caps(&mut self, caps: ClipCaps) {
+        self.caps = caps;
+    }
+
+    #[cfg(feature = "net")]
     pub(crate) fn rename_peer(&mut self, peer: DeviceId, name: &str) {
         if let Some(state) = self.peers.get_mut(&peer) {
             name.clone_into(&mut state.info.name);
@@ -615,6 +620,9 @@ impl ClipSync {
                 .latest
                 .is_some_and(|l| l.source == Endpoint::Peer(peer))
         {
+            if self.fetch.is_some() {
+                out.push(Output::Status(ClipboardStatus::Failed));
+            }
             self.cancel_outstanding(|o| o.file.source == Endpoint::Peer(peer), &mut out);
             self.clear_latest();
         }
@@ -729,7 +737,7 @@ impl ClipSync {
         self.paused = paused;
         self.clip.set_paused(paused);
         if paused {
-            if self.pending_result.take().is_some() {
+            if self.pending_result.take().is_some() || self.fetch.is_some() {
                 out.push(Output::Status(ClipboardStatus::Idle));
             }
             self.clear_latest();
@@ -889,20 +897,28 @@ impl ClipSync {
             .map(|(_, w)| *w)
             .collect();
         self.waiters.retain(|(v, _)| *v != version);
-        if self.paused || read.token != a.token || read.sensitive || read.ours {
-            return out;
+        if self.paused
+            || !self.caps.text
+            || read.token != a.token
+            || read.token != env.token
+            || read.sensitive
+            || read.ours
+        {
+            return self.on_local_read_failed(version, env);
         }
         let ClipContent::Text(text) = read.content else {
-            return out;
+            return self.on_local_read_failed(version, env);
         };
         if text.is_empty() {
-            return out;
+            return self.on_local_read_failed(version, env);
         }
         if text.len() > MAX_CLIP_TEXT_BYTES {
+            self.on_local_read_failed(version, env);
             out.push(Output::Status(ClipboardStatus::TooLarge));
             return out;
         }
-        let mut sent = false;
+        // Only a ClipOffer has a corresponding ClipResult. A fetch response
+        // must not leave the source waiting for an acknowledgement.
         for w in waiters {
             match w {
                 Waiter::Peer(p) => {
@@ -919,15 +935,10 @@ impl ClipSync {
                                 text: text.clone(),
                             },
                         );
-                        // Peer mesh menerapkan sendiri dan tidak membalas ClipResult.
-                        sent |= !self.peers[&p].info.caps.contains(Caps::CLIP_MESH);
                     }
                 }
                 Waiter::Hub => self.accept_fetched(Endpoint::Local, 0, version, text.clone()),
             }
-        }
-        if sent {
-            out.push(Output::Status(ClipboardStatus::Sending));
         }
         self.run_text_jobs(env, &mut out);
         out
@@ -947,6 +958,25 @@ impl ClipSync {
             out.push(Output::Status(ClipboardStatus::Failed));
         }
         out
+    }
+
+    /// A busy OS read can be retried only while this copy is still needed.
+    #[cfg(feature = "net")]
+    pub(crate) fn needs_text_read(&self, version: u64, token: u64) -> bool {
+        !self.paused
+            && self.caps.text
+            && self
+                .announced
+                .is_some_and(|a| a.version == version && a.token == token)
+            && self.waiters.iter().any(|(v, waiter)| {
+                *v == version
+                    && match waiter {
+                        Waiter::Peer(peer) => {
+                            self.peers.get(peer).is_some_and(|p| p.info.mine.clip_read)
+                        }
+                        Waiter::Hub => self.jobs.iter().any(|job| matches!(job, Job::Text { .. })),
+                    }
+            })
     }
 
     // ------------------------------------------------------------ pesan masuk
@@ -1040,7 +1070,11 @@ impl ClipSync {
         let Some(ps) = self.peers.get(&peer) else {
             return;
         };
-        if self.paused || !ps.info.mine.clip_read {
+        if self.paused
+            || !self.caps.text
+            || !ps.info.caps.contains(Caps::CLIP_TEXT)
+            || !ps.info.mine.clip_read
+        {
             return;
         }
         if !self
@@ -1083,6 +1117,13 @@ impl ClipSync {
         }
         if !self.source_leg_ok(peer) {
             self.clear_latest();
+            return;
+        }
+        // The OS can change before the next clipboard poll. A reply belongs
+        // to the clipboard we saw at fetch time, including any relay job.
+        if f.token != env.token {
+            self.clear_latest();
+            out.push(Output::Status(ClipboardStatus::Idle));
             return;
         }
         self.accept_fetched(src, session, version, text.to_owned());
@@ -1409,7 +1450,9 @@ impl ClipSync {
         if l.source == dest {
             return Err(SendError::NothingToSend);
         }
-        if !self.dest_supports(l.kind, dest) {
+        if (l.source == Endpoint::Local && !local_kind_ok(l.kind, self.caps))
+            || !self.dest_supports(l.kind, dest)
+        {
             return Err(SendError::Unsupported);
         }
         self.check_route(l, dest)?;
@@ -1477,6 +1520,7 @@ impl ClipSync {
             source: l.source,
             session: l.session,
             version: l.version,
+            token: env.token,
             since: env.now,
         });
         match l.source {
@@ -1534,9 +1578,16 @@ impl ClipSync {
             .into_iter()
             .partition(|j| matches!(j, Job::Text { .. }));
         self.jobs = rest;
-        let text = match &self.cache {
-            Some(c) => c.text.clone(),
-            None => return,
+        // A clipboard manager can mark an existing local copy sensitive
+        // without changing its token. Re-read it before any later send.
+        let text = if l.source == Endpoint::Local {
+            self.cache.take().expect("matched local copy").text
+        } else {
+            self.cache
+                .as_ref()
+                .expect("matched remote copy")
+                .text
+                .clone()
         };
         for job in text_jobs {
             if !self.job_valid(&job, &l) {
@@ -1662,6 +1713,13 @@ impl ClipSync {
 
     /// Buang pekerjaan hub dan sumber yang melibatkan `peer`.
     fn drop_peer_work(&mut self, peer: DeviceId, cancel: bool, out: &mut Vec<Output>) {
+        if self
+            .fetch
+            .as_ref()
+            .is_some_and(|f| f.source == Endpoint::Peer(peer))
+        {
+            out.push(Output::Status(ClipboardStatus::Failed));
+        }
         if self.jobs.iter().filter_map(Job::file).any(|(f, _)| {
             Some(f.id) == self.visible_file_job
                 && (f.source == Endpoint::Peer(peer) || f.dst == Endpoint::Peer(peer))

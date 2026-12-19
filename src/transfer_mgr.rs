@@ -19,7 +19,7 @@
 //!
 //! Otorisasi selalu terhadap peer koneksi; `origin` hanya tampilan.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -418,6 +418,12 @@ enum TerminalRecord {
     Cancelled(CancelReason),
 }
 
+struct RetainedReply {
+    purpose: Purpose,
+    record: TerminalRecord,
+    at: Instant,
+}
+
 struct Xfer {
     seq: u64,
     offer: OfferId,
@@ -443,7 +449,8 @@ struct Xfer {
     conflict_deadline: Option<Instant>,
     claimed: [bool; 2],
     retries: u32,
-    conflicts: Vec<u32>,
+    retry_high_water: u64,
+    conflicts: BTreeSet<u32>,
     outcomes: BTreeMap<u32, EntryOutcome>,
     partial: Option<PartialTransfer>,
     last_emit: Option<Instant>,
@@ -452,6 +459,15 @@ struct Xfer {
 }
 
 impl Xfer {
+    /// A relay has no resumable data channel at the hub or either endpoint.
+    fn relayed(&self) -> bool {
+        match self.role {
+            Role::Out => self.destination != self.peer,
+            Role::In => self.origin.id != self.peer,
+            Role::Relay => true,
+        }
+    }
+
     fn clipboard_deadline(&self, now: Instant) -> Option<Instant> {
         (self.purpose == Purpose::Clipboard).then(|| now + crate::clip_sync::FILE_IDLE)
     }
@@ -470,9 +486,9 @@ impl Xfer {
     }
     fn name_of(&self, idx: u32) -> Option<&str> {
         self.top
-            .iter()
-            .find(|(i, _)| *i == idx)
-            .map(|(_, n)| n.as_str())
+            .binary_search_by_key(&idx, |(index, _)| *index)
+            .ok()
+            .map(|i| self.top[i].1.as_str())
     }
     fn direction(&self) -> TransferDirection {
         match self.role {
@@ -501,33 +517,8 @@ impl Xfer {
     }
 }
 
-/// Entri tingkat atas: komponen pertama tiap path, urutan kemunculan; indeks =
-/// entri dengan path persis komponen itu bila ada, jika tidak entri pertama
-/// yang berawalan komponen itu.
 fn top_level(entries: &[EntryWire]) -> Vec<(u32, String)> {
-    let mut order: Vec<&str> = Vec::new();
-    let mut map: HashMap<&str, (u32, bool)> = HashMap::new();
-    for (i, e) in entries.iter().enumerate() {
-        let (first, exact) = match e.path.split_once('/') {
-            Some((f, _)) => (f, false),
-            None => (e.path.as_str(), true),
-        };
-        match map.get_mut(first) {
-            None => {
-                order.push(first);
-                map.insert(first, (i as u32, exact));
-            }
-            Some(slot) => {
-                if exact && !slot.1 {
-                    *slot = (i as u32, true);
-                }
-            }
-        }
-    }
-    order
-        .into_iter()
-        .map(|n| (map[n].0, n.to_owned()))
-        .collect()
+    crate::transfer_manifest::top_level_entries(entries.iter().map(|e| e.path.as_str()))
 }
 
 fn label_of<T>(items: &[T], name: impl FnOnce(&T) -> String) -> String {
@@ -591,7 +582,7 @@ pub struct TransferMgr {
     peers: HashMap<DeviceId, PeerEnv>,
     xfers: HashMap<OfferId, Xfer>,
     clipboard_slots: HashSet<OfferId>,
-    terminals: HashMap<(DeviceId, OfferId), (TerminalRecord, Instant)>,
+    terminals: HashMap<(DeviceId, OfferId), RetainedReply>,
     next_seq: u64,
 }
 
@@ -686,10 +677,13 @@ impl TransferMgr {
         if x.purpose == Purpose::Clipboard && done < x.done {
             return out;
         }
-        if done > x.done {
+        if x.purpose == Purpose::Clipboard && done > x.done {
             x.deadline = x.clipboard_deadline(now);
-            // Anggaran coba-ulang berlaku per macet, bukan seumur transfer: kemajuan baru
-            // melewati titik tertinggi sebelumnya memulihkannya.
+        }
+        // A resume can rewind done. Only progress beyond all previous attempts
+        // restores the retry budget, not retransmission of the same bytes.
+        if done > x.retry_high_water {
+            x.retry_high_water = done;
             x.retries = 0;
         }
         x.done = done;
@@ -697,6 +691,20 @@ impl TransferMgr {
         x.phase = Phase::Running;
         self.emit(now, offer, force, &mut out);
         out
+    }
+
+    /// After the data ACK there is no worker left to detect a missing control
+    /// reply. Bound that wait without retransmitting a possibly saved copy.
+    pub(crate) fn data_sent(&mut self, offer: OfferId, attempt: u64, deadline: Instant) {
+        if let Some(x) = self.xfers.get_mut(&offer) {
+            if x.flags.attempt == attempt
+                && x.role != Role::In
+                && x.purpose != Purpose::Clipboard
+                && matches!(x.phase, Phase::Accepted | Phase::Running)
+            {
+                x.deadline.get_or_insert(deadline);
+            }
+        }
     }
 
     /// Kegagalan pekerja data (kirim/terima/relay). `attempt` = `flags.attempt`
@@ -717,7 +725,11 @@ impl TransferMgr {
             return out;
         }
         let (role, phase, peer) = (x.role, x.phase, x.peer);
-        if role == Role::Relay {
+        if role == Role::Relay
+            || (x.relayed()
+                && failure == DataFailure::Disconnected
+                && matches!(phase, Phase::Accepted | Phase::Running))
+        {
             self.end(
                 now,
                 offer,
@@ -840,7 +852,7 @@ impl TransferMgr {
         let mut out = Vec::new();
         let retain = Duration::from_secs(self.limits.suspend_retain_secs);
         self.terminals
-            .retain(|_, (_, at)| now.saturating_duration_since(*at) < retain);
+            .retain(|_, reply| now.saturating_duration_since(reply.at) < retain);
         self.xfers.retain(|_, x| {
             x.finished_at
                 .is_none_or(|t| now.saturating_duration_since(t) < VIEW_RETAIN)
@@ -929,8 +941,8 @@ impl TransferMgr {
             }
         }
         let retain = Duration::from_secs(self.limits.suspend_retain_secs);
-        for (_, at) in self.terminals.values() {
-            take(*at + retain);
+        for reply in self.terminals.values() {
+            take(reply.at + retain);
         }
         best
     }
@@ -1090,7 +1102,7 @@ impl TransferMgr {
         x.hashes = Vec::new();
         x.top = Vec::new();
         x.paths = Vec::new();
-        x.conflicts = Vec::new();
+        x.conflicts.clear();
         x.outcomes = BTreeMap::new();
         let (peer, peer2, role) = (x.peer, x.peer2, x.role);
         if let Some(why) = cancel {
@@ -1103,8 +1115,14 @@ impl TransferMgr {
                 }
             }
             if role == Role::In {
-                self.terminals
-                    .insert((peer, offer), (TerminalRecord::Cancelled(why), now));
+                self.terminals.insert(
+                    (peer, offer),
+                    RetainedReply {
+                        purpose: x.purpose,
+                        record: TerminalRecord::Cancelled(why),
+                        at: now,
+                    },
+                );
             }
         }
         out.push(Effect::Cleanup {

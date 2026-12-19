@@ -47,6 +47,9 @@
 //!    (`Held`/`Busy`/`CloseConnection`). `LeaseEvent::Held` tidak diteruskan ke
 //!    router (tenggat `Switching` router sendiri yang berlaku). `Busy` -> router
 //!    menerima `Denied(Busy)`. `CloseConnection` -> `CtlEvent::LinkFault(Redial)`.
+//!    Pembatalan atau tenggat di router menghasilkan `EndLease` dengan nomor
+//!    permintaan, termasuk untuk permintaan yang masih mengantre. Hanya router
+//!    yang melacak grant yang menunggu pelepasan tuts.
 //! 5. **Overflow.** `MuxHandle::send_input` -> `Err(Overflow)` (antrean tinggi
 //!    penuh, aturan 3): panggil `ControllerLease::end` (End dikirim best-effort),
 //!    laporkan `RouterIn::Lease { Expired }` (router kembali lokal, melepas tuts),
@@ -71,6 +74,8 @@
 //!    mengakhiri lease Broadcast juga; monitor terpilih (`LeasePurpose::Broadcast
 //!    { monitor }`) disimpan thread tujuan dan dipakai `resolve_broadcast_input`
 //!    sebagai `apply` untuk `TargetLease::on_frame` (galat -> lease berakhir `Error`).
+//!    Pencabutan izin Broadcast mengacu ke monitor lease yang dikabulkan.
+//!    Permintaan lain yang ditolak tidak mengubahnya.
 //! 10. **Pointer bersama** (`settings.shared_pointer`; semua di bawah ini mati bila
 //!     setelan mati ATAU peer tidak `shared`). Thread pengendali memiliki keyakinan
 //!     pemegang ([`crate::shared::Shared`]) dan menjalankan `Act`-nya. Keputusan

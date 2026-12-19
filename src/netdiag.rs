@@ -11,7 +11,7 @@
 //! Catatan perilaku:
 //! - Resolver OS dijalankan di thread terpisah dengan batas `DiagOptions::resolve_timeout`;
 //!   bila habis, thread dilepas (resolver yang menggantung selesai sendiri nanti).
-//! - Langkah `tcp` mencoba paling banyak [`MAX_TCP_ATTEMPTS`] alamat berurutan (sisanya
+//! - Langkah `tcp` mencoba paling banyak [`MAX_TCP_ATTEMPTS`] alamat berbeda (sisanya
 //!   dilewati dan disebut di detail); galat yang diklasifikasi adalah galat
 //!   alamat terakhir yang dicoba, dan saran Tailscale dipakai bila alamat itu Tailscale.
 //! - Pada langkah `tls`, galat yang tak dikenali dikelompokkan `HandshakeFailed` (bukan `Other`),
@@ -59,6 +59,29 @@ impl Default for DiagOptions {
 
 /// Batas jumlah alamat yang dicoba langkah `tcp` (membatasi waktu terburuk: 4 x `connect_timeout`).
 pub const MAX_TCP_ATTEMPTS: usize = 4;
+
+/// Use the same DNS candidates for the connection check and the real dial.
+/// Preserve the preferred address and reserve a fallback for the other family.
+pub(crate) fn tcp_candidates(addrs: impl Iterator<Item = SocketAddr>) -> Vec<SocketAddr> {
+    let mut result = Vec::with_capacity(MAX_TCP_ATTEMPTS);
+    for addr in addrs {
+        if result.contains(&addr) {
+            continue;
+        }
+        if result.len() < MAX_TCP_ATTEMPTS {
+            result.push(addr);
+        } else if result.iter().all(|a| a.is_ipv4() != addr.is_ipv4()) {
+            result[MAX_TCP_ATTEMPTS - 1] = addr;
+            break;
+        }
+        if result.len() == MAX_TCP_ATTEMPTS
+            && result.iter().any(|a| a.is_ipv4() != result[0].is_ipv4())
+        {
+            break;
+        }
+    }
+    result
+}
 
 fn code_for(step: Step, err: &io::Error) -> DiagCode {
     use io::ErrorKind as K;
@@ -170,7 +193,7 @@ type TcpOutcome = (
     Option<(io::Error, SocketAddr)>,
 );
 
-/// Mencoba sambung ke paling banyak [`MAX_TCP_ATTEMPTS`] alamat pertama; berhenti di sukses
+/// Mencoba sambung ke paling banyak [`MAX_TCP_ATTEMPTS`] alamat berbeda; berhenti di sukses
 /// pertama. Bila ada alamat dilewati, `log` memuat catatannya.
 fn tcp_attempts(
     addrs: &[SocketAddr],
@@ -178,7 +201,8 @@ fn tcp_attempts(
 ) -> TcpOutcome {
     let mut log = Vec::new();
     let mut last_err = None;
-    for addr in addrs.iter().take(MAX_TCP_ATTEMPTS) {
+    let candidates = tcp_candidates(addrs.iter().copied());
+    for addr in &candidates {
         match connect(addr) {
             Ok(s) => {
                 log.push(format!("{addr}: connected"));
@@ -190,10 +214,10 @@ fn tcp_attempts(
             }
         }
     }
-    if addrs.len() > MAX_TCP_ATTEMPTS {
+    if addrs.len() > candidates.len() {
         log.push(format!(
             "{} additional addresses skipped (maximum {MAX_TCP_ATTEMPTS} attempts)",
-            addrs.len() - MAX_TCP_ATTEMPTS
+            addrs.len() - candidates.len()
         ));
     }
     (log, None, last_err)
@@ -510,6 +534,26 @@ mod tests {
             assert_eq!(r[2].1, Some(want));
             assert!(!r[2].0.detail.is_empty());
         }
+    }
+
+    #[test]
+    fn duplicate_dns_records_cannot_crowd_out_the_other_address_family() {
+        let ipv6 = |n: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, n], 24832));
+        let ipv4 = SocketAddr::from(([127, 0, 0, 1], 24832));
+        let records = [ipv6(1), ipv6(1), ipv6(2), ipv6(3), ipv6(4), ipv4];
+        let expected = [ipv6(1), ipv6(2), ipv6(3), ipv4];
+        assert_eq!(tcp_candidates(records.into_iter()), expected);
+        let mut tried = Vec::new();
+        let (log, _, last) = tcp_attempts(&records, &mut |addr| {
+            tried.push(*addr);
+            Err(io::Error::from(K::TimedOut))
+        });
+        assert_eq!(tried, expected);
+        assert_eq!(last.unwrap().1, ipv4);
+        assert!(log
+            .last()
+            .unwrap()
+            .contains("2 additional addresses skipped"));
     }
 
     #[test]

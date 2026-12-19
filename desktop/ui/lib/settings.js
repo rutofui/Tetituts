@@ -17,7 +17,7 @@ export function validateSettings(s) {
   const rawName = typeof s?.name === "string" ? s.name : "";
   const name = rawName.trim();
   if (!name) errors.name = "Enter a device name.";
-  else if (/[\x00-\x1f\x7f]/.test(rawName)) errors.name = "Remove control characters from the device name.";
+  else if (/\p{Cc}/u.test(rawName)) errors.name = "Remove control characters from the device name.";
   else if (utf8Length(name) > MAX_NAME_BYTES) errors.name = `Keep the device name to ${MAX_NAME_BYTES} bytes or less.`;
   const raw = typeof s?.port === "string" ? s.port.trim() : s?.port;
   const port = typeof raw === "string" ? (/^\d+$/.test(raw) ? Number(raw) : NaN) : raw;
@@ -97,6 +97,10 @@ export function createSettingsDraft(read, enabled = () => true) {
       // Older engines provide only a pre-save revision, or no revision at all.
       if (rev === null || threshold === null || (exact ? rev >= threshold : rev > threshold)) pinned = null;
     }
+    // A tray action can save the same setting as the draft. Release that
+    // exact match so it cannot reappear as an edit on the next snapshot.
+    // During Save the snapshot may still describe the pre-save value.
+    if (!saving) for (const field of touched) edit(field);
     return true;
   }
 

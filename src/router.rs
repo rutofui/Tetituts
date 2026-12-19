@@ -46,7 +46,7 @@ mod geometry;
 mod switching;
 
 use broadcast::BroadcastSession;
-use geometry::{along, clamp_into, contains, dist2, norm_in, on_edge, outward, to_i32};
+use geometry::{along, clamp_into, contains, nearest_surface, norm_in, on_edge, outward, to_i32};
 
 use crate::broadcast::{Mode, TargetInput};
 use crate::layout::{normalize, Availability, DirectedEdge, Geometry, MonitorId, Rect, Side};
@@ -196,6 +196,8 @@ pub enum RouterOut {
         peer: DeviceId,
         input: Input,
     },
+    /// Cancel a queued or pending request, or end the active lease for this
+    /// exact request. Ignore requests that have already ended.
     EndLease {
         peer: DeviceId,
         req: u64,
@@ -847,10 +849,7 @@ impl Router {
             if surfaces.is_empty() {
                 self.go_local(Leave::Release, out);
             } else if !surfaces.iter().any(|s| contains(&s.rect, cursor)) {
-                let nearest = surfaces
-                    .iter()
-                    .map(|s| (clamp_into(&s.rect, cursor), s))
-                    .min_by_key(|(c, _)| dist2(*c, cursor));
+                let nearest = nearest_surface(&surfaces, cursor);
                 if let (Some((c, s)), State::Remote(r)) = (nearest, &mut self.state) {
                     r.cursor = c;
                     if self.peers.get(&r.peer).is_none_or(|p| p.pointer_absolute) {
@@ -1190,10 +1189,7 @@ impl Router {
                 crossing = self.crossing_from(r, os, new, c);
             }
             // Titik terdekat pada gabungan monitor tujuan.
-            let (clamped, s) = surfaces
-                .iter()
-                .map(|s| (clamp_into(&s.rect, new), s))
-                .min_by_key(|(c, _)| dist2(*c, new))?;
+            let (clamped, s) = nearest_surface(&surfaces, new)?;
             if crossing.is_none() {
                 crossing = self.crossing_from(r, s, new, clamped);
             }

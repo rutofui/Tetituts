@@ -23,6 +23,20 @@ impl TransferMgr {
         if let Some(incoming) = ReceivedOffer::from_message(peer, msg) {
             return self.on_offer(now, &incoming, false);
         }
+        // A reply and the timer may be ready on the same actor turn. Do not
+        // let a late reply advance the phase and clear an expired deadline.
+        if let Message::TransferAnswer { offer, .. }
+        | Message::TransferVerified { offer }
+        | Message::TransferDone { offer, .. } = msg
+        {
+            if self.xfers.get(offer).is_some_and(|x| {
+                x.role != Role::In
+                    && x.peer2.unwrap_or(x.peer) == peer
+                    && x.deadline.is_some_and(|deadline| now >= deadline)
+            }) {
+                return self.tick(now);
+            }
+        }
         let mut out = Vec::new();
         match msg {
             Message::TransferAnswer {
@@ -230,7 +244,7 @@ impl TransferMgr {
         let resumed = x.role == Role::Out
             && x.phase == Phase::Offered
             && x.flags.attempt > 1
-            && x.purpose == Purpose::Drop;
+            && matches!(x.purpose, Purpose::Drop | Purpose::Drag);
         if x.phase != Phase::Verified && !resumed {
             return;
         }
@@ -242,15 +256,26 @@ impl TransferMgr {
         if !sender_ok {
             return;
         }
-        if x.purpose == Purpose::Clipboard
-            && (entries.len() != x.top.len()
-                || !entries
-                    .iter()
-                    .zip(&x.top)
-                    .all(|((id, outcome), (expected, _))| {
-                        id == expected && matches!(outcome, EntryOutcome::Published { .. })
-                    }))
-        {
+        // A summary must cover every top-level entry exactly once. Indexing
+        // names also avoids a full manifest scan for each of up to 10,000 rows.
+        let mut names: std::collections::HashMap<_, _> =
+            x.top.iter().map(|(idx, name)| (*idx, name)).collect();
+        let results: Option<Vec<_>> = entries
+            .iter()
+            .zip(&x.top)
+            .map(|((idx, outcome), (expected, _))| {
+                if x.purpose == Purpose::Clipboard
+                    && (idx != expected || !matches!(outcome, EntryOutcome::Published { .. }))
+                {
+                    return None;
+                }
+                Some(EntryResult {
+                    entry: names.remove(idx)?.clone(),
+                    outcome: outcome.into(),
+                })
+            })
+            .collect();
+        let Some(results) = results.filter(|_| entries.len() == x.top.len()) else {
             self.end(
                 now,
                 offer,
@@ -263,22 +288,13 @@ impl TransferMgr {
                 out,
             );
             return;
-        }
+        };
         if x.role == Role::Relay {
             out.push(Effect::Send {
                 peer: x.peer,
                 msg: raw.clone(),
             });
         }
-        let results: Vec<EntryResult> = entries
-            .iter()
-            .filter_map(|(i, o)| {
-                x.name_of(*i).map(|n| EntryResult {
-                    entry: n.to_owned(),
-                    outcome: o.into(),
-                })
-            })
-            .collect();
         if let Some(x) = self.xfers.get_mut(&offer) {
             x.done = x.total;
         }
