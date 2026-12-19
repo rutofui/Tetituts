@@ -347,6 +347,7 @@ pub(crate) enum TargetEvent {
 #[derive(Debug)]
 pub(crate) enum CtlEvent {
     EdgeFailed(EdgeFailure),
+    RepeatedHeld,
     SinkCaps(SinkCaps),
     SourceCaps(SourceCaps),
     BroadcastStarted {

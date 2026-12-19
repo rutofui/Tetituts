@@ -10,6 +10,14 @@ use crate::router::{EdgeStatus, LeaseEvent};
 const COOLDOWN: Duration = Duration::from_secs(4);
 
 const HISTORY_LIMIT: usize = 64;
+const HELD_WINDOW: Duration = Duration::from_secs(30);
+
+struct RecentFailure {
+    edge: DirectedEdge,
+    last_notice: Instant,
+    last_failure: Instant,
+    held: u8,
+}
 
 fn millis(duration: Duration) -> u64 {
     duration.as_millis().try_into().unwrap_or(u64::MAX)
@@ -40,7 +48,7 @@ pub(super) struct Edges {
     history: VecDeque<EdgeAttempt>,
     // A shared Focus remains a follower lease after the entry MoveTo.
     following: Option<(u64, DirectedEdge)>,
-    recent: VecDeque<(DirectedEdge, Instant)>,
+    recent: VecDeque<RecentFailure>,
 }
 
 impl Edges {
@@ -87,12 +95,31 @@ impl Edges {
 
     fn notify(&mut self, edge: DirectedEdge, reason: EdgeFailure, now: Instant, ev: &EvTx) {
         self.recent
-            .retain(|(_, at)| now.saturating_duration_since(*at) < COOLDOWN);
-        if self.recent.iter().any(|(old, _)| *old == edge) {
-            return;
-        }
-        self.recent.push_back((edge, now));
-        ev.ctl(CtlEvent::EdgeFailed(reason));
+            .retain(|r| now.saturating_duration_since(r.last_failure) < HELD_WINDOW);
+        let is_held = reason == EdgeFailure::Held;
+        // Count completed dwell failures even when the notice is cooling down.
+        let repeated = if let Some(r) = self.recent.iter_mut().find(|r| r.edge == edge) {
+            r.last_failure = now;
+            r.held = if is_held { r.held.saturating_add(1) } else { 0 };
+            if now.saturating_duration_since(r.last_notice) < COOLDOWN {
+                return;
+            }
+            r.last_notice = now;
+            r.held >= 3
+        } else {
+            self.recent.push_back(RecentFailure {
+                edge,
+                last_notice: now,
+                last_failure: now,
+                held: u8::from(is_held),
+            });
+            false
+        };
+        ev.ctl(if repeated {
+            CtlEvent::RepeatedHeld
+        } else {
+            CtlEvent::EdgeFailed(reason)
+        });
     }
 
     pub(super) fn tick(&mut self, now: Instant, ev: &EvTx) {
@@ -303,7 +330,10 @@ impl Edges {
         if let Some(reason) = result {
             self.notify(a.edge, reason, now, ev);
         } else {
-            self.recent.retain(|(old, _)| *old != a.edge);
+            self.recent.retain(|r| r.edge != a.edge);
+            for r in &mut self.recent {
+                r.held = 0;
+            }
             if let (true, EdgeStatus::Requested(req)) = (shared, a.status) {
                 self.following = Some((req, a.edge));
             }

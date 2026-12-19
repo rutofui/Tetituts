@@ -3390,6 +3390,53 @@ fn edge_notice_dwell_cooldown_and_success_reset() {
 }
 
 #[test]
+fn edge_notice_escalates_repeated_held_and_resets_on_success() {
+    let mut r = Rig::new(&[B]);
+    r.src.set_any_held(true);
+    let notices = |rig: &Rig| {
+        rig.events
+            .iter()
+            .filter_map(|e| match e {
+                CtlEvent::EdgeFailed(EdgeFailure::Held) => Some("first"),
+                CtlEvent::RepeatedHeld => Some("repeated"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        r.push_edge();
+        r.advance(ms(500));
+    }
+    assert_eq!(notices(&r), ["first"]);
+    r.advance(ms(3500));
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(notices(&r), ["first", "repeated"]);
+    r.src.set_any_held(false);
+    r.push_edge();
+    assert_eq!(r.focus_now(), FocusView::Peer(B));
+    r.cmd(CtlCmd::ReturnLocal);
+    r.src.set_any_held(true);
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(notices(&r), ["first", "repeated", "first"]);
+}
+
+#[test]
+fn edge_notice_forgets_held_failures_after_a_quiet_interval() {
+    let mut r = Rig::new(&[B]);
+    r.src.set_any_held(true);
+    for _ in 0..2 {
+        r.push_edge();
+        r.advance(ms(500));
+    }
+    r.advance(ms(30_000));
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(r.edge_failures(), [EdgeFailure::Held; 2]);
+}
+
+#[test]
 fn edge_notice_only_while_pushing_a_connected_segment() {
     let mut r = Rig::new(&[]);
     let mut offline = mon(B, "b0", 1920, 300, 1280, 600);
