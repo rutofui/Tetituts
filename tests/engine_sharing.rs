@@ -2210,15 +2210,28 @@ mod preparation {
                 // StartSend/StartReceive and worker results arrive asynchronously.
                 // Keep advancing time until failure instead of jumping once before
                 // a delayed StartReceive has installed its data-wait deadline.
+                // Every retry needs a real data handshake, so each cut connection
+                // renews the wall-clock budget. Retries are bounded, so this is too.
+                let mut cuts = gate.cut_connections.load(SeqCst);
+                let mut deadline = Instant::now() + WAIT;
+                let failed = loop {
+                    if target.sharing_view().clipboard.status == ClipboardStatus::Failed {
+                        break true;
+                    }
+                    let seen = gate.cut_connections.load(SeqCst);
+                    if seen != cuts {
+                        cuts = seen;
+                        deadline = Instant::now() + WAIT;
+                    }
+                    if Instant::now() >= deadline {
+                        break false;
+                    }
+                    gate.seconds.fetch_add(1, SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                };
                 assert!(
-                    poll_until(WAIT, || {
-                        if target.sharing_view().clipboard.status == ClipboardStatus::Failed {
-                            return true;
-                        }
-                        gate.seconds.fetch_add(1, SeqCst);
-                        false
-                    }),
-                    "broken data channel did not fail: {:?}",
+                    failed,
+                    "broken data channel did not fail after {cuts} cut connections: {:?}",
                     target.sharing_view()
                 );
             } else if scenario == HashMismatch {
