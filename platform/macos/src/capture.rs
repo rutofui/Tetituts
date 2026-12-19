@@ -937,7 +937,10 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
                 cb.owners.local.retain(Physical::held);
                 cb.owners.remote.retain(Physical::held);
                 unsafe { CGEventTapEnable(cb.tap, true) };
-                (cb.shared.log)(TapEvent::Enabled);
+                // Only a tap the system confirms is recorded as back.
+                if unsafe { CGEventTapIsEnabled(cb.tap) } {
+                    (cb.shared.log)(TapEvent::Enabled);
+                }
             }
             TapAction::Demote => {
                 *lock(&cb.shared.suppress_since) = None;
@@ -1317,7 +1320,9 @@ impl Engine {
                 if !tap.enabled() {
                     (self.shared.log)(TapEvent::Disabled);
                     unsafe { CGEventTapEnable(tap.port, true) };
-                    (self.shared.log)(TapEvent::Enabled);
+                    if tap.enabled() {
+                        (self.shared.log)(TapEvent::Enabled);
+                    }
                 }
             }
         }

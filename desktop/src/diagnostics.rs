@@ -162,11 +162,12 @@ fn append(dir: &Path, line: &str) -> io::Result<()> {
     crate::profile::private_directory(dir)?;
     let path = dir.join(CURRENT);
     let open = || {
-        OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .open(&path)
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).append(true);
+        // The folder is private already. Keep each file private on its own too.
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options.open(&path)
     };
     let mut file = open()?;
     file.try_lock()?;
@@ -181,6 +182,24 @@ fn append(dir: &Path, line: &str) -> io::Result<()> {
     file.write_all(line.as_bytes())
 }
 
+static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// A package can carry a different version than this crate, so the app
+/// reports the one it was packaged with. Anything unusual is ignored.
+pub fn set_version(version: &str) {
+    if let Some(version) = plain_version(version) {
+        let _ = VERSION.set(version.to_owned());
+    }
+}
+
+fn plain_version(version: &str) -> Option<&str> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+');
+    (matches!(version.len(), 1..=40)
+        && version.starts_with(|c: char| c.is_ascii_digit())
+        && version.chars().all(plain))
+    .then_some(version)
+}
+
 fn build() -> String {
     let flavor = if cfg!(feature = "dev-hooks") {
         "dev-hooks"
@@ -191,7 +210,9 @@ fn build() -> String {
     };
     format!(
         "{} {} {flavor}",
-        env!("CARGO_PKG_VERSION"),
+        VERSION
+            .get()
+            .map_or(env!("CARGO_PKG_VERSION"), String::as_str),
         std::env::consts::OS
     )
 }

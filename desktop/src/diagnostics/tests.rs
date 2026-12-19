@@ -19,6 +19,38 @@ fn utc_milliseconds_cover_epoch_and_century_boundaries() {
 }
 
 #[test]
+fn packaged_version_must_look_like_a_version() {
+    assert_eq!(plain_version("0.1.33-local.9"), Some("0.1.33-local.9"));
+    assert_eq!(plain_version("1.2.3+build.7"), Some("1.2.3+build.7"));
+    for odd in [
+        "",
+        "v1.2.3",
+        "1.2.3 Kitchen-Laptop",
+        "1.2.3/home",
+        "1.2.3\n",
+        "1.2.3:8080",
+        &"1".repeat(41),
+    ] {
+        assert_eq!(plain_version(odd), None, "{odd}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn log_files_are_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logs");
+    for marker in ["a", "b"] {
+        append(&dir, &marker.repeat(LIMIT as usize)).unwrap();
+    }
+    for name in [CURRENT, PREVIOUS] {
+        let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{name}");
+    }
+}
+
+#[test]
 fn rotation_keeps_only_two_complete_files() {
     let tmp = tempfile::tempdir().unwrap();
     for marker in ["a", "b", "c"] {

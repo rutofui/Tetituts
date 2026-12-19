@@ -374,6 +374,7 @@ fn main() {
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
                 eprintln!("Tetituts: test hooks enabled, marker {}", marker.display());
             }
+            diagnostics::set_version(&app.package_info().version.to_string());
             #[cfg(feature = "dev-hooks")]
             let started = runtime::start(app.handle(), &profile, &hooks);
             #[cfg(not(feature = "dev-hooks"))]
