@@ -30,6 +30,40 @@ fn key_up(n: u16) -> Input {
     Input::Up(Control::Key(n))
 }
 
+#[test]
+fn changing_controller_role_retires_the_old_session_before_focus_is_available() {
+    let target = TestPeer::new("target");
+    let driver = TestPeer::start(PeerOpts::new("driver").manual_clock());
+    let relay = TcpRelay::in_front_of(&target);
+    pair_with(
+        &target,
+        &driver,
+        PairOpts {
+            host_perms: control(),
+            guest_perms: control(),
+            via: Some(relay.endpoint()),
+            make_controller: false,
+        },
+    );
+    wait_session(&driver, &target);
+    relay.freeze(Dir::ToTarget);
+
+    // A delayed Hello refresh used to tear down the first successful focus
+    // when the OS permission poll ran after a role change.
+    driver.call_ok(Cmd::SetController(true));
+    let changed = driver.expect_state("controller enabled", |s| s.settings.controller);
+    assert!(!changed.peers.iter().any(|p| p.id == target.id && p.online));
+
+    relay.thaw(Dir::ToTarget);
+    wait_session(&driver, &target);
+    apply_layout(&driver, &[target.id]);
+    driver.call_ok(Cmd::Focus(FocusTarget::Peer(target.id)));
+    driver.expect_state("remote", |s| s.focus.mode == FocusMode::Remote);
+    type_on(&driver, key(7));
+    type_on(&driver, key_up(7));
+    assert!(poll_until(WAIT, || got(&target.sink) == [key(7), key_up(7)]));
+}
+
 fn control() -> Perms {
     Perms {
         control: true,

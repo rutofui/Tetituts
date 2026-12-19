@@ -232,6 +232,11 @@ impl Engine {
             self.core.pairing.keep_controller_off();
             self.refresh_target_roster();
         }
+        if old.controller != new.controller {
+            // The controller role is negotiated in Hello. Retire stale sessions
+            // before a new focus can succeed and then drop at the next OS poll.
+            self.refresh_advertised_caps();
+        }
         // Roster tujuan memuat nama hub dan label folder terima hub (`sync_rosters`); ia
         // hanya mengirim bila daftar berubah, jadi menandai kotor tiap perubahan itu murah.
         self.core.peers_dirty = true;
