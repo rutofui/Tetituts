@@ -48,6 +48,7 @@
 //! `start`. Keputusan murni (mesin mode, dekoder) diuji tanpa OS di `input_tests`.
 
 use crate::cursor::{self, CursorGuard};
+use crate::held::HeldSnapshot;
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
 use std::collections::BTreeSet;
@@ -92,6 +93,8 @@ extern "C" {
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
 }
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -821,11 +824,26 @@ impl Owners {
     }
 }
 
+/// Held input that must keep the pointer on this Mac. A key the OS still lists
+/// as down without any recent key activity is a stale entry and does not count.
 fn physical_held() -> bool {
-    (0..=127)
-        .filter(|&k| k != 57)
-        .any(|k| Physical::Key(k).held())
-        || (0..32).any(|b| Physical::Button(b).held())
+    held_snapshot().blocks()
+}
+
+fn held_snapshot() -> HeldSnapshot {
+    const HID_SYSTEM_STATE: i32 = 1;
+    const KEY_DOWN: u32 = 10;
+    HeldSnapshot {
+        keys: (0..128u32)
+            .filter(|&k| Physical::Key(i64::from(k)).held())
+            .fold(0, |mask, k| mask | 1 << k),
+        button: (0..32).any(|b| Physical::Button(b).held()),
+        // SAFETY: both calls read OS state and take no pointers.
+        flags: unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) },
+        since_key_down: unsafe {
+            CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, KEY_DOWN)
+        },
+    }
 }
 
 fn check_anchor(anchor: (f64, f64), actual: io::Result<(f64, f64)>) -> io::Result<()> {
