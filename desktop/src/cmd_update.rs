@@ -376,11 +376,53 @@ mod tests {
             .ends_with(&[Cmd::AcquireLifecycle, Cmd::ShutdownLifecycle(4)]));
     }
 
+    fn read_manifest_request(stream: &std::net::TcpStream) {
+        use std::io::{BufRead, BufReader};
+
+        // Accepted sockets can inherit the listener's nonblocking mode on Windows.
+        stream.set_nonblocking(false).unwrap();
+        let timeout = Some(Duration::from_secs(2));
+        stream.set_write_timeout(timeout).unwrap();
+        stream.set_read_timeout(timeout).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        assert!(line.starts_with("GET /latest.json "));
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn qa_manifest_waits_for_delayed_headers_on_a_nonblocking_socket() {
+        use std::io::Write;
+        use std::net::{Ipv4Addr, TcpListener, TcpStream};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        // Reproduce Windows inheritance on every platform.
+        stream.set_nonblocking(true).unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            client
+                .write_all(b"GET /latest.json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .unwrap();
+        });
+        read_manifest_request(&stream);
+        writer.join().unwrap();
+    }
+
     #[test]
     #[ignore = "requires a disposable QA installer and its ephemeral Tauri signing key"]
     fn qa_handoff_verifies_signed_installer_bytes() {
         use sha2::{Digest, Sha256};
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::Write;
         use std::net::{Ipv4Addr, TcpListener};
         use tauri::test::{mock_builder, mock_context, noop_assets};
 
@@ -427,26 +469,7 @@ mod tests {
                     Err(e) => panic!("loopback manifest server: {e}"),
                 }
             };
-            // On Windows accept can inherit the nonblocking listener mode.
-            // Wait for the client headers even if the first packet comes later.
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_write_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = BufReader::new(&stream);
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            assert!(line.starts_with("GET /latest.json "));
-            loop {
-                line.clear();
-                assert!(reader.read_line(&mut line).unwrap() > 0);
-                if line == "\r\n" {
-                    break;
-                }
-            }
+            read_manifest_request(&stream);
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
