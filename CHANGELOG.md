@@ -16,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 - **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.
 
 ### Fixed
+- **Reconnecting** tries a rediscovered LAN address before returning to a remembered Tailscale route.
 - **Shared pointer** can cross straight back from the entry pixel with a deliberate outward push.
 - **Screen edges** recover from a missed key or mouse button release once the system confirms that nothing is held.
 - **Screen edges on macOS** no longer stay blocked by a key that macOS still lists as pressed after its release was lost. A key counts as held only while it shows recent key activity, and a modifier only while its flag is set.

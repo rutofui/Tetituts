@@ -486,6 +486,46 @@ fn ts_targets(net: &Net, peer: DeviceId) -> Vec<RouteTarget> {
 }
 
 #[test]
+fn reconnect_tries_rediscovered_lan_before_remembered_tailnet() {
+    use crate::testkit::net::TcpRelay;
+    let mut host = Side::new(loopback());
+    let mut guest = Side::new(loopback());
+    host.trusts(&guest);
+    guest.trusts(&host);
+    let peer = host.device();
+    let direct = host.listen();
+    let relay = TcpRelay::start(direct).unwrap();
+    let ts = SocketAddr::new("100.99.77.22".parse().unwrap(), relay.addr().port());
+    test_remap::set(ts, relay.addr());
+    let fallback = RouteTarget::Ip(ts);
+    guest
+        .net
+        .routes
+        .add(peer, fallback.clone(), RouteSource::Tailscale);
+    let stale = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let old = stale.local_addr().unwrap();
+    drop(stale);
+    for (lan, want) in [(old, fallback.clone()), (direct, RouteTarget::Ip(direct))] {
+        guest
+            .net
+            .routes
+            .replace_source(peer, RouteSource::Lan, vec![RouteTarget::Ip(lan)]);
+        assert!(guest.net.dial_control(peer));
+        let Some(NetEvent::Incoming { mut conn, .. }) = next_net(&host.rx, WAIT) else {
+            panic!("incoming")
+        };
+        first_ping(&mut conn);
+        let Some(NetEvent::Dialed { target, .. }) = next_net(&guest.rx, WAIT) else {
+            panic!("dialed")
+        };
+        assert_eq!(target, want);
+        guest.net.note_connected(peer, Some(&target), None);
+        guest.net.note_disconnected(peer, None);
+    }
+    assert_eq!(relay.accepted(), 1);
+}
+
+#[test]
 fn route_detail_requires_a_matching_live_tailnet_address() {
     let mut side = Side::new(loopback());
     let addr: SocketAddr = "100.70.1.2:5000".parse().unwrap();

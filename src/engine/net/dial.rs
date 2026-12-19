@@ -248,6 +248,26 @@ impl Net {
             order.retain(|(target, _)| !matches!(target, RouteTarget::Ble(_)));
         }
         ble_last(&mut order);
+        // A working tailnet fallback can stay last_ok across graceful reconnects.
+        // Give one discovered LAN address a chance first. Keep the fallback
+        // second so multiple stale addresses cannot consume the IP budget.
+        if order.first().is_some_and(|(target, source)| {
+            routes::route_kind(target, *source) == crate::proto::RouteKind::Tailscale
+        }) {
+            if let Some(prefix) = order
+                .iter()
+                .position(|(target, source)| {
+                    *source == RouteSource::Lan
+                        && matches!(
+                            routes::route_kind(target, *source),
+                            crate::proto::RouteKind::Lan | crate::proto::RouteKind::Loopback
+                        )
+                })
+                .and_then(|i| order.get_mut(..=i))
+            {
+                prefix.rotate_right(1);
+            }
+        }
         let cx = self.dial_cx();
         spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
