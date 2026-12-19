@@ -317,8 +317,17 @@ impl Rig {
     }
 
     fn with_caps(ids: &[DeviceId], caps: SourceCaps) -> Rig {
+        Self::with_log(ids, caps, Default::default())
+    }
+
+    fn with_log(
+        ids: &[DeviceId],
+        caps: SourceCaps,
+        log: crate::engine::diagnostics::Diagnostics,
+    ) -> Rig {
         let clock = ManualClock::new();
-        let (ev, cev) = EvTx::channel();
+        let (mut ev, cev) = EvTx::channel();
+        ev.diagnostics = log;
         let (me, rx) = mpsc::channel();
         let (source, src) = ScriptedSource::pair(caps, Vec::new());
         let controlling = Arc::new(AtomicBool::new(false));
@@ -3381,6 +3390,53 @@ fn edge_notice_dwell_cooldown_and_success_reset() {
 }
 
 #[test]
+fn edge_notice_escalates_repeated_held_and_resets_on_success() {
+    let mut r = Rig::new(&[B]);
+    r.src.set_any_held(true);
+    let notices = |rig: &Rig| {
+        rig.events
+            .iter()
+            .filter_map(|e| match e {
+                CtlEvent::EdgeFailed(EdgeFailure::Held) => Some("first"),
+                CtlEvent::RepeatedHeld => Some("repeated"),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    for _ in 0..2 {
+        r.push_edge();
+        r.advance(ms(500));
+    }
+    assert_eq!(notices(&r), ["first"]);
+    r.advance(ms(3500));
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(notices(&r), ["first", "repeated"]);
+    r.src.set_any_held(false);
+    r.push_edge();
+    assert_eq!(r.focus_now(), FocusView::Peer(B));
+    r.cmd(CtlCmd::ReturnLocal);
+    r.src.set_any_held(true);
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(notices(&r), ["first", "repeated", "first"]);
+}
+
+#[test]
+fn edge_notice_forgets_held_failures_after_a_quiet_interval() {
+    let mut r = Rig::new(&[B]);
+    r.src.set_any_held(true);
+    for _ in 0..2 {
+        r.push_edge();
+        r.advance(ms(500));
+    }
+    r.advance(ms(30_000));
+    r.push_edge();
+    r.advance(ms(500));
+    assert_eq!(r.edge_failures(), [EdgeFailure::Held; 2]);
+}
+
+#[test]
 fn edge_notice_only_while_pushing_a_connected_segment() {
     let mut r = Rig::new(&[]);
     let mut offline = mon(B, "b0", 1920, 300, 1280, 600);
@@ -3575,6 +3631,54 @@ fn direct_reversal_on_holder() {
 #[test]
 fn direct_reversal_on_follower() {
     direct_reversal(B);
+}
+
+#[test]
+fn edge_history_and_log_use_the_same_anonymous_held_sample() {
+    use crate::engine::api::{PhysicalHeld, Settings};
+    use crate::engine::diagnostics::{Diagnostics, Event};
+    use crate::ports::HeldSummary;
+    let (log, rx, _) = Diagnostics::channel();
+    log.configure(&Settings::default());
+    let mut r = Rig::with_log(
+        &[B],
+        SourceCaps {
+            pointer_observe: true,
+            barriers: false,
+        },
+        log,
+    );
+    let summary = HeldSummary {
+        non_modifiers: 2,
+        stale: 1,
+        modifiers: 0,
+        button: false,
+    };
+    r.src.set_any_held(true);
+    r.src.set_held_summary(Some(summary));
+    r.emit(Input::Down(Btn::Key(87)));
+    r.push_edge();
+    for _ in 0..16 {
+        r.point(2019, 450);
+    }
+    r.src.set_held_summary(None);
+    r.advance(ms(500));
+    let records = r.ctl.edge_attempts(r.clock.now());
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].held_summary, Some(summary));
+    assert!(!format!("{records:?}").contains("87"));
+    let held: Vec<_> = rx
+        .try_iter()
+        .filter_map(|(_, event)| match event {
+            Event::HeldBlocked {
+                tracked,
+                physical,
+                summary,
+            } => Some((tracked, physical, summary)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(held, [(1, PhysicalHeld::Held, Some(summary))]);
 }
 
 #[test]

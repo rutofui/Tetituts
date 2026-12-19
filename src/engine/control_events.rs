@@ -2,6 +2,8 @@
 
 use super::*;
 
+const REPEATED_HELD: &str = "The system still reports a key or button as held. Press and release each mouse button and modifier key once. If this persists, restart the computer to clear it.";
+
 fn edge_text(why: control::EdgeFailure) -> String {
     use control::EdgeFailure::*;
     match why {
@@ -67,6 +69,7 @@ impl Engine {
     pub(super) fn handle_ctl(&mut self, ev: CtlEvent) {
         match ev {
             CtlEvent::EdgeFailed(why) => self.notice(notice::EDGE_FAILED, edge_text(why)),
+            CtlEvent::RepeatedHeld => self.notice(notice::EDGE_FAILED, REPEATED_HELD),
             CtlEvent::SinkCaps(caps) => {
                 self.core.ctl.set_sink_caps(caps);
                 self.refresh_advertised_caps();
@@ -391,5 +394,23 @@ fn lease_notice(outcome: LeaseOutcome) -> Option<(&'static str, String)> {
             notice::LEASE_ENDED,
             format!("Control ended: {}.", end_text(why)),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_notice_keeps_first_advice_and_names_no_specific_keys() {
+        assert_eq!(
+            edge_text(control::EdgeFailure::Held),
+            "Release the held key or mouse button, then cross again."
+        );
+        assert_eq!(
+            unavailable_text(crate::router::UnavailableReason::Held),
+            "A key or mouse button is still held down, so control did not switch."
+        );
+        assert_eq!(REPEATED_HELD, "The system still reports a key or button as held. Press and release each mouse button and modifier key once. If this persists, restart the computer to clear it.");
     }
 }

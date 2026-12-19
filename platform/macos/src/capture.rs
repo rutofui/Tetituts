@@ -48,6 +48,7 @@
 //! `start`. Keputusan murni (mesin mode, dekoder) diuji tanpa OS di `input_tests`.
 
 use crate::cursor::{self, CursorGuard};
+use crate::held::{Decision, HeldFilter, HeldSnapshot, SuppressLog};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
 use std::collections::BTreeSet;
@@ -61,7 +62,8 @@ use std::time::{Duration, Instant};
 use tetituts::lease::{Control as Ctl, Input};
 use tetituts::ports::{
     Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, CaptureSettings, Captured, Chord,
-    ChordAction, ChordMods, ForceReason, InputSource, SourceCaps, StopReason,
+    ChordAction, ChordMods, ForceReason, HeldSummary, InputSource, SourceCaps, StopReason,
+    TapEvent, TapObserver,
 };
 
 type Ref = *mut c_void;
@@ -92,6 +94,8 @@ extern "C" {
     fn CGSetLocalEventsSuppressionInterval(seconds: f64) -> i32;
     fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
     fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
+    fn CGEventSourceFlagsState(state: i32) -> u64;
+    fn CGEventSourceSecondsSinceLastEventType(state: i32, kind: u32) -> f64;
 }
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -656,6 +660,7 @@ impl Decoder {
 // ------------------------------------------------------------ tap
 
 struct Shared {
+    log: TapObserver,
     state: Mutex<CaptureSettings>,
     /// Cermin mode aktual (ditulis utas capture setelah tiap transisi).
     suppress_since: Mutex<Option<Instant>>,
@@ -667,8 +672,9 @@ struct Shared {
 }
 
 impl Shared {
-    fn new() -> Arc<Shared> {
+    fn new(log: TapObserver) -> Arc<Shared> {
         Arc::new(Shared {
+            log,
             state: Mutex::new(CaptureSettings::default()),
             suppress_since: Mutex::new(None),
             cancel: AtomicBool::new(false),
@@ -821,11 +827,31 @@ impl Owners {
     }
 }
 
-fn physical_held() -> bool {
-    (0..=127)
-        .filter(|&k| k != 57)
-        .any(|k| Physical::Key(k).held())
-        || (0..32).any(|b| Physical::Button(b).held())
+/// Held input that must keep the pointer on this Mac. A key the OS still lists
+/// as down without any recent key activity is a stale entry and does not count.
+fn physical_held(log: &TapObserver) -> Decision {
+    static FILTER: Mutex<HeldFilter> = Mutex::new(HeldFilter::new());
+    // Read the OS tables before taking the lock.
+    let now = held_snapshot();
+    let decision = lock(&FILTER).probe(&now);
+    decision.report_changes(|event| log(event));
+    decision
+}
+
+fn held_snapshot() -> HeldSnapshot {
+    const HID_SYSTEM_STATE: i32 = 1;
+    const KEY_DOWN: u32 = 10;
+    HeldSnapshot {
+        keys: (0..128u32)
+            .filter(|&k| Physical::Key(i64::from(k)).held())
+            .fold(0, |mask, k| mask | 1 << k),
+        button: (0..32).any(|b| Physical::Button(b).held()),
+        // SAFETY: both calls read OS state and take no pointers.
+        flags: unsafe { CGEventSourceFlagsState(HID_SYSTEM_STATE) },
+        since_key_down: unsafe {
+            CGEventSourceSecondsSinceLastEventType(HID_SYSTEM_STATE, KEY_DOWN)
+        },
+    }
 }
 
 fn check_anchor(anchor: (f64, f64), actual: io::Result<(f64, f64)>) -> io::Result<()> {
@@ -905,11 +931,16 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     if kind >= 0xffff_fffe {
         // Tap dimatikan sistem (timeout/input pengguna). Dalam Suppress: jangan nyalakan
         // lagi, minta turun ke Observe. Dalam Observe: nyalakan lagi.
+        (cb.shared.log)(TapEvent::Disabled);
         match tap_disabled_action(cb.suppress) {
             TapAction::Reenable => {
                 cb.owners.local.retain(Physical::held);
                 cb.owners.remote.retain(Physical::held);
                 unsafe { CGEventTapEnable(cb.tap, true) };
+                // Only a tap the system confirms is recorded as back.
+                if unsafe { CGEventTapIsEnabled(cb.tap) } {
+                    (cb.shared.log)(TapEvent::Enabled);
+                }
             }
             TapAction::Demote => {
                 *lock(&cb.shared.suppress_since) = None;
@@ -1067,6 +1098,7 @@ enum Outcome {
 /// Seluruh keadaan utas capture. `Drop` memulihkan input lokal (kursor, lalu tap) sebelum
 /// membebaskan `Cb`, apa pun jalur keluarnya.
 struct Engine {
+    suppress_log: SuppressLog,
     shared: Arc<Shared>,
     cb: *mut Cb,
     tap: Option<Tap>,
@@ -1211,7 +1243,19 @@ impl Engine {
         // penahan lewat warp di bawah yang menjadi bukti.
         let cursor = CursorGuard::for_capture();
         hold_anchor(anchor)?;
-        self.cb().owners.allow_suppress(physical_held())?;
+        let decision = physical_held(&self.shared.log);
+        if let Err(error) = self.cb().owners.allow_suppress(decision.blocked) {
+            if self.suppress_log.due(Instant::now()) {
+                let owners = &self.cb().owners;
+                let event = TapEvent::SuppressBlocked {
+                    local: owners.local.len(),
+                    remote: owners.remote.len(),
+                    summary: decision.summary,
+                };
+                (self.shared.log)(event);
+            }
+            return Err(error);
+        }
         eprintln!(
             "macOS capture: tap={}, anchor held, anchor={anchor:?}",
             tap.location
@@ -1274,7 +1318,11 @@ impl Engine {
             // dinyalakan ulang kapan saja.
             if let Some(tap) = &self.tap {
                 if !tap.enabled() {
+                    (self.shared.log)(TapEvent::Disabled);
                     unsafe { CGEventTapEnable(tap.port, true) };
+                    if tap.enabled() {
+                        (self.shared.log)(TapEvent::Enabled);
+                    }
                 }
             }
         }
@@ -1441,6 +1489,7 @@ fn run(
         pending: None,
     }));
     let mut engine = Engine {
+        suppress_log: SuppressLog::default(),
         shared,
         cb,
         tap: None,
@@ -1484,18 +1533,23 @@ fn run(
 // ------------------------------------------------------------ Source / Control
 
 pub struct Source {
-    _private: (),
+    log: TapObserver,
 }
 
 impl Source {
     /// KONSTRUKTOR BEKU. Tidak memeriksa izin dan tidak memasang tap
     /// (itu terjadi di `start`).
     pub fn new() -> io::Result<Source> {
-        Ok(Source { _private: () })
+        Ok(Source {
+            log: Arc::new(|_| {}),
+        })
     }
 }
 
 impl InputSource for Source {
+    fn set_tap_observer(&mut self, log: TapObserver) {
+        self.log = log;
+    }
     fn caps(&self) -> SourceCaps {
         SourceCaps {
             pointer_observe: true,
@@ -1510,7 +1564,7 @@ impl InputSource for Source {
                 "Input Monitoring permission has not been granted",
             ));
         }
-        let shared = Shared::new();
+        let shared = Shared::new(self.log.clone());
         let (ready_tx, ready_rx) = mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let thread_shared = Arc::clone(&shared);
@@ -1570,7 +1624,7 @@ impl Control {
     fn detached() -> Control {
         let (tx, _rx) = mpsc::channel(); // penerima dilepas: utas dianggap sudah berhenti
         Control {
-            shared: Shared::new(),
+            shared: Shared::new(Arc::new(|_| {})),
             cmds: Mutex::new(tx),
             thread: Mutex::new(None),
         }
@@ -1674,7 +1728,12 @@ impl CaptureControl for Control {
     }
 
     fn any_held(&self) -> io::Result<bool> {
-        Ok(physical_held())
+        Ok(physical_held(&self.shared.log).blocked)
+    }
+
+    fn held_sample(&self) -> io::Result<(bool, Option<HeldSummary>)> {
+        let decision = physical_held(&self.shared.log);
+        Ok((decision.blocked, Some(decision.summary)))
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {
@@ -2396,6 +2455,7 @@ mod input_tests {
             pending: None,
         }));
         Engine {
+            suppress_log: SuppressLog::default(),
             shared: Arc::clone(shared),
             cb,
             tap: None,

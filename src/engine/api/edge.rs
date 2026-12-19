@@ -76,6 +76,8 @@ pub struct EdgeAttempt {
     pub outward: bool,
     pub tracked_held: usize,
     pub physical_held: PhysicalHeld,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_summary: Option<crate::ports::HeldSummary>,
     pub generation: Option<u64>,
     pub outcome: EdgeOutcome,
     pub elapsed_ms: u64,

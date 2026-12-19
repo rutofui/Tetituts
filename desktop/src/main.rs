@@ -4,6 +4,7 @@
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+use diagnostics::report as cmd_diagnostics;
 use tauri::Manager;
 
 mod app_rt;
@@ -19,6 +20,7 @@ mod cmd_state;
 mod cmd_update;
 #[cfg(feature = "dev-hooks")]
 mod dev_hooks;
+mod diagnostics;
 #[cfg(any(windows, target_os = "macos"))]
 mod edge_send;
 mod hex_arg;
@@ -46,6 +48,8 @@ macro_rules! app_handler {
     ($($extra:path),*) => {
         tauri::generate_handler![
             cmd_state::app_state,
+            cmd_diagnostics::copy_diagnostics,
+            cmd_diagnostics::open_log_folder,
             cmd_state::set_listening,
             cmd_state::set_controller,
             cmd_state::os_permissions_status,
@@ -370,6 +374,7 @@ fn main() {
                 let marker = dev_hooks::write_marker(&directory, std::process::id(), &hooks)?;
                 eprintln!("Tetituts: test hooks enabled, marker {}", marker.display());
             }
+            diagnostics::set_version(&app.package_info().version.to_string());
             #[cfg(feature = "dev-hooks")]
             let started = runtime::start(app.handle(), &profile, &hooks);
             #[cfg(not(feature = "dev-hooks"))]
@@ -495,6 +500,7 @@ mod tests {
             profile_dir: std::path::PathBuf::new(),
             sharing: true,
             selections: Default::default(),
+            diagnostics: Default::default(),
             startup_notices: Default::default(),
         }
     }

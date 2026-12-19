@@ -338,6 +338,54 @@ fn saved_receive_dir_matches_the_engine_rule() {
 }
 
 #[test]
+fn diagnostics_follow_the_profile_and_saved_switch_with_mock_adapters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = Node::start("local-check", tmp.path(), Identity::generate().unwrap());
+    let initial = node.state();
+    let path = node.rt().profile_dir.join("logs/current.log");
+    let toggle = |after: bool| {
+        node.invoke(
+            "settings_set",
+            json!({"patch":{"diagnostics":{"before":!after,"after":after}}}),
+        )
+        .unwrap();
+    };
+    node.invoke("set_controller", json!({"on":true})).unwrap();
+    let first = wait_for("capture start log", || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .filter(|s| s.contains("capture Started"))
+    });
+    for code in ["start ", "roles controller=true", "permissions "] {
+        assert!(first.contains(code));
+    }
+    assert!(!first.contains(&initial.me.name));
+    assert!(!first.contains(&node.id()));
+    toggle(false);
+    assert!(
+        !FileStore::new(tmp.path().join("config"))
+            .unwrap()
+            .load()
+            .unwrap()
+            .settings
+            .unwrap()
+            .diagnostics
+    );
+    node.invoke("take_over", json!({})).unwrap();
+    node.invoke("copy_diagnostics", json!({})).unwrap();
+    toggle(true);
+    node.invoke("set_controller", json!({"on":false})).unwrap();
+    let last = wait_for("capture stop log", || {
+        std::fs::read_to_string(&path)
+            .ok()
+            .filter(|s| s.contains("capture Off"))
+    });
+    assert!(!last.contains("take_over"));
+    assert_eq!(last.matches("start ").count(), 2);
+    node.stop();
+}
+
+#[test]
 fn settings_and_layout_commits_via_ipc_reach_profile_files() {
     let tmp = tempfile::tempdir().unwrap();
     let node = Node::start("editor", tmp.path(), Identity::generate().unwrap());

@@ -43,7 +43,21 @@ impl Engine {
                 ),
                 online: live.is_some(),
                 pending_pair: tp.pending,
-                route: live.and_then(|_| self.core.net.active_route(*id)),
+                route: live.and_then(|session| {
+                    let mut route = self.core.net.active_route(*id)?;
+                    route.class = session.lease_class;
+                    route.rtt_ms = session.rtt_ms;
+                    if session
+                        .remote
+                        .is_some_and(|addr| is_tailscale_addr(addr.ip().to_canonical()))
+                    {
+                        route.kind = RouteKind::Tailscale;
+                    }
+                    if route.kind == RouteKind::Tailscale {
+                        route.direct = self.core.net.direct_for(session.remote);
+                    }
+                    Some(route)
+                }),
                 addresses: self.core.net.persisted_addresses(*id),
                 my_perms: tp.perms,
                 their_perms: h.map(|h| h.perms).unwrap_or_default(),

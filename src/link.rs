@@ -386,6 +386,7 @@ struct Shared {
     // SO_SNDBUF plus FIONREAD can miss in-flight data on Linux and Windows.
     #[cfg(test)]
     written: AtomicU64,
+    rtt_ms: AtomicU32,
     rejected: AtomicU64,
     next_stream: AtomicU32,
     cfg: MuxConfig,
@@ -571,6 +572,7 @@ impl Mux {
             iterations: AtomicU64::new(0),
             #[cfg(test)]
             written: AtomicU64::new(0),
+            rtt_ms: AtomicU32::new(0),
             rejected: AtomicU64::new(0),
             next_stream: AtomicU32::new(0),
             cfg: cfg.clone(),
@@ -593,6 +595,7 @@ impl Mux {
             stalled: None,
             last_rx: now,
             next_ping: now + cfg.keepalive_interval,
+            pending_ping: None,
             ping_count: 0,
             closing: None,
             notified: false,
@@ -633,6 +636,12 @@ pub struct MuxHandle {
 }
 
 impl MuxHandle {
+    /// Upper bound of a ten-millisecond bucket. Zero means no recent reply.
+    pub(crate) fn rtt_ms(&self) -> Option<u32> {
+        let value = self.shared().rtt_ms.load(Ordering::Relaxed);
+        (value != 0).then_some(value)
+    }
+
     fn shared(&self) -> &Shared {
         &self.inner.shared
     }
@@ -783,6 +792,7 @@ struct Engine {
     stalled: Option<Inbound>,
     last_rx: Instant,
     next_ping: Instant,
+    pending_ping: Option<(u32, Instant)>,
     ping_count: u32,
     /// Tenggat penutupan lokal (diisi saat `close()` terlihat).
     closing: Option<Instant>,
@@ -855,9 +865,11 @@ impl Engine {
         }
         if now >= self.next_ping {
             self.ping_count = (self.ping_count + 1) % 0xFFFF;
-            self.push_internal(Message::Ping {
-                n: KEEPALIVE_N_BASE + self.ping_count,
-            });
+            let n = KEEPALIVE_N_BASE + self.ping_count;
+            if self.pending_ping.replace((n, now)).is_some() {
+                self.shared.rtt_ms.store(0, Ordering::Relaxed);
+            }
+            self.push_internal(Message::Ping { n });
             self.next_ping = now + self.shared.cfg.keepalive_interval;
         }
         Ok(())
@@ -1048,7 +1060,16 @@ impl Engine {
                 self.push_internal(Message::Pong { n });
                 None
             }
-            Message::Pong { n } if n >= KEEPALIVE_N_BASE => None,
+            Message::Pong { n } if n >= KEEPALIVE_N_BASE => {
+                if let Some((_, sent)) = self.pending_ping.filter(|(expected, _)| *expected == n) {
+                    self.pending_ping = None;
+                    let bucket = sent.elapsed().as_micros().div_ceil(10_000).max(1) * 10;
+                    self.shared
+                        .rtt_ms
+                        .store(bucket.try_into().unwrap_or(u32::MAX), Ordering::Relaxed);
+                }
+                None
+            }
             m => Some(Inbound::Msg(m)),
         }
     }

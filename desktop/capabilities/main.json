@@ -5,6 +5,8 @@
   "windows": ["main"],
   "permissions": [
     "allow-app-state",
+    "allow-copy-diagnostics",
+    "allow-open-log-folder",
     "allow-set-listening",
     "allow-set-controller",
     "allow-os-permissions-status",

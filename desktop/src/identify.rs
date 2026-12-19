@@ -549,6 +549,7 @@ mod capability_tests {
             profile_dir: std::path::PathBuf::new(),
             sharing: true,
             selections: Default::default(),
+            diagnostics: Default::default(),
             startup_notices: Default::default(),
         };
         let app = mock_builder()

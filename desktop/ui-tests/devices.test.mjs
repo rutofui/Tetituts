@@ -39,6 +39,53 @@ async function open(state = base(), ctx) {
 const prompt = (o = {}) => ({ type: "pairing_prompt", attempt: 3, name: "Office PC", code: "482913", fingerprint: "ab12 cd34 ef56 7890 ab12 cd34 ef56 7890", initiator: false, ...o });
 const flags = (m, attr) => Object.fromEntries(qa(m, `[${attr}]`).map((e) => [e.getAttribute(attr), e.checked]));
 
+test("Devices distinguishes direct, relayed, unknown and offline routes and updates latency", async () => {
+  const s = localState();
+  const m = await open(s);
+  const p = s.peers.find(peer => peer.id === P3);
+  const label = () => q(m, `[data-peer="${P3}"] [data-field="route"]`)?.textContent;
+  assert.match(label(), /Direct on local network/);
+  for (const [route, expected] of [
+    [{kind: "tailscale", class: "slow", direct: false, rtt_ms: 130}, /Relayed via Tailscale · slow route · round trip ≤ 130 ms/],
+    [{kind: "tailscale", class: "slow"}, /^Tailscale · slow route$/],
+    [{kind: "tailscale", class: "slow", direct: true}, /^Direct via Tailscale/],
+    [{kind: "ble", class: "slow"}, /Bluetooth · slow route/],
+  ]) {
+    p.route = route;
+    m.panel.update(structuredClone(s));
+    assert.match(label(), expected);
+  }
+  p.online = false;
+  m.panel.update(s);
+  assert.equal(label(), undefined);
+});
+
+test("slow route notice waits for idle, survives snapshots and cools down across reconnects", async () => {
+  const { slowRouteNotice } = await import(pathToFileURL(path.join(UI_DIR, "panels/devices/route.js")).href);
+  const messages = [];
+  let now = 0, busy = true;
+  const check = slowRouteNotice((message, opts) => {
+    assert.equal(opts.ifIdle, true);
+    return busy ? 0 : messages.push(message);
+  }, () => now);
+  const peer = { online: true, id: P3, name: "private", addresses: ["private"], route: {class: "slow"} };
+  check([peer]);
+  assert.equal(messages.length, 0);
+  busy = false;
+  check([peer]);
+  check([peer]);
+  check([]);
+  check([peer]);
+  now += 600001;
+  check([peer]);
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /pointer may lag.*same local network.*direct/);
+  assert.doesNotMatch(messages[0], /private/);
+  check([]);
+  check([peer]);
+  assert.equal(messages.length, 2);
+});
+
 test("peer dan kandidat fixture dirender", async () => {
   const m = await open();
   const p3 = q(m, `[data-peer="${P3}"]`), p2 = q(m, `[data-peer="${P2}"]`);
