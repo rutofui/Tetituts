@@ -42,7 +42,7 @@ The outlined computer receives your input. Choose **Return to this computer** to
 
 Start with two Macs or Windows x64 PCs on the same LAN. These are the primary test scenarios. [Physical validation is still pending](docs/matriks-kemampuan.md).
 
-- **Mouse and keyboard.** Cross a screen edge or choose a computer in Home. Save display layouts for different desks.
+- **Mouse and keyboard.** Find computers nearby or connect by address. Cross a screen edge or choose a computer in Home. Save display layouts for different desks.
 - **Clipboard.** Copy text on one computer and paste it on another. Choose which devices can send or receive text.
 - **Files and folders.** Choose a recipient, review the offer and track progress in **Sharing**.
 
