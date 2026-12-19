@@ -128,6 +128,11 @@ impl Net {
                 if found.is_self(&self.own_id8) {
                     return false;
                 }
+                if let Some(&peer) = found.id8.as_ref().and_then(|id| trusted_id8.get(id)) {
+                    for &addr in &found.addresses {
+                        self.lan_retry.remove(&(peer, addr));
+                    }
+                }
                 found.id8.clone()
             }
             DiscoveryChange::Removed(_) => None,

@@ -647,6 +647,7 @@ pub(crate) struct Net {
     init_tuning: NetTuning,
     routes: RouteBook,
     lan: LanCandidates,
+    lan_retry: BTreeMap<(DeviceId, SocketAddr), Instant>,
     tailscale: Option<TailscaleStatus>,
     /// Putaran sinkron rute Tailscale (rotasi kandidat node yang belum terikat).
     ts_round: usize,
@@ -693,6 +694,7 @@ impl Net {
             init_tuning: tuning,
             routes: RouteBook::new(),
             lan: LanCandidates::new(),
+            lan_retry: BTreeMap::new(),
             tailscale: None,
             ts_round: 0,
             browse: None,
@@ -792,6 +794,9 @@ impl Net {
     ) {
         match (dialed, inbound) {
             (Some(target), _) => {
+                if let RouteTarget::Ip(addr) = target {
+                    self.lan_retry.remove(&(peer, *addr));
+                }
                 if let (RouteTarget::Ble(_), Some(ble)) = (target, &self.ble) {
                     // Alamat BLE yang berhasil (juga hasil percobaan kandidat) diingat.
                     self.routes.add(peer, target.clone(), RouteSource::Ble);
@@ -919,6 +924,7 @@ impl Net {
 
     /// `Forget`: `RouteBook::forget`.
     pub fn forget(&mut self, peer: DeviceId) {
+        self.lan_retry.retain(|(id, _), _| *id != peer);
         self.routes.forget(peer);
         lock(&self.dial_targets).remove(&peer);
         if let Some(ble) = &self.ble {

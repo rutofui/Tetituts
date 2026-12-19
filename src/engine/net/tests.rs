@@ -526,6 +526,97 @@ fn reconnect_tries_rediscovered_lan_before_remembered_tailnet() {
 }
 
 #[test]
+fn reconnect_promotion_expires_and_only_caps_the_promoted_connect() {
+    use super::dial::control_connect_timeout;
+    let mut guest = Side::new(loopback());
+    let peer = [4; 32];
+    let now = Instant::now();
+    let addr: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+    let lan = RouteTarget::Ip(addr);
+    let fallback = RouteTarget::Ip("100.99.77.23:5000".parse().unwrap());
+    let order = || {
+        [
+            (fallback.clone(), RouteSource::Tailscale),
+            (lan.clone(), RouteSource::Lan),
+        ]
+    };
+    let promoted = guest.net.promote_lan(peer, &mut order(), now);
+    assert_eq!(promoted, Some(addr));
+    let normal = Duration::from_secs(6);
+    let short = Duration::from_millis(250);
+    assert_eq!(
+        control_connect_timeout(&lan, promoted, normal),
+        Duration::from_secs(1)
+    );
+    assert_eq!(control_connect_timeout(&lan, promoted, short), short);
+    assert_eq!(control_connect_timeout(&fallback, promoted, normal), normal);
+    assert_eq!(guest.net.promote_lan(peer, &mut order(), now), None);
+    let later = now + Duration::from_secs(180);
+    assert_eq!(guest.net.promote_lan(peer, &mut order(), later), promoted);
+    guest.net.note_connected(peer, Some(&lan), None);
+    assert_eq!(guest.net.promote_lan(peer, &mut order(), later), promoted);
+}
+
+#[test]
+fn reconnect_backs_off_after_failed_lan_promotion() {
+    reconnect_after_refusal(false);
+}
+
+#[test]
+fn reconnect_promotes_failed_lan_again_after_fresh_advertisement() {
+    reconnect_after_refusal(true);
+}
+
+fn reconnect_after_refusal(refresh: bool) {
+    use crate::testkit::net::TcpRelay;
+    let mut host = Side::new(loopback());
+    let mut guest = Side::new(loopback());
+    host.trusts(&guest);
+    guest.trusts(&host);
+    let peer = host.device();
+    let direct = host.listen();
+    let lan = TcpRelay::start(direct).unwrap();
+    let tail = TcpRelay::start(direct).unwrap();
+    let ts = SocketAddr::new("100.99.77.23".parse().unwrap(), tail.addr().port());
+    test_remap::set(ts, tail.addr());
+    let fallback = RouteTarget::Ip(ts);
+    guest
+        .net
+        .routes
+        .add(peer, fallback.clone(), RouteSource::Tailscale);
+    guest.net.note_connected(peer, Some(&fallback), None);
+    guest.net.note_disconnected(peer, None);
+    guest.net.browse = Some(Arc::new(AtomicBool::new(false)));
+    let trusted = BTreeMap::from([("aabbccdd".to_owned(), peer)]);
+    let advert =
+        || DiscoveryChange::Upsert(found("a._t.", &lan.addr().to_string(), Some("aabbccdd")));
+    guest.net.apply_lan_change(advert(), &trusted);
+    for first in [true, false] {
+        lan.refuse(first);
+        if !first && refresh {
+            guest.net.apply_lan_change(advert(), &trusted);
+        }
+        assert!(guest.net.dial_control(peer));
+        let Some(NetEvent::Incoming { mut conn, .. }) = next_net(&host.rx, WAIT) else {
+            panic!("incoming")
+        };
+        first_ping(&mut conn);
+        let Some(NetEvent::Dialed { target, .. }) = next_net(&guest.rx, WAIT) else {
+            panic!("dialed")
+        };
+        if first || !refresh {
+            assert_eq!(target, fallback);
+        } else {
+            assert_eq!(target, RouteTarget::Ip(lan.addr()));
+        }
+        guest.net.note_connected(peer, Some(&target), None);
+        guest.net.note_disconnected(peer, None);
+    }
+    assert_eq!(tail.accepted(), if refresh { 1 } else { 2 });
+    assert_eq!(lan.accepted(), u64::from(refresh));
+}
+
+#[test]
 fn route_detail_requires_a_matching_live_tailnet_address() {
     let mut side = Side::new(loopback());
     let addr: SocketAddr = "100.70.1.2:5000".parse().unwrap();
