@@ -2,7 +2,7 @@
 
 use super::{input, PublishAction, PublishOutcome, ReceivePosition, Stage, MAX_CHUNK_BYTES};
 use crate::transfer_manifest::{
-    validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
+    top_level_entries, validate, EntryKind, ManifestEntry, ValidatedManifest, MAX_ENTRIES,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -11,28 +11,6 @@ use std::{
     io::{self, ErrorKind, Write},
     path::Path,
 };
-
-/// Entri tingkat atas manifest: (indeks, nama) urut indeks. Indeks = entri
-/// satu-komponen bila ada, selain itu entri pertama di bawah direktori implisit.
-fn top_level_entries(entries: &[ManifestEntry]) -> Vec<(u32, String)> {
-    let mut by_name: HashMap<&str, u32> = HashMap::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let (first, rest) = match entry.path.split_once('/') {
-            Some((first, _)) => (first, false),
-            None => (entry.path.as_str(), true),
-        };
-        let slot = by_name.entry(first).or_insert(index as u32);
-        if rest {
-            *slot = index as u32;
-        }
-    }
-    let mut tops: Vec<(u32, String)> = by_name
-        .into_iter()
-        .map(|(name, index)| (index, name.to_owned()))
-        .collect();
-    tops.sort();
-    tops
-}
 
 struct ActiveFile {
     file: File,
@@ -116,7 +94,7 @@ impl Receiver {
         {
             stage.create_file(&entry.path)?;
         }
-        let tops = top_level_entries(manifest.entries());
+        let tops = top_level_entries(manifest.entries().iter().map(|e| e.path.as_str()));
         let mut receiver = Self {
             tops,
             done: BTreeMap::new(),

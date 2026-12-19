@@ -520,6 +520,23 @@ test("W-1: formulir yang belum disunting mengikuti update", async () => {
   assert.equal(field(m, "listening").checked, false);
 });
 
+test("a matching external setting clears the draft so a later change cannot be undone by another save", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  const snapshot = (controller, settings_rev) =>
+    m.panel.update({ ...m.raw.state, settings_rev, settings: { ...rawSettings(), controller } });
+  edit(m, "controller", false);
+  snapshot(false, 2);
+  assert.ok(q(m, '[data-role="dirty-note"]').hidden);
+  snapshot(true, 3);
+  assert.equal(field(m, "controller").checked, true);
+  assert.ok(q(m, '[data-role="dirty-note"]').hidden);
+  edit(m, "name", "Upstairs");
+  q(m, '[data-action="save"]').click();
+  await tick();
+  assert.deepEqual(setCalls(m)[0].args.patch, { name: { before: rawSettings().name, after: "Upstairs" } });
+});
+
 test("W-1: bidang yang disunting tidak tertimpa, bidang lain mengikuti", async () => {
   const m = await open();
   edit(m, "name", "Suntingan");
@@ -795,6 +812,7 @@ test("validasi menolak karakter kontrol dan Enter mengirim settings_set", async 
   const ok = { name: "a", port: 24832, chord: { ctrl: true, alt: false, shift: false, meta: false, key: "Escape" } };
   assert.ok(validateSettings({ ...ok, name: "Bad\u0007Name" }).errors.name);
   assert.ok(validateSettings({ ...ok, name: "A\nB" }).errors.name);
+  assert.ok(validateSettings({ ...ok, name: "A\u009fB" }).errors.name);
   const m = await open();
   edit(m, "name", "Nama Enter");
   field(m, "name").dispatch("keydown", { key: "Enter", preventDefault() {} });
@@ -1180,6 +1198,53 @@ test("a busy shared pointer explains how to stop sharing before any download", a
   assert.equal(button.textContent, "Install version 0.1.5");
   m.panel.unmount();
 });
+
+for (const action of ["app-update", "restart-backends"]) {
+  test(`${action} locks settings and competing restart commands until failure, including across snapshots`, async t => {
+    const commands = [];
+    let fail;
+    const m = await open({ ctx: { os: "windows", ipc: { async invoke(cmd) {
+      if (cmd === "settings_get") return rawSettings();
+      if (cmd === "app_update_info") return { version: "1", enabled: true };
+      if (cmd === "app_update_check") return "2";
+      commands.push(cmd);
+      return new Promise((_, reject) => { fail = reject; });
+    } } } });
+    t.after(() => m.panel.unmount());
+    const s = structuredClone(m.raw.state);
+    s.backends = { session: "windows", ble: false, wayland: false, named_profile: false };
+    s.support = [{ os: "windows", route: "ble", status: "passed" }];
+    s.settings.experimental.ble = true;
+    s.me.listening = false;
+    s.settings.listening = true;
+    m.panel.update(s);
+    const update = q(m, '[data-action="app-update"]');
+    const restart = q(m, '[data-action="restart-backends"]');
+    const retry = q(m, '[data-action="retry-listener"]');
+    const folder = q(m, '[data-action="pick-dir"]');
+    const enabled = () => {
+      for (const button of [update, restart, retry, folder]) {
+        assert.ok(!button.hidden && !button.disabled && !button.hasAttribute("disabled"));
+      }
+      assert.ok(!field(m, "name").hasAttribute("disabled"));
+      assert.ok(!field(m, "autostart").disabled);
+    };
+    enabled();
+    q(m, `[data-action="${action}"]`).click();
+    assert.ok(restart.disabled);
+    assert.ok(retry.disabled);
+    m.panel.update(structuredClone(s));
+    assert.ok(field(m, "name").hasAttribute("disabled"));
+    assert.ok(field(m, "autostart").disabled);
+    for (const button of [update, restart, retry, folder]) button.click();
+    assert.deepEqual(commands, [action === "app-update" ? "app_update_install" : "app_relaunch"]);
+    fail(Error("device in use"));
+    await tick();
+    enabled();
+    assert.ok(field(m, "exp_wayland").hasAttribute("disabled"));
+    assert.match(action === "app-update" ? q(m, '[data-role="app-update-status"]').textContent : err(m, "form"), /device in use/);
+  });
+}
 
 test("return key options and login ownership follow the active desktop session", async () => {
   const m = await open();

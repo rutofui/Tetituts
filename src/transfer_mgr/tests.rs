@@ -174,14 +174,16 @@ fn validated(entries: &[(&str, EntryKind, u64)]) -> ValidatedManifest {
 
 /// Keluar: SendFiles sampai `Offered` terkirim.
 fn send_until_offered(m: &mut TransferMgr, now: Instant, size: u64) -> Vec<Effect> {
-    let e = m.send_files(
-        now,
-        OFFER,
-        B,
-        B,
-        vec![PathBuf::from("/x/a.txt")],
-        Purpose::Drop,
-    );
+    send_purpose_until_offered(m, now, size, Purpose::Drop)
+}
+
+fn send_purpose_until_offered(
+    m: &mut TransferMgr,
+    now: Instant,
+    size: u64,
+    purpose: Purpose,
+) -> Vec<Effect> {
+    let e = m.send_files(now, OFFER, B, B, vec![PathBuf::from("/x/a.txt")], purpose);
     assert!(matches!(e[0], Effect::BuildManifest { .. }), "{e:?}");
     m.manifest_ready(
         now,
@@ -209,6 +211,116 @@ fn fresh_offer_cannot_be_completed_before_verification() {
     );
     assert!(effects.is_empty());
     assert_eq!(state_of(&m, OFFER), TransferState::Offered);
+}
+
+#[test]
+fn incomplete_or_duplicate_results_never_report_a_successful_send() {
+    let saved = EntryOutcome::Published { renamed: None };
+    for entries in [
+        vec![(0, saved.clone())],
+        vec![(0, saved.clone()), (0, saved.clone())],
+        vec![(0, saved.clone()), (2, saved.clone())],
+    ] {
+        let (mut m, now) = mgr_with(&[(B, false)]);
+        m.send_files(
+            now,
+            OFFER,
+            B,
+            B,
+            vec!["/a".into(), "/b".into()],
+            Purpose::Drop,
+        );
+        m.manifest_ready(
+            now,
+            OFFER,
+            ManifestOutcome::Ready {
+                manifest: validated(&[("a", EntryKind::File, 1), ("b", EntryKind::File, 1)]),
+                hashes: vec![[9; 32]; 2],
+            },
+        );
+        m.on_message(now, B, &answer(OFFER, true, Some((0, 0)), None));
+        m.on_message(now, B, &Message::TransferVerified { offer: OFFER });
+        let e = m.on_message(
+            now,
+            B,
+            &Message::TransferDone {
+                offer: OFFER,
+                entries,
+            },
+        );
+        assert_eq!(
+            state_of(&m, OFFER),
+            TransferState::Failed {
+                why: "verify_failed".into()
+            }
+        );
+        assert_eq!(count(&e, is_cleanup), 1);
+    }
+}
+
+#[test]
+fn reconnect_at_the_retention_deadline_cannot_restart_the_sender() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    send_until_offered(&mut m, now, 10);
+    m.peer_gone(now, B);
+    assert_eq!(state_of(&m, OFFER), TransferState::Suspended);
+    let expiry = now + Duration::from_secs(m.limits.suspend_retain_secs);
+    let effects = m.set_peer(expiry, B, env(all_perms(), RouteClass::Fast, false));
+    assert_eq!(count(&effects, is_cleanup), 1);
+    assert_eq!(m.active_count(), 0);
+    assert!(!msgs(&effects, B)
+        .iter()
+        .any(|msg| matches!(msg, Message::TransferOffer { .. })));
+}
+
+#[test]
+fn repeated_offer_at_the_retention_deadline_cannot_restart_the_receiver() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    let entries = vec![fw("f", 10)];
+    receive_until_accepted(&mut m, now, entries.clone(), Some((0, 0)));
+    m.peer_gone(now, B);
+    m.set_peer(now, B, env(all_perms(), RouteClass::Fast, false));
+    assert_eq!(state_of(&m, OFFER), TransferState::Suspended);
+    let expiry = now + Duration::from_secs(m.limits.suspend_retain_secs);
+    let effects = m.on_message(expiry, B, &offer_to(ME, B, entries));
+    assert!(start_receive(&effects).is_none());
+    assert_eq!(count(&effects, is_cleanup), 1);
+    assert_eq!(m.active_count(), 0);
+    assert!(msgs(&effects, B).contains(&Message::TransferCancel {
+        offer: OFFER,
+        why: CancelReason::Timeout,
+    }));
+}
+
+#[test]
+fn retained_drag_reply_survives_eviction_of_its_history_row() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    let mut drag = offer_to(ME, B, vec![fw("drag", 1)]);
+    if let Message::TransferOffer { purpose, .. } = &mut drag {
+        *purpose = Purpose::Drag;
+    }
+    m.on_message(now, B, &drag);
+    m.answer(now, OFFER, false);
+    for i in 0..MAX_XFERS_PER_PEER {
+        let id = [100 + i as u8; 16];
+        let mut next = offer_to(ME, B, vec![fw("other", 1)]);
+        if let Message::TransferOffer { offer, .. } = &mut next {
+            *offer = id;
+        }
+        m.on_message(now, B, &next);
+        m.answer(now, id, false);
+    }
+    assert!(m.offer_record(&OFFER).is_none());
+    assert!(m.known_drag(now, B, OFFER));
+    assert!(!m.known_drag(now, B, [100; 16]));
+    let effects = m.on_message(now, B, &drag);
+    assert!(matches!(
+        msgs(&effects, B).as_slice(),
+        [Message::TransferCancel { .. }]
+    ));
+    assert!(m.offer_record(&OFFER).is_none());
+    let expiry = now + Duration::from_secs(m.limits.suspend_retain_secs);
+    assert!(!m.known_drag(expiry, B, OFFER));
 }
 
 #[test]
@@ -1371,6 +1483,161 @@ fn data_putus_saja_pengirim_langsung_mengirim_ulang_terbatas() {
 }
 
 #[test]
+fn late_verification_cannot_clear_an_expired_ack_deadline_before_tick() {
+    for relay in [false, true] {
+        let (mut m, now, receiver) = if relay {
+            let (m, now, _) = relay_start();
+            (m, now, C)
+        } else {
+            let (mut m, now) = mgr_with(&[(B, false)]);
+            send_until_offered(&mut m, now, 100);
+            m.on_message(now, B, &answer(OFFER, true, Some((0, 0)), None));
+            (m, now, B)
+        };
+        let deadline = now + Duration::from_secs(600);
+        m.data_sent(OFFER, cur(&m), deadline);
+        let effects = m.on_message(
+            deadline,
+            receiver,
+            &Message::TransferVerified { offer: OFFER },
+        );
+        assert_eq!(
+            state_of(&m, OFFER),
+            TransferState::Failed {
+                why: "expired".into()
+            }
+        );
+        assert_eq!(m.active_count(), 0);
+        assert_eq!(count(&effects, is_cleanup), 1);
+        assert!(matches!(
+            msgs(&effects, B).as_slice(),
+            [Message::TransferCancel {
+                why: CancelReason::Timeout,
+                ..
+            }]
+        ));
+        assert_eq!(count(&m.tick(deadline), is_cleanup), 0);
+    }
+}
+
+#[test]
+fn late_answer_and_late_staging_do_not_start_data_workers() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    send_until_offered(&mut m, now, 100);
+    let e = m.on_message(
+        now + ANSWER_TIMEOUT,
+        B,
+        &answer(OFFER, true, Some((0, 0)), None),
+    );
+    assert!(!e.iter().any(|e| matches!(e, Effect::StartSend { .. })));
+    assert_eq!(m.active_count(), 0);
+
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    m.set_auto_accept(true);
+    let effects = m.on_message(now, B, &offer_to(ME, B, vec![fw("a", 100)]));
+    let flags = start_receive(&effects).unwrap().1;
+    let deadline = m.next_deadline().unwrap();
+    let effects = m.receiver_ready(deadline, OFFER, flags.attempt, Ok(Some((0, 0))));
+    assert!(flags.is_cancelled());
+    assert_eq!(count(&effects, is_cleanup), 1);
+    assert!(!msgs(&effects, B)
+        .iter()
+        .any(|m| matches!(m, Message::TransferAnswer { accept: true, .. })));
+    assert_eq!(m.active_count(), 0);
+}
+
+#[test]
+fn verification_replaces_the_data_ack_deadline_in_either_order() {
+    for ack_first in [false, true] {
+        let (mut m, now) = mgr_with(&[(B, false)]);
+        send_until_offered(&mut m, now, 100);
+        m.on_message(now, B, &answer(OFFER, true, Some((0, 0)), None));
+        let deadline = now + Duration::from_secs(600);
+        if ack_first {
+            m.data_sent(OFFER, cur(&m), deadline);
+            assert_eq!(m.next_deadline(), Some(deadline));
+        }
+        m.on_message(now, B, &Message::TransferVerified { offer: OFFER });
+        if !ack_first {
+            m.data_sent(OFFER, cur(&m), deadline);
+        }
+        // The engine's publication watchdog now owns this phase.
+        assert_eq!(m.next_deadline(), None);
+        m.tick(deadline);
+        assert_eq!(state_of(&m, OFFER), TransferState::Verified);
+    }
+}
+
+#[test]
+fn retransmitting_the_same_bytes_cannot_reset_the_retry_budget() {
+    let (mut m, now) = mgr_with(&[(B, false)]);
+    send_until_offered(&mut m, now, 1000);
+    // Local writes can succeed even if the receiver never got past the first chunk.
+    for high_water in [200, 300] {
+        for _ in 0..MAX_DATA_RETRIES {
+            m.on_message(now, B, &answer(OFFER, true, Some((0, 100)), None));
+            m.progress(now, OFFER, cur(&m), high_water);
+            let e = m.data_failed(now, OFFER, cur(&m), DataFailure::Disconnected);
+            assert!(matches!(
+                msgs(&e, B).as_slice(),
+                [Message::TransferOffer { .. }]
+            ));
+        }
+    }
+    m.on_message(now, B, &answer(OFFER, true, Some((0, 100)), None));
+    m.progress(now, OFFER, cur(&m), 300);
+    let e = m.data_failed(now, OFFER, cur(&m), DataFailure::Disconnected);
+    assert!(msgs(&e, B).is_empty());
+    assert_eq!(state_of(&m, OFFER), TransferState::Suspended);
+}
+
+#[test]
+fn broken_relay_releases_both_endpoints_without_reoffering() {
+    for sending in [true, false] {
+        for control_lost in [true, false] {
+            let (mut m, now) = mgr_with(&[(B, true)]);
+            if sending {
+                m.send_files(now, OFFER, B, C, vec!["/a".into()], Purpose::Drop);
+                m.manifest_ready(
+                    now,
+                    OFFER,
+                    ManifestOutcome::Ready {
+                        manifest: validated(&[("a", EntryKind::File, 1000)]),
+                        hashes: vec![[9; 32]],
+                    },
+                );
+                m.on_message(now, B, &answer(OFFER, true, Some((0, 0)), None));
+            } else {
+                m.set_auto_accept(true);
+                m.on_message(now, B, &offer_to(ME, C, vec![fw("a", 1000)]));
+                m.receiver_ready(now, OFFER, cur(&m), Ok(Some((0, 0))));
+            }
+            m.progress(now, OFFER, cur(&m), 500);
+            assert_eq!(state_of(&m, OFFER), TransferState::Running);
+            let effects = if control_lost {
+                m.peer_gone(now, B)
+            } else {
+                m.data_failed(now, OFFER, cur(&m), DataFailure::Disconnected)
+            };
+            assert_eq!(
+                state_of(&m, OFFER),
+                TransferState::Failed {
+                    why: "relay_broken".into()
+                }
+            );
+            assert_eq!(count(&effects, is_cleanup), 1);
+            assert_eq!(m.active_count(), 0);
+            assert!(!msgs(&effects, B)
+                .iter()
+                .any(|msg| matches!(msg, Message::TransferOffer { .. })));
+            assert!(m
+                .set_peer(now, B, env(all_perms(), RouteClass::Fast, true))
+                .is_empty());
+        }
+    }
+}
+
+#[test]
 fn pencabutan_saat_tertangguh_membersihkan() {
     let (mut m, t0) = mgr_with(&[(B, true)]);
     receive_until_accepted(&mut m, t0, vec![fw("a", 1000)], Some((0, 0)));
@@ -1478,8 +1745,14 @@ fn putus_setelah_penerbitan_terakhir_kirim_ulang_done_identik_tanpa_receive_baru
 
 #[test]
 fn pengirim_menerima_done_saat_melanjutkan() {
+    for purpose in [Purpose::Drop, Purpose::Drag] {
+        check_replayed_done(purpose);
+    }
+}
+
+fn check_replayed_done(purpose: Purpose) {
     let (mut m, t0) = mgr_with(&[(B, false)]);
-    send_until_offered(&mut m, t0, 10);
+    send_purpose_until_offered(&mut m, t0, 10, purpose);
     m.on_message(
         t0,
         B,
@@ -1586,6 +1859,82 @@ fn hanya_direktori_atau_berkas_kosong_resume_none() {
     );
     assert_eq!(count(&e, |e| matches!(e, Effect::StartSend { .. })), 0);
     assert!(matches!(state_of(&m, OFFER), TransferState::Failed { .. }));
+}
+
+#[test]
+fn a_directory_listed_after_its_children_uses_the_same_result_index_on_both_ends() {
+    let (mut m, now) = mgr_with(&[(B, true)]);
+    receive_until_accepted(
+        &mut m,
+        now,
+        vec![
+            fw("tree/child", 0),
+            fw("plain", 0),
+            dw("tree"),
+            fw("implicit/f", 0),
+        ],
+        None,
+    );
+    let publish = m.receive_complete(now, OFFER, cur(&m));
+    assert_eq!(
+        publish_of(&publish).unwrap(),
+        [
+            (1, PublishAction::Keep),
+            (2, PublishAction::Keep),
+            (3, PublishAction::Keep)
+        ]
+    );
+    m.publish_finished(
+        now,
+        OFFER,
+        vec![
+            (3, PublishOutcome::Conflict),
+            (1, PublishOutcome::Conflict),
+            (2, PublishOutcome::Conflict),
+        ],
+    );
+    assert_eq!(
+        state_of(&m, OFFER),
+        TransferState::Conflict {
+            entries: vec!["plain".into(), "tree".into(), "implicit".into()]
+        }
+    );
+    let retry = m.resolve(
+        now,
+        OFFER,
+        vec![
+            ("tree".into(), EntryAction::Rename("copy".into())),
+            ("tree".into(), EntryAction::Skip),
+            ("plain".into(), EntryAction::Skip),
+        ],
+    );
+    assert_eq!(
+        publish_of(&retry).unwrap(),
+        [
+            (2, PublishAction::Rename("copy".into())),
+            (1, PublishAction::Skip)
+        ]
+    );
+    m.publish_finished(
+        now,
+        OFFER,
+        vec![
+            (1, PublishOutcome::Skipped),
+            (
+                2,
+                PublishOutcome::Published {
+                    renamed: Some("copy".into()),
+                },
+            ),
+        ],
+    );
+    assert_eq!(
+        state_of(&m, OFFER),
+        TransferState::Conflict {
+            entries: vec!["implicit".into()]
+        }
+    );
+    assert_eq!(view(&m).partial.unwrap().entries.len(), 2);
 }
 
 #[test]

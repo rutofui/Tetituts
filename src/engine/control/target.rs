@@ -86,7 +86,7 @@ pub(super) struct Tgt {
     /// Pemilik lease aktif (atau yang terakhir berakhir, untuk `LeaseEnded` tertunda).
     owner: Option<(DeviceId, u64)>,
     /// Tujuan permintaan terakhir; dipakai saat `Granted`.
-    purpose: Option<LeasePurpose>,
+    requested_purpose: Option<LeasePurpose>,
     /// Monitor Broadcast terpilih dari lease aktif (aturan 9).
     chosen: Option<u16>,
     ev: EvTx,
@@ -118,7 +118,7 @@ impl Tgt {
             monitors,
             peers: BTreeMap::new(),
             owner: None,
-            purpose: None,
+            requested_purpose: None,
             chosen: None,
             ev,
             latency,
@@ -190,7 +190,7 @@ impl Tgt {
             match e {
                 LE::Granted { id } => {
                     if let Some((peer, gen)) = dest {
-                        let purpose = self.purpose.unwrap_or(LeasePurpose::Focus);
+                        let purpose = self.requested_purpose.unwrap_or(LeasePurpose::Focus);
                         self.owner = Some((peer, gen));
                         self.chosen = match purpose {
                             LeasePurpose::Broadcast { monitor } => Some(monitor),
@@ -375,6 +375,15 @@ impl Tgt {
             && self.sink.cleanup_pending()
     }
 
+    /// A handoff or restart must wait for the last OS key-up, including
+    /// retries from an expired or revoked classic lease.
+    fn input_released(&self) -> bool {
+        self.lease.active_conn().is_none()
+            && !self.lease.has_pending_releases()
+            && self.shared.is_empty()
+            && !self.sink.cleanup_pending()
+    }
+
     fn deny(&self, peer: DeviceId, why: DenyReason) {
         if let Some((_, mux)) = self.peers.get(&peer) {
             let _ = mux.send_msg(Message::LeaseDenied { why });
@@ -427,12 +436,7 @@ impl Tgt {
                 }
             }
             TgtCmd::Fence { epoch, until, ack } => {
-                let idle = now < until
-                    && self.fence.is_none()
-                    && self.lease.active_conn().is_none()
-                    && !self.lease.has_pending_releases()
-                    && self.shared.is_empty()
-                    && !self.sink.cleanup_pending();
+                let idle = now < until && self.fence.is_none() && self.input_released();
                 if idle {
                     self.fence = Some(epoch);
                 }
@@ -499,20 +503,18 @@ impl Tgt {
                 // inputnya (suntikan klasik akan jatuh di layar yang kursornya
                 // tersembunyi): tolak tanpa mengusik pengikut; pemanggil gagal
                 // diam-diam dan mencoba lagi.
-                let classic = self.lease.active_conn().is_some();
-                if !classic {
+                if self.lease.active_conn().is_none() && !self.lease.has_pending_releases() {
                     self.end_shared(EndReason::Released);
                 }
-                // Slot yang tersisa = pelepasan tuts tertunda: belum tuntas.
-                let _ = ack.send(!classic && self.shared.is_empty());
+                let _ = ack.send(self.input_released());
             }
             // Tanpa menunggu di aktor. Slot yang pelepasan tutsnya tertunda
             // diselesaikan oleh retry, lalu dilaporkan lewat LeaseEnded.
             TgtCmd::DisableShared => self.end_shared(EndReason::Released),
             TgtCmd::EndBroadcast { peer } => {
-                if self.owner.is_some_and(|(p, _)| p == peer)
-                    && matches!(self.purpose, Some(LeasePurpose::Broadcast { .. }))
-                {
+                // Only a granted Broadcast has a chosen monitor. Another
+                // controller's rejected request must not change revocation.
+                if self.owner.is_some_and(|(p, _)| p == peer) && self.chosen.is_some() {
                     self.end_active(EndReason::Revoked);
                 }
             }
@@ -587,7 +589,7 @@ impl Tgt {
             }
         }
         self.sync_timing(peer, gen);
-        self.purpose = Some(purpose);
+        self.requested_purpose = Some(purpose);
         let out = self.lease.request(gen, now);
         self.deliver(out, Some((peer, gen)));
     }

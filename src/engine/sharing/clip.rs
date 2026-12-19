@@ -4,8 +4,7 @@
 //!
 //! Catatan perilaku:
 //! - `ClipSync` dibuat malas pada panggilan pertama (butuh `cx.clipboard().caps()`).
-//! - Caps peer tidak tersedia ke kait: diasumsikan teks+berkas. Aman, sebab tiap ujung
-//!   memeriksa caps-nya sendiri (`handle_offer`/`handle_announce`/`dest_supports`).
+//! - Format clipboard dan dukungan mesh mengikuti negosiasi setiap sesi.
 //! - Izin peer dibaca ulang dari `cx.perms` tiap panggilan (PermsChanged tidak sampai
 //!   ke kait, TIKET T3) lalu diteruskan sebagai `peer_updated`.
 //! - Penanda `ours` dari adaptor hanya dipercaya untuk token tulisan terakhir kita
@@ -83,8 +82,7 @@ pub(crate) struct ClipSession {
     pub peer_is_controller: bool,
     /// `cx.binding(peer).generation()`.
     pub generation: u64,
-    /// Peer mengiklankan `Caps::CLIP_MESH`.
-    pub mesh: bool,
+    pub caps: Caps,
 }
 
 struct PeerRec {
@@ -132,10 +130,7 @@ pub(crate) struct ClipPart {
     announced: BTreeMap<DeviceId, (u64, u64)>,
     pending_requests: BTreeMap<RequestKey, (u64, DeviceId, Retry)>,
     pending_local: BTreeMap<u64, Retry>,
-}
-
-fn sync_caps() -> Caps {
-    Caps::CLIP_TEXT | Caps::CLIP_FILES
+    pending_text: Option<(u64, Retry)>,
 }
 
 impl ClipPart {
@@ -153,6 +148,7 @@ impl ClipPart {
             announced: BTreeMap::new(),
             pending_requests: BTreeMap::new(),
             pending_local: BTreeMap::new(),
+            pending_text: None,
             write_token: None,
             read_fail_token: None,
             written_offer: None,
@@ -168,10 +164,11 @@ impl ClipPart {
     // ------------------------------------------------------------ dasar
 
     fn ensure(&mut self, cx: &mut HookCtx<'_>) {
-        if self.sync.is_some() {
+        let caps = cx.clipboard().caps();
+        if let Some(sync) = self.sync.as_mut() {
+            sync.set_caps(caps);
             return;
         }
-        let caps = cx.clipboard().caps();
         let mut s = ClipSync::new(self.me, self.name.clone(), caps);
         let env = Self::env(cx);
         self.initial_token = Some(env.token);
@@ -315,6 +312,7 @@ impl ClipPart {
                     }
                 }
                 Output::ReadLocal { version } => {
+                    let previous = self.pending_text.take().filter(|(v, _)| *v == version);
                     let read = cx.clipboard().read();
                     let env = Self::env(cx);
                     let outs = match read {
@@ -327,6 +325,19 @@ impl ClipPart {
                         }
                         Ok(_) => self.sync().on_local_read_failed(version, env),
                         Err(e) => {
+                            if e.kind() == io::ErrorKind::WouldBlock
+                                && self.sync().needs_text_read(version, env.token)
+                            {
+                                let mut retry = previous.map_or_else(
+                                    || Retry::new(env.token, env.now),
+                                    |(_, retry)| retry,
+                                );
+                                if retry.remaining > 0 {
+                                    retry.remaining -= 1;
+                                    self.pending_text = Some((version, retry));
+                                    continue;
+                                }
+                            }
                             // Beberapa peer bisa meminta salinan yang sama.
                             if self.read_fail_token.replace(env.token) != Some(env.token) {
                                 cx.emit(EngineEvent::Notice {
@@ -430,6 +441,10 @@ impl ClipPart {
                 }
                 Output::Status(s) => {
                     self.status = s.into();
+                    if s == SyncStatus::Idle {
+                        self.origin = None;
+                        self.recipient = None;
+                    }
                     if s == SyncStatus::Receiving {
                         if let Some((source, dest)) = self.sync().preparing_route() {
                             let name = |endpoint| match endpoint {
@@ -633,11 +648,7 @@ impl ClipPart {
             session: s.generation,
             mine,
             theirs,
-            caps: if s.mesh {
-                sync_caps() | Caps::CLIP_MESH
-            } else {
-                sync_caps()
-            },
+            caps: s.caps,
         };
         self.drive(cx, |c, env| c.peer_up(peer, info, env))
     }
@@ -1001,6 +1012,22 @@ impl ClipPart {
 
     fn retry_reads(&mut self, cx: &mut HookCtx<'_>, now: Instant) -> Vec<ClipReqK2> {
         let mut out = Vec::new();
+        if let Some((version, retry)) = self.pending_text {
+            let env = Env {
+                now,
+                token: cx.clipboard().change_token(),
+            };
+            if retry.token == env.token
+                && now.saturating_duration_since(retry.since) < crate::clip_sync::FETCH_TIMEOUT
+                && self.sync().needs_text_read(version, env.token)
+            {
+                out.extend(self.run(cx, vec![Output::ReadLocal { version }]));
+            } else {
+                self.pending_text = None;
+                let failed = self.sync().on_local_read_failed(version, env);
+                out.extend(self.run(cx, failed));
+            }
+        }
         for (id, mut retry) in std::mem::take(&mut self.pending_local) {
             let Some(job) = self.sync().waiting_id(id) else {
                 continue;
@@ -1268,7 +1295,7 @@ mod tests {
             name: "lawan".into(),
             peer_is_controller: hub_peer,
             generation: 1,
-            mesh: false,
+            caps: Caps::CLIP_TEXT | Caps::CLIP_FILES,
         };
         r.part.session_up_k2(cx!(r), peer, s);
         r
@@ -1632,7 +1659,7 @@ mod tests {
                 name: "lawan".into(),
                 peer_is_controller: false,
                 generation: 2,
-                mesh: false,
+                caps: Caps::CLIP_TEXT | Caps::CLIP_FILES,
             },
         );
         r.h.external_set_text("new");
@@ -1742,7 +1769,7 @@ mod tests {
                 name: "tujuan kedua".into(),
                 peer_is_controller: false,
                 generation: 1,
-                mesh,
+                caps: Caps::CLIP_TEXT | if mesh { Caps::CLIP_MESH } else { Caps::empty() },
             },
         );
         r.msg(
@@ -1752,6 +1779,227 @@ mod tests {
                 kind: crate::proto::ClipKind::Text { bytes: 4 },
             },
         );
+    }
+
+    #[test]
+    fn busy_text_read_recovers_once_for_explicit_send_and_remote_fetch() {
+        for remote_fetch in [false, true] {
+            let mut r = rig(remote_fetch, FocusView::Local);
+            r.h.external_set_text("copy");
+            r.tick(300);
+            r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+            if remote_fetch {
+                r.msg(HUB, Message::ClipFetch { version: 1 });
+            } else {
+                r.part
+                    .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            }
+            r.tick(350);
+            r.host.clip.read_error = None;
+            r.tick(400);
+            r.tick(450);
+            assert_eq!(r.h.read_count(), 1);
+            assert!(r.host.events.is_empty());
+            if remote_fetch {
+                assert!(
+                    matches!(r.host.sent.last(), Some((HUB, Message::ClipData { text, .. })) if text == "copy")
+                );
+            } else {
+                assert!(matches!(
+                    r.host.sent.last(),
+                    Some((T1, Message::ClipOffer { explicit: true, .. }))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn busy_text_read_stops_on_new_copy_pause_revocation_or_timeout() {
+        for stop in 0..4 {
+            let mut r = rig(true, FocusView::Local);
+            r.h.external_set_text("original");
+            r.tick(300);
+            r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+            r.msg(HUB, Message::ClipFetch { version: 1 });
+            r.host.clip.read_error = None;
+            match stop {
+                0 => {
+                    r.h.external_set_text("replacement");
+                }
+                1 => {
+                    r.part
+                        .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(true));
+                }
+                2 => r.host.perms.get_mut(&HUB).unwrap().0.clip_read = false,
+                _ => {}
+            }
+            r.tick(if stop == 3 { 6000 } else { 350 });
+            assert_eq!(r.h.read_count(), 0);
+            assert!(r.part.pending_text.is_none());
+            assert!(!r
+                .sent_kinds()
+                .iter()
+                .any(|msg| matches!(msg, Message::ClipData { .. })));
+        }
+    }
+
+    #[test]
+    fn busy_text_read_exhausts_retries_then_allows_manual_retry() {
+        let mut r = rig(false, FocusView::Local);
+        r.h.external_set_text("original");
+        r.host.clip.read_error = Some(io::ErrorKind::WouldBlock);
+        let send = EngineCommand::ClipboardSend { peer: T1 };
+        r.part.on_command_k2(cx!(r), &send);
+        for time in [50, 100, 150, 200] {
+            r.tick(time);
+        }
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+        assert_eq!(r.host.events.len(), 1);
+        assert!(r.host.sent.is_empty());
+        r.host.clip.read_error = None;
+        r.part.on_command_k2(cx!(r), &send);
+        assert_eq!(r.part.view().status, ClipboardStatus::Sending);
+    }
+
+    #[test]
+    fn clipboard_regression_legacy_fetch_response_does_not_wait_for_a_result() {
+        let mut r = rig(true, FocusView::Local);
+        r.h.external_set_text("local");
+        r.tick(300);
+        r.msg(HUB, Message::ClipFetch { version: 1 });
+        assert!(matches!(
+            r.host.sent.last(),
+            Some((HUB, Message::ClipData { .. }))
+        ));
+        assert_eq!(r.part.view().status, ClipboardStatus::Idle);
+    }
+
+    #[test]
+    fn clipboard_regression_pause_or_permission_loss_ends_fetch_and_discards_reply() {
+        for pause in [true, false] {
+            let mut r = rig(false, FocusView::Local);
+            announce_text_from_t2(&mut r, true);
+            if pause {
+                r.part
+                    .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(true));
+                r.part
+                    .on_command_k2(cx!(r), &EngineCommand::ClipboardPause(false));
+                assert_eq!(r.part.view().status, ClipboardStatus::Idle);
+                assert!(r.part.view().origin.is_none());
+            } else {
+                r.host.perms.get_mut(&T2).unwrap().0.clip_write = false;
+                r.tick(1);
+                assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+            }
+            r.msg(
+                T2,
+                Message::ClipData {
+                    version: 1,
+                    text: "late".into(),
+                },
+            );
+            assert!(r.h.writes().is_empty());
+        }
+    }
+
+    #[test]
+    fn clipboard_regression_local_format_changes_do_not_require_restart() {
+        let mut r = rig(true, FocusView::Local);
+        r.h.set_caps(crate::ports::ClipCaps::default());
+        r.msg(HUB, offer_text(1, true, "unsupported"));
+        assert!(r.h.writes().is_empty());
+        r.h.set_caps(crate::ports::ClipCaps {
+            text: true,
+            files: false,
+        });
+        r.msg(HUB, offer_text(2, true, "supported"));
+        assert_eq!(r.h.content(), ClipContent::Text("supported".into()));
+    }
+
+    #[test]
+    fn remote_fetch_survives_our_own_busy_retry_but_not_a_subsequent_local_edit() {
+        for edit in [false, true] {
+            let mut r = rig(false, FocusView::Local);
+            r.host.clip.write_busy = true;
+            r.msg(T1, offer_text(1, true, "older"));
+            announce_text_from_t2(&mut r, true);
+            r.host.clip.write_busy = false;
+            r.tick(300);
+            assert_eq!(r.h.content(), ClipContent::Text("older".into()));
+            if edit {
+                r.h.external_set_text("local");
+            }
+            r.msg(
+                T2,
+                Message::ClipData {
+                    version: 1,
+                    text: "next".into(),
+                },
+            );
+            assert_eq!(
+                r.h.content(),
+                ClipContent::Text(if edit { "local" } else { "next" }.into())
+            );
+        }
+    }
+
+    #[test]
+    fn clipboard_regression_new_local_copy_wins_during_remote_fetch_before_poll() {
+        for mesh in [false, true] {
+            let mut r = rig(false, FocusView::Local);
+            r.tick(0);
+            announce_text_from_t2(&mut r, mesh);
+            assert!(matches!(
+                r.host.sent.last(),
+                Some((T2, Message::ClipFetch { .. }))
+            ));
+            r.h.external_set_text("local edit");
+            r.msg(
+                T2,
+                Message::ClipData {
+                    version: 1,
+                    text: "late".into(),
+                },
+            );
+            assert_eq!(r.h.content(), ClipContent::Text("local edit".into()));
+            assert!(r.h.writes().is_empty());
+            r.tick(300);
+            r.part
+                .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+            assert!(matches!(
+                r.host.sent.last(),
+                Some((T1, Message::ClipOffer { payload: ClipPayload::Text(text), .. })) if text == "local edit"
+            ));
+        }
+    }
+
+    #[test]
+    fn clipboard_regression_sensitive_marker_invalidates_cached_local_text() {
+        let (mut r, _) = waiting_for_t1();
+        let sent = r.host.sent.len();
+        r.h.set_sensitive(true);
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        assert_eq!(r.host.sent.len(), sent);
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
+        r.h.external_set_text("shareable");
+        r.h.set_sensitive(false);
+        r.part
+            .on_command_k2(cx!(r), &EngineCommand::ClipboardSend { peer: T1 });
+        assert!(matches!(
+            r.host.sent.last(),
+            Some((T1, Message::ClipOffer { payload: ClipPayload::Text(text), .. })) if text == "shareable"
+        ));
+    }
+
+    #[test]
+    fn clipboard_regression_disconnected_source_cannot_leave_receiving_stuck() {
+        let mut r = rig(false, FocusView::Local);
+        announce_text_from_t2(&mut r, true);
+        assert_eq!(r.part.view().status, ClipboardStatus::Receiving);
+        r.part.session_down_k2(cx!(r), T2);
+        r.tick(10_000);
+        assert_eq!(r.part.view().status, ClipboardStatus::Failed);
     }
 
     #[test]

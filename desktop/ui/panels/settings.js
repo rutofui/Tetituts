@@ -29,6 +29,8 @@ export function mount(root, ctx) {
   let retrying = false;
   let picking = false;
   let installing = false;
+  let relaunching = false;
+  const restartPending = () => installing || relaunching;
   let support = ctx.state?.get?.()?.support;
   let backends = ctx.state?.get?.()?.backends;
 
@@ -134,7 +136,7 @@ export function mount(root, ctx) {
       if (key && !excluded.includes(key)) controls.chord_key.value = key;
     }
     startup.hidden = !!backends?.named_profile;
-    controls.autostart.disabled = startup.hidden;
+    controls.autostart.disabled = startup.hidden || restartPending();
   }
   updateSessionControls();
   chordBox.append(controls.chord_key);
@@ -192,7 +194,6 @@ export function mount(root, ctx) {
   const restart = el("p", { class: "settings-hint", "data-role": "experimental_restart" }, "Save and restart the app to apply these changes.");
   const restartButton = el("button", { type: "button", "data-action": "restart-backends" }, "Restart Tetituts");
   restartButton.hidden = true;
-  let relaunching = false;
   const availableRows = el("div", { class: "settings-experimental" });
   const unavailable = el("details", { class: "settings-unavailable" });
   const unavailableSummary = el("summary");
@@ -244,7 +245,7 @@ export function mount(root, ctx) {
   const draft = createSettingsDraft(draftValue,
     field => field === "autostart" ? !backends?.named_profile : !field.startsWith("exp_") || !controls[field].hasAttribute("disabled"));
   const { effective, hasChanges } = draft;
-  const canSave = (dirty = hasChanges()) => !!draft.latest && dirty && !saving && !picking && !installing;
+  const canSave = (dirty = hasChanges()) => !!draft.latest && dirty && !saving && !picking && !restartPending();
   const syncDirty = () => {
     const dirty = hasChanges();
     if (dirty) {
@@ -257,7 +258,7 @@ export function mount(root, ctx) {
     dirtyNote.hidden = !dirty;
     if (!dirty && doc.activeElement === discard) save.focus?.({ preventScroll: true });
     discard.hidden = !dirty;
-    discard.disabled = !draft.latest || saving || picking || installing;
+    discard.disabled = !draft.latest || saving || picking || restartPending();
     // Keep the footer's focus target when Discard disappears or a save completes.
     if (canSave(dirty)) save.removeAttribute("aria-disabled");
     else save.setAttribute("aria-disabled", "true");
@@ -286,10 +287,10 @@ export function mount(root, ctx) {
     if (listener.textContent !== status) listener.textContent = status;
     listener.setAttribute("data-state", mismatch ? "error" : actual.listening ? "listening" : "off");
     retry.hidden = !mismatch;
-    retry.disabled = retrying || saving || hasChanges();
+    retry.disabled = retrying || saving || restartPending() || hasChanges();
   }
   on(retry, "click", async () => {
-    if (retry.hidden || retry.disabled || installing) return;
+    if (retry.hidden || retry.disabled) return;
     retrying = true;
     showListener();
     try { await ctx.ipc.invoke("set_listening", { on: true }); }
@@ -307,7 +308,7 @@ export function mount(root, ctx) {
     if (mine("controller")) controls.controller.checked = !!s.controller;
     if (mine("shared_pointer")) controls.shared_pointer.checked = !!s.shared_pointer;
     // Setelan yang sudah menyala (mis. berkas dari OS lain) tetap bisa dimatikan.
-    const lock = installing || (sharedOff && !controls.shared_pointer.checked);
+    const lock = restartPending() || (sharedOff && !controls.shared_pointer.checked);
     controls.shared_pointer.disabled = lock;
     if (lock) controls.shared_pointer.setAttribute("disabled", "");
     else controls.shared_pointer.removeAttribute("disabled");
@@ -357,7 +358,7 @@ export function mount(root, ctx) {
     if (restart.textContent !== message) restart.textContent = message;
     restart.hidden = !message;
     restartButton.hidden = !pending.length && !retryPortal;
-    restartButton.disabled = dirty || picking || saving || installing || relaunching;
+    restartButton.disabled = dirty || picking || saving || restartPending();
     const hint = (key, text) => {
       const note = hints[key];
       if (note.textContent !== text) note.textContent = text;
@@ -382,10 +383,27 @@ export function mount(root, ctx) {
       ? "Use the desktop portals to share input. Approve the system prompts after restart. File transfers also work without input access."
       : `${input}, ${target}, ${clipboard}. Check your desktop portal permissions if a feature is missing.`);
   }
+  // Both operations can end the process. Freeze edits immediately, then
+  // restore availability from the latest session if the operation fails.
+  function lockForRestart() {
+    const locked = [...Object.values(controls), pick, save].filter(node => !node.hasAttribute("disabled"));
+    for (const node of locked) node.setAttribute("disabled", "");
+    updateButton.disabled = relaunching;
+    syncDirty();
+    return () => {
+      if (!alive) return;
+      for (const node of locked) node.removeAttribute("disabled");
+      updateButton.disabled = false;
+      updateSessionControls();
+      showSupport();
+      fill();
+      syncDirty();
+    };
+  }
   on(restartButton, "click", async () => {
-    if (restartButton.hidden || restartButton.disabled || hasChanges() || relaunching) return;
+    if (restartButton.hidden || restartButton.disabled || hasChanges() || restartPending()) return;
     relaunching = true;
-    restartButton.disabled = true;
+    const unlock = lockForRestart();
     restartButton.setAttribute("aria-busy", "true");
     formErr.textContent = "";
     try {
@@ -395,7 +413,7 @@ export function mount(root, ctx) {
     } finally {
       relaunching = false;
       restartButton.removeAttribute("aria-busy");
-      if (alive) syncDirty();
+      unlock();
     }
   });
   function showSupport() {
@@ -411,7 +429,7 @@ export function mount(root, ctx) {
         available.wayland ? supportFor(support, { os: "linux_wayland", route: "lan" }) : LABEL_NOT_IN_BUILD,
     };
     for (const [k, node] of Object.entries(supports)) renderSupportLabel(node, labels[k]);
-    if (installing) return;
+    if (restartPending()) return;
     // Keep settings from other devices/builds intact until their backend is available.
     const inert = {
       drag_native: !available.drag,
@@ -507,7 +525,7 @@ export function mount(root, ctx) {
   }
 
   async function doPick() {
-    if (picking || installing) return;
+    if (picking || restartPending()) return;
     picking = true;
     syncDirty();
     pick.setAttribute("aria-disabled", "true");
@@ -576,10 +594,10 @@ export function mount(root, ctx) {
   subscriptions.add(stopProgress);
 
   async function doUpdate(onLaunch = false) {
-    if (checkingOrInstalling) return;
+    if (checkingOrInstalling || (relaunching && !onLaunch)) return;
     checkingOrInstalling = true;
     let restarting = false;
-    let locked = [];
+    let unlock;
     updateButton.setAttribute("aria-disabled", "true");
     updateButton.setAttribute("aria-busy", "true");
     try {
@@ -589,7 +607,7 @@ export function mount(root, ctx) {
         if (!alive) return;
         updateStatus.textContent = availableVersion ? versionReady() : "Tetituts is up to date.";
         ctx.update_available?.(availableVersion);
-        if (!availableVersion || !onLaunch || os === "macos" || !autoUpdate.checked) {
+        if (!availableVersion || !onLaunch || relaunching || os === "macos" || !autoUpdate.checked) {
           if (availableVersion && onLaunch) announceUpdate(`Tetituts ${availableVersion} is available.`);
           return;
         }
@@ -600,9 +618,7 @@ export function mount(root, ctx) {
         return;
       }
       installing = true;
-      // Pembaruan bisa memulai ulang aplikasi begitu unduhan selesai.
-      locked = [...Object.values(controls), pick, save].filter((node) => !node.hasAttribute("disabled"));
-      for (const node of locked) node.setAttribute("disabled", "");
+      unlock = lockForRestart();
       ctx.dismiss_notice?.(updateNotice);
       updateStatus.textContent = "Checking whether Tetituts can restart…";
       progress.removeAttribute("value");
@@ -636,8 +652,7 @@ export function mount(root, ctx) {
       if (!restarting) {
         checkingOrInstalling = false;
         installing = false;
-        for (const node of locked) node.removeAttribute("disabled");
-        if (locked.length) showSupport();
+        unlock?.();
         updateButton.removeAttribute("aria-disabled");
         updateButton.removeAttribute("aria-busy");
       }

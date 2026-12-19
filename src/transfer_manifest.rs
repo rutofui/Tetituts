@@ -44,6 +44,29 @@ pub struct ValidatedManifest {
     total_file_bytes: u64,
 }
 
+/// Top-level names in result-index order. An explicit directory takes its own
+/// index even if a child appeared first. Implicit directories take their first
+/// child's index. Both the manager and the receiver use this indexing.
+pub(crate) fn top_level_entries<'a>(paths: impl Iterator<Item = &'a str>) -> Vec<(u32, String)> {
+    let mut by_name = HashMap::new();
+    for (index, path) in paths.enumerate() {
+        match path.split_once('/') {
+            Some((first, _)) => {
+                by_name.entry(first).or_insert(index as u32);
+            }
+            None => {
+                by_name.insert(path, index as u32);
+            }
+        }
+    }
+    let mut tops: Vec<_> = by_name
+        .into_iter()
+        .map(|(name, index)| (index, name.to_owned()))
+        .collect();
+    tops.sort_unstable_by_key(|(index, _)| *index);
+    tops
+}
+
 impl ValidatedManifest {
     pub fn entries(&self) -> &[ManifestEntry] {
         &self.entries

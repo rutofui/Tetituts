@@ -948,6 +948,91 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
 }
 
 #[test]
+fn cross_screen_drag_reconnects_to_the_original_folder_without_a_second_prompt() {
+    use tetituts::engine::api::FileOptions;
+    use tetituts::proto::{FolderGesture as G, Os};
+
+    let (source, replies) = std::sync::mpsc::sync_channel(8);
+    let (target, gestures) = std::sync::mpsc::sync_channel(8);
+    let r = Rig::with(|name, mut opts| {
+        let sending = name == "hub";
+        opts.os = Some(if sending { Os::Windows } else { Os::Macos });
+        opts.folder_drag = Some(if sending {
+            source.clone()
+        } else {
+            target.clone()
+        });
+        opts
+    });
+    r.a.call_ok(Cmd::SetFileOptions {
+        peer: r.b.id,
+        files: FileOptions {
+            cross_screen: true,
+            ..Default::default()
+        },
+    });
+    r.b.call_ok(Cmd::SetFileOptions {
+        peer: r.a.id,
+        files: FileOptions {
+            allow_drop: true,
+            ..Default::default()
+        },
+    });
+    let state = r.a.expect_state("drag edge to target", |s| {
+        s.file_edges().iter().any(|e| e.peer == r.b.id)
+    });
+    let edge = Box::new(
+        state
+            .file_edges()
+            .into_iter()
+            .find(|e| e.peer == r.b.id)
+            .unwrap(),
+    );
+    let offer = edge.new_gesture().unwrap();
+    let folder = r.scratch.path().join("finder");
+    fs::create_dir(&folder).unwrap();
+    let src = write_file(r.scratch.path(), "resume.bin", 4 * MIB, 11);
+    for event in [
+        G::Enter {
+            monitor: edge.target_monitor.clone(),
+            count: 1,
+            x: 0,
+            y: 123,
+        },
+        G::Release { x: 200, y: 333 },
+    ] {
+        r.a.call_ok(Cmd::SendGesture {
+            edge: edge.clone(),
+            offer,
+            event,
+        });
+    }
+    assert!(matches!(
+        gestures.recv_timeout(WAIT).unwrap().event,
+        G::Enter { .. }
+    ));
+    r.b.call_ok(Cmd::AnswerGesture {
+        notice: Box::new(gestures.recv_timeout(WAIT).unwrap()),
+        folder: Some(folder.clone()),
+    });
+    assert_eq!(replies.recv_timeout(WAIT).unwrap().event, G::Placed);
+    r.rb.throttle(Some(2 * MIB as u64));
+    r.a.call_ok(Cmd::SendDroppedFiles {
+        edge,
+        offer,
+        paths: vec![src.clone()],
+    });
+    answer(&r.b, offer, true);
+    wait_transfer(&r.b, offer, "partial drag", |t| progress_at_least(t, 40));
+    r.rb.cut();
+    wait_done(&r.a, offer);
+    wait_done(&r.b, offer);
+    assert_same_file(&src, &folder.join("resume.bin"));
+    assert_eq!(names(&folder), ["resume.bin"]);
+    assert!(!recv_dir(&r.b).join("resume.bin").exists());
+}
+
+#[test]
 fn edge_send_needs_only_directional_file_permissions_for_a_folder() {
     use tetituts::engine::api::FileOptions;
     let a = TestPeer::start(PeerOpts::new("source").sharing());

@@ -110,13 +110,15 @@ impl TransferMgr {
         }
         let mut chosen: Vec<(u32, PublishAction)> = Vec::new();
         let mut invalid: Vec<String> = Vec::new();
+        let mut pending: std::collections::HashMap<_, _> = x
+            .conflicts
+            .iter()
+            .filter_map(|&idx| x.name_of(idx).map(|name| (name, idx)))
+            .collect();
         for (name, action) in actions {
-            let Some(&(idx, _)) = x.top.iter().find(|(_, n)| *n == name) else {
+            let Some(&idx) = pending.get(name.as_str()) else {
                 continue;
             };
-            if !x.conflicts.contains(&idx) || chosen.iter().any(|(i, _)| *i == idx) {
-                continue;
-            }
             let a = match action {
                 EntryAction::Rename(n) => {
                     if crate::transfer_storage::validate_publish_name(&n).is_err() {
@@ -128,6 +130,7 @@ impl TransferMgr {
                 EntryAction::Skip => PublishAction::Skip,
                 EntryAction::Retry => PublishAction::Keep,
             };
+            pending.remove(name.as_str());
             chosen.push((idx, a));
         }
         for n in invalid {
@@ -198,6 +201,9 @@ impl TransferMgr {
         };
         if x.role != Role::In || x.phase != Phase::Preparing || x.flags.attempt != attempt {
             return out;
+        }
+        if x.deadline.is_some_and(|deadline| now >= deadline) {
+            return self.tick(now);
         }
         let peer = x.peer;
         match position {
@@ -328,33 +334,23 @@ impl TransferMgr {
         if x.role != Role::In || x.phase != Phase::Publishing {
             return out;
         }
-        let mut conflicts: Vec<u32> = Vec::new();
         for (idx, res) in results {
-            if x.name_of(idx).is_none() {
+            if x.name_of(idx).is_none() || x.outcomes.contains_key(&idx) {
                 continue;
             }
-            x.conflicts.retain(|c| *c != idx);
             if let Some(outcome) = final_outcome(res) {
+                x.conflicts.remove(&idx);
                 x.outcomes.insert(idx, outcome);
             } else {
-                conflicts.push(idx);
+                x.conflicts.insert(idx);
             }
         }
         // Entri tanpa hasil dan tanpa konflik dianggap gagal (tidak menggantung).
-        let unresolved: Vec<u32> = x
-            .top
-            .iter()
-            .map(|(i, _)| *i)
-            .filter(|i| {
-                !x.outcomes.contains_key(i) && !conflicts.contains(i) && !x.conflicts.contains(i)
-            })
-            .collect();
-        for i in unresolved {
-            x.outcomes.insert(i, EntryOutcome::Failed);
+        for (idx, _) in &x.top {
+            if !x.conflicts.contains(idx) {
+                x.outcomes.entry(*idx).or_insert(EntryOutcome::Failed);
+            }
         }
-        x.conflicts.extend(conflicts);
-        x.conflicts.sort_unstable();
-        x.conflicts.dedup();
         if !x.conflicts.is_empty() {
             x.phase = Phase::Conflict;
             let deadline = *x.conflict_deadline.get_or_insert(now + CONFLICT_TIMEOUT);
@@ -398,9 +394,15 @@ impl TransferMgr {
                 why: reject_text(other).into(),
             },
         };
+        self.terminals.insert(
+            (peer, offer),
+            super::RetainedReply {
+                purpose: x.purpose,
+                record: TerminalRecord::Cancelled(record),
+                at: now,
+            },
+        );
         self.end(now, offer, term, CleanupReason::Cancelled, None, None, out);
-        self.terminals
-            .insert((peer, offer), (TerminalRecord::Cancelled(record), now));
     }
 
     pub(super) fn accept_in(&mut self, now: Instant, offer: OfferId, out: &mut Vec<Effect>) {
@@ -459,8 +461,14 @@ impl TransferMgr {
             x.outcomes.iter().map(|(i, o)| (*i, o.clone())).collect();
         let results = entry_results(&x.top, &x.outcomes);
         let msg = transfer_done_bounded(offer, wire);
-        self.terminals
-            .insert((peer, offer), (TerminalRecord::Done(msg.clone()), now));
+        self.terminals.insert(
+            (peer, offer),
+            super::RetainedReply {
+                purpose: x.purpose,
+                record: TerminalRecord::Done(msg.clone()),
+                at: now,
+            },
+        );
         out.push(Effect::Send { peer, msg });
         self.end(
             now,

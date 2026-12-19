@@ -87,13 +87,21 @@ impl XferPart {
         let direct = origin.id == peer && destination == self.me.id;
         // Only a direct drag can consume a one-shot local folder selection.
         let drop_dir = if purpose == Purpose::Drag {
-            if !direct || !self.available(id) {
+            if !direct {
                 return Err(RejectReason::Declined);
             }
-            Some(
-                cx.take_drop_folder(peer, id)
-                    .ok_or(RejectReason::Declined)?,
-            )
+            if self.mgr.known_drag(cx.now(), peer, id) {
+                // A retry can only resume the original receiver or replay its
+                // answer. Never resolve the folder again, even after reconnect.
+                None
+            } else if self.available(id) {
+                Some(
+                    cx.take_drop_folder(peer, id)
+                        .ok_or(RejectReason::Declined)?,
+                )
+            } else {
+                return Err(RejectReason::Declined);
+            }
         } else {
             None
         };

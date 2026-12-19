@@ -2,15 +2,19 @@ import { deviceLabel } from "./device-label.js";
 
 // PeerView reports the last Hello, not a delivery receipt. Keep direction,
 // reachability and advertised support separate, including older snapshots.
-export function clipboardAccess(peer) {
-  const has = name => !Array.isArray(peer.caps) || peer.caps.includes(name);
+const supports = (caps, name) => !Array.isArray(caps) || caps.includes(name);
+
+export function clipboardAccess(peer, localCaps) {
+  const text = supports(localCaps, "clip_text");
+  const files = supports(localCaps, "clip_files");
   return {
     connected: !!peer.online && !peer.pending_pair,
     outgoing: !!(peer.my_perms?.clip_read && peer.their_perms?.clip_write),
     incoming: !!(peer.their_perms?.clip_read && peer.my_perms?.clip_write),
-    text: has("clip_text"),
-    files: has("clip_files"),
-    mesh: has("clip_mesh"),
+    local: text || files,
+    text: text && supports(peer.caps, "clip_text"),
+    files: files && supports(peer.caps, "clip_files"),
+    mesh: supports(localCaps, "clip_mesh") && supports(peer.caps, "clip_mesh"),
   };
 }
 
@@ -20,7 +24,12 @@ export function clipboardScope(state) {
   if (state.clipboard.paused) return {
     kind: "paused", summary: "Sharing paused. Copies made while paused stay local when you resume.",
   };
-  const peers = (state.peers ?? []).map(p => ({ id: p.id, ...clipboardAccess(p) })).filter(p => p.connected);
+  const caps = state.backends?.caps;
+  if (!supports(caps, "clip_text")) {
+    const help = state.backends.session === "wayland" ? " Check Wayland access in Settings." : "";
+    return { kind: "unsupported", summary: `Text sharing is unavailable on this computer.${help}` };
+  }
+  const peers = (state.peers ?? []).map(p => ({ id: p.id, ...clipboardAccess(p, caps) })).filter(p => p.connected);
   if (!peers.length) return { kind: "offline", summary: "No paired device is connected." };
   const supported = peers.filter(p => p.text);
   if (!supported.length) return { kind: "unsupported", summary: "No connected device supports clipboard text." };

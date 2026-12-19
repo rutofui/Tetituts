@@ -11,7 +11,7 @@ import { errText, setText, shout, transferElements } from "./transfer/view.js";
 
 const TRANSFER_EVENT = "tetituts://transfer";
 
-const ANSWER_HOLD_MS = 8000;
+const CONFIRM_HOLD_MS = 8000;
 const RESOLVE_HOLD_MS = 5000;
 
 export function mount(root, ctx) {
@@ -20,14 +20,13 @@ export function mount(root, ctx) {
   let state = null;
   const tracker = createTransferTracker();
   const answers = new Map(); // offer -> pending answer or retry message, scoped to that offer
-  const cancelling = new Set(); // offer yang permintaan batalnya sudah dikirim
+  const cancelling = new Map(); // offer -> cancellation awaiting the engine's state
   // offer -> tanda tangan konflik saat transfer_resolve dikirim. Balasan IPC hanya berarti
   // perintah diterima; hasilnya tiba lewat snapshot/event. Kunci dilepas saat konflik itu
   // berubah (fase atau daftar entri), saat perintah gagal, atau setelah RESOLVE_HOLD_MS tanpa
   // perubahan (mis. engine menolak semua nama dengan Notice).
   const resolving = new Map();
   const conflictSig = (t) => JSON.stringify([t.state?.type, t.state?.entries ?? null]);
-  const latestResolve = new Map(); // offer -> pengiriman transfer_resolve terbaru (untuk pesan hasil)
   const choices = new Map(); // offer -> Map(entry -> action)
   const drafts = new Map(); // offer -> Map(entry -> teks input nama)
   const notes = new Map(); // offer -> pesan galat/info lokal
@@ -82,23 +81,28 @@ export function mount(root, ctx) {
     for (const t of state?.transfers ?? []) {
       live.add(t.offer);
       const answer = answers.get(t.offer);
-      if (answer && (!needsAnswer(t) || answer.sig !== transferSignature(t))) clearAnswer(t.offer);
+      if (answer && (!needsAnswer(t) || answer.sig !== transferSignature(t))) clearRequest(answers, t.offer);
       if (t.state?.type !== "conflict") { choices.delete(t.offer); drafts.delete(t.offer); }
       const held = resolving.get(t.offer);
-      if (held && held.sig !== conflictSig(t)) { clearTimeout(held.timer); resolving.delete(t.offer); }
-      if (!isActive(t)) cancelling.delete(t.offer);
+      if (held && held.sig !== conflictSig(t)) clearRequest(resolving, t.offer);
+      const cancel = cancelling.get(t.offer);
+      if (cancel && (!isActive(t) || needsAnswer(t) || cancel.peer !== t.peer || cancel.direction !== t.direction)) {
+        clearRequest(cancelling, t.offer);
+      }
+      if (cards.get(t.offer)?.li.getAttribute("data-state") !== t.state?.type) notes.delete(t.offer);
     }
-    for (const m of [choices, drafts, notes, seenStatus, cards, latestResolve, cancelling]) {
+    for (const m of [choices, drafts, notes, seenStatus, cards]) {
       for (const id of m.keys()) if (!live.has(id)) m.delete(id);
     }
-    for (const k of answers.keys()) if (!live.has(k)) clearAnswer(k);
-    for (const [k, held] of [...resolving]) if (!live.has(k)) { clearTimeout(held.timer); resolving.delete(k); }
+    for (const requests of [answers, resolving, cancelling]) {
+      for (const id of requests.keys()) if (!live.has(id)) clearRequest(requests, id);
+    }
   }
 
   // ---------------------------------------------------------------- daftar transfer
-  function clearAnswer(offer) {
-    clearTimeout(answers.get(offer)?.timer);
-    answers.delete(offer);
+  function clearRequest(requests, offer) {
+    clearTimeout(requests.get(offer)?.timer);
+    requests.delete(offer);
   }
 
   async function answerOffer(t, li, action) {
@@ -107,7 +111,7 @@ export function mount(root, ctx) {
     const request = { action, sig: transferSignature(t) };
     const retry = (error) => {
       if (dead || answers.get(offer) !== request) return;
-      clearAnswer(offer);
+      clearRequest(answers, offer);
       answers.set(offer, { error, sig: request.sig });
       render();
       shout(announce, `${t.label}. ${error}`);
@@ -115,13 +119,37 @@ export function mount(root, ctx) {
     answers.set(offer, request);
     // The IPC acknowledgement is not a state change. Wait for this offer's event
     // or snapshot, and never infer acceptance from a successful command alone.
-    request.timer = setTimeout(() => retry("No confirmation yet. Check the transfer before trying again."), ANSWER_HOLD_MS);
+    request.timer = setTimeout(() => retry("No confirmation yet. Check the transfer before trying again."), CONFIRM_HOLD_MS);
     request.timer?.unref?.();
     render();
     try {
       await ctx.ipc.invoke("transfer_answer", { offer, accept: action === "accept", ...(t.review && { token: t.review.token }) });
     } catch (e) {
       retry(`Failed: ${errText(e)} Try again.`);
+    }
+  }
+
+  async function cancelTransfer(t, li) {
+    const { offer, peer, direction } = t;
+    if (dead || cards.get(offer)?.li !== li || cancelling.has(offer)) return;
+    const request = { peer, direction };
+    const retry = (message) => {
+      if (dead || cancelling.get(offer) !== request) return;
+      clearRequest(cancelling, offer);
+      notes.set(offer, message);
+      render();
+      shout(announce, `${t.label}. ${message}`);
+    };
+    cancelling.set(offer, request);
+    notes.delete(offer);
+    request.timer = setTimeout(() => retry("Cancellation not confirmed. Check the transfer before trying again."), CONFIRM_HOLD_MS);
+    request.timer?.unref?.();
+    render();
+    shout(announce, `Waiting for confirmation to cancel ${t.label}.`);
+    try {
+      await ctx.ipc.invoke("transfer_cancel", { offer });
+    } catch (e) {
+      retry(`Failed: ${errText(e)}`);
     }
   }
 
@@ -136,12 +164,9 @@ export function mount(root, ctx) {
       ok = false;
       err = e;
     }
-    if (isCurrent && !isCurrent()) return ok;
+    if (dead || cancelling.has(offer) || (isCurrent && !isCurrent())) return ok;
     if (ok) { if (okMsg) notes.set(offer, okMsg); else notes.delete(offer); }
-    else {
-      notes.set(offer, `Failed: ${errText(err)}`);
-      cancelling.delete(offer);
-    }
+    else notes.set(offer, `Failed: ${errText(err)}`);
     render();
     const n = notes.get(offer);
     if (n) shout(announce, n);
@@ -156,7 +181,8 @@ export function mount(root, ctx) {
     drafts.set(t.offer, dr);
     const fk = (what, entry) => `t:${t.offer}|${what}|${entry}`;
     // Selama transfer_resolve berjalan, pilihan yang dikirim dikunci agar layar sama dengan yang diproses backend.
-    const locked = resolving.has(t.offer);
+    const locked = resolving.has(t.offer) || cancelling.has(t.offer);
+    const editable = () => !dead && !locked && cards.get(t.offer)?.li === li;
     const lock = (attrs) => (locked ? { ...attrs, "aria-disabled": "true" } : attrs);
     const ul = h("ul", { "data-conflicts": "" });
     const inputs = new Map();
@@ -168,7 +194,7 @@ export function mount(root, ctx) {
       inputs.set(entry, input);
       input.addEventListener("input", () => {
         const card = cards.get(t.offer);
-        if (card?.li !== li || resolving.has(t.offer)) return;
+        if (!editable()) return;
         dr.set(entry, input.value);
         // Editing invalidates even a bulk choice. Keep the live input node
         // and its selection, including during IME composition and progress events.
@@ -186,9 +212,9 @@ export function mount(root, ctx) {
         if (hadNote || cleared) card.sig = cardSig(t);
       });
       row.appendChild(input);
-      const pick = (action) => { if (resolving.has(t.offer)) return; ch.set(entry, action); notes.delete(t.offer); render(); };
+      const pick = (action) => { if (!editable()) return; ch.set(entry, action); notes.delete(t.offer); render(); };
       const doRename = () => {
-        if (resolving.has(t.offer)) return;
+        if (!editable()) return;
         const name = input.value ?? "";
         dr.set(entry, name);
         if (invalidPublishName(name)) {
@@ -217,7 +243,7 @@ export function mount(root, ctx) {
     li.appendChild(text("p", { class: "conflict-help" },
       "Retry save keeps the same name. Move the existing file first to free up that name. Tetituts preserves existing files."));
     if (entries.length > 1) {
-      const all = (action) => { if (resolving.has(t.offer)) return; for (const e of entries) ch.set(e, action); notes.delete(t.offer); render(); };
+      const all = (action) => { if (!editable()) return; for (const e of entries) ch.set(e, action); notes.delete(t.offer); render(); };
       li.appendChild(h("div", { class: "conflict-bulk", role: "group", "aria-label": "Actions for all conflicting names" },
         btn("Skip all", () => all({ type: "skip" }), lock({ "data-fk": `t:${t.offer}|skip-all` })),
         btn("Retry all saves", () => all({ type: "retry" }), lock({ "data-fk": `t:${t.offer}|retry-all` }))));
@@ -230,7 +256,7 @@ export function mount(root, ctx) {
         && (action.type !== "rename" || (action.name === value && !invalidPublishName(value)));
     });
     const apply = btn("Apply choices", () => {
-      if (cards.get(t.offer)?.li !== li || resolving.has(t.offer)) return;
+      if (!editable()) return;
       // Validate the visible value again in case the WebView missed an input event.
       if (!ready()) {
         for (const [entry, input] of inputs) {
@@ -249,15 +275,13 @@ export function mount(root, ctx) {
       const held = { sig: conflictSig(t), timer: null };
       const unlock = () => {
         if (resolving.get(t.offer) !== held) return;
-        clearTimeout(held.timer);
-        resolving.delete(t.offer);
+        clearRequest(resolving, t.offer);
         if (!dead) render();
       };
       resolving.set(t.offer, held);
-      latestResolve.set(t.offer, held);
       render(); // N3-3: tombol memberi tanda sibuk selama menunggu backend
       const actions = entries.map((entry) => ({ entry, action: ch.get(entry) }));
-      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Choices submitted.", () => resolving.get(t.offer) === held || latestResolve.get(t.offer) === held).then((ok) => {
+      call(t.offer, "transfer_resolve", { offer: t.offer, actions }, "Choices submitted.", () => resolving.get(t.offer) === held).then((ok) => {
         if (!ok) return unlock();
         // Engine menerima perintah; batas waktu cadangan dihitung sejak itu.
         if (dead || resolving.get(t.offer) !== held) return;
@@ -387,14 +411,7 @@ export function mount(root, ctx) {
 
     if (isActive(t) && !needsAnswer(t)) {
       if (cancelling.has(t.offer)) li.appendChild(text("p", { "data-cancel-sent": "" }, "Waiting for cancellation confirmation."));
-      else li.appendChild(btn("Cancel transfer", () => {
-        if (cancelling.has(t.offer)) return;
-        cancelling.add(t.offer);
-        notes.delete(t.offer);
-        render();
-        shout(announce, `Waiting for confirmation to cancel ${t.label}.`);
-        call(t.offer, "transfer_cancel", { offer: t.offer });
-      }, { "data-fk": `t:${t.offer}|cancel` }));
+      else li.appendChild(btn("Cancel transfer", () => cancelTransfer(t, li), { "data-fk": `t:${t.offer}|cancel` }));
     }
     if (isTerminal(t)) {
       li.appendChild(btn("Hide", () => hide([t.offer]), { "data-fk": `t:${t.offer}|hide`, "aria-label": `Hide ${t.label} from the list` }));
@@ -569,9 +586,9 @@ export function mount(root, ctx) {
       clipboard.unmount();
       clearTimeout(stallTimer);
       clearTimeout(focusTimer);
-      for (const offer of answers.keys()) clearAnswer(offer);
-      for (const held of resolving.values()) clearTimeout(held.timer);
-      resolving.clear();
+      for (const requests of [answers, resolving, cancelling]) {
+        for (const offer of requests.keys()) clearRequest(requests, offer);
+      }
       root.replaceChildren();
     },
   };

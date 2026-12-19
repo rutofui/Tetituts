@@ -55,6 +55,7 @@ pub struct PeerCfg {
 /// `HookHost` tiruan: pekerja berjalan inline (`inline`) atau ditahan di `held`.
 pub struct MockHost {
     pub peers: HashMap<DeviceId, PeerCfg>,
+    pub drop_folder: Option<(DeviceId, OfferId, PathBuf)>,
     pub sent: Vec<(DeviceId, Message)>,
     pub emitted: Vec<EngineEvent>,
     pub held: Vec<Held>,
@@ -83,6 +84,7 @@ impl MockHost {
         let (jobs_tx, jobs_rx) = mpsc::channel();
         MockHost {
             peers: HashMap::new(),
+            drop_folder: None,
             sent: Vec::new(),
             emitted: Vec::new(),
             held: Vec::new(),
@@ -102,7 +104,7 @@ impl MockHost {
             PeerCfg {
                 life: Arc::new(()),
                 gen,
-                caps: Default::default(),
+                caps: crate::proto::Caps::CLIP_TEXT | crate::proto::Caps::CLIP_FILES,
                 perms: full_perms(),
                 dialer,
                 route: RouteClass::Fast,
@@ -125,6 +127,12 @@ impl MockHost {
 }
 
 impl HookHost for MockHost {
+    fn take_drop_folder(&mut self, peer: DeviceId, offer: OfferId) -> Option<PathBuf> {
+        self.drop_folder
+            .take_if(|(p, o, _)| *p == peer && *o == offer)
+            .map(|(_, _, dir)| dir)
+    }
+
     fn send(&mut self, peer: DeviceId, msg: Message) -> Result<(), SendError> {
         if self.peers.contains_key(&peer) {
             self.sent.push((peer, msg));

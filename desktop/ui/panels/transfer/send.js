@@ -12,6 +12,7 @@ export function createFileSender(root, ctx, render) {
   let recipients = [];
   let selected = null; // Recipient and route as reviewed, for either selection gesture.
   let files = [];
+  let folderSelected = false;
   let sending = false;
   let picking = false;
   let dragging = false;
@@ -33,11 +34,13 @@ export function createFileSender(root, ctx, render) {
     pick.focus?.();
   }, { "data-fk": "send|cancel" });
   const reviewTitle = text("h4", { id: "tr-tinjau-judul" }, "");
+  const folderNote = text("p", { id: "tr-folder-note" }, "This includes files in subfolders. Check for private or hidden files before sending.");
   const review = h("div", { "data-send-review": "", "data-fk": "send|review", tabindex: "-1", "aria-labelledby": "tr-tinjau-judul", role: "group" },
-    reviewTitle, fileNames, send, cancel);
-  const pick = btn("Choose files…", pickFiles, { "data-action": "pick-files", "data-fk": "send|pick", "aria-describedby": "tr-drop-hint" });
+    reviewTitle, fileNames, folderNote, send, cancel);
+  const pick = btn("Choose files…", () => pickFiles(), { "data-action": "pick-files", "data-fk": "send|pick", "aria-describedby": "tr-drop-hint" });
+  const pickFolder = btn("Choose folder…", () => pickFiles(true), { "data-action": "pick-folder", "data-fk": "send|folder", "aria-describedby": "tr-drop-hint" });
   const dropTitle = text("strong", {}, "Drop files here");
-  const dropArea = h("div", { class: "file-drop" }, h("div", {}, dropTitle, dropHint), pick);
+  const dropArea = h("div", { class: "file-drop" }, h("div", {}, dropTitle, dropHint), pick, pickFolder);
   const section = h("section", { class: "panel-group", "aria-labelledby": "tr-zona-judul", "data-zones": "" },
     title("tr-zona-judul", "files", "Send files"), dropArea,
     text("h4", { id: "tr-recipient" }, "Recipient"), zoneBox, review, dropLive);
@@ -128,12 +131,13 @@ export function createFileSender(root, ctx, render) {
     }));
   }
 
-  function stage(paths, navigate, position) {
+  function stage(paths, navigate, position, folder = false) {
     if (dead || !Array.isArray(paths) || !paths.length) return;
     if (sending) return say("A transfer offer is being sent. Wait for it to finish before adding more files.");
     const hit = dropAt(position);
     if (files.length || (navigate && (root.hidden || position)) || hit) selected = hit?.zone ?? null;
     files = [...paths];
+    folderSelected = folder;
     const z = recipients.find(matchesRoute);
     dropMsg = "";
     if (navigate && root.hidden) ctx.show?.("transfer");
@@ -147,27 +151,28 @@ export function createFileSender(root, ctx, render) {
     } else review.focus?.();
   }
 
-  async function pickFiles() {
+  async function pickFiles(folder = false) {
     if (dead || picking || sending) return;
     picking = true;
-    pick.setAttribute("aria-disabled", "true");
-    pick.setAttribute("aria-busy", "true");
+    const button = folder ? pickFolder : pick;
+    button.setAttribute("aria-busy", "true");
+    render();
     const previous = files;
     try {
-      const paths = await ctx.ipc.invoke("pick_send_files");
-      if (files === previous) stage(paths, false);
+      const paths = await ctx.ipc.invoke("pick_send_files", folder ? { folder: true } : undefined);
+      if (files === previous) stage(paths, false, undefined, folder);
     } catch (e) {
-      if (!dead) say(`Could not choose files. ${errText(e)}`);
+      if (!dead && files === previous) say(`Could not choose ${folder ? "a folder" : "files"}. ${errText(e)}`);
     } finally {
       picking = false;
-      pick.removeAttribute("aria-busy");
+      button.removeAttribute("aria-busy");
       render();
     }
   }
 
   async function sendFiles() {
     const z = recipients.find(matchesRoute);
-    if (sending || !files.length || !z || z.why) return;
+    if (dead || picking || sending || !files.length || !z || z.why) return;
     const paths = files;
     sending = true;
     dropMsg = "";
@@ -196,14 +201,22 @@ export function createFileSender(root, ctx, render) {
     showDrag(dragging);
     review.hidden = !files.length;
     setText(pick, files.length ? "Replace files…" : "Choose files…");
-    setText(dropHint, files.length ? "New files replace this selection." : state?.settings?.experimental?.drag_native
+    setText(pickFolder, files.length ? "Replace with folder…" : "Choose folder…");
+    setText(dropHint, files.length ? "New files or folders replace this selection." : state?.settings?.experimental?.drag_native
       ? "Drop on a device here or on Home to choose it. Review before sending." : "Review before sending.");
     const destination = z ? ` for ${z.name}${z.label ? " · " + z.label : ""}${z.relayed ? " · via " + (z.controller || "controller") : ""}` : " selected";
-    setText(reviewTitle, `Review ${files.length} item${files.length === 1 ? "" : "s"}${destination}`);
-    setText(send, sending ? "Sending offer…" : z ? `Send files to ${z.name}` : "Send files");
+    const folder = folderSelected && files.length > 0;
+    folderNote.hidden = !folder;
+    if (folder) review.setAttribute("aria-describedby", "tr-folder-note");
+    else review.removeAttribute("aria-describedby");
+    const selection = folder ? "folder" : `${files.length} item${files.length === 1 ? "" : "s"}`;
+    setText(reviewTitle, folder && !z ? "Review selected folder" : `Review ${selection}${destination}`);
+    const sendLabel = folder ? "Send folder" : "Send files";
+    setText(send, sending ? "Sending offer…" : z ? `${sendLabel} to ${z.name}` : sendLabel);
     setAriaFlag(send, "aria-busy", sending);
     setAriaFlag(pick, "aria-disabled", picking || sending);
-    setAriaFlag(send, "aria-disabled", sending || !z || z.why);
+    setAriaFlag(pickFolder, "aria-disabled", picking || sending);
+    setAriaFlag(send, "aria-disabled", picking || sending || !z || z.why);
     setAriaFlag(cancel, "aria-disabled", sending);
     setText(dropLive, dropMsg || (files.length && !z ? recipientHint() : ""));
     const sig = JSON.stringify([recipients, selected, sending]);

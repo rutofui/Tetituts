@@ -80,6 +80,22 @@ All criteria must pass. Apply criteria 1–5 to each Device 1/2 block and criter
 
 Automated tests provide separate evidence from this physical gate.
 
+## Additional hostname check
+
+For GF-LAN.4–.5, use a test hostname that resolves to both IPv6 and IPv4. Arrange for the preferred address to time out and the other family to reach the paired device. Check the resolver order on the controller. Run **Check connection**, then connect manually with the same hostname and verify the device identity. Repeat with the address families reversed. Record which address succeeded and the elapsed time for each operation.
+
+Both paths try up to four distinct addresses, keeping a candidate for each family when available. The manual connection shares one time budget across resolution and connection attempts. Diagnostics allow a separate timeout for each attempt.
+
+## Additional control recovery checks
+
+These checks supplement GF-LAN.6–.9. Use a test network with a controllable delay and a raw input viewer on the target.
+
+- Start a switch, return locally before the target replies, and immediately select the same target again. The late first reply must leave capture local. Only the second accepted request can take control. Repeat with the delay longer than both request deadlines. Restoring the connection must leave control local.
+- Press a key locally while waiting for a switch, then disconnect the destination or revoke control before releasing the key. Both ends of the keystroke must stay local. With all other activity stopped, check that the controller can restart.
+- With two controllers paired to one target, start Broadcast from the first and hold a modifier. Request ordinary control from the second. After that request is refused, revoke only the first controller's Broadcast permission. The target must release the modifier. Repeat with ordinary control active and Broadcast refused. Revoking Broadcast alone must leave ordinary control active.
+
+Run the simulated controller and target cases with `cargo test --locked --lib engine::control::tests -- --test-threads=1`. The tests use an injected clock and simulated adapters.
+
 ## Matrix cells covered
 
 Under matrix rule 3b, a GF-LAN pass can satisfy the LAN route requirement for `macos/*/*/lan`, `windows/*/*/lan`, `linux/*/*/lan`, and `linux_wayland/*/*/lan`. At least one device of the corresponding OS must pass GF-LAN.1–.5 as Device 1 or 2. The environment must match the matrix OS, including X11 for `linux` and the tested compositor for `linux_wayland`. Participation only in GF-LAN.9 does not count. The OS functional gates (GF-MAC2, GF-WIN, GF-X11, and GF-WL, or GF-DRAG for `drag_native`) verify each feature over LAN. Each grid cell also requires the relevant functional gate to pass.

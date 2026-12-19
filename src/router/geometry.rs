@@ -22,10 +22,17 @@ pub(super) fn clamp_into(r: &Rect, p: Pt) -> Pt {
     )
 }
 
-pub(super) fn dist2(a: Pt, b: Pt) -> i128 {
+fn dist2(a: Pt, b: Pt) -> i128 {
     let dx = i128::from(a.0 - b.0);
     let dy = i128::from(a.1 - b.1);
     dx * dx + dy * dy
+}
+
+pub(super) fn nearest_surface(surfaces: &[Surface], point: Pt) -> Option<(Pt, &Surface)> {
+    surfaces
+        .iter()
+        .map(|s| (clamp_into(&s.rect, point), s))
+        .min_by_key(|(clamped, _)| dist2(*clamped, point))
 }
 
 impl LocalMon {

@@ -111,6 +111,15 @@ impl ClipSync {
                     return out;
                 }
                 self.clip.published(&inf.publication, token);
+                // An older write may have been waiting for a busy clipboard
+                // when a newer fetch began. Carry forward only our own write.
+                if let Some(fetch) = self.fetch.as_mut() {
+                    if fetch.token == inf.publication.expect_token
+                        && matches!(fetch.source, Endpoint::Peer(_))
+                    {
+                        fetch.token = token;
+                    }
+                }
                 if !live {
                     return out;
                 }

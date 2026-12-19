@@ -689,6 +689,100 @@ fn ws4_generic_drag_declined_before_storage_and_relay() {
     }
 }
 
+#[test]
+fn accepted_drag_resumes_only_its_staged_file_and_replays_the_saved_result() {
+    let tmp = TempDir::new("xfer-drag-resume");
+    let mut x = part(tmp.path());
+    let mut h = MockHost::new();
+    let dest = tmp.path().join("selected");
+    std::fs::create_dir(&dest).unwrap();
+    let offer = [0x62; 16];
+    h.drop_folder = Some((P, offer, dest.clone()));
+    for p in [P, Q] {
+        h.add_peer(p, 1, false);
+        up(&mut x, &mut h, p);
+    }
+    x.mgr.set_auto_accept(true);
+    let mut msg = inbound_offer(offer);
+    if let Message::TransferOffer {
+        purpose, hashes, ..
+    } = &mut msg
+    {
+        *purpose = Purpose::Drag;
+        hashes[0] = Sha256::digest(b"0123456789").into();
+    }
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+    pump(&mut x, &mut h);
+    assert!(h.drop_folder.is_none());
+    assert_eq!(answers(&h), 1);
+    let receiver = x.run.get_mut(&offer).unwrap().receiver.as_mut().unwrap();
+    receiver
+        .write_chunk(receiver.position().unwrap(), b"0123")
+        .unwrap();
+    x.peer_gone(&mut HookCtx::new(&mut h), P);
+    h.reconnect(P, 2);
+    up(&mut x, &mut h, P);
+
+    // Neither another peer nor a manual send can claim a staged drag.
+    let mut other = msg.clone();
+    if let Message::TransferOffer { origin, .. } = &mut other {
+        origin.id = Q;
+    }
+    x.on_message(&mut HookCtx::new(&mut h), Q, &other, false);
+    let mut manual = msg.clone();
+    if let Message::TransferOffer { purpose, .. } = &mut manual {
+        *purpose = Purpose::Drop;
+    }
+    x.on_message(&mut HookCtx::new(&mut h), P, &manual, false);
+    assert_eq!(state_of(&x, offer), TransferState::Suspended);
+    assert_eq!(answers(&h), 1);
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+    assert!(matches!(
+        h.sent.last(),
+        Some((
+            P,
+            Message::TransferAnswer {
+                accept: true,
+                resume: Some((0, 4)),
+                ..
+            }
+        ))
+    ));
+    let run = x.run.get_mut(&offer).unwrap();
+    let mut receiver = run.receiver.take().unwrap();
+    receiver
+        .write_chunk(receiver.position().unwrap(), b"456789")
+        .unwrap();
+    let received = Job::Received {
+        offer,
+        peer: P,
+        gen: 2,
+        attempt: run.start.as_ref().unwrap().attempt,
+        receiver,
+        res: Ok(()),
+    };
+    x.on_job(&mut HookCtx::new(&mut h), Box::new(received))
+        .unwrap();
+    pump(&mut x, &mut h);
+    assert_eq!(std::fs::read(dest.join("f.bin")).unwrap(), b"0123456789");
+    assert!(!tmp.path().join("f.bin").exists());
+    assert!(matches!(state_of(&x, offer), TransferState::Done { .. }));
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+    assert!(matches!(
+        h.sent.last(),
+        Some((P, Message::TransferDone { .. }))
+    ));
+    h.now += Duration::from_secs(x.limits.suspend_retain_secs);
+    x.mgr.tick(h.now);
+    x.on_message(&mut HookCtx::new(&mut h), P, &msg, false);
+    assert!(matches!(
+        h.sent.last(),
+        Some((P, Message::TransferAnswer { accept: false, .. }))
+    ));
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    assert!(x.run.is_empty());
+}
+
 /// ID tawaran dipakai ulang setelah transfer sebelumnya berakhir: metadata lama
 /// (purpose, folder terbit) tidak terbawa ke tawaran baru.
 #[test]
@@ -1501,6 +1595,33 @@ fn pengirim_sent_ok_lalu_tick_31s_tidak_mengulang() {
         &h.sent[n_before..]
     );
     assert_eq!(h.sent.len(), n_before, "tidak boleh ada TransferOffer baru");
+    // The data ACK is not a publication result. If the verification message
+    // never arrives, release the slot without starting a second transfer.
+    // Even if TransferVerified was lost, allow a full conflict and two saves.
+    let deadline = t + VERIFIED_TIMEOUT;
+    h.now = deadline - Duration::from_secs(1);
+    let before = h.now;
+    x.tick(&mut HookCtx::new(&mut h), before);
+    assert_eq!(state_of(&x, offer), TransferState::Accepted);
+    h.now = deadline;
+    x.tick(&mut HookCtx::new(&mut h), deadline);
+    assert_eq!(
+        state_of(&x, offer),
+        TransferState::Failed {
+            why: "expired".into()
+        }
+    );
+    assert!(!x.run.contains_key(&offer));
+    assert!(matches!(
+        h.sent.last(),
+        Some((
+            P,
+            Message::TransferCancel {
+                why: crate::proto::CancelReason::Timeout,
+                ..
+            }
+        ))
+    ));
 }
 
 /// B-3(a): Forget pada peer tersambung membatalkan penerimaan yang berjalan:
