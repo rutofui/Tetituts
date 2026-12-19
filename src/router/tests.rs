@@ -957,6 +957,42 @@ fn follow_lease_loss_returns_local_with_release_only() {
 }
 
 #[test]
+fn pending_focus_reports_offline_when_its_destination_disconnects() {
+    let offline = |out: &[RouterOut]| {
+        out.iter().any(|o| {
+            matches!(
+                o,
+                RouterOut::Unavailable {
+                    action: UnavailableAction::Focus(FocusTarget::Peer(B)),
+                    reason: UnavailableReason::PeerOffline,
+                }
+            )
+        })
+    };
+    // `held` keeps the switch waiting for key-up; otherwise the lease request is out.
+    for held in [false, true] {
+        let mut rig = Rig::observe();
+        rig.held.set_held(held);
+        let sent = requests(&rig.send(RouterIn::Focus(FocusTarget::Peer(B))));
+        assert_eq!(sent.len(), usize::from(!held), "held={held}");
+        assert!(!rig.r.is_local(), "held={held}");
+        let out = rig.send(RouterIn::PeerOffline { peer: B });
+        assert!(offline(&out), "held={held}: {out:?}");
+        assert!(rig.r.is_local(), "held={held}");
+    }
+    // The controller retries `Follow` on its own, so that request stays quiet.
+    let mut rig = shared_rig();
+    assert_eq!(requests(&rig.send(RouterIn::Follow { peer: B })).len(), 1);
+    let out = rig.send(RouterIn::PeerOffline { peer: B });
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, RouterOut::Unavailable { .. })),
+        "{out:?}"
+    );
+    assert!(rig.r.is_local());
+}
+
+#[test]
 fn layout_change_does_not_disturb_a_follow_remote() {
     let mut rig = shared_rig();
     follow(&mut rig, B);

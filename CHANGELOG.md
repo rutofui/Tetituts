@@ -13,6 +13,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 
 ### Fixed
 - **Switching controllers** refreshes the connection immediately so the next permissions check no longer interrupts newly acquired focus.
+- **Device switching** now reports that the destination is offline when its connection drops before control is granted. Previously the pointer returned to this computer without a message.
 - **Pairing again** respects newer permission changes, forgotten devices and controller settings, even when the final reply arrives late. Removing file access clears the device’s quick transfer options for that direction.
 - **Pairing guidance** keeps the current code active after admission closes, follows the screen holding the shared pointer and shows Mac input permissions for the selected role.
 - **Pairing confirmation** restores the code and your choices if you close the waiting dialog and the app then fails to submit your confirmation.

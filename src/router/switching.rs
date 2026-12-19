@@ -378,6 +378,14 @@ impl Router {
         match self.take() {
             State::Switching(mut sw) => {
                 self.state = if !sw.phase.retain_destinations(peer) {
+                    // The request was already accepted, so losing its
+                    // destination before the grant must not fail silently.
+                    if let Some(to) = sw.phase.requested_focus() {
+                        out.push(RouterOut::Unavailable {
+                            action: UnavailableAction::Focus(FocusTarget::Peer(to)),
+                            reason: UnavailableReason::PeerOffline,
+                        });
+                    }
                     self.fail_switch(out)
                 } else {
                     match sw.phase {

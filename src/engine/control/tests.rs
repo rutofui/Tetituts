@@ -1545,6 +1545,25 @@ fn granted_switch_failed_by_deadline_tells_the_actor_why() {
 }
 
 #[test]
+fn peer_down_before_the_grant_tells_the_actor_the_device_is_offline() {
+    let mut rig = Rig::new(&[B]);
+    rig.node(B).hold = true;
+    rig.focus(B);
+    assert_eq!(rig.outcomes(LeaseOutcome::Granted), 0);
+    rig.cmd(CtlCmd::PeerDown { peer: B, gen: 1 });
+    rig.pump();
+    assert_eq!(rig.focus_now(), FocusView::Local);
+    assert!(rig.events.iter().any(|e| matches!(
+        e,
+        CtlEvent::Unavailable {
+            action: UnavailableAction::Focus(FocusTarget::Peer(p)),
+            reason: UnavailableReason::PeerOffline,
+        } if *p == B
+    )));
+    assert!(rig.controller_idle());
+}
+
+#[test]
 fn peer_down_returns_local_and_drops_the_connection() {
     let mut rig = Rig::new(&[B]);
     rig.focus(B);

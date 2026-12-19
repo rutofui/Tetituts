@@ -409,6 +409,26 @@ struct PendingFocus {
 }
 
 impl Phase {
+    /// Destination of a pending focus switch that the user asked for.
+    /// `Follow` is excluded because the controller retries it on its own.
+    fn requested_focus(&self) -> Option<DeviceId> {
+        match self {
+            Self::Free(Action::Focus {
+                to, follow: false, ..
+            })
+            | Self::Ending {
+                action: Action::Focus {
+                    to, follow: false, ..
+                },
+                ..
+            }
+            | Self::Granting(PendingFocus {
+                to, follow: false, ..
+            }) => Some(*to),
+            _ => None,
+        }
+    }
+
     /// Remove the offline device from a pending action. A broadcast can
     /// continue as long as it still has at least one destination.
     fn retain_destinations(&mut self, offline: DeviceId) -> bool {
