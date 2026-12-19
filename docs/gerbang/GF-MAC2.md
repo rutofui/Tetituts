@@ -66,7 +66,7 @@ A → B means A controls B. Repeat bidirectional steps as B → A. Record macOS 
 - **GF-MAC2.5. Focus switching with held input.** Hold a letter key or mouse button and attempt to cross the edge. The switch must wait for release. The local app must receive the complete press and release pair, with no stuck keys on either side. Return focus to the controller using **Return control here** and by crossing the screen edge.
 - **GF-MAC2.6. Input release in both directions.**
   - **a.** While controlling remotely and holding Ctrl and a mouse button, press the default emergency shortcut Ctrl+Option+Shift+Escape. Control returns to the controller, and the target releases all keys and buttons held by the session. Measure timing.
-  - **b.** Choose **Take control** on the target. The lease ends, the controller stops sending input, and local input resumes.
+  - **b.** Choose **Take back control** on the target. The lease ends, the controller stops sending input, and local input resumes.
   - **c.** Terminate the controller with `kill -9` while Ctrl and a mouse button are held. The target must release both and reject stale input. Time from process termination until release is visible. Test the key again in the test app to check that it is no longer stuck.
   - **d.** Disable the controller's Wi-Fi with the app still running. Verify the same release and recovery.
   - **e.** Test the capture watchdog at the product's default duration (D-20). `TETITUTS_CAPTURE_MAX_SECS` applies only to `dev-hooks` builds. If measurement is possible only in that build, record “not measured on the regular build.”
@@ -90,7 +90,7 @@ A → B means A controls B. Repeat bidirectional steps as B → A. Record macOS 
 | macOS version, hardware model, resolution, and display scale on each Mac | Text | All |
 | Missing or duplicated keystrokes out of 200 characters | Count | 2 |
 | Absolute pointer position error at four corners and center | Pixels | 4 |
-| Release and return to local control under the emergency shortcut, Take control, `kill -9`, Wi-Fi loss, permission revocation, sleep, and lock. Record raw times and +200 ms using AP video with visible clock and raw input viewer on the target. | ms | 6, 11, 12 |
+| Release and return to local control under the emergency shortcut, Take back control, `kill -9`, Wi-Fi loss, permission revocation, sleep, and lock. Record raw times and +200 ms using AP video with visible clock and raw input viewer on the target. | ms | 6, 11, 12 |
 | Characters received at each Broadcast target in (a) and (b) | Count | 10 |
 | Stale inputs applied after lease expiry | Count, target 0 | 6, 11, 12 |
 | Source and destination SHA-256, file size, duration, and throughput for 1 GiB | Hex and MiB/s | 8, 9 |
@@ -107,7 +107,7 @@ A → B means A controls B. Repeat bidirectional steps as B → A. Record macOS 
 - GF-MAC2.3 runs 10 traversals per arrangement (partial edges, corners, vertical, and different scales). Require zero crossings beyond an active segment and relative entry positions within ±1% of the edge length. Verify identical layouts after reopening both apps and no residual changes after canceling.
 - GF-MAC2.4 has an absolute position error ≤ 1 px at all four corners and the center (L-04 criteria applied to the full path). The cursor must not jump.
 - GF-MAC2.5 preserves complete press and release pairs and leaves zero keys stuck.
-- GF-MAC2.6, .11, and .12 meet measured time + 200 ms ≤ 2 seconds in every trial for target release of all session keys and buttons and return to local control. Use the trigger as the AP reference. Require zero stale inputs after the lease ID is invalidated. The emergency shortcut and Take control must work. In .6f and .6g, input stays available locally and the UI reports the reason. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
+- GF-MAC2.6, .11, and .12 meet measured time + 200 ms ≤ 2 seconds in every trial for target release of all session keys and buttons and return to local control. Use the trigger as the AP reference. Require zero stale inputs after the lease ID is invalidated. The emergency shortcut and Take back control must work. In .6f and .6g, input stays available locally and the UI reports the reason. [Measuring release timing (AP)](README.md#measuring-release-timing-ap)
 - GF-MAC2.7–.9 have matching source and destination hashes, no clipboard feedback, no misplaced files, intact sources, and no private file names or content in logs.
 - GF-MAC2.10 delivers 100/100 characters to the Mac and none to C in (a), 100/100 identical characters to each target in (b), and zero stuck keys in (c). Test both Macs as controller.
 - GF-MAC2.13–.14 identify the correct display every time and match System Settings ordering. Require `MoveTo` corner error ≤ 1 px on all displays, zero crossings outside active segments, zero crashes or trapped cursors during reconnect or scale changes, and restored display positions after reconnect.
