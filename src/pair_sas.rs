@@ -1,119 +1,111 @@
-//! Pairing kode 6 digit (ALPN `pair/1`, K-2 `PairMsg`, D-08): codec pesan dan
-//! mesin status commit-reveal tanpa I/O.
+//! Six-digit pairing (ALPN `pair/1`, K-2 `PairMsg`, D-08). This module provides a
+//! message codec and a commit–reveal state machine without I/O.
 //!
-//! Pesan di `pair/1` datang SEBELUM autentikasi aplikasi, jadi decoder
-//! berbatas: total <= [`MAX_PAIR_MSG_BYTES`] (512), `name` <= 63 byte (dicek
-//! sebelum `String` dialokasikan, lewat `proto::bounded`), byte sisa ditolak,
-//! varian tak dikenal ditolak. Urutan varian = format kawat. Galat decoder
-//! selalu `InvalidData`.
+//! Pairing messages arrive before application authentication. The decoder limits
+//! the entire message to [`MAX_PAIR_MSG_BYTES`] (512) and checks the 63-byte
+//! `name` limit through `proto::bounded` before allocating a `String`. It rejects
+//! trailing bytes and unknown variants. Variant order determines the wire format.
+//! All decoding errors use `InvalidData`.
 //!
-//! # Spesifikasi protokol SAS commit-reveal
+//! # Commit–reveal SAS protocol
 //!
-//! Istilah: `I` = pemrakarsa (yang men-dial, `PairWith`), `R` = penjawab
-//! (jendela pemasangan terbuka). `E` = exporter TLS 32 byte
-//! ([`EXPORTER_PAIR`], konteks kosong) dari koneksi `pair/1` itu. `fp_i` dan
-//! `fp_r` = SHA-256 sertifikat pemrakarsa dan penjawab; di KEDUA sisi `fp_i`
-//! selalu fingerprint pemrakarsa dan `fp_r` penjawab. `N_i`, `N_r` = nonce 32
-//! byte acak masing-masing sisi. Kedua sisi sudah saling membuktikan kunci
-//! lewat jabat tangan TLS sebelum pesan pertama.
+//! The initiator `I` dials with `PairWith`. The responder `R` has an open pairing
+//! window. `E` is the 32-byte TLS exporter for this connection ([`EXPORTER_PAIR`],
+//! empty context). Both sides use the same ordering of SHA-256 certificate
+//! fingerprints, with `fp_i` for the initiator and `fp_r` for the responder.
+//! Each generates a random 32-byte nonce, `N_i` or `N_r`. The TLS handshake has
+//! already established possession of the respective keys before the first message.
 //!
-//! ## Urutan pesan
+//! ## Message order
 //!
 //! ```text
 //! I -> R : Commit  { version, name_i, commit }
 //! R -> I : Nonce   { version, name_r, nonce = N_r }
 //! I -> R : Reveal  { nonce = N_i }
-//! (kedua sisi menghitung kode; pengguna membandingkan dan memutuskan)
-//! X -> Y : Confirm            (X = sisi yang penggunanya menerima)
-//! Y -> X : ConfirmAck         (setelah Y menerima Confirm DAN Y sendiri confirm)
-//! kapan saja : Abort { why }  (penghentian)
+//! (Both compute the code. Users compare and decide.)
+//! X -> Y : Confirm            (user on X accepts)
+//! Y -> X : ConfirmAck         (Y has received Confirm and confirmed locally)
+//! Any time : Abort { why }
 //! ```
 //!
-//! ## Rumus
+//! ## Computation
 //!
 //! * `commit = SHA-256("tetituts-pair-commit-v1" || E || fp_i || fp_r || N_i)`
 //!   ([`COMMIT_LABEL`], [`commitment`]).
-//! * `d = SHA-256("tetituts-pair-sas-v1" || E || fp_i || fp_r || N_i || N_r)`;
-//!   `kode = u64_be(d[0..8]) mod 1_000_000`, ditampilkan 6 digit dengan nol di
-//!   depan ([`SAS_LABEL`], [`sas_code`], [`SasCode`]).
-//! * Label ASCII tanpa terminator; semua masukan panjang tetap, jadi
-//!   penyambungan tidak ambigu.
+//! * `d = SHA-256("tetituts-pair-sas-v1" || E || fp_i || fp_r || N_i || N_r)`.
+//!   Display `u64_be(d[0..8]) mod 1_000_000` as six digits with leading zeros
+//!   ([`SAS_LABEL`], [`sas_code`], [`SasCode`]).
+//! * ASCII labels have no terminator. Fixed input lengths make concatenation
+//!   unambiguous.
 //!
-//! Vektor (`E` = 00..1f, `fp_i` = 20..3f, `fp_r` = 40..5f, `N_i` =
-//! 60..7f): `commit` = `2250131786ef...b8aa979a`; `N_r` = 80..9f -> `914556`;
-//! `N_r` = `0c 00` + 30 byte `00` -> `029303`. Keduanya diuji di modul tes.
+//! The test vectors use `E` = 00..1f, `fp_i` = 20..3f, `fp_r` = 40..5f and
+//! `N_i` = 60..7f, giving `commit` = `2250131786ef...b8aa979a`. For `N_r` =
+//! 80..9f the result is `914556`. For `N_r` = `0c 00` followed by 30 zero bytes
+//! it is `029303`. The tests cover both cases.
 //!
-//! ## Isi transkrip (apa yang diikat kode)
+//! ## Transcript
 //!
-//! Kode mengikat `E` (sesi TLS ini, dan dengan itu kedua sertifikat),
-//! kedua fingerprint (urutan peran tetap), dan kedua nonce. Komitmen mengikat
-//! `E`, kedua fingerprint, dan `N_i`. `name` hanyalah metadata tampilan
-//! (bukan bagian transkrip, bukan otorisasi).
+//! The code binds this TLS session (and thus both certificates) via `E`, both
+//! fingerprints in role order and both nonces. The commitment binds `E`, the
+//! fingerprints and `N_i`. The display name is only metadata. It has no role in
+//! the transcript or authorization.
 //!
-//! ## Langkah per peran
+//! ## Roles
 //!
-//! * `I`: `new` mengambil `N_i` dan menghasilkan `Commit`. Menerima `Nonce`
-//!   (sekali) -> simpan `N_r`, hitung kode, keluarkan `Reveal{N_i}`. `N_i`
-//!   TIDAK PERNAH keluar sebelum `Nonce` diterima.
-//! * `R`: `new` mengambil `N_r`. Menerima `Commit` (sekali) -> simpan commit,
-//!   keluarkan `Nonce{N_r}`, mulai tenggat [`REVEAL_TIMEOUT`] (2 s). Menerima
-//!   `Reveal` -> bila `now >= deadline`: Timeout; bila
-//!   `commitment(E, fp_i, fp_r, N_i)` (banding constant-time) beda dengan commit:
-//!   Mismatch; selain itu hitung kode.
+//! * At `I`, `new` takes `N_i` and emits `Commit`. On the single `Nonce` message,
+//!   save `N_r`, compute the code and emit `Reveal{N_i}`. Never release `N_i`
+//!   before receiving `Nonce`.
+//! * At `R`, `new` takes `N_r`. On the single `Commit`, save the commitment,
+//!   emit `Nonce{N_r}` and start [`REVEAL_TIMEOUT`] (2 s). On `Reveal`, check
+//!   `now >= deadline` first, then compare `commitment(E, fp_i, fp_r, N_i)`
+//!   to the saved value in constant time. Compute the code only on a match.
 //!
-//! ## Kondisi gagal
+//! ## Failures
 //!
-//! | Kondisi | `PairAbortReason` (lokal) |
+//! | Condition | Local `PairAbortReason` |
 //! |---|---|
-//! | `version` di `Commit`/`Nonce` != [`PAIR_VERSION`] | `VersionMismatch` |
-//! | `Reveal` tidak cocok dengan commit | `Mismatch` |
-//! | `Reveal` pada/lewat tenggat 2 s; `poll` lewat tenggat | `Timeout` |
-//! | pengguna lokal menolak (`decide(false)`) | `UserRejected` |
-//! | pesan di luar urutan, berulang, `ConfirmAck` tanpa syarat, `decide` di luar `Compare`/dua kali, `name` > 63 byte | `Protocol` |
-//! | `Abort{why}` dari lawan | `Abort::remote(why)` (jangan dibalas) |
+//! | `version` in `Commit` or `Nonce` differs from [`PAIR_VERSION`] | `VersionMismatch` |
+//! | `Reveal` differs from the commitment | `Mismatch` |
+//! | `Reveal` at or after the two-second deadline, or `poll` after expiry | `Timeout` |
+//! | Local user declines (`decide(false)`) | `UserRejected` |
+//! | Duplicate or out-of-order message, premature `ConfirmAck`, repeated `decide` or decision outside `Compare`, name over 63 bytes | `Protocol` |
+//! | Peer sends `Abort{why}` | `Abort::remote(why)` without a reply |
 //!
-//! `Busy` hanya dipakai pemanggil (jendela tertutup/penuh); mesin ini tidak
-//! menghasilkannya. Setelah `Aborted`, setiap `step`/`decide`/`poll`
-//! mengembalikan `Err` dengan `Abort` yang SAMA, dan `code()` menjadi `None`
-//! (UI tidak menampilkan kode sesi mati).
+//! The caller handles `Busy` for a closed or full window. Once `Aborted`, every
+//! `step`, `decide` or `poll` returns the same `Abort` in `Err`. The UI can no
+//! longer show a code because `code()` returns `None`.
 //!
-//! ## Konfirmasi: `Confirm`/`ConfirmAck`, `Pending`/`Complete`
+//! ## Confirmation
 //!
-//! Hanya di fase `Compare`. `decide(true)` mengeluarkan `Confirm` (ditambah
-//! `ConfirmAck` bila `Confirm` lawan sudah diterima); `decide(false)` ->
-//! `Abort::local(UserRejected)`; `decide` ulang setelah confirm lokal ->
-//! `Err(local Protocol)` tanpa mengubah sesi. Menerima `Confirm` lawan (sekali) dicatat;
-//! bila lokal sudah confirm, dibalas `ConfirmAck`. `ConfirmAck` sah hanya bila
-//! `Confirm` lokal sudah terkirim DAN `Confirm` lawan sudah diterima; selain itu
-//! `Protocol`. Setelah `Confirm` lokal + `Confirm` lawan + `ConfirmAck` lawan ->
-//! fase `Done`.
+//! During `Compare`, `decide(true)` emits `Confirm` and also `ConfirmAck` if
+//! the peer already confirmed. `decide(false)` produces
+//! `Abort::local(UserRejected)`. Repeating a local confirmation returns a local
+//! protocol error without changing the session. Record the peer's `Confirm`
+//! once and reply with `ConfirmAck` if already confirmed locally. Accept an
+//! acknowledgement only after sending and receiving `Confirm`. The peer's
+//! acknowledgement then completes the transition to `Done`.
 //!
-//! [`Confirmation`]: `None` bila belum confirm lokal atau sesi `Aborted`
-//! (Abort apa pun, termasuk `UserRejected` dari lawan) atau bila `Confirm` lawan
-//! belum diterima; `Pending` bila `Confirm` lokal terkirim DAN `Confirm` lawan
-//! diterima tetapi belum `Done` (entri disimpan bertanda menunggu; koneksi
-//! putus di sini -> `Paired { pending: true }`); `Complete` bila `Done`. Di `Done` pesan apa pun
-//! (termasuk `Abort`) dijawab `Err(local Protocol)`, tetapi sesi TIDAK
-//! berubah: fase tetap `Done` dan `confirmation()` tetap `Complete`.
+//! [`Confirmation`] is `None` until both sides confirm, or after any abort
+//! (including remote rejection). Between mutual confirmation and `Done` it is
+//! `Pending`. Persist a pending entry if disconnected here
+//! (`Paired { pending: true }`). At `Done`, confirmation is `Complete`. Every
+//! further message, including `Abort`, returns a local protocol error and
+//! leaves both the phase and confirmation unchanged.
 //!
-//! ## Mengapa commit-reveal (penyerang di tengah tidak bisa memilih kode)
+//! ## Why commit before revealing
 //!
-//! Penyerang `M` memegang dua sesi TLS terpisah (`I<->M` dan `M<->R`) dengan
-//! `E` dan fingerprint berbeda, jadi kode kedua sesi dihitung dari transkrip
-//! berbeda dan `M` ingin keduanya menghasilkan kode yang sama. Sisi yang
-//! memilih nonce terakhir menentukan kode bila ia tahu nonce lawan, sehingga
-//! `I` mengomit `N_i` lebih dulu: pada tiap sesi, `M` harus mengikatkan
-//! nonce-nya (mengomit atau memilih `N_r`) sebelum mengetahui nonce lawan yang
-//! sudah dikomit, dan komitmen tidak bisa diputar ke sesi lain (terikat `E`
-//! dan fingerprint). Jadi kode sisi lain tidak dapat dipilih; peluang menang
-//! sekitar 10^-6 per sesi.
+//! An intermediary between `I` and `R` has two TLS sessions with different
+//! exporters and fingerprints. The two transcripts would have to produce
+//! matching codes. Committing to `N_i` first requires each participant to
+//! bind its nonce before learning the other party's hidden nonce. Exporter
+//! and fingerprint binding prevent reuse across sessions. The resulting
+//! chance of matching the other code is about one in a million per attempt.
 //!
-//! ## Batas modul
+//! ## Module boundary
 //!
-//! Kuota percobaan BUKAN urusan modul ini: `PairingWindow` membebankan satu
-//! percobaan sebelum `Nonce` dilepas (sejak itu pemrakarsa memegang semua
-//! masukan kode). Modul ini juga tidak melakukan I/O, tidak membaca jam
-//! (waktu `now` diberikan pemanggil), dan tidak menyimpan kepercayaan.
+//! `PairingWindow` charges the attempt before releasing `Nonce`, when the
+//! initiator would have all the code inputs. The caller supplies `now`.
+//! This module performs no I/O, reads no clock and stores no trust records.
 
 use std::io;
 use std::time::{Duration, Instant};

@@ -1,25 +1,26 @@
-//! Transport multi-peer: `accept_any`, `connect_trusted`, `connect_pairing`.
+//! Multi-peer transport via `accept_any`, `connect_trusted` and `connect_pairing`.
 //!
-//! Aturan D-07 dan tempat penegakannya:
-//! 1. Hanya peer di `TrustStore` hidup yang diterima di ALPN control/data;
-//!    sertifikat tak dikenal atau store kosong -> alert `unknown_ca`. Ditegakkan
-//!    di dalam jabat tangan oleh `verify::TrustClientVerifier` (dan
-//!    `TrustedServerVerifier` di sisi pendial), lalu diperiksa ULANG pasca-jabat-tangan
-//!    di sini (`accept_any`, `connect_trusted`).
-//! 2. Resumption mati di kedua sisi (`verify::server_config`/`client_config`),
-//!    sehingga pencabutan berlaku pada koneksi berikutnya.
-//! 3. Pin DER persis terhadap store SAAT INI, dibaca per jabat tangan.
-//! 4. ALPN `pair/1` dan `pair/2` menerima sertifikat tak dikenal hanya saat `PairAcceptGate`
-//!    terbuka (dibaca per jabat tangan oleh `verify::PairClientVerifier`, dicek
-//!    ulang di sini), satu sertifikat, <= `MAX_CERTIFICATE_BYTES`. ALPN absen
-//!    ditolak eksplisit oleh `accept_any` (rustls sendiri tidak menolaknya);
-//!    ALPN tak dikenal ditolak rustls (`no_application_protocol`).
+//! D-07 enforcement points
 //!
-//! Server yang menolak menutup lewat `Io::close_gracefully` agar alert TLS
-//! tidak hilang karena RST TCP. Di TLS 1.3 klien menganggap jabat tangan selesai
-//! sebelum server memverifikasi sertifikat klien: penolakan tiba pada bacaan
-//! pertama sesudahnya (lihat `docs/kontrak/rustls-d07.md`, "Keterbatasan");
-//! `is_unknown_ca` mengenali alert itu.
+//! 1. Control and data ALPN require a peer in the live `TrustStore`. An empty
+//!    store or unknown certificate results in `unknown_ca`. Both
+//!    `verify::TrustClientVerifier` and the dialer's `TrustedServerVerifier`
+//!    check during the handshake. `accept_any` and `connect_trusted` check again
+//!    after it completes.
+//! 2. Both `verify::server_config` and `client_config` disable resumption so
+//!    revocation applies to the next connection.
+//! 3. Each handshake pins the exact DER bytes against the current store.
+//! 4. The `pair/1` and `pair/2` protocols accept one unfamiliar certificate up to
+//!    `MAX_CERTIFICATE_BYTES` only while `PairAcceptGate` is open.
+//!    `verify::PairClientVerifier` checks the gate at each handshake and this
+//!    module rechecks it. Rustls rejects unknown ALPN with
+//!    `no_application_protocol`. `accept_any` explicitly rejects missing ALPN.
+//!
+//! On rejection the server uses `Io::close_gracefully` to avoid losing the TLS
+//! alert to a TCP reset. A TLS 1.3 client considers its handshake complete before
+//! the server verifies its certificate. Rejection arrives on the next read.
+//! See the limitations in `docs/kontrak/rustls-d07.md`. The helper
+//! `is_unknown_ca` recognizes that alert.
 
 use super::verify::{
     client_config, server_config, PairAcceptGate, PairClientVerifier, PairServerVerifier,

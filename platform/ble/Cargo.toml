@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 publish = false
 
-# Paket mandiri (bukan workspace), D-02: inti TANPA fitur `net`.
+# Standalone package using the core without net (D-02).
 [lib]
 name = "platform_ble"
 path = "src/lib.rs"
@@ -13,14 +13,14 @@ path = "src/lib.rs"
 [dependencies]
 tetituts = { path = "../..", default-features = false }
 
-# Dependensi BLE per OS, dideklarasikan sejak kerangka agar WS-74 tidak mengubah manifest.
-# Tambahan setelahnya hanya lewat prosedur perubahan kontrak. Semua Rust murni (tanpa kompiler C).
+# Declare per-OS dependencies in advance to keep the WS-74 manifest stable.
+# Later additions require the contract change process. Pure Rust requires no C compiler.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = "0.3"
 block2 = "0.6"
 dispatch2 = "0.3"
-# Central + peripheral, satu layanan dengan dua karakteristik, delegate, dan L2CAP.
+# Central and peripheral roles, one service with two characteristics, delegates and L2CAP.
 objc2-core-bluetooth = { version = "0.3", features = [
     "CBCentralManager", "CBPeripheralManager", "CBPeripheral", "CBService", "CBCharacteristic",
     "CBUUID", "CBAdvertisementData", "CBManager",
@@ -37,5 +37,5 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# D-Bus Rust murni ke BlueZ. Bukan bluer/btleplug/dbus (menarik libdbus C).
+# Pure Rust D-Bus access to BlueZ avoids the C libdbus dependency of other bindings.
 zbus = "5"

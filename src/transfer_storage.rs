@@ -15,11 +15,9 @@
 //! of the staged prefix before any further writes. Resume therefore applies only to
 //! direct transfers; a relayed transfer cannot be resumed.
 //!
-//! Bagian WS-15 (semua murni, tanpa `net`):
-//! - `Receiver::publish_entries` menerbitkan per entri tingkat atas (rename tanpa
-//!   menimpa), dengan hasil akhir per entri dan entri konflik tetap di staging;
-//! - `prepare_receive_dir` menyiapkan folder penerimaan yang aman;
-//! - `Cache` adalah cache privat berkuota untuk copy/paste file.
+//! WS-15 works without `net`. Each top-level entry gets a separate publication
+//! result. `prepare_receive_dir` prepares the destination and `Cache` provides
+//! private, quota-limited storage for clipboard files.
 
 use std::{
     io,

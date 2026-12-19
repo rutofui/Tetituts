@@ -1,23 +1,23 @@
-//! Pesan protokol kendali v2, tag kawat K-1, dan tipe kontrak murni bersama
-//! (konfigurasi rute/lease, fokus). Modul murni (tanpa fitur `net`).
+//! Version 2 control messages, K-1 wire tags and shared routing, lease and focus
+//! types. This module works without the `net` feature.
 //!
-//! Format kawat koneksi kendali: `[u32 panjang BE][u8 tag][isi]`, panjang ≤ 64 KiB.
-//! Tag 1–5 = frame lease (`control_session`), 6 = `Msg` (satu [`Message`]
-//! ter-encode postcard, ≤ 16 KiB), 7 = `Part` (potongan pesan logis besar).
+//! Control frames use `[u32 big-endian length][u8 tag][body]` with a 64 KiB
+//! limit. Tags 1–5 carry lease frames (`control_session`), 6 carries a `Msg`
+//! (one postcard-encoded [`Message`] up to 16 KiB), and 7 carries a `Part`
+//! of a larger logical message.
 //!
-//! Nama dan tipe bidang publik tidak berubah tanpa prosedur perubahan
-//! kontrak. Batas bidang (`MAX_*` di bawah) ditegakkan decoder SEBELUM memori
-//! dipesan (lihat "Batas sebelum alokasi" di K-2).
+//! Changes to public field names and types require the contract change process.
+//! The decoder checks the `MAX_*` limits before allocation as required by K-2.
 //!
-//! Nama publik tag K-1: [`FrameTag`] (tag frame 1-7) dan [`InputKind`] (jenis muatan
-//! input 0-6); dua ruang angka berbeda. `RouteClass`, `RouteKind`, `Limits`,
-//! `LeaseTiming` dan `LEASE_*_DEFAULT` juga tipe kontrak beku di sini (dipakai
-//! `RouteBook` WS-16), begitu pula `FocusView`/`FocusTarget` (dipakai `Router`
-//! WS-13). `engine::api` me-re-export semuanya dengan nama lama.
+//! K-1 defines separate number spaces for [`FrameTag`] (1–7) and [`InputKind`]
+//! (0–6). Frozen types also include `RouteClass`, `RouteKind`, `Limits`,
+//! `LeaseTiming` and `LEASE_*_DEFAULT` for the WS-16 `RouteBook`, plus
+//! `FocusView` and `FocusTarget` for the WS-13 `Router`. The original names
+//! remain available through `engine::api`.
 //!
-//! Modul `crate::layout_doc::hexid` (`id32`, `id32_opt`, `id32_vec`, `id32_set`,
-//! `id32_map`) yang dipakai `#[serde(with = ...)]` di sini adalah bagian kontrak
-//! beku K-5/K-6 (tidak dipindah).
+//! The `#[serde(with = ...)]` helpers in `crate::layout_doc::hexid`
+//! (`id32`, `id32_opt`, `id32_vec`, `id32_set`, `id32_map`) retain their
+//! frozen K-5/K-6 location.
 
 use serde::{Deserialize, Serialize};
 use std::io;

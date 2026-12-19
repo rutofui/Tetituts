@@ -13,8 +13,8 @@ path = "src/lib.rs"
 default = []
 # Tauri already owns the GTK application and event loop.
 desktop-drag = ["dep:gtk"]
-# Backend Wayland (portal InputCapture/RemoteDesktop/Clipboard, libei, data-control). Bawaan mati;
-# diisi WS-72. Semua dependensinya Rust murni (cek silang tanpa kompiler C).
+# Optional Wayland backend (InputCapture, RemoteDesktop and Clipboard portals, libei, data-control).
+# WS-72 uses pure Rust dependencies for cross-checking without a C compiler.
 wayland = [
     "dep:ashpd",
     "dep:async-io",
@@ -31,11 +31,11 @@ wayland = [
 [dependencies]
 tetituts = { path = "../..", default-features = false }
 
-# Dependensi OS: dideklarasikan sekarang agar manifest jarang berubah (WS-71/WS-72 mengisi
-# adaptor tanpa menyentuh Cargo.toml).
+# Declare OS dependencies up front so WS-71 and WS-72 can implement
+# the adapters without further manifest changes.
 [target.'cfg(target_os = "linux")'.dependencies]
 gtk = { version = "0.19", optional = true }
-# X11 lewat RustConnection (Rust murni, tanpa libxcb).
+# X11 via RustConnection in pure Rust without libxcb.
 x11rb = { version = "0.13", default-features = false, features = [
     "xtest",
     "xinput",
@@ -44,14 +44,14 @@ x11rb = { version = "0.13", default-features = false, features = [
     "xfixes",
     "shape",
 ] }
-# logind/D-Bus untuk sesi dan penjaga daya (Rust murni).
+# Pure Rust logind and D-Bus support for session and power management.
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "clipboard", "remote_desktop", "input_capture", "screencast"], optional = true }
 async-io = { version = "2", optional = true }
 futures-lite = { version = "2", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 reis = { version = "0.5", optional = true }
-# poll(2) bertenggat untuk soket libei (versi yang sudah dikunci reis; bukan crate baru).
+# Timed poll(2) for libei sockets using the version already locked by reis.
 rustix = { version = "0.38", default-features = false, features = ["event", "std"], optional = true }
 wayland-client = { version = "0.31", optional = true }
 wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }

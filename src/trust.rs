@@ -1,11 +1,9 @@
-//! Trust store peer tepercaya multi-peer (K-7 `peers.json` lewat `engine::api::Store`).
+//! Multi-peer trust store (K-7 `peers.json` via `engine::api::Store`).
 //!
-//! Tanda tangan publik MENGIKAT transport (verifier membaca store hidup per jabat
-//! tangan, sehingga pencabutan berlaku seketika untuk koneksi berikutnya).
-//!
-//! Store bersifat copy-on-write: `snapshot()` murah dan tidak berubah walau store
-//! diubah kemudian. Bentuk JSON `TrustedPeer` sama persis dengan `PeerRecord`
-//! (`peers.json`, K-7).
+//! The public signatures form part of the transport contract. The verifier
+//! reads the live store at each handshake so revocations apply on the next
+//! connection. Copy-on-write keeps `snapshot()` inexpensive and stable across
+//! later updates. `TrustedPeer` has the same JSON shape as `PeerRecord`.
 
 use crate::engine::api::{PeerOptions, PeerRecord};
 use crate::pairing::{fingerprint, MAX_CERTIFICATE_BYTES};

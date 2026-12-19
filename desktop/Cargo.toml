@@ -37,7 +37,7 @@ strip = true
 # Include the adapters in ordinary packages. Hardware and portals stay opt-in
 # in the saved profile. Minimal builds can still use --no-default-features.
 default = ["ble", "wayland"]
-# Kait uji, bawaan mati. Dependensi platform bersifat target-spesifik: fiturnya diabaikan di OS lain.
+# Test hooks are off by default. Target-specific platform features are ignored on other systems.
 dev-hooks = ["tetituts/dev-hooks", "platform-macos/dev-hooks"]
 # Only the Linux target depends on platform-linux.
 wayland = ["platform-linux/wayland"]

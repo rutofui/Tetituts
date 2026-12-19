@@ -1,10 +1,9 @@
-//! Verifier dan konfigurasi rustls untuk koneksi tepercaya dan pemasangan.
+//! Rustls verifiers and configuration for trusted connections and pairing.
 //!
-//! Semua verifier bersifat kustom (tidak pernah membangun `WebPkiClientVerifier`,
-//! F-12) dan membaca keadaan HIDUP (`TrustStore`, `PairAcceptGate`) pada setiap
-//! jabat tangan, sehingga pencabutan dan penutupan jendela berlaku seketika untuk
-//! koneksi berikutnya. Resumption dimatikan di kedua sisi oleh pembangun konfigurasi.
-//! API dan keterbatasan: `docs/kontrak/rustls-d07.md`.
+//! Custom verifiers (F-12) read the live `TrustStore` and `PairAcceptGate`
+//! on each handshake. Revocation and window closure apply to the next
+//! connection. The builders disable resumption on both ends and never build
+//! a `WebPkiClientVerifier`. See `docs/kontrak/rustls-d07.md` for API limits.
 
 use super::Result;
 use crate::pairing::MAX_CERTIFICATE_BYTES;

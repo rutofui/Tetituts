@@ -1,18 +1,15 @@
-//! `BlockingDuplex`: adaptor `DuplexIo` non-blocking -> `Read`/`Write` blocking
-//! bertenggat lewat `set_waker` + condvar (WS-10 sub-tugas 6; dipakai `Connection`
-//! di atas kanal logis BLE dan pasangan memori).
+//! `BlockingDuplex` adapts nonblocking `DuplexIo` to blocking `Read` and `Write`
+//! with deadlines via `set_waker` and a condition variable (WS-10, task 6).
+//! `Connection` uses it for logical BLE channels and in-memory pairs.
 //!
-//! Desain anti-wakeup-hilang: waker hanya menaikkan penghitung `epoch` di mutex
-//! kecil `Notify` (terpisah dari mutex aliran) lalu `notify_all`. Pembaca/penulis
-//! membaca `epoch` SEBELUM memanggil `try_*` dan hanya menunggu bila `epoch`
-//! belum berubah, jadi waker yang berjalan di dalam `try_*` (thread sama) atau
-//! di thread lain kapan saja tidak pernah hilang, dan waker tidak pernah
-//! mengunci mutex aliran (tanpa deadlock).
+//! The waker increments `epoch` under a dedicated `Notify` mutex and calls
+//! `notify_all`. Readers and writers sample `epoch` before `try_*` and wait only
+//! if it is unchanged. This preserves notifications even during a same-thread
+//! callback inside `try_*`. The waker never acquires the stream mutex.
 //!
-//! Semantik setelah `DuplexShutdown::shutdown()`: `read` -> `Ok(0)` (EOF),
-//! `write` -> `BrokenPipe`; penunggu dibangunkan. `shutdown` idempoten.
-//! `into_inner` setelah shutdown -> `BrokenPipe`. Waker yang terpasang tetap ada
-//! pada aliran yang dikembalikan; pemilik baru wajib memanggil `set_waker`.
+//! `DuplexShutdown::shutdown()` is idempotent and wakes waiters. Subsequent
+//! reads return `Ok(0)` (EOF), while writes and `into_inner` return `BrokenPipe`.
+//! A returned stream retains its waker, so the new owner must call `set_waker`.
 
 use crate::ports::DuplexIo;
 use std::io::{self, Read, Write};

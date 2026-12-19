@@ -1,18 +1,17 @@
 //! Local pairing admission. Each endpoint verifies its peer independently.
 //!
-//! Dua lapisan:
-//! - [`Pairing`] (lapisan lama, API tidak berubah): jendela 60 detik, satu slot
-//!   kandidat, persetujuan lewat fingerprint penuh (`approve(prompt, verified)`).
-//!   Dipakai `identity.rs`, `transport.rs`, dan `desktop/src/peer.rs`.
-//! - [`PairingWindow`] (sisi penjawab, D-08): membungkus [`Pairing`] sebagai slot
-//!   kandidat dan menambah kuota percobaan (3 per jendela, dibebankan saat
-//!   `Commit` sah, sebelum `Nonce` dilepas), banyak sesi `pair/1` serentak
-//!   (maks 8), tenggat `Reveal` 2 detik, dan alasan penutupan untuk UI.
-//!   Jendela hanya dibuka oleh [`PairingWindow::open`] (aksi lokal eksplisit).
-//! - [`OutboundPairing`] (sisi pemrakarsa, `PairWith`): status keluar yang
-//!   terikat pada satu koneksi; tidak menyentuh [`PairingWindow`] mana pun.
+//! - [`Pairing`] preserves the original API with a 60-second window, one candidate
+//!   and full fingerprint approval via `approve(prompt, verified)`. See
+//!   `identity.rs`, `transport.rs` and `desktop/src/peer.rs`.
+//! - [`PairingWindow`] (responder, D-08) wraps that slot and limits attempts to
+//!   three per window, charged on a valid `Commit` before releasing `Nonce`.
+//!   It handles up to eight simultaneous `pair/1` sessions, a two-second
+//!   `Reveal` deadline and UI closure reasons. Only an explicit local call to
+//!   [`PairingWindow::open`] opens the window.
+//! - [`OutboundPairing`] (initiator, `PairWith`) belongs to a single connection
+//!   and leaves all responder windows untouched.
 //!
-//! Mesin ini murni: waktu dan nonce dimasukkan pemanggil; tidak ada I/O.
+//! The caller provides time and nonces. The state machine performs no I/O.
 
 use crate::pair_sas::{
     Abort, Confirmation, NonceSource, PairAbortReason, PairMsg, SasCode, SasInitiator, SasPhase,
