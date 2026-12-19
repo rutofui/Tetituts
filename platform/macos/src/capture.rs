@@ -48,7 +48,7 @@
 //! `start`. Keputusan murni (mesin mode, dekoder) diuji tanpa OS di `input_tests`.
 
 use crate::cursor::{self, CursorGuard};
-use crate::held::HeldSnapshot;
+use crate::held::{HeldFilter, HeldSnapshot};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
 use std::collections::BTreeSet;
@@ -827,7 +827,8 @@ impl Owners {
 /// Held input that must keep the pointer on this Mac. A key the OS still lists
 /// as down without any recent key activity is a stale entry and does not count.
 fn physical_held() -> bool {
-    held_snapshot().blocks()
+    static FILTER: Mutex<HeldFilter> = Mutex::new(HeldFilter::new());
+    lock(&FILTER).blocks(&held_snapshot())
 }
 
 fn held_snapshot() -> HeldSnapshot {
