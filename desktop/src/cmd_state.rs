@@ -57,6 +57,9 @@ pub fn set_controller(rt: tauri::State<'_, Rt>, on: bool) -> Result<(), EngineEr
 #[tauri::command(async, rename_all = "snake_case")]
 pub fn os_permissions_status(rt: tauri::State<'_, Rt>) -> Result<Value, EngineError> {
     let status = rt.perms.status();
+    rt.diagnostics
+        .sender
+        .record(tetituts::engine::diagnostics::Event::Permissions(status));
     rt.patch_state(|state| {
         let changed = state.os_permissions != status;
         state.os_permissions = status;

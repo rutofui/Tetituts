@@ -90,6 +90,7 @@ impl Harness {
             profile_dir: std::env::temp_dir(),
             sharing,
             selections: Default::default(),
+            diagnostics: Default::default(),
             startup_notices: Default::default(),
         };
         let app = mock_app();

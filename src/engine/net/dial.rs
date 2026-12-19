@@ -29,6 +29,18 @@ fn dial_error_box(e: BoxErr) -> DialError {
     }
 }
 
+pub(super) fn control_connect_timeout(
+    target: &RouteTarget,
+    promoted: Option<SocketAddr>,
+    normal: Duration,
+) -> Duration {
+    if matches!(target, RouteTarget::Ip(addr) if Some(*addr) == promoted) {
+        normal.min(Duration::from_secs(1))
+    } else {
+        normal
+    }
+}
+
 fn resolve(target: &RouteTarget, timeout: Duration) -> io::Result<Vec<SocketAddr>> {
     match target {
         RouteTarget::Ip(addr) => Ok(vec![*addr]),
@@ -133,7 +145,7 @@ struct Opened<'a> {
 }
 
 impl DialCx {
-    fn open(&self, target: &RouteTarget) -> io::Result<Opened<'_>> {
+    fn open(&self, target: &RouteTarget, connect_timeout: Duration) -> io::Result<Opened<'_>> {
         match target {
             RouteTarget::Ble(id) => {
                 let ble = self.ble.as_deref().ok_or(io::ErrorKind::Unsupported)?;
@@ -145,7 +157,7 @@ impl DialCx {
                 })
             }
             _ => {
-                let (stream, remote) = tcp_connect(target, self.timeout)?;
+                let (stream, remote) = tcp_connect(target, connect_timeout)?;
                 Ok(Opened {
                     stream: stream.into(),
                     timeout: self.timeout,
@@ -159,7 +171,9 @@ impl DialCx {
         &self,
         target: &RouteTarget,
     ) -> Result<(Connection, CertificateDer<'static>), DialError> {
-        let opened = self.open(target).map_err(|e| dial_error_io(&e))?;
+        let opened = self
+            .open(target, self.timeout)
+            .map_err(|e| dial_error_io(&e))?;
         connect_pairing(opened.stream, &self.identity, opened.timeout).map_err(dial_error_box)
     }
 
@@ -167,8 +181,11 @@ impl DialCx {
         &self,
         peer: DeviceId,
         target: &RouteTarget,
+        connect_timeout: Duration,
     ) -> Result<(Connection, Message, Option<SocketAddr>), DialError> {
-        let opened = self.open(target).map_err(|e| dial_error_io(&e))?;
+        let opened = self
+            .open(target, connect_timeout)
+            .map_err(|e| dial_error_io(&e))?;
         let mut conn = connect_trusted(
             opened.stream,
             &self.identity,
@@ -248,15 +265,17 @@ impl Net {
             order.retain(|(target, _)| !matches!(target, RouteTarget::Ble(_)));
         }
         ble_last(&mut order);
+        let promoted = self.promote_lan(peer, &mut order, Instant::now());
         let cx = self.dial_cx();
-        spawn_named("tetituts-dial", move || {
+        let started = spawn_named("tetituts-dial", move || {
             let mut errors = Vec::new();
             let ip_budget = Instant::now() + cx.timeout.saturating_mul(4);
             for (target, _source) in order {
                 if !matches!(target, RouteTarget::Ble(_)) && Instant::now() >= ip_budget {
                     continue;
                 }
-                match cx.control(peer, &target) {
+                let timeout = control_connect_timeout(&target, promoted, cx.timeout);
+                match cx.control(peer, &target, timeout) {
                     Ok((conn, first, remote)) => {
                         cx.ev.net(NetEvent::Dialed {
                             peer,
@@ -272,7 +291,45 @@ impl Net {
             }
             cx.ev.net(NetEvent::DialFailed { peer, errors });
         })
-        .is_ok()
+        .is_ok();
+        if !started {
+            if let Some(addr) = promoted {
+                self.lan_retry.remove(&(peer, addr));
+            }
+        }
+        started
+    }
+
+    // Reserve a retry window before dispatch, since a successful fallback
+    // hides earlier failures. Authentication or a new advert clears it.
+    pub(super) fn promote_lan(
+        &mut self,
+        peer: DeviceId,
+        order: &mut [(RouteTarget, RouteSource)],
+        now: Instant,
+    ) -> Option<SocketAddr> {
+        use crate::proto::RouteKind;
+        let (first, source) = order.first()?;
+        if routes::route_kind(first, *source) != RouteKind::Tailscale {
+            return None;
+        }
+        self.lan_retry.retain(|_, until| *until > now);
+        let (i, addr) = order.iter().enumerate().find_map(|(i, (target, source))| {
+            let RouteTarget::Ip(addr) = target else {
+                return None;
+            };
+            (*source == RouteSource::Lan
+                && matches!(
+                    routes::route_kind(target, *source),
+                    RouteKind::Lan | RouteKind::Loopback
+                )
+                && !self.lan_retry.contains_key(&(peer, *addr)))
+            .then_some((i, *addr))
+        })?;
+        order.get_mut(..=i)?.rotate_right(1);
+        self.lan_retry
+            .insert((peer, addr), now + Duration::from_secs(180));
+        Some(addr)
     }
 
     /// `HookCtx::data_dialer`: HANYA bila kita klien TLS koneksi kendali hidup untuk

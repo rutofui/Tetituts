@@ -1,5 +1,11 @@
 # Troubleshooting Tetituts
 
+## Local diagnostics
+
+Settings → Diagnostics controls the local log. It starts enabled. Each profile keeps a current and a previous log in its own `logs` folder, up to 1 MiB each. Turning logging off stops new entries and leaves existing files in place. Tetituts records times, build and OS information, role and permission states, connection and input-control events, and reason codes. Peer numbers restart with the app. The log excludes names, identifiers, addresses, paths, clipboard contents, keystrokes, pointer coordinates and pairing codes. Tetituts never uploads these logs.
+
+Select **Copy diagnostics** in Settings or the tray to copy a plain-text summary to the local clipboard. It includes the OS version, anonymous connection and layout details, the latest 64 crossing attempts, recent notice codes and up to 48 log lines written during this run. Review the text before sharing it. **Open log folder** shows the local files.
+
 ## Regain control of this computer
 
 Use the session action at the top of the window or in the Tetituts menu bar or tray. On a computer being controlled, choose **Take back control**. When controlling another computer, choose **Return to this computer**. For a shared pointer, choose **Bring pointer here**. To end simultaneous input, choose **Stop Broadcast**. If a shortcut conflicts with another app, use the tray and change the shortcut under **Settings → General → Mouse and keyboard**.

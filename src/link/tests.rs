@@ -586,6 +586,25 @@ fn keepalive_reads_queued_data_before_reporting_idle_timeout() {
 }
 
 #[test]
+fn only_matching_keepalive_replies_publish_latency() {
+    let p = nb_connection_pair(DuplexOpts::default()).unwrap();
+    let cfg = MuxConfig {
+        keepalive_interval: Duration::from_millis(400),
+        ..MuxConfig::default()
+    };
+    let s = side(p.client, cfg);
+    let mut raw = RawPeer::new(p.server);
+    let n = KEEPALIVE_N_BASE + 1;
+    raw.send_msg(&Message::Pong { n: n + 1 });
+    assert!(raw.pump_while(T, |r| r.seen.contains(&Seen::Msg(Message::Ping { n }))));
+    assert_eq!(s.h.rtt_ms(), None);
+    raw.send_msg(&Message::Pong { n });
+    assert!(raw.pump_while(T, |_| s.h.rtt_ms().is_some()));
+    assert_eq!(s.h.rtt_ms().unwrap() % 10, 0);
+    assert!(raw.pump_while(T, |_| s.h.rtt_ms().is_none()));
+}
+
+#[test]
 fn keepalive_menjaga_koneksi_idle_hidup_tanpa_bocor_ke_inbound() {
     let cfg = MuxConfig {
         keepalive_interval: Duration::from_millis(40),

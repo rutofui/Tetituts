@@ -7,6 +7,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 ## [Unreleased]
 
 ### Changed
+- **Devices** distinguishes local connections, confirmed relays and slower routes. Round-trip estimates use existing keepalives. Copy diagnostics from Settings or the tray.
+- **Local diagnostics** record event codes in two rotating files of up to 1 MiB each. Turn logging off in Settings at any time.
 - **Engine diagnostics** retain the latest 64 screen-edge attempts in memory, without device identifiers, pointer coordinates or input content.
 - **Screen switching** explains blocked edges and failed handoffs. When the window is hidden, system notifications also report switching and control failures.
 - **Alpha scope.** Core testing covers mouse and keyboard control, clipboard text and file transfers on macOS and Windows x64 over LAN. [Physical validation remains pending](docs/matriks-kemampuan.md). Shared pointer, Broadcast, Bluetooth LE, Wayland and drag and drop are experimental and unverified on physical devices.
@@ -14,6 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 - **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.
 
 ### Fixed
+- **Reconnecting** tries a rediscovered LAN address before returning to a remembered Tailscale route.
 - **Shared pointer** can cross straight back from the entry pixel with a deliberate outward push.
 - **Screen edges** recover from a missed key or mouse button release once the system confirms that nothing is held.
 - **Screen edges on macOS** no longer stay blocked by a key that macOS still lists as pressed after its release was lost. A key counts as held only while it shows recent key activity, and a modifier only while its flag is set.

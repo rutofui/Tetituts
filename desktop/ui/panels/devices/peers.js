@@ -3,7 +3,9 @@ import { controlReason, showControl } from "../../lib/control.js";
 import { sessionReceiverLabel } from "../../lib/session.js";
 import { PERMS, allPerms } from "../../lib/pairing.js";
 import { localOs, supportFor } from "../../lib/support.js";
-import { CAPS, CONNECTION, PLATFORMS, SOURCES, THEIR, connectionState } from "./labels.js";
+import { CAPS, CONNECTION, PLATFORMS, THEIR, connectionState } from "./labels.js";
+
+import { routeLabel } from "./route.js";
 
 const allOpts = (o) => ({ auto_connect: !!o?.auto_connect, swap_ctrl_cmd: !!o?.swap_ctrl_cmd });
 const fileOptions = (o, perms) => ({ files: {
@@ -111,8 +113,7 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
       "data-online": String(phase === "connected"), "aria-live": "polite" }, CONNECTION[phase]));
     if (PLATFORMS[p.os]) meta.append(el("span", { "data-field": "platform" }, PLATFORMS[p.os]));
     const r = p.online && p.route;
-    if (r) meta.append(el("span", { "data-field": "route" },
-      `${SOURCES[r.kind] ?? r.kind} (${r.class === "fast" || r.class === "cepat" ? "fast" : "slow"})`));
+    if (r) meta.append(el("span", { "data-field": "route" }, routeLabel(r)));
     if (phase === "connected" && session.receivers.has(p.id)) {
       const label = sessionReceiverLabel(state, session);
       meta.append(el("span", { "data-field": "focus" }, session.kind === "broadcast" ? `Broadcast · ${label}` : label));

@@ -3,6 +3,8 @@
     // (manifest ACL aplikasi) dan tes capability (identify.rs) lewat include!. Tanpa dev_fixtures:
     // perintah itu hanya didaftarkan build.rs pada fitur dev-hooks.
     "app_state",
+    "copy_diagnostics",
+    "open_log_folder",
     "set_listening",
     "set_controller",
     "os_permissions_status",

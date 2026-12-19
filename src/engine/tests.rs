@@ -589,6 +589,22 @@ fn failed_peer_edits_preserve_first_hello_default_and_permissions() {
 /// simpan pairing gagal = alamat Manual hasil dial dikembalikan, baik peer
 /// baru (old=None) maupun peer yang sudah dipercaya (old=Some).
 #[test]
+fn diagnostics_write_is_marked_local_for_clipboard_sync() {
+    let (mut engine, _) = pairing_engine();
+    let (handle, rx) = api::EngineHandle::channel();
+    let caller =
+        std::thread::spawn(move || handle.call(Cmd::CopyDiagnostics("local report".into())));
+    engine.handle_call(rx.recv().unwrap());
+    assert_eq!(caller.join().unwrap(), Ok(Reply::Done));
+    let clip = engine.core.clipboard.read().unwrap();
+    assert!(clip.ours);
+    assert_eq!(
+        clip.content,
+        crate::ports::ClipContent::Text("local report".into())
+    );
+}
+
+#[test]
 fn failed_pairing_save_restores_manual_addresses() {
     let (mut eng, sh) = pairing_engine();
     let now = Instant::now();

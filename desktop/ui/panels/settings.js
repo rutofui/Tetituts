@@ -172,6 +172,32 @@ export function mount(root, ctx) {
 
   const extras = el("div", { class: "settings-extras" });
   form.append(extras);
+  const diagnostics = group("info", "Diagnostics", extras);
+  line(diagnostics, "diagnostics", "Keep a local diagnostics log", "checkbox");
+  diagnostics.append(el("p", { class: "settings-hint" },
+    "Event codes stay on this computer. The log uses up to 2 MiB and excludes input, names and addresses."));
+  const diagnosticStatus = el("p", { class: "settings-hint", role: "status", "data-role": "diagnostics-status" });
+  const actions = el("div", { class: "settings-folder" });
+  for (const [cmd, label, success, failure] of [
+    ["copy_diagnostics", "Copy diagnostics", "Diagnostics copied to the clipboard.", "Could not copy diagnostics. Try again."],
+    ["open_log_folder", "Open log folder", "", "Could not open the log folder."],
+  ]) {
+    const button = el("button", { type: "button", "data-action": cmd }, label);
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      diagnosticStatus.textContent = "";
+      try {
+        await ctx.ipc.invoke(cmd, {});
+        diagnosticStatus.textContent = success;
+      } catch {
+        diagnosticStatus.textContent = failure;
+      } finally {
+        button.disabled = false;
+      }
+    });
+    actions.append(button);
+  }
+  diagnostics.append(actions, diagnosticStatus);
   const updates = group("update", "App updates", extras);
   updates.setAttribute("data-app-updates", "");
   updates.setAttribute("tabindex", "-1");
@@ -318,6 +344,7 @@ export function mount(root, ctx) {
     for (const m of MODS) if (mine(`chord_${m}`)) controls[`chord_${m}`].checked = !!s.chord?.[m];
     if (mine("chord_key")) controls.chord_key.value = s.chord?.key ?? "";
     showShortcut();
+    if (mine("diagnostics")) controls.diagnostics.checked = s.diagnostics !== false;
     if (mine("auto_accept_files")) controls.auto_accept_files.checked = !!s.auto_accept_files;
     if (mine("autostart")) controls.autostart.checked = !!s.autostart;
     for (const [k] of EXPERIMENTAL) if (mine(`exp_${k}`)) controls[`exp_${k}`].checked = !!s.experimental?.[k];

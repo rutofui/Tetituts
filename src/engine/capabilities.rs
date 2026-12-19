@@ -187,12 +187,29 @@ impl Engine {
             return;
         }
         self.core.last_os_poll = Some(now);
+        for live in self
+            .core
+            .peers
+            .values_mut()
+            .filter_map(|p| p.live.as_mut())
+            .filter(|s| s.exposed)
+        {
+            let sample = live.mux.rtt_ms();
+            if sample != live.rtt_ms {
+                live.rtt_ms = sample;
+                self.core.snapshot.mark();
+            }
+        }
         self.core.ctl.poll_caps();
         if self.core.net.background_lan() {
             let _ = self.core.net.browse_lan(true);
         }
         let st = self.core.permissions.status();
         if st != self.core.os_status {
+            self.core
+                .cfg
+                .diagnostics
+                .record(Diagnostic::Permissions(st));
             self.core.os_status = st;
             self.dirty();
             let granted = |s: PermState| matches!(s, PermState::Granted | PermState::NotApplicable);

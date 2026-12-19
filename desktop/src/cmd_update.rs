@@ -572,6 +572,7 @@ mod tests {
             profile_dir: profile_a.clone(),
             sharing: true,
             selections: Default::default(),
+            diagnostics: Default::default(),
             startup_notices: Default::default(),
         });
 

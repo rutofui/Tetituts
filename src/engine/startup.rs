@@ -44,7 +44,9 @@ pub(super) fn build(
 
     let id = identity.fingerprint();
     let identity = Arc::new(identity);
-    let (ev, ev_rx) = EvTx::channel();
+    let (mut ev, ev_rx) = EvTx::channel();
+    cfg.diagnostics.configure(&settings);
+    ev.diagnostics = cfg.diagnostics.clone();
     let clock = env.clock;
     {
         let waker = ev.waker();
@@ -53,7 +55,7 @@ pub(super) fn build(
 
     let Adapters {
         sink,
-        source,
+        mut source,
         monitors,
         clipboard,
         session,
@@ -108,6 +110,8 @@ pub(super) fn build(
     #[cfg(not(feature = "dev-hooks"))]
     let (watchdog, latency) = (None, None);
 
+    let log = cfg.diagnostics.clone();
+    source.set_tap_observer(Arc::new(move |event| log.record(Diagnostic::Tap(event))));
     let ctl = Control::spawn(ControlInit {
         self_id: id,
         sink,
@@ -177,6 +181,7 @@ pub(super) fn build(
 
     let (jobs_tx, jobs_rx) = mpsc::channel();
     let os_status = permissions.status();
+    cfg.diagnostics.record(Diagnostic::Permissions(os_status));
     // T1: produksi memasang kait berbagi (tes tetap boleh mengganti lewat env).
     let sharing = true;
     let hooks = env
