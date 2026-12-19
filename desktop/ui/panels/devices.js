@@ -10,11 +10,13 @@ import { createPairingDialog } from "./devices/dialog.js";
 import { CLOSED, HINT_CONTROLLER, HINT_CONTROLLER_SHARED, connectionState } from "./devices/labels.js";
 import { createNearbyDevices } from "./devices/nearby.js";
 import { createPeerRows, same } from "./devices/peers.js";
+import { slowRouteNotice } from "./devices/route.js";
 import { createDeviceView } from "./devices/view.js";
 
 export function mount(root, ctx) {
   const doc = root.ownerDocument;
   const subscriptions = listenerScope();
+  const checkRoute = slowRouteNotice(ctx.notify);
   const discovery = lanDiscovery(ctx);
   const pairing = pairingRequests(ctx, root);
   const addresses = localAddressList(doc, ctx.notify, ctx.toast);
@@ -426,6 +428,7 @@ export function mount(root, ctx) {
     if (dead) return;
     state = s ?? null;
     rows.reconcile(s);
+    if (s) checkRoute(s.peers);
     resolvePairing();
     // A transfer can deliver ten snapshots per second. Keep the actual buttons,
     // checkboxes and disclosures under the pointer while their data is unchanged.

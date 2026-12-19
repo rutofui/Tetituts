@@ -102,6 +102,9 @@ fn report_excludes_private_payloads() {
     s.settings.chord.key = PRIVATE.into();
     s.settings.receive_dir = PRIVATE.into();
     for peer in &mut s.peers {
+        if let Some(route) = peer.route.as_mut() {
+            route.rtt_ms = Some(130);
+        }
         peer.name = PRIVATE.into();
         peer.addresses = vec![PRIVATE.into()];
         peer.last_error = Some(PRIVATE.into());
@@ -156,6 +159,7 @@ fn report_excludes_private_payloads() {
         "permissions",
         "peer#1",
         "directed_edges=",
+        "rtt_ms<=130",
         "Timeout",
         "edge_failed",
         "bring_here",

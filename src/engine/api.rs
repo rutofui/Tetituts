@@ -932,6 +932,12 @@ pub struct MeView {
 /// Rute aktif ke peer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerRoute {
+    /// A measured keepalive bucket, only for the active session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u32>,
+    /// Tailscale status for the current socket. Unknown is not proof of relay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
     pub kind: RouteKind,
     pub class: RouteClass,
 }

@@ -249,6 +249,8 @@ fn app_state() -> AppState {
             online: true,
             pending_pair: false,
             route: Some(PeerRoute {
+                rtt_ms: None,
+                direct: None,
                 kind: RouteKind::Lan,
                 class: RouteClass::Fast,
             }),

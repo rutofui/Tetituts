@@ -436,6 +436,8 @@ pub(crate) struct LiveSession {
     pub dialed: Option<RouteTarget>,
     pub remote: Option<SocketAddr>,
     pub class: RouteClass,
+    pub lease_class: RouteClass,
+    pub rtt_ms: Option<u32>,
     pub started: Instant,
     /// `Hello` lawan sah, duplikat teratasi, thread kendali/tujuan dan kait sudah diberi tahu.
     /// Kait dan thread kendali TIDAK melihat sesi sebelum ini `true` (erata m-2).
@@ -692,6 +694,20 @@ pub(crate) fn swap_default(me: Os, peer: Os) -> bool {
     (me == Os::Macos) != (peer == Os::Macos)
 }
 
+fn lease_class(
+    kind: Option<RouteKind>,
+    class: RouteClass,
+    remote: Option<SocketAddr>,
+) -> RouteClass {
+    if kind == Some(RouteKind::Tailscale)
+        || remote.is_some_and(|addr| is_tailscale_addr(addr.ip().to_canonical()))
+    {
+        RouteClass::Slow
+    } else {
+        class
+    }
+}
+
 /// Waktu lease sesi kendali yang tahan terhadap perbedaan kelas rute antar-perangkat
 /// (mis. satu sisi Tailscale `Slow` dan sisi lain `Fast`, atau Tailscale beralih antara
 /// jalur langsung dan DERP di tengah sesi).
@@ -710,9 +726,7 @@ pub(crate) fn session_lease_timing(
     class: RouteClass,
     remote: Option<SocketAddr>,
 ) -> LeaseTiming {
-    let tailscale = route_kind == Some(RouteKind::Tailscale)
-        || remote.is_some_and(|addr| is_tailscale_addr(addr.ip()));
-    let effective_class = if tailscale { RouteClass::Slow } else { class };
+    let effective_class = lease_class(route_kind, class, remote);
     let base = cfg.lease_timing(effective_class);
     let fast = cfg.lease_timing(RouteClass::Fast);
     if !base.0.is_zero()

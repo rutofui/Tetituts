@@ -485,6 +485,22 @@ fn ts_targets(net: &Net, peer: DeviceId) -> Vec<RouteTarget> {
         .collect()
 }
 
+#[test]
+fn route_detail_requires_a_matching_live_tailnet_address() {
+    let mut side = Side::new(loopback());
+    let addr: SocketAddr = "100.70.1.2:5000".parse().unwrap();
+    let mut status = ts_status(&[("test", "100.70.1.2", true)]);
+    for direct in [Some(false), Some(true), None] {
+        status.peers[0].direct = direct;
+        side.net.apply_tailscale(status.clone());
+        assert_eq!(side.net.direct_for(Some(addr)), direct);
+        assert_eq!(
+            side.net.direct_for(Some("127.0.0.1:5000".parse().unwrap())),
+            None
+        );
+    }
+}
+
 /// peer dipasangkan lewat LAN/manual; alamat itu gagal; probe Tailscale
 /// (tiruan) memberi node tailnet -> dial berikutnya berhasil lewat tailnet, dengan
 /// sertifikat ter-pin, lalu node itu terikat ke peer (rute tunggal + `paired_hint`).
@@ -719,6 +735,8 @@ fn route_class_and_mux_config_follow_the_active_route() {
     assert_eq!(
         s.net.active_route(peer),
         Some(PeerRoute {
+            rtt_ms: None,
+            direct: None,
             kind: RouteKind::Tailscale,
             class: RouteClass::Slow
         })

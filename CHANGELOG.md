@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 ## [Unreleased]
 
 ### Changed
+- **Devices** distinguishes local connections, confirmed relays and slower routes. Round-trip estimates use existing keepalives. Copy diagnostics from Settings or the tray.
 - **Local diagnostics** record event codes in two rotating files of up to 1 MiB each. Turn logging off in Settings at any time.
 - **Engine diagnostics** retain the latest 64 screen-edge attempts in memory, without device identifiers, pointer coordinates or input content.
 - **Screen switching** explains blocked edges and failed handoffs. When the window is hidden, system notifications also report switching and control failures.

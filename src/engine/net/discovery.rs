@@ -3,6 +3,19 @@
 use super::*;
 
 impl Net {
+    pub(in crate::engine) fn direct_for(&self, remote: Option<SocketAddr>) -> Option<bool> {
+        let ip = remote?.ip().to_canonical();
+        let status = self.tailscale.as_ref()?;
+        if status.state != TailscaleState::Running {
+            return None;
+        }
+        status
+            .peers
+            .iter()
+            .find(|n| n.online && n.ips.contains(&ip))?
+            .direct
+    }
+
     pub fn background_lan(&self) -> bool {
         self.init_tuning.background_lan
     }

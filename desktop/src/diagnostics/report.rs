@@ -59,6 +59,12 @@ pub(super) fn render(
         let _ = write!(out, "peer#{number} connected={}", peer.online);
         if let Some(route) = peer.route.filter(|_| peer.online) {
             let _ = write!(out, " route={:?} class={:?}", route.kind, route.class);
+            if let Some(direct) = route.direct {
+                let _ = write!(out, " direct={direct}");
+            }
+            if let Some(ms) = route.rtt_ms {
+                let _ = write!(out, " rtt_ms<={ms}");
+            }
         } else {
             out.push_str(" route=none");
         }

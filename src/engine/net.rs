@@ -327,6 +327,8 @@ pub(crate) fn classify_inbound(remote: SocketAddr) -> PeerRoute {
         RouteKind::Lan
     };
     PeerRoute {
+        rtt_ms: None,
+        direct: None,
         kind,
         class: routes::route_class(kind, None),
     }
@@ -927,9 +929,12 @@ impl Net {
 
     /// Rute aktif (`PeerView.route`); `None` bila offline.
     pub fn active_route(&self, peer: DeviceId) -> Option<PeerRoute> {
-        self.routes
-            .active(peer)
-            .map(|(kind, class)| PeerRoute { kind, class })
+        self.routes.active(peer).map(|(kind, class)| PeerRoute {
+            kind,
+            class,
+            rtt_ms: None,
+            direct: None,
+        })
     }
 
     /// Untuk `HookCtx::route_class` dan `MuxConfig::for_route`.

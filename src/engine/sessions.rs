@@ -219,10 +219,15 @@ impl Engine {
                 return;
             }
         };
+        let lease_class = lease_class(
+            self.core.net.active_route(peer).map(|r| r.kind),
+            class,
+            remote,
+        );
         self.core.cfg.diagnostics.record(Diagnostic::Session {
             peer,
             up: true,
-            class,
+            class: lease_class,
         });
         self.entry_mut(peer).live = Some(LiveSession {
             gen,
@@ -231,6 +236,8 @@ impl Engine {
             dialed,
             remote,
             class,
+            lease_class,
+            rtt_ms: None,
             started: now,
             exposed: false,
             pump: Some(pump),
@@ -274,7 +281,7 @@ impl Engine {
         self.core.cfg.diagnostics.record(Diagnostic::Session {
             peer,
             up: false,
-            class: live.class,
+            class: live.lease_class,
         });
         self.core.drags.revoke(peer);
         if let Some(b) = bye {
