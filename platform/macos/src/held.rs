@@ -8,6 +8,12 @@
 //! The OS exposes no per-key timestamp, only the time since the last key-down
 //! of any key. A key found down while nobody has typed is therefore remembered
 //! as stale until it is seen up again.
+//!
+//! Known limits, accepted because a pointer that cannot leave the screen is
+//! worse than a handoff with a key down:
+//! - a key held longer than [`KEY_ACTIVITY`] without repeating stops counting;
+//! - a stale key that is pressed again and kept down before any check saw it
+//!   up stays ignored until it is released.
 
 use crate::event_flags::FLAG_FN;
 use crate::keymap::{FLAG_ALT, FLAG_CTRL, FLAG_META, FLAG_SHIFT};
@@ -53,9 +59,10 @@ impl HeldFilter {
                 // A modifier that is really down also shows in the flags.
                 Some(flag) => blocked |= now.flags & flag != 0,
                 None if self.stale & (1 << code) != 0 => {}
-                None if now.since_key_down < KEY_ACTIVITY => blocked = true,
                 // Without recent key activity the entry is stale, not a held key.
-                None => self.stale |= 1 << code,
+                None if now.since_key_down >= KEY_ACTIVITY => self.stale |= 1 << code,
+                // Recent activity, or an interval that cannot be trusted.
+                None => blocked = true,
             }
         }
         blocked
@@ -115,7 +122,15 @@ mod tests {
         // The field report: key code 0 down in every sample, nobody typing.
         assert!(!blocks(typed(&[KEY_A], 600.0)));
         assert!(!blocks(typed(&[KEY_A], KEY_ACTIVITY)));
-        assert!(!blocks(typed(&[KEY_A], f64::NAN)));
+    }
+
+    #[test]
+    fn unreadable_interval_keeps_the_key_blocking() {
+        let mut filter = HeldFilter::new();
+        assert!(filter.blocks(&typed(&[KEY_A], f64::NAN)));
+        // It is not remembered as stale either.
+        assert_eq!(filter, HeldFilter::new());
+        assert!(filter.blocks(&typed(&[KEY_A], -1.0)));
     }
 
     #[test]

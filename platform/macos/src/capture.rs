@@ -828,7 +828,9 @@ impl Owners {
 /// as down without any recent key activity is a stale entry and does not count.
 fn physical_held() -> bool {
     static FILTER: Mutex<HeldFilter> = Mutex::new(HeldFilter::new());
-    lock(&FILTER).blocks(&held_snapshot())
+    // Read the OS tables before taking the lock.
+    let now = held_snapshot();
+    lock(&FILTER).blocks(&now)
 }
 
 fn held_snapshot() -> HeldSnapshot {
