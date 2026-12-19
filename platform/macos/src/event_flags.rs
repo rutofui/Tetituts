@@ -4,7 +4,7 @@ use crate::keymap;
 
 /// Flag `CGEventFlags` bawaan tuts (bukan modifier yang ditahan): Fn/Globe
 /// (`SecondaryFn`), keypad (`NumericPad`) dan `Help`.
-const FLAG_FN: u64 = 1 << 23;
+pub(crate) const FLAG_FN: u64 = 1 << 23;
 const FLAG_KEYPAD: u64 = 1 << 21;
 const FLAG_HELP: u64 = 1 << 22;
 
