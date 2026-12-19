@@ -10,6 +10,8 @@ Include the time and time zone, the action that failed, and how often it failed.
 
 ## Find the code for a change
 
+Write new comments and documentation in English. Translate older comments as you work on the surrounding code. The [documentation index](docs/README.md) explains the original Indonesian paths.
+
 Start with the [contracts](docs/kontrak/README.md) when changing a port, an IPC payload or the network protocol. The table points to the code that owns each decision.
 
 | Change | Start here |
