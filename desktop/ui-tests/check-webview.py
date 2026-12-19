@@ -14,8 +14,8 @@ required.update(f"event:event_{event}" for event in (
 ))
 required.update({
     "fixtures", "shell-start", "state-snapshot", "file-drop-review", "transfer-edit-rename",
-    "pairing-prompt-from-connect", "pairing-confirm-permissions",
-    "same-name-permission-and-address-shortcuts", "unmount", "console-errors",
+    "pairing-prompt-from-connect", "pairing-review", "pairing-confirm-permissions", "pairing-repeat-review",
+    "pairing-after-approval", "pairing-retry-after-close", "same-name-permission-and-address-shortcuts", "unmount", "console-errors",
 })
 # WebView2 implements zoom accelerators in the OS, outside the DOM.
 if sys.platform != "win32":

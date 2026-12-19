@@ -1,0 +1,10 @@
+{
+  "type": "pairing_review",
+  "attempt": 3,
+  "request": {
+    "control": true,
+    "clipboard": true,
+    "files": true,
+    "shared_pointer": false
+  }
+}

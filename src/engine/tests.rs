@@ -472,7 +472,7 @@ fn paired(peer: &Identity, dialed: &str) -> PairedPeer {
         },
         perms: Perms::default(),
         make_controller: false,
-        initiator: true,
+        inbound: None,
         dialed: Some(dialed.parse().unwrap()),
     }
 }
@@ -806,6 +806,7 @@ fn two_engines_pair_then_connect_and_expose_session() {
         accept: true,
         perms: allow,
         make_controller: false,
+        request: None,
     })
     .unwrap();
     b.call(Cmd::ConfirmPairing {
@@ -813,6 +814,7 @@ fn two_engines_pair_then_connect_and_expose_session() {
         accept: true,
         perms: Perms::default(),
         make_controller: true,
+        request: None,
     })
     .unwrap();
     for rx in [&arx, &brx] {

@@ -6,14 +6,14 @@ import { deviceLabel } from "./device-label.js";
 const idOf = (s, id) => id === "self" ? s.me.id : id;
 // Only the applied layout can supply edge hints. Manual control can still
 // work without a direct crossing, including with an isolated display.
-export function crossing(s, target) {
-  const route = s.layout?.routes?.find(r => idOf(s, r.from[0]) === s.me.id &&
+export function crossing(s, target, source = s.me.id) {
+  const route = s.layout?.routes?.find(r => idOf(s, r.from[0]) === source &&
     idOf(s, r.to[0]) === target && r.end > r.start);
   if (!route || !s.layout.doc?.devices) return "";
-  const displays = s.layout.detected?.find(d => idOf(s, d.device) === s.me.id)?.monitors;
+  const displays = s.layout.detected?.find(d => idOf(s, d.device) === source)?.monitors;
   const index = displays?.findIndex(m => m.id === route.from[1]) ?? -1;
   if (index < 0) return "";
-  const rect = globalRects(s.layout.doc).find(r => r.id === route.from[1] && idOf(s, r.device) === s.me.id);
+  const rect = globalRects(s.layout.doc).find(r => r.id === route.from[1] && idOf(s, r.device) === source);
   if (!rect) return "";
   const vertical = ["left", "right"].includes(route.side);
   const pos = vertical ? rect.y : rect.x;
@@ -33,8 +33,30 @@ export function showControl(state, peer, os) {
     !(state?.focus?.mode === "remote" && state.focus.peer === peer.id);
 }
 
-export function needsInputPermission(state, os = localOs()) {
-  return os === "macos" && ["denied", "not_determined"].includes(state?.os_permissions?.listen_events);
+// Capture and injection are independent. A Mac that only receives input
+// can leave Input Monitoring off. Shared pointer uses both adapters.
+export function macInputRoles(state) {
+  const shared = !!state?.settings?.shared_pointer;
+  const peers = state?.peers ?? [];
+  return {
+    source: shared || !!state?.me?.controller || peers.some(p => p.my_perms?.files_send &&
+      (p.options?.files?.edge_send || p.options?.files?.cross_screen)),
+    target: shared || peers.some(p => p.my_perms?.control ||
+      (p.my_perms?.files_receive && p.options?.files?.allow_drop)),
+  };
+}
+
+export function macInputNeeds(perms, { source, target }) {
+  const missing = key => ["denied", "not_determined"].includes(perms?.[key]);
+  const accessibility = ((source || target) && missing("accessibility")) || (target && missing("post_events"));
+  const monitoring = source && missing("listen_events");
+  const label = [accessibility && "Accessibility", monitoring && "Input Monitoring"].filter(Boolean).join(" and ");
+  return { accessibility, monitoring, label };
+}
+
+export function missingControlPermission(state, os = localOs()) {
+  if (os !== "macos" || !state?.me?.controller) return "";
+  return macInputNeeds(state.os_permissions, { source: true, target: false }).label;
 }
 
 export function hasDisplay(state, peer) {
@@ -48,8 +70,9 @@ export function controlReason(state, peer, os) {
   if (!peer) return "Device unavailable.";
   if (peer.pending_pair) return "Waiting for pairing confirmation.";
   if (!peer.online) return peer.connecting ? "Connecting…" : "Connect this device first.";
-  if (needsInputPermission(state, os)) return "Allow Input Monitoring on this Mac to control other devices.";
   if (!state?.me?.controller) return "Turn on “Control other devices” in Settings.";
+  const permission = missingControlPermission(state, os);
+  if (permission) return `Allow ${permission} on this Mac to control other devices.`;
   const name = deviceLabel(state, peer.id, peer.name);
   if (!peer.their_perms?.control) return `Allow this computer to control ${name} in that device’s permissions.`;
   if (peer.caps?.length && !peer.caps.includes("control_target")) return `${name} cannot receive input in this session.`;

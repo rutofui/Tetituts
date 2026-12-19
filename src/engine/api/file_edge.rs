@@ -11,6 +11,16 @@ pub struct FileOptions {
 }
 
 impl FileOptions {
+    // File permissions can be revoked by an edit or a repeat pairing. Do
+    // not revive an earlier opt-in when a direction is later enabled again.
+    pub(crate) fn for_permissions(mut self, perms: Perms) -> Self {
+        self.edge_send &= perms.files_send;
+        self.cross_screen &= perms.files_send;
+        self.allow_drop &= perms.files_receive;
+        self.accept_direct &= perms.files_receive;
+        self
+    }
+
     pub(super) fn disabled(&self) -> bool {
         !self.edge_send && !self.cross_screen && !self.allow_drop && !self.accept_direct
     }

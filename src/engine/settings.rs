@@ -229,6 +229,7 @@ impl Engine {
             }
         }
         if old.controller && !new.controller {
+            self.core.pairing.keep_controller_off();
             self.refresh_target_roster();
         }
         // Roster tujuan memuat nama hub dan label folder terima hub (`sync_rosters`); ia

@@ -6,7 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 
 ## [Unreleased]
 
+### Changed
+- **First-time pairing** starts on Home. Select multiple features on one computer and review the request on the other. Older builds and repeat pairings still support manual permission choices.
+- **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.
+
 ### Fixed
+- **Pairing again** respects newer permission changes, forgotten devices and controller settings, even when the final reply arrives late. Removing file access clears the device’s quick transfer options for that direction.
+- **Pairing guidance** keeps the current code active after admission closes, follows the screen holding the shared pointer and shows Mac input permissions for the selected role.
+- **Pairing confirmation** restores the code and your choices if you close the waiting dialog and the app then fails to submit your confirmation.
+- **Pairing** gives the receiver up to two minutes to review a request on current builds. Repeat pairing shows requested features alongside saved permissions. Shared pointer setup now leads to the relevant setting on compatible computers.
 - **Device control** now clears pending requests on screen lock and after the last shared controller leaves. Stop Broadcast stays available when the toolbar offers Take back control.
 - **Devices** keeps controls in place during transfer progress and saves rapid permission and connection option changes in order. A failed change restores the last saved selection.
 - **Pairing and startup** now handle delayed responses more reliably. Devices and Network share pending pairing window actions. A stalled startup or connection check offers a retry, and incomplete checks no longer report success.

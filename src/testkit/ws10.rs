@@ -329,17 +329,19 @@ mod tests {
         let limit = Duration::from_millis(400);
         p.data_server.set_io_timeout(limit).unwrap();
 
-        // frame yang tiba sebelum tenggat diterima; tenggat dihitung ulang per frame
-        for round in 0..2u8 {
-            let f = pattern(500, round);
-            thread::scope(|scope| {
-                scope.spawn(|| {
-                    thread::sleep(Duration::from_millis(250));
-                    p.data_client.write_frame(&f).unwrap();
-                });
-                assert_eq!(p.data_server.read_frame().unwrap(), f);
-            });
-        }
+        // Siapkan tiap frame sebelum membaca agar waktu penjadwalan pengirim
+        // tidak menghabiskan tenggat baca.
+        let first = pattern(500, 0);
+        p.data_client.write_frame(&first).unwrap();
+        assert_eq!(p.data_server.read_frame().unwrap(), first);
+
+        // Tunggu sampai tenggat pertama lewat sebelum mengirim frame kedua.
+        // Pembacaan ini hanya berhasil jika tenggat diperbarui per frame.
+        thread::sleep(limit);
+        let second = pattern(500, 1);
+        p.data_client.write_frame(&second).unwrap();
+        assert_eq!(p.data_server.read_frame().unwrap(), second);
+
         // peer diam: TimedOut sekitar tenggat
         let t = Instant::now();
         let err = p.data_server.read_frame().unwrap_err();

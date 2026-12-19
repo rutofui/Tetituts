@@ -1268,12 +1268,20 @@ fn absorb(flow: &mut PairingFlow, outs: Vec<PairingOut>, decide: Option<bool>, l
                 log.prompts.push((attempt, initiator));
                 if let Some(accept) = decide {
                     let more = flow
-                        .confirm(attempt, accept, Perms::default(), initiator, Instant::now())
+                        .confirm(
+                            attempt,
+                            accept,
+                            Perms::default(),
+                            initiator,
+                            None,
+                            Instant::now(),
+                        )
                         .expect("confirm");
                     queue.extend(more);
                 }
             }
             PairingOut::Paired(p) => log.paired.push(p),
+            PairingOut::Review { .. } => {}
             PairingOut::Result { ok, why, .. } => log.results.push((ok, why)),
             PairingOut::WindowClosed(reason) => log.closed.push(reason),
             PairingOut::Dirty => {}
@@ -1379,7 +1387,7 @@ fn pairing_flow_pairs_two_devices_end_to_end() {
     assert_eq!(pa.paired.fingerprint, p.b.device());
     assert_eq!(pb.paired.fingerprint, p.a.device());
     assert!(!pa.paired.pending && !pb.paired.pending);
-    assert!(!pa.initiator && pb.initiator);
+    assert!(pa.inbound.is_some() && pb.inbound.is_none());
     assert!(pb.make_controller && !pa.make_controller);
     assert_eq!(pb.dialed, Some(RouteTarget::Ip(p.addr)));
     assert_eq!(pa.dialed, None);
@@ -1395,6 +1403,37 @@ fn pairing_flow_pairs_two_devices_end_to_end() {
     p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
     p.fa.shutdown();
     p.fb.shutdown();
+}
+
+#[test]
+fn pairing_rejection_survives_an_unread_confirmation() {
+    use std::io::Read;
+    let mut receiver = Side::new(loopback());
+    let initiator = Side::new(loopback());
+    let addr = receiver.listen();
+    receiver.gate.open_until(Instant::now() + WAIT);
+    let tcp = TcpStream::connect(addr).unwrap();
+    let mut socket = tcp.try_clone().unwrap();
+    socket.set_read_timeout(Some(WAIT)).unwrap();
+    let (mut conn, _) = connect_pairing(tcp, &initiator.id, WAIT).unwrap();
+    let Some(NetEvent::Pair(PairNetEvent::Inbound { link, .. })) = next_net(&receiver.rx, WAIT)
+    else {
+        panic!("missing incoming pairing");
+    };
+
+    // The sender accepts just as the receiver declines. Keep Confirm queued
+    // in the receiver's TCP buffer while its worker sends the final Abort.
+    conn.write_frame(&encode_pair(&PairMsg::Confirm).unwrap())
+        .unwrap();
+    let rejection = PairMsg::Abort {
+        why: PairAbortReason::UserRejected,
+    };
+    assert!(link.send(vec![rejection.clone()]));
+    link.finish();
+    drop(link);
+    assert_eq!(conn.read_frame().unwrap(), encode_pair(&rejection).unwrap());
+    // A reset here can discard the Abort on a slower reader.
+    assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
 }
 
 #[test]
@@ -1438,12 +1477,14 @@ fn pairing_flow_gives_up_when_nobody_decides() {
         ..loopback()
     });
     p.run(None, None, prompts_shown);
-    // Kedua aktor melihat tenggat dialog sebelum menerima EOF dari lawan.
+    // The initiator's dialog expires first. Its Abort ends the receiver's
+    // wait without waiting for the network allowance to run out.
     let now = Instant::now() + Duration::from_secs(5);
     let a = p.fa.tick(now);
     absorb(&mut p.fa, a, None, &mut p.la);
     let b = p.fb.tick(now);
     absorb(&mut p.fb, b, None, &mut p.lb);
+    p.run(None, None, |p| !p.la.results.is_empty());
     assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
     assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
     assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
@@ -1453,14 +1494,48 @@ fn pairing_flow_gives_up_when_nobody_decides() {
 }
 
 #[test]
-fn pairing_window_expiry_reports_the_reason_to_both_dialogs() {
+fn pairing_click_at_deadline_cannot_restart_the_dialog_before_tick() {
+    let mut p = Pair::start(loopback());
+    p.run(None, None, prompts_shown);
+    let deadline = p.fb.next_deadline().unwrap();
+    let attempt = p.lb.prompts[0].0;
+    let result =
+        p.fb.confirm(
+            attempt,
+            true,
+            Perms::default(),
+            false,
+            Some(PairingRequest::default()),
+            deadline,
+        )
+        .unwrap();
+    absorb(&mut p.fb, result, None, &mut p.lb);
+    assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
+    assert!(p.fb.outbound_link().is_none());
+    p.run(None, None, |p| !p.la.results.is_empty());
+    assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
+    assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
+}
+
+#[test]
+fn pairing_v2_closes_admission_before_expiring_the_active_dialog() {
     let mut p = Pair::start(loopback());
     p.run(None, None, prompts_shown);
     let now = Instant::now() + pairing::PAIRING_WINDOW;
     let a = p.fa.tick(now);
     absorb(&mut p.fa, a, None, &mut p.la);
-    p.run(None, None, |p| !p.lb.results.is_empty());
     assert!(p.la.closed.contains(&CloseReason::Expired));
+    assert!(!p.a.gate.is_open());
+    assert!(p.fa.has_inbound());
+    assert!(p.fa.view(now, 42).awaiting_decision);
+    assert!(p.la.results.is_empty());
+    assert!(p.fa.open(now).is_err(), "cannot replace a pending code");
+    let deadline = p.fa.next_deadline().unwrap();
+    assert!(deadline > now);
+    let a = p.fa.tick(deadline);
+    absorb(&mut p.fa, a, None, &mut p.la);
+    assert!(!p.fa.view(deadline, 42).awaiting_decision);
+    p.run(None, None, |p| !p.lb.results.is_empty());
     assert_eq!(p.la.results, [(false, Some("expired".to_owned()))]);
     assert_eq!(p.lb.results, [(false, Some("expired".to_owned()))]);
     assert!(p.la.paired.is_empty() && p.lb.paired.is_empty());
@@ -1481,8 +1556,15 @@ fn rejection_by_the_initiator_closes_the_responder_dialog_at_once() {
     let t0 = Instant::now();
     let (attempt, _) = p.lb.prompts[0];
     let outs =
-        p.fb.confirm(attempt, false, Perms::default(), false, Instant::now())
-            .unwrap();
+        p.fb.confirm(
+            attempt,
+            false,
+            Perms::default(),
+            false,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
     absorb(&mut p.fb, outs, None, &mut p.lb);
     p.run(None, None, |p| !p.la.results.is_empty());
     assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
@@ -1501,8 +1583,15 @@ fn rejection_by_the_responder_closes_the_initiator_dialog_at_once() {
     let t0 = Instant::now();
     let (attempt, _) = p.la.prompts[0];
     let outs =
-        p.fa.confirm(attempt, false, Perms::default(), false, Instant::now())
-            .unwrap();
+        p.fa.confirm(
+            attempt,
+            false,
+            Perms::default(),
+            false,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
     absorb(&mut p.fa, outs, None, &mut p.la);
     p.run(None, None, |p| !p.lb.results.is_empty());
     assert!(t0.elapsed() < P10_BUDGET, "dialog basi: {:?}", t0.elapsed());
@@ -1562,7 +1651,7 @@ fn early_peer_confirm_is_kept_until_the_local_decision() {
     );
     let (attempt, _) = p.la.prompts[0];
     let outs =
-        p.fa.confirm(attempt, true, Perms::default(), false, Instant::now())
+        p.fa.confirm(attempt, true, Perms::default(), false, None, Instant::now())
             .unwrap();
     absorb(&mut p.fa, outs, None, &mut p.la);
     p.run(None, Some(true), |p| {

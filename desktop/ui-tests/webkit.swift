@@ -35,7 +35,7 @@ final class Assets: NSObject, WKURLSchemeHandler {
                 import { toFake } from "./lib/fixtures.js";
                 const events = \(String(decoding: raw, as: UTF8.self));
                 const state = { ...events.app_state, controlled_by: null, pointer_on: null,
-                  focus: {mode:"local"}, transfers: [], peers: [], roster: [] };
+                  focus: {mode:"local"}, transfers: [], peers: [], roster: [], pairing: {} };
                 ipc.useFake(toFake({state, events}));
                 window.showWorkspace = () => {
                   const peers = structuredClone(events.app_state.peers);
@@ -117,7 +117,7 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
     do {
         try waitUntil { !view.isLoading && view.url != nil }
         let end = Date().addingTimeInterval(10)
-        while try evaluate(view, "document.querySelector('[data-panel-picker]') && document.querySelector('[data-local]:not([hidden])') && document.querySelector('[data-action=add-first]')?.getClientRects().length && document.querySelector('[data-action=pairing-open]') && !document.querySelector('#dev-add')?.hidden ? 'ready' : ''") != "ready" {
+        while try evaluate(view, "document.querySelector('[data-panel-picker]') && document.querySelector('[data-local]:not([hidden])') && document.querySelector('[data-action=add-first]')?.getClientRects().length && document.querySelector('[data-panel=home] [data-action=pairing-open]')?.getClientRects().length && document.querySelector('#dev-add [data-action=pairing-open]') && !document.querySelector('#dev-add')?.hidden ? 'ready' : ''") != "ready" {
             if Date() > end { throw URLError(.timedOut) }
             RunLoop.current.run(until: Date().addingTimeInterval(0.1))
         }

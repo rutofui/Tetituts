@@ -80,6 +80,10 @@ test("pintasan kembali yang terpasang tampil sebelum dan selama kendali", async 
   const m = await open(s, { os: "macos" });
   const peers = q(m, '[data-section="peers"]');
   assert.match(peers.querySelector('[id="dev-return-shortcut"]').textContent, /Option \+ Cmd \+ Q/);
+  assert.ok(q(m, `[data-peer="${P3}"] [data-action="focus"]`).disabled);
+  assert.match(q(m, `[data-peer="${P3}"] [data-field="control-why"]`).textContent, /Accessibility/);
+  s.os_permissions.accessibility = "granted";
+  m.panel.update(s);
   assert.equal(q(m, `[data-peer="${P3}"] [data-action="focus"]`).getAttribute("aria-describedby"), "dev-return-shortcut");
   m.panel.update({ ...s, focus: { mode: "remote", peer: P3 } });
   assert.ok(!q(m, '[id="dev-return-shortcut"]'), "the session bar now owns the shortcut");
@@ -756,6 +760,48 @@ for (const initiator of [false, true]) {
     m.panel.unmount();
   }));
 }
+
+test("a failed confirmation after Close restores the same code and choices for an explicit retry", async () => {
+  for (const hidden of [false, true]) {
+    const shown = [];
+    const m = await open(base(), { show: panel => { shown.push(panel); m.root.hidden = false; } });
+    let reject;
+    await remount(m, base(), { pairing_confirm: () => new Promise((_, fail) => { reject = fail; }) });
+    m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+    m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { files: true, clipboard: true } });
+    q(m, '[data-preset="files"]').click();
+    q(m, '[data-action="pair-accept"]').click();
+    q(m, '[data-action="pair-close"]').click();
+    m.root.hidden = hidden;
+    reject({ message: "Could not confirm. Try again." });
+    await tick();
+    assert.ok(q(m, '[role="dialog"]'));
+    assert.deepEqual(shown, hidden ? ["devices"] : []);
+    assert.equal(q(m, '[data-field="code"]').textContent, "482913");
+    assert.equal(q(m, "[data-pair-error]").textContent, "Could not confirm. Try again.");
+    assert.equal(q(m, '[data-preset="files"]').getAttribute("aria-pressed"), "false");
+    assert.equal(q(m, '[data-preset="text"]').getAttribute("aria-pressed"), "true");
+    assert.equal(cmds(m, "pairing_confirm").length, 1);
+    q(m, '[data-action="pair-accept"]').click();
+    assert.deepEqual(cmds(m, "pairing_confirm")[1].args, cmds(m, "pairing_confirm")[0].args);
+    m.panel.unmount();
+  }
+});
+
+test("a late command failure cannot restore a closed dialog after a final pairing result", async () => {
+  const m = await open();
+  let reject;
+  await remount(m, base(), { pairing_confirm: () => new Promise((_, fail) => { reject = fail; }) });
+  m.ipc.emit(PAIRING, prompt());
+  q(m, '[data-action="pair-accept"]').click();
+  q(m, '[data-action="pair-close"]').click();
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "expired" });
+  reject({ message: "Late failure" });
+  await tick();
+  assert.ok(!q(m, '[role="dialog"]'));
+  assert.match(q(m, '[role="status"]').textContent, /code expired/);
+  m.panel.unmount();
+});
 
 test("a previous pairing response cannot unlock or overwrite a newer confirmation", async () => {
   const m = await open();
@@ -1686,7 +1732,7 @@ test("Devices delegates control once, uses the unique label, and blocks competin
 });
 
 for (const initiator of [true, false]) {
-  test(`pairing choices grant only the intended direction and keep the summary in sync (initiator=${initiator})`, async () => {
+  test(`pairing choices combine, preserve direction and stay in sync with custom permissions (initiator=${initiator})`, async () => {
     const s = localState();
     s.me.controller = false;
     const none = { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: false };
@@ -1707,14 +1753,27 @@ for (const initiator of [true, false]) {
     expected({ control: true });
     assert.match(summary(), /both computers/);
     pick("text");
-    expected(initiator ? { clip_read: true } : { clip_write: true });
+    const text = initiator ? { clip_read: true } : { clip_write: true };
+    expected({ control: true, ...text });
     assert.match(summary(), initiator ? /read this computer/ : /write to this computer/);
+    pick("control");
+    expected({ control: !initiator, ...text }, initiator);
+    assert.equal(q(m, '[data-preset="shared"]').getAttribute("aria-pressed"), "false");
+    pick("files");
+    const files = initiator ? { files_send: true } : { files_receive: true };
+    expected({ control: !initiator, ...text, ...files }, initiator);
+    pick("text");
+    expected({ control: !initiator, ...files }, initiator);
+    pick("text");
     const custom = q(m, '[data-dperm="broadcast"]');
     custom.checked = true;
     custom.dispatch("change");
     assert.match(summary(), /broadcast mouse/);
     assert.match(summary(), /clipboard/);
-    assert.ok(qa(m, "[data-preset]").every(button => button.getAttribute("aria-pressed") === "false"));
+    pick("files");
+    expected({ control: !initiator, ...text, broadcast: true }, initiator);
+    pick("none");
+    expected({});
     pick("files");
     expected(initiator ? { files_send: true } : { files_receive: true });
     assert.match(summary(), initiator ? /send files to Office PC/ : /send files to this computer/);
@@ -1732,6 +1791,312 @@ for (const initiator of [true, false]) {
     m.panel.unmount();
   });
 }
+
+test("one request carries all three features even when this computer already controls devices", async () => {
+  const s = localState();
+  s.me.controller = true;
+  s.peers = [];
+  const m = await open(s, { os: "windows" });
+  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  for (const key of ["control", "files", "text"]) q(m, `[data-preset="${key}"]`).click();
+  q(m, '[data-action="pair-accept"]').click();
+  const { request, perms, make_controller } = cmds(m, "pairing_confirm")[0].args;
+  assert.deepEqual(request, { control: true, clipboard: true, files: true, shared_pointer: false });
+  assert.equal(make_controller, false);
+  assert.deepEqual(perms, { control: false, broadcast: false, clip_read: true, clip_write: false, files_send: true, files_receive: false });
+  m.panel.unmount();
+});
+
+test("review is bound to the current code, requires explicit consent and can be reduced", async () => {
+  const s = localState();
+  s.peers = [];
+  const m = await open(s, { os: "windows" });
+  const e = prompt({ supports_requests: true });
+  const review = { type: "pairing_review", attempt: e.attempt, request: { control: true, clipboard: true, files: true, shared_pointer: false } };
+  m.ipc.emit(PAIRING, e);
+  m.ipc.emit(PAIRING, { ...review, attempt: 99 });
+  const accept = () => q(m, '[data-action="pair-accept"]');
+  assert.equal(accept().disabled, true);
+  assert.match(q(m, '[id="dev-pair-summary"]').textContent, /up to 2 minutes to review/);
+  accept().click();
+  assert.equal(qa(m, "[data-preset]").length, 0);
+  m.ipc.emit(PAIRING, review);
+  assert.equal(q(m, '[data-field="code"]').textContent, e.code);
+  assert.deepEqual(flags(m, "data-dperm"), { control: true, broadcast: false, clip_write: true, clip_read: false, files_send: false, files_receive: true });
+  q(m, '[data-preset="text"]').click();
+  m.ipc.emit(PAIRING, review);
+  m.ipc.emit(PAIRING, e);
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+  assert.equal(cmds(m, "peer_set_perms").length, 0);
+  assert.doesNotMatch(q(m, '[id="dev-pair-summary"]').textContent, /clipboard/);
+  accept().click();
+  assert.deepEqual(cmds(m, "pairing_confirm")[0].args, {
+    attempt: e.attempt, accept: true, make_controller: false,
+    perms: { control: true, broadcast: false, clip_read: false, clip_write: false, files_send: false, files_receive: true },
+  });
+  m.panel.unmount();
+});
+
+test("waiting can be declined, manual review stays empty and Linux never substitutes classic control", async () => {
+  for (const request of [undefined, null, { control: false, shared_pointer: true, clipboard: false, files: false }]) {
+    const m = await open(localState(), { os: "linux" });
+    m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+    if (request !== undefined) {
+      m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
+      assert.equal(q(m, '[data-preset="none"]').getAttribute("aria-pressed"), "true");
+      assert.ok(!q(m, '[data-preset="shared"]'));
+      assert.ok(!q(m, '[data-action="pair-accept"]').disabled);
+    }
+    q(m, '[data-action="pair-reject"]').click();
+    const { accept, perms } = cmds(m, "pairing_confirm")[0].args;
+    assert.equal(accept, false);
+    assert.ok(Object.values(perms).every(v => !v));
+    m.panel.unmount();
+  }
+});
+
+test("Linux shared pointer warning stays accurate after an explicit control grant", async () => {
+  const m = await open(localState(), { os: "linux" });
+  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
+  const control = q(m, '[data-dperm="control"]');
+  assert.equal(control.checked, false);
+  control.checked = true;
+  control.dispatch("change");
+  const warning = q(m, '[role="dialog"] [role="alert"]').textContent;
+  assert.equal(warning, "Shared pointer isn’t supported on this computer.");
+  assert.match(q(m, '[id="dev-pair-summary"]').textContent, /Allow Office PC to control this computer/);
+  q(m, '[data-action="pair-accept"]').click();
+  assert.equal(cmds(m, "pairing_confirm")[0].args.perms.control, true);
+  m.panel.unmount();
+});
+
+test("when only the receiver remembers the peer, it compares the request without overwriting grants", async () => {
+  const s = localState();
+  const saved = s.peers[0].my_perms;
+  Object.assign(saved, { control: true, broadcast: true, files_receive: false });
+  const m = await open(s);
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  const accept = () => q(m, '[data-action="pair-accept"]');
+  assert.ok(accept().disabled);
+  accept().click();
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { files: true } });
+  const comparison = key => q(m, `[data-field="${key}"]`).textContent;
+  assert.equal(comparison("requested"), "Receive files");
+  assert.match(comparison("saved"), /Mouse & keyboard.*Receive broadcasts/);
+  assert.doesNotMatch(comparison("saved"), /Receive files/);
+  assert.deepEqual(flags(m, "data-dperm"), saved);
+  q(m, '[data-preset="none"]').click();
+  q(m, '[data-preset="files"]').click();
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
+  assert.equal(comparison("requested"), "Receive files");
+  assert.match(comparison("saved"), /Mouse & keyboard/);
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
+  accept().click();
+  const sent = cmds(m, "pairing_confirm")[0].args;
+  assert.deepEqual(Object.keys(sent.perms).filter(key => sent.perms[key]), ["files_receive"]);
+  assert.equal(cmds(m, "peer_set_perms").length, 0);
+  m.panel.unmount();
+});
+
+test("a repeat initiator sends selected features without forwarding reverse grants or broadcast", async () => {
+  const s = localState();
+  Object.assign(s.peers[0].my_perms, {
+    control: true, broadcast: true, clip_read: false, clip_write: true, files_send: false, files_receive: true,
+  });
+  const m = await open(s);
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
+  q(m, '[data-preset="files"]').click();
+  q(m, '[data-action="pair-accept"]').click();
+  const { request, perms } = cmds(m, "pairing_confirm")[0].args;
+  assert.deepEqual(request, { control: false, clipboard: false, files: true, shared_pointer: false });
+  assert.deepEqual(perms, { ...s.peers[0].my_perms, files_send: true });
+  m.panel.unmount();
+});
+
+test("a Pair only request and a manual confirmation preserve saved access until the user decides", async () => {
+  for (const request of [{}, null]) {
+    const s = localState();
+    const m = await open(s);
+    m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+    m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request });
+    assert.deepEqual(flags(m, "data-dperm"), s.peers[0].my_perms);
+    const requested = q(m, '[data-field="requested"]')?.textContent;
+    assert.equal(requested, request ? "Pair only" : undefined);
+    assert.equal(cmds(m, "pairing_confirm").length, 0);
+    q(m, '[data-action="pair-reject"]').click();
+    assert.equal(cmds(m, "pairing_confirm")[0].args.accept, false);
+    m.panel.unmount();
+  }
+});
+
+test("a saved control grant keeps the shared pointer guidance on repeat pairing", async () => {
+  const s = localState();
+  s.peers[0].my_perms.control = true;
+  const m = await open(s, { os: "windows" });
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
+  assert.equal(q(m, '[data-field="requested"]').textContent, "Shared pointer");
+  assert.equal(q(m, '[data-preset="shared"]').getAttribute("aria-pressed"), "true");
+  assert.deepEqual(flags(m, "data-dperm"), s.peers[0].my_perms);
+  m.panel.unmount();
+});
+
+test("the first snapshot resolves saved permissions even when review arrives before it", async () => {
+  for (const known of [true, false]) {
+    for (const early of [true, false]) {
+      const s = localState();
+      if (!known) s.peers = [];
+      const m = await open(s);
+      m.panel.update(null);
+      const review = { type: "pairing_review", attempt: 3, request: { files: true } };
+      m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+      if (early) m.ipc.emit(PAIRING, review);
+      assert.equal(q(m, '[data-action="pair-accept"]').disabled, true);
+      m.panel.update(s);
+      if (!early) m.ipc.emit(PAIRING, review);
+      const actual = flags(m, "data-dperm");
+      if (known) {
+        assert.deepEqual(actual, s.peers[0].my_perms);
+        assert.equal(q(m, '[data-field="requested"]').textContent, "Receive files");
+        assert.match(q(m, '[id="dev-pair-summary"]').textContent, /replaces this device/);
+      } else {
+        assert.deepEqual(Object.keys(actual).filter(k => actual[k]), ["files_receive"]);
+      }
+      assert.equal(cmds(m, "pairing_confirm").length, 0);
+      m.panel.unmount();
+    }
+  }
+});
+
+test("partial approval reports unavailable features alongside the actual next step", async () => {
+  const s = localState();
+  const m = await open(s, { os: "windows" });
+  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  for (const key of ["shared", "text", "files"]) q(m, `[data-preset="${key}"]`).click();
+  q(m, '[data-action="pair-accept"]').click();
+  s.settings.shared_pointer = false;
+  const peer = s.peers[0];
+  peer.my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  peer.their_perms = { control: false, clip_write: false, files_receive: true };
+  peer.caps = ["file_receive"];
+  m.panel.update(s);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const message = () => q(m, '[data-section="after-pairing"] p').textContent;
+  assert.match(message(), /hasn’t allowed mouse and keyboard control.*hasn’t allowed clipboard text/);
+  assert.doesNotMatch(message(), /file offers|Turn on|unavailable/);
+  assert.ok(!q(m, '[data-action="next-settings"]'));
+  peer.os = "linux";
+  m.panel.update(s);
+  assert.match(message(), /isn’t supported on Linux.*hasn’t allowed clipboard text/);
+  assert.ok(q(m, '[data-action="next-permissions"]'));
+  assert.ok(!q(m, '[data-action="next-settings"]'));
+  peer.os = "windows";
+  peer.caps.push("shared_pointer");
+  m.panel.update(s);
+  assert.match(message(), /hasn’t allowed mouse and keyboard control/);
+  peer.their_perms.control = peer.their_perms.clip_write = true;
+  m.panel.update(s);
+  assert.match(message(), /Turn on “Share one pointer.*on this computer/);
+  assert.doesNotMatch(message(), /hasn’t allowed/);
+  m.panel.unmount();
+});
+
+test("shared pointer guides both new computers to Settings, then identifies which one still needs setup", async () => {
+  for (const initiator of [true, false]) {
+    const s = localState();
+    s.me.controller = false;
+    s.settings.shared_pointer = false;
+    s.os_permissions.accessibility = "granted";
+    const shown = [];
+    const m = await open({ ...s, peers: [] }, {
+      os: initiator ? "windows" : "macos", show: (...args) => shown.push(args),
+    });
+    m.ipc.emit(PAIRING, prompt({ initiator, fingerprint: P3, supports_requests: true }));
+    if (initiator) q(m, '[data-preset="shared"]').click();
+    else m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
+    q(m, '[data-action="pair-accept"]').click();
+    const peer = s.peers[0];
+    peer.my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+    peer.their_perms.control = true;
+    assert.equal(peer.my_perms.control, true);
+    m.panel.update(s);
+    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+    const next = q(m, '[data-section="after-pairing"]');
+    const message = () => next.querySelector("p").textContent;
+    assert.match(message(), /Turn on “Share one pointer across devices” in Settings on both computers/);
+    assert.ok(q(m, '[data-hint="controller"]').closest("[hidden]"));
+    assert.ok(!next.querySelector('[data-action="next-permissions"]'));
+    next.querySelector('[data-action="next-settings"]').click();
+    assert.deepEqual(shown, [["settings", { sharedPointer: true }]]);
+    s.settings.shared_pointer = true;
+    m.panel.update(s);
+    assert.match(message(), /On Office PC, check.*Settings.*input permissions/);
+    assert.ok(!next.querySelector('[data-action="next-settings"]'));
+    peer.caps.push("shared_pointer");
+    m.panel.update(s);
+    assert.match(message(), /Move a mouse/);
+    s.pointer_on = s.me.id;
+    m.panel.update(s);
+    assert.match(message(), /right edge/);
+    assert.ok(next.querySelector('[data-action="trial-done"]'));
+    s.pointer_on = P3;
+    m.panel.update(s);
+    assert.match(message(), /Office PC.*left edge.*return/i);
+    assert.doesNotMatch(message(), /right edge/);
+    m.panel.update({ ...s, layout: { ...s.layout, routes: s.layout.routes.slice(0, 1) } });
+    assert.match(message(), /Bring pointer here/);
+    m.panel.update({ ...s, pointer_on: P2 });
+    assert.match(message(), /Bring pointer here/);
+    assert.doesNotMatch(message(), /right edge|left edge/);
+    m.panel.update({ ...s, session_blocked: true });
+    assert.match(message(), /paused/);
+    assert.equal(cmds(m, "focus_set").length, 0);
+    peer.my_perms = { ...peer.my_perms, control: false };
+    m.panel.update(s);
+    assert.match(message(), /control in both directions/);
+    assert.ok(next.querySelector('[data-action="next-permissions"]'));
+    assert.ok(!next.querySelector('[data-action="trial-done"]'));
+    next.querySelector('[data-action="finish"]').click();
+    assert.ok(!q(m, '[data-hint="controller"]').closest("[hidden]"));
+    m.panel.unmount();
+  }
+});
+
+test("pairing again waits for a pending revocation to reach the saved snapshot", async () => {
+  const s = localState();
+  const m = await open(s);
+  let complete;
+  await remount(m, s, { peer_set_perms: () => new Promise(resolve => { complete = resolve; }) });
+  const input = q(m, `[data-peer="${P3}"] [data-perm="control"]`);
+  input.checked = false;
+  input.dispatch("change");
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
+  complete();
+  await tick();
+  assert.equal(q(m, '[data-action="pair-accept"]').disabled, true);
+  s.peers[0].my_perms = cmds(m, "peer_set_perms")[0].args.perms;
+  m.panel.update(s);
+  assert.equal(flags(m, "data-dperm").control, false);
+  assert.ok(!q(m, '[data-action="pair-accept"]').disabled);
+  m.panel.unmount();
+});
+
+test("restoring an incoming shared pointer grant keeps its mode and never adds other shortcuts", async () => {
+  const m = await open(localState(), { os: "windows" });
+  m.ipc.emit(PAIRING, prompt({ supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { shared_pointer: true } });
+  assert.ok(!q(m, '[data-preset="control"]'));
+  const control = q(m, '[data-dperm="control"]');
+  for (const checked of [false, true]) {
+    control.checked = checked;
+    control.dispatch("change");
+    assert.equal(q(m, '[data-preset="shared"]').getAttribute("aria-pressed"), String(checked));
+  }
+  assert.match(q(m, '[id="dev-pair-summary"]').textContent, /shared pointer/);
+  m.panel.unmount();
+});
 
 test("a known fingerprint preserves prior grants, never a name or short device code", async () => {
   const s = localState();
@@ -1765,10 +2130,12 @@ test("Files only waits for the matching peer after confirmation and opens Sharin
   paired.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
   m.panel.update(paired);
   assert.ok(!next.querySelector('[data-action="next-onboarding"]'));
+  assert.ok(q(m, '[data-role="macos-perm-banner"]').hidden);
   next.querySelector('[data-action="next-transfer"]').click();
   assert.deepEqual(shown, ["transfer"]);
   next.querySelector('[data-action="finish"]').click();
   assert.ok(next.hidden);
+  assert.ok(!q(m, '[data-role="macos-perm-banner"]').hidden);
   assert.equal(cmds(m, "focus_set").length, 0);
   m.panel.unmount();
 });
@@ -1807,13 +2174,72 @@ test("post-pair guidance follows confirmed permission edits in both directions",
     m.panel.update(s);
     assert.match(message(), status);
   }
+  m.panel.update({ ...s, peers: s.peers.filter(p => p.id !== P3) });
+  assert.ok(next.hidden, "a forgotten peer must not leave a waiting card");
   m.panel.unmount();
+});
+
+test("a Mac receiving control needs Accessibility but can leave Input Monitoring off", async () => {
+  const s = localState();
+  s.me.controller = false;
+  s.os_permissions = { accessibility: "granted", post_events: "granted", listen_events: "denied" };
+  const shown = [];
+  const m = await open({ ...s, peers: [] }, { os: "macos", show: (...args) => shown.push(args) });
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true }));
+  m.ipc.emit(PAIRING, { type: "pairing_review", attempt: 3, request: { control: true } });
+  q(m, '[data-action="pair-accept"]').click();
+  s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
+  m.panel.update(s);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const next = q(m, '[data-section="after-pairing"]');
+  assert.match(next.querySelector("p").textContent, /try controlling this computer/);
+  assert.ok(!next.querySelector('[data-action="next-onboarding"]'));
+  assert.ok(q(m, '[data-role="macos-perm-banner"]').hidden);
+  for (const key of ["accessibility", "post_events"]) {
+    m.panel.update({ ...s, os_permissions: { ...s.os_permissions, [key]: "not_determined" } });
+    assert.match(next.querySelector("p").textContent, /Accessibility/);
+    assert.doesNotMatch(next.querySelector("p").textContent, /Input Monitoring/);
+    next.querySelector('[data-action="next-onboarding"]').click();
+    assert.deepEqual(shown.pop(), ["onboarding", { inputRoles: { source: false, target: true } }]);
+  }
+  m.panel.update(s);
+  next.querySelector('[data-action="finish"]').click();
+  assert.ok(q(m, '[data-role="macos-perm-banner"]').hidden);
+  m.panel.update({ ...s, me: { ...s.me, controller: true } });
+  assert.ok(!q(m, '[data-role="macos-perm-banner"]').hidden);
+  m.panel.unmount();
+});
+
+test("a late permission or forget reply cannot hide the reason pairing stopped", async () => {
+  for (const forget of [true, false]) {
+    const s = localState();
+    const m = await open(s);
+    m.ipc.emit(PAIRING, prompt({ fingerprint: P3, supports_requests: true, initiator: true }));
+    q(m, '[data-action="pair-accept"]').click();
+    q(m, '[data-action="pair-close"]').click();
+    await tick();
+    const row = () => q(m, `[data-peer="${P3}"]`);
+    if (forget) {
+      row().querySelector('[data-action="forget"]').click();
+      row().querySelector('[data-action="forget-confirm"]').click();
+    } else {
+      const box = row().querySelector('[data-perm="control"]');
+      box.checked = false;
+      box.dispatch("change");
+    }
+    m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, why: "access_changed" });
+    await tick();
+    assert.match(q(m, '[role="status"]').textContent, /Pairing stopped.*access/);
+    assert.ok(q(m, '[data-section="after-pairing"]').hidden);
+    m.panel.unmount();
+  }
 });
 
 test("revoking a grant from the mouse and keyboard preset ends the incoming trial", async () => {
   const s = localState();
   const m = await open(s, { os: "windows" });
   m.ipc.emit(PAIRING, prompt({ fingerprint: P3, initiator: false }));
+  q(m, '[data-preset="none"]').click();
   q(m, '[data-preset="control"]').click();
   q(m, '[data-action="pair-accept"]').click();
   s.peers[0].my_perms = cmds(m, "pairing_confirm")[0].args.perms;
@@ -1827,11 +2253,33 @@ test("revoking a grant from the mouse and keyboard preset ends the incoming tria
   m.panel.unmount();
 });
 
+test("an independent broadcast choice explains the control prerequisite without enabling it", async () => {
+  const s = localState();
+  s.me.controller = false;
+  const m = await open({ ...s, peers: [] }, { os: "macos" });
+  m.ipc.emit(PAIRING, prompt({ fingerprint: P3 }));
+  const broadcast = q(m, '[data-dperm="broadcast"]');
+  broadcast.checked = true;
+  broadcast.dispatch("change");
+  assert.match(q(m, '[id="dev-pair-summary"]').textContent, /Broadcast also needs/i);
+  q(m, '[data-action="pair-accept"]').click();
+  const saved = cmds(m, "pairing_confirm")[0].args.perms;
+  assert.ok(saved.broadcast && !saved.control);
+  s.peers = [{ ...s.peers[0], my_perms: saved }];
+  m.panel.update(s);
+  m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
+  const next = q(m, '[data-section="after-pairing"]');
+  assert.match(next.querySelector("p").textContent, /Broadcast also needs/);
+  assert.ok(next.querySelector('[data-action="next-permissions"]'));
+  assert.ok(!next.querySelector('[data-action="next-onboarding"]'));
+  m.panel.unmount();
+});
+
 test("a first control trial requires a real route and never generates input", async () => {
   const s = localState();
   s.peers[0].their_perms.control = true;
   const shown = [];
-  const m = await open(s, { os: "macos", show: panel => shown.push(panel) });
+  const m = await open(s, { os: "macos", show: (panel, opts) => shown.push(opts ? [panel, opts.device ?? opts.inputRoles] : panel) });
   m.ipc.emit(PAIRING, prompt({ initiator: true }));
   q(m, '[data-preset="control"]').click();
   q(m, '[data-action="pair-accept"]').click();
@@ -1840,15 +2288,30 @@ test("a first control trial requires a real route and never generates input", as
   m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: true, peer: P3 });
   const next = q(m, '[data-section="after-pairing"]');
   next.querySelector('[data-action="next-onboarding"]').click();
-  assert.deepEqual(shown, ["onboarding"]);
+  assert.deepEqual(shown.pop(), ["onboarding", { source: true, target: false }]);
   s.os_permissions.accessibility = "granted";
   m.panel.update({ ...s, layout: { ...s.layout, routes: [] } });
   assert.ok(!next.querySelector('[data-action="next-help"]'));
   m.panel.update(s);
   assert.match(next.querySelector("p").textContent, /Return using the tray.*right edge.*and back/);
+  for (const [focus, expected] of [
+    [{ mode: "remote", peer: P3 }, /Office PC.*left edge.*return/],
+    [{ mode: "remote", peer: P2 }, /Return to this computer/],
+    [{ mode: "broadcast" }, /Stop Broadcast/],
+  ]) {
+    m.panel.update({ ...s, focus });
+    assert.match(next.querySelector("p").textContent, expected);
+    assert.doesNotMatch(next.querySelector("p").textContent, /right edge/);
+  }
+  m.panel.update({ ...s, controlled_by: { peer: P2 } });
+  assert.match(next.querySelector("p").textContent, /Take back control/);
+  m.panel.update(s);
+  next.querySelector('[data-action="next-position"]').click();
+  assert.deepEqual(shown.pop(), ["layout", P3]);
+  assert.equal(cmds(m, "layout_apply").length, 0);
   next.querySelector('[data-action="next-help"]').click();
   next.querySelector('[data-action="next-layout"]').click();
-  assert.deepEqual(shown, ["onboarding", "layout"]);
+  assert.deepEqual(shown, ["layout"]);
   assert.equal(cmds(m, "focus_set").length, 0);
   m.panel.unmount();
 });
@@ -1895,6 +2358,147 @@ test("file options apply to one peer and report the current screen edge", async 
   assert.equal(qa(other, '[data-option="edge_send"]').length, 0);
   assert.ok(qa(other, '[data-option="accept_direct"]').length);
   other.panel.unmount();
+});
+
+test("a coalesced permission revocation cannot revive a quick file option on the next edit", async () => {
+  for (const receive of [true, false]) {
+    const s = localState();
+    const peer = s.peers[0];
+    const m = await open(s, { os: "windows" });
+    const direction = receive ? "files_receive" : "files_send";
+    const option = key => q(m, `[data-peer="${P3}"] [data-option="${key}"]`);
+    const change = async (input, checked) => {
+      input.checked = checked;
+      input.dispatch("change");
+      await tick();
+    };
+    const stale = receive ? "accept_direct" : "edge_send";
+    await change(option(stale), true);
+    // The two commands are committed before the next 10 Hz state update.
+    await change(q(m, `[data-peer="${P3}"] [data-perm="${direction}"]`), false);
+    peer.my_perms[direction] = false;
+    peer.options.files = {};
+    m.panel.update(s);
+    assert.ok(option(stale).disabled && !option(stale).checked);
+    await change(q(m, `[data-peer="${P3}"] [data-perm="${direction}"]`), true);
+    peer.my_perms[direction] = true;
+    m.panel.update(s);
+    assert.ok(!option(stale).disabled && !option(stale).checked);
+    await change(option(receive ? "edge_send" : "allow_drop"), true);
+    assert.equal(cmds(m, "peer_set_options").at(-1).args.files[stale], false);
+    m.panel.unmount();
+  }
+});
+
+test("an old saved opt-in cannot be copied between a fast revoke and re-grant before the next snapshot", async () => {
+  const s = localState();
+  s.peers[0].options.files = { accept_direct: true };
+  const m = await open(s, { os: "windows" });
+  const field = key => q(m, `[data-peer="${P3}"] [data-${key === "files_receive" ? "perm" : "option"}="${key}"]`);
+  assert.ok(field("accept_direct").checked);
+  for (const checked of [false, true]) {
+    const input = field("files_receive");
+    input.checked = checked;
+    input.dispatch("change");
+    await tick();
+  }
+  assert.equal(cmds(m, "peer_set_perms").length, 2);
+  const edge = field("edge_send");
+  edge.checked = true;
+  edge.dispatch("change");
+  await tick();
+  assert.equal(cmds(m, "peer_set_options").at(-1).args.files.accept_direct, false);
+  assert.ok(!field("accept_direct").checked);
+  m.panel.unmount();
+});
+
+test("a quick option cannot submit an old grant while a file permission command is unresolved", async () => {
+  for (const succeeds of [false, true]) {
+    const s = localState();
+    s.peers[0].options.files = { accept_direct: true };
+    const m = await open(s, { os: "windows" });
+    let settle;
+    await remount(m, s, { ...NOOPS, peer_set_perms: () => new Promise((resolve, reject) => {
+      settle = () => succeeds ? resolve() : reject(new Error("Storage unavailable"));
+    }) });
+    const input = key => q(m, `[data-peer="${P3}"] [data-${key === "files_receive" ? "perm" : "option"}="${key}"]`);
+    const permission = input("files_receive");
+    permission.checked = false;
+    permission.dispatch("change");
+    m.panel.update({ ...s, session_blocked: true });
+    const edge = input("edge_send");
+    assert.ok(edge.closest("fieldset").disabled);
+    edge.checked = true;
+    edge.dispatch("change");
+    assert.equal(cmds(m, "peer_set_options").length, 0);
+    settle();
+    await tick();
+    assert.ok(!input("edge_send").closest("fieldset").disabled);
+    assert.equal(input("accept_direct").checked, !succeeds);
+    m.panel.unmount();
+  }
+});
+
+test("a failed option write cannot restore a previously saved opt-in across a revoke and re-grant", async () => {
+  const s = localState();
+  s.peers[0].options.files = { accept_direct: true };
+  const m = await open(s, { os: "windows" });
+  let reject;
+  await remount(m, s, { ...NOOPS, peer_set_options: () => new Promise((_, fail) => { reject = fail; }) });
+  const change = (key, checked) => {
+    const field = key === "files_receive" ? "perm" : "option";
+    const input = q(m, `[data-peer="${P3}"] [data-${field}="${key}"]`);
+    input.checked = checked;
+    input.dispatch("change");
+  };
+  change("edge_send", true);
+  change("files_receive", false);
+  await tick();
+  change("files_receive", true);
+  await tick();
+  reject(new Error("Storage unavailable"));
+  await tick();
+  assert.ok(!q(m, `[data-peer="${P3}"] [data-option="accept_direct"]`).checked);
+  assert.ok(!q(m, `[data-peer="${P3}"] [data-option="edge_send"]`).checked);
+  m.panel.unmount();
+});
+
+for (const fail of [false, true]) test(`an in-flight option stays revoked when the queued edit ${fail ? "fails" : "succeeds"}`, async () => {
+  const s = localState();
+  const m = await open(s, { os: "windows" });
+  let release;
+  await remount(m, s, { ...NOOPS,
+    peer_set_options: () => {
+      if (!release) return new Promise(resolve => { release = resolve; });
+      if (fail) throw new Error("Storage unavailable");
+    },
+  });
+  const change = (key, value = true) => {
+    const field = key === "files_receive" ? "perm" : "option";
+    const el = q(m, `[data-peer="${P3}"] [data-${field}="${key}"]`);
+    el.checked = value;
+    el.dispatch("change");
+  };
+  change("accept_direct");
+  change("edge_send");
+  change("files_receive", false);
+  await tick();
+  assert.equal(cmds(m, "peer_set_options").length, 1);
+  s.peers[0].my_perms.files_receive = false;
+  m.panel.update(s);
+  release();
+  await tick();
+  assert.equal(cmds(m, "peer_set_options").length, 2);
+  assert.deepEqual(cmds(m, "peer_set_options").at(-1).args.files,
+    { edge_send: true, cross_screen: false, allow_drop: false, accept_direct: false });
+  if (!fail) s.peers[0].options.files = { edge_send: true };
+  change("files_receive", true);
+  await tick();
+  s.peers[0].my_perms.files_receive = true;
+  m.panel.update(s);
+  assert.ok(!q(m, `[data-peer="${P3}"] [data-option="accept_direct"]`).checked);
+  assert.equal(q(m, `[data-peer="${P3}"] [data-option="edge_send"]`).checked, !fail);
+  m.panel.unmount();
 });
 
 test("Finder can send and receive cross-screen without enabling instant edge send", async () => {

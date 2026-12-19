@@ -1,8 +1,9 @@
 import { element, preventRepeatedEnter } from "../lib/dom.js";
-import { controlReason, crossing, hasDisplay, needsInputPermission, showControl } from "../lib/control.js";
+import { controlReason, crossing, hasDisplay, missingControlPermission, showControl } from "../lib/control.js";
 import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
 import { navigateGroup } from "../lib/navigation.js";
+import { PAIR_REVIEW, pairingRequests } from "../lib/pairing.js";
 import { sessionReceiverLabel, sessionView } from "../lib/session.js";
 import { clipboardScope } from "../lib/sharing.js";
 
@@ -28,13 +29,72 @@ export function mount(root, ctx) {
   };
   const first = make("div", { class: "home-welcome" });
   const add = () => ctx.show("devices", { add: true });
-  const addFirst = button("add-first", "Add device", add);
+  const requests = pairingRequests(ctx, root);
+  const title = make("h2");
+  const guide = make("p", { role: "status", id: "home-pair-guide" });
+  const countdown = make("span", { class: "home-countdown", role: "timer" });
+  const actions = make("div", { class: "home-pair-actions" });
+  const addFirst = button("add-first", "Find nearby computers", add);
+  let pairingNotice, pairingTimer;
+  const changePairing = open => () => {
+    const b = open ? allow : stop;
+    if (root.hidden || first.hidden || b.hidden || b.disabled || b.hasAttribute("aria-disabled")) return;
+    ctx.dismiss_notice?.(pairingNotice);
+    requests.setWindow(open).catch(e => {
+      pairingNotice = ctx.notify(e?.message || "Could not change the pairing window.");
+    });
+  };
+  const allow = button("pairing-open", "Allow pairing for 60 seconds", changePairing(true));
+  const stop = button("pairing-close", "Close pairing", changePairing(false));
+  for (const b of [allow, stop]) {
+    b.setAttribute("aria-describedby", "home-pair-guide");
+    b.addEventListener("keydown", preventRepeatedEnter);
+  }
+  actions.append(addFirst, allow, stop);
+  const settings = button("pairing-settings", "Open Settings", () => ctx.show("settings", { listening: true }));
+  const moreConnections = make("details");
+  moreConnections.append(make("summary", {}, "More connection options"),
+    button("manual-first", "Connect by address", () => ctx.show("connect", { manual: true })),
+    button("network-first", "Network & Tailscale", () => ctx.show("connect")));
   first.append(make("span", { class: "home-illustration", "aria-hidden": "true" }),
-    make("h2", {}, "Add your first device"),
-    make("p", {}, "Connect a second computer to share a mouse and keyboard, copy text or send files. You choose which access to allow."),
-    addFirst,
-    button("manual-first", "Connect by address", () => ctx.show("connect", { manual: true })));
+    title, guide, countdown, actions, settings, moreConnections);
   const pairing = button("pairing-active", "Pairing is open · Review or close", add);
+  function updatePairing() {
+    const remaining = (s?.pairing?.open_until ?? 0) - Date.now();
+    const open = remaining > 0;
+    const reviewing = !!s?.pairing?.awaiting_decision;
+    pairing.hidden = reviewing || !open || !first.hidden;
+    if (pairingTimer && (first.hidden || reviewing || !open)) {
+      clearInterval(pairingTimer);
+      pairingTimer = null;
+    }
+    if (first.hidden) return;
+    const focused = doc.activeElement;
+    const listening = s.me.listening !== false && s.settings?.listening !== false;
+    const expired = s.pairing?.closed_reason === "expired" || (s.pairing?.open_until && !open);
+    set(title, reviewing ? "Pairing in progress" : open ? "Ready to pair" : "Pair your computers");
+    set(guide, reviewing ? PAIR_REVIEW : open
+      ? `On the other computer, choose Find nearby computers or open Devices. Select Add device if shown, then Pair next to ${s.me.name || "this computer"}.`
+      : !listening ? "To receive a pairing request, check “Accept incoming connections” in Settings."
+      : expired ? "The pairing window expired. Choose Allow pairing to try again."
+      : "Connect both computers to the same network. Allow pairing on one, then find it from the other.");
+    countdown.hidden = stop.hidden = reviewing || !open;
+    addFirst.hidden = allow.hidden = moreConnections.hidden = reviewing || open;
+    allow.disabled = !listening;
+    settings.hidden = reviewing || open || listening;
+    if (open && !reviewing) {
+      set(countdown, `${Math.ceil(remaining / 1000)} s left`);
+      if (!pairingTimer) pairingTimer = setInterval(() => {
+        const seconds = Math.ceil((s.pairing.open_until - Date.now()) / 1000);
+        if (seconds > 0) set(countdown, `${seconds} s left`);
+        else updatePairing();
+      }, 1000);
+    }
+    requests.syncWindow(open);
+    if (!reviewing && !root.hidden && first.contains(focused) && (focused.disabled || focused.closest("[hidden]"))) {
+      (open ? stop : listening ? allow : settings).focus?.();
+    }
+  }
   const work = make("div", { class: "home-work" });
   const desk = make("div", { class: "home-desk" });
   const art = make("div", { class: "home-art", "aria-hidden": "true" });
@@ -273,7 +333,7 @@ export function mount(root, ctx) {
     set(more, picked === local ? "Settings" : selected ? "Device details" : "Arrange displays");
     const reason = controlReason(s, selected, ctx.os);
     const canAsk = showControl(s, selected, ctx.os);
-    const needsPermission = needsInputPermission(s, ctx.os);
+    const needsPermission = !!missingControlPermission(s, ctx.os);
     const placed = selected && hasDisplay(s, selected);
     const route = needsPermission ? "onboarding" : !s.me.controller ? "settings" : "layout";
     const focused = doc.activeElement;
@@ -302,9 +362,9 @@ export function mount(root, ctx) {
       const hadFocus = work.contains(doc.activeElement);
       first.hidden = !s?.me || !!peers.length;
       work.hidden = !s?.me || !peers.length;
-      pairing.hidden = !(s?.pairing?.open_until > Date.now());
+      updatePairing();
       if (work.hidden) {
-        if (hadFocus && !first.hidden) addFirst.focus?.();
+        if (hadFocus && !first.hidden) (stop.hidden ? addFirst : stop).focus?.();
         stopDeviceKeys?.();
         stopDeviceKeys = null;
         picked = null;
@@ -331,6 +391,12 @@ export function mount(root, ctx) {
       refreshClipboard();
       refresh();
     },
-    unmount() { stopDeviceKeys?.(); observer?.disconnect(); root.replaceChildren(); },
+    unmount() {
+      clearInterval(pairingTimer);
+      requests.stop();
+      stopDeviceKeys?.();
+      observer?.disconnect();
+      root.replaceChildren();
+    },
   };
 }

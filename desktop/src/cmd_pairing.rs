@@ -5,13 +5,14 @@
 //! Argumen ditolak di batas IPC dengan `argumen_tidak_valid` tanpa memanggil engine.
 //! Argumen JSON memakai `snake_case` (`rename_all`, kontrak D-b). Pilihan tipe argumen:
 //! - `endpoint`: `Endpoint` (`{type:"ip"|"ble", value}`, IP atau ID BLE sesuai `routes`); `attempt`: `u64` (penghitung, angka JSON); `perms`: `Perms`.
+//! - `request`: usulan opsional pemrakarsa untuk ditinjau di komputer penerima.
 //! - Hasil `pair_with`: `Reply::Attempt` -> `{ attempt }`.
 
 use crate::app_rt::Rt;
 use crate::cmd_net::validate_ip_endpoint;
 use crate::ipc::{invalid, unexpected};
 use serde_json::{json, Value};
-use tetituts::engine::api::{Endpoint, EngineCommand, EngineError, Reply};
+use tetituts::engine::api::{Endpoint, EngineCommand, EngineError, PairingRequest, Reply};
 use tetituts::proto::Perms;
 use tetituts::routes::{valid_ble_id, RouteParseError};
 
@@ -47,12 +48,14 @@ pub fn pairing_confirm(
     accept: bool,
     perms: Perms,
     make_controller: bool,
+    request: Option<PairingRequest>,
 ) -> Result<(), EngineError> {
     rt.done(EngineCommand::ConfirmPairing {
         attempt,
         accept,
         perms,
         make_controller,
+        request,
     })
 }
 
@@ -66,7 +69,12 @@ mod tests {
         let h = Harness::new();
         pairing_open(h.rt()).unwrap();
         pairing_close(h.rt()).unwrap();
-        pairing_confirm(h.rt(), 3, true, Perms::default(), true).unwrap();
+        pairing_confirm(h.rt(), 3, true, Perms::default(), true, None).unwrap();
+        let request = PairingRequest {
+            control: true,
+            ..PairingRequest::default()
+        };
+        pairing_confirm(h.rt(), 4, true, Perms::default(), true, Some(request)).unwrap();
         assert_eq!(
             h.sent(),
             vec![
@@ -76,7 +84,15 @@ mod tests {
                     attempt: 3,
                     accept: true,
                     perms: Perms::default(),
-                    make_controller: true
+                    make_controller: true,
+                    request: None,
+                },
+                EngineCommand::ConfirmPairing {
+                    attempt: 4,
+                    accept: true,
+                    perms: Perms::default(),
+                    make_controller: true,
+                    request: Some(request),
                 }
             ]
         );

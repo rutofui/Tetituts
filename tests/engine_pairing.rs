@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 use tetituts::engine::api::{
-    codes, hexid, EngineCommand as Cmd, EngineEvent, LayoutDoc, PairingClosedReason, Reply,
+    codes, hexid, EngineCommand as Cmd, EngineEvent, FileOptions, LayoutDoc, PairingClosedReason,
+    PairingRequest, Reply,
 };
 use tetituts::engine::MANUAL_CLOCK_EPOCH_MS;
 use tetituts::proto::{DeviceId, Perms};
@@ -38,6 +39,7 @@ fn expect_stale_confirm(peer: &TestPeer, attempt: u64) {
             accept: true,
             perms: Perms::default(),
             make_controller: false,
+            request: None,
         })
         .expect_err("dialog basi harus ditolak");
     assert_eq!(err.code, codes::INVALID_ARGUMENT);
@@ -106,6 +108,433 @@ fn pairing_success_trusts_both_sides_and_applies_dialog_choices() {
     });
     assert_eq!(sh.pairing.open_until, None);
     assert_eq!(guest.state().pairing.closed_reason, None);
+}
+
+fn review(host: &TestPeer, expected: u64) -> Option<PairingRequest> {
+    host.expect_event("pairing review", |event| match event {
+        EngineEvent::PairingReview { attempt, request } if *attempt == expected => Some(*request),
+        _ => None,
+    })
+}
+
+#[test]
+fn newer_access_decisions_supersede_pending_pairing_for_that_peer_only() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let other = TestPeer::new("other");
+    pair(&other, &guest, Perms::default(), false);
+    for forget in [false, true] {
+        pair_with(
+            &host,
+            &guest,
+            PairOpts {
+                guest_perms: control(),
+                ..PairOpts::default()
+            },
+        );
+        wait_session(&host, &guest);
+        let at = start_pairing(&host, &guest, None);
+        guest.call_ok(Cmd::ConfirmPairing {
+            attempt: at.guest_attempt,
+            accept: true,
+            perms: control(),
+            make_controller: true,
+            request: Some(PairingRequest {
+                control: true,
+                ..Default::default()
+            }),
+        });
+        assert!(review(&host, at.host_attempt).is_some());
+        let change = if forget {
+            Cmd::Forget { peer: host.id }
+        } else {
+            Cmd::SetPerms {
+                peer: host.id,
+                perms: Perms::default(),
+            }
+        };
+        guest.call_ok(change);
+        // The other screen may already be dismissing the dialog, or the
+        // user may click it before the disconnect reaches that computer.
+        let _ = host.call(Cmd::ConfirmPairing {
+            attempt: at.host_attempt,
+            accept: true,
+            perms: control(),
+            make_controller: false,
+            request: None,
+        });
+        assert_eq!(
+            pairing_result(&guest, at.guest_attempt),
+            (false, Some("access_changed".into()))
+        );
+        expect_stale_confirm(&guest, at.guest_attempt);
+        let saved = guest.store.peers();
+        assert!(saved.iter().any(|p| p.id == other.id));
+        assert_eq!(
+            saved.iter().find(|p| p.id == host.id).map(|p| p.perms),
+            (!forget).then(Perms::default)
+        );
+        assert!(!guest.state().me.controller);
+    }
+}
+
+#[test]
+fn only_a_successful_change_to_the_matching_receiver_cancels_its_review() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let other = TestPeer::new("other");
+    pair(&host, &guest, control(), false);
+    pair(&host, &other, control(), false);
+    wait_session(&host, &guest);
+    wait_session(&host, &other);
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    host.call_ok(Cmd::Forget { peer: other.id });
+    host.store.fail_next_save();
+    assert!(host.call(Cmd::Forget { peer: guest.id }).is_err());
+    host.call_ok(Cmd::SetPerms {
+        peer: guest.id,
+        perms: control(),
+    });
+    confirm(&host, at.host_attempt, true, control(), false);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    host.expect_state("review active", |s| s.pairing.awaiting_decision);
+    host.call_ok(Cmd::SetPerms {
+        peer: guest.id,
+        perms: Perms::default(),
+    });
+    assert_eq!(
+        pairing_result(&host, at.host_attempt),
+        (false, Some("access_changed".into()))
+    );
+    expect_failed(&guest, at.guest_attempt);
+    expect_stale_confirm(&host, at.host_attempt);
+    assert_eq!(host.store.peers()[0].perms, Perms::default());
+    host.expect_state("review cancelled and admission closed", |s| {
+        !s.pairing.awaiting_decision
+            && s.pairing.open_until.is_none()
+            && s.pairing.closed_reason == Some(PairingClosedReason::Closed)
+    });
+}
+
+#[test]
+fn pairing_again_clears_file_options_only_for_revoked_directions() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let both = Perms {
+        files_send: true,
+        files_receive: true,
+        ..Perms::default()
+    };
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            host_perms: both,
+            guest_perms: both,
+            ..Default::default()
+        },
+    );
+    wait_session(&host, &guest);
+    let options = FileOptions {
+        allow_drop: true,
+        accept_direct: true,
+        cross_screen: true,
+        ..Default::default()
+    };
+    host.call_ok(Cmd::SetFileOptions {
+        peer: guest.id,
+        files: options,
+    });
+    guest.call_ok(Cmd::SetFileOptions {
+        peer: host.id,
+        files: FileOptions {
+            cross_screen: false,
+            edge_send: true,
+            ..options
+        },
+    });
+    let send = Perms {
+        files_send: true,
+        ..Default::default()
+    };
+    let recv = Perms {
+        files_receive: true,
+        ..Default::default()
+    };
+    pair_with(
+        &host,
+        &guest,
+        PairOpts {
+            host_perms: send,
+            guest_perms: recv,
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        host.store.peers()[0].files,
+        FileOptions {
+            cross_screen: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        guest.store.peers()[0].files,
+        FileOptions {
+            cross_screen: false,
+            ..options
+        }
+    );
+    pair_with(&host, &guest, PairOpts::default());
+    for (p, id) in [(&host, guest.id), (&guest, host.id)] {
+        assert_eq!(p.store.peers()[0].files, FileOptions::default());
+        p.call_ok(Cmd::SetPerms {
+            peer: id,
+            perms: both,
+        });
+        assert_eq!(p.store.peers()[0].files, FileOptions::default());
+    }
+}
+
+#[test]
+fn combined_request_needs_receiver_consent_and_preserves_local_choices() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    assert!(at.host_code == at.guest_code);
+    let request = PairingRequest {
+        control: true,
+        clipboard: true,
+        files: true,
+        shared_pointer: false,
+    };
+    let grants = Perms {
+        clip_read: true,
+        files_send: true,
+        ..Perms::default()
+    };
+    guest.call_ok(Cmd::ConfirmPairing {
+        attempt: at.guest_attempt,
+        accept: true,
+        perms: grants,
+        make_controller: true,
+        request: Some(request),
+    });
+    assert_eq!(review(&host, at.host_attempt), Some(request));
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    assert!(host.state().peers.is_empty() && guest.state().peers.is_empty());
+    assert!(!guest.state().me.controller);
+
+    // Only the local confirmation grants access. The receiver accepts files alone.
+    let subset = Perms {
+        files_receive: true,
+        ..Perms::default()
+    };
+    confirm(&host, at.host_attempt, true, subset, false);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+    assert_eq!(host.store.peers()[0].perms, subset);
+    assert_eq!(guest.store.peers()[0].perms, grants);
+    guest.expect_state("receiver's actual grants", |s| {
+        s.peers
+            .iter()
+            .any(|p| p.id == host.id && p.online && p.their_perms == subset)
+    });
+    for peer in [&host, &guest] {
+        assert!(!peer
+            .take_events()
+            .iter()
+            .any(|e| matches!(e, EngineEvent::PairingReview { .. })));
+    }
+}
+
+#[test]
+fn a_late_request_gets_a_full_review_after_admission_closes() {
+    let host = TestPeer::start(PeerOpts::new("host").manual_clock());
+    let guest = TestPeer::start(PeerOpts::new("guest").manual_clock());
+    let relay = TcpRelay::in_front_of(&host);
+    let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+    for peer in [&host, &guest] {
+        peer.advance(Duration::from_secs(118));
+    }
+    let request = PairingRequest {
+        files: true,
+        ..PairingRequest::default()
+    };
+    relay.freeze(Dir::ToTarget);
+    guest.call_ok(Cmd::ConfirmPairing {
+        attempt: at.guest_attempt,
+        accept: true,
+        perms: Perms {
+            files_send: true,
+            ..Perms::default()
+        },
+        make_controller: false,
+        request: Some(request),
+    });
+    // Five seconds in transit must not count against the receiver's review.
+    for peer in [&host, &guest] {
+        peer.advance(Duration::from_secs(5));
+    }
+    relay.thaw(Dir::ToTarget);
+    assert_eq!(review(&host, at.host_attempt), Some(request));
+
+    // Past the 60 s admission window, the old 30 s Confirm limit and the
+    // initial 120 s code dialog, but still within the receiver's review.
+    for peer in [&host, &guest] {
+        peer.advance(Duration::from_secs(117));
+    }
+    host.expect_state("closed to new connections", |s| {
+        s.pairing.awaiting_decision
+            && s.pairing.open_until.is_none()
+            && s.pairing.closed_reason == Some(PairingClosedReason::Expired)
+    });
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    let accepted = Perms {
+        files_receive: true,
+        ..Perms::default()
+    };
+    confirm(&host, at.host_attempt, true, accepted, false);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+    assert_eq!(host.store.peers()[0].perms, accepted);
+    host.expect_state("paired after review", |s| {
+        !s.pairing.awaiting_decision && s.pairing.closed_reason == Some(PairingClosedReason::Paired)
+    });
+}
+
+#[test]
+fn review_timeout_or_explicit_close_cannot_leave_a_valid_confirmation() {
+    for close in [false, true] {
+        let host = TestPeer::start(PeerOpts::new("host").manual_clock());
+        let guest = TestPeer::new("guest");
+        let at = start_pairing(&host, &guest, None);
+        confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+        assert_eq!(review(&host, at.host_attempt), None);
+        host.advance(Duration::from_secs(65));
+        host.expect_state("admission expired", |s| {
+            s.pairing.closed_reason == Some(PairingClosedReason::Expired)
+        });
+        if close {
+            host.call_ok(Cmd::ClosePairing);
+        } else {
+            host.advance(Duration::from_secs(56));
+        }
+        expect_failed(&host, at.host_attempt);
+        expect_failed(&guest, at.guest_attempt);
+        expect_stale_confirm(&host, at.host_attempt);
+        assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    }
+}
+
+#[test]
+fn declining_a_review_does_not_persist_trust_or_enable_control() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    let request = PairingRequest {
+        control: true,
+        ..PairingRequest::default()
+    };
+    guest.call_ok(Cmd::ConfirmPairing {
+        attempt: at.guest_attempt,
+        accept: true,
+        perms: Perms::default(),
+        make_controller: true,
+        request: Some(request),
+    });
+    assert_eq!(review(&host, at.host_attempt), Some(request));
+    confirm(&host, at.host_attempt, false, Perms::default(), false);
+    expect_failed(&host, at.host_attempt);
+    expect_failed(&guest, at.guest_attempt);
+    assert!(host.store.peers().is_empty() && guest.store.peers().is_empty());
+    assert!(!guest.store.settings().is_some_and(|s| s.controller));
+    expect_stale_confirm(&host, at.host_attempt);
+}
+
+#[test]
+fn inconsistent_requests_are_rejected_without_blocking_manual_pairing() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    let none = PairingRequest::default();
+    let submit = |request, perms, make_controller| Cmd::ConfirmPairing {
+        attempt: at.guest_attempt,
+        accept: true,
+        perms,
+        make_controller,
+        request: Some(request),
+    };
+    for invalid in [
+        submit(
+            PairingRequest {
+                control: true,
+                ..none
+            },
+            Perms::default(),
+            false,
+        ),
+        submit(
+            PairingRequest {
+                clipboard: true,
+                ..none
+            },
+            Perms::default(),
+            false,
+        ),
+        submit(
+            PairingRequest {
+                files: true,
+                ..none
+            },
+            Perms::default(),
+            false,
+        ),
+        submit(
+            PairingRequest {
+                shared_pointer: true,
+                ..none
+            },
+            Perms::default(),
+            false,
+        ),
+        submit(
+            PairingRequest {
+                shared_pointer: true,
+                control: true,
+                ..none
+            },
+            control(),
+            true,
+        ),
+    ] {
+        assert_eq!(
+            guest.call(invalid).unwrap_err().code,
+            codes::INVALID_ARGUMENT
+        );
+    }
+    // A receiver cannot propose grants in the other direction.
+    let invalid = host.call(Cmd::ConfirmPairing {
+        attempt: at.host_attempt,
+        accept: true,
+        perms: Perms::default(),
+        make_controller: false,
+        request: Some(none),
+    });
+    assert_eq!(invalid.unwrap_err().code, codes::INVALID_ARGUMENT);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    confirm(&host, at.host_attempt, true, Perms::default(), false);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+    assert_eq!(host.store.peers()[0].perms, Perms::default());
+    assert_eq!(guest.store.peers()[0].perms, Perms::default());
 }
 
 #[test]
@@ -364,6 +793,146 @@ fn repairing_a_confirmed_peer_does_not_downgrade_it_to_pending() {
     guest.expect_state("tetap ada setelah 10 menit", |s| {
         s.peers.iter().any(|p| p.id == host.id)
     });
+}
+
+#[test]
+fn forgetting_while_an_ack_is_in_flight_never_recreates_pending_trust() {
+    for forget_on_guest in [true, false] {
+        let host = TestPeer::new("host");
+        let guest = TestPeer::new("guest");
+        pair(&host, &guest, control(), false);
+        let relay = TcpRelay::in_front_of(&host);
+        let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+        let (local, local_id, remote, remote_id, incoming) = if forget_on_guest {
+            (
+                &guest,
+                at.guest_attempt,
+                &host,
+                at.host_attempt,
+                Dir::ToClient,
+            )
+        } else {
+            (
+                &host,
+                at.host_attempt,
+                &guest,
+                at.guest_attempt,
+                Dir::ToTarget,
+            )
+        };
+        let before = relay.bytes(incoming);
+        confirm(remote, remote_id, true, control(), false);
+        assert!(relay.wait_bytes_above(incoming, before, WAIT));
+        relay.freeze(incoming);
+        confirm(local, local_id, true, control(), true);
+        assert!(pairing_result(remote, remote_id).0);
+        local.call_ok(Cmd::Forget { peer: remote.id });
+        relay.thaw(incoming);
+        assert_eq!(
+            pairing_result(local, local_id),
+            (false, Some("access_changed".into()))
+        );
+        assert!(local.store.peers().is_empty());
+        local.expect_state("no stale pending entry or controller role", |s| {
+            s.peers.is_empty() && !s.me.controller
+        });
+    }
+}
+
+#[test]
+fn disabling_the_controller_during_review_overrides_its_earlier_opt_in() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), true);
+    assert_eq!(review(&host, at.host_attempt), None);
+    guest.call_ok(Cmd::SetController(true));
+    guest.call_ok(Cmd::SetController(false));
+    confirm(&host, at.host_attempt, true, control(), false);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+    let after = guest.expect_state("paired", |s| s.peers.iter().any(|p| p.id == host.id));
+    assert!(!after.me.controller);
+    assert!(!after.settings.controller);
+}
+
+// The sender has finished, while the receiver still awaits the last ACK.
+fn receiver_waiting_for_ack() -> (TestPeer, TestPeer, TcpRelay, PairingAttempt) {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let relay = TcpRelay::in_front_of(&host);
+    let at = start_pairing(&host, &guest, Some(relay.endpoint()));
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    host.expect_state("review", |s| s.pairing.awaiting_decision);
+    relay.freeze(Dir::ToTarget);
+    confirm(&host, at.host_attempt, true, control(), false);
+    assert!(pairing_result(&guest, at.guest_attempt).0);
+    let pending = host.expect_state("waiting for ACK", |s| !s.pairing.awaiting_decision);
+    assert!(pending.pairing.open_until.is_none());
+    assert_ne!(
+        pending.pairing.closed_reason,
+        Some(PairingClosedReason::Paired)
+    );
+    assert!(host.store.peers().is_empty());
+    (host, guest, relay, at)
+}
+
+#[test]
+fn a_late_ack_must_not_close_admission_for_a_different_computer() {
+    let (host, _guest, relay, at) = receiver_waiting_for_ack();
+    host.call_ok(Cmd::OpenPairing);
+    relay.thaw(Dir::ToTarget);
+    assert!(pairing_result(&host, at.host_attempt).0);
+    let next = TestPeer::new("another computer");
+    next.call_ok(Cmd::PairWith {
+        endpoint: tetituts::engine::api::Endpoint::Ip(host.addr()),
+    });
+    let id = host.expect_event("prompt after the previous ACK", |event| match event {
+        EngineEvent::PairingPrompt { attempt, .. } => Some(*attempt),
+        _ => None,
+    });
+    confirm(&host, id, false, Perms::default(), false);
+    expect_failed(&host, id);
+}
+
+#[test]
+fn a_second_pairing_for_the_same_fingerprint_supersedes_an_older_ack() {
+    let (host, guest, relay, at) = receiver_waiting_for_ack();
+    let second = start_pairing(&host, &guest, None);
+    confirm(&guest, second.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, second.host_attempt), None);
+    confirm(&host, second.host_attempt, true, Perms::default(), false);
+    assert!(pairing_result(&host, second.host_attempt).0);
+    assert!(pairing_result(&guest, second.guest_attempt).0);
+    relay.thaw(Dir::ToTarget);
+    assert_eq!(
+        pairing_result(&host, at.host_attempt),
+        (false, Some("access_changed".into()))
+    );
+    assert_eq!(host.store.peers()[0].perms, Perms::default());
+}
+
+#[test]
+fn receiver_does_not_announce_success_when_it_cannot_save() {
+    let host = TestPeer::new("host");
+    let guest = TestPeer::new("guest");
+    let at = start_pairing(&host, &guest, None);
+    confirm(&guest, at.guest_attempt, true, Perms::default(), false);
+    assert_eq!(review(&host, at.host_attempt), None);
+    host.store.fail_next_save();
+    confirm(&host, at.host_attempt, true, control(), false);
+    assert_eq!(
+        pairing_result(&host, at.host_attempt),
+        (false, Some("gagal_simpan".into()))
+    );
+    assert!(host.store.peers().is_empty());
+    // Request a fresh snapshot after the failed commit.
+    host.call_ok(Cmd::SetController(true));
+    let after = host.expect_state("after failed save", |s| s.me.controller);
+    assert_eq!(
+        after.pairing.closed_reason,
+        Some(PairingClosedReason::Closed)
+    );
 }
 
 /// C-7 (D-08 atomik): peran pengendali dari dialog gagal disimpan -> entri kepercayaan
@@ -933,6 +1502,7 @@ fn ninth_manual_address_via_confirm_pairing_is_refused_without_eviction() {
             accept: true,
             perms: Perms::default(),
             make_controller: false,
+            request: None,
         })
         .expect_err("alamat ke-9 harus ditolak");
     assert_eq!(err.code, "alamat_manual_penuh");

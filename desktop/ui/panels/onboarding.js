@@ -1,5 +1,6 @@
 // Panel "onboarding": status izin OS, panduan macOS terarah, dan tombol minta izin. Semua lewat ctx.ipc.
 import { availableBackends, localOs } from "../lib/support.js";
+import { macInputNeeds, macInputRoles } from "../lib/control.js";
 
 const PERMS = [
   ["post_events", "Mouse and keyboard control", "Lets other devices use their mouse and keyboard on this computer."],
@@ -10,7 +11,6 @@ const PERMS = [
   ["pasteboard", "Clipboard", "Syncs copied text and files between devices."],
 ];
 const SETTINGS_ONLY = new Set(["local_network", "bluetooth", "pasteboard"]);
-const REQUIRED_MAC_INPUT = ["accessibility", "listen_events", "post_events"];
 const LABEL = {
   granted: "Granted",
   denied: "Permission needed",
@@ -28,6 +28,8 @@ export function mount(root, ctx) {
   const isMac = os === "macos";
   let dead = false;
   let perms = null;
+  let configuredRoles = macInputRoles(ctx.state?.get?.());
+  let requestedRoles;
   let bleAvailable;
   let recheck_result = null; // hasil Periksa ulang, diprioritaskan sampai state berubah
   let last_state = null; // os_permissions terakhir dari state
@@ -96,7 +98,8 @@ export function mount(root, ctx) {
   }
 
   const isMissing = (s) => s === "denied" || s === "not_determined";
-  const reqMissing = () => perms && REQUIRED_MAC_INPUT.some((k) => isMissing(stateOf(k)));
+  const inputRoles = () => requestedRoles ?? configuredRoles;
+  const reqMissing = () => isMac && macInputNeeds(perms, inputRoles()).label;
 
   function call(cmd, args) {
     let p;
@@ -165,14 +168,16 @@ export function mount(root, ctx) {
     }
     const helpOpen = guide.querySelector('[data-role="macos-help"]')?.hasAttribute("open") ?? false;
     guide.hidden = false;
-    const accMissing = isMissing(stateOf("accessibility")) || isMissing(stateOf("post_events"));
-    const listenMissing = isMissing(stateOf("listen_events"));
+    const roles = inputRoles();
+    const { accessibility: accMissing, monitoring: listenMissing } = macInputNeeds(perms, roles);
 
     const help = el("details", { class: "onb-macos-help", "data-role": "macos-help" });
     if (helpOpen) help.setAttribute("open", "");
     help.append(
       el("summary", {}, "Mouse or keyboard control isn’t working?"),
-      el("p", {}, "In System Settings → Privacy & Security, turn on Tetituts under Accessibility and Input Monitoring. If Tetituts is missing from either list, use the + button to add it from the Applications folder."),
+      el("p", {}, roles.target && !roles.source
+        ? "To receive mouse and keyboard input, turn on Tetituts in System Settings → Privacy & Security → Accessibility."
+        : "To control another computer, turn on Tetituts under Accessibility and Input Monitoring in System Settings → Privacy & Security. If Tetituts is missing, use the + button to add it from the Applications folder."),
       el("p", {}, "If control still fails after you change input permissions, restart Tetituts."),
     );
     const inputActions = el("div", { class: "onb-macos-actions" });
@@ -282,7 +287,9 @@ export function mount(root, ctx) {
         el("strong", { "data-role": "name" }, name),
         el("p", { "data-role": "why" }, portal ? "Wayland asks for approval when a control session starts." : isMac && k === "bluetooth" ? "Optional for Bluetooth connections." : why),
       );
-      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, portal ? "When a session starts" : LABEL[s]));
+      const optional = isMac && isMissing(s) && ((k === "listen_events" && !inputRoles().source) ||
+        (k === "post_events" && !inputRoles().target) || (k === "accessibility" && !inputRoles().source && !inputRoles().target));
+      li.append(info, el("span", { class: "onb-state", "data-state": s, "data-role": "state" }, portal ? "When a session starts" : optional ? "Optional" : LABEL[s]));
       if (btnText) {
         const b = el("button", {
           type: "button",
@@ -346,7 +353,15 @@ export function mount(root, ctx) {
   render();
 
   return {
+    setInputRoles(roles) {
+      if (!isMac || same(requestedRoles, roles)) return;
+      requestedRoles = roles;
+      render();
+    },
     update(state) {
+      const roles = macInputRoles(state);
+      const changed = isMac && !requestedRoles && !same(roles, configuredRoles);
+      configuredRoles = roles;
       const detected = hasLanDevice(state);
       if (lanVisible !== detected) {
         lanVisible = detected;
@@ -357,7 +372,7 @@ export function mount(root, ctx) {
       const { ble } = availableBackends(state?.support, os, state?.backends);
       const keepRecheck = recheck_result && same(sp, recheck_base);
       if (!keepRecheck) recheck_result = null;
-      if (bleAvailable === ble && (keepRecheck || same(sp, perms))) return;
+      if (!changed && bleAvailable === ble && (keepRecheck || same(sp, perms))) return;
       bleAvailable = ble;
       if (!keepRecheck) perms = sp;
       render();

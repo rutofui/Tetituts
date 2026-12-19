@@ -4,7 +4,7 @@
 //! IPC tiruan (`get_ipc_response`), event dibaca dari `emit` perekam.
 //!
 //! Alur: `pairing_open` di b -> `pair_with` di a -> prompt di kedua sisi ->
-//! `pairing_confirm` accept di kedua sisi -> saling `online`; lalu kedua runtime
+//! `pairing_confirm` di a -> `pairing_review` dan persetujuan di b -> saling `online`; lalu kedua runtime
 //! dihentikan dan dimulai ulang dari direktori yang sama -> peer bertahan.
 
 use crate::app_rt::{Emit, Rt, EV_PAIRING};
@@ -22,7 +22,7 @@ use tetituts::engine::net::{BackoffCfg, BindMode, NetTuning};
 use tetituts::engine::EngineEnv;
 use tetituts::identity::Identity;
 use tetituts::ports::Adapters;
-use tetituts::proto::Caps;
+use tetituts::proto::{Caps, Perms};
 use tetituts::testkit::{
     FixedMonitors, GrantedPermissions, ManualSession, MemoryClipboard, NoPower, RecordingSink,
     ScriptedSource,
@@ -152,14 +152,14 @@ impl Node {
         hex(&self.state().me.id)
     }
 
-    fn pairing_attempt(&self) -> u64 {
-        wait_for("pairing_prompt", || {
+    fn pairing_event(&self, kind: &str) -> Value {
+        wait_for(kind, || {
             self.events
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_prompt")
-                .map(|(_, v)| v["attempt"].as_u64().unwrap())
+                .find(|(name, v)| name == EV_PAIRING && v["type"] == kind)
+                .map(|(_, v)| v.clone())
         })
     }
 
@@ -170,11 +170,6 @@ impl Node {
 
 fn hex(id: &[u8; 32]) -> String {
     id.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn perms() -> Value {
-    json!({ "control": true, "broadcast": false, "clip_read": false,
-        "clip_write": false, "files_send": false, "files_receive": true })
 }
 
 /// True bila `node` melihat peer `other` di `AppState` (`online` bila diminta).
@@ -205,31 +200,66 @@ fn two_runtimes_pair_connect_and_survive_restart() {
         .expect("pair_with");
     assert!(started["attempt"].as_u64().is_some(), "{started}");
 
-    // Kedua sisi mendapat prompt dengan kode yang sama; keduanya menerima.
-    let (att_a, att_b) = (a.pairing_attempt(), b.pairing_attempt());
-    let code = |n: &Node| {
-        n.events
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|(name, v)| name == EV_PAIRING && v["type"] == "pairing_prompt")
-            .map(|(_, v)| v["code"].as_str().unwrap().to_string())
+    // Pengguna a mengajukan tiga fitur. Hanya b yang meninjau usulan.
+    let prompt_a = a.pairing_event("pairing_prompt");
+    let prompt_b = b.pairing_event("pairing_prompt");
+    assert_eq!(prompt_a["attempt"], started["attempt"]);
+    assert_eq!(prompt_a["supports_requests"], true);
+    assert_eq!(prompt_b["supports_requests"], true);
+    assert_eq!(prompt_a["code"].as_str().unwrap().len(), 6);
+    assert!(prompt_a["code"] == prompt_b["code"]);
+    wait_for("kedua komputer menunggu keputusan", || {
+        (a.state().pairing.awaiting_decision && b.state().pairing.awaiting_decision).then_some(())
+    });
+    assert_eq!(json!(b.state().pairing)["awaiting_decision"], true);
+    let request = json!({
+        "control": true, "clipboard": true, "files": true, "shared_pointer": false
+    });
+    let grants_a = Perms {
+        clip_read: true,
+        files_send: true,
+        ..Perms::default()
     };
-    assert_eq!(code(&a), code(&b), "kode 6 digit harus sama di kedua sisi");
     a.invoke(
         "pairing_confirm",
-        json!({ "attempt": att_a, "accept": true, "perms": perms(), "make_controller": true }),
+        json!({ "attempt": prompt_a["attempt"], "accept": true, "perms": grants_a,
+            "make_controller": true, "request": request }),
     )
     .expect("confirm a");
+    let review = b.pairing_event("pairing_review");
+    assert_eq!(review["attempt"], prompt_b["attempt"]);
+    assert_eq!(review["request"], request);
+    wait_for("hanya penerima yang masih meninjau", || {
+        (!a.state().pairing.awaiting_decision && b.state().pairing.awaiting_decision).then_some(())
+    });
+    assert!(a.state().peers.is_empty() && b.state().peers.is_empty());
+
+    // Keputusan lokal b mengecualikan clipboard. `request` tetap opsional di IPC.
+    let grants_b = Perms {
+        control: true,
+        files_receive: true,
+        ..Perms::default()
+    };
     b.invoke(
         "pairing_confirm",
-        json!({ "attempt": att_b, "accept": true, "perms": perms(), "make_controller": false }),
+        json!({ "attempt": prompt_b["attempt"], "accept": true, "perms": grants_b,
+            "make_controller": false }),
     )
     .expect("confirm b");
 
     wait_for("a dan b saling online", || {
         (sees(&a, &id_b, true) && sees(&b, &id_a, true)).then_some(())
     });
+    assert_eq!(a.state().peers[0].my_perms, grants_a);
+    assert_eq!(b.state().peers[0].my_perms, grants_b);
+    assert!(!b.state().pairing.awaiting_decision);
+    assert!(json!(b.state().pairing).get("awaiting_decision").is_none());
+    assert!(!a
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(name, payload)| name == EV_PAIRING && payload["type"] == "pairing_review"));
     // Tes penjaga: caps berbagi yang diiklankan engine
     // lewat Hello harus sama dengan penanda desktop `Rt::sharing`. Gagal bila engine memasang
     // kait berbaginya sendiri (T1) tanpa titik pasang WS-31 di `runtime::start`, atau bila
@@ -277,6 +307,7 @@ fn two_runtimes_pair_connect_and_survive_restart() {
     wait_for("peer bertahan di b", || {
         sees(&b, &id_a, false).then_some(())
     });
+    assert_eq!(b.state().peers[0].my_perms, grants_b);
     a.stop();
     b.stop();
 }

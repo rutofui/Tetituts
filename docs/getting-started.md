@@ -24,18 +24,34 @@ You can also [download all four installers and checksums with ORAS](../desktop/p
 
 ## Pair computers
 
-1. Open **Workspace → Devices** on both computers. If you already have a pair, choose **Add device**.
-2. On the receiving computer, choose **Allow pairing on this computer**. Select **Pair** next to its name on the other computer.
-3. Compare the six digits on both screens. Decline unexpected requests and mismatched codes.
-4. Choose the intended use and review permissions on each computer before selecting **Codes match · Pair**. **Files only** lets the initiator send and the receiver accept file offers. **Pair only** grants no access.
+Start on **Workspace → Home** on both computers. In this example, A has the keyboard or files you want to use, and B receives input, text or file offers.
 
-If discovery misses a device, [connect by address](troubleshooting.md#connect-two-computers) or use [an existing Tailscale network](../desktop/TAILSCALE.md). Enable **Connect automatically** for a paired computer to reconnect when it becomes reachable.
+1. On B, choose **Allow pairing for 60 seconds**. On A, choose **Find nearby computers**, then **Pair** next to B’s name.
+2. Compare the six digits on both screens. Choose **Decline** if the codes differ or the request was unexpected.
+3. On A, select the features you want. You can combine **Mouse & keyboard**, **Clipboard** and **Files**. Clipboard text and file offers go from A to B. Check the permissions and choose **Codes match · Pair**.
+4. On B, review A’s request. Turn off any features you don’t want to allow, then choose **Codes match · Allow and pair**.
+
+The 60-second window controls when a new request can arrive. Once both screens show a code on current builds, A has up to two minutes to choose features. B gets up to two minutes to review them once the request arrives. Either person can decline at any time before confirming.
+
+To pair without granting access, select **Pair only** and confirm with **Codes match · Pair only** on both computers.
+
+**If a Home button is missing**, open **Workspace → Devices** and choose **Add device** if shown. On B, choose **Allow pairing on this computer** if pairing is closed. On A, select **Pair** beside B in **Nearby devices**. If an older build shows feature choices on both computers immediately, select matching features and confirm on each computer before the window closes.
+
+**When pairing again**, each computer starts with its own saved permissions. If B remembers A, compare **Requested now** with **Saved on this computer**. Change the selections as needed and check the summary before confirming. Choosing **Pair only** clears all selections on that computer.
+
+Removing permission to send or receive files clears that device’s **Quick file transfers** options for that direction. You can turn them on again in **Devices**. If you allow receiving files again, the global **Accept files automatically** setting still applies.
+
+Closing the waiting dialog after you confirm keeps pairing in progress. If you change this device’s permissions or choose **Forget device** while it waits, Tetituts cancels the earlier request. Start again if you still want to pair.
+
+If discovery misses a device, choose **More connection options → [Connect by address](troubleshooting.md#connect-two-computers)** on Home or use [an existing Tailscale network](../desktop/TAILSCALE.md). Enable **Connect automatically** for a paired computer to reconnect when it becomes reachable.
 
 ## Mouse and keyboard
 
-Choose **Mouse & keyboard** when pairing. Check **Settings → General → Control other devices** on the source and allow control on the receiver.
+Choose **Mouse & keyboard** when pairing. Tetituts arranges detected displays automatically. Follow the prompt to move the pointer across the indicated edge and back. If control is unavailable, check **Settings → General → Control other devices** on the source and allow control on the receiver.
 
-In **Workspace → Arrange displays**, drag the screens into position and choose **Apply**. Repeat this for each setup you use. Tetituts remembers separate layouts for a laptop screen, an external monitor and extended displays. [Switch between arrangements](troubleshooting.md#switch-between-display-arrangements)
+On a Mac, open **Settings → System permissions**. Allow **Accessibility** to receive control. To control another computer or use Shared pointer, allow both **Accessibility** and **Input Monitoring**.
+
+If the layout differs from your desk, choose **Change position** after pairing or open **Workspace → Arrange displays**. With two connected computers and one detected display each, choose **Left**, **Right**, **Above** or **Below** for the other computer. For other layouts, drag the screens into place. Choose **Apply** to save the arrangement for these displays. [Switch between arrangements](troubleshooting.md#switch-between-display-arrangements)
 
 Cross a connected edge to switch computers, or select the computer on **Home** and choose **Control**. The outlined computer receives input. Choose **Return to this computer** to come back. The receiver can choose **Take back control**. [Regain control](troubleshooting.md#regain-control-of-this-computer)
 
@@ -45,13 +61,13 @@ On macOS and Windows you can use a single visible cursor. Any participating mous
 
 1. Pair each participating computer with every other one and allow control in both directions.
 2. Turn on **Settings → General → Share one pointer across devices** on each computer.
-3. Move a mouse to choose the starting computer. Use **Bring pointer here** to bring the cursor back.
+3. Move a mouse to choose the starting computer. Follow the edge shown for the screen that currently holds the pointer. You can also choose **Bring pointer here** to bring the cursor back.
 
 [Shared pointer limits](matriks-kemampuan.md#shared-pointer-mode)
 
 ## Clipboard and files
 
-For text sharing from A to B, let B read A’s clipboard and let A write to B’s clipboard in **Workspace → Devices**. To share both ways, grant the reverse permissions too. A controller is optional. Check the scope or pause sharing in **Sharing**. [Clipboard permissions](troubleshooting.md#clipboard-sharing)
+Selecting **Clipboard** on A and approving it on B lets you copy text on A and paste it on B. For the reverse direction, open **Workspace → Devices** on both computers. Let A read B’s clipboard and let B write to A’s clipboard. A controller is optional. Check the scope or pause sharing in **Sharing**. [Clipboard permissions](troubleshooting.md#clipboard-sharing)
 
 For manual file offers, choose the recipient explicitly before sending. Check progress and resolve conflicts in **Sharing**. [Recover a file transfer](troubleshooting.md#recover-a-file-transfer)
 

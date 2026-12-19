@@ -170,11 +170,23 @@
   .layout-card.collision::after { border: 3px dotted CanvasText; }
   .layout-route, .layout-crossing-key::before { forced-color-adjust: none; background: Highlight; box-shadow: inset 0 0 0 1px Canvas; }
 }
-.layout-move, .layout-arrows {
+.layout-position, .layout-sides, .layout-move, .layout-arrows {
   display: flex;
   align-items: center;
   gap: 6px;
 }
+.layout-position {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: var(--caption);
+  font-weight: 600;
+}
+.layout-position > span { flex: 1 1 16em; }
+.layout-sides { flex-wrap: wrap; }
+.layout-sides button { padding-inline: 10px; }
+.layout-sides [aria-pressed="true"] { text-decoration: underline; text-underline-offset: .16em; }
 .layout-move {
   flex-wrap: wrap;
   color: var(--muted);
@@ -205,6 +217,8 @@
   .layout-map { flex-basis: clamp(124px, 24vh, 212px); }
   .layout-crossing-key { display: none; }
   .layout-move { padding: 2px 0 7px; }
+  .layout-position { padding-top: 7px; }
+  .layout-sides button { padding-inline: 7px; }
   .layout-legend strong { font-size: var(--caption); }
   .layout-toolbar button { padding-inline: 9px; }
 }

@@ -771,6 +771,7 @@ mod app {
                             accept,
                             perms: if accept { perms } else { Perms::default() },
                             make_controller: false,
+                            request: None,
                         })
                         .map_err(|e| format!("ConfirmPairing gagal: {}", e.code))?;
                 }

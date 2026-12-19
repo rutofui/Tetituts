@@ -125,7 +125,7 @@ test("state.start ulang: snapshot start() lama dibuang", async () => {
 
 test("harness membaca semua berkas fixtures/ipc", () => {
   const files = fs.readdirSync(FIXTURES_DIR).filter((f) => f.endsWith(".json"));
-  assert.equal(files.length, 17);
+  assert.equal(files.length, 18);
   const raw = readRawFixtures();
   assert.ok(raw.state);
   assert.equal(Object.keys(raw.events).length, files.length - 1);
@@ -342,9 +342,25 @@ test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan 
   } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
 });
 
+test("the shared pointer shortcut focuses its setting without changing the switch", async t => {
+  const { env, shell, doc, visible } = await boot();
+  t.after(() => { shell.stop(); env.state.reset(); });
+  const toggle = doc.querySelector('[data-panel="settings"]').querySelector('[data-field="shared_pointer"]');
+  const before = toggle.checked;
+  toggle.focus = () => { doc.activeElement = toggle; };
+  shell.ctx.show("settings", { sharedPointer: true });
+  assert.ok(visible("settings"));
+  assert.ok(doc.activeElement === toggle);
+  assert.equal(toggle.checked, before);
+});
+
 test("pairing_result dan event pairing lain tidak memindahkan tab", async () => {
   const { env, shell, doc, visible } = await boot();
   doc.querySelector('[data-nav="settings"]').click();
+  env.ipc.emit("tetituts://pairing", env.raw.events.event_pairing_review);
+  assert.ok(visible("settings") && !visible("devices"));
+  assert.equal(doc.querySelector('[role="dialog"]'), null);
+  assert.ok(!env.ipc.calls().some(c => c.cmd === "pairing_confirm"));
   env.ipc.emit("tetituts://pairing", { type: "pairing_result", attempt: 1, ok: false, peer: null, why: "failed" });
   assert.ok(visible("settings") && !visible("devices"));
   shell.stop();
@@ -677,6 +693,12 @@ test("menu Izin sistem disembunyikan di luar macOS bila tidak ada izin yang perl
     shell.ctx.os = "macos";
     env.ipc.emit(env.ipc.EVENTS.state, { ...env.raw.state, os_permissions: perms("not_applicable") });
     assert.equal(nav.hidden, false, "macOS selalu menampilkan Izin sistem");
+    const mac = { ...env.raw.state, me: { ...env.raw.state.me, controller: false },
+      os_permissions: { ...perms("granted"), listen_events: "denied" } };
+    env.ipc.emit(env.ipc.EVENTS.state, mac);
+    assert.ok(!nav.hasAttribute("data-attention"));
+    env.ipc.emit(env.ipc.EVENTS.state, { ...mac, settings: { ...mac.settings, shared_pointer: true } });
+    assert.ok(nav.hasAttribute("data-attention"));
   } finally { shell.stop(); env.state.reset(); }
 });
 

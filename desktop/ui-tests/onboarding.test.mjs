@@ -327,6 +327,29 @@ test("macOS: izin input yang hilang tampil di atas kartu jaringan dan memegang t
   m.panel.unmount();
 });
 
+test("Mac input guide follows the pairing role and restores the configured role on a normal visit", async () => {
+  const raw = readRawFixtures();
+  const s = raw.state;
+  Object.assign(s.os_permissions, { accessibility: "granted", listen_events: "denied", post_events: "denied" });
+  s.me.controller = false;
+  const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
+  const guide = action => m.root.querySelector(`[data-action="guide-${action}"]`);
+  m.panel.update(s);
+  assert.ok(guide("accessibility") && !guide("listen"));
+  assert.equal(stateText(m, "listen_events"), "Optional");
+  assert.doesNotMatch(m.root.querySelector('[data-role="macos-help"]').textContent, /Input Monitoring/);
+  m.panel.setInputRoles({ source: true, target: true });
+  assert.ok(guide("accessibility") && guide("listen"));
+  m.panel.setInputRoles({ source: true, target: false });
+  assert.ok(!guide("accessibility") && guide("listen"));
+  m.panel.setInputRoles();
+  assert.ok(guide("accessibility") && !guide("listen"));
+  m.panel.update({ ...s, settings: { ...s.settings, shared_pointer: true } });
+  assert.ok(guide("accessibility") && guide("listen"));
+  assert.equal(m.ipc.calls().filter(c => c.cmd === "os_permissions_request").length, 0);
+  m.panel.unmount();
+});
+
 test("Mac without BLE never prompts for Bluetooth, including after rechecking permissions", async () => {
   const raw = readRawFixtures();
   const m = await mountPanel("onboarding", { raw, ctx: { os: "macos" } });
