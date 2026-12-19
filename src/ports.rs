@@ -301,7 +301,29 @@ pub enum ChordAction {
     StopBroadcast,
 }
 
-pub type TapObserver = std::sync::Arc<dyn Fn(bool) + Send + Sync>;
+/// Counts from a single physical probe. No key codes or button numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldSummary {
+    pub non_modifiers: u32,
+    pub stale: u32,
+    pub modifiers: u32,
+    pub button: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TapEvent {
+    Disabled,
+    Enabled,
+    StaleAdded(u32),
+    StaleReleased(u32),
+    SuppressBlocked {
+        local: usize,
+        remote: usize,
+        summary: HeldSummary,
+    },
+}
+
+pub type TapObserver = Arc<dyn Fn(TapEvent) + Send + Sync>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForceReason {
@@ -416,6 +438,11 @@ pub trait CaptureControl: Send {
     /// terlihat). Pengecualian Wayland: OS tak punya keadaan fisik global, jadi
     /// dipakai keadaan terlacak dari event sejak aktivasi; saat tak aktif `Ok(false)`.
     fn any_held(&self) -> io::Result<bool>;
+
+    /// Return the decision and optional counts from exactly the same sample.
+    fn held_sample(&self) -> io::Result<(bool, Option<HeldSummary>)> {
+        self.any_held().map(|held| (held, None))
+    }
     /// Atur chord darurat. Chord yang berlaku di-reset ke
     /// `Chord::default()` pada tiap `start` dan bertahan sampai `set_chord`
     /// berikutnya, jadi mode tahan tidak pernah tanpa chord. Engine

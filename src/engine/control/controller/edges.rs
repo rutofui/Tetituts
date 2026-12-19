@@ -212,7 +212,7 @@ impl Ctl {
             Some(EdgeStatus::Requested(_)) => EdgeOutcome::Requested,
             _ => EdgeOutcome::Blocked,
         };
-        let (armed, tracked_held, physical_held) = self.router.edge_context();
+        let (armed, tracked_held, physical_held, held_summary) = self.router.edge_context();
         let offset_ms = millis(now.saturating_duration_since(*self.edges.epoch.get_or_insert(now)));
         let origin = if injected {
             EdgeOrigin::Injected
@@ -230,7 +230,17 @@ impl Ctl {
             return;
         }
         let blocked = push.as_ref().and_then(|(_, status)| block_reason(*status));
-        self.edges.log.record(Event::Edge { outcome, blocked });
+        self.edges
+            .log
+            .record(if blocked == Some(EdgeFailure::Held) {
+                Event::HeldBlocked {
+                    tracked: tracked_held,
+                    physical: physical_held,
+                    summary: held_summary,
+                }
+            } else {
+                Event::Edge { outcome, blocked }
+            });
         self.edges.record(EdgeAttempt {
             offset_ms,
             origin,
@@ -256,6 +266,7 @@ impl Ctl {
             outward: true,
             tracked_held,
             physical_held,
+            held_summary,
             generation: peer.map(|p| p.gen),
             outcome,
             elapsed_ms: 0,

@@ -53,7 +53,8 @@ use crate::layout::{normalize, Availability, DirectedEdge, Geometry, MonitorId, 
 use crate::layout_doc::hexid;
 use crate::lease::{Control, Input, Session};
 use crate::ports::{
-    Barrier, CaptureControl, CaptureMode, Captured, ChordAction, ForceReason, SourceCaps,
+    Barrier, CaptureControl, CaptureMode, Captured, ChordAction, ForceReason, HeldSummary,
+    SourceCaps,
 };
 use crate::proto::{
     DenyReason, DeviceId, EndReason, FocusTarget, FocusView, LeasePurpose, MonitorInfo,
@@ -259,11 +260,19 @@ impl RouterOut {
 pub trait HeldProbe {
     /// `Err` dianggap tertahan (perpindahan ditunda).
     fn any_held(&self) -> io::Result<bool>;
+
+    fn held_sample(&self) -> io::Result<(bool, Option<HeldSummary>)> {
+        self.any_held().map(|held| (held, None))
+    }
 }
 
 impl<T: CaptureControl + ?Sized> HeldProbe for T {
     fn any_held(&self) -> io::Result<bool> {
         CaptureControl::any_held(self)
+    }
+
+    fn held_sample(&self) -> io::Result<(bool, Option<HeldSummary>)> {
+        CaptureControl::held_sample(self)
     }
 }
 
@@ -272,6 +281,10 @@ impl<T: CaptureControl + ?Sized> HeldProbe for T {
 impl HeldProbe for Box<dyn CaptureControl> {
     fn any_held(&self) -> io::Result<bool> {
         CaptureControl::any_held(&**self)
+    }
+
+    fn held_sample(&self) -> io::Result<(bool, Option<HeldSummary>)> {
+        CaptureControl::held_sample(&**self)
     }
 }
 
@@ -513,7 +526,7 @@ pub struct Router {
     pub(crate) edge_push: Option<(DirectedEdge, EdgeStatus)>,
     pub(crate) outside_push: bool,
     /// Pre-reconciliation count and result of the single physical probe.
-    edge_probe: Option<(usize, PhysicalHeld)>,
+    edge_probe: Option<(usize, PhysicalHeld, Option<HeldSummary>)>,
     barrier_rev: u32,
     barriers_cur: Vec<Barrier>,
     barrier_edges: Vec<usize>,
@@ -868,12 +881,12 @@ impl Router {
     // No Up is generated and the remote control ledger is untouched.
     fn edge_blocked(&mut self, held: &dyn HeldProbe) -> bool {
         debug_assert!(self.is_local());
-        let physical = match held.any_held() {
-            Ok(false) => PhysicalHeld::Clear,
-            Ok(true) => PhysicalHeld::Held,
-            Err(_) => PhysicalHeld::Error,
+        let (physical, summary) = match held.held_sample() {
+            Ok((false, counts)) => (PhysicalHeld::Clear, counts),
+            Ok((true, counts)) => (PhysicalHeld::Held, counts),
+            Err(_) => (PhysicalHeld::Error, None),
         };
-        self.edge_probe = Some((self.visible_held.len(), physical));
+        self.edge_probe = Some((self.visible_held.len(), physical, summary));
         if physical == PhysicalHeld::Clear {
             self.visible_held.clear();
             return false;
@@ -1177,11 +1190,11 @@ impl Router {
     }
 
     #[cfg(feature = "net")]
-    pub(crate) fn edge_context(&self) -> (bool, usize, PhysicalHeld) {
-        let (count, probe) = self
-            .edge_probe
-            .unwrap_or((self.visible_held.len(), PhysicalHeld::NotSampled));
-        (self.armed, count, probe)
+    pub(crate) fn edge_context(&self) -> (bool, usize, PhysicalHeld, Option<HeldSummary>) {
+        let (count, probe, summary) =
+            self.edge_probe
+                .unwrap_or((self.visible_held.len(), PhysicalHeld::NotSampled, None));
+        (self.armed, count, probe, summary)
     }
 
     #[cfg(feature = "net")]

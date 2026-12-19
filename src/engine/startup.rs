@@ -111,13 +111,7 @@ pub(super) fn build(
     let (watchdog, latency) = (None, None);
 
     let log = cfg.diagnostics.clone();
-    source.set_tap_observer(Arc::new(move |enabled| {
-        log.record(if enabled {
-            Diagnostic::TapEnabled
-        } else {
-            Diagnostic::TapDisabled
-        })
-    }));
+    source.set_tap_observer(Arc::new(move |event| log.record(Diagnostic::Tap(event))));
     let ctl = Control::spawn(ControlInit {
         self_id: id,
         sink,

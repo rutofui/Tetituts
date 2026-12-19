@@ -11,6 +11,7 @@ use tetituts::engine::{
     api::EngineEvent,
     diagnostics::{Diagnostics, Event, NoticeCode},
 };
+use tetituts::ports::TapEvent;
 use tetituts::proto::DeviceId;
 
 #[cfg(test)]
@@ -194,8 +195,22 @@ impl Peers {
             Event::Capture(state) => format!("capture {state:?}"),
             Event::Mode(mode) => format!("mode {mode:?}"),
             Event::ForceLocal(why) => format!("force_local {why:?}"),
-            Event::TapDisabled => "tap_disabled".into(),
-            Event::TapEnabled => "tap_enabled".into(),
+            Event::HeldBlocked {
+                tracked,
+                physical,
+                summary,
+            } => format!(
+                "edge Blocked Held tracked={tracked} physical={physical:?} summary={summary:?}"
+            ),
+            Event::Tap(TapEvent::Disabled) => "tap_disabled".into(),
+            Event::Tap(TapEvent::Enabled) => "tap_enabled".into(),
+            Event::Tap(TapEvent::StaleAdded(count)) => format!("stale_added count={count}"),
+            Event::Tap(TapEvent::StaleReleased(count)) => format!("stale_released count={count}"),
+            Event::Tap(TapEvent::SuppressBlocked {
+                local,
+                remote,
+                summary,
+            }) => format!("suppress_blocked local={local} remote={remote} {summary:?}"),
             Event::Shortcut => "shortcut".into(),
             Event::BringHere => "bring_here".into(),
             Event::TakeOver => "take_over".into(),

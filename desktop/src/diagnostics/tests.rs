@@ -76,7 +76,7 @@ fn opt_out_and_full_channel_never_wait_for_the_writer() {
     settings.diagnostics = true;
     sender.configure(&settings);
     for _ in 0..520 {
-        sender.record(Event::TapEnabled);
+        sender.record(Event::Tap(TapEvent::Enabled));
     }
     assert_eq!(dropped.load(Ordering::Relaxed), 10);
     let tmp = tempfile::tempdir().unwrap();
@@ -133,6 +133,7 @@ fn report_excludes_private_payloads() {
         outward: true,
         tracked_held: 0,
         physical_held: PhysicalHeld::Clear,
+        held_summary: None,
         generation: None,
         outcome: EdgeOutcome::Failed {
             reason: EdgeFailure::Timeout,
@@ -165,6 +166,63 @@ fn report_excludes_private_payloads() {
         "bring_here",
     ] {
         assert!(text.contains(field), "{field}");
+    }
+}
+
+#[test]
+fn held_log_and_report_include_only_counts_and_probe_classes() {
+    use tetituts::engine::api::*;
+    use tetituts::ports::HeldSummary;
+    let summary = HeldSummary {
+        non_modifiers: 2,
+        stale: 1,
+        modifiers: 1,
+        button: false,
+    };
+    let state = crate::testkit::fixture_state();
+    let tmp = tempfile::tempdir().unwrap();
+    let history = Mutex::default();
+    let events = [
+        Event::HeldBlocked {
+            tracked: 1,
+            physical: PhysicalHeld::Held,
+            summary: Some(summary),
+        },
+        Event::Tap(TapEvent::SuppressBlocked {
+            local: 1,
+            remote: 0,
+            summary,
+        }),
+        Event::Tap(TapEvent::StaleAdded(1)),
+        Event::Tap(TapEvent::StaleReleased(1)),
+        Event::HeldBlocked {
+            tracked: 0,
+            physical: PhysicalHeld::Error,
+            summary: None,
+        },
+    ];
+    write_events(
+        tmp.path(),
+        events.map(|e| (UNIX_EPOCH, e)),
+        &Default::default(),
+        &history,
+    );
+    let body = fs::read_to_string(tmp.path().join(CURRENT)).unwrap();
+    let report = report::render(&state, None, &[], &history.lock().unwrap());
+    for text in [&body, &report] {
+        for field in [
+            "edge Blocked Held tracked=1 physical=Held",
+            "tracked=0 physical=Error summary=None",
+            "suppress_blocked local=1 remote=0",
+            "non_modifiers: 2, stale: 1, modifiers: 1, button: false",
+            "stale_added count=1",
+            "stale_released count=1",
+        ] {
+            assert!(text.contains(field), "{field}");
+        }
+        for word in PRIVATE.split_whitespace() {
+            assert!(!text.contains(word), "{word}");
+        }
     }
 }
 

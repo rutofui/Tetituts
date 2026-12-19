@@ -48,7 +48,7 @@
 //! `start`. Keputusan murni (mesin mode, dekoder) diuji tanpa OS di `input_tests`.
 
 use crate::cursor::{self, CursorGuard};
-use crate::held::{HeldFilter, HeldSnapshot};
+use crate::held::{Decision, HeldFilter, HeldSnapshot, SuppressLog};
 use crate::inject::PX_PER_NOTCH as PX;
 use crate::keymap::{self, TAG};
 use std::collections::BTreeSet;
@@ -62,7 +62,8 @@ use std::time::{Duration, Instant};
 use tetituts::lease::{Control as Ctl, Input};
 use tetituts::ports::{
     Barrier, CaptureControl, CaptureMode, CaptureQueue as Pump, CaptureSettings, Captured, Chord,
-    ChordAction, ChordMods, ForceReason, InputSource, SourceCaps, StopReason,
+    ChordAction, ChordMods, ForceReason, HeldSummary, InputSource, SourceCaps, StopReason,
+    TapEvent, TapObserver,
 };
 
 type Ref = *mut c_void;
@@ -658,7 +659,6 @@ impl Decoder {
 
 // ------------------------------------------------------------ tap
 
-use tetituts::ports::TapObserver;
 struct Shared {
     log: TapObserver,
     state: Mutex<CaptureSettings>,
@@ -829,11 +829,13 @@ impl Owners {
 
 /// Held input that must keep the pointer on this Mac. A key the OS still lists
 /// as down without any recent key activity is a stale entry and does not count.
-fn physical_held() -> bool {
+fn physical_held(log: &TapObserver) -> Decision {
     static FILTER: Mutex<HeldFilter> = Mutex::new(HeldFilter::new());
     // Read the OS tables before taking the lock.
     let now = held_snapshot();
-    lock(&FILTER).blocks(&now)
+    let decision = lock(&FILTER).probe(&now);
+    decision.report_changes(|event| log(event));
+    decision
 }
 
 fn held_snapshot() -> HeldSnapshot {
@@ -929,13 +931,13 @@ extern "C" fn callback(_: Ref, kind: u32, event: Ref, user: *mut c_void) -> Ref 
     if kind >= 0xffff_fffe {
         // Tap dimatikan sistem (timeout/input pengguna). Dalam Suppress: jangan nyalakan
         // lagi, minta turun ke Observe. Dalam Observe: nyalakan lagi.
-        (cb.shared.log)(false);
+        (cb.shared.log)(TapEvent::Disabled);
         match tap_disabled_action(cb.suppress) {
             TapAction::Reenable => {
                 cb.owners.local.retain(Physical::held);
                 cb.owners.remote.retain(Physical::held);
                 unsafe { CGEventTapEnable(cb.tap, true) };
-                (cb.shared.log)(true);
+                (cb.shared.log)(TapEvent::Enabled);
             }
             TapAction::Demote => {
                 *lock(&cb.shared.suppress_since) = None;
@@ -1093,6 +1095,7 @@ enum Outcome {
 /// Seluruh keadaan utas capture. `Drop` memulihkan input lokal (kursor, lalu tap) sebelum
 /// membebaskan `Cb`, apa pun jalur keluarnya.
 struct Engine {
+    suppress_log: SuppressLog,
     shared: Arc<Shared>,
     cb: *mut Cb,
     tap: Option<Tap>,
@@ -1237,7 +1240,19 @@ impl Engine {
         // penahan lewat warp di bawah yang menjadi bukti.
         let cursor = CursorGuard::for_capture();
         hold_anchor(anchor)?;
-        self.cb().owners.allow_suppress(physical_held())?;
+        let decision = physical_held(&self.shared.log);
+        if let Err(error) = self.cb().owners.allow_suppress(decision.blocked) {
+            if self.suppress_log.due(Instant::now()) {
+                let owners = &self.cb().owners;
+                let event = TapEvent::SuppressBlocked {
+                    local: owners.local.len(),
+                    remote: owners.remote.len(),
+                    summary: decision.summary,
+                };
+                (self.shared.log)(event);
+            }
+            return Err(error);
+        }
         eprintln!(
             "macOS capture: tap={}, anchor held, anchor={anchor:?}",
             tap.location
@@ -1300,9 +1315,9 @@ impl Engine {
             // dinyalakan ulang kapan saja.
             if let Some(tap) = &self.tap {
                 if !tap.enabled() {
-                    (self.shared.log)(false);
+                    (self.shared.log)(TapEvent::Disabled);
                     unsafe { CGEventTapEnable(tap.port, true) };
-                    (self.shared.log)(true);
+                    (self.shared.log)(TapEvent::Enabled);
                 }
             }
         }
@@ -1469,6 +1484,7 @@ fn run(
         pending: None,
     }));
     let mut engine = Engine {
+        suppress_log: SuppressLog::default(),
         shared,
         cb,
         tap: None,
@@ -1707,7 +1723,12 @@ impl CaptureControl for Control {
     }
 
     fn any_held(&self) -> io::Result<bool> {
-        Ok(physical_held())
+        Ok(physical_held(&self.shared.log).blocked)
+    }
+
+    fn held_sample(&self) -> io::Result<(bool, Option<HeldSummary>)> {
+        let decision = physical_held(&self.shared.log);
+        Ok((decision.blocked, Some(decision.summary)))
     }
 
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {
@@ -2429,6 +2450,7 @@ mod input_tests {
             pending: None,
         }));
         Engine {
+            suppress_log: SuppressLog::default(),
             shared: Arc::clone(shared),
             cb,
             tap: None,

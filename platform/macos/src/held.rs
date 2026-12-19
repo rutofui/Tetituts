@@ -17,6 +17,42 @@
 
 use crate::event_flags::FLAG_FN;
 use crate::keymap::{FLAG_ALT, FLAG_CTRL, FLAG_META, FLAG_SHIFT};
+use std::time::{Duration, Instant};
+use tetituts::ports::{HeldSummary, TapEvent};
+
+pub(crate) struct Decision {
+    pub blocked: bool,
+    pub summary: HeldSummary,
+    added: u32,
+    released: u32,
+}
+
+impl Decision {
+    pub fn report_changes(&self, mut log: impl FnMut(TapEvent)) {
+        if self.added != 0 {
+            log(TapEvent::StaleAdded(self.added));
+        }
+        if self.released != 0 {
+            log(TapEvent::StaleReleased(self.released));
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct SuppressLog(Option<Instant>);
+
+impl SuppressLog {
+    pub fn due(&mut self, now: Instant) -> bool {
+        if self
+            .0
+            .is_some_and(|last| now.saturating_duration_since(last) < Duration::from_secs(1))
+        {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
+}
 
 /// A key that is really down was pressed or repeated within this window. The
 /// slowest system repeat setting fires every 1.8 s.
@@ -50,14 +86,32 @@ impl HeldFilter {
         Self { stale: 0 }
     }
 
-    pub(crate) fn blocks(&mut self, now: &HeldSnapshot) -> bool {
+    #[cfg(test)]
+    fn blocks(&mut self, now: &HeldSnapshot) -> bool {
+        self.probe(now).blocked
+    }
+
+    pub(crate) fn probe(&mut self, now: &HeldSnapshot) -> Decision {
+        let before = self.stale;
+        let mut summary = HeldSummary {
+            button: now.button,
+            ..HeldSummary::default()
+        };
         // A key seen up again is an ordinary key from then on.
         self.stale &= now.keys;
         let mut blocked = now.button;
         for code in (0..128).filter(|&code| code != CAPS_LOCK && now.keys & (1 << code) != 0) {
-            match modifier_flag(code) {
+            let flag = modifier_flag(code);
+            if flag.is_none() {
+                summary.non_modifiers += 1;
+            }
+            match flag {
                 // A modifier that is really down also shows in the flags.
-                Some(flag) => blocked |= now.flags & flag != 0,
+                Some(flag) => {
+                    let active = now.flags & flag != 0;
+                    summary.modifiers += u32::from(active);
+                    blocked |= active;
+                }
                 None if self.stale & (1 << code) != 0 => {}
                 // Without recent key activity the entry is stale, not a held key.
                 None if now.since_key_down >= KEY_ACTIVITY => self.stale |= 1 << code,
@@ -65,7 +119,13 @@ impl HeldFilter {
                 None => blocked = true,
             }
         }
-        blocked
+        summary.stale = self.stale.count_ones();
+        Decision {
+            blocked,
+            summary,
+            added: (self.stale & !before).count_ones(),
+            released: (before & !self.stale).count_ones(),
+        }
     }
 }
 
@@ -108,6 +168,65 @@ mod tests {
 
     fn blocks(now: HeldSnapshot) -> bool {
         HeldFilter::new().blocks(&now)
+    }
+
+    #[test]
+    fn probe_exposes_counts_only_and_reports_each_transition_once() {
+        let mut filter = HeldFilter::new();
+        let snapshot = HeldSnapshot {
+            button: true,
+            flags: FLAG_SHIFT,
+            ..keys(&[87, 104, LEFT_SHIFT, RIGHT_COMMAND, CAPS_LOCK])
+        };
+        let first = filter.probe(&snapshot);
+        let mut events = Vec::new();
+        first.report_changes(|event| events.push(event));
+        filter
+            .probe(&snapshot)
+            .report_changes(|event| events.push(event));
+        let next = filter.probe(&typed(&[87, 89], 0.1));
+        next.report_changes(|event| events.push(event));
+        let last = filter.probe(&keys(&[]));
+        last.report_changes(|event| events.push(event));
+        let output = format!("{:?} {:?} {events:?}", first.summary, next.summary);
+        for code in [87, 104, 89, LEFT_SHIFT, RIGHT_COMMAND, CAPS_LOCK] {
+            assert!(!output.contains(&code.to_string()), "key code leaked");
+        }
+        assert!(first.blocked && next.blocked && !last.blocked);
+        assert_eq!(
+            first.summary,
+            HeldSummary {
+                non_modifiers: 2,
+                stale: 2,
+                modifiers: 1,
+                button: true
+            }
+        );
+        assert_eq!(
+            next.summary,
+            HeldSummary {
+                non_modifiers: 2,
+                stale: 1,
+                ..HeldSummary::default()
+            }
+        );
+        assert_eq!(
+            events,
+            [
+                TapEvent::StaleAdded(2),
+                TapEvent::StaleReleased(1),
+                TapEvent::StaleReleased(1)
+            ]
+        );
+    }
+
+    #[test]
+    fn suppression_refusals_are_rate_limited() {
+        let mut log = SuppressLog::default();
+        let now = Instant::now();
+        assert!(log.due(now));
+        assert!(!log.due(now + Duration::from_millis(999)));
+        assert!(log.due(now + Duration::from_secs(1)));
     }
 
     #[test]

@@ -58,6 +58,7 @@ struct State {
     parks: Vec<(i32, i32)>,
     hide_cursor: Vec<bool>,
     any_held: bool,
+    held_summary: Option<crate::ports::HeldSummary>,
     chords: Vec<Chord>,
     watchdogs: Vec<Option<Duration>>,
 }
@@ -156,6 +157,7 @@ impl ScriptedSource {
                 parks: Vec::new(),
                 hide_cursor: Vec::new(),
                 any_held: false,
+                held_summary: None,
                 chords: Vec::new(),
                 watchdogs: Vec::new(),
             })),
@@ -321,6 +323,11 @@ impl CaptureControl for Control {
         Ok(lock(&self.shared).any_held)
     }
 
+    fn held_sample(&self) -> io::Result<(bool, Option<crate::ports::HeldSummary>)> {
+        let state = lock(&self.shared);
+        Ok((state.any_held, state.held_summary))
+    }
+
     fn set_chord(&self, chord: &Chord) -> io::Result<()> {
         if !chord.is_valid() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid chord"));
@@ -411,6 +418,10 @@ impl SourceHandle {
 
     pub fn armed_count(&self) -> usize {
         lock(&self.shared).armed.len()
+    }
+
+    pub fn set_held_summary(&self, summary: Option<crate::ports::HeldSummary>) {
+        lock(&self.shared).held_summary = summary;
     }
 
     pub fn set_any_held(&self, held: bool) {
