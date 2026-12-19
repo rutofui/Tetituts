@@ -181,6 +181,9 @@ fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> 
     let app = app.clone();
     let open = app.clone();
     if let Err(e) = app.notification().on_action(move |action| {
+        let pointer = action
+            .notification()
+            .is_some_and(|n| n.extra().contains_key("pointer"));
         let offer = action
             .notification()
             .and_then(|n| n.extra().get("offer"))
@@ -189,7 +192,9 @@ fn incoming_file_notifications<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> 
         let handle = open.clone();
         let _ = open.run_on_main_thread(move || {
             crate::tray::show_main(&handle, crate::tray::Raise::User);
-            let _ = handle.emit_to(crate::tray::MAIN_LABEL, "tetituts://open-transfers", offer);
+            if !pointer {
+                let _ = handle.emit_to(crate::tray::MAIN_LABEL, "tetituts://open-transfers", offer);
+            }
         });
     }) {
         eprintln!("Tetituts: notification actions are unavailable: {e}");
@@ -632,9 +637,55 @@ pub fn start<R: tauri::Runtime>(
     };
     app.manage(crate::tray::AppSyncState::default());
     let notice_app = app.clone();
+    let mut last_pointer_alert = None;
     bridge
         .on_pairing_prompt(crate::tray::main_prompt_hook(app))
         .on_notice(Box::new(move |kind, message| {
+            if matches!(
+                kind,
+                "edge_failed" | "fokus_tidak_tersedia" | "lease_berakhir"
+            ) {
+                use tauri_plugin_notification::NotificationExt;
+                let visible = notice_app
+                    .get_webview_window(crate::tray::MAIN_LABEL)
+                    .is_some_and(|w| {
+                        w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false)
+                    });
+                // Each edge_failed has already passed its per-segment cooldown
+                // (including success resets). Only legacy notices share a timer.
+                let mut edge_alert = None;
+                if pointer_alert(
+                    kind,
+                    visible,
+                    if kind == "edge_failed" {
+                        &mut edge_alert
+                    } else {
+                        &mut last_pointer_alert
+                    },
+                    std::time::Instant::now(),
+                ) {
+                    // Only edge_failed consists entirely of fixed, privacy-safe text.
+                    // Other notice payloads must never be echoed to the lock screen.
+                    let body = match kind {
+                        "edge_failed" => message,
+                        "lease_berakhir" => {
+                            "Device control ended. Open Tetituts to check the connection."
+                        }
+                        _ => "Could not switch devices. Open Tetituts and check the destination.",
+                    };
+                    if notice_app
+                        .notification()
+                        .builder()
+                        .title("Tetituts")
+                        .extra("pointer", true)
+                        .body(body)
+                        .show()
+                        .is_err()
+                    {
+                        eprintln!("Tetituts: pointer notification unavailable");
+                    }
+                }
+            }
             if kind == "identify" {
                 let h = notice_app.clone();
                 let msg = message.to_string();
@@ -658,9 +709,51 @@ pub fn start<R: tauri::Runtime>(
     Ok(())
 }
 
+fn pointer_alert(
+    code: &str,
+    visible: bool,
+    last: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if visible
+        || !matches!(
+            code,
+            "edge_failed" | "fokus_tidak_tersedia" | "lease_berakhir"
+        )
+        || last.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(4))
+    {
+        return false;
+    }
+    *last = Some(now);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pointer_alerts_only_when_hidden_and_rate_limited() {
+        let now = std::time::Instant::now();
+        for code in ["edge_failed", "fokus_tidak_tersedia", "lease_berakhir"] {
+            let mut last = None;
+            assert!(!pointer_alert(code, true, &mut last, now));
+            assert!(!pointer_alert("identify", false, &mut last, now));
+            assert!(pointer_alert(code, false, &mut last, now));
+            assert!(!pointer_alert(
+                code,
+                false,
+                &mut last,
+                now + Duration::from_secs(2)
+            ));
+            assert!(pointer_alert(
+                code,
+                false,
+                &mut last,
+                now + Duration::from_secs(4)
+            ));
+        }
+    }
 
     fn dirs() -> ProfileDirs {
         ProfileDirs {

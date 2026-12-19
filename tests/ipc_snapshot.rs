@@ -957,6 +957,7 @@ fn k5_tagged_enums_have_type_field() {
     // Semua varian Reply.
     for r in [
         Reply::Done,
+        Reply::EdgeAttempts { attempts: vec![] },
         Reply::Attempt { attempt: 1 },
         Reply::Offer { offer: OFFER_B },
         Reply::Count { count: 2 },

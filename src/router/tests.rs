@@ -957,6 +957,42 @@ fn follow_lease_loss_returns_local_with_release_only() {
 }
 
 #[test]
+fn pending_focus_reports_offline_when_its_destination_disconnects() {
+    let offline = |out: &[RouterOut]| {
+        out.iter().any(|o| {
+            matches!(
+                o,
+                RouterOut::Unavailable {
+                    action: UnavailableAction::Focus(FocusTarget::Peer(B)),
+                    reason: UnavailableReason::PeerOffline,
+                }
+            )
+        })
+    };
+    // `held` keeps the switch waiting for key-up; otherwise the lease request is out.
+    for held in [false, true] {
+        let mut rig = Rig::observe();
+        rig.held.set_held(held);
+        let sent = requests(&rig.send(RouterIn::Focus(FocusTarget::Peer(B))));
+        assert_eq!(sent.len(), usize::from(!held), "held={held}");
+        assert!(!rig.r.is_local(), "held={held}");
+        let out = rig.send(RouterIn::PeerOffline { peer: B });
+        assert!(offline(&out), "held={held}: {out:?}");
+        assert!(rig.r.is_local(), "held={held}");
+    }
+    // The controller retries `Follow` on its own, so that request stays quiet.
+    let mut rig = shared_rig();
+    assert_eq!(requests(&rig.send(RouterIn::Follow { peer: B })).len(), 1);
+    let out = rig.send(RouterIn::PeerOffline { peer: B });
+    assert!(
+        !out.iter()
+            .any(|o| matches!(o, RouterOut::Unavailable { .. })),
+        "{out:?}"
+    );
+    assert!(rig.r.is_local());
+}
+
+#[test]
 fn layout_change_does_not_disturb_a_follow_remote() {
     let mut rig = shared_rig();
     follow(&mut rig, B);
@@ -1194,4 +1230,34 @@ fn shared_only_blocks_non_shared_peers_and_allows_shared_ones() {
     rig.send(RouterIn::SharedOnly(false));
     rig.pointer(100 + 500, 50 + 300);
     assert_eq!(requests(&rig.push_right(500))[0].0, B);
+}
+
+#[test]
+fn lost_up_reconciliation_requires_a_clean_local_probe() {
+    let mut rig = Rig::observe();
+    let key = Control::Key(4);
+    rig.input(Input::Down(key));
+    rig.held.set_error(true);
+    assert!(requests(&rig.push_right(200)).is_empty());
+    assert!(rig.r.visible_held.contains(&key));
+    rig.held.set_error(false);
+    rig.held.set_held(true);
+    assert!(requests(&rig.push_right(200)).is_empty());
+    assert!(rig.r.visible_held.contains(&key));
+
+    rig.send(RouterIn::Focus(FocusTarget::Peer(B)));
+    let out = rig.r.tick(rig.now + GRANT, &rig.held);
+    assert!(out.iter().any(|o| matches!(
+        o,
+        RouterOut::Unavailable {
+            reason: UnavailableReason::Held,
+            ..
+        }
+    )));
+    rig.held.set_held(false);
+    rig.now += GRANT;
+    let out = rig.push_right(200);
+    assert_eq!(requests(&out).len(), 1);
+    assert!(sends(&out).is_empty());
+    assert!(rig.r.visible_held.is_empty());
 }

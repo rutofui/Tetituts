@@ -64,6 +64,44 @@ fn changing_controller_role_retires_the_old_session_before_focus_is_available() 
     assert!(poll_until(WAIT, || got(&target.sink) == [key(7), key_up(7)]));
 }
 
+#[test]
+fn focus_that_loses_its_session_before_the_grant_reports_the_device_offline() {
+    let target = TestPeer::new("target");
+    let driver = TestPeer::start(PeerOpts::new("driver"));
+    let relay = TcpRelay::in_front_of(&target);
+    pair_with(
+        &target,
+        &driver,
+        PairOpts {
+            host_perms: control(),
+            via: Some(relay.endpoint()),
+            make_controller: true,
+            ..PairOpts::default()
+        },
+    );
+    wait_session(&driver, &target);
+    apply_layout(&driver, &[target.id]);
+
+    // The lease request stays inside the relay, then the session drops.
+    relay.freeze(Dir::ToTarget);
+    driver.call_ok(Cmd::Focus(FocusTarget::Peer(target.id)));
+    relay.cut();
+
+    driver.expect_event("device offline", |e| match e {
+        EngineEvent::Notice { code, message }
+            if *code == "fokus_tidak_tersedia"
+                && message == "The destination device is offline." =>
+        {
+            Some(())
+        }
+        _ => None,
+    });
+    assert!(is_local(&driver.state()));
+    assert!(never(Duration::from_millis(500), || {
+        target.state().controlled_by.is_some()
+    }));
+}
+
 fn control() -> Perms {
     Perms {
         control: true,
@@ -506,10 +544,13 @@ fn target_that_is_controlling_another_peer_refuses_with_busy() {
         make_controller: true,
         ..PairOpts::default()
     };
-    pair_with(&t, &c, opts(rt.endpoint()));
-    wait_session(&c, &t);
+    // Becoming a controller renegotiates every live session, so `t` takes
+    // that role before `c` connects. Pairing `c` first let its focus request
+    // race the reconnect and report an offline device instead.
     pair_with(&x, &t, opts(rx.endpoint()));
     wait_session(&t, &x);
+    pair_with(&t, &c, opts(rt.endpoint()));
+    wait_session(&c, &t);
     apply_layout(&c, &[t.id]);
     apply_layout(&t, &[x.id]);
 
@@ -699,4 +740,25 @@ fn shared_pointer_cap_is_advertised_only_while_the_setting_is_on() {
     t.expect_state("cap hilang tanpa izin capture", |s| {
         online_with_cap(s, false)
     });
+}
+
+#[test]
+fn edge_history_is_available_through_the_engine_handle() {
+    use tetituts::engine::api::{EdgeOutcome, Reply};
+    let f = fleet(1);
+    for x in [1800, 1919] {
+        f.controller.source.emit(Captured::Pointer {
+            x,
+            y: 500,
+            at: Instant::now(),
+        });
+    }
+    assert!(poll_until(TWO_SECONDS, || {
+        let Reply::EdgeAttempts { attempts } = f.controller.call_ok(Cmd::GetEdgeAttempts) else {
+            panic!("unexpected reply");
+        };
+        attempts
+            .last()
+            .is_some_and(|entry| entry.outcome == EdgeOutcome::Entered)
+    }));
 }

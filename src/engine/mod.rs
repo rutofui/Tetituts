@@ -133,6 +133,7 @@ pub(crate) mod notice {
     pub const VERSION_MISMATCH: &str = "versi_tidak_cocok";
     /// Fokus/Broadcast ditolak router (`RouterOut::Unavailable`).
     pub const FOCUS_UNAVAILABLE: &str = "fokus_tidak_tersedia";
+    pub const EDGE_FAILED: &str = "edge_failed";
     /// Lease tujuan ditolak/diakhiri (untuk UI tujuan).
     pub const LEASE_ENDED: &str = "lease_berakhir";
     /// Sumber capture mati (`Stopped`) atau gagal start.

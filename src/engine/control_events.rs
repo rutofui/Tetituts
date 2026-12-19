@@ -2,6 +2,29 @@
 
 use super::*;
 
+fn edge_text(why: control::EdgeFailure) -> String {
+    use control::EdgeFailure::*;
+    match why {
+        Held => "Release the held key or mouse button, then cross again.",
+        Offline => "The destination is offline. Reconnect it and cross again.",
+        Mode => "Turn on pointer sharing on both devices to cross here.",
+        Display => "The destination display is missing. Check the screen layout.",
+        Denied(reason) => {
+            return format!(
+                "Could not cross because {}. Check the destination and try again.",
+                deny_text(reason)
+            )
+        }
+        Timeout => "The destination did not answer in time. Check the connection.",
+        Layout => "The screen layout changed. Move away from the edge and try again.",
+        Suppress => "Could not capture local input. Check input permissions and try again.",
+        Park => "Could not hold the pointer at the edge. Move away and try again.",
+        Relative => "The destination cannot position the pointer. Move the mouse to locate it.",
+        Interrupted => "Pointer sharing stopped. Check the connection and try again.",
+    }
+    .into()
+}
+
 pub(super) fn deny_text(why: DenyReason) -> &'static str {
     match why {
         DenyReason::NoPermission => "permission denied",
@@ -43,6 +66,7 @@ impl Engine {
     /// `LinkFault`, `Target` (kait `on_target_lease_changed`, `controlled_by`).
     pub(super) fn handle_ctl(&mut self, ev: CtlEvent) {
         match ev {
+            CtlEvent::EdgeFailed(why) => self.notice(notice::EDGE_FAILED, edge_text(why)),
             CtlEvent::SinkCaps(caps) => {
                 self.core.ctl.set_sink_caps(caps);
                 self.refresh_advertised_caps();

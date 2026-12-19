@@ -409,6 +409,26 @@ struct PendingFocus {
 }
 
 impl Phase {
+    /// Destination of a pending focus switch that the user asked for.
+    /// `Follow` is excluded because the controller retries it on its own.
+    fn requested_focus(&self) -> Option<DeviceId> {
+        match self {
+            Self::Free(Action::Focus {
+                to, follow: false, ..
+            })
+            | Self::Ending {
+                action: Action::Focus {
+                    to, follow: false, ..
+                },
+                ..
+            }
+            | Self::Granting(PendingFocus {
+                to, follow: false, ..
+            }) => Some(*to),
+            _ => None,
+        }
+    }
+
     /// Remove the offline device from a pending action. A broadcast can
     /// continue as long as it still has at least one destination.
     fn retain_destinations(&mut self, offline: DeviceId) -> bool {
@@ -456,6 +476,28 @@ enum Crossing {
     Peer { to: DeviceId, cursor: Pt },
 }
 
+/// Result of the physical control probe at an edge, before reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalHeld {
+    NotSampled,
+    Clear,
+    Held,
+    Error,
+}
+
+/// One outward push, consumed by the controller alongside the router batch.
+/// A contact that cannot issue a lease still needs a dwell timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EdgeStatus {
+    Disarmed,
+    Held,
+    Offline,
+    Mode,
+    Display,
+    Requested(u64),
+}
+
 pub struct Router {
     self_id: DeviceId,
     self_hex: String,
@@ -468,6 +510,10 @@ pub struct Router {
     peer_monitors: BTreeMap<DeviceId, Vec<MonitorInfo>>,
     geometry: Option<Geometry>,
     edges: Vec<Edge>,
+    pub(crate) edge_push: Option<(DirectedEdge, EdgeStatus)>,
+    pub(crate) outside_push: bool,
+    /// Pre-reconciliation count and result of the single physical probe.
+    edge_probe: Option<(usize, PhysicalHeld)>,
     barrier_rev: u32,
     barriers_cur: Vec<Barrier>,
     barrier_edges: Vec<usize>,
@@ -488,6 +534,8 @@ pub struct Router {
     /// Penyangga histeresis: lintas baru hanya setelah kursor pernah menjauh
     /// dari tepi sejak kembali lokal atau gagal pindah.
     armed: bool,
+    // Raw motion since shared entry. Pointer position echoes must not count twice.
+    entry_motion: Option<Pt>,
     /// Posisi OS tempat kursor berangkat (untuk `Release.at` bila tidak ada
     /// posisi lain).
     home: Option<(i32, i32)>,
@@ -548,6 +596,9 @@ impl Router {
             peer_monitors: BTreeMap::new(),
             geometry: None,
             edges: Vec::new(),
+            edge_push: None,
+            outside_push: false,
+            edge_probe: None,
             barrier_rev: 0,
             barriers_cur: Vec::new(),
             barrier_edges: Vec::new(),
@@ -562,6 +613,7 @@ impl Router {
             last_pos: None,
             motion_acc: (0, 0),
             armed: true,
+            entry_motion: None,
             home: None,
             poll_at: None,
         }
@@ -685,6 +737,9 @@ impl Router {
         held: &dyn HeldProbe,
     ) -> Vec<RouterOut> {
         let mut out = Vec::new();
+        self.edge_push = None;
+        self.outside_push = false;
+        self.edge_probe = None;
         self.poll(now, &AssumeHeld, &mut out);
         match input {
             RouterIn::Captured(c) => self.on_captured(c, now, held, &mut out),
@@ -724,11 +779,12 @@ impl Router {
                     self.last_pos = Some((x, y));
                     if (dx, dy) == (0, 0) {
                         // `MoveTo` masuk (pointer baru diserahkan ke sini):
-                        // penempatan saja, bukan dorongan. Seperti kembali
-                        // lokal, tepi baru aktif lagi setelah ditinggalkan.
+                        // penempatan saja, bukan dorongan.
                         self.motion_acc = (0, 0);
                         self.armed = !self.at_any_edge();
+                        self.entry_motion = (!self.armed).then_some((0, 0));
                     } else {
+                        self.note_entry_motion((i64::from(dx), i64::from(dy)));
                         self.motion_acc.0 = self.motion_acc.0.saturating_add(i64::from(dx));
                         self.motion_acc.1 = self.motion_acc.1.saturating_add(i64::from(dy));
                         // Dorongan pengikut hanya menyeberang ke peer BERSAMA:
@@ -805,6 +861,24 @@ impl Router {
                 .visible_held
                 .iter()
                 .any(|c| !matches!(c, Control::Button(_)))
+    }
+
+    // Only reconcile at a local edge, before requesting a lease. The OS can
+    // contradict a lost Up, but a failed probe can never prove a release.
+    // No Up is generated and the remote control ledger is untouched.
+    fn edge_blocked(&mut self, held: &dyn HeldProbe) -> bool {
+        debug_assert!(self.is_local());
+        let physical = match held.any_held() {
+            Ok(false) => PhysicalHeld::Clear,
+            Ok(true) => PhysicalHeld::Held,
+            Err(_) => PhysicalHeld::Error,
+        };
+        self.edge_probe = Some((self.visible_held.len(), physical));
+        if physical == PhysicalHeld::Clear {
+            self.visible_held.clear();
+            return false;
+        }
+        self.blocked_visible(&AssumeHeld)
     }
 
     fn source_unavailable(&self) -> Option<UnavailableReason> {
@@ -948,6 +1022,7 @@ impl Router {
         }
         if !self.at_any_edge() {
             self.armed = true;
+            self.entry_motion = None;
         }
         self.try_cross_observe(delta, now, held, out);
     }
@@ -972,10 +1047,11 @@ impl Router {
         let still_at_edge = self.local_monitor_at(x, y).is_some_and(|lm| {
             let g = lm.layout_point(x, y);
             on_edge(edge, g)
-                && self
-                    .edges
-                    .iter()
-                    .any(|e| &e.edge == edge && e.src_rect == lm.rect)
+                && self.edges.iter().any(|e| {
+                    &e.edge == edge
+                        && e.src_rect == lm.rect
+                        && self.edge_target(e, along(edge.side(), g)).is_some()
+                })
         });
         if still_at_edge {
             return false;
@@ -1004,6 +1080,19 @@ impl Router {
             .any(|e| e.src_dev == self.self_hex && e.src_rect == lm.rect && on_edge(&e.edge, g))
     }
 
+    fn note_entry_motion(&mut self, delta: Pt) {
+        if let Some(acc) = self.entry_motion.as_mut() {
+            let add = |prev: i64, d: i64| {
+                if d != 0 && d.signum() != prev.signum() {
+                    d
+                } else {
+                    prev.saturating_add(d)
+                }
+            };
+            *acc = (add(acc.0, delta.0), add(acc.1, delta.1));
+        }
+    }
+
     fn try_cross_observe(
         &mut self,
         delta: Pt,
@@ -1011,7 +1100,7 @@ impl Router {
         held: &dyn HeldProbe,
         out: &mut Vec<RouterOut>,
     ) {
-        if !self.armed || !matches!(self.state, State::Local) || self.method != Method::Observe {
+        if !matches!(self.state, State::Local) || self.method != Method::Observe {
             return;
         }
         let Some((x, y)) = self.last_pos else { return };
@@ -1030,17 +1119,85 @@ impl Router {
                 best = Some((o, i));
             }
         }
-        let Some((_, i)) = best else { return };
-        let e = &self.edges[i];
-        let Some(Target::Peer { to, cursor }) = self.edge_target(e, along(e.edge.side(), g)) else {
+        let Some((_, i)) = best else {
+            if let Some(edge) = self.geometry.as_ref().and_then(|geo| {
+                geo.offline_contacts.iter().find(|e| {
+                    e.source().device == self.self_hex
+                        && on_edge(e, g)
+                        && outward(e.side(), delta) > 0
+                        && geo
+                            .monitors()
+                            .iter()
+                            .any(|m| &m.id == e.source() && m.rect == Some(lm.rect))
+                })
+            }) {
+                self.edge_push = Some((edge.clone(), EdgeStatus::Offline));
+            } else {
+                let r = lm.rect;
+                self.outside_push = (g.0 == r.x && delta.0 < 0)
+                    || (g.0 == r.x + r.width - 1 && delta.0 > 0)
+                    || (g.1 == r.y && delta.1 < 0)
+                    || (g.1 == r.y + r.height - 1 && delta.1 > 0);
+            }
             return;
         };
-        if self.blocked_visible(held) {
+        let e = &self.edges[i];
+        if !self.armed {
+            // Ignore small residual movement on arrival, but accept a deliberate
+            // reversal even when the OS keeps reporting the same boundary pixel.
+            if self
+                .entry_motion
+                .is_none_or(|motion| outward(e.edge.side(), motion) < 8)
+            {
+                self.edge_push = Some((e.edge.clone(), EdgeStatus::Disarmed));
+                return;
+            }
+            self.armed = true;
+            self.entry_motion = None;
+        }
+        let Some(Target::Peer { to, cursor }) = self.edge_target(e, along(e.edge.side(), g)) else {
+            let why = if !self.peers.contains_key(&e.dst_dev) {
+                EdgeStatus::Offline
+            } else if !self.reachable(&e.dst_dev) {
+                EdgeStatus::Mode
+            } else {
+                EdgeStatus::Display
+            };
+            self.edge_push = Some((e.edge.clone(), why));
+            return;
+        };
+        let edge = e.edge.clone();
+        if self.edge_blocked(held) {
+            self.edge_push = Some((edge, EdgeStatus::Held));
             return;
         }
-        let edge = e.edge.clone();
         self.home = Some((x, y));
-        self.state = self.launch_focus(to, cursor, Some(edge), false, now, out);
+        self.state = self.launch_focus(to, cursor, Some(edge.clone()), false, now, out);
+        self.edge_push = Some((edge, EdgeStatus::Requested(self.last_req)));
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn edge_context(&self) -> (bool, usize, PhysicalHeld) {
+        let (count, probe) = self
+            .edge_probe
+            .unwrap_or((self.visible_held.len(), PhysicalHeld::NotSampled));
+        (self.armed, count, probe)
+    }
+
+    #[cfg(feature = "net")]
+    pub(crate) fn still_on(&self, edge: &DirectedEdge) -> bool {
+        self.last_pos.is_some_and(|(x, y)| {
+            self.local_monitor_at(x, y).is_some_and(|lm| {
+                on_edge(edge, lm.layout_point(x, y))
+                    && self.geometry.as_ref().is_some_and(|geo| {
+                        (geo.routes().contains(edge) || geo.offline_contacts.contains(edge))
+                            && geo
+                                .monitors()
+                                .iter()
+                                .any(|m| &m.id == edge.source() && m.rect == Some(lm.rect))
+                    })
+            })
+        })
     }
 
     fn on_input(
@@ -1095,6 +1252,7 @@ impl Router {
                         let d = (i64::from(dx), i64::from(dy));
                         self.motion_acc.0 = self.motion_acc.0.saturating_add(d.0);
                         self.motion_acc.1 = self.motion_acc.1.saturating_add(d.1);
+                        self.note_entry_motion(d);
                         self.try_cross_observe(d, now, held, out);
                     }
                 }
@@ -1358,10 +1516,11 @@ impl Router {
             reject(out);
             return;
         };
+        let edge = e.edge.clone();
         self.activation = Some(activation);
         self.home = Some((x, y));
         self.last_pos = Some((x, y));
-        if self.blocked_visible(held) {
+        if self.edge_blocked(held) {
             self.state = State::Switching(Switching {
                 phase: Phase::Free(Action::Focus {
                     to,
@@ -1372,6 +1531,7 @@ impl Router {
             });
         } else {
             self.state = self.launch_focus(to, cursor, None, false, now, out);
+            self.edge_push = Some((edge, EdgeStatus::Requested(self.last_req)));
         }
     }
 }
