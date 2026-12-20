@@ -96,3 +96,21 @@ export function bleProblem(status, incoming = false) {
     default: return "";
   }
 }
+
+// Advertising and scanning are independent. Never suggest switching roles
+// when the adapter has just reported that both operations are unavailable.
+export function bluetoothHint(radio) {
+  if (!radio) return "The Bluetooth adapter did not start. Check the adapter and restart Tetituts.";
+  const incoming = bleProblem(radio.advertising, true);
+  const search = bleProblem(radio.scan);
+  if (incoming && search) {
+    if ([radio.scan, radio.advertising].includes("permission_denied"))
+      return "Allow Bluetooth access in system settings and retry, or use the local network.";
+    if ([radio.scan, radio.advertising].includes("unavailable"))
+      return "Turn on Bluetooth and retry, or use the local network.";
+    return "Bluetooth cannot search or receive connections. Check the adapter or use the local network.";
+  }
+  if (incoming) return incoming;
+  const visible = radio.advertising === "active" ? "Discoverable. " : "";
+  return visible + (search || "Open Network to find other computers.");
+}

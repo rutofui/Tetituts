@@ -1,6 +1,7 @@
 .settings-form {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
   gap: var(--section-gap);
   overflow-wrap: anywhere;
 }
@@ -64,7 +65,10 @@
   border-radius: 5px;
 }
 .settings-form summary:hover { color: var(--ink); }
-.settings-learn { grid-column: 1 / -1; }
+.settings-learn, .settings-network { grid-column: 1 / -1; }
+.settings-network .settings-row { padding: 5px 0 0; }
+.settings-log-actions { margin-block-start: 10px; }
+.settings-log-actions + [role="status"]:not(:empty) { margin-top: 6px; }
 .settings-learn .settings-hint { padding-block: 4px; }
 .settings-folder, .settings-chord, .settings-shortcut summary, .settings-keycaps {
   display: flex;
@@ -112,7 +116,6 @@
 .settings-chord input { margin: 0; }
 .settings-chord select { max-width: min(9.5em, 100%); }
 .settings-extras { display: grid; gap: var(--section-gap); min-width: 0; grid-template-columns: minmax(0, 1fr); }
-.settings-form:has(.settings-unavailable[open]) { align-items: start; }
 .settings-experimental, .settings-unavailable > div {
   display: grid;
   gap: 12px 24px;

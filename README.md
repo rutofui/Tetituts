@@ -29,12 +29,21 @@
 
 ## Quick start
 
-1. **Install the same version** on both computers and connect them to the same local network. On a Mac, allow Local Network access and check **Settings → System permissions** for input control.
-2. **Find the other computer.** On the computer you want to control, open **Home** and choose **Allow pairing for 60 seconds**. On the computer with your keyboard, choose **Find nearby computers**, then **Pair** next to the other computer’s name.
-3. **Compare the six digits** on both screens. Decline unexpected requests or mismatched codes. On the computer with your keyboard, select **Mouse & keyboard**, optionally add **Clipboard** or **Files**, then choose **Codes match · Pair**. On the other computer, review the request and choose **Codes match · Allow and pair**. [Pairing on older builds or with more devices](docs/getting-started.md#pair-computers)
-4. **Try the pointer.** Tetituts arranges the displays automatically. Move across the indicated edge and back. If the screens are on the wrong side, choose **Change position**, adjust the layout and select **Apply**.
+Install the same version on both computers and connect them to the same local network. Use **A** for the computer with your keyboard and **B** for the one you want to control. On a Mac, allow Local Network access and check **Settings → System permissions** for input control.
 
-The outlined computer receives your input. Choose **Return to this computer** to bring control back. [Trouble connecting?](docs/troubleshooting.md#connect-two-computers)
+### Downloaded [v0.1.33-alpha](https://github.com/rutofui/Tetituts/releases/tag/v0.1.33-alpha) or see pairing in Devices?
+
+1. Open **Workspace → Devices** on both computers. Choose **Add device** if shown. On B, choose **Allow pairing on this computer**. On A, select **Pair** beside B.
+2. Compare the six digits on both screens. Decline unexpected requests or mismatched codes. Select **Mouse & keyboard** on **both** computers, review the permissions and choose **Codes match · Pair** on each.
+3. On A, open **Workspace → Arrange displays**, position the screens as they sit on your desk and choose **Apply**. Move across the shared edge and back.
+
+### See pairing on Home?
+
+1. On B, choose **Allow pairing for 60 seconds**. On A, choose **Find nearby computers**, then **Pair** beside B.
+2. Check the six digits on both screens. Decline unexpected requests or mismatched codes. On A, select **Mouse & keyboard**, then **Codes match · Pair**. On B, review the request and choose **Codes match · Allow and pair**.
+3. Follow the highlighted edge and cross back. If the screens are on the wrong side, choose **Change position** and **Apply**.
+
+The outlined computer receives your input. Choose **Return to this computer** on A or **Take back control** on B. [More pairing options](docs/getting-started.md#pair-computers) · [Trouble connecting?](docs/troubleshooting.md#connect-two-computers)
 
 ## Features
 
@@ -42,8 +51,9 @@ The outlined computer receives your input. Choose **Return to this computer** to
 
 Start with two Macs or Windows x64 PCs on the same LAN. These are the primary test scenarios. [Physical validation is still pending](docs/matriks-kemampuan.md).
 
-- **Mouse and keyboard.** Find computers nearby or connect by address. Cross a screen edge or choose a computer in Home. Save display layouts for different desks.
-- **Clipboard.** Copy text on one computer and paste it on another. Choose which devices can send or receive text.
+- **Mouse and keyboard.** Find computers nearby or connect by address. Cross a screen edge or choose a computer in Home.
+- **Adaptive display layouts.** Arrange screens once for each setup. When you reconnect an external display, Tetituts can restore the arrangement you saved for it. [How layouts work](docs/troubleshooting.md#switch-between-display-arrangements)
+- **Clipboard.** Copy text on one computer and paste it on another. Choose which devices can send or receive text and pause sharing when needed.
 - **Files and folders.** Choose a recipient, review the offer and track progress in **Sharing**.
 
 ### Experimental features

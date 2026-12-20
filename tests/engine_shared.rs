@@ -659,6 +659,53 @@ fn chord_or_ui_return_on_a_follower_brings_the_pointer_to_it() {
     m.clean();
 }
 
+#[test]
+#[cfg(not(target_os = "linux"))]
+fn repeated_shared_recovery_releases_buttons_and_modifiers_before_switching_sides() {
+    let m = mesh(2);
+    m.settle_on_a();
+    let controls = [Control::Key(CTRL), Control::Key(0xe1), Control::Button(1)];
+    for turn in 0..8 {
+        let h = turn % 2;
+        let (holder, follower) = (&m.p[h], &m.p[1 - h]);
+        for control in controls {
+            type_on(follower, Input::Down(control));
+        }
+        assert!(wait_got(&holder.sink, Input::Down(controls[2])));
+        // Both machines exercise the emergency shortcut and the UI action.
+        if turn % 4 < 2 {
+            follower
+                .source
+                .emit(Captured::Chord(ChordAction::ReturnLocal));
+        } else {
+            follower.call_ok(Cmd::Focus(FocusTarget::Local));
+        }
+        assert!(
+            poll_until(TWO_SECONDS, || {
+                visible(follower)
+                    && controls
+                        .iter()
+                        .all(|c| got(&holder.sink).contains(&Input::Up(*c)))
+            }),
+            "turn {turn}: {}",
+            m.describe()
+        );
+        m.expect_holder(1 - h);
+        let inputs = holder.sink.take_inputs();
+        for control in controls {
+            for event in [Input::Down(control), Input::Up(control)] {
+                assert_eq!(
+                    inputs.iter().filter(|&&i| i == event).count(),
+                    1,
+                    "turn {turn}: {inputs:?}"
+                );
+            }
+            type_on(follower, Input::Up(control));
+        }
+    }
+    m.clean();
+}
+
 // `AppState.pointer_on`: kosong sampai ada pemegang, lalu sama di semua perangkat
 // (pemegang melihat dirinya, pengikut melihat pemegang); hilang saat setelan mati.
 #[test]

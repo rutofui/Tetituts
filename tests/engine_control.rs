@@ -10,7 +10,7 @@ use tetituts::engine::api::{
 };
 use tetituts::layout_doc::{DeviceRef, LayoutDevice, LayoutMonitor};
 use tetituts::lease::{Control, Input};
-use tetituts::ports::{CaptureMode, Captured, SessionEvent};
+use tetituts::ports::{CaptureMode, Captured, ChordAction, SessionEvent};
 use tetituts::proto::{DeviceId, Perms, LEASE_FAST_DEFAULT};
 use tetituts::testkit::misc::monitor;
 use tetituts::testkit::net::*;
@@ -740,6 +740,66 @@ fn shared_pointer_cap_is_advertised_only_while_the_setting_is_on() {
     t.expect_state("cap hilang tanpa izin capture", |s| {
         online_with_cap(s, false)
     });
+}
+
+#[test]
+fn repeated_edge_round_trips_release_the_mouse_and_modifiers_before_reentry() {
+    let f = fleet(1);
+    let sink = &f.targets[0].sink;
+    let held = [Control::Key(0xe0), Control::Key(0xe1), Control::Button(1)];
+    for round in 0..6 {
+        // Move away from the seam to re-arm it, then enter again. No direct
+        // focus command may hide a failure to cross on the second trip.
+        for x in [1800, 1919] {
+            f.controller.source.emit(Captured::Pointer {
+                x,
+                y: 500,
+                at: Instant::now(),
+            });
+        }
+        f.controller
+            .expect_state("edge crossing", |s| is_remote(s, f.id(0)));
+        wait_controlled(&f, 0);
+        if round % 3 == 0 {
+            // Cross back normally, after leaving the landing edge.
+            type_on(&f.controller, Input::Motion { dx: 96, dy: 0 });
+            assert!(poll_until(WAIT, || sink
+                .pointer()
+                .is_some_and(|(x, _)| x > 0)));
+            type_on(&f.controller, Input::Motion { dx: -120, dy: 0 });
+        } else {
+            for control in held {
+                type_on(&f.controller, Input::Down(control));
+            }
+            assert!(wait_got(sink, WAIT, Input::Down(held[2])));
+            if round % 3 == 1 {
+                f.controller
+                    .source
+                    .emit(Captured::Chord(ChordAction::ReturnLocal));
+            } else {
+                f.controller.call_ok(Cmd::Focus(FocusTarget::Local));
+            }
+        }
+        f.controller.expect_state("recover local input", is_local);
+        wait_not_controlled(&f, 0);
+        assert_eq!(f.controller.source.last_mode(), Some(CaptureMode::Observe));
+        if round % 3 != 0 {
+            for control in held {
+                assert!(wait_got(sink, TWO_SECONDS, Input::Up(control)));
+                type_on(&f.controller, Input::Up(control));
+            }
+        }
+        let inputs = sink.take_inputs();
+        for control in held {
+            for event in [Input::Down(control), Input::Up(control)] {
+                assert_eq!(
+                    inputs.iter().filter(|&&i| i == event).count(),
+                    usize::from(round % 3 != 0),
+                    "round {round}, {event:?}: {inputs:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

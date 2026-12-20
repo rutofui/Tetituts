@@ -16,6 +16,17 @@ pub(super) struct Drags {
 }
 
 impl Drags {
+    // Cancellation may arrive after button-up, while the file manager is
+    // resolving the folder, or after it has answered. Retire only this drag.
+    fn cancel_incoming(&mut self, key: Key) -> bool {
+        self.destinations.remove(&key);
+        if self.incoming.is_some_and(|(k, ..)| k == key) {
+            self.incoming = None;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn revoke(&mut self, peer: DeviceId) {
         if self.incoming.is_some_and(|(k, ..)| k.0 == peer) {
             self.incoming = None;
@@ -103,7 +114,15 @@ impl Engine {
             G::Release { .. } if active => {
                 self.core.drags.outgoing = Some((key, now + Duration::from_secs(6), true));
             }
-            G::Cancel => self.core.drags.outgoing = None,
+            G::Cancel => {
+                let drags = &mut self.core.drags;
+                if drags.outgoing.is_some_and(|(k, ..)| k == key) {
+                    drags.outgoing = None;
+                }
+                if drags.placed == Some(key) {
+                    drags.placed = None;
+                }
+            }
             _ => return Err(invalid("This file drag has ended.")),
         }
         self.core.drag_msg(edge.peer, offer, event)
@@ -157,7 +176,12 @@ impl Engine {
                     matches!(event, G::Release { .. }),
                 ));
             }
-            G::Cancel if active => drags.incoming = None,
+            G::Cancel => {
+                // Only a pending preview needs a native cancellation notice.
+                if !drags.cancel_incoming(key) {
+                    return;
+                }
+            }
             _ => return,
         }
         if let Some(tx) = &self.core.cfg.folder_drag {
@@ -221,5 +245,27 @@ impl Engine {
             .filter(|id| *id == offer)
             .map(|offer| Reply::Offer { offer })
             .ok_or_else(|| invalid("Could not send the dropped files."))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_a_placed_drop_releases_its_folder_but_keeps_the_next_preview() {
+        let first = ([1; 32], 1, [2; 16]);
+        let next = (first.0, 2, first.2);
+        let until = Instant::now() + Duration::from_secs(10);
+        let mut drags = Drags {
+            incoming: Some((next, until, false)),
+            ..Default::default()
+        };
+        drags.destinations.insert(first, (until, "first".into()));
+        assert!(!drags.cancel_incoming(first));
+        assert!(drags.destinations.is_empty());
+        assert_eq!(drags.incoming, Some((next, until, false)));
+        assert!(drags.cancel_incoming(next));
+        assert!(!drags.cancel_incoming(next));
     }
 }

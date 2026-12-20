@@ -5,9 +5,10 @@ set -euo pipefail
 
 usage() {
   cat <<'EOF'
-Usage: build-macos-app.sh <executable> <output-directory> [--identity <name>] [--keychain <path>] [--replace]
+Usage: build-macos-app.sh <executable> <output-directory> [--bundle-version X.Y.Z] [--identity <name>] [--keychain <path>] [--replace]
 
 Wraps <executable> into <output-directory>/Tetituts.app and signs it.
+  --bundle-version X.Y.Z  version for both Info.plist fields (default: desktop/Cargo.toml)
   --identity <name>  sign with this code signing identity (default: ad-hoc)
   --keychain <path>  keychain to search for the identity (requires --identity)
   --replace          atomically replace an existing Tetituts.app
@@ -23,11 +24,16 @@ die_usage() {
 
 identity=""
 keychain=""
+bundle_version=""
 replace=0
 positional=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
+    --bundle-version)
+      [[ $# -ge 2 && -n "$2" ]] || die_usage "--bundle-version needs a value"
+      bundle_version=$2; shift 2 ;;
+    --bundle-version=*) bundle_version=${1#*=}; [[ -n "$bundle_version" ]] || die_usage "--bundle-version needs a value"; shift ;;
     --identity)
       [[ $# -ge 2 && -n "$2" ]] || die_usage "--identity needs a value"
       identity=$2; shift 2 ;;
@@ -45,6 +51,18 @@ done
 
 [[ ${#positional[@]} -eq 2 ]] || die_usage "Expected <executable> and <output-directory>"
 [[ -z "$keychain" || -n "$identity" ]] || die_usage "--keychain requires --identity"
+
+desktop=$(cd "$(dirname "$0")/.." && pwd -P)
+if [[ -z "$bundle_version" ]]; then
+  # Xcode's Python may predate tomllib. Only accept the literal package
+  # version, never an unrelated dependency or the core crate's version.
+  bundle_version=$(awk -F '"' '
+    /^\[/ { package_section = ($0 ~ /^\[package\][[:space:]]*$/) }
+    package_section && /^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }
+  ' "$desktop/Cargo.toml")
+fi
+version_pattern='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+[[ "$bundle_version" =~ $version_pattern ]] || die_usage "Expected a numeric bundle version (--bundle-version X.Y.Z)"
 
 binary_arg=${positional[0]}
 [[ -f "$binary_arg" && -x "$binary_arg" ]] || { echo "Executable not found or not executable: $binary_arg" >&2; exit 1; }
@@ -64,25 +82,27 @@ cleanup() { rm -rf "$stage"; }
 trap cleanup EXIT
 
 app="$stage/$app_name"
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m 644 "$desktop/icons/icon.icns" "$app/Contents/Resources/icon.icns"
 exe_name="tetituts-desktop"
 install -m 755 "$binary" "$app/Contents/MacOS/$exe_name"
 
-/usr/bin/python3 - "$app/Contents/Info.plist" "$exe_name" <<'PY'
+/usr/bin/python3 - "$app/Contents/Info.plist" "$exe_name" "$bundle_version" <<'PY'
 import plistlib
 import sys
 
-path, executable = sys.argv[1:]
+path, executable, version = sys.argv[1:]
 info = {
     "CFBundleDevelopmentRegion": "en",
     "CFBundleDisplayName": "Tetituts",
     "CFBundleExecutable": executable,
+    "CFBundleIconFile": "icon.icns",
     "CFBundleIdentifier": "local.tetituts.desktop",
     "CFBundleInfoDictionaryVersion": "6.0",
     "CFBundleName": "Tetituts",
     "CFBundlePackageType": "APPL",
-    "CFBundleShortVersionString": "0.1.0",
-    "CFBundleVersion": "0.1.0",
+    "CFBundleShortVersionString": version,
+    "CFBundleVersion": version,
     "LSMinimumSystemVersion": "11.0",
     "NSHighResolutionCapable": True,
     "NSAppleEventsUsageDescription": "Tetituts asks Finder which local folder is under the file pointer when you drop files from another computer.",

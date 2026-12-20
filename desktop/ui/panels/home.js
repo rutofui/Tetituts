@@ -1,10 +1,11 @@
 import { element, preventRepeatedEnter } from "../lib/dom.js";
-import { controlReason, crossing, hasDisplay, missingControlPermission, showControl } from "../lib/control.js";
+import { controlReason, crossing, edgeSpan, hasDisplay, missingControlPermission, needsWaylandEdge,
+  sharedCrossingReason, SHARED_START, showControl, waylandCaptureReason, waylandEdgeHint } from "../lib/control.js";
 import { displayIndex } from "../lib/displays.js";
 import { fitView, globalRects, toView } from "../lib/geometry.js";
 import { navigateGroup } from "../lib/navigation.js";
 import { PAIR_REVIEW, pairingRequests } from "../lib/pairing.js";
-import { sessionReceiverLabel, sessionView } from "../lib/session.js";
+import { sessionReceiverLabel, sessionView, sharedPointerEnabled } from "../lib/session.js";
 import { clipboardScope } from "../lib/sharing.js";
 
 const idOf = (s, id) => id === "self" ? s.me.id : id;
@@ -114,6 +115,7 @@ export function mount(root, ctx) {
   const repair = button("fix-control", "", () => {
     if (repair.getAttribute("data-route") === "onboarding") ctx.show("onboarding");
     else if (repair.getAttribute("data-route") === "settings") ctx.show("settings", { control: true });
+    else if (repair.getAttribute("data-route") === "wayland") ctx.show("settings", { wayland: true });
     else ctx.show("layout", { device: picked });
   });
   const more = button("device-details", "Device details", () =>
@@ -155,13 +157,11 @@ export function mount(root, ctx) {
   function refreshClipboard() {
     const waiting = ctx.clipboardPending?.();
     const scope = clipboardScope(s);
-    const blocked = !waiting && scope.kind === "blocked";
+    const canReview = !waiting && scope.review;
     const enabled = !!s?.clipboard && !s.clipboard.paused;
-    let hint = scope.summary;
-    if (waiting) hint = "Waiting for clipboard status…";
-    else if (blocked) hint = scope.canReceive ? "Text access is receive-only." : "No text recipients.";
-    set(clipHint, hint);
-    set(clipState, waiting || !s?.clipboard ? "" : enabled ? "On" : "Paused");
+    const active = scope.kind === "allowed" || scope.kind === "receive";
+    set(clipHint, waiting ? "Waiting for clipboard status…" : scope.summary);
+    set(clipState, waiting || !s?.clipboard ? "" : !enabled ? "Paused" : active ? "On" : "Idle");
     clip.disabled = !s?.clipboard;
     if (waiting) {
       clip.setAttribute("aria-disabled", "true");
@@ -171,8 +171,8 @@ export function mount(root, ctx) {
       clip.removeAttribute("aria-busy");
     }
     clip.setAttribute("aria-checked", String(enabled));
-    if (!blocked && doc.activeElement === review) (clip.disabled ? manage : clip).focus?.();
-    review.hidden = !blocked;
+    if (!canReview && doc.activeElement === review) (clip.disabled ? manage : clip).focus?.();
+    review.hidden = !canReview;
   }
   clip.setAttribute("role", "switch");
   clip.setAttribute("aria-label", "Clipboard sync");
@@ -250,14 +250,14 @@ export function mount(root, ctx) {
         screen.addEventListener("click", () => { select(id); key.focus?.({ preventScroll: true }); });
         const edges = [];
         for (const r of s.layout.routes ?? []) {
-          if (r.from[0] !== rect.device || r.from[1] !== rect.id || r.end <= r.start) continue;
-          const vertical = ["left", "right"].includes(r.side);
-          const length = vertical ? rect.h : rect.w;
+          if (idOf(s, r.from[0]) !== id || r.from[1] !== rect.id) continue;
+          const span = edgeSpan(rect, r);
+          if (!span) continue;
           const edge = make("i", { "data-edge": r.side });
-          edge.style[vertical ? "top" : "left"] = (r.start - (vertical ? rect.y : rect.x)) * 100 / length + "%";
-          edge.style[vertical ? "height" : "width"] = (r.end - r.start) * 100 / length + "%";
+          edge.style[span.vertical ? "top" : "left"] = span.offset * 100 + "%";
+          edge.style[span.vertical ? "height" : "width"] = span.fraction * 100 + "%";
           glass.append(edge);
-          edges.push({ edge, target: idOf(s, r.to[0]) });
+          edges.push({ edge, target: idOf(s, r.to[0]), display: r.to[1] });
         }
         monitors.push({ id, rect, screen, edges });
       }
@@ -295,6 +295,16 @@ export function mount(root, ctx) {
       picked = null;
       if (inspect.contains(doc.activeElement)) stations.find(x => x.id === local)?.key.focus?.();
     }
+    const canAsk = showControl(s, selected, ctx.os);
+    const reason = controlReason(s, selected, ctx.os);
+    const shared = view.kind === "pointer" && sharedPointerEnabled(s, ctx.os);
+    const waitingForMotion = view.kind === "unknown" && s.focus?.mode === "local" && sharedPointerEnabled(s, ctx.os);
+    const holder = shared ? s.pointer_on : view.kind === "remote" ? s.focus.peer : local;
+    const returning = holder !== local && holder === picked;
+    const ready = selected?.online && !selected.pending_pair;
+    const pathReason = (shared || waitingForMotion) && ready ? sharedCrossingReason(s, selected, ctx.os) : reason;
+    const showPath = ready && !pathReason && (canAsk || returning || (shared && holder === local));
+    const destination = returning ? local : picked;
     const classify = (node, id, missing = false) => {
       node.setAttribute("data-receiving", String(!missing && view.receivers.has(id)));
       node.setAttribute("data-live", String(!missing && (id === local || !!connections.get(id)?.online)));
@@ -305,7 +315,9 @@ export function mount(root, ctx) {
       screen.setAttribute("data-missing", String(missing));
       screen.setAttribute("data-tooltip", `Monitor ${displays.number(id, rect.id)} · ${displays.name(id)}${missing ? " · Not detected" : ""}`);
       screen.setAttribute("data-selected", String(picked === id));
-      for (const { edge, target } of edges) edge.hidden = missing || id !== local || target !== picked || !selected?.online;
+      for (const { edge, target, display } of edges) {
+        edge.hidden = !showPath || missing || id !== holder || target !== destination || displays.missing(target, display);
+      }
     }
     stations.forEach(({ id, key, title, status, placed, labels }) => {
       const p = connections.get(id), here = id === local;
@@ -331,25 +343,29 @@ export function mount(root, ctx) {
     const label = displays.name(picked);
     set(name, label);
     set(more, picked === local ? "Settings" : selected ? "Device details" : "Arrange displays");
-    const reason = controlReason(s, selected, ctx.os);
-    const canAsk = showControl(s, selected, ctx.os);
     const needsPermission = !!missingControlPermission(s, ctx.os);
     const placed = selected && hasDisplay(s, selected);
-    const route = needsPermission ? "onboarding" : !s.me.controller ? "settings" : "layout";
+    const needsEdge = canAsk && needsWaylandEdge(s);
+    const needsPortal = needsEdge && s.me.controller && !!waylandCaptureReason(s);
+    const needsLayout = needsEdge && !reason && !crossing(s, picked);
+    const route = needsPermission ? "onboarding" : !s.me.controller ? "settings" : needsPortal ? "wayland" : "layout";
     const focused = doc.activeElement;
-    take.hidden = !canAsk || !!reason;
+    take.hidden = !canAsk || !!reason || needsEdge;
     if (ctx.pendingControl?.()) take.setAttribute("aria-disabled", "true");
     else take.removeAttribute("aria-disabled");
     set(take, `Control ${label}`);
-    repair.hidden = !canAsk || (!needsPermission && s.me.controller && placed);
+    repair.hidden = !canAsk || (!needsPermission && s.me.controller && placed && !needsLayout && !needsPortal);
     if ((focused === take || focused === repair) && focused.hidden) stations.find(x => x.id === picked)?.key.focus?.();
     repair.setAttribute("data-route", route);
-    set(repair, route === "onboarding" ? "System permissions" : route === "settings" ? "Open Settings" : "Arrange displays");
+    set(repair, route === "onboarding" ? "System permissions" : route === "layout" ? "Arrange displays" : "Open Settings");
     const hint = picked === local ? "This computer" : !selected ? (displays.unknown(picked)
       ? "This computer is no longer detected. Review its saved displays before removing them."
       : "This computer is part of the saved layout.") : !selected.online ? reason :
+      waitingForMotion ? pathReason || SHARED_START :
+      returning || (shared && holder === local) ? pathReason || crossing(s, destination, holder) || view.message :
       !canAsk ? view.message :
-      reason || crossing(s, picked) || "No direct crossing from this computer. Use the Control button or arrange displays.";
+      needsEdge ? reason || waylandEdgeHint(s, picked) :
+      reason || (showPath && crossing(s, destination, holder)) || "No direct crossing from this computer. Use the Control button or arrange displays.";
     set(detail, hint);
   }
 

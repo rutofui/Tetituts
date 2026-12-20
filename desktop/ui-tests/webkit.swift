@@ -19,8 +19,6 @@ final class Assets: NSObject, WKURLSchemeHandler {
             guard let url = task.request.url, let mime = types[url.pathExtension] else {
                 throw URLError(.unsupportedURL)
             }
-            let file = ui.appendingPathComponent(url.path).standardizedFileURL.resolvingSymlinksInPath()
-            guard file.path.hasPrefix(ui.resolvingSymlinksInPath().path + "/") else { throw URLError(.badURL) }
             let data: Data
             if url.path == "/fixture.js" {
                 let fixture = root.appendingPathComponent("fixtures/ipc")
@@ -41,6 +39,9 @@ final class Assets: NSObject, WKURLSchemeHandler {
                   const peers = structuredClone(events.app_state.peers);
                   const first = peers[0], second = peers[1];
                   first.their_perms.control = true;
+                  // Keep an older peer so the clipboard compatibility hint and
+                  // permission review compete for space with the file action.
+                  first.caps = first.caps.filter(cap => cap !== "clip_mesh");
                   second.online = true;
                   second.pending_pair = false;
                   const layout = structuredClone(state.layout);
@@ -57,10 +58,16 @@ final class Assets: NSObject, WKURLSchemeHandler {
                 };
                 await import("./app.js");
                 """.utf8)
-            } else if url.path == "/index.html" {
-                data = Data(try String(contentsOf: file, encoding: .utf8)
-                    .replacingOccurrences(of: "src=\"app.js\"", with: "src=\"fixture.js\"").utf8)
-            } else { data = try Data(contentsOf: file) }
+            } else {
+                // fixture.js exists only in memory. Resolving a nonexistent
+                // file under a symlinked checkout can retain a different root.
+                let file = ui.appendingPathComponent(url.path).standardizedFileURL.resolvingSymlinksInPath()
+                guard file.path.hasPrefix(ui.resolvingSymlinksInPath().path + "/") else { throw URLError(.badURL) }
+                if url.path == "/index.html" {
+                    data = Data(try String(contentsOf: file, encoding: .utf8)
+                        .replacingOccurrences(of: "src=\"app.js\"", with: "src=\"fixture.js\"").utf8)
+                } else { data = try Data(contentsOf: file) }
+            }
             task.didReceive(URLResponse(url: url, mimeType: mime, expectedContentLength: data.count, textEncodingName: nil))
             task.didReceive(data)
             task.didFinish()
@@ -169,14 +176,16 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
             if (header.scrollHeight > header.clientHeight + 2 || header.scrollWidth > header.clientWidth + 2)
               problems.push("recovery or navigation outside toolbar");
             other?.click();
-            // At normal zoom, the minimum window must fit Home's everyday
-            // actions without scrolling, including during a remote session.
-            if (innerWidth === 520 && innerHeight === 560) {
+            // Everyday actions must stay visible at normal zoom, including
+            // on both sides of the workspace layout breakpoints.
+            if (\(zoom) === 1) {
               const viewport = main.getBoundingClientRect();
-              for (const action of ["toggle-clipboard", "choose-files"]) {
-                const rect = main.querySelector('[data-action="' + action + '"]')?.getBoundingClientRect();
-                if (!rect?.height || rect.top < viewport.top - 1 || rect.bottom > viewport.bottom + 1)
-                  problems.push(action + " is outside the visible workspace");
+              for (const selector of ["[data-home-clipboard]", "[data-action=review-clipboard]",
+                                      "[data-action=toggle-clipboard]", "[data-action=choose-files]"]) {
+                const rect = main.querySelector(selector)?.getBoundingClientRect();
+                if (!rect?.height || !rect.width || rect.top < viewport.top - 1 || rect.bottom > viewport.bottom + 1 ||
+                    rect.left < viewport.left - 1 || rect.right > viewport.right + 1)
+                  problems.push(selector + " is outside the visible workspace");
               }
             }
             const recovery = document.querySelector("[data-session-return]");
@@ -200,8 +209,14 @@ func check(width: Int, height: Int, zoom: Int, dark: Bool) throws {
 }
 
 var failures = 0
-for (width, height) in [(520, 560), (1140, 800)] {
-    for zoom in [1, 2] {
+// The header grows above 660px and the navigation moves to the side above
+// 780px. Check the first taller layouts as well as the minimum window.
+let sizes = [
+    (520, 560, [1, 2]), (520, 664, [1]), (780, 661, [1]), (781, 560, [1]),
+    (850, 741, [1]), (900, 780, [1]), (900, 800, [1]), (1140, 800, [1, 2]),
+]
+for (width, height, zooms) in sizes {
+    for zoom in zooms {
         for dark in [false, true] {
             do { try check(width: width, height: height, zoom: zoom, dark: dark) }
             catch { failures += 1; print("FAIL \(width)x\(height) zoom=\(zoom) dark=\(dark) \(error.localizedDescription)") }

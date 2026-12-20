@@ -24,7 +24,18 @@ You can also [download all four installers and checksums with ORAS](../desktop/p
 
 ## Pair computers
 
-Start on **Workspace → Home** on both computers. In this example, A has the keyboard or files you want to use, and B receives input, text or file offers.
+A has the keyboard or files you want to use. B receives input, text or file offers. Install the same build on both. Follow the instructions that match the buttons on your screens.
+
+### v0.1.33-alpha and pairing in Devices
+
+1. Open **Workspace → Devices** on both computers and choose **Add device** if shown. On B, choose **Allow pairing on this computer**. On A, choose **Pair** next to B under **Nearby devices**.
+2. Compare the six digits on both screens. Decline any unexpected request or mismatch.
+3. Select the same purpose on each computer. Use **Mouse & keyboard** for control, **Clipboard** for text or **Files only** to send from A to B. Check the permissions and choose **Codes match · Pair** on each computer before the code expires.
+4. For control, open **Workspace → Arrange displays** on A. Position the displays and select **Apply**. Cross the shared edge and back. [Mouse and keyboard](#mouse-and-keyboard)
+
+### Pairing from Home
+
+Open **Workspace → Home** on both computers. If one already has a pairing, open **Workspace → Devices** and choose **Add device** there.
 
 1. On B, choose **Allow pairing for 60 seconds**. On A, choose **Find nearby computers**, then **Pair** next to B’s name.
 2. Compare the six digits on both screens. Choose **Decline** if the codes differ or the request was unexpected.
@@ -34,8 +45,6 @@ Start on **Workspace → Home** on both computers. In this example, A has the ke
 The 60-second window controls when a new request can arrive. Once both screens show a code on current builds, A has up to two minutes to choose features. B gets up to two minutes to review them once the request arrives. Either person can decline at any time before confirming.
 
 To pair without granting access, select **Pair only** and confirm with **Codes match · Pair only** on both computers.
-
-**If a Home button is missing**, open **Workspace → Devices** and choose **Add device** if shown. On B, choose **Allow pairing on this computer** if pairing is closed. On A, select **Pair** beside B in **Nearby devices**. If an older build shows feature choices on both computers immediately, select matching features and confirm on each computer before the window closes.
 
 **When pairing again**, each computer starts with its own saved permissions. If B remembers A, compare **Requested now** with **Saved on this computer**. Change the selections as needed and check the summary before confirming. Choosing **Pair only** clears all selections on that computer.
 
@@ -47,7 +56,7 @@ If discovery misses a device, choose **More connection options → [Connect by a
 
 ## Mouse and keyboard
 
-Choose **Mouse & keyboard** when pairing. Tetituts arranges detected displays automatically. Follow the prompt to move the pointer across the indicated edge and back. If control is unavailable, check **Settings → General → Control other devices** on the source and allow control on the receiver.
+Choose **Mouse & keyboard** when pairing. On builds with a guided trial, the arrow marks the active part of the edge. Follow it across and use the reverse arrow to come back. If you get stuck, choose **It didn’t work**, release any keys and mouse buttons, and try again. You can also choose **Finish later**. If control is unavailable, check **Settings → General → Control other devices** on the source and allow control on the receiver.
 
 On a Mac, open **Settings → System permissions**. Allow **Accessibility** to receive control. To control another computer or use Shared pointer, allow both **Accessibility** and **Input Monitoring**.
 
@@ -59,7 +68,7 @@ Cross a connected edge to switch computers, or select the computer on **Home** a
 
 **Experimental.** On macOS and Windows you can use a single visible cursor. Any participating mouse or trackpad moves it, and each keyboard types on the computer that shows it. This mode is off by default and works independently of the classic controller role.
 
-1. Pair each participating computer with every other one and allow control in both directions.
+1. Pair each participating computer with every other one and allow control in both directions. If the pairing dialog shows **Shared pointer · Experimental**, expand it to choose **Shared pointer** in place of **Mouse & keyboard**. This choice requests permission. Each computer still controls whether the mode is enabled.
 2. Turn on **Settings → General → Share one pointer across devices** on each computer.
 3. Move a mouse to choose the starting computer. Follow the edge shown for the screen that currently holds the pointer. You can also choose **Bring pointer here** to bring the cursor back.
 
@@ -68,6 +77,8 @@ Cross a connected edge to switch computers, or select the computer on **Home** a
 ## Clipboard and files
 
 Selecting **Clipboard** on A and approving it on B lets you copy text on A and paste it on B. For the reverse direction, open **Workspace → Devices** on both computers. Let A read B’s clipboard and let B write to A’s clipboard. A controller is optional. Check the scope or pause sharing in **Sharing**. [Clipboard permissions](troubleshooting.md#clipboard-sharing)
+
+If **Home** shows arrows, read them from this computer's perspective. **A → B** sends from A to B, **A ← B** receives from B and **A ↔ B** allows both directions. They describe text permissions for connected devices. Check the destination by pasting a harmless sample. **Idle** means no eligible text exchange is available. **Paused** keeps new copies local, including after you resume. On builds without arrows, check each device in **Sharing**.
 
 For manual file offers, choose the recipient explicitly before sending. Check progress and resolve conflicts in **Sharing**. [Recover a file transfer](troubleshooting.md#recover-a-file-transfer)
 

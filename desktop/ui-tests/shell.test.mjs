@@ -342,6 +342,36 @@ test("K-15/K-18: pairing_prompt dari tab lain membuka Perangkat dan memfokuskan 
   } finally { delete Element.prototype.focus; shell.stop(); env.state.reset(); }
 });
 
+test("the network shortcut reveals the port editor before focusing it", async t => {
+  const { env, shell, doc } = await boot();
+  t.after(() => { shell.stop(); env.state.reset(); });
+  const port = doc.querySelector('[data-panel="settings"]').querySelector('[data-field="port"]');
+  port.focus = () => { if (port.closest("details")?.open) doc.activeElement = port; };
+  shell.ctx.show("settings", { network: true });
+  assert.ok(doc.activeElement === port);
+});
+
+test("Wayland help reveals disabled builds and focuses the switch only when it is available", async t => {
+  const { env, shell, doc } = await boot();
+  t.after(() => { shell.stop(); env.state.reset(); });
+  const toggle = doc.querySelector('[data-panel="settings"]').querySelector('[data-field="exp_wayland"]');
+  const state = { ...env.raw.state, backends:{session:"wayland", wayland:false, caps:[]} };
+  const render = status => env.ipc.emit(env.ipc.EVENTS.state, { ...state,
+    support:[{os:"linux_wayland", route:"lan", feature:"capture", status}] });
+  render("not-in-build");
+  const box = toggle.closest("details");
+  const summary = box.querySelector("summary");
+  summary.focus = () => { doc.activeElement = summary; };
+  toggle.focus = () => { doc.activeElement = toggle; };
+  shell.ctx.show("settings", { wayland:true });
+  assert.ok(box.open && doc.activeElement === summary);
+  shell.ctx.show("home");
+  render("pending-validation");
+  shell.ctx.show("settings", { wayland:true });
+  assert.ok(doc.activeElement === toggle);
+  assert.equal(env.ipc.calls().filter(c => c.cmd === "settings_set").length, 0);
+});
+
 test("the shared pointer shortcut focuses its setting without changing the switch", async t => {
   const { env, shell, doc, visible } = await boot();
   t.after(() => { shell.stop(); env.state.reset(); });
@@ -352,6 +382,8 @@ test("the shared pointer shortcut focuses its setting without changing the switc
   assert.ok(visible("settings"));
   assert.ok(doc.activeElement === toggle);
   assert.equal(toggle.checked, before);
+  const help = doc.querySelector('[data-role="shared-pointer-note"]').closest("details");
+  if (help) assert.equal(help.open, true);
 });
 
 test("pairing_result dan event pairing lain tidak memindahkan tab", async () => {

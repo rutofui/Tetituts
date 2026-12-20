@@ -33,14 +33,33 @@ export function clipboardScope(state) {
   if (!peers.length) return { kind: "offline", summary: "No paired device is connected." };
   const supported = peers.filter(p => p.text);
   if (!supported.length) return { kind: "unsupported", summary: "No connected device supports clipboard text." };
-  const allowed = supported.filter(p => p.outgoing);
-  if (!allowed.length) return {
-    kind: "blocked", summary: "No connected device has permission to receive text.",
-    canReceive: supported.some(p => p.incoming),
+  // Describe each pair of grants separately. An outbound grant for B and
+  // an inbound grant for C must never look like two-way access to either.
+  const both = supported.filter(p => p.outgoing && p.incoming);
+  const send = supported.filter(p => p.outgoing && !p.incoming);
+  const receive = supported.filter(p => !p.outgoing && p.incoming);
+  if (!both.length && !send.length && !receive.length) return {
+    kind: "blocked", summary: "No text access. Review permissions on both computers.", review: true,
   };
-  const names = allowed.slice(0, 2).map(p => deviceLabel(state, p.id)).join(", ");
-  const more = allowed.length > 2 ? ` + ${allowed.length - 2} more` : "";
-  return { kind: "allowed", summary: `Allowed to receive text · ${names}${more}` };
+  const local = deviceLabel(state, state.me?.id);
+  const lines = [];
+  function direction(group, label, arrow) {
+    if (!group.length) return;
+    const names = group.slice(0, 2).map(p => deviceLabel(state, p.id)).join(", ");
+    const more = group.length > 2 ? ` + ${group.length - 2} more` : "";
+    lines.push(`${label} · ${local} ${arrow} ${names}${more}`);
+  }
+  direction(both, "Both ways", "↔");
+  direction(send, "Send only", "→");
+  direction(receive, "Receive only", "←");
+  const limited = supported.some(p => (p.outgoing || p.incoming) && !p.mesh);
+  if (limited) lines.push("Automatic text sharing may require an update. Check both computers.");
+  return {
+    kind: both.length || send.length ? "allowed" : "receive",
+    summary: lines.join("\n"),
+    automatic: supported.some(p => p.outgoing && p.mesh),
+    review: limited || both.length !== supported.length || both.length > 2,
+  };
 }
 
 export function clipboardSummary(state) {

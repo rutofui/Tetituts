@@ -14,10 +14,12 @@ const state = events.app_state;
 const [pc] = state.peers;
 pc.monitors = pc.monitors.slice(0, 1);
 pc.their_perms.control = true;
+pc.caps.push("clip_mesh");
 pc.name = "Studio PC";
 state.me.name = state.settings.name = "MacBook Pro";
 state.settings.receive_dir = "/Users/demo/Downloads";
 state.os_permissions.accessibility = "granted";
+state.os_permissions.listen_events = "granted";
 state.layout.doc.devices[1].monitors = state.layout.doc.devices[1].monitors.slice(0, 1);
 for (const device of state.layout.detected) device.monitors = device.monitors.slice(0, 1);
 Object.assign(state.layout.doc, { unplaced: [], unplaced_monitors: [] });
@@ -37,6 +39,8 @@ const entry = `import * as ipc from "./lib/ipc.js";
 
 async function capture(browser, colorScheme) {
   const page = await browser.newPage({
+    // The example controller is a Mac even when screenshots run on Windows or Linux.
+    userAgent: "Tetituts workspace fixture (macOS)",
     colorScheme, viewport: { width: 1040, height: 660 }, deviceScaleFactor: 1.5,
     reducedMotion: "reduce", locale: "en-US",
   });
@@ -62,6 +66,8 @@ async function capture(browser, colorScheme) {
   await page.goto("https://fixture.invalid/frame.html");
   const app = page.frameLocator("iframe");
   await app.locator(".home-screen[data-receiving=true]").waitFor();
+  await app.getByText("Ctrl + Option + Shift + Esc", { exact: true }).waitFor();
+  await app.locator("[data-panel=home]").getByText("Both ways · MacBook Pro ↔ Studio PC", { exact: true }).waitFor();
   await app.locator("body").evaluate(() => document.fonts.ready);
   await page.screenshot({
     path: path.resolve(__dirname, "..", `workspace-${colorScheme}.png`),

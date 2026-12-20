@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tauri::Manager;
 
-const TIMEOUT: Duration = Duration::from_secs(30);
+// Offscreen WKWebView throttles timers even with a responsive page. Allow
+// the entire mock-IPC sequence to finish without changing any action checks.
+const TIMEOUT: Duration = Duration::from_secs(if cfg!(target_os = "macos") { 95 } else { 30 });
 const MAX_ACTIONS: usize = 200;
 const MAX_TEXT: usize = 2000;
 
@@ -159,7 +161,10 @@ pub fn run(report: Option<PathBuf>, mut context: tauri::Context<tauri::Wry>) -> 
                     &handle,
                     &failure(
                         "timeout",
-                        "The self-test page did not report within 30 seconds.",
+                        &format!(
+                            "The self-test page did not report within {} seconds.",
+                            TIMEOUT.as_secs()
+                        ),
                     ),
                 );
             });

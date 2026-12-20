@@ -9,7 +9,9 @@ async function boot(t, extra = {}) {
   const s = raw.state;
   Object.assign(s, { transfers: [], focus: {mode: "local"}, controlled_by: null, pointer_on: null, pairing: {} });
   s.peers[0].their_perms.control = true;
+  s.peers[0].caps.push("clip_mesh");
   s.os_permissions.listen_events = "granted";
+  s.os_permissions.accessibility = "granted";
   const { ipc, fake } = await setupFake(raw);
   ipc.useFake({ ...fake, handlers: { ...fake.handlers, focus_set() {}, clipboard_pause() {}, ...(typeof extra === "function" ? extra(s) : extra) } });
   const doc = createDocument();
@@ -385,6 +387,72 @@ test("Incoming, shared and Broadcast sessions never offer a conflicting direct s
   assert.equal(el("[data-session-return]").textContent, "Stop Broadcast");
 });
 
+test("Home shows the active crossing and its reverse without offering shared pointer a direct switch", async t => {
+  const { shell, peer, s, emit, home, select, button, calls } = await boot(t);
+  shell.ctx.os = "windows";
+  const detail = () => home.querySelector('[id="home-details"]').querySelector("p").textContent;
+  const edges = () => home.querySelectorAll("[data-edge]").filter(e => !e.hidden).map(e => e.getAttribute("data-edge"));
+  select(peer.id).click();
+  assert.deepEqual(edges(), ["right"]);
+  emit({focus: { mode:"remote", peer:peer.id }});
+  assert.deepEqual(edges(), ["left"]);
+  assert.match(detail(), /left edge of Display 2/);
+  const shared = { settings:{ ...s.settings, shared_pointer:true }, me:{ ...s.me, controller:false }, pointer_on:s.me.id };
+  emit(shared);
+  assert.deepEqual(edges(), []);
+  assert.match(detail(), /Shared pointer/i);
+  peer.caps.push("shared_pointer");
+  emit({ ...shared, pointer_on:null });
+  assert.deepEqual(edges(), []);
+  assert.match(detail(), /Move a mouse.*starting screen/);
+  emit({ ...shared, pointer_on:null, backends:{ session:"windows", caps:["control_target"] } });
+  assert.match(detail(), /input.*this computer/i);
+  assert.doesNotMatch(detail(), /Move a mouse/);
+  emit(shared);
+  assert.deepEqual(edges(), ["right"]);
+  assert.match(detail(), /right edge of Display 1/);
+  assert.ok(button("control-peer").hidden);
+  emit({ ...shared, pointer_on:peer.id });
+  assert.deepEqual(edges(), ["left"]);
+  assert.match(detail(), /left edge of Display 2/);
+  emit({ ...shared, session_blocked:true });
+  assert.deepEqual(edges(), []);
+  assert.doesNotMatch(detail(), /edge/);
+  emit({ ...shared, shared_controllers:[{device:peer.id}] });
+  assert.deepEqual(edges(), []);
+  assert.match(detail(), /Receiving input/);
+  peer.my_perms.control = false;
+  emit(shared);
+  assert.deepEqual(edges(), []);
+  assert.match(detail(), /both directions/);
+  assert.equal(calls("focus_set").length, 0);
+});
+
+test("Wayland guides a local user across a real edge instead of requesting a switch without capture", async t => {
+  const { shell, peer, s, emit, home, select, button, calls } = await boot(t);
+  shell.ctx.os = "linux";
+  const backends = { session:"wayland", wayland:true, caps:["control_source"] };
+  const detail = () => home.querySelector('[id="home-details"]').querySelector("p").textContent;
+  select(peer.id).click();
+  emit({ backends });
+  assert.match(detail(), /right edge of Display 1/);
+  assert.ok(button("control-peer").hidden);
+  assert.ok(home.querySelectorAll("[data-edge]").some(e => !e.hidden));
+  assert.equal(await shell.ctx.controlPeer(peer.id), false);
+  emit({ backends, layout:{ ...s.layout, routes:[] } });
+  assert.match(detail(), /Arrange displays/);
+  assert.doesNotMatch(detail(), /Control button/);
+  assert.ok(!button("fix-control").hidden);
+  emit({ backends:{ ...backends, caps:["control_target"] } });
+  assert.match(detail(), /Wayland.*capture/i);
+  assert.ok(home.querySelectorAll("[data-edge]").every(e => e.hidden));
+  emit({ backends, focus:{ mode:"remote", peer:peer.id } });
+  assert.match(detail(), /left edge of Display 2/);
+  emit({ backends:{ session:"x11", caps:["control_source"] } });
+  assert.ok(!button("control-peer").hidden);
+  assert.equal(calls("focus_set").length, 0);
+});
+
 test("taking back shared control completes when the last controller leaves without moving the pointer", async t => {
   const { shell, peer, s, emit, select, el, button, calls } = await boot(t, { take_over() {} });
   select(peer.id).click();
@@ -482,7 +550,8 @@ test("completion before an IPC reply cannot release a later request", async t =>
 
 test("Manual control and a valid direct edge are independent", async t => {
   const { peer, s, button, emit, select, calls } = await boot(t);
-  assert.match(crossing(s, peer.id), /right edge of Display 1, about 48% from the top/);
+  assert.match(crossing(s, peer.id), /right edge of Display 1, near the middle/);
+  assert.match(crossing(s, s.me.id, peer.id), /left edge of Display 2/);
   s.layout.routes = [];
   assert.equal(crossing(s, peer.id), "");
   assert.equal(controlReason(s, peer), "");
@@ -501,7 +570,7 @@ test("Manual control and a valid direct edge are independent", async t => {
 
 test("Home shows sharing scope and never invents receipt or silently sends files", async t => {
   const { s, el, button, emit, calls } = await boot(t);
-  assert.match(el("[data-home-clipboard]").textContent, /Allowed to receive text · Office PC/);
+  assert.equal(el("[data-home-clipboard]").textContent, "Both ways · MacBook Ahmad ↔ Office PC");
   button("toggle-clipboard").click();
   assert.deepEqual(calls("clipboard_pause").at(-1).args, {on:true});
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -535,11 +604,12 @@ test("Clipboard sync distinguishes its switch from send and receive access", asy
   emit({ peers: [recipient] });
   assert.equal(status.textContent, "On");
   assert.equal(clip.getAttribute("aria-checked"), "true");
-  assert.match(scope.textContent, /receive-only/);
+  assert.equal(scope.textContent, "Receive only · MacBook Ahmad ← Office PC");
   assert.ok(!review.hidden);
   recipient.my_perms.clip_write = false;
   emit({ peers: [recipient] });
-  assert.equal(scope.textContent, "No text recipients.");
+  assert.equal(scope.textContent, "No text access. Review permissions on both computers.");
+  assert.equal(status.textContent, "Idle");
 
   const title = el("[data-clipboard-title]");
   const transfer = el('[data-panel="transfer"]');
@@ -570,11 +640,33 @@ test("Clipboard sync distinguishes its switch from send and receive access", asy
   for (const changes of [{ online: false }, { pending_pair: true }, { caps: ["clip_files"] }]) {
     emit({ peers: [{ ...recipient, ...changes }] });
     assert.ok(review.hidden);
-    assert.doesNotMatch(scope.textContent, /No text recipients|receive-only/);
+    assert.doesNotMatch(scope.textContent, /No text access|Receive only/);
+    assert.equal(status.textContent, "Idle");
   }
   emit({ clipboard: null });
   assert.equal(status.textContent, "");
   assert.ok(clip.disabled && review.hidden);
+});
+
+test("Home shows clipboard directions separately, without implying delivery or changing permissions", async t => {
+  const { peer, s, el, button, emit, calls } = await boot(t);
+  const hint = () => el("[data-home-clipboard]").textContent;
+  const second = { ...peer, name: "Studio", id: "9".repeat(64),
+    their_perms: { ...peer.their_perms, clip_write: false } };
+  const send = { ...peer, my_perms: { ...peer.my_perms, clip_write: false } };
+  emit({ peers: [send] });
+  assert.equal(hint(), "Send only · MacBook Ahmad → Office PC");
+  assert.ok(!button("review-clipboard").hidden);
+  emit({ peers: [send, second] });
+  assert.equal(hint(), "Send only · MacBook Ahmad → Office PC\nReceive only · MacBook Ahmad ← Studio");
+  emit({ peers: [peer, { ...second, online: false }] });
+  assert.equal(hint(), "Both ways · MacBook Ahmad ↔ Office PC");
+  emit({ peers:[{ ...peer, caps:["clip_text"] }] });
+  assert.match(hint(), /Both ways.*Office PC\n.*update/);
+  assert.ok(!button("review-clipboard").hidden);
+  emit({ peers: [peer, second], clipboard: { ...s.clipboard, paused: true } });
+  assert.doesNotMatch(hint(), /Office PC|Studio/);
+  assert.equal(calls("peer_set_perms").length + calls("clipboard_send").length, 0);
 });
 
 test("A shortcut conflict survives unrelated state updates and a status recheck respects newer events", async t => {

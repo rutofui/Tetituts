@@ -20,6 +20,12 @@ const base = () => structuredClone(readRawFixtures().state);
 // The complete fixture exercises both incoming control and a stale broadcast.
 // Start ordinary manual control tests from a single, local session.
 const localState = () => ({ ...base(), controlled_by: null, focus: { mode: "local" } });
+const controlReadyState = () => {
+  const s = localState();
+  s.os_permissions.accessibility = "granted";
+  s.os_permissions.listen_events = "granted";
+  return s;
+};
 
 const NOOPS = Object.fromEntries(["peer_connect", "peer_disconnect", "peer_forget", "focus_set", "peer_set_perms", "peer_set_options", "pairing_open", "pairing_close", "pairing_confirm", "pair_with"].map((c) => [c, () => undefined]));
 
@@ -58,6 +64,25 @@ test("Devices distinguishes direct, relayed, unknown and offline routes and upda
   p.online = false;
   m.panel.update(s);
   assert.equal(label(), undefined);
+});
+
+test("a latency sample updates the label in place without replacing focused permission controls", async t => {
+  const s = localState(), p = s.peers[0];
+  const m = await open(s);
+  t.after(() => m.panel.unmount());
+  const row = () => q(m, `[data-peer="${p.id}"]`);
+  const input = row().querySelector("[data-perm]");
+  assert.ok(input);
+  m.doc.activeElement = input;
+  for (const latency of [12, 15, 0]) {
+    p.route.rtt_ms = latency;
+    m.panel.update(structuredClone(s));
+    assert.ok(input === row().querySelector("[data-perm]"));
+    assert.ok(input === m.doc.activeElement);
+    const text = row().querySelector('[data-field="route"]').textContent;
+    if (latency) assert.ok(text.endsWith(`${latency} ms`));
+    else assert.doesNotMatch(text, /round trip/);
+  }
 });
 
 test("slow route notice waits for idle, survives snapshots and cools down across reconnects", async () => {
@@ -126,11 +151,12 @@ test("pintasan kembali yang terpasang tampil sebelum dan selama kendali", async 
   s.peers[0].their_perms = { ...s.peers[0].their_perms, control: true };
   const m = await open(s, { os: "macos" });
   const peers = q(m, '[data-section="peers"]');
-  assert.match(peers.querySelector('[id="dev-return-shortcut"]').textContent, /Option \+ Cmd \+ Q/);
+  assert.ok(!peers.querySelector('[id="dev-return-shortcut"]'));
   assert.ok(q(m, `[data-peer="${P3}"] [data-action="focus"]`).disabled);
   assert.match(q(m, `[data-peer="${P3}"] [data-field="control-why"]`).textContent, /Accessibility/);
   s.os_permissions.accessibility = "granted";
   m.panel.update(s);
+  assert.match(peers.querySelector('[id="dev-return-shortcut"]').textContent, /Option \+ Cmd \+ Q/);
   assert.equal(q(m, `[data-peer="${P3}"] [data-action="focus"]`).getAttribute("aria-describedby"), "dev-return-shortcut");
   m.panel.update({ ...s, focus: { mode: "remote", peer: P3 } });
   assert.ok(!q(m, '[id="dev-return-shortcut"]'), "the session bar now owns the shortcut");
@@ -153,13 +179,13 @@ test("state null/kosong aman dan update berulang tidak menggandakan", async () =
   m.panel.unmount();
 });
 
-test("pintasan dari daftar kosong membuka Koneksi dan Pengaturan", async () => {
+test("first discovery offers a manual address without requiring a trip to Settings", async () => {
   const targets = [];
   const s = base(); s.peers = []; s.candidates = []; s.me.controller = false;
   const m = await open(s, { show: (name) => targets.push(name) });
   q(m, '[data-action="connect-address"]').click();
-  q(m, '[data-action="settings"]').click();
-  assert.deepEqual(targets, ["connect", "settings"]);
+  assert.ok(q(m, '[data-hint="controller"]').closest("[hidden]"));
+  assert.deepEqual(targets, ["connect"]);
 });
 
 test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", async () => {
@@ -310,7 +336,7 @@ test("hitung mundur, sisa percobaan, penutupan, tutup jendela", async () => {
 });
 
 test("aksi peer memakai argumen K-5", async () => {
-  const s = localState();
+  const s = controlReadyState();
   s.peers[0].their_perms = { ...s.peers[0].their_perms, control: true }; // Kendalikan hanya aktif bila diizinkan
   const m = await open(s);
   const row = q(m, `[data-peer="${P3}"]`);
@@ -336,7 +362,8 @@ test("aksi peer memakai argumen K-5", async () => {
   const sw = q(m, `[data-peer="${P3}"] [data-option="swap_ctrl_cmd"]`);
   sw.checked = false; sw.dispatch("change"); await tick();
   assert.deepEqual(cmds(m, "peer_set_options")[0].args, { peer: P3, auto_connect: true, swap_ctrl_cmd: false });
-  assert.match(q(m, `[data-peer="${P3}"] [data-field="their_perms"]`).textContent, /read the clipboard/);
+  const grants = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`);
+  assert.ok(grants.querySelectorAll("li").some(item => /read the clipboard/.test(item.textContent)));
 });
 
 test("Pairing waits for the matching result before admitting another candidate", async () => {
@@ -765,9 +792,9 @@ test("m-7: Tidak cocok selalu menutup dialog walau pairing_confirm gagal", async
 const ESC = () => ({ key: "Escape", flag: {}, preventDefault() { this.flag.p = true; } });
 const focusDialog = (m) => { m.root.ownerDocument.activeElement = q(m, '[role="dialog"]'); };
 
-for (const initiator of [false, true]) {
-  test(`pairing freezes the submitted permissions and supports retry (initiator=${initiator})`, () => withDom(async (focused) => {
-    const m = await open();
+for (const os of ["windows", "macos", "linux"]) for (const initiator of [false, true]) {
+  test(`pairing freezes the submitted permissions and supports retry (${os}, initiator=${initiator})`, () => withDom(async (focused) => {
+    const m = await open(base(), { os });
     let fail;
     await remount(m, base(), { pairing_confirm: () => new Promise((_, reject) => { fail = reject; }) });
     const event = prompt({ initiator });
@@ -787,6 +814,9 @@ for (const initiator of [false, true]) {
     assert.deepEqual(submitted, initiator ? { ...perms, make_controller } : perms);
     assert.match(q(m, '[id="dev-pair-wait"]').textContent, /Closing this dialog keeps pairing in progress/);
     assert.ok(controls.every((input) => input.disabled && input.hasAttribute("disabled")));
+    const alternate = q(m, '[data-preset="shared"]')?.closest("details");
+    if (os === "linux") assert.equal(alternate, undefined);
+    else assert.equal(alternate.hidden, true);
     for (const input of controls) {
       input.checked = !input.checked;
       input.dispatch("change");
@@ -798,6 +828,7 @@ for (const initiator of [false, true]) {
     fail({ message: "Try again" });
     await tick();
     assert.ok(focused.at(-1) === q(m, '[role="dialog"]'));
+    if (os !== "linux") assert.equal(alternate.hidden, false);
     assert.ok(controls.every((input) => !input.disabled && !input.hasAttribute("disabled")));
     const control = q(m, '[data-dperm="control"]');
     control.checked = !control.checked;
@@ -941,7 +972,7 @@ test("m-7: Tab dan Shift+Tab terkurung di dalam dialog", async () => {
     const m = await open();
     const doc = m.root.ownerDocument;
     m.ipc.emit(PAIRING, prompt());
-    const first = q(m, '[data-preset="none"]'), last = q(m, '[data-action="pair-reject"]');
+    const first = q(m, '[data-preset="control"]'), last = q(m, '[data-action="pair-reject"]');
     doc.activeElement = last;
     let e = TAB(); focused.length = 0; doc.dispatch("keydown", e);
     assert.ok(e.flag.p); assert.ok(focused.length === 1 && focused[0] === first);
@@ -961,10 +992,10 @@ test("n-9: izin dari lawan jelas arahnya", async () => {
   const s = base();
   s.peers[0].their_perms = { control: false, broadcast: false, clip_read: false, clip_write: false, files_send: true, files_receive: true };
   const m = await open(s);
-  const t = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`).textContent;
-  assert.match(t, /^What Office PC allows this computer to do:/);
-  assert.match(t, /receive files from Office PC/);
-  assert.match(t, /send files to Office PC/);
+  const grants = q(m, `[data-peer="${P3}"] [data-field="their_perms"]`);
+  assert.equal(grants.querySelector("strong").textContent, "Access granted by Office PC");
+  assert.deepEqual(grants.querySelectorAll("li").map(item => item.textContent),
+    ["receive files from Office PC", "send files to Office PC"]);
 });
 
 test("Pairing uses English terminology in visible and accessible labels", async () => {
@@ -1166,8 +1197,25 @@ test("label izin menyebut siapa melakukan apa ke siapa", async () => {
   assert.equal(labelOf(d, '[data-dperm="control"]'), "Allow Office PC to control this computer");
 });
 
+test("Wayland controls follow portal changes and keep the edge route available", async () => {
+  const s = controlReadyState();
+  s.peers[0].their_perms.control = true;
+  s.backends = { session:"wayland", wayland:true, caps:["control_source"] };
+  const m = await open(s, { os:"linux" });
+  const focus = () => q(m, `[data-peer="${P3}"] [data-action="focus"]`);
+  const why = () => q(m, `[data-peer="${P3}"] [data-field="control-why"]`);
+  assert.ok(focus().hasAttribute("disabled"));
+  assert.match(why().textContent, /Wayland.*right edge of Display 1/);
+  m.panel.update({ ...s, backends:{ ...s.backends, caps:[] } });
+  assert.match(why().textContent, /Wayland.*capture/i);
+  m.panel.update({ ...s, backends:{ session:"x11", caps:["control_source"] } });
+  assert.ok(!focus().hasAttribute("disabled"));
+  assert.equal(cmds(m, "focus_set").length, 0);
+  m.panel.unmount();
+});
+
 test("Kendalikan nonaktif dengan alasan bila pasti gagal", async () => {
-  const s = localState();
+  const s = controlReadyState();
   s.peers[0].their_perms = { ...s.peers[0].their_perms, control: false };
   const m = await open(s);
   const focus = () => q(m, `[data-peer="${P3}"] [data-action="focus"]`);
@@ -1176,7 +1224,7 @@ test("Kendalikan nonaktif dengan alasan bila pasti gagal", async () => {
   assert.match(why.textContent, /Allow this computer to control Office PC/);
   assert.equal(focus().getAttribute("aria-describedby"), why.getAttribute("id"));
   // Bukan pengendali: alasan sudah ada di petunjuk atas; tombol merujuk ke sana.
-  const s2 = localState();
+  const s2 = controlReadyState();
   s2.me.controller = false;
   s2.peers[0].their_perms = { ...s2.peers[0].their_perms, control: true };
   m.panel.update(s2);
@@ -1184,7 +1232,7 @@ test("Kendalikan nonaktif dengan alasan bila pasti gagal", async () => {
   assert.equal(focus().getAttribute("aria-describedby"), "dev-controller-hint");
   assert.ok(!q(m, `[data-peer="${P3}"] [data-field="control-why"]`));
   // Diizinkan dan pengendali: aktif.
-  const s3 = localState();
+  const s3 = controlReadyState();
   s3.peers[0].their_perms = { ...s3.peers[0].their_perms, control: true };
   m.panel.update(s3);
   assert.ok(!focus().hasAttribute("disabled"));
@@ -1645,8 +1693,13 @@ test("pointer bersama tanpa peran pengendali: petunjuk tidak menyebut mouse belu
   assert.match(note.textContent, /Connect a compatible device/);
   s.peers[0].caps.push("shared_pointer");
   s.peers[0].their_perms.control = true;
+  s.backends = { session:"macos", caps:["control_target"] };
   m.panel.update(s);
-  assert.match(note.textContent, /Waiting for a pointer holder/);
+  assert.doesNotMatch(note.textContent, /Move a mouse/);
+  s.os_permissions.accessibility = s.os_permissions.listen_events = "granted";
+  s.backends.caps.push("shared_pointer");
+  m.panel.update(s);
+  assert.match(note.textContent, /Move a mouse.*starting screen/);
   m.panel.update({ ...s, pointer_on: s.peers[0].id });
   assert.ok(note.hidden, "shell announces the receiver once");
   const linux = await open(s, { os: "linux" });
@@ -1750,7 +1803,7 @@ test("Devices resolves peer and both clipboard permission shortcuts by stable id
 });
 
 test("Devices delegates control once, uses the unique label, and blocks competing requests", async () => {
-  const s = localState();
+  const s = controlReadyState();
   s.peers[1].name = s.peers[0].name;
   s.peers[0].their_perms.control = true;
   let pending = false;
@@ -2339,8 +2392,15 @@ test("a first control trial requires a real route and never generates input", as
   s.os_permissions.accessibility = "granted";
   m.panel.update({ ...s, layout: { ...s.layout, routes: [] } });
   assert.ok(!next.querySelector('[data-action="next-help"]'));
+  assert.ok(!next.querySelector('[data-crossing]'));
   m.panel.update(s);
-  assert.match(next.querySelector("p").textContent, /Return using the tray.*right edge.*and back/);
+  assert.match(next.querySelector("p").textContent, /Return using the menu bar.*right edge.*and back/);
+  const trial = next.querySelector('[data-crossing="right"]');
+  assert.equal(trial.getAttribute("aria-hidden"), "true");
+  assert.deepEqual(trial.children.map(x => x.textContent), ["1", "2"]);
+  assert.equal(trial.querySelector('[data-segment="right"]').style.height, 1080 / 1117 * 100 + "%");
+  assert.doesNotMatch(next.querySelector("p").textContent, /%/);
+  assert.ok(!q(m, '[aria-describedby="dev-return-shortcut"]') || q(m, '[id="dev-return-shortcut"]'));
   for (const [focus, expected] of [
     [{ mode: "remote", peer: P3 }, /Office PC.*left edge.*return/],
     [{ mode: "remote", peer: P2 }, /Return to this computer/],
@@ -2349,6 +2409,9 @@ test("a first control trial requires a real route and never generates input", as
     m.panel.update({ ...s, focus });
     assert.match(next.querySelector("p").textContent, expected);
     assert.doesNotMatch(next.querySelector("p").textContent, /right edge/);
+    if (focus.peer === P3) {
+      assert.deepEqual(next.querySelector('[data-crossing="left"]').children.map(x => x.textContent), ["2", "1"]);
+    } else assert.ok(!next.querySelector("[data-crossing]"));
   }
   m.panel.update({ ...s, controlled_by: { peer: P2 } });
   assert.match(next.querySelector("p").textContent, /Take back control/);
@@ -2357,10 +2420,43 @@ test("a first control trial requires a real route and never generates input", as
   assert.deepEqual(shown.pop(), ["layout", P3]);
   assert.equal(cmds(m, "layout_apply").length, 0);
   next.querySelector('[data-action="next-help"]').click();
+  assert.match(next.querySelector("p").textContent, /Release all keys/);
+  next.querySelector('[data-action="next-retry"]').click();
+  assert.ok(next.querySelector('[data-action="trial-done"]'));
+  next.querySelector('[data-action="next-help"]').click();
   next.querySelector('[data-action="next-layout"]').click();
   assert.deepEqual(shown, ["layout"]);
   assert.equal(cmds(m, "focus_set").length, 0);
   m.panel.unmount();
+});
+
+test("first pairing offers classic control first and labels shared pointer as an optional replacement", async t => {
+  const s = localState();
+  s.peers = [];
+  s.me.controller = false;
+  const m = await open(s, { os: "windows" });
+  t.after(() => m.panel.unmount());
+  m.ipc.emit(PAIRING, prompt({ initiator: true, supports_requests: true }));
+  assert.equal(q(m, "[data-preset]").getAttribute("data-preset"), "control");
+  const shared = q(m, '[data-preset="shared"]');
+  const classic = q(m, '[data-preset="control"]');
+  const alternate = shared.closest("details");
+  assert.ok(alternate && !alternate.hasAttribute("open"));
+  assert.match(alternate.querySelector("summary").textContent, /Experimental/);
+  assert.equal(classic.getAttribute("aria-pressed"), "false");
+  assert.equal(shared.getAttribute("aria-pressed"), "false");
+  assert.ok(!Object.values(flags(m, "data-dperm")).some(Boolean));
+  classic.click();
+  q(m, '[data-preset="files"]').click();
+  alternate.setAttribute("open", "");
+  shared.click();
+  assert.equal(classic.getAttribute("aria-pressed"), "false");
+  assert.match(alternate.querySelector("summary").textContent, /selected/);
+  classic.click();
+  assert.equal(shared.getAttribute("aria-pressed"), "false");
+  assert.equal(flags(m, "data-dperm").control, false);
+  assert.ok(flags(m, "data-dperm").files_send);
+  assert.equal(cmds(m, "pairing_confirm").length, 0);
 });
 
 test("file options apply to one peer and report the current screen edge", async () => {
@@ -2372,7 +2468,9 @@ test("file options apply to one peer and report the current screen edge", async 
   const m = await open(s, { os: "windows" });
   const row = () => q(m, `[data-peer="${P3}"]`);
   const option = key => row().querySelector(`[data-option="${key}"]`);
-  assert.match(row().querySelector('[data-field="edge-hint"]').textContent, /right edge/);
+  const hint = () => row().querySelector('[data-field="edge-hint"]').textContent;
+  assert.match(hint(), /off.*right edge/i);
+  assert.doesNotMatch(hint(), /send immediately/);
   const enable = key => {
     const input = option(key);
     assert.equal(input.checked, false);
@@ -2380,6 +2478,7 @@ test("file options apply to one peer and report the current screen edge", async 
     input.dispatch("change");
   };
   enable("edge_send");
+  assert.match(hint(), /right edge.*before you release/);
   enable("accept_direct");
   await tick();
   assert.deepEqual(cmds(m, "peer_set_options").map(c => c.args), [
@@ -2387,6 +2486,8 @@ test("file options apply to one peer and report the current screen edge", async 
     { peer: P3, files: { edge_send: true, cross_screen: false, allow_drop: false, accept_direct: true } },
   ]);
   enable("cross_screen");
+  assert.match(hint(), /compatible Tetituts/);
+  assert.doesNotMatch(hint(), /before you release/);
   enable("allow_drop");
   await tick();
   assert.equal(option("edge_send").checked, false);
@@ -2557,7 +2658,9 @@ test("Finder can send and receive cross-screen without enabling instant edge sen
   p.caps = [...p.caps, "folder_drag"];
   const m = await open(s, { os: "macos" });
   const row = q(m, '[data-peer="' + P3 + '"]');
-  assert.match(row.querySelector('[data-field="edge-hint"]').textContent, /Finder.*left edge.*Explorer/);
+  const hint = () => row.querySelector('[data-field="edge-hint"]').textContent;
+  assert.match(hint(), /off.*left edge/i);
+  assert.doesNotMatch(hint(), /Drag from Finder/);
   assert.match(row.querySelector('[data-action="drag-permissions"]').textContent, /Review Mac permissions/);
   assert.ok(!row.querySelector('[data-option="edge_send"]'));
   for (const key of ["cross_screen", "allow_drop"]) {
@@ -2569,6 +2672,12 @@ test("Finder can send and receive cross-screen without enabling instant edge sen
   await tick();
   assert.deepEqual(cmds(m,"peer_set_options").at(-1).args.files,
     { edge_send:false, cross_screen:true, allow_drop:true, accept_direct:false });
+  assert.match(hint(), /Accessibility/);
+  assert.doesNotMatch(hint(), /Drag from Finder/);
+  s.os_permissions.accessibility = s.os_permissions.listen_events = "granted";
+  p.options.files = {cross_screen:true, allow_drop:true};
+  m.panel.update(s);
+  assert.match(q(m, '[data-field="edge-hint"]').textContent, /Finder.*left edge.*Explorer/);
   m.panel.unmount();
 });
 
@@ -2584,5 +2693,7 @@ test("Windows explains when the connected Mac needs a newer build", async () => 
   p.caps.push("folder_drag");
   m.panel.update(s);
   assert.match(hint(), /Explorer.*right edge.*Finder/);
+  assert.match(hint(), /allow.*drops/i);
+  assert.match(hint(), /Esc/);
   m.panel.unmount();
 });

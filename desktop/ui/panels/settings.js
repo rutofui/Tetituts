@@ -2,7 +2,7 @@ import { KEY_LABELS, modifierLabels } from "../lib/keyboard.js";
 import { EVENTS } from "../lib/ipc.js";
 import { element, listenerScope } from "../lib/dom.js";
 import { createSettingsDraft, displayFolder, patchKey } from "../lib/settings.js";
-import { supportFor, localOs, matrixOs, availableBackends, renderSupportLabel, bleProblem, LABEL_UNVERIFIED, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
+import { supportFor, localOs, matrixOs, availableBackends, renderSupportLabel, bluetoothHint, LABEL_UNVERIFIED, LABEL_NOT_IN_BUILD, LABEL_NOT_DONE } from "../lib/support.js";
 
 export { chordValid, validateSettings } from "../lib/settings.js";
 
@@ -75,7 +75,9 @@ export function mount(root, ctx) {
   const os = ctx.os ?? localOs();
   const device = group("computer", "This computer");
   line(device, "name", "Device name", "text");
-  const port = line(device, "port", "Connection port", "number");
+  const network = el("details", { class: "settings-network" });
+  network.append(el("summary", {}, "Change connection port"));
+  const port = line(network, "port", "Connection port", "number");
   const portNote = el("p", { class: "settings-hint", "data-role": "port-note", id: "settings-port-note" },
     "After you change the port, other devices must reconnect using the new port.");
   portNote.hidden = true;
@@ -87,7 +89,7 @@ export function mount(root, ctx) {
   controls.listening.setAttribute("aria-describedby", "settings-listener");
   const retry = el("button", { type: "button", "data-action": "retry-listener" }, "Retry listening");
   retry.hidden = true;
-  incoming.append(listener, retry);
+  incoming.append(listener, retry, network);
   const startup = line(device, "autostart", "Launch Tetituts at sign-in", "checkbox");
   startup.append(el("p", { class: "settings-hint", id: "settings-startup-note" },
     os === "linux"
@@ -102,7 +104,7 @@ export function mount(root, ctx) {
   const sharedOff = os === "linux";
   const pointerNote = el("p", { class: "settings-hint", "data-role": "shared-pointer-note", id: "settings-shared_pointer-note" },
     sharedOff ? "Not supported on Linux yet."
-      : "Only one cursor stays visible. Any connected mouse or keyboard can control it. Turn this on for every device, pair every device with every other, and allow control in both directions.");
+      : "Only one cursor stays visible. Any connected mouse or keyboard can control it. Turn this on for every device, pair every device with every other, and allow control in both directions. Use Broadcast separately to send input to several computers at once.");
   if (sharedOff) pointer.append(pointerNote);
   else {
     const help = el("details", { class: "settings-learn" });
@@ -177,7 +179,7 @@ export function mount(root, ctx) {
   diagnostics.append(el("p", { class: "settings-hint" },
     "Event codes stay on this computer. The log uses up to 2 MiB and excludes input, names and addresses."));
   const diagnosticStatus = el("p", { class: "settings-hint", role: "status", "data-role": "diagnostics-status" });
-  const actions = el("div", { class: "settings-folder" });
+  const actions = el("div", { class: "settings-folder settings-log-actions" });
   for (const [cmd, label, success, failure] of [
     ["copy_diagnostics", "Copy diagnostics", "Diagnostics copied to the clipboard.", "Could not copy diagnostics. Try again."],
     ["open_log_folder", "Open log folder", "", "Could not open the log folder."],
@@ -312,6 +314,7 @@ export function mount(root, ctx) {
     const mismatch = s.listening && (!actual.listening || actual.port !== s.port);
     const endpoint = actual.listening ? `Listening on port ${actual.port}.` : "Not listening.";
     const status = mismatch ? `${endpoint} Saved port ${s.port} is unavailable. ${bindError}`.trim() : endpoint;
+    if (mismatch && listener.getAttribute("data-state") !== "error") network.open = true;
     if (listener.textContent !== status) listener.textContent = status;
     listener.setAttribute("data-state", mismatch ? "error" : actual.listening ? "listening" : "off");
     retry.hidden = !mismatch;
@@ -401,10 +404,7 @@ export function mount(root, ctx) {
       ? "Saving will disconnect Bluetooth sessions and stop discovery."
       : !backends.ble
       ? "Find nearby computers without Wi-Fi. Your system may ask for Bluetooth access."
-      : !radio ? "The Bluetooth adapter did not start. Check the adapter and restart Tetituts."
-      : bleProblem(radio.advertising, true) || (radio.advertising === "active"
-        ? "Discoverable. Open Network to find other computers."
-        : "Open Network to find other computers."));
+      : bluetoothHint(radio));
     const input = caps.includes("control_source") ? "Input capture available" : "Input capture unavailable";
     const target = caps.includes("control_target") ? "remote input ready" : "remote input not ready";
     const clipboard = caps.includes("clip_text") ? "text clipboard available" : "text clipboard unavailable";
@@ -528,6 +528,7 @@ export function mount(root, ctx) {
       const bad = Object.keys(invalid).filter((k) => request.errors[k]);
       for (const k of bad) invalid[k]()?.setAttribute("aria-invalid", "true");
       if (request.errors.chord) shortcut.open = true;
+      if (request.errors.port) network.open = true;
       invalid[bad[0]]?.()?.focus?.();
       errs[bad[0]]?.scrollIntoView?.({ block: "center" }); // keluar dari bawah bilah Save yang menempel
       return;

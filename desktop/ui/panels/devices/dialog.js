@@ -30,6 +30,15 @@ export function createPairingDialog(root, ctx, view, {
     }
   }
   function updateChoices(d) {
+    if (d.sharedLabel) {
+      const selected = d.mode === "shared";
+      d.sharedLabel.textContent = selected
+        ? "Shared pointer selected · Experimental" : "Shared pointer · Experimental";
+      // While waiting, only keep the shared option in the tab order if it
+      // explains the submitted choice. Restore it on a failed confirmation.
+      d.alternate.hidden = !!d.sent && !selected;
+      if (selected) d.alternate.setAttribute("open", "");
+    }
     for (const option of d.box.querySelectorAll("[data-preset]")) {
       option.setAttribute("aria-pressed", String(pairingSelected(d, option.getAttribute("data-preset"))));
       option.disabled = !!d.sent || d.waiting;
@@ -86,16 +95,31 @@ export function createPairingDialog(root, ctx, view, {
     }
     const who = d.name || "the other computer";
     const goals = el("div", { class: "dev-goals", role: "group", "aria-labelledby": "dev-goals-title" });
+    d.sharedLabel = null;
+    d.alternate = null;
     for (const [key, label] of pairingChoices) {
       if (key === "shared" && (ctx.os ?? localOs()) === "linux") continue;
       // For a new receiver show only requested features. On a repeat pairing
       // leave all shortcuts available so existing access can also be removed.
       if (d.review && !d.existing && key !== "none" && !pairingSelected(d, key)) continue;
-      goals.append(btn("pair-goal", label, () => {
+      const choice = btn("pair-goal", label, () => {
         if (d.sent || d.waiting || d !== dlg) return;
         togglePairingChoice(d, key, getState()?.me?.controller);
         updateChoices(d);
-      }, { "data-preset": key }));
+      }, { "data-preset": key });
+      if (key !== "shared") {
+        goals.append(choice);
+        continue;
+      }
+      // Leave requested access visible for the reviewer. Only collapse the
+      // alternative when it is neither requested nor selected.
+      d.alternate = el("details", { class: "dev-shared" });
+      if (d.review?.shared_pointer || d.mode === "shared") d.alternate.setAttribute("open", "");
+      d.sharedLabel = el("summary");
+      const description = el("p", { class: "dev-hint", id: "dev-shared-description" },
+        "Either computer can move one pointer. This replaces Mouse & keyboard and requires control in both directions.");
+      choice.setAttribute("aria-describedby", "dev-shared-description");
+      d.alternate.append(d.sharedLabel, description, choice);
     }
     if (!d.waiting) {
       const heading = d.review ? `Review access for ${who}` : "What should these computers share?";
@@ -116,9 +140,10 @@ export function createPairingDialog(root, ctx, view, {
           ? (d.unsupportedShared ? "You can still pair without granting access." : `${who} requested pairing without access.`)
           : "Turn off any requested features you don’t want to allow.";
       } else if (d.coordinated && d.initiator) {
-        hint = `Select one or more features for ${who} to review.`;
+        hint = `Choose Mouse & keyboard to control ${who}. Clipboard and Files share from this computer to ${who}.`;
       }
       box.append(el("p", { class: "dev-hint", "data-role": "pair-hint" }, hint), goals);
+      if (d.alternate) box.append(d.alternate);
       if (d.unsupportedShared) box.append(el("p", { role: "alert" },
         "Shared pointer isn’t supported on this computer."));
     }

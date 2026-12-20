@@ -61,8 +61,12 @@ plist_eq CFBundleIdentifier local.tetituts.desktop
 plist_eq CFBundleInfoDictionaryVersion 6.0
 plist_eq CFBundleName Tetituts
 plist_eq CFBundlePackageType APPL
-plist_eq CFBundleShortVersionString 0.1.0
-plist_eq CFBundleVersion 0.1.0
+desktop_version=$(sed -n 's/^version = "\([^"]*\)".*/\1/p' "$here/../../Cargo.toml" | head -1)
+[[ -n "$desktop_version" ]] || fail "missing desktop package version"
+plist_eq CFBundleShortVersionString "$desktop_version"
+plist_eq CFBundleVersion "$desktop_version"
+plist_eq CFBundleIconFile icon.icns
+check "desktop icon matches" cmp "$app/Contents/Resources/icon.icns" "$here/../../icons/icon.icns"
 plist_eq LSMinimumSystemVersion 11.0
 plist_eq NSHighResolutionCapable true
 plist_eq NSLocalNetworkUsageDescription "Tetituts discovers and connects to your other computers on the local network to share the mouse, keyboard, clipboard, and files."
@@ -71,6 +75,16 @@ bonjour=$(plutil -extract NSBonjourServices json -o - "$plist" 2>/dev/null | tr 
 [[ "$bonjour" == '["_tetituts._tcp"]' ]] && pass "NSBonjourServices exact" || fail "NSBonjourServices: $bonjour"
 
 check "codesign --verify --deep --strict" codesign --verify --deep --strict "$app"
+expect_rc "bundle version override" 0 bash "$build" "$work/exe-b" "$work/version" --bundle-version 3.2.19
+original_plist="$plist"
+plist="$work/version/Tetituts.app/Contents/Info.plist"
+plist_eq CFBundleShortVersionString 3.2.19
+plist_eq CFBundleVersion 3.2.19
+plist="$original_plist"
+for version in '' 1.2 1.2.3-test 1.02.3 1.2.3.4; do
+  expect_rc "reject invalid version '$version'" 2 bash "$build" "$work/exe-b" "$work/bad-version" "--bundle-version=$version"
+done
+[[ ! -e "$work/bad-version" ]] || fail "invalid version created a bundle"
 codesign -dv "$app" 2>&1 | grep -qi 'Signature=adhoc' && pass "signature is ad-hoc" || fail "not ad-hoc"
 if codesign -d --entitlements - "$app" 2>/dev/null | grep -q '<key>'; then fail "unexpected entitlements"; else pass "no entitlements"; fi
 if codesign -dv "$app" 2>&1 | grep -q 'flags=.*runtime'; then fail "hardened runtime enabled"; else pass "no hardened runtime"; fi

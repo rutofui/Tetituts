@@ -50,6 +50,7 @@
 .transfer-grid .recipient-empty p { margin: 0; }
 .transfer-grid .clip-summary { background: var(--soft); font-size: var(--caption); }
 .transfer-grid .clip-summary p { margin: 0; }
+.transfer-grid [data-clip-status], .transfer-grid [data-clip-scope] { white-space: pre-line; }
 .transfer-grid .clip-summary p:not(:first-child):not(:empty) { margin-top: .3rem; }
 .transfer-grid [data-clip-status] { font-size: 1rem; font-weight: 600; }
 .transfer-grid [data-drop-msg]:empty { margin: 0; }

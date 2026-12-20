@@ -122,8 +122,8 @@ export function pairingRequests(ctx, root) {
 }
 
 export const pairingChoices = [
-  ["none", "Pair only"], ["control", "Mouse & keyboard"],
-  ["text", "Clipboard"], ["files", "Files"], ["shared", "Shared pointer"],
+  ["control", "Mouse & keyboard"], ["text", "Clipboard"], ["files", "Files"],
+  ["none", "Pair only"], ["shared", "Shared pointer"],
 ];
 
 // Each shortcut changes only its own direction. Classic and shared control

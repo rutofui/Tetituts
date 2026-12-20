@@ -1,5 +1,5 @@
 import { deviceLabel } from "../../lib/device-label.js";
-import { controlReason, showControl } from "../../lib/control.js";
+import { controlReason, macInputNeeds, needsWaylandEdge, showControl, waylandEdgeHint } from "../../lib/control.js";
 import { sessionReceiverLabel } from "../../lib/session.js";
 import { PERMS, allPerms } from "../../lib/pairing.js";
 import { localOs, supportFor } from "../../lib/support.js";
@@ -15,6 +15,28 @@ const fileOptions = (o, perms) => ({ files: {
   accept_direct: !!(perms?.files_receive && o?.files?.accept_direct),
 } });
 export const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+function edgeHint(state, p, name, mac, files, canSend) {
+  if (!canSend) return "Allow sending files above.";
+  if (!p.online) return "Connect this device directly to use its edge.";
+  if (!p.their_perms?.files_receive || !p.caps?.includes("file_receive")) return `Allow receiving files on ${name}.`;
+  const sides = new Set((state.layout?.routes ?? [])
+    .filter(r => (r.from[0] === "self" || r.from[0] === state.me?.id) && r.to[0] === p.id)
+    .map(r => r.side));
+  if (!sides.size) return "Place the displays next to each other.";
+  const edge = [...sides].join(" or ") + " edge";
+  if (!files.cross_screen && (mac || !files.edge_send)) {
+    return `Edge transfers are off. ${mac ? "Turn on drag" : "Choose one option above"} to use the ${edge}.`;
+  }
+  if (files.cross_screen) {
+    if (!p.caps?.includes("folder_drag")) return "Cross-screen drag needs a compatible Tetituts build on both devices (Windows or macOS).";
+    const missing = mac && macInputNeeds(state.os_permissions, { source: true, target: false }).label;
+    if (missing) return `Allow ${missing} on this Mac to drag files from Finder.`;
+    const folder = p.os === "macos" ? "Finder" : p.os === "windows" ? "Explorer" : "local";
+    return `On ${name}, allow drops into open folders. Drag from ${mac ? "Finder" : "Explorer"} past the ${edge}. Release over empty space in an open ${folder} folder on ${name}. Press Esc to cancel.`;
+  }
+  return `Drag from Explorer to the ${edge} to send immediately, before you release the mouse.${p.receive_label ? " Folder: " + p.receive_label : ""}`;
+}
 
 export function createPeerRows(ctx, { el, btn, check, attached }, {
   getState, resultVersion, connectionButton, onPermissionChange, resolvePairing, render, run, say, sayError,
@@ -130,7 +152,7 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     const acts = el("div", { class: "dev-actions" });
     if (phase === "connected" && showControl(state, p, ctx.os) &&
         !(followup && (!state.me.controller || (followup.id === p.id && !followup.outgoing)))) {
-      const why = controlReason(state, p, ctx.os);
+      const why = controlReason(state, p, ctx.os) || (needsWaylandEdge(state) && waylandEdgeHint(state, p.id));
       const focus = btn("focus", `Control ${name}`, async () => {
         if (focus.disabled || ctx.pendingControl?.() || !attached(focus)) return;
         if (ctx.controlPeer) return ctx.controlPeer(p.id);
@@ -150,7 +172,7 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
           notes.push(el("p", { class: "dev-hint", id: whyId, "data-field": "control-why" }, why));
           focus.setAttribute("aria-describedby", whyId);
         }
-      } else if (chord && session.kind === "local") focus.setAttribute("aria-describedby", "dev-return-shortcut");
+      } else if (!followup && chord && session.kind === "local") focus.setAttribute("aria-describedby", "dev-return-shortcut");
       acts.append(focus);
     }
     if (p.online || p.connecting || !p.pending_pair) acts.append(connectionButton(p, phase));
@@ -182,9 +204,15 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
     const fs = el("fieldset", { class: "dev-perms" });
     fs.append(el("legend", {}, `Permissions for ${name}`));
     fs.append(el("p", { class: "dev-hint" }, "Changes take effect immediately."));
+    const permissions = el("div", { class: "dev-permission-groups" });
+    let section;
     for (const [k, label, group] of PERMS) {
-      if (group) fs.append(el("h4", {}, group));
-      fs.append(check(label(name), mine[k], () => {
+      if (group) {
+        section = el("div", { role: "group", "aria-label": group });
+        section.append(el("h4", {}, group));
+        permissions.append(section);
+      }
+      section.append(check(label(name), mine[k], () => {
         if (!attached(fs)) return;
         const perms = Object.fromEntries(PERMS.map(([pk]) => [pk, !!fs.querySelector(`[data-perm="${pk}"]`)?.checked]));
         // Quick options replace both directions at once. Wait for the
@@ -195,11 +223,20 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
         onPermissionChange(p.id, true);
       }, { "data-perm": k }));
     }
+    fs.append(permissions);
     details.append(fs);
     const theirs = allPerms(p.their_perms);
     const on = PERMS.filter(([k]) => theirs[k]).map(([k]) => k);
-    details.append(el("p", { "data-field": "their_perms" },
-      `What ${name} allows this computer to do: ${on.length ? on.map((k) => THEIR[k](name)).join(", ") : "none"}.`));
+    const grants = el("div", { class: "dev-grants", "data-field": "their_perms" });
+    grants.append(el("strong", {}, `Access granted by ${name}`));
+    if (!p.their_perms) grants.append(el("span", {}, "Checking permissions…"));
+    else if (!on.length) grants.append(el("span", {}, "No permissions granted."));
+    else {
+      const list = el("ul");
+      for (const key of on) list.append(el("li", {}, THEIR[key](name)));
+      grants.append(list);
+    }
+    details.append(grants);
 
     const o = pendingOpts.get(p.id)?.value ?? allOpts(p.options);
     const os = el("div", { class: "dev-options" });
@@ -222,6 +259,9 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
       const change = pendingPerms.get(p.id);
       group.disabled = !!(change?.fileAccess && change.sending);
       group.append(el("legend", {}, "Quick file transfers"));
+      const os = ctx.os ?? localOs();
+      const mac = os === "macos";
+      const hint = el("p", { class: "dev-hint", "data-field": "edge-hint" });
       const toggle = (key, label, allowed) => {
         const box = check(label, files[key], (value) => {
           if (!allowed || group.disabled || !attached(group)) return;
@@ -233,33 +273,23 @@ export function createPeerRows(ctx, { el, btn, check, attached }, {
             const otherInput = group.querySelector('[data-option="' + other + '"]');
             if (otherInput) otherInput.checked = false;
           }
+          hint.textContent = edgeHint(state, p, name, mac, next, access.files_send);
           void savePeer(pendingFiles, p.id, { files: next });
         }, { "data-option": key, class: "ui-switch", role: "switch" });
         box.querySelector("input").disabled = !allowed;
         group.append(box);
       };
-      const os = ctx.os ?? localOs();
       if (os === "windows" || os === "macos") {
-        const mac = os === "macos";
         toggle("cross_screen", `Drag files across screens to ${name}`, access.files_send);
         if (!mac) toggle("edge_send", `Send files at the screen edge to ${name}`, access.files_send);
-        const sides = [...new Set((state.layout?.routes ?? [])
-          .filter(r => r.from[0] === "self" && r.to[0] === p.id).map(r => r.side))];
-        const reason = !p.my_perms?.files_send ? "Allow sending files above."
-          : !p.online ? "Connect this device directly to use its edge."
-          : !p.their_perms?.files_receive || !p.caps?.includes("file_receive") ? `Allow receiving files on ${name}.`
-          : !sides.length ? "Place the displays next to each other."
-          : (files.cross_screen || mac) && !p.caps?.includes("folder_drag") ? "Cross-screen drag needs a compatible Tetituts build on both devices (Windows or macOS)."
-          : files.cross_screen || mac ? `Drag from ${mac ? "Finder" : "Explorer"} past the ${sides.join(" or ")} edge. Hold until the copy pointer reaches an open ${p.os === "macos" ? "Finder" : p.os === "windows" ? "Explorer" : "local"} folder on ${name}, then release. Press Esc to cancel.`
-          : `Drag from Explorer to the ${sides.join(" or ")} edge to send immediately, before you release the mouse.${p.receive_label ? " Folder: " + p.receive_label : ""}`;
-        group.append(el("p", { class: "dev-hint", "data-field": "edge-hint" }, reason),
+        hint.textContent = edgeHint(state, p, name, mac, files, access.files_send);
+        group.append(hint,
           btn("edge-layout", "Arrange displays", () => ctx.show("layout", { device: p.id })));
         toggle("allow_drop", `Let ${name} drop files into open folders`, access.files_receive);
         group.append(el("p", { class: "dev-hint" }, mac
           ? "Use empty space in a local Finder folder. Allow Accessibility on this Mac to receive drops and Input Monitoring to drag from Finder."
           : "Enable this on the receiver. Drop in open local folders or on the Windows desktop. You can still review incoming files."));
-        if (mac && ["accessibility", "listen_events"].some(key =>
-          ["denied", "not_determined"].includes(state.os_permissions?.[key]))) {
+        if (mac && macInputNeeds(state.os_permissions, { source: access.files_send, target: access.files_receive }).label) {
           group.append(btn("drag-permissions", "Review Mac permissions", () => ctx.show("onboarding")));
         }
       }

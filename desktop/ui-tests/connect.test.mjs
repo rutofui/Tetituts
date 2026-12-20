@@ -587,7 +587,15 @@ test("Bluetooth handles a pending restart, independent roles, retries and stale 
   s.backends.ble = true;
   const radio = s.backends.radio = { scan_id: 4, scan: "unavailable", advertising: "unsupported" };
   m.panel.update(s);
+  assert.match(txt(incoming), /Turn on Bluetooth/);
+  radio.scan = "unsupported";
+  m.panel.update(s);
+  assert.match(txt(incoming), /local network/);
+  assert.doesNotMatch(txt(incoming), /searching from this computer/);
+  radio.scan = "idle";
+  m.panel.update(s);
   assert.match(txt(incoming), /searching from this computer/);
+  radio.scan = "unavailable";
   assert.ok(!scan.disabled && !retry.hidden);
   retry.click();
   await tick();

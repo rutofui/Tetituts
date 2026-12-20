@@ -2,27 +2,51 @@ import { globalRects } from "./geometry.js";
 import { localOs } from "./support.js";
 import { sessionView, sharedPointerEnabled } from "./session.js";
 import { deviceLabel } from "./device-label.js";
+import { displayIndex } from "./displays.js";
 
 const idOf = (s, id) => id === "self" ? s.me.id : id;
 // Only the applied layout can supply edge hints. Manual control can still
 // work without a direct crossing, including with an isolated display.
-export function crossing(s, target, source = s.me.id) {
-  const route = s.layout?.routes?.find(r => idOf(s, r.from[0]) === source &&
-    idOf(s, r.to[0]) === target && r.end > r.start);
-  if (!route || !s.layout.doc?.devices) return "";
-  const displays = s.layout.detected?.find(d => idOf(s, d.device) === source)?.monitors;
-  const index = displays?.findIndex(m => m.id === route.from[1]) ?? -1;
-  if (index < 0) return "";
-  const rect = globalRects(s.layout.doc).find(r => r.id === route.from[1] && idOf(s, r.device) === source);
-  if (!rect) return "";
-  const vertical = ["left", "right"].includes(route.side);
+export function edgeSpan(rect, { side, start, end }) {
+  if (!["left", "right", "top", "bottom"].includes(side)) return null;
+  const vertical = side === "left" || side === "right";
   const pos = vertical ? rect.y : rect.x;
   const size = vertical ? rect.h : rect.w;
-  if (size <= 0 || route.start < pos || route.end > pos + size) return "";
-  const part = route.start > pos || route.end < pos + size;
-  const mid = Math.round(((route.start + route.end) / 2 - pos) * 100 / size);
-  const position = part ? `, about ${mid}% ${vertical ? "from the top" : "from the left"}` : "";
-  return `Try moving across the ${route.side} edge of Display ${index + 1}${position}.`;
+  if (![pos, size, start, end].every(Number.isFinite) ||
+      size <= 0 || start < pos || end > pos + size || start >= end) return null;
+  const offset = (start - pos) / size;
+  const fraction = (end - start) / size;
+  return { vertical, offset, fraction, midpoint: offset + fraction / 2 };
+}
+
+export function crossingGuide(s, target, source = s.me.id) {
+  if (!s.layout?.doc?.devices || !s.layout?.routes?.length) return null;
+  const rects = globalRects(s.layout.doc);
+  const displays = displayIndex(s);
+  const live = (device, id) => s.layout.detected?.some(d =>
+    idOf(s, d.device) === device && d.monitors.some(m => m.id === id));
+  for (const route of s.layout.routes) {
+    const { from, to, side } = route;
+    if (idOf(s, from[0]) !== source || idOf(s, to[0]) !== target ||
+        !live(source, from[1]) || !live(target, to[1])) continue;
+    const rect = rects.find(r => r.id === from[1] && idOf(s, r.device) === source);
+    const span = rect && edgeSpan(rect, route);
+    if (!span) continue;
+    // Use the same physical numbers as Home, including on the way back.
+    const number = displays.number(source, from[1]);
+    const destination = displays.number(target, to[1]);
+    const { vertical, midpoint, fraction } = span;
+    const near = midpoint < 1 / 3 ? (vertical ? "top" : "left") :
+      midpoint > 2 / 3 ? (vertical ? "bottom" : "right") : "middle";
+    const position = fraction < 1 ? `, near the ${near}` : "";
+    const text = `Move across the ${side} edge of Display ${number}${position}.`;
+    return { ...span, side, number, destination, text };
+  }
+  return null;
+}
+
+export function crossing(s, target, source = s.me.id) {
+  return crossingGuide(s, target, source)?.text ?? "";
 }
 
 // An explicit switch has different prerequisites than crossing a screen edge.
@@ -59,6 +83,38 @@ export function missingControlPermission(state, os = localOs()) {
   return macInputNeeds(state.os_permissions, { source: true, target: false }).label;
 }
 
+// Wayland InputCapture starts at a compositor barrier. A remote session has
+// already crossed it and can switch targets without losing that activation.
+export function needsWaylandEdge(state) {
+  return state?.backends?.session === "wayland" && state.focus?.mode === "local";
+}
+
+export function waylandCaptureReason(state) {
+  if (!needsWaylandEdge(state)) return "";
+  const { wayland, caps } = state.backends;
+  if (wayland === false) return "Wayland input capture is off. Check Wayland in Settings → Experimental features.";
+  if (Array.isArray(caps) && !caps.includes("control_source"))
+    return "Wayland input capture is unavailable. Check the InputCapture portal and desktop permissions.";
+  return "";
+}
+
+export function waylandEdgeHint(state, target) {
+  const guide = crossing(state, target);
+  return guide ? `Wayland starts control at a screen edge. ${guide}`
+    : "On Wayland, connect these screens in Arrange displays and cross their shared edge.";
+}
+
+export const SHARED_START = "Move a mouse on either computer to choose the starting screen.";
+
+export function sharedInputReason(state, os = localOs()) {
+  const missing = os === "macos" && macInputNeeds(state.os_permissions, { source: true, target: true }).label;
+  if (missing) return `Allow ${missing} on this Mac to share a pointer.`;
+  const caps = state.backends?.caps;
+  if (Array.isArray(caps) && !caps.includes("shared_pointer"))
+    return "Shared pointer needs input access on this computer. Check system permissions.";
+  return "";
+}
+
 export function hasDisplay(state, peer) {
   if (!state.layout?.doc) return true; // Compatibility with snapshots without geometry.
   const placed = state.layout.doc.devices?.find(d => d.device === peer.id)?.monitors ?? [];
@@ -73,10 +129,25 @@ export function controlReason(state, peer, os) {
   if (!state?.me?.controller) return "Turn on “Control other devices” in Settings.";
   const permission = missingControlPermission(state, os);
   if (permission) return `Allow ${permission} on this Mac to control other devices.`;
+  const wayland = waylandCaptureReason(state);
+  if (wayland) return wayland;
   const name = deviceLabel(state, peer.id, peer.name);
   if (!peer.their_perms?.control) return `Allow this computer to control ${name} in that device’s permissions.`;
   if (peer.caps?.length && !peer.caps.includes("control_target")) return `${name} cannot receive input in this session.`;
   if (!hasDisplay(state, peer)) return `Place a display for ${name} in Arrange displays.`;
+  return "";
+}
+
+// A shared pointer needs both grants, but does not require classic controller
+// mode. Only suggest crossing from the screen that actually holds the pointer.
+export function sharedCrossingReason(s, peer, os = localOs()) {
+  if (!peer.my_perms?.control || !peer.their_perms?.control)
+    return "Shared pointer needs control in both directions. Review permissions on both computers.";
+  if (peer.os === "linux") return "Shared pointer isn’t supported on Linux.";
+  const local = sharedInputReason(s, os);
+  if (local) return local;
+  if (!peer.caps?.includes("shared_pointer"))
+    return `Check Shared pointer and input permissions on ${deviceLabel(s, peer.id)}.`;
   return "";
 }
 
@@ -125,7 +196,7 @@ export function controlRequests(ctx, render) {
     controlPeer(id) {
       const s = ctx.state.get();
       const peer = s?.peers?.find(p => p.id === id);
-      if (!showControl(s, peer, ctx.os) || controlReason(s, peer, ctx.os)) return Promise.resolve(false);
+      if (!showControl(s, peer, ctx.os) || needsWaylandEdge(s) || controlReason(s, peer, ctx.os)) return Promise.resolve(false);
       return request(["focus_set", { target: { type: "peer", peer: id }, request_id: nextRequestId(s) }],
         `Requesting control of ${deviceLabel(s, id)}…`, false);
     },

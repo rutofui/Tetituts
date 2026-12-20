@@ -102,6 +102,21 @@ test("settings groups and field descriptions stay associated with the right cont
   }
 });
 
+test("the port editor stays tucked away until requested or an invalid port needs attention", async t => {
+  const m = await open();
+  t.after(() => m.panel.unmount());
+  m.panel.update(m.raw.state);
+  const box = field(m, "port").closest("details");
+  assert.ok(box && !box.open);
+  assert.equal(field(m, "listening").closest("details"), null);
+  box.open = true;
+  edit(m, "port", "65536");
+  box.open = false;
+  q(m, '[data-action="save"]').click();
+  assert.equal(box.open, true);
+  assert.equal(field(m, "port").getAttribute("aria-invalid"), "true");
+});
+
 test("pointer help is expandable and shortcut keycaps follow edits, validation and discard", async () => {
   const m = await open({ ctx: { os: "windows" } });
   const help = q(m, '[data-role="shared-pointer-note"]').closest("details");
@@ -594,7 +609,8 @@ test("pointer bersama: mati bila bidang tak ada, berlabel dan berketerangan, ter
   assert.equal(badge.getAttribute("tabindex"), "0");
   assert.equal(cb.getAttribute("aria-describedby"), [badge.getAttribute("id"), note.getAttribute("id")].join(" "));
   assert.match(note.textContent, /^Only one cursor stays visible/);
-  assert.match(note.textContent, /every device, pair every device with every other, and allow control in both directions\.$/);
+  assert.match(note.textContent, /every device, pair every device with every other, and allow control in both directions\./);
+  assert.match(note.textContent, /Broadcast.*several computers/);
   assert.ok(!cb.hasAttribute("disabled"));
   edit(m, "shared_pointer", true);
   q(m, '[data-action="save"]').click();
@@ -724,6 +740,25 @@ test("a Bluetooth-only build keeps file transfers available in a Wayland session
 });
 
 // C-4 (review akhir): sakelar tanpa efek dinonaktifkan.
+test("Bluetooth distinguishes failed searches from advertising without retrying either role", async () => {
+  const m = await open({ ctx:{os:"linux"} });
+  const s = structuredClone(m.raw.state);
+  s.settings.experimental.ble = true;
+  s.support = [{ os:"linux", route:"ble", status:"pending-validation" }];
+  const state = (scan, advertising) => {
+    m.panel.update({ ...s, backends:{ session:"x11", ble:true, radio:{ scan, advertising } } });
+    return q(m, '[data-role="ble-hint"]').textContent;
+  };
+  assert.match(state("unsupported","active"), /Discoverable.*scanning is unavailable/);
+  assert.match(state("permission_denied","active"), /Allow Bluetooth access/);
+  assert.match(state("unsupported","unsupported"), /local network/);
+  assert.doesNotMatch(state("unsupported","unsupported"), /searching from this computer/);
+  assert.match(state("active","unsupported"), /searching from this computer/);
+  assert.match(state("idle","active"), /Discoverable.*Open Network/);
+  assert.equal(m.ipc.calls().filter(c => c.cmd.startsWith("ble_")).length, 0);
+  m.panel.unmount();
+});
+
 test("current desktop session controls available backends, permissions and restart", async () => {
   const m = await open();
   const s = structuredClone(m.raw.state);
@@ -1184,6 +1219,7 @@ test("saved revision, bind failure and retry preserve unsaved edits in both noti
     const status = q(m, '[data-role="listener"]');
     const retry = q(m, '[data-action="retry-listener"]');
     assert.match(status.textContent, /24832.*25101.*Port is busy/);
+    assert.equal(field(m, "port").closest("details").open, true);
     edit(m, "name", "Local draft");
     retry.click();
     assert.equal(retried, 0);

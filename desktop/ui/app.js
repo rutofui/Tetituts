@@ -242,12 +242,23 @@ export async function start(doc = globalThis.document) {
         }
       } else if (name === "settings" && opts.network) {
         dest = dest.querySelector('[data-field="port"]') ?? dest;
+        const editor = dest.closest("details");
+        if (editor) editor.open = true;
       } else if (name === "settings" && opts.listening) {
         dest = dest.querySelector('[data-field="listening"]') ?? dest;
       } else if (name === "settings" && opts.sharedPointer) {
+        const help = dest.querySelector('[data-role="shared-pointer-note"]')?.closest("details");
+        if (help) help.open = true;
         dest = dest.querySelector('[data-field="shared_pointer"]') ?? dest;
       } else if (name === "settings" && opts.control) {
         dest = dest.querySelector('[data-field="controller"]') ?? dest;
+      } else if (name === "settings" && opts.wayland) {
+        const wayland = dest.querySelector('[data-field="exp_wayland"]');
+        const unavailable = wayland?.closest("details");
+        if (unavailable) {
+          unavailable.open = true;
+          dest = unavailable.querySelector("summary") ?? dest;
+        } else if (wayland && !wayland.disabled) dest = wayland;
       } else if (name === "settings" && opts.update) {
         const updates = dest.querySelector("[data-app-updates]");
         if (updates && !updates.hidden) dest = updates;

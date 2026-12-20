@@ -1,6 +1,7 @@
 import { deviceLabel } from "../lib/device-label.js";
 import { displayIndex } from "../lib/displays.js";
 import { broadcastReceivers, sessionView } from "../lib/session.js";
+import { needsWaylandEdge, waylandCaptureReason } from "../lib/control.js";
 import { matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
 import { preventRepeatedEnter } from "../lib/dom.js";
 
@@ -71,7 +72,7 @@ export function mount(root, ctx) {
   const selectedTargets = () => peers().filter((p) => chosen.has(p.id) && !unavailableReason(p))
     .map((p) => ({ peer: p.id, monitor: p.monitors.findIndex((m) => m.id === chosen.get(p.id)) }));
   const canStart = (targets) => state?.me?.controller === true && !state.session_blocked && !state.controlled_by?.peer && !busy && !waiting && !active()
-    && targets.length > 0 && targets.length === chosen.size && targets.every((t) => t.monitor >= 0);
+    && !needsWaylandEdge(state) && targets.length > 0 && targets.length === chosen.size && targets.every((t) => t.monitor >= 0);
 
   // Teks yang sama berturut-turut diberi/dilepas NBSP di akhir supaya aria-live tetap diumumkan ulang.
   function say(t) {
@@ -287,6 +288,7 @@ export function mount(root, ctx) {
     const sig = JSON.stringify([peers().map((p) => [p.id, p.name, p.online, p.pending_pair, p.their_perms?.control, p.their_perms?.broadcast, p.monitors,
       p.monitors?.map(m => displays.number(p.id, m.id))]),
       state?.me?.controller, state?.controlled_by?.peer, !!state?.session_blocked, !!sessionReturn(),
+      needsWaylandEdge(state), waylandCaptureReason(state),
       active() ? state.focus : null, [...chosen], mode, busy, !!waiting, [...started], [...seen]]);
     if (sig === lastSig) return;
     lastSig = sig;
@@ -341,6 +343,8 @@ export function mount(root, ctx) {
     const why = active() || busy || waiting || state?.me?.controller !== true ? ""
       : state.session_blocked ? "Wait for this computer to unlock before starting Broadcast."
       : state?.controlled_by?.peer ? "Take back control before starting Broadcast."
+      : needsWaylandEdge(state) && targets.length ? waylandCaptureReason(state) ||
+        "Wayland needs an active input session. Cross a connected screen edge before starting Broadcast."
       : lostSel.length ? lostSel.map(lostMonitorText).join(" ")
       : unavailable.length ? `Deselect unavailable devices to continue. ${unavailable.map((p) => `${p.name}: ${unavailableReason(p)}`).join(" ")}`
       : targets.length ? ""

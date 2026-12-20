@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 ## [Unreleased]
 
 ### Changed
+- **Clipboard directions** on Home and Sharing show which connected computers can send or receive text, including one-way permissions, paused sharing and idle connections.
+- **First control session** highlights the part of the screen edge to cross. Follow the return arrow, change the placement or finish the trial later. Shared pointer is a separate experimental choice.
+- **Devices and Settings** group permissions by purpose. The connection port stays under **Change connection port** until you need it.
 - **Devices** distinguishes local connections, confirmed relays and slower routes. Round-trip estimates use existing keepalives. Copy diagnostics from Settings or the tray.
 - **Local diagnostics** record event codes in two rotating files of up to 1 MiB each. Turn logging off in Settings at any time.
 - **Engine diagnostics** retain the latest 64 screen-edge attempts in memory, without device identifiers, pointer coordinates or input content.
@@ -16,6 +19,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 - **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.
 
 ### Fixed
+- **Canceling a cross-screen drag** discards the pending folder selection for that gesture, including a late answer from the file manager. A later gesture stays active.
+- **Wayland** explains when the desktop needs an edge crossing before control or Broadcast can start. **Bluetooth** offers different recovery steps for search and incoming connection failures.
+- **Diagnostics** displays its information icon in both themes.
+- **Compact windows** keep clipboard directions, permission review and **Choose files** visible during a remote session with an older computer.
 - **Reconnecting** tries a rediscovered LAN address before returning to a remembered Tailscale route.
 - **Shared pointer** can cross straight back from the entry pixel with a deliberate outward push.
 - **Screen edges** recover from a missed key or mouse button release once the system confirms that nothing is held.

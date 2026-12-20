@@ -1,7 +1,7 @@
 import { element, listenerScope, preventRepeatedEnter } from "../lib/dom.js";
 import { deviceLabel } from "../lib/device-label.js";
 import { PAIR_ACCESS_CHANGED, PAIR_EXPIRED, PAIR_REVIEW, PAIR_SAVE_FAILED, pairingRequests } from "../lib/pairing.js";
-import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
+import { LABEL_NOT_IN_BUILD, LABEL_UNVERIFIED, availableBackends, bleProblem, bluetoothHint, matrixOs, renderSupportLabel, supportFor } from "../lib/support.js";
 import { DEFAULT_PORT, isIpLiteral, parseManual, sortAddresses, validBleId } from "../lib/addresses.js";
 import { createAddressPicker, lanDiscovery, localAddressList } from "../lib/discovery.js";
 
@@ -321,11 +321,13 @@ export function mount(root, ctx) {
     const runtime = current?.backends;
     const radio = runtime?.radio;
     const incoming = bleProblem(radio?.advertising, true);
+    const bothFailed = incoming && bleProblem(radio?.scan) && (!bleActive || radio.scan_id > scanFloor);
     bleScan.disabled = !bleReady();
     bleRetry.hidden = !incoming || !current?.me?.listening || !current?.settings?.listening;
     const note = !runtime ? "" :
       !runtime.ble ? "Restart Tetituts to turn on Bluetooth." :
       !radio ? "Bluetooth could not start. Check your adapter and restart Tetituts." :
+      bothFailed ? bluetoothHint(radio) :
       incoming || (radio.advertising === "active" ? "Nearby devices can find this computer." :
         radio.advertising === "starting" ? "Making this computer discoverable…" :
         "To let the other computer find this one, enable incoming connections in Settings.");
@@ -338,7 +340,8 @@ export function mount(root, ctx) {
       bleActive = false;
       ++bleRequest;
       renderBleButton();
-      if (error && visible()) setText(bleError, error);
+      if (error && visible()) setText(bleError, bothFailed && radio.scan === "unsupported"
+        ? "This adapter cannot search for Bluetooth devices." : error);
     }
   }
   function renderBleButton() {

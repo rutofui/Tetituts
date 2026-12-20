@@ -2061,11 +2061,12 @@ test("clipboard scope distinguishes permissions from delivery, pairing and compa
   const { clipboardSummary } = await lib("sharing");
   const { s } = derive();
   const p = s.peers[0];
+  p.caps.push("clip_mesh");
   s.me.controller = false;
   s.focus = { mode: "local" };
-  assert.equal(clipboardSummary(s), "Allowed to receive text · Office PC");
+  assert.equal(clipboardSummary(s), "Both ways · MacBook Ahmad ↔ Office PC");
   p.their_perms.clip_write = false;
-  assert.match(clipboardSummary(s), /No connected device has permission/);
+  assert.equal(clipboardSummary(s), "Receive only · MacBook Ahmad ← Office PC");
   p.their_perms.clip_write = true;
   p.caps = ["clip_files"];
   assert.match(clipboardSummary(s), /supports clipboard text/);
@@ -2140,6 +2141,8 @@ test("the automatic clipboard notice follows effective outgoing text access", as
     m.panel.update(m.s);
     assert.equal(notice.hidden, !visible);
   };
+  check(false);
+  peer.caps.push("clip_mesh");
   check(true);
   peer.my_perms.clip_write = false;
   check(true);
@@ -2149,6 +2152,8 @@ test("the automatic clipboard notice follows effective outgoing text access", as
   peer.caps = ["clip_files"];
   check(false);
   peer.caps.push("clip_text");
+  check(false);
+  peer.caps.push("clip_mesh");
   check(true);
   m.s.clipboard.paused = true;
   check(false);
@@ -2182,7 +2187,7 @@ test("clipboard controls track local desktop access without blocking ordinary fi
   m.s.backends.caps.push("clip_text");
   m.panel.update(m.s);
   assert.equal(message.textContent, "");
-  assert.match(status.textContent, /Allowed to receive text/);
+  assert.match(status.textContent, /Both ways · MacBook Ahmad ↔ Office PC/);
   assert.ok(!automatic.hidden);
   send().click();
   assert.equal(sent().length, 1);

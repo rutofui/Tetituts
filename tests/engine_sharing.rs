@@ -909,6 +909,37 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
         })
         .is_err());
 
+    // A timeout can race folder resolution after button-up. A late answer
+    // must not authorize a copy or keep the receiver busy on the next drag.
+    let cancelled = edge.new_gesture().unwrap();
+    let n = begin(cancelled);
+    send(cancelled, G::Cancel);
+    assert_eq!(rb.recv_timeout(wait).unwrap().event, G::Cancel);
+    assert!(b
+        .call(Cmd::AnswerGesture {
+            notice: Box::new(n),
+            folder: Some(dest.clone())
+        })
+        .is_err());
+
+    // The receiver may already have picked a folder when the source times
+    // out waiting for its native preview. Cancel also retires that placement.
+    let timed_out = edge.new_gesture().unwrap();
+    let n = begin(timed_out);
+    b.call_ok(Cmd::AnswerGesture {
+        notice: Box::new(n),
+        folder: Some(dest.clone()),
+    });
+    assert_eq!(ra.recv_timeout(wait).unwrap().event, G::Placed);
+    send(timed_out, G::Cancel);
+    assert!(a
+        .call(Cmd::SendDroppedFiles {
+            edge: edge.clone(),
+            offer: timed_out,
+            paths: vec![src.clone()]
+        })
+        .is_err());
+
     let revoked = begin(edge.new_gesture().unwrap());
     b.call_ok(Cmd::SetFileOptions {
         peer: a.id,
@@ -930,6 +961,8 @@ fn check_folder_drag(from: tetituts::proto::Os, to: tetituts::proto::Os) {
     });
     let accepted = edge.new_gesture().unwrap();
     let n = begin(accepted);
+    // A duplicate cancellation belongs only to its original gesture.
+    send(cancelled, G::Cancel);
     let second = scratch.path().join("second");
     fs::create_dir(&second).unwrap();
     b.call_ok(Cmd::AnswerGesture {

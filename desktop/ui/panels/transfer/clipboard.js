@@ -147,7 +147,7 @@ export function createClipboardSection(root, ctx, render) {
 
   function draw() {
     const cb = state.clipboard;
-    const { kind, summary } = clipboardScope(state);
+    const { automatic, summary } = clipboardScope(state);
     const operation = !cb || cb.paused ? "" : ({
       idle: "",
       sending: "Sending clipboard contents…",
@@ -163,7 +163,7 @@ export function createClipboardSection(root, ctx, render) {
     const o = routeName(state, cb?.origin, cb?.recipient), r = routeName(state, cb?.recipient, cb?.origin);
     setText(clipRoute, `${o ? `From: ${o}` : ""}${o && r ? ". " : ""}${r ? `Recipient: ${r}` : ""}`);
     clipRoute.hidden = !operation || !(o || r);
-    clipAuto.hidden = kind !== "allowed";
+    clipAuto.hidden = !automatic;
     setText(pause, cb?.paused ? "Resume sharing" : "Pause sharing");
     setAriaFlag(pause, "aria-busy", pausing);
     setAriaFlag(pause, "aria-disabled", !cb || pausing);

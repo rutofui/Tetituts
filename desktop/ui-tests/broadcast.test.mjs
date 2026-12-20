@@ -42,6 +42,26 @@ async function idle({ ok = false } = {}) {
   m.panel.update(raw.state);
   return { m, raw };
 }
+test("Wayland needs capture before starting Broadcast and retains the selected recipient", async () => {
+  const { m, raw } = await idle();
+  pick(m, C);
+  const state = { ...raw.state, backends:{ session:"wayland", wayland:true, caps:["control_source"] } };
+  const start = () => btn(m.root, "start");
+  m.panel.update(state);
+  assert.ok(isOff(start()));
+  assert.match(m.root.querySelector('[data-role="start-why"]').textContent, /Wayland.*edge/i);
+  start().click();
+  assert.equal(calls(m, "broadcast_start").length, 0);
+  m.panel.update({ ...state, focus:{mode:"remote", peer:A} });
+  assert.ok(!isOff(start()));
+  assert.match(start().textContent, /1 device/);
+  m.panel.update(state);
+  assert.ok(isOff(start()));
+  m.panel.update({ ...state, backends:{session:"x11", caps:["control_source"]} });
+  assert.ok(!isOff(start()));
+  m.panel.unmount();
+});
+
 test("Broadcast reports physical verification separately from input capture", async () => {
   const { m, raw } = await idle();
   const badge = m.root.querySelector('[data-support="broadcast"]');

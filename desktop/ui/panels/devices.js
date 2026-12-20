@@ -1,7 +1,7 @@
 import { lanDiscovery, localAddressList } from "../lib/discovery.js";
 import { listenerScope } from "../lib/dom.js";
 import { deviceCode, deviceLabel } from "../lib/device-label.js";
-import { controlReason, crossing, macInputNeeds, macInputRoles } from "../lib/control.js";
+import { controlReason, crossingGuide, macInputNeeds, macInputRoles, sharedInputReason, SHARED_START } from "../lib/control.js";
 import { sessionView, sharedPointerEnabled } from "../lib/session.js";
 import { BROADCAST_NEEDS_CONTROL, PAIR_REVIEW, allPerms, pairingRequests } from "../lib/pairing.js";
 import { formatChord } from "../lib/keyboard.js";
@@ -10,7 +10,7 @@ import { createPairingDialog } from "./devices/dialog.js";
 import { CLOSED, HINT_CONTROLLER, HINT_CONTROLLER_SHARED, connectionState } from "./devices/labels.js";
 import { createNearbyDevices } from "./devices/nearby.js";
 import { createPeerRows, same } from "./devices/peers.js";
-import { slowRouteNotice } from "./devices/route.js";
+import { routeLabel, slowRouteNotice } from "./devices/route.js";
 import { createDeviceView } from "./devices/view.js";
 
 export function mount(root, ctx) {
@@ -248,6 +248,21 @@ export function mount(root, ctx) {
     }
   }
 
+  // This is a diagram of the two involved displays, not a draggable draft.
+  // The segment and arrow use the applied route, including partial overlaps.
+  function edgeDiagram(guide) {
+    const { number, destination, side, vertical, offset, fraction } = guide;
+    const art = el("div", { class: "dev-crossing", "aria-hidden": "true", "data-crossing": side });
+    const from = el("span", { class: "dev-origin" }, String(number));
+    const bar = el("i", { "data-segment": side });
+    bar.style[vertical ? "top" : "left"] = offset * 100 + "%";
+    bar.style[vertical ? "height" : "width"] = fraction * 100 + "%";
+    bar.append(el("b", {}, { left: "←", right: "→", top: "↑", bottom: "↓" }[side]));
+    from.append(bar);
+    art.append(from, el("span", {}, String(destination)));
+    return art;
+  }
+
   // PairingResult can precede the matching AppState. Never select another
   // peer by name and never send test input or files on the user's behalf.
   function renderNext() {
@@ -272,7 +287,8 @@ export function mount(root, ctx) {
     const missingInput = (ctx.os ?? localOs()) === "macos" && macInputNeeds(state?.os_permissions, inputRoles).label;
     // The peer only advertises this capability while its setting and input adapters are ready.
     const remotePointerReady = peer?.caps?.includes("shared_pointer");
-    let message;
+    const recovery = (ctx.os ?? localOs()) === "macos" ? "menu bar" : "tray";
+    let message, diagram;
     if (!peer || peer.pending_pair) message = "Waiting for this device to finish pairing.";
     else if (followup.previousPerms || rows.permissionsPending(id) || !peer.my_perms) message = `Checking permissions for ${name}…`;
     else if (!peer.online) {
@@ -307,30 +323,45 @@ export function mount(root, ctx) {
     } else if (shared && !state.settings?.shared_pointer) {
       message = `Turn on “Share one pointer across devices” in Settings on ${remotePointerReady ? "this computer" : "both computers"}.`;
       jump("Open Settings", "settings", { sharedPointer: true });
+    } else if (shared && sharedInputReason(state, ctx.os)) {
+      message = sharedInputReason(state, ctx.os);
+      jump("Review permissions", "onboarding", { inputRoles });
     } else if (shared && !remotePointerReady) {
       message = `On ${name}, check that “Share one pointer across devices” is on in Settings and Tetituts has input permissions.`;
     } else if (!shared && !outgoing) {
-      message = `To try controlling this computer, use the mouse and keyboard on ${name}. You can take back control from the tray.`;
+      message = `To try controlling this computer, use the mouse and keyboard on ${name}. You can take back control from the ${recovery}.`;
     } else {
       const session = sessionView(state, ctx.os);
       const holder = state.pointer_on ?? (session.kind === "remote" ? state.focus.peer : null);
       const remote = holder && holder !== state.me.id;
-      const guidance = remote ? holder === id && crossing(state, state.me.id, id) : crossing(state, id);
+      const guide = remote ? holder === id && crossingGuide(state, state.me.id, id) : crossingGuide(state, id);
       const reason = shared
-        ? (!state.pointer_on ? "Move a mouse on either computer to choose the starting screen." : "")
+        ? (!state.pointer_on ? SHARED_START : "")
         : controlReason(state, peer, ctx.os);
       const recoverFirst = session.kind === "broadcast" || (!shared && session.kind === "incoming");
-      if (recoverFirst || (remote && !guidance && !followup.help)) {
+      if (recoverFirst || (remote && !guide)) {
         message = `${session.message}. Choose “${session.label}” before testing the edge from this computer.`;
-      } else if (reason || !guidance || followup.help) {
+      } else if (reason || !guide) {
         message = reason || `Check the display positions and the edge connecting this computer to ${name}.`;
         jump("Arrange displays", "layout");
         jump("Open Settings", "settings");
+      } else if (followup.help && !remote) {
+        diagram = edgeDiagram(guide);
+        message = `Release all keys and mouse buttons. ${guide.text} If the screens are on the wrong side, choose Arrange displays.`;
+        controls.append(btn("next-retry", "Try again", () => {
+          followup.help = false;
+          renderNext();
+          next.querySelector("button")?.focus?.();
+        }));
+        jump("Arrange displays", "layout");
+        jump("Open Settings", "settings");
       } else {
+        diagram = edgeDiagram(guide);
+        followup.help = false;
         const chord = formatChord(state.settings?.chord, ctx.os ?? localOs());
         message = remote
-          ? `The pointer is on ${name}. ${guidance} Check that the pointer returns to this computer.`
-          : `Return using the tray${chord ? ` or ${chord}` : ""}. ${guidance} Check that the pointer moves to ${name} and back.`;
+          ? `The pointer is on ${name}. ${guide.text} Check that the pointer returns to this computer.`
+          : `Return using the ${recovery}${chord ? ` or ${chord}` : ""}. ${guide.text} Check that the pointer moves to ${name} and back.`;
         finish("It worked", "trial-done");
         controls.append(btn("next-position", "Change position", () => ctx.show("layout", { device: id })));
         controls.append(btn("next-help", "It didn’t work", () => {
@@ -348,7 +379,7 @@ export function mount(root, ctx) {
     }
     finish("Finish later");
     next.hidden = false;
-    next.replaceChildren(el("p", {}, message), controls);
+    next.replaceChildren(...(diagram ? [diagram] : []), el("p", {}, message), controls);
   }
 
   function missingPeer() {
@@ -390,14 +421,14 @@ export function mount(root, ctx) {
     } else {
       permBanner.replaceChildren();
     }
-    hint.hidden = !!followup || state?.me?.controller !== false;
+    hint.hidden = !!followup || !peers.length || state?.me?.controller !== false;
     hintText.textContent = hint.hidden ? "" : HINT_CONTROLLER;
     rows.prune(paired);
     const session = sessionView(state, ctx.os);
     const eligible = enabled && peers.some(p => p.online && !p.pending_pair && p.caps?.includes("shared_pointer") && p.my_perms?.control && p.their_perms?.control);
     pointerNote.hidden = !!followup || !enabled || session.kind !== "unknown";
     if (!hint.hidden && enabled) hintText.textContent = HINT_CONTROLLER_SHARED;
-    pointerNote.textContent = pointerNote.hidden ? "" : eligible ? "Shared pointer enabled. Waiting for a pointer holder."
+    pointerNote.textContent = pointerNote.hidden ? "" : eligible ? sharedInputReason(state, ctx.os) || `Shared pointer enabled. ${SHARED_START}`
       : "Shared pointer enabled. Connect a compatible device and allow control in both directions.";
     const current = link => peers.some(p => p.id === link.id && connectionState(p) === link.phase);
     for (const link of pendingLinks.values()) if (!current(link)) pendingLinks.delete(link.id);
@@ -407,7 +438,7 @@ export function mount(root, ctx) {
     const chord = formatChord(state?.settings?.chord, ctx.os ?? localOs());
     pl.append(...peers.map((p) => rows.peerRow(p, previous.get(p.id), chord, session, state, followup)));
     const shortcut = el("p", { id: "dev-return-shortcut", class: "dev-hint" }, `Return to this computer: ${chord}.`);
-    const showHint = session.kind === "local" && chord && peers.some(p => !controlReason(state, p));
+    const showHint = !followup && session.kind === "local" && chord && peers.some(p => !controlReason(state, p, ctx.os));
     peersEl.replaceChildren(...(showHint ? [shortcut] : []), peers.length ? pl : el("p", { class: "dev-empty" }, "Loading devices…"));
     updateControl();
     firstUse = !!state && !peers.length;
@@ -423,7 +454,7 @@ export function mount(root, ctx) {
 
   subscriptions.add(ctx.ipc.listen(ctx.ipc.EVENTS.pairing, onPairing));
   subscriptions.on(discovery, "change", render);
-  let lastView;
+  let lastView, lastLatency;
   function update(s) {
     if (dead) return;
     state = s ?? null;
@@ -432,11 +463,37 @@ export function mount(root, ctx) {
     resolvePairing();
     // A transfer can deliver ten snapshots per second. Keep the actual buttons,
     // checkboxes and disclosures under the pointer while their data is unchanged.
-    const view = JSON.stringify([ctx.os, s?.me, s?.peers, s?.roster, s?.candidates, s?.pairing, winOpen(),
+    // Heartbeats change the round trip estimate without changing any action
+    // on a row. Keep a pointer-down or keyboard selection on the same node.
+    const latency = [];
+    const devices = s?.peers?.map(p => {
+      if (!p.online || !p.route) return p;
+      const { rtt_ms, ...route } = p.route;
+      latency.push(rtt_ms);
+      return { ...p, route };
+    });
+    const samples = latency.join(",");
+    const view = JSON.stringify([ctx.os, s?.me, devices, s?.roster, s?.candidates, s?.pairing, winOpen(),
       s?.focus, s?.controlled_by, s?.shared_controllers, s?.pointer_on, s?.session_blocked,
+      s?.backends?.session, s?.backends?.wayland, s?.backends?.caps,
       s?.settings?.chord, s?.settings?.shared_pointer, s?.settings?.auto_accept_files, s?.os_permissions, s?.layout, s?.support,
       !!(followup && rows.permissionsPending(followup.id))]);
-    if (view === lastView) return updateControl();
+    const measured = samples !== lastLatency;
+    lastLatency = samples;
+    if (view === lastView) {
+      if (measured) {
+        const routes = new Map(s.peers.map(p => [p.id, p.online && p.route]));
+        for (const row of peersEl.querySelectorAll("[data-peer]")) {
+          const route = routes.get(row.getAttribute("data-peer"));
+          const label = row.querySelector('[data-field="route"]');
+          if (route && label) {
+            const text = routeLabel(route);
+            if (label.textContent !== text) label.textContent = text;
+          }
+        }
+      }
+      return updateControl();
+    }
     lastView = view;
     render();
   }
