@@ -669,6 +669,46 @@ fn no_controller_focus_change_sends_no_automatic_offer() {
 }
 
 #[test]
+fn mesh_controllers_do_not_resend_text_when_the_pointer_moves() {
+    let (mut s, m) = mesh(2);
+    let (a, b) = (m[0], m[1]);
+    for peer in [a, b] {
+        s.nodes[peer].sync.set_controller(true);
+    }
+    s.copy_text(a, "before crossing");
+    s.run();
+    assert_eq!(s.text(b).as_deref(), Some("before crossing"));
+    focus_on(&mut s, a, b);
+    s.run();
+    s.copy_text(a, "while remote");
+    s.run();
+    assert_eq!(s.text(b).as_deref(), Some("while remote"));
+    assert_eq!(publishes(&s, b), 2);
+    assert_eq!(s.count_sent(a, b, is_offer), 0);
+    assert_eq!(s.count_sent(b, a, |m| is_result(m, false)), 0);
+    assert!(!s.nodes[a].statuses.contains(&ClipboardStatus::Failed));
+
+    s.send_to(a, b).unwrap();
+    s.run();
+    assert_eq!(s.count_sent(b, a, |m| is_result(m, true)), 1);
+}
+
+#[test]
+fn mesh_focus_during_fetch_does_not_start_a_second_write() {
+    let mut s = Sim::new();
+    s.mesh = true;
+    let (a, b) = (s.add("hub"), s.add("target"));
+    s.link(a, b);
+    s.copy_text(a, "once");
+    focus_on(&mut s, a, b);
+    s.run();
+    assert_eq!(s.text(b).as_deref(), Some("once"));
+    assert_eq!(publishes(&s, b), 1);
+    assert_eq!(s.count_sent(a, b, is_offer), 0);
+    assert_eq!(s.count_sent(a, b, is_announce), 1);
+}
+
+#[test]
 fn mesh_explicit_offer_after_announce_is_not_stale() {
     let (mut s, m) = mesh(2);
     s.copy_text(m[0], "satu");

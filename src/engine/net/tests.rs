@@ -526,6 +526,28 @@ fn reconnect_tries_rediscovered_lan_before_remembered_tailnet() {
 }
 
 #[test]
+fn saved_private_lan_address_precedes_tailnet_even_without_mdns() {
+    let mut guest = Side::new(loopback());
+    let peer = [4; 32];
+    let tail = "100.70.1.2:24832";
+    let lan = "192.168.1.8:24832";
+    guest
+        .net
+        .restore_addresses(peer, &[tail.into(), "203.0.113.5:24832".into(), lan.into()]);
+    let mut order = guest.net.routes.attempt_order(peer);
+    let now = Instant::now();
+    assert_eq!(
+        guest.net.promote_lan(peer, &mut order, now),
+        Some(lan.parse().unwrap())
+    );
+    assert_eq!(order[0].0.to_string(), lan);
+    assert_eq!(order[1].0.to_string(), tail);
+    let mut retry = guest.net.routes.attempt_order(peer);
+    assert_eq!(guest.net.promote_lan(peer, &mut retry, now), None);
+    assert_eq!(retry[0].0.to_string(), tail);
+}
+
+#[test]
 fn reconnect_promotion_expires_and_only_caps_the_promoted_connect() {
     use super::dial::control_connect_timeout;
     let mut guest = Side::new(loopback());
@@ -1602,6 +1624,31 @@ fn pairing_flow_reports_rejection_by_the_responder() {
     );
     assert!(!p.a.gate.is_open(), "penolakan menutup jendela (D-08)");
     p.fb.expect_outbound(2, Instant::now()).expect("bebas lagi");
+}
+
+#[test]
+fn pairing_timeout_before_code_is_a_connection_failure() {
+    let side = Side::new(loopback());
+    let mut flow = PairingFlow::new(&side.id, "Beta".into(), side.gate.clone());
+    let now = Instant::now();
+    for attempt in [1, 2] {
+        flow.expect_outbound(attempt, now).unwrap();
+        let events = if attempt == 1 {
+            flow.on_net(
+                PairNetEvent::OutboundFailed {
+                    attempt,
+                    error: dial_error_io(&io::ErrorKind::TimedOut.into()),
+                },
+                now,
+            )
+        } else {
+            flow.tick(now + PAIR_DIAL_BUDGET)
+        };
+        assert!(events.iter().any(|ev| matches!(
+            ev, PairingOut::Result { attempt: id, ok: false, why: Some(why), .. }
+            if *id == attempt && why == "connection_timeout"
+        )));
+    }
 }
 
 /// jendela pemasangan tujuan belum dibuka -> pemrakarsa mendapat alasan

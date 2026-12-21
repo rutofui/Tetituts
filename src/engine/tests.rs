@@ -478,6 +478,32 @@ fn paired(peer: &Identity, dialed: &str) -> PairedPeer {
 }
 
 #[test]
+fn startup_waits_only_for_automatic_tailnet_connections_until_lan_is_available() {
+    let (mut eng, _) = pairing_engine();
+    let peer = Identity::generate().unwrap();
+    let id = peer.fingerprint();
+    let now = eng.now();
+    eng.store_paired(paired(&peer, "100.70.1.2:24832"), now)
+        .unwrap();
+    eng.core.last_os_poll = Some(now);
+    eng.core.snapshot.emitted(now);
+    let until = now + Duration::from_millis(500);
+    eng.core.lan_startup_until = Some(until);
+    // Explicit requests can start immediately. Automatic retries wait for mDNS.
+    assert_eq!(eng.next_deadline(now), Some(now));
+    eng.entry_mut(id).dial.forced = false;
+    eng.maybe_dial(now);
+    assert!(!eng.core.peers[&id].dial.inflight);
+    assert_eq!(eng.next_deadline(now), Some(until));
+    assert_eq!(eng.next_deadline(until), Some(until));
+    eng.core
+        .net
+        .add_manual(id, "192.168.1.8:24832".parse().unwrap());
+    assert_eq!(eng.next_deadline(now), Some(now));
+    assert!(eng.finish());
+}
+
+#[test]
 fn abandoned_lifecycle_request_restores_admission_and_replays_monitor_change() {
     let (mut eng, _) = pairing_engine();
     let (handle, calls) = EngineHandle::channel();

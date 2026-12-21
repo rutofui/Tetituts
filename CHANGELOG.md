@@ -19,6 +19,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Tet
 - **Display placement** now offers **Change position** after pairing. With one display on each of two connected computers, choose a side and select **Apply**.
 
 ### Fixed
+- **Local network connections** get up to 1.5 seconds for discovery on startup when only a Tailscale address is available. Reconnecting also tries a saved private LAN address before Tailscale. Network settings distinguish a timeout before pairing from an expired code.
+- **Clipboard text** already shared directly between two computers no longer gets sent a second time when the pointer crosses screens. This prevents a false rejection when both computers can control each other.
 - **Canceling a cross-screen drag** discards the pending folder selection for that gesture, including a late answer from the file manager. A later gesture stays active.
 - **Wayland** explains when the desktop needs an edge crossing before control or Broadcast can start. **Bluetooth** offers different recovery steps for search and incoming connection failures.
 - **Diagnostics** displays its information icon in both themes.

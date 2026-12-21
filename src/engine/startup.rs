@@ -238,6 +238,7 @@ pub(super) fn build(
         jobs_rx,
         last_os_poll: None,
         last_local_caps: None,
+        lan_startup_until: None,
         ts_next: None,
         ts_misses: 0,
         shutting_down: false,

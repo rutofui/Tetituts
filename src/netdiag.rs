@@ -109,7 +109,7 @@ fn code_for(step: Step, err: &io::Error) -> DiagCode {
     }
 }
 
-fn advice_for(code: DiagCode, tailscale: bool) -> String {
+fn advice_for(step: Step, code: DiagCode, tailscale: bool) -> String {
     const TS: &str = "Make sure Tailscale is running on both devices and check the destination \
         firewall and tailnet ACL for the app's port.";
     const LAN: &str = "Make sure Tetituts is running and listening on the destination device, \
@@ -127,6 +127,13 @@ fn advice_for(code: DiagCode, tailscale: bool) -> String {
         }
         DiagCode::NoAddresses => {
             "The name resolved to no addresses. Check the DNS records or use the IP address."
+                .to_string()
+        }
+        DiagCode::Timeout if step == Step::Tcp && !tailscale => {
+            "The connection timed out. Check that Tetituts is running and accepting incoming \
+             connections at this address. On the receiving computer, check the firewall for \
+             the app’s TCP port and active network profile. If both computers are on the same \
+             Wi-Fi, check whether it isolates devices."
                 .to_string()
         }
         DiagCode::Timeout => format!("The connection timed out. The destination did not respond. {tail}"),
@@ -160,7 +167,7 @@ pub fn classify(step: Step, err: &io::Error, addr: Option<IpAddr>) -> Diagnosis 
     let tailscale = addr.is_some_and(is_tailscale_addr);
     Diagnosis {
         code,
-        advice: advice_for(code, tailscale),
+        advice: advice_for(step, code, tailscale),
     }
 }
 
@@ -412,6 +419,16 @@ mod tests {
         }
         let d = classify(Step::Tcp, &io::Error::from(K::TimedOut), None);
         assert!(!d.advice.contains("Tailscale"));
+    }
+
+    #[test]
+    fn tcp_timeout_checks_the_receivers_firewall_instead_of_suggesting_the_same_ip() {
+        let d = cls(Step::Tcp, K::TimedOut, LAN);
+        assert!(d.advice.contains("TCP port") && d.advice.contains("network profile"));
+        assert!(!d.advice.contains("IP address directly"));
+        assert!(!cls(Step::Tls, K::TimedOut, LAN)
+            .advice
+            .contains("network profile"));
     }
 
     #[test]

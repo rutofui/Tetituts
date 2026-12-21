@@ -217,6 +217,7 @@ test("pairing sukses: Cocok -> pairing_confirm K-5 -> result menutup dialog", as
 test("pairing gagal diterjemahkan", async () => {
   const m = await open();
   for (const [why, txt] of [["rejected", "rejected"], ["failed", "the session ended before pairing completed"],
+    ["connection_timeout", "the connection timed out before a code appeared"],
     ["target_window_closed", "select “Allow pairing” on the target device, then try again"], ["aneh", "aneh"]]) {
     m.ipc.emit(PAIRING, prompt());
     m.ipc.emit(PAIRING, { type: "pairing_result", attempt: 3, ok: false, peer: null, why });

@@ -573,6 +573,8 @@ pub(crate) struct Core {
     pub jobs_rx: mpsc::Receiver<Box<dyn Any + Send>>,
     pub last_os_poll: Option<Instant>,
     last_local_caps: Option<Caps>,
+    /// Give the first background mDNS search a chance before auto-dialing Tailscale.
+    lan_startup_until: Option<Instant>,
     /// Probe Tailscale otomatis berikutnya; `None` = segera (saat start).
     pub ts_next: Option<Instant>,
     /// Probe berturut-turut yang tidak `Running` (backoff selang probe otomatis).
@@ -825,7 +827,11 @@ impl Engine {
                 let at = if e.dial.forced {
                     now
                 } else {
-                    e.dial.backoff.next_at().unwrap_or(now)
+                    e.dial
+                        .backoff
+                        .next_at()
+                        .unwrap_or(now)
+                        .max(self.lan_ready_at(e.id, now))
                 };
                 d = min_opt(d, Some(at));
             }
@@ -851,6 +857,13 @@ impl Engine {
                     .trust
                     .get(&e.id)
                     .is_some_and(|p| p.options.auto_connect)
+    }
+
+    fn lan_ready_at(&self, peer: DeviceId, now: Instant) -> Instant {
+        self.core
+            .lan_startup_until
+            .filter(|until| now < *until && self.core.net.tailnet_only(peer))
+            .unwrap_or(now)
     }
 
     fn handle_ev(&mut self, ev: Ev) {
@@ -913,8 +926,8 @@ impl Engine {
             self.apply_pairing(outs);
         }
         self.expire_pending(now);
-        self.maybe_dial(now);
         self.poll_os(now);
+        self.maybe_dial(now);
         self.auto_probe_tailscale(now);
         let any_live = self.core.peers.values().any(|e| e.live.is_some());
         self.poll_fence();

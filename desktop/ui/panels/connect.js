@@ -30,7 +30,7 @@ const TS_TEXT = {
   unknown: "Tailscale status is unknown",
 };
 const TS_ABSENT_ADVICE = "Install Tailscale from tailscale.com/download, then sign in to your Tailscale network.";
-const TS_EXPLAIN = "Connect both devices to the same Tailscale network, then pair them in Tetituts.";
+const TS_EXPLAIN = "Tailscale is optional. Tetituts can connect directly over your local network. To use Tailscale, connect both computers to the same tailnet.";
 const STEP_LABEL = { resolve: "Address lookup", tcp: "TCP connection", tls: "Secure connection (TLS)", trust: "Device identity" };
 const STATUS_TEXT = { ok: "Succeeded", failed: "Failed", skipped: "Skipped" };
 const OWN_ADDRESS = "That is this computer’s own address. Enter the other computer’s address.";
@@ -122,7 +122,10 @@ export function mount(root, ctx) {
   const settingsBtn = button("settings", "Open Settings", () => ctx.show("settings"));
   const meActions = h("div", { class: "connect-actions" });
   meActions.append(allowBtn, stopBtn, settingsBtn);
-  me.append(h("h3", { class: "group-title", "data-icon": "computer" }, "This computer"), meName, meHint, meOpen, meOff, meActions, addresses.root);
+  const firewallHelp = h("details", { "data-role": "firewall-help" });
+  const firewallText = h("p");
+  firewallHelp.append(h("summary", {}, "Can’t connect over the local network?"), firewallText);
+  me.append(h("h3", { class: "group-title", "data-icon": "computer" }, "This computer"), meName, meHint, meOpen, meOff, meActions, addresses.root, firewallHelp);
 
   // Alamat manual: tanpa <h3>; <summary> menjadi judulnya.
   const manual = { s: h("section", { class: "panel-group", "data-section": "manual" }), support: h("p", { "data-role": "support" }) };
@@ -287,13 +290,20 @@ export function mount(root, ctx) {
       if (manual) showManual();
       setText(errorTarget, "");
       setText(statusTarget, ev.ok ? "Paired." : "");
-      if (ev.ok) return;
+      if (ev.ok) {
+        if (address && diagnosis?.endpoint === address) clearDiagnosis();
+        return;
+      }
       if (ev.why === "target_window_closed") return setText(errorTarget, PAIR_CLOSED);
       if (ev.why === "expired") return setText(errorTarget, PAIR_EXPIRED);
       if (ev.why === "access_changed") return setText(errorTarget, PAIR_ACCESS_CHANGED);
       if (ev.why === "gagal_simpan") return setText(errorTarget, PAIR_SAVE_FAILED);
       if (ev.why === "rejected") return setText(errorTarget, "Pairing was declined.");
-      setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");
+      if (ev.why === "connection_timeout") {
+        setText(errorTarget, address ? `Connection to ${address} timed out before a code appeared.` : "The connection timed out before a code appeared.");
+      } else {
+        setText(errorTarget, address ? `Could not pair with ${address}.` : "Could not pair with this device.");
+      }
       if (address) diagnose(address).catch(() => {});
     }).catch(e => {
       if (alive && valid()) setText(statusTarget, "");
@@ -529,10 +539,15 @@ export function mount(root, ctx) {
     });
     const { endpoint } = diagnosis;
     const failed = steps.find((s) => s.status === "failed");
-    const reached = steps.some(s => ["tcp", "tls"].includes(s.name) && s.status === "ok");
-    const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : reached ? "ok" : "unknown" },
-      failed ? `Could not reach ${endpoint}.` : reached ? `${endpoint} is reachable. You can pair.`
-        : `Connection to ${endpoint} was not confirmed. Check the address and try again.`)];
+    const tcp = steps.some(s => s.name === "tcp" && s.status === "ok");
+    const secure = steps.some(s => s.name === "tls" && s.status === "ok");
+    let verdict;
+    if (failed && tcp) verdict = `${endpoint} responded, but the secure connection failed.`;
+    else if (failed) verdict = `Could not reach ${endpoint}.`;
+    else if (secure) verdict = `${endpoint} is reachable. You can pair.`;
+    else if (tcp) verdict = `${endpoint} is reachable. The secure connection was not confirmed.`;
+    else verdict = `Connection to ${endpoint} was not confirmed. Check the address and try again.`;
+    const kids = [h("p", { "data-role": "verdict", "data-state": failed ? "failed" : secure ? "ok" : "unknown" }, verdict)];
     const advice = failed?.advice ?? failed?.message ?? failed?.detail;
     if (advice) kids.push(h("p", { "data-role": "verdict-advice" }, advice));
     const tech = h("details");
@@ -585,6 +600,11 @@ export function mount(root, ctx) {
     addresses.update(s?.me);
     renderMe();
     const os = matrixOs(s?.backends, ctx.os);
+    firewallHelp.hidden = os !== "windows" || !s?.me?.listening;
+    if (!firewallHelp.hidden) {
+      const tip = `Check the active network profile in Windows Firewall. On a trusted network, allow Tetituts to receive connections from the other computer on TCP port ${s.me.port || DEFAULT_PORT}. Nearby discovery uses UDP port 5353.`;
+      if (tip !== firewallText.textContent) firewallText.textContent = tip;
+    }
     // Tanpa OS dikenal, supportFor mencocokkan semua OS; lebih aman anggap belum terverifikasi.
     const labelFor = route => os ? supportFor(s?.support, { os, route }) : LABEL_UNVERIFIED;
     ble.s.hidden = !bleEnabled();

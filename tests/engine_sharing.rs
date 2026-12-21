@@ -422,6 +422,35 @@ fn clipboard_text_copy_reaches_every_permitted_device_without_moving_focus() {
 }
 
 #[test]
+fn two_controllers_cross_without_repeating_or_rejecting_mesh_text() {
+    let a = TestPeer::start(PeerOpts::new("a").controller().sharing());
+    let b = TestPeer::start(PeerOpts::new("b").controller().sharing());
+    pair_with(
+        &b,
+        &a,
+        PairOpts {
+            via: None,
+            host_perms: all_perms(),
+            guest_perms: all_perms(),
+            make_controller: true,
+        },
+    );
+    wait_session(&a, &b);
+    apply_layout(&a, &[b.id]);
+    assert!(a.state().me.controller && b.state().me.controller);
+    a.clipboard.external_set_text("first");
+    wait_clip(&b, text("first"));
+    a.call_ok(Cmd::Focus(FocusTarget::Peer(b.id)));
+    a.expect_state("remote focus", |s| s.focus.peer == Some(b.id));
+    a.clipboard.external_set_text("second");
+    wait_clip(&b, text("second"));
+    assert_eq!(b.clipboard.writes(), [text("first"), text("second")]);
+    assert!(!a.take_events().iter().any(|ev| matches!(
+        ev, EngineEvent::Notice { message, .. } if message.contains("did not accept the clipboard")
+    )));
+}
+
+#[test]
 fn clipboard_text_target_to_hub() {
     let r = Rig::new();
     r.b.clipboard.external_set_text("halo dari B");

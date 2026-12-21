@@ -217,6 +217,7 @@ test("diagnosis: langkah ok/skipped/nama tak dikenal tampil; event endpoint lain
   m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "10.9.9.9:1", steps: [{ name: "tcp", status: "ok", detail: "asing", elapsed_ms: 1 }] });
   assert.equal(m.root.querySelector('[data-step="tcp"]'), null);
   m.ipc.emit(m.ipc.EVENTS.diagnosis, m.raw.events.event_diagnosis); // fixture: tcp ok, tls failed, trust skipped
+  assert.match(txt(role(m, "verdict")), /responded.*secure connection failed/);
   assert.equal(m.root.querySelector('[data-step="tcp"]').getAttribute("data-status"), "ok");
   assert.equal(txt(m.root.querySelector('[data-step="tcp"]').querySelector('[data-role="detail"]')).trim(), "connected");
   const tls = m.root.querySelector('[data-step="tls"]');
@@ -414,7 +415,7 @@ test("Tailscale: status klien, IP/nama diri, penjelasan, detail usulan kontrak",
   assert.equal(st(), "Tailscale is running");
   assert.match(txt(ts.querySelector('[data-role="ts-ips"]')), /100\.101\.102\.103/);
   assert.equal(ts.querySelector('[data-role="ts-name"]').hidden, true);
-  assert.match(txt(ts.querySelector('[data-role="ts-explain"]')), /Connect both devices to the same Tailscale network.*pair them in Tetituts/);
+  assert.match(txt(ts.querySelector('[data-role="ts-explain"]')), /optional.*local network.*same tailnet/);
   s.me.tailscale = { state: "running", addresses: ["100.64.0.1", "fd7a:115c:a1e0::1", "mac.tail1.ts.net"] };
   m.panel.update(s);
   assert.match(txt(ts.querySelector('[data-role="ts-ips"]')), /100\.64\.0\.1, fd7a:115c:a1e0::1/);
@@ -458,6 +459,8 @@ test("Tailscale: Periksa Tailscale, Coba (diagnose) dan Pasangkan (pair_with) sa
   assert.deepEqual(cmds(m, "diagnose"), [{ cmd: "diagnose", args: { endpoint: "100.64.0.9:24832" } }]);
   // hasil diagnosis lewat event
   m.ipc.emit(m.ipc.EVENTS.diagnosis, { type: "diagnosis", endpoint: "100.64.0.9:24832", steps: [{ name: "tcp", status: "ok", detail: "connected", elapsed_ms: 4 }] });
+  assert.equal(role(m, "verdict").getAttribute("data-state"), "unknown");
+  assert.doesNotMatch(txt(role(m, "verdict")), /can pair/);
   assert.equal(m.root.querySelector('[data-step="tcp"]').getAttribute("data-status"), "ok");
   row.querySelector('[data-action="pair"]').click();
   await tick();
@@ -1170,6 +1173,47 @@ test("komputer ini: Allow pairing memanggil pairing_open; tidak ada invoke tamba
   me.querySelector('[data-action="settings"]').click();
   assert.deepEqual(shown, ["settings"]);
   m.panel.unmount();
+});
+
+test("Windows receiver help follows the listening port and network backend", async t => {
+  const m = await mountWith({}, { os: "windows" });
+  t.after(() => m.panel.unmount());
+  const s = structuredClone(m.raw.state);
+  s.backends = { session: "windows" };
+  s.me.listening = true;
+  s.me.port = 24999;
+  m.panel.update(s);
+  const help = role(m, "firewall-help");
+  assert.equal(help.hidden, false);
+  assert.match(txt(help.querySelector("p")), /Windows Firewall.*TCP port 24999.*UDP port 5353/);
+  m.panel.update({ ...s, me: { ...s.me, listening: false } });
+  assert.equal(help.hidden, true);
+  m.panel.update({ ...s, backends: { session: "macos" } });
+  assert.equal(help.hidden, true);
+});
+
+test("pairing timeout diagnoses the endpoint and a successful retry clears the stale failure", async t => {
+  let attempt = 0;
+  const m = await mountWith({ diagnose: () => ({}), pair_with: () => ({ attempt: ++attempt }) });
+  t.after(() => m.panel.unmount());
+  const man = sec(m, "manual");
+  const endpoint = "192.168.1.20:24832";
+  man.querySelector('[data-field="host"]').value = endpoint;
+  const pair = man.querySelector('[data-action="pair"]');
+  pair.click();
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: false, why: "connection_timeout" });
+  assert.match(txt(role(m, "error")), /timed out before a code appeared/);
+  assert.deepEqual(cmds(m, "diagnose").map(c => c.args.endpoint), [endpoint]);
+  const failure = { endpoint, steps: [{ name: "tcp", status: "failed", code: "timeout" }] };
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, failure);
+  assert.equal(role(m, "verdict").getAttribute("data-state"), "failed");
+  pair.click();
+  await tick();
+  m.ipc.emit(m.ipc.EVENTS.pairing, { type: "pairing_result", attempt, ok: true });
+  m.ipc.emit(m.ipc.EVENTS.diagnosis, failure);
+  assert.equal(role(m, "diagnosis").hidden, true);
+  assert.equal(txt(role(m, "status")), "Paired.");
 });
 
 test("pairing_result: sukses, jendela target tertutup, dan gagal lain memicu diagnosis", async () => {

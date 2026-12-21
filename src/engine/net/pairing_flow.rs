@@ -6,7 +6,7 @@ use crate::pair_sas::PairMsg;
 /// Pemetaan `pairing::CloseReason` -> K-5 `PairingClosedReason` (kewajiban WS-11 m-3):
 /// `Expired->Expired`, `AttemptsExhausted->AttemptsExhausted`, `Paired->Paired`,
 /// `Cancelled|Rejected|Failed->Closed`. Sebab "ditolak"/"gagal" disampaikan lewat
-/// `PairingResult.why` ("rejected"/"expired"/"failed"/"target_window_closed"), bukan lewat `PairingView`.
+/// `PairingResult.why` (lihat `End::reason`), bukan lewat `PairingView`.
 pub(crate) fn closed_reason(reason: CloseReason) -> PairingClosedReason {
     match reason {
         CloseReason::Expired => PairingClosedReason::Expired,
@@ -129,6 +129,7 @@ impl End {
 
     fn reason(&self, prompted: bool) -> &'static str {
         match self {
+            Self::TimedOut if !prompted => "connection_timeout",
             Self::TimedOut
             | Self::Abort(Abort {
                 why: PairAbortReason::Timeout,
@@ -331,6 +332,8 @@ impl PairingFlow {
                 if self.outbound.as_ref().is_some_and(|o| o.attempt == attempt) {
                     self.end_outbound(if error.unknown_ca {
                         End::TargetClosed
+                    } else if error.kind == io::ErrorKind::TimedOut {
+                        End::TimedOut
                     } else {
                         End::Hard
                     });

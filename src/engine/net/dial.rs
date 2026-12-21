@@ -238,6 +238,19 @@ impl Net {
             || (self.ble.is_some() && !self.ble_cands.is_empty())
     }
 
+    pub(in crate::engine) fn tailnet_only(&self, peer: DeviceId) -> bool {
+        use crate::proto::RouteKind;
+        let mut has_tailnet = false;
+        for (target, source) in self.routes.attempt_order(peer) {
+            match routes::route_kind(&target, source) {
+                RouteKind::Lan | RouteKind::Loopback => return false,
+                RouteKind::Tailscale => has_tailnet = true,
+                RouteKind::Ble => {}
+            }
+        }
+        has_tailnet
+    }
+
     /// Dial kendali ke `peer` menurut `RouteBook::attempt_order(peer)` (snapshot saat
     /// dipanggil). Pekerja: resolve (`Host`) -> `TcpStream::connect_timeout` ->
     /// `transport::connect_trusted(.., Channel::Control, handshake_timeout)` ->
@@ -318,7 +331,14 @@ impl Net {
             let RouteTarget::Ip(addr) = target else {
                 return None;
             };
-            (*source == RouteSource::Lan
+            // A saved private address can still work when Wi-Fi blocks mDNS.
+            // Do not promote arbitrary public endpoints entered by the user.
+            let manual_lan = *source == RouteSource::Manual
+                && match addr.ip().to_canonical() {
+                    IpAddr::V4(ip) => ip.is_private(),
+                    IpAddr::V6(ip) => ip.is_unique_local(),
+                };
+            ((*source == RouteSource::Lan || manual_lan)
                 && matches!(
                     routes::route_kind(target, *source),
                     RouteKind::Lan | RouteKind::Loopback

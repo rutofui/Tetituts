@@ -703,7 +703,11 @@ impl Engine {
             .core
             .peers
             .values()
-            .filter(|e| self.dial_candidate(e) && (e.dial.forced || e.dial.backoff.due(now)))
+            .filter(|e| {
+                self.dial_candidate(e)
+                    && (e.dial.forced
+                        || (e.dial.backoff.due(now) && self.lan_ready_at(e.id, now) <= now))
+            })
             .map(|e| e.id)
             .collect();
         for id in due {

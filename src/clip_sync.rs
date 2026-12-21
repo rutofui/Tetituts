@@ -257,6 +257,8 @@ struct PeerState {
     info: PeerInfo,
     /// Batas versi announce dari peer ini pada sesi ini (hub).
     announce_limit: Option<u64>,
+    /// Local text already announced to this peer in this session.
+    mesh_announced: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -577,6 +579,7 @@ impl ClipSync {
             PeerState {
                 info,
                 announce_limit: None,
+                mesh_announced: None,
             },
         );
         self.drain(&mut out);
@@ -607,6 +610,9 @@ impl ClipSync {
         let old = ps.info.mine.clip_write;
         ps.info.mine = mine;
         ps.info.theirs = theirs;
+        if !mine.clip_read || !theirs.clip_write {
+            ps.mesh_announced = None;
+        }
         if old != mine.clip_write {
             if let Some(token) = self.clip.set_permission(peer, mine.clip_write) {
                 out.push(Output::Release { token });
@@ -856,7 +862,10 @@ impl ClipSync {
         version: u64,
         out: &mut Vec<Output>,
     ) {
-        let info = &self.peers[&peer].info;
+        let Some(state) = self.peers.get_mut(&peer) else {
+            return;
+        };
+        let info = &state.info;
         if !kind_matches(kind, info.caps) {
             return;
         }
@@ -878,6 +887,12 @@ impl ClipSync {
             });
             out.push(Output::Status(ClipboardStatus::Failed));
         } else {
+            if !files && info.caps.contains(Caps::CLIP_MESH) {
+                if state.mesh_announced == Some(version) {
+                    return;
+                }
+                state.mesh_announced = Some(version);
+            }
             self.send(out, peer, Message::ClipAnnounce { version, kind });
         }
     }
@@ -1463,6 +1478,17 @@ impl ClipSync {
         }
         if !self.dest_leg_ok(dest) {
             return Err(SendError::Permission);
+        }
+        // Mesh peers fetch local text without a focus lease. An additional
+        // implicit offer would overwrite the same copy or be rejected by
+        // another controller. A new session may have missed the announcement.
+        if let (false, Endpoint::Local, Endpoint::Peer(peer), ClipKind::Text { .. }) =
+            (explicit, l.source, dest, l.kind)
+        {
+            if self.peers[&peer].info.caps.contains(Caps::CLIP_MESH) {
+                self.announce_local(peer, l.kind, l.version, out);
+                return Ok(());
+            }
         }
         // Begitu mulai mengambil atau menerapkan isi untuk tujuan baru, jawaban
         // kiriman terdahulu sudah tidak menjelaskan pekerjaan yang terlihat.

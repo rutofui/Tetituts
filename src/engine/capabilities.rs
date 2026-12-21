@@ -186,7 +186,7 @@ impl Engine {
         {
             return;
         }
-        self.core.last_os_poll = Some(now);
+        let first_poll = self.core.last_os_poll.replace(now).is_none();
         for live in self
             .core
             .peers
@@ -201,8 +201,8 @@ impl Engine {
             }
         }
         self.core.ctl.poll_caps();
-        if self.core.net.background_lan() {
-            let _ = self.core.net.browse_lan(true);
+        if self.core.net.background_lan() && self.core.net.browse_lan(true).is_ok() && first_poll {
+            self.core.lan_startup_until = Some(now + Duration::from_millis(1500));
         }
         let st = self.core.permissions.status();
         if st != self.core.os_status {
