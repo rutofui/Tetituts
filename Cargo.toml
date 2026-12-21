@@ -39,7 +39,7 @@ bitflags = { version = "2", features = ["serde"] }
 sha2 = "0.10"
 getrandom = "0.3"
 
-mdns-sd = { version = "0.22", default-features = false, optional = true }
+mdns-sd = { version = "0.23", default-features = false, optional = true }
 rcgen = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
