@@ -828,13 +828,22 @@ mod app {
 
         #[test]
         fn script_directives_wait_us_and_clip_files() {
-            let steps = parse_script(
-                "down key 4\nwait-us 1000 # jeda\nclip-files /tmp/a /tmp/b\nup key 4\n",
-            )
+            let [a, b] = if cfg!(windows) {
+                [r"C:\tmp\a", r"C:\tmp\b"]
+            } else {
+                ["/tmp/a", "/tmp/b"]
+            };
+            let steps = parse_script(&format!(
+                "down key 4\nwait-us 1000 # jeda\nclip-files {a} {b}\nup key 4\n"
+            ))
             .expect("arahan baru harus dikenali");
             assert_eq!(steps.len(), 4);
             assert!(matches!(steps[1], Step::WaitUs(1000)));
-            assert!(matches!(&steps[2], Step::ClipFiles(f) if f.len() == 2));
+            let Step::ClipFiles(files) = &steps[2] else {
+                panic!("arahan clip-files tidak dikenali");
+            };
+            assert_eq!(files.as_slice(), [PathBuf::from(a), PathBuf::from(b)]);
+            assert!(parse_script(&format!("clip-files {a} relatif/path")).is_err());
             // tanpa arahan baru: tetap daftar input polos (burst)
             let old = parse_script("down key 4\nup key 4\n").unwrap();
             assert!(old.iter().all(|s| matches!(s, Step::Input(_))));
