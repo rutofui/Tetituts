@@ -43,7 +43,7 @@ sha2 = "0.10"
 getrandom = "0.3"
 
 if-addrs = { version = "0.15", optional = true }
-mdns-sd = { version = "0.22", default-features = false, optional = true }
+mdns-sd = { version = "0.23", default-features = false, optional = true }
 rcgen = { version = "0.14", optional = true }
 ring = { version = "0.17", optional = true }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"], optional = true }
